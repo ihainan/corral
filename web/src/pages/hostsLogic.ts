@@ -143,21 +143,130 @@ export function buildHostRowMeta(opts: {
   return { text: '', needsAttention: false, isCount: false }
 }
 
-export function formatHostSubtitle(h: Host, allHosts: Host[] | null, viaLabel: (name: string) => string): string {
+export function formatHostSubtitle(
+  h: Host,
+  allHosts: Host[] | null,
+  viaLabel: (name: string) => string,
+  disambig?: string,
+): string {
   const base = `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`
-  if (!h.jump_host_id) return base
-  const jumpName = allHosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?'
-  return `${base} · ${viaLabel(jumpName)}`
+  const parts = [base]
+  if (h.jump_host_id) {
+    const jumpName = allHosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?'
+    parts.push(viaLabel(jumpName))
+  }
+  if (disambig) parts.push(disambig)
+  return parts.join(' · ')
+}
+
+export function hostTargetKey(h: Pick<Host, 'username' | 'address' | 'port'>): string {
+  return `${h.username}@${h.address}:${h.port || 22}`.toLowerCase()
+}
+
+// Check whether another saved host already uses the same effective display name.
+export function hasDuplicateHostName(
+  name: string,
+  address: string,
+  allHosts: Pick<Host, 'id' | 'name'>[] | null | undefined,
+  excludeId?: number,
+): string | null {
+  const effective = (name.trim() || address.trim()).toLowerCase()
+  if (!effective || !allHosts?.length) return null
+  const dup = allHosts.find((h) => h.id !== excludeId && h.name.trim().toLowerCase() === effective)
+  return dup ? dup.name : null
+}
+
+// Return an extra disambiguating label when multiple hosts share both the same
+// display name and the same user@address:port target (047).
+export function hostDisambiguationText(
+  h: Pick<Host, 'id' | 'name' | 'username' | 'address' | 'port' | 'last_connected_at'>,
+  allHosts: Pick<Host, 'id' | 'name' | 'username' | 'address' | 'port' | 'last_connected_at'>[] | null | undefined,
+  opts: {
+    relTime: (ts: number) => string
+    lastConnectedLabel: (when: string) => string
+    neverConnectedLabel: string
+  },
+): string {
+  if (!allHosts || allHosts.length < 2) return ''
+  const normName = h.name.trim().toLowerCase()
+  const target = hostTargetKey(h)
+  const peers = allHosts.filter(
+    (other) => other.name.trim().toLowerCase() === normName && hostTargetKey(other) === target,
+  )
+  if (peers.length < 2) return ''
+  const timeText = h.last_connected_at
+    ? opts.lastConnectedLabel(opts.relTime(h.last_connected_at))
+    : opts.neverConnectedLabel
+  const sameTimePeers = peers.filter((p) => {
+    const pText = p.last_connected_at
+      ? opts.lastConnectedLabel(opts.relTime(p.last_connected_at))
+      : opts.neverConnectedLabel
+    return pText === timeText
+  })
+  return sameTimePeers.length > 1 ? `${timeText} · #${h.id}` : timeText
+}
+
+export interface HostDeleteImpact {
+  sessionCount: number
+  plainCount: number
+  muxCount: number
+  forwardCount: number
+}
+
+export function summarizeHostDeleteImpact(
+  sessions: Pick<SessionInfo, 'persistence'>[],
+  forwardCount: number,
+): HostDeleteImpact {
+  let plainCount = 0
+  let muxCount = 0
+  for (const s of sessions) {
+    if (s.persistence === 'tmux' || s.persistence === 'herdr') muxCount++
+    else plainCount++
+  }
+  return {
+    sessionCount: sessions.length,
+    plainCount,
+    muxCount,
+    forwardCount: Math.max(0, forwardCount),
+  }
 }
 
 export function newSessionChoiceForHost(h: Host): OpenChoice {
-  if (h.capabilities?.herdr === 'installed' || h.persistence === 'herdr') {
-    return { kind: 'herdr_new' }
+  if (h.persistence === 'herdr') {
+    if (h.capabilities?.herdr !== 'missing') return { kind: 'herdr_new' }
+    if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
+    return { kind: 'shell' }
   }
-  if (h.capabilities?.tmux === 'installed' || h.persistence === 'tmux') {
-    return { kind: 'tmux_new' }
+  if (h.persistence === 'tmux') {
+    if (h.capabilities?.tmux !== 'missing') return { kind: 'tmux_new' }
+    if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
+    return { kind: 'shell' }
   }
+  if (h.persistence === 'none') {
+    return { kind: 'shell' }
+  }
+  if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
+  if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
   return { kind: 'shell' }
+}
+
+export function newSessionLabelKey(
+  choice: OpenChoice,
+): 'hosts.newHerdrSession' | 'hosts.newTmuxSession' | 'hosts.newPlainSession' {
+  if (choice.kind === 'herdr_new' || choice.kind === 'herdr') return 'hosts.newHerdrSession'
+  if (choice.kind === 'tmux_new' || choice.kind === 'tmux') return 'hosts.newTmuxSession'
+  return 'hosts.newPlainSession'
+}
+
+// One-shot handoff so HostsPage can toast + highlight a newly added host (065).
+let justAddedHost: Host | null = null
+export function rememberJustAddedHost(h: Host) {
+  justAddedHost = h
+}
+export function consumeJustAddedHost(): Host | null {
+  const h = justAddedHost
+  justAddedHost = null
+  return h
 }
 
 export function filterHostsList(hosts: Host[], query: string, order: 'name' | 'recent'): Host[] {

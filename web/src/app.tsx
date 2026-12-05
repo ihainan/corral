@@ -372,6 +372,7 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
     location.assign(next)
     return
   }
+  toast(t('nav.signedOut'))
   navigate('/login', true)
 }
 

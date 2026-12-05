@@ -27,6 +27,56 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   return out
 }
 
+// Remove stale validation errors for the fields just edited or auto-split (048).
+export function clearFieldErrors(
+  prev: Record<string, string>,
+  fields: readonly string[],
+): Record<string, string> {
+  let changed = false
+  for (const f of fields) {
+    if (f in prev) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return prev
+  const next = { ...prev }
+  for (const f of fields) delete next[f]
+  return next
+}
+
+// Build the delete-key confirmation title and impact body (085).
+export function buildDeleteKeyConfirm(opts: {
+  keyId: number
+  keyName: string
+  hosts: { name: string; auth: string; credential_id: number | null }[] | null
+  tr: (key: I18nKey, params?: Record<string, string | number>) => string
+}): { title: string; body: string; usedCount: number | null } {
+  const { keyId, keyName, hosts, tr } = opts
+  const title = tr('keys.deleteTitle', { name: keyName })
+  if (hosts === null) {
+    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null }
+  }
+  const used = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
+  if (used.length === 0) {
+    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0 }
+  }
+  const preview = used.slice(0, 3).map((h) => h.name)
+  const sep = getLang().startsWith('zh') ? '、' : ', '
+  const hostList =
+    used.length > 3
+      ? tr('keys.deleteHostListMore', { hosts: preview.join(sep), n: used.length })
+      : preview.join(sep)
+  return {
+    title,
+    body: tr(used.length === 1 ? 'keys.deleteBodyUsedOne' : 'keys.deleteBodyUsed', {
+      n: used.length,
+      hosts: hostList,
+    }),
+    usedCount: used.length,
+  }
+}
+
 // What a connection check found (POST /api/hosts/test, /install-key): see
 // host_check.go. stage: address, jump, connect, ssh, hostkey, auth; install
 // and "verify:<stage>" for putting the key on; reason, a word of a fixed list.

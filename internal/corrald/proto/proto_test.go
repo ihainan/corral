@@ -358,6 +358,79 @@ func TestRenderReadmeContainsRequiredDetails(t *testing.T) {
 	}
 }
 
+func TestRenderReadmeMarkdown(t *testing.T) {
+	cases := []struct {
+		name      string
+		lang      string
+		sizeMB    int
+		wantAll   []string
+		forbidAll []string
+	}{
+		{
+			name:   "zh_default_no_placeholders",
+			lang:   "zh-CN",
+			sizeMB: 5,
+			wantAll: []string{
+				"### 读取什么",
+				"### 做什么",
+				"### 不做什么",
+				"### 怎样卸载",
+				"约 5 MB",
+				"约 20 MB",
+				"50 MB",
+				"~/.local/lib/corral/corrald uninstall",
+			},
+			forbidAll: []string{
+				"(未指定 / unspecified)",
+				"<machine-id>",
+				"### What it reads",
+				"rm -rf",
+			},
+		},
+		{
+			name:   "en_single_language_size_aligned",
+			lang:   "en-US",
+			sizeMB: 8,
+			wantAll: []string{
+				"### What it reads",
+				"### What it does",
+				"### What it does not do",
+				"### How to uninstall",
+				"about 8 MB",
+				"about 26 MB",
+				"50 MB",
+				"~/.local/lib/corral/corrald uninstall",
+			},
+			forbidAll: []string{
+				"(未指定 / unspecified)",
+				"<machine-id>",
+				"### 读取什么",
+				"rm -rf",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RenderReadmeMarkdown(ReadmeData{
+				Version:         "0.9.3",
+				Release:         1760000000,
+				Gateway:         "gw.example",
+				EstimatedSizeMB: tc.sizeMB,
+			}, tc.lang)
+			for _, w := range tc.wantAll {
+				if !strings.Contains(got, w) {
+					t.Errorf("markdown (%s) missing %q", tc.lang, w)
+				}
+			}
+			for _, f := range tc.forbidAll {
+				if strings.Contains(got, f) {
+					t.Errorf("markdown (%s) must not contain %q", tc.lang, f)
+				}
+			}
+		})
+	}
+}
+
 func TestOpIDGenerateAndParse(t *testing.T) {
 	now := time.Date(2026, 11, 27, 10, 0, 0, 123000000, time.UTC)
 	id := NewOpID(now)

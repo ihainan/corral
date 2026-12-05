@@ -227,6 +227,19 @@ func (s *Server) apiCorraldReadme(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
+	if lang := strings.TrimSpace(r.URL.Query().Get("lang")); lang != "" {
+		content, hash, err := s.corrald.ReadmeLocalized(lang)
+		if err != nil {
+			s.writeCorraldError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"content":       content,
+			"manifest_hash": hash,
+			"format":        "markdown",
+		})
+		return
+	}
 	content, hash, err := s.corrald.Readme()
 	if err != nil {
 		s.writeCorraldError(w, r, err)

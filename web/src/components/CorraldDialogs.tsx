@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, ChevronRight, Copy, Sparkles } from 'lucide-react'
-import { ApiError, errorText, type Host } from '../api'
+import { Check, ChevronRight, Copy, Sparkles, TriangleAlert } from 'lucide-react'
+import { api, ApiError, errorText, type Forward, type Host, type SessionInfo } from '../api'
 import {
   deleteHostWithOptions,
   getCorraldChangelog,
@@ -11,19 +11,20 @@ import {
   type CorraldLeftItem,
   type CorraldReadme,
   type CorraldStatus,
+  type DeleteHostCleanupSummary,
   type DeleteHostOptions,
 } from '../corraldApi'
 import {
   buildDiagnostics,
-  classifyDeleteHostResult,
+  classifyDeleteHostCleanup,
   corraldFailureKind,
   hasInstalledCorrald,
   otherUsersCount,
   type CorraldFailureKind,
   type CorraldProgressModel,
   type CorraldRemoveOutcome,
-  type DeleteHostOutcome,
 } from '../corraldLogic'
+import { summarizeHostDeleteImpact } from '../pages/hostsLogic'
 import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { Alert, copyText, Dialog, DialogHead, LoadError, useToast } from './ui'
 import { Markdown } from '../terminal/markdown'
@@ -186,7 +187,7 @@ export function CorraldReadmeDialog({ onClose, onBack }: { onClose: () => void; 
     setLoading(true)
     setFailed(false)
     setUnavailable(false)
-    getCorraldReadme(signal)
+    getCorraldReadme(signal, getLang())
       .then((r) => {
         setReadme(r)
         setLoading(false)
@@ -622,41 +623,54 @@ export function CorraldRemoveAlert({
   )
 }
 
-// Delete host confirmation + unreachable/partial cleanup alert (10-delete-host.png, 11-host-unreachable.png).
+// Delete host confirmation + unreachable/partial cleanup alert (005, 059).
 export function DeleteHostAlert({
   host,
   codeEnabled,
+  forwardingEnabled,
+  sessions = [],
   returnFocus,
   onDeleted,
   onClose,
 }: {
   host: Host
   codeEnabled: boolean
+  forwardingEnabled?: boolean
+  sessions?: SessionInfo[]
   returnFocus?: () => HTMLElement | null
   onDeleted: () => void
   onClose: () => void
 }) {
   const toast = useToast()
   const [corrald, setCorrald] = useState<CorraldStatus | null>(null)
+  const [forwardCount, setForwardCount] = useState(0)
   const [removeCorrald, setRemoveCorrald] = useState(true)
   const [stopVscode, setStopVscode] = useState(false)
   const [removeVscode, setRemoveVscode] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [outcome, setOutcome] = useState<DeleteHostOutcome | null>(null)
-  const [copiedCmd, setCopiedCmd] = useState(false)
+  const [cleanupSummary, setCleanupSummary] = useState<{
+    opts: DeleteHostOptions
+    summary: DeleteHostCleanupSummary
+  } | null>(null)
 
   useEffect(() => {
     const ctl = new AbortController()
     getHostCorrald(host.id, ctl.signal)
       .then((s) => setCorrald(s))
       .catch(() => {})
+    if (forwardingEnabled) {
+      api<Forward[]>('GET', '/api/forwards', undefined, { signal: ctl.signal })
+        .then((list) => setForwardCount(list.filter((f) => f.host_id === host.id).length))
+        .catch(() => {})
+    }
     return () => ctl.abort()
-  }, [host.id])
+  }, [host.id, forwardingEnabled])
 
   const hasCorrald = hasInstalledCorrald(corrald)
   const others = otherUsersCount(corrald?.users)
   const sizeMb = corrald?.estimated_size_mb ?? 20
+  const impact = summarizeHostDeleteImpact(sessions, forwardCount)
 
   const submit = async () => {
     if (busy) return
@@ -664,26 +678,25 @@ export function DeleteHostAlert({
     setError('')
     const opts: DeleteHostOptions = {
       remove_corrald: hasCorrald && removeCorrald,
-      stop_vscode: codeEnabled && stopVscode,
+      stop_vscode: codeEnabled && (stopVscode || removeVscode),
       remove_vscode: codeEnabled && removeVscode,
     }
     try {
       const res = await deleteHostWithOptions(host.id, opts)
       onDeleted()
-      const classified = classifyDeleteHostResult(res, opts.remove_corrald)
-      if (classified.outcome === 'done') {
+      const summary = classifyDeleteHostCleanup(res, opts)
+      if (!summary.hasFailure) {
+        if (summary.corrald.outcome === 'removed') {
+          toast.notice({
+            title: t('corrald.note.removedTitle'),
+            body: t('corrald.note.removedBody', { host: host.name }),
+          })
+        }
+        toast(t('hosts.deleted', { name: host.name }))
         onClose()
         return
       }
-      if (classified.outcome === 'removed') {
-        toast.notice({
-          title: t('corrald.note.removedTitle'),
-          body: t('corrald.note.removedBody', { host: host.name }),
-        })
-        onClose()
-        return
-      }
-      setOutcome(classified)
+      setCleanupSummary({ opts, summary })
       setBusy(false)
     } catch (e) {
       setError(errorText(e))
@@ -691,80 +704,135 @@ export function DeleteHostAlert({
     }
   }
 
-  if (outcome && outcome.outcome !== 'done' && outcome.outcome !== 'removed') {
-    const cmd = outcome.cmd
-    const copyCmd = async () => {
-      if (await copyText(cmd)) {
-        setCopiedCmd(true)
-        setTimeout(() => setCopiedCmd(false), 1500)
-      }
-    }
-    if (outcome.outcome === 'unreachable') {
-      return (
-        <Alert
-          title={t('hosts.unreachableTitle', { name: host.name })}
-          viewKey="unreachable"
-          onClose={onClose}
-          returnFocus={returnFocus}
-          live={t('hosts.unreachableBody')}
-          actions={[
-            { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
-            { label: t('common.ok'), tone: 'primary', onClick: onClose },
-          ]}
-        >
-          <p className="alert-body">{t('hosts.unreachableBody')}</p>
-          <p className="alert-sec">{t('hosts.unreachableRun')}</p>
-          <CorraldCommandBox cmd={cmd} />
-        </Alert>
-      )
-    }
-    const title =
-      outcome.outcome === 'partial'
-        ? t('corrald.removePartialTitle')
-        : outcome.outcome === 'stop_failed'
-          ? t('corrald.removeStopFailedTitle')
-          : t('corrald.removePendingTitle')
-    const body =
-      outcome.outcome === 'partial'
-        ? t('corrald.err.partial')
-        : outcome.outcome === 'stop_failed'
-          ? outcome.pid
-            ? t('corrald.err.stopFailedPid', { pid: outcome.pid })
-            : t('corrald.err.stopFailed')
-          : t('corrald.state.removePending')
+  if (cleanupSummary) {
+    const { opts, summary } = cleanupSummary
+    const c = summary.corrald
+    const v = summary.vscode
+    const corraldErrText =
+      c.outcome === 'unreachable'
+        ? t('hosts.deleteResult.corraldUnreachable')
+        : c.outcome === 'partial'
+          ? t('corrald.err.partial')
+          : c.outcome === 'stop_failed'
+            ? c.pid
+              ? t('corrald.err.stopFailedPid', { pid: c.pid })
+              : t('corrald.err.stopFailed')
+            : c.outcome === 'remove_pending'
+              ? t('corrald.state.removePending')
+              : ''
+    const corraldCmd =
+      c.outcome === 'unreachable' || c.outcome === 'partial' || c.outcome === 'stop_failed' || c.outcome === 'remove_pending'
+        ? c.cmd
+        : ''
+    const vscodeErrText =
+      v.status === 'failed'
+        ? v.unreachable
+          ? t(v.action === 'remove' ? 'hosts.deleteResult.vscodeRemoveUnreachable' : 'hosts.deleteResult.vscodeStopUnreachable')
+          : t(v.action === 'remove' ? 'hosts.deleteResult.vscodeRemoveFailed' : 'hosts.deleteResult.vscodeStopFailed', {
+              reason: v.reason,
+            })
+        : ''
+
     return (
-      <Alert
-        title={title}
-        viewKey={`delete-${outcome.outcome}`}
+      <Dialog
+        title={t('hosts.deleteResult.title', { name: host.name })}
+        icon={<TriangleAlert size={18} />}
+        tone="warn"
         onClose={onClose}
         returnFocus={returnFocus}
-        live={body}
-        actions={[
-          { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
-          { label: t('common.ok'), tone: 'primary', onClick: onClose },
-        ]}
+        className="delete-host-result-dialog"
       >
-        <p className="alert-body">{body}</p>
-        {outcome.outcome === 'partial' && <LeftList left={outcome.left} />}
-        <p className="alert-sec">{t('corrald.runOnHost')}</p>
-        <CorraldCommandBox cmd={cmd} />
-      </Alert>
+        <p className="lead">{t('hosts.deleteResult.lead')}</p>
+        <ul className="delete-result-list">
+          <li className="delete-result-item is-ok">
+            <div className="delete-result-head">
+              <span className="delete-result-name">{t('hosts.deleteResult.hostLabel')}</span>
+              <span className="delete-result-status">{t('hosts.deleteResult.hostDeleted')}</span>
+            </div>
+          </li>
+          {opts.remove_corrald && (
+            <li className={'delete-result-item ' + (corraldErrText ? 'is-fail' : 'is-ok')}>
+              <div className="delete-result-head">
+                <span className="delete-result-name">{t('corrald.title')}</span>
+                <span className="delete-result-status">
+                  {corraldErrText ? t('hosts.deleteResult.failedStatus') : t('hosts.deleteResult.removedStatus')}
+                </span>
+              </div>
+              {corraldErrText && <p className="delete-result-detail">{corraldErrText}</p>}
+              {c.outcome === 'partial' && <LeftList left={c.left} />}
+              {corraldCmd && (
+                <div className="delete-result-cmd">
+                  <p className="hint">{t('hosts.unreachableRun')}</p>
+                  <CorraldCommandBox cmd={corraldCmd} />
+                </div>
+              )}
+            </li>
+          )}
+          {(opts.stop_vscode || opts.remove_vscode) && (
+            <li className={'delete-result-item ' + (v.status === 'failed' ? 'is-fail' : 'is-ok')}>
+              <div className="delete-result-head">
+                <span className="delete-result-name">VS Code</span>
+                <span className="delete-result-status">
+                  {v.status === 'failed'
+                    ? t('hosts.deleteResult.failedStatus')
+                    : v.status === 'removed'
+                      ? t('hosts.deleteResult.removedStatus')
+                      : t('hosts.deleteResult.stoppedStatus')}
+                </span>
+              </div>
+              {vscodeErrText && <p className="delete-result-detail">{vscodeErrText}</p>}
+              {v.status === 'failed' && (
+                <div className="delete-result-cmd">
+                  <p className="hint">{t('hosts.unreachableRun')}</p>
+                  <CorraldCommandBox cmd={v.cmd} />
+                </div>
+              )}
+            </li>
+          )}
+        </ul>
+        <div className="dialog-actions">
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            {t('common.ok')}
+          </button>
+        </div>
+      </Dialog>
     )
   }
 
+  const activeLine =
+    impact.sessionCount > 0 && impact.forwardCount > 0
+      ? t('hosts.deleteActiveBoth', { sessions: impact.sessionCount, forwards: impact.forwardCount })
+      : impact.sessionCount > 0
+        ? t('hosts.deleteActiveSessions', { sessions: impact.sessionCount })
+        : impact.forwardCount > 0
+          ? t('hosts.deleteActiveForwards', { forwards: impact.forwardCount })
+          : ''
+
+  const sessionImpactLine =
+    impact.plainCount > 0 && impact.muxCount > 0
+      ? t('hosts.deleteImpactBoth')
+      : impact.plainCount > 0
+        ? t('hosts.deleteImpactPlain')
+        : impact.muxCount > 0
+          ? t('hosts.deleteImpactMux')
+          : t('hosts.deleteImpactIdle')
+
   return (
-    <Alert
+    <Dialog
       title={t('hosts.deleteTitle', { name: host.name })}
-      viewKey="delete-host"
-      onClose={onClose}
-      canClose={!busy}
+      icon={<TriangleAlert size={18} />}
+      tone="danger"
+      onClose={() => !busy && onClose()}
+      busy={busy}
       returnFocus={returnFocus}
-      actions={[
-        { label: t('common.cancel'), onClick: onClose, disabled: busy },
-        { label: t('common.delete'), tone: 'danger', onClick: () => void submit(), disabled: busy },
-      ]}
+      className="delete-host-dialog"
     >
-      <p className="alert-body">{t('hosts.deleteBody')}</p>
+      <p className="lead">
+        {t(host.auth === 'password' ? 'hosts.deleteBodyPassword' : 'hosts.deleteBody')}
+      </p>
+      {activeLine && <p className="delete-host-active">{activeLine}</p>}
+      <p className="hint delete-host-note">{sessionImpactLine}</p>
+      <p className="hint delete-host-note">{t('hosts.deleteKeepKeys')}</p>
       {(hasCorrald || codeEnabled) && (
         <div className="alert-checks">
           {hasCorrald && (
@@ -790,8 +858,8 @@ export function DeleteHostAlert({
               <label>
                 <input
                   type="checkbox"
-                  checked={stopVscode}
-                  disabled={busy}
+                  checked={stopVscode || removeVscode}
+                  disabled={busy || removeVscode}
                   onChange={(e) => setStopVscode(e.target.checked)}
                 />
                 <span>{t('hosts.deleteStopVscode')}</span>
@@ -817,6 +885,14 @@ export function DeleteHostAlert({
           {error}
         </p>
       )}
-    </Alert>
+      <div className="dialog-actions">
+        <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          {t('common.cancel')}
+        </button>
+        <button type="button" className="btn btn-danger" onClick={() => void submit()} disabled={busy}>
+          {t('common.delete')}
+        </button>
+      </div>
+    </Dialog>
   )
 }

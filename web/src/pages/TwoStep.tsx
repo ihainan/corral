@@ -419,6 +419,7 @@ export function RequireTwoStepPage() {
     try {
       await api('POST', '/api/logout')
       setMe(null)
+      toast(t('nav.signedOut'))
     } catch (err) {
       setError(errorText(err))
     }

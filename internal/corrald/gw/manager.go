@@ -747,10 +747,27 @@ func (m *Manager) Readme() (content, manifestHash string, err error) {
 		return "", "", ErrUnavailable
 	}
 	text := proto.RenderReadme(proto.ReadmeData{
-		Version: dist.Version,
-		Release: dist.Release,
-		Gateway: m.gatewayID,
+		Version:         dist.Version,
+		Release:         dist.Release,
+		Gateway:         m.gatewayID,
+		EstimatedSizeMB: dist.EstimatedSizeMB(),
 	})
+	return text, dist.ManifestHash, nil
+}
+
+// ReadmeLocalized returns clean single-language Markdown documentation for the
+// web UI detail dialog, using the same binary size estimate as the consent prompt.
+func (m *Manager) ReadmeLocalized(lang string) (content, manifestHash string, err error) {
+	dist := m.Dist()
+	if dist == nil {
+		return "", "", ErrUnavailable
+	}
+	text := proto.RenderReadmeMarkdown(proto.ReadmeData{
+		Version:         dist.Version,
+		Release:         dist.Release,
+		Gateway:         m.gatewayID,
+		EstimatedSizeMB: dist.EstimatedSizeMB(),
+	}, lang)
 	return text, dist.ManifestHash, nil
 }
 

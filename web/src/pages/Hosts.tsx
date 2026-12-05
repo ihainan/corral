@@ -20,7 +20,7 @@ import {
 import { api, authGen, type Host, type SessionInfo, type SharedSession } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
-import { Confirm, LoadError, Menu, MenuLayer, useMedia, type MenuItem } from '../components/ui'
+import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
@@ -42,11 +42,14 @@ import {
   buildCloseSessionConfirmTitle,
   buildHostRowMeta,
   buildSessionRowModel,
+  consumeJustAddedHost,
   filterHostsList,
   filterRunningSessions,
   filterSharedSessions,
   formatHostSubtitle,
+  hostDisambiguationText,
   newSessionChoiceForHost,
+  newSessionLabelKey,
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
@@ -214,6 +217,26 @@ export function HostsPage() {
   }, [])
 
   const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
+  const toast = useToast()
+  const [highlightedHostId, setHighlightedHostId] = useState<number | null>(null)
+  const connectRef = useRef(connect)
+  connectRef.current = connect
+  useEffect(() => {
+    const added = consumeJustAddedHost()
+    if (!added) return
+    setHighlightedHostId(added.id)
+    toast(t('hosts.addedToast', { name: added.name }), false, {
+      label: t('hosts.connect'),
+      run: () => connectRef.current(added),
+    })
+    const timer = window.setTimeout(() => setHighlightedHostId((cur) => (cur === added.id ? null : cur)), 3200)
+    return () => window.clearTimeout(timer)
+  }, [toast])
+  useEffect(() => {
+    if (highlightedHostId === null || !hosts?.some((h) => h.id === highlightedHostId)) return
+    const el = pageEl.current?.querySelector<HTMLElement>(`li[data-host="${highlightedHostId}"]`)
+    el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+  }, [highlightedHostId, hosts])
   const { boot } = useSession()
   const code = useCode()
   const refreshCode = code.refresh
@@ -275,6 +298,8 @@ export function HostsPage() {
       <DeleteHostAlert
         host={h}
         codeEnabled={boot.code}
+        forwardingEnabled={boot.forwarding}
+        sessions={running.filter((x) => x.host_id === h.id)}
         returnFocus={resolveReturnFocus(returnFocus)}
         onDeleted={load}
         onClose={() => setConfirm(null)}
@@ -299,9 +324,10 @@ export function HostsPage() {
   const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
 
   const hostMenuItems = (h: Host, returnFocus?: () => HTMLElement | null): MenuItem[] => {
+    const newChoice = newSessionChoiceForHost(h)
     const items: (MenuItem | null)[] = [
-      { label: t('hosts.connect'), icon: <SquareTerminal size={16} />, onSelect: () => connect(h) },
-      { label: t('hosts.newSession'), icon: <Plus size={16} />, onSelect: () => connect(h, newSessionChoiceForHost(h)) },
+      { label: t('hosts.openMenu'), icon: <SquareTerminal size={16} />, onSelect: () => connect(h) },
+      { label: t(newSessionLabelKey(newChoice)), icon: <Plus size={16} />, onSelect: () => connect(h, newChoice) },
       {
         label: t('common.edit'),
         icon: <Pencil size={16} />,
@@ -544,7 +570,12 @@ export function HostsPage() {
                     relLastConnected: h.last_connected_at ? relTime(h.last_connected_at) : '',
                     tr: (k, p) => t(k as Parameters<typeof t>[0], p),
                   })
-                  const subtitle = formatHostSubtitle(h, hosts, (name) => t('host.via', { name }))
+                  const disambig = hostDisambiguationText(h, hosts, {
+                    relTime,
+                    lastConnectedLabel: (when) => t('hosts.lastConnected', { when }),
+                    neverConnectedLabel: t('hosts.neverConnected'),
+                  })
+                  const subtitle = formatHostSubtitle(h, hosts, (name) => t('host.via', { name }), disambig)
                   return (
                     <HostRow
                       key={h.id}
@@ -552,8 +583,8 @@ export function HostsPage() {
                       subtitle={subtitle}
                       meta={meta}
                       busy={busyHost === h.id}
+                      highlighted={highlightedHostId === h.id}
                       coarse={coarse}
-                      showMoreBtn={showMoreBtn}
                       tierCtx={hostTierCtx(h)}
                       menuItems={(returnFocus) => hostMenuItems(h, returnFocus)}
                       onConnect={() => connect(h)}
@@ -931,8 +962,8 @@ function HostRow(props: {
   subtitle: string
   meta: { text: string; needsAttention: boolean; isCount: boolean }
   busy: boolean
+  highlighted?: boolean
   coarse: boolean
-  showMoreBtn: boolean
   tierCtx: AccessTierContext
   menuItems: (returnFocus?: () => HTMLElement | null) => MenuItem[]
   onConnect: () => void
@@ -945,8 +976,8 @@ function HostRow(props: {
     subtitle,
     meta,
     busy,
+    highlighted,
     coarse,
-    showMoreBtn,
     tierCtx,
     menuItems,
     onConnect,
@@ -1054,7 +1085,7 @@ function HostRow(props: {
   }, [openSheetMenu])
 
   return (
-    <li className="hosts-item" data-host={h.id}>
+    <li className={'hosts-item' + (highlighted ? ' is-just-added' : '')} data-host={h.id}>
       <div
         ref={rowRef}
         className="hosts-row-shell"
@@ -1130,7 +1161,7 @@ function HostRow(props: {
           <button
             type="button"
             ref={moreBtnRef}
-            className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
+            className="icon-btn hosts-row-more"
             aria-label={`${t('common.more')}：${h.name}`}
             aria-haspopup="menu"
             aria-expanded={!!menuState}
@@ -1139,7 +1170,7 @@ function HostRow(props: {
               e.stopPropagation()
               lastTriggerRef.current = e.currentTarget
               const rect = e.currentTarget.getBoundingClientRect()
-              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: coarse }))
             }}
           >
             <MoreHorizontal size={16} />

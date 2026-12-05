@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Lock, ShieldAlert } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, type Host, type HostChoices, type OpenChoice, type SessionInfo } from './api'
 import { hasKey, t } from './i18n'
+import { navigate } from './router'
 import { Dialog, Field, useToast } from './components/ui'
 import { OpenPicker, rememberChoice } from './pages/OpenPicker'
 import { installHintSyncSeq } from './terminal/accessHint'
@@ -114,7 +115,6 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           return 'done'
         }
         if (e.code === 'auth_failed' && h.auth === 'ask') {
-          toast(e.human, true)
           return 'retry-password'
         }
         if (e.code === 'session_name_taken' || e.code === 'invalid_session_name') {
@@ -253,19 +253,41 @@ function PasswordDialog(props: { host: Host; onClose: () => void; onSubmit: (pw:
     setError('')
     const r = await props.onSubmit(pw)
     if (r === 'retry-password') {
-      setError(t('error.auth_failed'))
+      setError(t('connect.passwordFailed', { user: props.host.username }))
       setBusy(false)
       setPw('')
     }
   }
   const target = `${props.host.username}@${props.host.address}`
+  const openHostSettings = () => {
+    props.onClose()
+    navigate(`/hosts/${props.host.id}/edit`)
+  }
   return (
     <Dialog title={t('connect.passwordTitle')} onClose={props.onClose} icon={<Lock size={18} />}>
       <form className="form" onSubmit={submit}>
         <p className="lead">{t('connect.passwordBody', { target })}</p>
         <Field label={t('host.password')} htmlFor="connect-pw" error={error}>
-          <input id="connect-pw" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} required />
+          <input
+            id="connect-pw"
+            className="input"
+            type="password"
+            autoComplete="off"
+            value={pw}
+            onChange={(e) => {
+              setPw(e.target.value)
+              if (error) setError('')
+            }}
+            required
+          />
         </Field>
+        {error && (
+          <div className="connect-pw-help">
+            <button type="button" className="link-btn" onClick={openHostSettings}>
+              {t('access.act.hostSettings')}
+            </button>
+          </div>
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={props.onClose}>{t('common.cancel')}</button>
           <button className="btn btn-primary" disabled={busy || !pw}>{busy ? t('hosts.connecting') : t('connect.submit')}</button>
