@@ -58,3 +58,9 @@ export function keepDock(k: Partial<DockKept>, storage?: Pick<Storage, 'getItem'
     /* (not kept: as it is now, this page) */
   }
 }
+
+// Closing the conversation side dock unmounts FilesBrowser and aborts active or
+// queued uploads, so confirm before closing whenever any upload is still running.
+export function shouldConfirmDockClose(runningUploads: number): boolean {
+  return runningUploads > 0
+}

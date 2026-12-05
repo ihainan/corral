@@ -16,9 +16,9 @@ import { FilesBrowser } from './FilesDialog'
 import { TextPreview } from './textPreview'
 import { CardBody, type CardActs, type CardData } from './sessionCard'
 import type { LineSpan } from './paths'
-import { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, type DockTab } from './dockState'
+import { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, shouldConfirmDockClose, type DockTab } from './dockState'
 
-export { DOCK_W, dockKept, keepDock, type DockTab }
+export { DOCK_W, dockKept, keepDock, shouldConfirmDockClose, type DockTab }
 
 const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.files' } as const
 
@@ -72,6 +72,7 @@ export function Dock({
   width,
   onWidth,
   onClose,
+  onUploadingChange,
   active,
 }: {
   of: string // (the conversation: "<session> <pane>")
@@ -91,6 +92,7 @@ export function Dock({
   width: number
   onWidth: (w: number) => void
   onClose: () => void
+  onUploadingChange?: (count: number) => void
   active: boolean
 }) {
   usePrefs()
@@ -102,6 +104,9 @@ export function Dock({
   useEffect(() => {
     if (tab === 'files') setFilesShown(true)
   }, [tab])
+  const uploadingChangeRef = useRef(onUploadingChange)
+  uploadingChangeRef.current = onUploadingChange
+  useEffect(() => () => uploadingChangeRef.current?.(0), [])
   // When an overlay right dock closes (or returns beside the thread), nudge iOS
   // theme-color so Safari re-samples the status bar cleanly.
   const isOver = over || expanded > 0
@@ -198,7 +203,7 @@ export function Dock({
       {/* (Files kept once shown — its folder, an upload going — while another tab is: hidden, not gone.) */}
       {filesShown && (
         <div className="convo-tray-body" role="tabpanel" id={uid + 'panel-files'} aria-labelledby={uid + 'tab-files'} hidden={tab !== 'files'}>
-          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} pane={pane} ask={ask} onInsert={onInsert} active={active && tab === 'files'} />
+          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} pane={pane} ask={ask} onInsert={onInsert} onUploadingChange={onUploadingChange} active={active && tab === 'files'} />
         </div>
       )}
       <div className="convo-tray-body" role="tabpanel" id={tab === 'files' ? undefined : uid + 'panel-' + tab} aria-labelledby={tab === 'files' ? undefined : uid + 'tab-' + tab} hidden={tab === 'files'}>
@@ -254,7 +259,25 @@ function DockChanges({ of, sid, pane, start, acts }: { of: string; sid: string; 
 // (ask) is taken once, and gone to in the same browser — an upload going is
 // not dropped for it. Kept per agent: the conversation's pane, and its agent
 // there (another, /resume, starts anew — review, 11-15).
-function DockFiles({ of, mem, sid, pane, ask, onInsert, active }: { of: string; mem: string; sid: string; pane: string; ask?: FilesAsk; onInsert: (path: string) => void; active: boolean }) {
+function DockFiles({
+  of,
+  mem,
+  sid,
+  pane,
+  ask,
+  onInsert,
+  onUploadingChange,
+  active,
+}: {
+  of: string
+  mem: string
+  sid: string
+  pane: string
+  ask?: FilesAsk
+  onInsert: (path: string) => void
+  onUploadingChange?: (count: number) => void
+  active: boolean
+}) {
   const root = useRef<HTMLDivElement>(null)
   const kept = filesKept.get(mem) ?? {}
   const fresh = !!ask && askTaken.get(of) !== ask.n
@@ -306,6 +329,7 @@ function DockFiles({ of, mem, sid, pane, ask, onInsert, active }: { of: string; 
           onPath={(p) => filesKept.set(mem, { ...(filesKept.get(mem) ?? {}), dir: p })}
           onInsert={onInsert}
           onFile={(p) => setView((v) => ({ ...v, file: { path: p } }))}
+          onUploadingChange={onUploadingChange}
         />
       </div>
       {view.file && (

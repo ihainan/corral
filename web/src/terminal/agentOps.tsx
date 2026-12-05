@@ -329,11 +329,13 @@ const REWIND_ERR_KEYS: Record<string, I18nKey> = {
 
 export function RewindDialog({
   target,
+  hasDraft,
   onDone,
   onRefresh,
   onClose,
 }: {
   target: RewindTarget
+  hasDraft?: boolean
   onDone: (text: string, warning?: string, restoredFiles?: number) => void
   onRefresh: () => void
   onClose: () => void
@@ -427,6 +429,7 @@ export function RewindDialog({
           </div>
         )}
         <p className="lead">{t(state.bodyKey)}</p>
+        {hasDraft && <p className="hint">{t('rewind.draftReplaceNote')}</p>}
         {state.mode === 'code' && fileSummary.total > 0 && (
           <div className="rewind-files">
             <div className="rewind-files-label">{t('rewind.filesLabel', { n: fileSummary.total })}</div>

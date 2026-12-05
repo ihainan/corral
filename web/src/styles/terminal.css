@@ -4043,13 +4043,17 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .new-agent-kinds button:focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
 }
 .convo-model-err-banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
   margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--term-danger);
   border-radius: var(--r); background: color-mix(in srgb, var(--term-danger) 10%, var(--term-bg));
   color: var(--term-fg); font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
-.convo-model-err-banner > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.convo-model-err-banner > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 180px; }
 .convo-model-err-banner > span svg { flex: none; color: var(--term-danger); }
+.convo-err-banner-acts { display: inline-flex; align-items: center; gap: 12px; flex: none; }
+@media (pointer: coarse) {
+  .convo-err-banner-acts .link-btn { min-height: 44px; display: inline-flex; align-items: center; }
+}
 .new-agent-more { display: flex; flex-direction: column; gap: 10px; }
 .new-agent-more-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .new-agent-more-toggle {
@@ -4337,7 +4341,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-draft-card-act.btn-ghost { border: 1px solid var(--term-line); color: var(--term-fg); }
 .convo-draft-card-stat { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
 .convo-draft-card-stat.is-bad { color: var(--term-warn-text); }
-@media (pointer: coarse) { .convo-draft-card-act { min-height: 40px; padding: 8px 14px; } }
+@media (pointer: coarse) { .convo-draft-card-act { min-height: 44px; padding: 8px 14px; } }
 /* Single-row touch key bar flush with the terminal bottom, themed to the terminal surface. */
 .convo-panelwin-keys {
   flex: none;
