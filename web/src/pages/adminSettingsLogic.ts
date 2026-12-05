@@ -227,6 +227,19 @@ export function syncCustomExpandedOnReset(
   return next
 }
 
+export function syncCustomExpandedOnDefault(
+  prev: Record<string, boolean>,
+  item: AdminSettingItem,
+): Record<string, boolean> {
+  const next = { ...prev }
+  if (getSettingPresets(item.key) && matchesSettingPreset(item, draftValueFromDefault(item)) === null) {
+    next[item.key] = true
+  } else {
+    delete next[item.key]
+  }
+  return next
+}
+
 /**
  * Computes chip active state and custom input visibility for a preset-backed
  * setting. While the custom input is open, typing a value that happens to equal
@@ -290,6 +303,13 @@ export function draftValueFromItem(item: AdminSettingItem): SettingDraftValue {
   if (item.type === 'duration') return decomposeDuration(Number(item.value) || 0)
   if (item.type === 'secret') return ''
   return String(item.value ?? '')
+}
+
+export function draftValueFromDefault(item: AdminSettingItem): SettingDraftValue {
+  if (item.type === 'bool') return Boolean(item.default_value)
+  if (item.type === 'duration') return decomposeDuration(Number(item.default_value) || 0)
+  if (item.type === 'secret') return ''
+  return String(item.default_value ?? '')
 }
 
 export function draftFromSettings(items: AdminSettingItem[]): SettingDraftMap {
@@ -446,6 +466,17 @@ export function settingLockText(item: AdminSettingItem): string {
   return t('admin.sysSettings.lockedGeneric')
 }
 
+export function settingLockTooltip(item: AdminSettingItem): string {
+  if (!item.locked) return ''
+  if (item.lock_reason === 'env' && item.env) {
+    return t('admin.sysSettings.lockedByEnv', { env: item.env })
+  }
+  if (item.lock_reason === 'restart_required') {
+    return t('admin.sysSettings.lockedRestart')
+  }
+  return settingLockText(item)
+}
+
 export function settingInfoDetails(item: AdminSettingItem): string[] {
   const lines: string[] = []
   const range = formatSettingRange(item)
@@ -454,6 +485,8 @@ export function settingInfoDetails(item: AdminSettingItem): string[] {
     lines.push(t('admin.sysSettings.envVarInfo', { env: item.env }))
   } else if (item.locked && item.lock_reason === 'restart_required') {
     lines.push(t('admin.sysSettings.lockedRestart'))
+  } else if (!item.locked && isDifferentFromDefault(item)) {
+    lines.push(t('admin.sysSettings.defaultInfo', { value: formatSettingValue(item, item.default_value) }))
   }
   return lines
 }
@@ -649,16 +682,24 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
 export function collectSettingsChanges(
   items: AdminSettingItem[],
   draft: SettingDraftMap,
+  pendingResets?: ReadonlySet<string>,
 ): {
   values: Record<string, boolean | number | string>
   errors: Record<string, string>
   dirtyKeys: string[]
+  resetKeys: string[]
 } {
   const values: Record<string, boolean | number | string> = {}
   const errors: Record<string, string> = {}
   const dirtyKeys: string[] = []
+  const resetKeys: string[] = []
   for (const item of items) {
     if (item.locked) continue
+    if (pendingResets?.has(item.key) && item.source === 'db') {
+      resetKeys.push(item.key)
+      dirtyKeys.push(item.key)
+      continue
+    }
     const res = validateSettingDraft(item, draft[item.key])
     if (!res.ok) {
       errors[item.key] = res.error
@@ -677,7 +718,7 @@ export function collectSettingsChanges(
       dirtyKeys.push(item.key)
     }
   }
-  return { values, errors, dirtyKeys }
+  return { values, errors, dirtyKeys, resetKeys }
 }
 
 // collectPageSettingsChanges collects dirty changes for inline page settings
@@ -686,10 +727,12 @@ export function collectSettingsChanges(
 export function collectPageSettingsChanges(
   items: AdminSettingItem[],
   draft: SettingDraftMap,
+  pendingResets?: ReadonlySet<string>,
 ): {
   values: Record<string, boolean | number | string>
   errors: Record<string, string>
   dirtyKeys: string[]
+  resetKeys: string[]
 } {
   return collectSettingsChanges(
     items.filter(
@@ -699,7 +742,44 @@ export function collectPageSettingsChanges(
         !isSpeechConnectionKey(x.key),
     ),
     draft,
+    pendingResets,
   )
+}
+
+export interface PendingSettingChangeSummary {
+  key: string
+  label: string
+  summary: string
+  isReset: boolean
+}
+
+export function describePendingSettingChange(
+  item: AdminSettingItem,
+  draftVal: SettingDraftValue | undefined,
+  resetPending: boolean,
+): PendingSettingChangeSummary {
+  const label = settingLabel(item.key)
+  if (resetPending) {
+    return {
+      key: item.key,
+      label,
+      summary: t('admin.sysSettings.changeResetTo', { value: formatSettingValue(item, item.default_value) }),
+      isReset: true,
+    }
+  }
+  const res = validateSettingDraft(item, draftVal)
+  if (!res.ok) {
+    return { key: item.key, label, summary: res.error, isReset: false }
+  }
+  return {
+    key: item.key,
+    label,
+    summary: t('admin.sysSettings.changeArrow', {
+      old: formatSettingValue(item, item.value),
+      next: formatSettingValue(item, res.value),
+    }),
+    isReset: false,
+  }
 }
 
 export interface AuxThoughtDefaultsDraft {
@@ -732,9 +812,11 @@ export function applyResetToAuxDefaultsDraft(
 export function buildAuxThoughtDefaultsSavePayload(
   items: AdminSettingItem[],
   val: AuxThoughtDefaultsDraft,
+  pendingResets?: ReadonlySet<string>,
 ): {
   values: Record<string, boolean | number | string>
   errors: Record<string, string>
+  resetKeys: string[]
 } {
   const targetItems = items.filter((x) => isAuxThoughtDefaultKey(x.key))
   const subDraft: SettingDraftMap = {
@@ -742,8 +824,8 @@ export function buildAuxThoughtDefaultsSavePayload(
     aux_llm_thought_default_mode: val.mode,
     aux_llm_thought_default_lang: val.lang,
   }
-  const { values, errors } = collectSettingsChanges(targetItems, subDraft)
-  return { values, errors }
+  const { values, errors, resetKeys } = collectSettingsChanges(targetItems, subDraft, pendingResets)
+  return { values, errors, resetKeys }
 }
 
 export function formatAuxThoughtDefaultsSummary(items: AdminSettingItem[]): string {

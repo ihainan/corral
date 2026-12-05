@@ -128,8 +128,8 @@ const pageText = await import(pageTextUrl)
     assert.ok(i18n.hasKey(k), `missing en key ${k}`)
   }
   assert.equal(i18n.hasKey('admin.security.envReadonly'), false, 'outdated admin.security.envReadonly key must be removed (en)')
-  assert.equal(pageText.auditAction('admin.user.delete'), 'Delete user')
-  assert.equal(pageText.auditAction('admin.security_policy'), 'Update security policy')
+  assert.equal(pageText.auditAction('admin.user.delete'), 'Deleted user')
+  assert.equal(pageText.auditAction('admin.security_policy'), 'Updated security policy')
 }
 
 // 5. Responsive CSS & touch target checks across phone (390), tablet (820/1180), desktop (1440).

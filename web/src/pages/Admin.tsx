@@ -7,7 +7,7 @@ import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
-import { auditAction, auditDetail, auditExportFilename, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, INVITES_PAGE_SIZE, sessionHosts, sessionModeKey, shortDateTime, sliceInvites, whenText } from './pageText'
+import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
@@ -21,19 +21,51 @@ export { AdminUserDetailPage, AdminSystemSettingsPage }
 type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
 const USER_SEARCH_FROM = 8 // (users: more than this, and the search shows)
+type AdminUsersTab = 'users' | 'sessions' | 'invites'
+
+const DISMISS_CORRALD_NOTICE_KEY = 'corral.admin.dismissCorraldNotice'
+const DISMISS_SECURITY_NOTICE_KEY = 'corral.admin.dismissSecurityNotice'
+
+function readNoticeDismissed(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeNoticeDismissed(key: string): void {
+  try {
+    localStorage.setItem(key, '1')
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function initialAdminUsersTab(): AdminUsersTab {
+  try {
+    const raw = new URLSearchParams(location.search).get('tab')
+    if (raw === 'sessions' || raw === 'invites' || raw === 'users') return raw
+  } catch {
+    // ignore
+  }
+  return 'users'
+}
 
 function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
   const [policy, setPolicy] = useState<CorraldAdminPolicy | null>(null)
+  const [dismissed, setDismissed] = useState(() => readNoticeDismissed(DISMISS_CORRALD_NOTICE_KEY))
 
   useEffect(() => {
+    if (dismissed) return
     const ctl = new AbortController()
     getAdminCorraldPolicy(ctl.signal)
       .then((p) => setPolicy(p))
       .catch(() => {})
     return () => ctl.abort()
-  }, [])
+  }, [dismissed])
 
-  if (!policy) return null
+  if (dismissed || !policy) return null
 
   const stateText = policy.allowed
     ? t('admin.sysSettings.status.corraldEnabled')
@@ -50,33 +82,65 @@ function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
             <h2 id="admin-corrald-policy-title">{t('admin.corrald.title')}</h2>
             <span className="admin-sys-badge">{stateText}</span>
             {policy.locked_by_env && (
-              <span className="admin-sys-badge is-env">{t('admin.sysSettings.source.env')}</span>
+              <span className="admin-sys-badge is-locked" title={t('admin.sysSettings.lockedByEnvShort')}>
+                {t('admin.sysSettings.lockedBadge')}
+              </span>
             )}
           </div>
           <p className="admin-policy-sub">
             {policy.locked_by_env ? t('admin.corrald.envLocked') : t('admin.corrald.readonlyHint')}
           </p>
         </div>
-        <AppLink className="btn admin-policy-jump" href="/admin/settings#features">
-          <span>{t('admin.corrald.openSettings')}</span>
-          <ChevronRight size={15} aria-hidden="true" />
-        </AppLink>
+        <div className="admin-policy-actions">
+          <AppLink className="btn admin-policy-jump" href="/admin/settings#features">
+            <span>{t('admin.corrald.openSettings')}</span>
+            <ChevronRight size={15} aria-hidden="true" />
+          </AppLink>
+          <button
+            type="button"
+            className="icon-btn admin-notice-close"
+            aria-label={t('admin.notice.dismiss')}
+            title={t('admin.notice.dismiss')}
+            onClick={() => {
+              writeNoticeDismissed(DISMISS_CORRALD_NOTICE_KEY)
+              setDismissed(true)
+            }}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </section>
   )
 }
 
 function SecurityPolicyMovedLink({ desk }: { desk?: boolean }) {
+  const [dismissed, setDismissed] = useState(() => readNoticeDismissed(DISMISS_SECURITY_NOTICE_KEY))
+  if (dismissed) return null
   return (
     <section
       className={desk ? 'admin-desk-section admin-policy-moved-sec' : 'section admin-section admin-policy-moved-sec'}
       aria-label={t('admin.security.title')}
     >
-      <AppLink className="admin-policy-moved-link" href="/admin/settings#security">
-        <Shield size={16} aria-hidden="true" />
-        <span className="admin-policy-moved-text">{t('admin.security.movedNotice')}</span>
-        <ChevronRight size={15} className="chev" aria-hidden="true" />
-      </AppLink>
+      <div className="admin-policy-moved-row">
+        <AppLink className="admin-policy-moved-link" href="/admin/settings#security">
+          <Shield size={16} aria-hidden="true" />
+          <span className="admin-policy-moved-text">{t('admin.security.movedNotice')}</span>
+          <ChevronRight size={15} className="chev" aria-hidden="true" />
+        </AppLink>
+        <button
+          type="button"
+          className="icon-btn admin-notice-close"
+          aria-label={t('admin.notice.dismiss')}
+          title={t('admin.notice.dismiss')}
+          onClick={() => {
+            writeNoticeDismissed(DISMISS_SECURITY_NOTICE_KEY)
+            setDismissed(true)
+          }}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
     </section>
   )
 }
@@ -157,12 +221,19 @@ export function AdminUsersPage() {
   // the count it leaves) when a change takes the row out of it.
   const [q, setQ] = useState('')
   const [only, setOnly] = useState<UserFilter>('all')
+  const [activeTab, setActiveTab] = useState<AdminUsersTab>(initialAdminUsersTab)
+  const [usersVisible, setUsersVisible] = useState(USERS_PAGE_SIZE)
+  useEffect(() => {
+    setUsersVisible(USERS_PAGE_SIZE)
+  }, [q, only])
   const needle = q.trim().toLowerCase()
   const shownUsers = (users ?? []).filter(
     (u) =>
       (!needle || u.username.toLowerCase().includes(needle) || u.display_name.toLowerCase().includes(needle)) &&
       (only === 'all' || (only === 'admin' ? u.role === 'admin' : only === 'disabled' ? u.disabled : !u.totp)),
   )
+  const pagedUsers = sliceUsers(shownUsers, usersVisible)
+  const visibleUsers = pagedUsers.items
   const filtering = needle !== '' || only !== 'all'
   const findable = (users?.length ?? 0) > USER_SEARCH_FROM || filtering
 
@@ -336,16 +407,13 @@ export function AdminUsersPage() {
   ]
   const create = () => setDialog(<CreateUserDialog onClose={() => setDialog(null)} onCreated={load} />)
   const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} onCreated={() => void loadInvites()} />)
-  const confirmEndSession = (s: AdminSession) =>
+  const confirmEndSession = (s: AdminSession) => {
+    const copy = adminEndSessionCopy(s)
     setDialog(
       <Confirm
-        title={t('admin.sessions.endConfirmTitle')}
-        body={t('admin.sessions.endConfirmBody', {
-          user: s.user_display_name || s.username,
-          host: s.host_name,
-          mode: t(sessionModeKey(s.persistence)),
-        })}
-        confirm={t('admin.sessions.end')}
+        title={copy.title}
+        body={copy.body}
+        confirm={copy.confirmLabel}
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
@@ -356,6 +424,7 @@ export function AdminUsersPage() {
         }}
       />,
     )
+  }
   const confirmRevokeInvite = (inv: AdminInvite) =>
     setDialog(
       <Confirm
@@ -373,7 +442,7 @@ export function AdminUsersPage() {
     )
 
   // A desktop's (UI 12): the search, the filter, creating and inviting in the toolbar; the users a table — user name,
-  // display name, role, open sessions, created, how they sign in —; a row chosen by a click or ↑↓, its menu at its ⋯
+  // display name, role, status, sign-in method, open sessions, active, created —; a row chosen by a click or ↑↓, its menu at its ⋯
   // or by a right click.
   const desk = useDeskPages()
   const [sel, setSel] = useState<number | null>(null)
@@ -382,26 +451,59 @@ export function AdminUsersPage() {
   // the row now in its place chosen, the keys on it. Review of UI 12.)
   const selAt = useRef(-1)
   useEffect(() => {
-    if (!desk || sel === null) return
-    const i = shownUsers.findIndex((u) => u.id === sel)
+    if (!desk || sel === null || activeTab !== 'users') return
+    const i = visibleUsers.findIndex((u) => u.id === sel)
     if (i >= 0) return void (selAt.current = i)
     if (document.activeElement && document.activeElement !== document.body) return
-    const u = shownUsers[Math.min(selAt.current, shownUsers.length - 1)]
+    const u = visibleUsers[Math.min(selAt.current, visibleUsers.length - 1)]
     if (!u) return
     setSel(u.id)
     pageEl.current?.querySelector<HTMLElement>(`tr[data-user="${u.id}"]`)?.focus()
   })
+
+  const tabItems: { id: AdminUsersTab; label: string; count: number | null }[] = [
+    { id: 'users', label: t('admin.tabs.users'), count: users ? users.length : null },
+    { id: 'sessions', label: t('admin.tabs.sessions'), count: sessions ? sessions.length : null },
+    { id: 'invites', label: t('admin.tabs.invites'), count: unusedInviteCount },
+  ]
+
+  const renderTabs = (isDesk: boolean) => (
+    <div
+      className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'}
+      role="tablist"
+      aria-label={t('admin.tabs.label')}
+    >
+      {tabItems.map((tab) => {
+        const active = activeTab === tab.id
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            id={`admin-tab-${tab.id}`}
+            aria-selected={active}
+            aria-controls={`admin-panel-${tab.id}`}
+            className={'admin-users-tab' + (active ? ' is-active' : '')}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            <span>{tab.label}</span>
+            {tab.count !== null && <span className="admin-users-tab-n tnum">{tab.count}</span>}
+          </button>
+        )
+      })}
+    </div>
+  )
+
   if (desk) {
-    const at = shownUsers.findIndex((u) => u.id === sel)
+    const at = visibleUsers.findIndex((u) => u.id === sel)
     const go = (i: number) => {
-      const u = shownUsers[Math.max(0, Math.min(shownUsers.length - 1, i))]
+      const u = visibleUsers[Math.max(0, Math.min(visibleUsers.length - 1, i))]
       if (!u) return
       setSel(u.id)
       pageEl.current?.querySelector<HTMLElement>(`tr[data-user="${u.id}"]`)?.focus()
     }
-    const cols = ['user', 'role', 'sessions', 'active', 'created', 'state'] as const
-    const chosen = at >= 0 ? shownUsers[at] : null
-    const waysOf = (u: AdminUser) => [u.totp ? t('admin.state.twoStep') : '', u.sso?.length ? (u.has_password ? 'SSO' : t('admin.state.ssoOnly')) : ''].filter(Boolean)
+    const cols = ['user', 'role', 'state', 'signIn', 'sessions', 'active', 'created'] as const
+    const chosen = activeTab === 'users' && at >= 0 ? visibleUsers[at] : null
     const closeAside = () => {
       if (chosen) pageEl.current?.querySelector<HTMLElement>(`tr[data-user="${chosen.id}"]`)?.focus()
       setSel(null)
@@ -410,9 +512,11 @@ export function AdminUsersPage() {
       <main className="page page-desk" ref={pageEl}>
         <div className="desk-bar">
           <h1>{t('admin.users')}</h1>
-          {users && <span className="desk-n">{filtering ? t('admin.shownOfShort', { n: shownUsers.length, all: users.length }) : users.length}</span>}
+          {activeTab === 'users' && users && (
+            <span className="desk-n">{filtering ? t('admin.shownOfShort', { n: shownUsers.length, all: users.length }) : users.length}</span>
+          )}
           <div className="spacer" />
-          {users && users.length > 0 && (
+          {activeTab === 'users' && users && users.length > 0 && (
             <>
               <label className="page-search desk-search">
                 <Search size={15} aria-hidden="true" />
@@ -434,133 +538,166 @@ export function AdminUsersPage() {
             {t('admin.invite')}
           </button>
         </div>
-        <div className="desk-body">
-          <CorraldPolicyStatus compact />
-          {failed && <LoadError onRetry={load} />}
-          {users === null && !failed && <p className="loading">{t('common.loading')}</p>}
-          {users && users.length > 0 && shownUsers.length === 0 && (
-            <p className="page-none">
-              {t('admin.noMatch')}{' '}
-              <button type="button" className="link-btn" onClick={() => (setQ(''), setOnly('all'))}>{t('common.clearSearch')}</button>
-            </p>
-          )}
-        </div>
-        {shownUsers.length > 0 && (
-          <div className="desk-split">
-          <div className="desk-split-main">
-          <table className="desk-table desk-users" aria-label={t('admin.users')}>
-            <thead>
-              <tr>
-                {cols.map((c) => <th key={c} className={'desk-col-' + c}>{t(`admin.col.${c}` as const)}</th>)}
-                <th className="desk-col-menu"><span className="sr-only">{t('common.more')}</span></th>
-              </tr>
-            </thead>
-            <tbody
-              onKeyDown={(e) => {
-                if (!deskRowKey(e)) return
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  // (None chosen — Escape, the aside closed — the row in focus still the place to move from, as the audit list. Review b6-3.)
-                  const from = at >= 0 ? at : shownUsers.findIndex((u) => String(u.id) === (e.target as HTMLElement).closest('tr')?.dataset.user)
-                  go(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
-                } else if (e.key === 'Home' || e.key === 'End') {
-                  e.preventDefault()
-                  go(e.key === 'Home' ? 0 : shownUsers.length - 1)
-                } else if (e.key === 'Escape' && deskRowKey(e) === 'row' && sel !== null) {
-                  e.preventDefault()
-                  setSel(null)
-                }
-              }}
-            >
-              {shownUsers.map((u, i) => {
-                const on = u.id === sel
-                const ways = waysOf(u)
-                const named = !!u.display_name && u.display_name !== u.username
-                return (
-                  <tr
-                    key={u.id}
-                    data-user={u.id}
-                    className={on ? 'is-sel' : undefined}
-                    aria-selected={on}
-                    tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
-                    onClick={() => setSel(u.id)}
-                    onFocus={() => setSel(u.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      setSel(u.id)
-                      e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')?.click()
-                    }}
-                  >
-                    {/* (Who, at a glance: their picture, the name they go by, then the one they sign in with — doc UI item 25.) */}
-                    <td className="desk-col-user">
-                      <span className="desk-name">
-                        <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar" />
-                        <span className="desk-ellipsis">
-                          {named && <span className="desk-user-name">{u.display_name}</span>}
-                          <span className={'desk-mono' + (named ? ' desk-user-login' : '')}>{u.username}</span>
-                        </span>
-                        {u.id === me?.id && <span className="you">{t('admin.you')}</span>}
-                      </span>
-                    </td>
-                    <td className={u.role === 'admin' ? undefined : 'desk-dim'}>{u.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</td>
-                    <td className="tnum desk-dim">{u.open_sessions || ''}</td>
-                    <td className="desk-dim" title={u.last_seen_at ? new Date(u.last_seen_at * 1000).toLocaleString() : undefined}>{u.last_seen_at ? whenText(u.last_seen_at) : '—'}</td>
-                    <td className="desk-dim" title={new Date(u.created_at * 1000).toLocaleString()}>{whenText(u.created_at)}</td>
-                    <td>
-                      <span className="desk-ellipsis" title={u.sso?.map((x) => x.username_hint || x.email || x.subject).join(', ') || undefined}>
-                        {u.disabled ? <span className="state-danger">{t('admin.disabled')}</span> : <span className="desk-dim">{ways.join(' · ') || t('admin.state.password')}</span>}
-                      </span>
-                    </td>
-                    <td className="desk-col-menu">
-                      <Menu
-                        label={u.display_name || u.username}
-                        button={(open, toggle) => (
-                          <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
-                            <MoreHorizontal size={16} />
-                          </button>
-                        )}
-                        items={() => userMenu(u)}
-                      />
-                    </td>
+        {renderTabs(true)}
+        {activeTab === 'users' && (
+          <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
+            <div className="desk-body">
+              <CorraldPolicyStatus compact />
+              {failed && <LoadError onRetry={load} />}
+              {users === null && !failed && <p className="loading">{t('common.loading')}</p>}
+              {users && users.length > 0 && shownUsers.length === 0 && (
+                <p className="page-none">
+                  {t('admin.noMatch')}{' '}
+                  <button type="button" className="link-btn" onClick={() => (setQ(''), setOnly('all'))}>{t('common.clearSearch')}</button>
+                </p>
+              )}
+            </div>
+            {visibleUsers.length > 0 && (
+              <div className="desk-split">
+              <div className="desk-split-main">
+              <table className="desk-table desk-users" aria-label={t('admin.users')}>
+                <thead>
+                  <tr>
+                    {cols.map((c) => <th key={c} className={'desk-col-' + c}>{t(`admin.col.${c}` as const)}</th>)}
+                    <th className="desk-col-menu"><span className="sr-only">{t('common.more')}</span></th>
                   </tr>
-                )
-              })}
-            </tbody>
-          </table>
-          </div>
-          {chosen && (
-            <UserDetailAside
-              user={chosen}
-              onClose={closeAside}
-              onEndSession={confirmEndSession}
-              canDelete={chosen.disabled && chosen.id !== me?.id}
-              onDelete={(d) => openDeleteUser(chosen, d)}
-              refreshKey={detailRefreshKey}
-            />
-          )}
+                </thead>
+                <tbody
+                  onKeyDown={(e) => {
+                    if (!deskRowKey(e)) return
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      // (None chosen — Escape, the aside closed — the row in focus still the place to move from, as the audit list. Review b6-3.)
+                      const from = at >= 0 ? at : visibleUsers.findIndex((u) => String(u.id) === (e.target as HTMLElement).closest('tr')?.dataset.user)
+                      go(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
+                    } else if (e.key === 'Home' || e.key === 'End') {
+                      e.preventDefault()
+                      go(e.key === 'Home' ? 0 : visibleUsers.length - 1)
+                    } else if (e.key === 'Escape' && deskRowKey(e) === 'row' && sel !== null) {
+                      e.preventDefault()
+                      setSel(null)
+                    }
+                  }}
+                >
+                  {visibleUsers.map((u, i) => {
+                    const on = u.id === sel
+                    const named = !!u.display_name && u.display_name !== u.username
+                    const signInText = userSignInSummary(u)
+                    return (
+                      <tr
+                        key={u.id}
+                        data-user={u.id}
+                        className={on ? 'is-sel' : undefined}
+                        aria-selected={on}
+                        tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
+                        onClick={() => setSel(u.id)}
+                        onFocus={() => setSel(u.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          setSel(u.id)
+                          e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')?.click()
+                        }}
+                      >
+                        {/* (Who, at a glance: their picture, the name they go by, then the one they sign in with — doc UI item 25.) */}
+                        <td className="desk-col-user">
+                          <span className="desk-name">
+                            <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar" />
+                            <span className="desk-ellipsis">
+                              {named && <span className="desk-user-name">{u.display_name}</span>}
+                              <span className={'desk-mono' + (named ? ' desk-user-login' : '')}>{u.username}</span>
+                            </span>
+                            {u.id === me?.id && <span className="you">{t('admin.you')}</span>}
+                          </span>
+                        </td>
+                        <td className={u.role === 'admin' ? undefined : 'desk-dim'}>{u.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</td>
+                        <td>
+                          {u.disabled ? (
+                            <span className="state-danger">{t('admin.detail.statusDisabled')}</span>
+                          ) : (
+                            <span className="desk-dim">{t('admin.detail.statusEnabled')}</span>
+                          )}
+                        </td>
+                        <td>
+                          <span className="desk-ellipsis desk-dim" title={u.sso?.map((x) => x.username_hint || x.email || x.subject).join(', ') || signInText}>
+                            {signInText}
+                          </span>
+                        </td>
+                        <td className="tnum desk-dim">{u.open_sessions > 0 ? u.open_sessions : '—'}</td>
+                        <td className="desk-dim" title={u.last_seen_at ? new Date(u.last_seen_at * 1000).toLocaleString() : undefined}>{u.last_seen_at ? whenText(u.last_seen_at) : '—'}</td>
+                        <td className="desk-dim" title={new Date(u.created_at * 1000).toLocaleString()}>{whenText(u.created_at)}</td>
+                        <td className="desk-col-menu">
+                          <Menu
+                            label={u.display_name || u.username}
+                            button={(open, toggle) => (
+                              <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
+                                <MoreHorizontal size={16} />
+                              </button>
+                            )}
+                            items={() => userMenu(u)}
+                          />
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+              {pagedUsers.hasMore && (
+                <div className="desk-more admin-users-more">
+                  <span className="hint tnum">{t('admin.users.showingOf', { shown: visibleUsers.length, total: pagedUsers.total })}</span>
+                  <div className="admin-users-more-acts">
+                    <button type="button" className="btn desk-btn" onClick={() => setUsersVisible((n) => n + USERS_PAGE_SIZE)}>
+                      {t('admin.users.showMore')}
+                    </button>
+                    <button type="button" className="btn desk-btn" onClick={() => setUsersVisible(pagedUsers.total)}>
+                      {t('admin.users.showAll')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              </div>
+              {chosen && (
+                <UserDetailAside
+                  user={chosen}
+                  onClose={closeAside}
+                  onEndSession={confirmEndSession}
+                  canDelete={chosen.disabled && chosen.id !== me?.id}
+                  onDelete={(d) => openDeleteUser(chosen, d)}
+                  refreshKey={detailRefreshKey}
+                />
+              )}
+              </div>
+            )}
+            <SecurityPolicyMovedLink desk />
           </div>
         )}
-        <OnlineSessionsPanel
-          desk
-          sessions={sessions}
-          failed={sessionsFailed}
-          onRetry={loadSessions}
-          onEnd={confirmEndSession}
-        />
-        <InvitesPanel
-          desk
-          invites={invites}
-          unusedCount={unusedInviteCount}
-          showAll={invitesShowAll}
-          visibleCount={invitesVisible}
-          failed={invitesFailed}
-          onRetry={() => void loadInvites()}
-          onToggleShowAll={toggleInvitesShowAll}
-          onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
-          onCreate={invite}
-          onRevoke={confirmRevokeInvite}
-        />
-        <SecurityPolicyMovedLink desk />
+        {activeTab === 'sessions' && (
+          <div id="admin-panel-sessions" role="tabpanel" aria-labelledby="admin-tab-sessions">
+            <OnlineSessionsPanel
+              desk
+              sessions={sessions}
+              failed={sessionsFailed}
+              onRetry={loadSessions}
+              onEnd={confirmEndSession}
+            />
+          </div>
+        )}
+        {activeTab === 'invites' && (
+          <div id="admin-panel-invites" role="tabpanel" aria-labelledby="admin-tab-invites">
+            <InvitesPanel
+              desk
+              invites={invites}
+              unusedCount={unusedInviteCount}
+              showAll={invitesShowAll}
+              visibleCount={invitesVisible}
+              failed={invitesFailed}
+              onRetry={() => void loadInvites()}
+              onToggleShowAll={toggleInvitesShowAll}
+              onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
+              onCreate={invite}
+              onRevoke={confirmRevokeInvite}
+            />
+          </div>
+        )}
         {dialog}
       </main>
     )
@@ -580,97 +717,123 @@ export function AdminUsersPage() {
           {t('admin.invite')}
         </button>
       </div>
-      <CorraldPolicyStatus />
-      {failed && <LoadError onRetry={load} />}
-      {users === null ? (
-        !failed && <p className="loading">{t('common.loading')}</p>
-      ) : (
-        <>
-        {findable && (
-          <div className="page-tools">
-            <label className="page-search">
-              <Search size={16} aria-hidden="true" />
-              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('admin.searchUsers')} aria-label={t('admin.searchUsers')} />
-            </label>
-            <div className="seg page-order" role="group" aria-label={t('admin.filterUsers')}>
-              {USER_FILTERS.map((f) => (
-                <button key={f} type="button" aria-pressed={only === f} onClick={() => setOnly(f)}>
-                  {t(`admin.only.${f}` as const)}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-        {filtering && (
-          <p className="page-count" role="status">
-            {t('admin.shownOf', { n: shownUsers.length, all: users.length })}{' '}
-            <button type="button" className="link-btn" onClick={() => (setQ(''), setOnly('all'))}>{t('common.clearSearch')}</button>
-          </p>
-        )}
-        <ul className="rows">
-          {shownUsers.map((u) => (
-            <li className="row" key={u.id}>
-              <AppLink className="row-main has-avatar admin-user-row-link" href={`/admin/users/${u.id}`}>
-                <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar row-avatar" />
-                <span className="row-title">
-                  {u.display_name || u.username}
-                  {u.id === me?.id && <span className="you">{t('admin.you')}</span>}
-                  {/* (Linked to single sign-on: a tag by the name; who at the provider, in the line under it.) */}
-                  {u.sso?.length ? <span className="sso-badge" title={u.sso.map((i) => i.issuer).join(', ')}>SSO</span> : null}
-                </span>
-                {u.role === 'admin' && <span className="row-meta">{t('admin.roleAdmin')}</span>}
-                {(() => {
-                  // The user name again only when the title is another name;
-                  // every row with a second line, so rows are one height (ux1101 PG-38).
-                  const parts: React.ReactNode[] = []
-                  if (u.display_name && u.display_name !== u.username) parts.push(u.username)
-                  if (u.disabled) parts.push(<span key="d" className="state-danger">{t('admin.disabled')}</span>)
-                  if (u.open_sessions > 0) parts.push(t('admin.openSessions', { n: u.open_sessions }))
-                  if (u.totp) parts.push(t('admin.twoStep'))
-                  // (Single sign-on: as whom at the provider; with no password, its only way in.)
-                  if (u.sso?.length) {
-                    const i = u.sso[0]
-                    parts.push(t(u.has_password ? 'admin.ssoLinked' : 'admin.ssoOnly', { who: i.username_hint || i.email || i.subject }))
-                  }
-                  parts.push(t('admin.createdAt', { when: whenText(u.created_at) }))
-                  return <span className="row-sub">{parts.flatMap((x, i) => (i ? [' · ', x] : [x]))}</span>
-                })()}
-              </AppLink>
-              <div className="row-actions">
-                <Menu
-                  label={u.display_name || u.username}
-                  button={(open, toggle) => (
-                    <button className="icon-btn" aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
-                      <MoreHorizontal size={18} />
+      {renderTabs(false)}
+      {activeTab === 'users' && (
+        <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
+          <CorraldPolicyStatus />
+          {failed && <LoadError onRetry={load} />}
+          {users === null ? (
+            !failed && <p className="loading">{t('common.loading')}</p>
+          ) : (
+            <>
+            {findable && (
+              <div className="page-tools">
+                <label className="page-search">
+                  <Search size={16} aria-hidden="true" />
+                  <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('admin.searchUsers')} aria-label={t('admin.searchUsers')} />
+                </label>
+                <div className="seg page-order" role="group" aria-label={t('admin.filterUsers')}>
+                  {USER_FILTERS.map((f) => (
+                    <button key={f} type="button" aria-pressed={only === f} onClick={() => setOnly(f)}>
+                      {t(`admin.only.${f}` as const)}
                     </button>
-                  )}
-                  items={() => userMenu(u)}
-                />
+                  ))}
+                </div>
               </div>
-            </li>
-          ))}
-        </ul>
-        </>
+            )}
+            {filtering && (
+              <p className="page-count" role="status">
+                {t('admin.shownOf', { n: shownUsers.length, all: users.length })}{' '}
+                <button type="button" className="link-btn" onClick={() => (setQ(''), setOnly('all'))}>{t('common.clearSearch')}</button>
+              </p>
+            )}
+            <ul className="rows">
+              {visibleUsers.map((u) => (
+                <li className="row" key={u.id}>
+                  <AppLink className="row-main has-avatar admin-user-row-link" href={`/admin/users/${u.id}`}>
+                    <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar row-avatar" />
+                    <span className="row-title">
+                      {u.display_name || u.username}
+                      {u.id === me?.id && <span className="you">{t('admin.you')}</span>}
+                      {/* (Linked to single sign-on: a tag by the name; who at the provider, in the line under it.) */}
+                      {u.sso?.length ? <span className="sso-badge" title={u.sso.map((i) => i.issuer).join(', ')}>SSO</span> : null}
+                    </span>
+                    {u.role === 'admin' && <span className="row-meta">{t('admin.roleAdmin')}</span>}
+                    {(() => {
+                      // The user name again only when the title is another name;
+                      // every row with a second line, so rows are one height (ux1101 PG-38).
+                      const parts: React.ReactNode[] = []
+                      if (u.display_name && u.display_name !== u.username) parts.push(u.username)
+                      if (u.disabled) parts.push(<span key="d" className="state-danger">{t('admin.detail.statusDisabled')}</span>)
+                      if (u.open_sessions > 0) parts.push(t('admin.openSessions', { n: u.open_sessions }))
+                      if (u.totp) parts.push(t('admin.twoStep'))
+                      // (Single sign-on: as whom at the provider; with no password, its only way in.)
+                      if (u.sso?.length) {
+                        const i = u.sso[0]
+                        parts.push(t(u.has_password ? 'admin.ssoLinked' : 'admin.ssoOnly', { who: i.username_hint || i.email || i.subject }))
+                      }
+                      parts.push(t('admin.createdAt', { when: whenText(u.created_at) }))
+                      return <span className="row-sub">{parts.flatMap((x, i) => (i ? [' · ', x] : [x]))}</span>
+                    })()}
+                  </AppLink>
+                  <div className="row-actions">
+                    <Menu
+                      label={u.display_name || u.username}
+                      button={(open, toggle) => (
+                        <button className="icon-btn" aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
+                          <MoreHorizontal size={18} />
+                        </button>
+                      )}
+                      items={() => userMenu(u)}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {pagedUsers.hasMore && (
+              <div className="admin-more admin-users-more">
+                <span className="hint tnum">{t('admin.users.showingOf', { shown: visibleUsers.length, total: pagedUsers.total })}</span>
+                <div className="admin-users-more-acts">
+                  <button type="button" className="btn" onClick={() => setUsersVisible((n) => n + USERS_PAGE_SIZE)}>
+                    {t('admin.users.showMore')}
+                  </button>
+                  <button type="button" className="btn" onClick={() => setUsersVisible(pagedUsers.total)}>
+                    {t('admin.users.showAll')}
+                  </button>
+                </div>
+              </div>
+            )}
+            </>
+          )}
+          <SecurityPolicyMovedLink />
+        </div>
       )}
-      <OnlineSessionsPanel
-        sessions={sessions}
-        failed={sessionsFailed}
-        onRetry={loadSessions}
-        onEnd={confirmEndSession}
-      />
-      <InvitesPanel
-        invites={invites}
-        unusedCount={unusedInviteCount}
-        showAll={invitesShowAll}
-        visibleCount={invitesVisible}
-        failed={invitesFailed}
-        onRetry={() => void loadInvites()}
-        onToggleShowAll={toggleInvitesShowAll}
-        onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
-        onCreate={invite}
-        onRevoke={confirmRevokeInvite}
-      />
-      <SecurityPolicyMovedLink />
+      {activeTab === 'sessions' && (
+        <div id="admin-panel-sessions" role="tabpanel" aria-labelledby="admin-tab-sessions">
+          <OnlineSessionsPanel
+            sessions={sessions}
+            failed={sessionsFailed}
+            onRetry={loadSessions}
+            onEnd={confirmEndSession}
+          />
+        </div>
+      )}
+      {activeTab === 'invites' && (
+        <div id="admin-panel-invites" role="tabpanel" aria-labelledby="admin-tab-invites">
+          <InvitesPanel
+            invites={invites}
+            unusedCount={unusedInviteCount}
+            showAll={invitesShowAll}
+            visibleCount={invitesVisible}
+            failed={invitesFailed}
+            onRetry={() => void loadInvites()}
+            onToggleShowAll={toggleInvitesShowAll}
+            onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
+            onCreate={invite}
+            onRevoke={confirmRevokeInvite}
+          />
+        </div>
+      )}
       {dialog}
     </main>
   )
@@ -689,9 +852,9 @@ function OnlineSessionsPanel({
   onRetry: () => void
   onEnd: (s: AdminSession) => void
 }) {
-  const modeLabel = (p: AdminSession['persistence']) => t(sessionModeKey(p))
+  const modeLabel = (s: AdminSession) => adminSessionModeText(s)
   return (
-    <section className={desk ? 'admin-desk-section' : 'section admin-section'} aria-labelledby="admin-sessions-title">
+    <section className={desk ? 'admin-desk-section is-tab-panel' : 'section admin-section is-tab-panel'} aria-labelledby="admin-sessions-title">
       <div className="admin-section-head">
         <h2 id="admin-sessions-title">{t('admin.sessions.title')}</h2>
         {sessions && <span className="desk-n">{sessions.length}</span>}
@@ -736,7 +899,7 @@ function OnlineSessionsPanel({
                     </span>
                   </td>
                   <td><span className="desk-ellipsis" title={s.host_name}>{s.host_name}</span></td>
-                  <td className="desk-dim">{modeLabel(s.persistence)}</td>
+                  <td className="desk-dim"><span className="desk-ellipsis" title={modeLabel(s)}>{modeLabel(s)}</span></td>
                   <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
                   <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
@@ -767,7 +930,7 @@ function OnlineSessionsPanel({
                 <tr key={s.id}>
                   <td title={s.username}>{s.user_display_name || s.username}</td>
                   <td title={s.host_name}>{s.host_name}</td>
-                  <td className="desk-dim">{modeLabel(s.persistence)}</td>
+                  <td className="desk-dim" title={modeLabel(s)}>{modeLabel(s)}</td>
                   <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
                   <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
@@ -784,7 +947,7 @@ function OnlineSessionsPanel({
               <li className="admin-card" key={s.id}>
                 <div className="admin-card-top">
                   <span className="admin-card-title">{s.host_name}</span>
-                  <span className="admin-badge">{modeLabel(s.persistence)}</span>
+                  <span className="admin-badge">{modeLabel(s)}</span>
                 </div>
                 <dl className="admin-card-meta">
                   <div>
@@ -845,11 +1008,12 @@ function InvitesPanel({
   const shown = sliced?.items ?? []
   const hasMore = sliced?.hasMore ?? false
   const activeCount = unusedCount ?? sliced?.unusedCount ?? null
+  const countBadge = inviteCountBadgeText(showAll, invites?.length ?? null, activeCount)
   return (
-    <section className={desk ? 'admin-desk-section' : 'section admin-section'} aria-labelledby="admin-invites-title">
+    <section className={desk ? 'admin-desk-section is-tab-panel' : 'section admin-section is-tab-panel'} aria-labelledby="admin-invites-title">
       <div className="admin-section-head">
         <h2 id="admin-invites-title">{t('admin.invites.title')}</h2>
-        {activeCount !== null && <span className="desk-n">{activeCount}</span>}
+        {countBadge && <span className="desk-n">{countBadge}</span>}
         <div className="spacer" />
         <button
           type="button"
@@ -1355,13 +1519,13 @@ export function AdminAuditPage() {
       setSel(e.id)
       pageEl.current?.querySelector<HTMLElement>(`tr[data-entry="${e.id}"]`)?.focus()
     }
-    const full = (e: AuditEntry) => {
+    const full = (e: AuditEntry): [label: string, value: string, title?: string][] => {
       const target = auditTarget(e.target, hosts)
       return [
         [t('audit.time'), new Date(e.ts * 1000).toLocaleString()],
         [t('audit.user'), auditUserLabel(e)],
-        [t('audit.action'), auditAction(e.action) + (auditAction(e.action) !== e.action ? `（${e.action}）` : '')],
-        [t('audit.target'), [target, target !== e.target ? e.target : ''].filter(Boolean).join('\n') || '—'],
+        [t('audit.action'), auditAction(e.action), e.action],
+        [t('audit.target'), target || '—', target && target !== e.target ? e.target : undefined],
         [t('audit.detail'), auditDetail(e.detail, true).join('\n') || '—'],
         [t('audit.ip'), e.ip || '—'],
       ]
@@ -1457,13 +1621,17 @@ export function AdminAuditPage() {
                   </button>
                 </div>
                 <dl className="desk-aside-list">
-                  {full(chosen).map(([k, v]) => (
+                  {full(chosen).map(([k, v, tip]) => (
                     <div key={k}>
                       <dt>{k}</dt>
-                      <dd>{v}</dd>
+                      <dd title={tip}>{v}</dd>
                     </div>
                   ))}
                 </dl>
+                <details className="audit-raw" key={chosen.id}>
+                  <summary>{t('audit.showRaw')}</summary>
+                  <pre className="mono">{auditRawText(chosen)}</pre>
+                </details>
               </aside>
             )}
           </div>
@@ -1546,11 +1714,12 @@ export function AdminAuditPage() {
             <h2 className="day-head">{g.heading}</h2>
             {g.items.map((e) => {
               const target = auditTarget(e.target, hosts)
+              const det = auditDetail(e.detail, true)
               return (
                 <details className="audit-item" key={e.id}>
                   <summary>
                     <span className="top">
-                      <span className="action">{auditAction(e.action)}</span>
+                      <span className="action" title={e.action}>{auditAction(e.action)}</span>
                       <span className="row-meta tnum">{clockText(e.ts)}</span>
                       <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
                     </span>
@@ -1559,7 +1728,36 @@ export function AdminAuditPage() {
                       {target ? ' · ' + target : ''}
                     </span>
                   </summary>
-                  <pre>{[new Date(e.ts * 1000).toLocaleString(), e.ip, target !== e.target ? e.target : '', e.action, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}</pre>
+                  <div className="audit-item-body">
+                    <dl className="audit-mobile-dl">
+                      <div>
+                        <dt>{t('audit.time')}</dt>
+                        <dd className="tnum">{new Date(e.ts * 1000).toLocaleString()}</dd>
+                      </div>
+                      {target && (
+                        <div>
+                          <dt>{t('audit.target')}</dt>
+                          <dd>{target}</dd>
+                        </div>
+                      )}
+                      {e.ip && (
+                        <div>
+                          <dt>{t('audit.ip')}</dt>
+                          <dd className="mono">{e.ip}</dd>
+                        </div>
+                      )}
+                      {det.length > 0 && (
+                        <div>
+                          <dt>{t('audit.detail')}</dt>
+                          <dd>{det.join('\n')}</dd>
+                        </div>
+                      )}
+                    </dl>
+                    <details className="audit-raw">
+                      <summary>{t('audit.showRaw')}</summary>
+                      <pre className="mono">{auditRawText(e)}</pre>
+                    </details>
+                  </div>
                 </details>
               )
             })}

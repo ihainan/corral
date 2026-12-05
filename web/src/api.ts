@@ -259,6 +259,7 @@ export interface AdminSession {
   user_avatar_at?: number
   host_name: string
   persistence: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
   created_at: number
   last_activity_at: number
 }

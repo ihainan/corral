@@ -71,11 +71,51 @@ export function checkText(c: HostCheck, auth: 'password' | 'key' | 'ask', detail
   return verify ? t('host.install.verifyFailed', { why: said }) : said
 }
 
-// An audit entry's action in words ("convo.screen" → "读取智能体屏幕"); one
-// without a name of its own is shown as it is.
+// An audit entry's action in words ("convo.screen" → "智能体：读取屏幕"); one
+// without a translation falls back to "其他操作" / "Other action" while the raw
+// action key stays available in tooltip and raw data.
 export function auditAction(action: string): string {
   const k = 'auditAction.' + action
-  return hasKey(k) ? t(k) : action
+  return hasKey(k) ? t(k as I18nKey) : t('auditAction.other')
+}
+
+const INTERNAL_AUDIT_KEYS = new Set(['start'])
+
+function auditEnumLabel(group: string, raw: string): string | null {
+  const key = `auditVal.${group}.${raw}`
+  return hasKey(key) ? t(key as I18nKey) : null
+}
+
+function localizeAuditValue(k: string, v: unknown, whole: boolean): string {
+  if (k === 'seconds' && typeof v === 'number') return durationText(v)
+  if (k === 'bytes' && typeof v === 'number') return sizeText(v)
+  if (k === 'expires_at' && typeof v === 'number') return shortDateTime(v)
+  if (typeof v === 'boolean') return t(v ? 'auditDetail.yes' : 'auditDetail.no')
+  if (typeof v === 'string') {
+    let mapped: string | null = null
+    if (k === 'outcome' || k === 'result' || k === 'installed') mapped = auditEnumLabel('outcome', v)
+    else if (k === 'state') mapped = auditEnumLabel('state', v)
+    else if (k === 'kind' || k === 'persistence' || k === 'fallback') mapped = auditEnumLabel('kind', v)
+    else if (k === 'mode') mapped = auditEnumLabel('mode', v)
+    else if (k === 'role') mapped = auditEnumLabel('role', v)
+    else if (k === 'placement') mapped = auditEnumLabel('placement', v)
+    else if (k === 'open') mapped = auditEnumLabel('open', v)
+    else if (k === 'phase') mapped = auditEnumLabel('phase', v)
+    else if (k === 'reason') mapped = auditEnumLabel('reason', v)
+    if (mapped) return mapped
+    if (LONG_ID.test(v) && !whole) return v.slice(0, 8)
+    return v
+  }
+  return JSON.stringify(v)
+}
+
+export function auditRawText(e: { action: string; target?: string; detail?: Record<string, unknown> | null }): string {
+  const lines: string[] = [`action: ${e.action}`]
+  if (e.target) lines.push(`target: ${e.target}`)
+  if (e.detail && Object.keys(e.detail).length > 0) {
+    lines.push(JSON.stringify(e.detail, null, 2))
+  }
+  return lines.join('\n')
 }
 
 const HEX_ID = /^[0-9a-f]{32}$/
@@ -103,17 +143,14 @@ const LONG_ID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 // can be copied whole — review cd07bb9), the keys still in words.
 export function auditDetail(detail: Record<string, unknown> | null | undefined, whole = false): string[] {
   if (!detail) return []
-  return Object.entries(detail).map(([k, v]) => {
-    const key = 'auditKey.' + k
-    let s: string
-    if (k === 'seconds' && typeof v === 'number') s = durationText(v)
-    else if (k === 'bytes' && typeof v === 'number') s = sizeText(v)
-    else if (typeof v === 'boolean') s = t(v ? 'auditDetail.yes' : 'auditDetail.no')
-    else if (typeof v === 'string' && LONG_ID.test(v) && !whole) s = v.slice(0, 8)
-    else s = typeof v === 'string' ? v : JSON.stringify(v)
-    if (s.length > 80 && !whole) s = s.slice(0, 79) + '…'
-    return (hasKey(key) ? t(key as I18nKey) : k) + t('auditDetail.sep') + s
-  })
+  return Object.entries(detail)
+    .filter(([k]) => !INTERNAL_AUDIT_KEYS.has(k))
+    .map(([k, v]) => {
+      const key = 'auditKey.' + k
+      let s = localizeAuditValue(k, v, whole)
+      if (s.length > 80 && !whole) s = s.slice(0, 79) + '…'
+      return (hasKey(key) ? t(key as I18nKey) : k) + t('auditDetail.sep') + s
+    })
 }
 // (A size in words, as the files panel says it.)
 function sizeText(n: number): string {
@@ -231,6 +268,77 @@ export function sessionModeKey(persistence: string): I18nKey {
   return 'admin.sessions.mode.none'
 }
 
+export function adminSessionModeText(s: { persistence: string; mux_session?: string }): string {
+  const mux = (s.mux_session ?? '').trim()
+  if (s.persistence === 'tmux') {
+    return mux ? `${t('admin.sessions.mode.tmux')} · ${mux}` : t('admin.sessions.mode.tmux')
+  }
+  if (s.persistence === 'herdr') {
+    if (!mux || mux === 'default') return t('admin.sessions.mode.herdrDefault')
+    return `${t('admin.sessions.mode.herdr')} · ${mux}`
+  }
+  return t('admin.sessions.mode.none')
+}
+
+export function adminEndSessionCopy(s: {
+  username: string
+  user_display_name?: string
+  host_name: string
+  persistence: string
+  mux_session?: string
+}): { title: string; body: string; confirmLabel: string } {
+  const user = s.user_display_name || s.username
+  const host = s.host_name
+  const mux = (s.mux_session ?? '').trim()
+  if (s.persistence === 'tmux') {
+    if (mux) {
+      return {
+        title: t('admin.sessions.endConfirmTitleTmux', { name: mux }),
+        body: t('admin.sessions.endConfirmBodyTmux', { user, host, name: mux }),
+        confirmLabel: t('admin.sessions.endTmux'),
+      }
+    }
+    return {
+      title: t('admin.sessions.endConfirmTitleTmuxUnnamed'),
+      body: t('admin.sessions.endConfirmBodyTmuxUnnamed', { user, host }),
+      confirmLabel: t('admin.sessions.endTmux'),
+    }
+  }
+  if (s.persistence === 'herdr') {
+    if (!mux || mux === 'default') {
+      return {
+        title: t('admin.sessions.endConfirmTitleHerdrDefault'),
+        body: t('admin.sessions.endConfirmBodyHerdrDefault', { user, host }),
+        confirmLabel: t('admin.sessions.stopHerdr'),
+      }
+    }
+    return {
+      title: t('admin.sessions.endConfirmTitleHerdr', { name: mux }),
+      body: t('admin.sessions.endConfirmBodyHerdr', { user, host, name: mux }),
+      confirmLabel: t('admin.sessions.stopHerdr'),
+    }
+  }
+  return {
+    title: t('admin.sessions.endConfirmTitlePlain'),
+    body: t('admin.sessions.endConfirmBodyPlain', { user, host }),
+    confirmLabel: t('admin.sessions.end'),
+  }
+}
+
+export const USERS_PAGE_SIZE = 20
+
+export function sliceUsers<T>(
+  users: T[],
+  visibleCount: number,
+): { items: T[]; hasMore: boolean; total: number } {
+  const cap = Math.max(USERS_PAGE_SIZE, visibleCount)
+  return {
+    items: users.slice(0, cap),
+    hasMore: users.length > cap,
+    total: users.length,
+  }
+}
+
 export const INVITES_PAGE_SIZE = 20
 
 // Visible slice of admin invites: default shows only active ("unused") invites;
@@ -244,6 +352,37 @@ export function sliceInvites<T extends { status: string }>(
   const list = showAll ? invites : invites.filter((i) => i.status === 'unused')
   const cap = Math.max(INVITES_PAGE_SIZE, visibleCount)
   return { items: list.slice(0, cap), hasMore: list.length > cap, unusedCount }
+}
+
+export function inviteCountBadgeText(
+  showAll: boolean,
+  totalCount: number | null,
+  unusedCount: number | null,
+): string | null {
+  if (!showAll) {
+    return unusedCount !== null ? t('admin.invites.unusedCount', { n: unusedCount }) : null
+  }
+  if (totalCount === null) return null
+  if (unusedCount !== null) {
+    return t('admin.invites.allCountWithUnused', { total: totalCount, unused: unusedCount })
+  }
+  return t('admin.invites.allCount', { total: totalCount })
+}
+
+export function userSignInSummary(u: { has_password: boolean; totp?: boolean; sso?: unknown[] }): string {
+  const hasSSO = !!u.sso?.length
+  const parts: string[] = []
+  if (u.has_password && hasSSO) {
+    parts.push(t('admin.detail.methodPassword'), 'SSO')
+  } else if (hasSSO) {
+    parts.push(t('admin.state.ssoOnly'))
+  } else {
+    parts.push(t('admin.state.password'))
+  }
+  if (u.totp) {
+    parts.push(t('admin.state.twoStep'))
+  }
+  return parts.join(' · ')
 }
 
 // Display name for an audit entry's actor: deleted users render with the

@@ -88,9 +88,12 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 		if sess.OwnerID != u.ID {
 			continue
 		}
-		persistence, _ := sess.MuxSnapshot()
+		persistence, muxName := sess.MuxSnapshot()
 		if persistence == "" {
 			persistence = store.PersistNone
+		}
+		if persistence == store.PersistNone {
+			muxName = ""
 		}
 		sessions = append(sessions, adminSessionView{
 			ID:              sess.ID,
@@ -100,6 +103,7 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 			UserAvatarAt:    u.AvatarAt,
 			HostName:        sess.HostName,
 			Persistence:     persistence,
+			MuxSession:      muxName,
 			CreatedAt:       sess.Created.Unix(),
 			LastActivityAt:  sess.LastActivityAt(),
 		})

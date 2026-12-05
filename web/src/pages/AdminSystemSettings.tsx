@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Activity,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   HardDrive,
   Lock,
   Mic,
@@ -48,13 +50,14 @@ import {
   canResetSetting,
   clearFieldError,
   collectPageSettingsChanges,
+  describePendingSettingChange,
   draftFromSettings,
+  draftValueFromDefault,
   draftValueForPreset,
   enumOptionLabel,
   formatAuxThoughtDefaultsSummary,
   formatBytes,
   formatPresetChipLabel,
-  formatSettingValue,
   formatUptime,
   getSettingPresets,
   groupSettings,
@@ -63,10 +66,8 @@ import {
   isAuxThoughtDefaultKey,
   isSpeechConnectionKey,
   isWebhookPrefixesKey,
-  isDifferentFromDefault,
   isSettingControlDisabled,
   mergeKeysIntoDraft,
-  mergeResetIntoDraft,
   mergeStatusOnly,
   presetChipStates,
   settingDesc,
@@ -74,9 +75,9 @@ import {
   settingInfoDetails,
   settingLabel,
   settingLockText,
-  settingSourceLabel,
+  settingLockTooltip,
   shouldPollDiskStatus,
-  syncCustomExpandedOnReset,
+  syncCustomExpandedOnDefault,
   type AuxThoughtDefaultsDraft,
   type DurationDraft,
   type DurationUnit,
@@ -160,6 +161,21 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
   )
 }
 
+function LockedBadge({ tooltip }: { tooltip: string }) {
+  return (
+    <span className="admin-sys-badge is-locked" title={tooltip}>
+      <Lock size={11} aria-hidden="true" />
+      <span>{t('admin.sysSettings.lockedBadge')}</span>
+    </span>
+  )
+}
+
+function groupLockTooltip(items: (AdminSettingItem | undefined)[]): string {
+  const locked = items.filter((x): x is AdminSettingItem => Boolean(x?.locked))
+  if (locked.length === 0) return ''
+  return locked.map((x) => settingLockTooltip(x)).filter(Boolean).join('\n')
+}
+
 function AuxConnectionSummaryRow({
   urlItem,
   modelItem,
@@ -186,13 +202,7 @@ function AuxConnectionSummaryRow({
     customLabel: t('llm.conn.custom'),
   })
 
-  const sources = [urlItem?.source, modelItem?.source, keyItem?.source].filter(Boolean)
-  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
-    ? 'env'
-    : sources.includes('db')
-      ? 'db'
-      : 'default'
-
+  const lockTip = groupLockTooltip([urlItem, modelItem, keyItem])
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
 
   return (
@@ -200,9 +210,7 @@ function AuxConnectionSummaryRow({
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.auxConn.label')}</span>
-          {effectiveSource !== 'default' && (
-            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
-          )}
+          {lockTip && <LockedBadge tooltip={lockTip} />}
         </div>
         {summary.configured ? (
           <ConnectionSummary summary={summary} hasKey={keySet} keyHint={keyHint} />
@@ -253,13 +261,7 @@ function SpeechConnectionSummaryRow({
     presets: SPEECH_PROVIDER_PRESETS,
   })
 
-  const sources = [urlItem?.source, modelItem?.source, keyItem?.source].filter(Boolean)
-  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
-    ? 'env'
-    : sources.includes('db')
-      ? 'db'
-      : 'default'
-
+  const lockTip = groupLockTooltip([urlItem, modelItem, keyItem])
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
 
   return (
@@ -267,9 +269,7 @@ function SpeechConnectionSummaryRow({
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.speechConn.label')}</span>
-          {effectiveSource !== 'default' && (
-            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
-          )}
+          {lockTip && <LockedBadge tooltip={lockTip} />}
         </div>
         {summary.configured ? (
           <ConnectionSummary summary={summary} hasKey={keySet} keyHint={keyHint} />
@@ -303,12 +303,7 @@ function AuxThoughtDefaultsRow({
   onOpen: () => void
 }) {
   if (items.length === 0) return null
-  const sources = items.map((x) => x.source)
-  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
-    ? 'env'
-    : sources.includes('db')
-      ? 'db'
-      : 'default'
+  const lockTip = groupLockTooltip(items)
   const summaryText = formatAuxThoughtDefaultsSummary(items)
 
   return (
@@ -321,9 +316,7 @@ function AuxThoughtDefaultsRow({
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.auxDefaults.label')}</span>
-          {effectiveSource !== 'default' && (
-            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
-          )}
+          {lockTip && <LockedBadge tooltip={lockTip} />}
         </div>
         <p className="admin-sys-desc">{t('admin.sysSettings.auxDefaults.hint')}</p>
       </div>
@@ -337,15 +330,11 @@ function AuxThoughtDefaultsRow({
 
 function AuxThoughtDefaultsDialog({
   items,
-  resettingKey,
   onSave,
-  onReset,
   onClose,
 }: {
   items: AdminSettingItem[]
-  resettingKey: string | null
-  onSave: (val: AuxThoughtDefaultsDraft) => Promise<void>
-  onReset: (key: string) => Promise<AdminSettingItem | null>
+  onSave: (val: AuxThoughtDefaultsDraft, resetKeys: string[]) => Promise<void>
   onClose: () => void
 }) {
   const byKey = useMemo(() => new Map(items.map((x) => [x.key, x])), [items])
@@ -358,22 +347,35 @@ function AuxThoughtDefaultsDialog({
     mode: String(modeItem?.value ?? 'translate'),
     lang: String(langItem?.value ?? 'zh-CN'),
   }))
+  const [pendingResets, setPendingResets] = useState<Set<string>>(() => new Set())
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const modeId = useId()
   const langId = useId()
 
   const pending = useMemo(
-    () => buildAuxThoughtDefaultsSavePayload(items, formVal),
-    [items, formVal],
+    () => buildAuxThoughtDefaultsSavePayload(items, formVal, pendingResets),
+    [items, formVal, pendingResets],
   )
-  const dirty = Object.keys(pending.values).length > 0
-  const busy = saving || !!resettingKey
+  const dirty = Object.keys(pending.values).length > 0 || pending.resetKeys.length > 0
+  const busy = saving
 
-  const handleResetItem = async (key: string) => {
-    const updatedItem = await onReset(key)
-    if (!updatedItem) return
-    setFormVal((prev) => applyResetToAuxDefaultsDraft(prev, updatedItem))
+  const unqueueReset = (key: string) => {
+    setPendingResets((prev) => {
+      if (!prev.has(key)) return prev
+      const next = new Set(prev)
+      next.delete(key)
+      return next
+    })
+  }
+
+  const handleResetItem = (item: AdminSettingItem) => {
+    setFormVal((prev) => applyResetToAuxDefaultsDraft(prev, { key: item.key, value: item.default_value }))
+    setPendingResets((prev) => {
+      const next = new Set(prev)
+      next.add(item.key)
+      return next
+    })
   }
 
   const submit = async (e: FormEvent) => {
@@ -386,7 +388,7 @@ function AuxThoughtDefaultsDialog({
     setSaving(true)
     setError('')
     try {
-      await onSave(formVal)
+      await onSave(formVal, pending.resetKeys)
       onClose()
     } catch (err) {
       setError(errorText(err))
@@ -395,43 +397,38 @@ function AuxThoughtDefaultsDialog({
   }
 
   const renderItemMeta = (item: AdminSettingItem | undefined) => {
-    if (!item) return { badge: undefined, info: undefined, footer: undefined, resetBtn: undefined }
-    const badge =
-      item.source !== 'default' ? (
-        <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
-      ) : undefined
+    if (!item) return { badge: undefined, info: undefined, footer: undefined, resetBtn: undefined, isDirty: false }
+    const isResetPending = pendingResets.has(item.key)
+    const isDirty = isResetPending || item.key in pending.values
+    const badge = item.locked ? (
+      <LockedBadge tooltip={settingLockTooltip(item)} />
+    ) : isResetPending ? (
+      <span className="admin-sys-badge is-dirty">{t('admin.sysSettings.resetPendingBadge')}</span>
+    ) : isDirty ? (
+      <span className="admin-sys-badge is-dirty">{t('admin.sysSettings.modifiedBadge')}</span>
+    ) : undefined
     const infoLines = settingInfoDetails(item)
     const info = infoLines.length > 0 ? infoLines.join(' · ') : undefined
     const lockText = settingLockText(item)
-    const showDef = isDifferentFromDefault(item)
     const footer =
-      showDef || (item.locked && lockText) ? (
-        <>
-          {showDef && (
-            <span className="admin-sys-default-note">
-              {t('admin.sysSettings.defaultShort', { value: formatSettingValue(item, item.default_value) })}
-            </span>
-          )}
-          {item.locked && lockText && (
-            <span className="admin-sys-lock" role="note">
-              <Lock size={12} aria-hidden="true" />
-              <span>{lockText}</span>
-            </span>
-          )}
-        </>
+      item.locked && lockText ? (
+        <span className="admin-sys-lock" role="note">
+          <Lock size={12} aria-hidden="true" />
+          <span>{lockText}</span>
+        </span>
       ) : undefined
-    const resetBtn = canResetSetting(item, busy) ? (
+    const resetBtn = !isResetPending && canResetSetting(item, busy) ? (
       <button
         type="button"
         className="link-btn admin-sys-reset admin-sys-reset-link"
         disabled={busy}
-        onClick={() => void handleResetItem(item.key)}
+        onClick={() => handleResetItem(item)}
       >
         <RotateCcw size={12} aria-hidden="true" />
         <span>{t('admin.sysSettings.resetDefault')}</span>
       </button>
     ) : undefined
-    return { badge, info, footer, resetBtn }
+    return { badge, info, footer, resetBtn, isDirty }
   }
 
   const enMeta = renderItemMeta(enItem)
@@ -453,6 +450,7 @@ function AuxThoughtDefaultsDialog({
         <div className="settings-group">
           {enItem && (
             <Switch
+              className={enMeta.isDirty ? 'is-dirty' : undefined}
               label={settingLabel(enItem.key)}
               hint={settingDesc(enItem.key)}
               badge={enMeta.badge}
@@ -461,11 +459,15 @@ function AuxThoughtDefaultsDialog({
               footer={enMeta.footer}
               checked={formVal.enabled}
               disabled={isSettingControlDisabled(enItem, busy)}
-              onChange={(v) => setFormVal((prev) => ({ ...prev, enabled: v }))}
+              onChange={(v) => {
+                unqueueReset(enItem.key)
+                setFormVal((prev) => ({ ...prev, enabled: v }))
+              }}
             />
           )}
           {modeItem && (
             <Setting
+              className={modeMeta.isDirty ? 'is-dirty' : undefined}
               label={settingLabel(modeItem.key)}
               hint={settingDesc(modeItem.key)}
               badge={modeMeta.badge}
@@ -483,6 +485,7 @@ function AuxThoughtDefaultsDialog({
                 ])}
                 onChange={(v) => {
                   if (!isSettingControlDisabled(modeItem, busy)) {
+                    unqueueReset(modeItem.key)
                     setFormVal((prev) => ({ ...prev, mode: v }))
                   }
                 }}
@@ -491,6 +494,7 @@ function AuxThoughtDefaultsDialog({
           )}
           {langItem && (
             <Setting
+              className={langMeta.isDirty ? 'is-dirty' : undefined}
               label={settingLabel(langItem.key)}
               hint={settingDesc(langItem.key)}
               badge={langMeta.badge}
@@ -504,7 +508,10 @@ function AuxThoughtDefaultsDialog({
                 className="select admin-sys-select"
                 value={formVal.lang}
                 disabled={isSettingControlDisabled(langItem, busy)}
-                onChange={(e) => setFormVal((prev) => ({ ...prev, lang: e.target.value }))}
+                onChange={(e) => {
+                  unqueueReset(langItem.key)
+                  setFormVal((prev) => ({ ...prev, lang: e.target.value }))
+                }}
               >
                 {(langItem.options ?? ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es']).map((opt) => (
                   <option key={opt} value={opt}>
@@ -515,13 +522,14 @@ function AuxThoughtDefaultsDialog({
             </Setting>
           )}
         </div>
+        <p className="hint llm-conn-immediate-note">{t('admin.sysSettings.dialogImmediateNote')}</p>
         {error && <p className="err" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
             {t('common.cancel')}
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !dirty}>
-            {saving ? t('common.saving') : t('common.save')}
+            {saving ? t('common.saving') : t('admin.sysSettings.saveImmediate')}
           </button>
         </div>
       </form>
@@ -534,7 +542,8 @@ function SettingRow({
   draftVal,
   error,
   busy,
-  resetting,
+  dirty,
+  resetPending,
   customExpanded,
   onCustomExpand,
   onChange,
@@ -544,36 +553,34 @@ function SettingRow({
   draftVal: SettingDraftValue
   error?: string
   busy: boolean
-  resetting: boolean
+  dirty: boolean
+  resetPending: boolean
   customExpanded: boolean
   onCustomExpand: (open: boolean) => void
   onChange: (val: SettingDraftValue) => void
   onReset: () => void
 }) {
-  const disabled = isSettingControlDisabled(item, busy || resetting)
-  const resettable = canResetSetting(item, busy || resetting)
+  const disabled = isSettingControlDisabled(item, busy)
+  const resettable = !resetPending && canResetSetting(item, busy)
   const lockText = settingLockText(item)
   const infoLines = settingInfoDetails(item)
   const infoContent = infoLines.length > 0 ? infoLines.join(' · ') : undefined
-  const showDefault = isDifferentFromDefault(item)
   const inputId = `sys-setting-${item.key}`
   const unitId = `sys-setting-${item.key}-unit`
   const errId = `sys-setting-${item.key}-err`
   const customInputRef = useRef<HTMLInputElement>(null)
 
-  const badge =
-    item.source !== 'default' ? (
-      <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
-    ) : undefined
+  const badge = item.locked ? (
+    <LockedBadge tooltip={settingLockTooltip(item)} />
+  ) : resetPending ? (
+    <span className="admin-sys-badge is-dirty">{t('admin.sysSettings.resetPendingBadge')}</span>
+  ) : dirty ? (
+    <span className="admin-sys-badge is-dirty">{t('admin.sysSettings.modifiedBadge')}</span>
+  ) : undefined
 
   const footer =
-    showDefault || (item.locked && lockText) || error ? (
+    (item.locked && lockText) || error ? (
       <>
-        {showDefault && (
-          <span className="admin-sys-default-note">
-            {t('admin.sysSettings.defaultShort', { value: formatSettingValue(item, item.default_value) })}
-          </span>
-        )}
         {item.locked && lockText && (
           <span className="admin-sys-lock" role="note">
             <Lock size={12} aria-hidden="true" />
@@ -592,7 +599,7 @@ function SettingRow({
     <button
       type="button"
       className="link-btn admin-sys-reset admin-sys-reset-link"
-      disabled={busy || resetting}
+      disabled={busy}
       onClick={onReset}
     >
       <RotateCcw size={12} aria-hidden="true" />
@@ -605,7 +612,12 @@ function SettingRow({
       <Switch
         id={inputId}
         itemId={item.key}
-        className={'admin-sys-switch' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}
+        className={
+          'admin-sys-switch' +
+          (item.locked ? ' is-locked' : '') +
+          (dirty ? ' is-dirty' : '') +
+          (error ? ' has-error' : '')
+        }
         label={settingLabel(item.key)}
         hint={settingDesc(item.key)}
         badge={badge}
@@ -848,7 +860,12 @@ function SettingRow({
       labelFor={showCustomInput || !presets ? inputId : undefined}
       itemId={item.key}
       stack={Boolean(presets) || isWebhookPrefixesKey(item.key)}
-      className={'admin-sys-row' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}
+      className={
+        'admin-sys-row' +
+        (item.locked ? ' is-locked' : '') +
+        (dirty ? ' is-dirty' : '') +
+        (error ? ' has-error' : '')
+      }
       label={settingLabel(item.key)}
       hint={settingDesc(item.key)}
       badge={badge}
@@ -867,11 +884,12 @@ export function AdminSystemSettingsPage() {
   const desk = useDeskPages()
   const [data, setData] = useState<AdminSystemSettingsResponse | null>(null)
   const [draft, setDraft] = useState<SettingDraftMap>({})
+  const [pendingResets, setPendingResets] = useState<Set<string>>(() => new Set())
   const [customExpanded, setCustomExpanded] = useState<Record<string, boolean>>({})
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [failed, setFailed] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [resettingKey, setResettingKey] = useState<string | null>(null)
+  const [dirtyListOpen, setDirtyListOpen] = useState(false)
   const [auxDialogOpen, setAuxDialogOpen] = useState(false)
   const [speechDialogOpen, setSpeechDialogOpen] = useState(false)
   const [defaultsDialogOpen, setDefaultsDialogOpen] = useState(false)
@@ -908,6 +926,8 @@ export function AdminSystemSettingsPage() {
     const nextDraft = draftFromSettings(res.settings)
     setData(res)
     setDraft(nextDraft)
+    setPendingResets(new Set())
+    setDirtyListOpen(false)
     setCustomExpanded(initialCustomExpandedFromSettings(res.settings, nextDraft))
     setFieldErrors({})
     setFailed(false)
@@ -967,12 +987,30 @@ export function AdminSystemSettingsPage() {
 
   const groups = useMemo(() => (data ? groupSettings(data.settings) : []), [data])
   const pending = useMemo(
-    () => (data ? collectPageSettingsChanges(data.settings, draft) : { values: {}, errors: {}, dirtyKeys: [] }),
-    [data, draft],
+    () =>
+      data
+        ? collectPageSettingsChanges(data.settings, draft, pendingResets)
+        : { values: {}, errors: {}, dirtyKeys: [], resetKeys: [] },
+    [data, draft, pendingResets],
   )
+  const dirtySet = useMemo(() => new Set(pending.dirtyKeys), [pending.dirtyKeys])
   const hasChanges = pending.dirtyKeys.length > 0
 
+  useEffect(() => {
+    if (!hasChanges) setDirtyListOpen(false)
+  }, [hasChanges])
+
   const byKey = useMemo(() => new Map((data?.settings ?? []).map((x) => [x.key, x])), [data])
+  const pendingSummaries = useMemo(
+    () =>
+      pending.dirtyKeys
+        .map((k) => {
+          const item = byKey.get(k)
+          return item ? describePendingSettingChange(item, draft[k], pendingResets.has(k)) : null
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null),
+    [pending.dirtyKeys, byKey, draft, pendingResets],
+  )
   const auxUrlItem = byKey.get('aux_llm_base_url')
   const auxModelItem = byKey.get('aux_llm_model')
   const auxKeyItem = byKey.get('aux_llm_api_key')
@@ -986,6 +1024,12 @@ export function AdminSystemSettingsPage() {
 
   const setDraftValue = (key: string, val: SettingDraftValue) => {
     setDraft((prev) => ({ ...prev, [key]: val }))
+    setPendingResets((prev) => {
+      if (!prev.has(key)) return prev
+      const next = new Set(prev)
+      next.delete(key)
+      return next
+    })
     setFieldErrors((prev) => {
       if (!(key in prev)) return prev
       const next = { ...prev }
@@ -994,75 +1038,85 @@ export function AdminSystemSettingsPage() {
     })
   }
 
+  const handleQueueReset = (item: AdminSettingItem) => {
+    if (!data || saving || item.locked || item.source !== 'db') return
+    setDraft((prev) => ({ ...prev, [item.key]: draftValueFromDefault(item) }))
+    setPendingResets((prev) => {
+      const next = new Set(prev)
+      next.add(item.key)
+      return next
+    })
+    setCustomExpanded((prev) => syncCustomExpandedOnDefault(prev, item))
+    setFieldErrors((prev) => clearFieldError(prev, item.key))
+  }
+
   const handleDiscard = () => {
-    if (!data || saving || resettingKey) return
+    if (!data || saving) return
     const nextDraft = draftFromSettings(data.settings)
     setDraft(nextDraft)
+    setPendingResets(new Set())
+    setDirtyListOpen(false)
     setCustomExpanded(initialCustomExpandedFromSettings(data.settings, nextDraft))
     setFieldErrors({})
   }
 
   const handleSave = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (!data || saving || resettingKey) return
-    const check = collectPageSettingsChanges(data.settings, draft)
+    if (!data || saving) return
+    const check = collectPageSettingsChanges(data.settings, draft, pendingResets)
     if (Object.keys(check.errors).length > 0) {
       setFieldErrors(check.errors)
       toast(t('admin.sysSettings.fixErrors'), true)
       return
     }
-    if (Object.keys(check.values).length === 0) {
+    const putKeys = Object.keys(check.values)
+    if (putKeys.length === 0 && check.resetKeys.length === 0) {
       return
     }
     setSaving(true)
     setFieldErrors({})
+    let latestRes: AdminSystemSettingsResponse | null = null
+    const completedResets = new Set<string>()
     try {
-      const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', {
-        values: check.values,
-      })
-      applyResponse(updated)
-      syncBootFromSettings(updated.settings)
-      if (Object.keys(check.values).some((k) => k.startsWith('aux_llm_'))) {
+      if (putKeys.length > 0) {
+        latestRes = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', {
+          values: check.values,
+        })
+      }
+      for (const k of check.resetKeys) {
+        latestRes = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(k))
+        completedResets.add(k)
+      }
+      if (latestRes) {
+        applyResponse(latestRes)
+        syncBootFromSettings(latestRes.settings)
+      }
+      const touchedKeys = [...putKeys, ...check.resetKeys]
+      if (touchedKeys.some((k) => k.startsWith('aux_llm_'))) {
         markTranslateConfigStale({ broadcast: true })
       }
-      if (Object.keys(check.values).some((k) => k.startsWith('speech_'))) {
+      if (touchedKeys.some((k) => k.startsWith('speech_'))) {
         void refreshSpeechConfig({ broadcast: true })
       }
-      toast(t('settings.saved'))
+      toast(putKeys.length === 0 && check.resetKeys.length > 0 ? t('admin.sysSettings.resetDone') : t('settings.saved'))
     } catch (err) {
+      if (latestRes) {
+        const appliedKeys = [...putKeys, ...completedResets]
+        setData(latestRes)
+        setDraft((prev) => mergeKeysIntoDraft(prev, latestRes!.settings, appliedKeys))
+        setPendingResets((prev) => {
+          const next = new Set(prev)
+          for (const k of completedResets) next.delete(k)
+          return next
+        })
+        syncBootFromSettings(latestRes.settings)
+      }
       if (err instanceof ApiError && typeof err.extra?.field === 'string') {
         setFieldErrors({ [err.extra.field]: errorText(err) })
       }
       toast(errorText(err), true)
     } finally {
       setSaving(false)
-    }
-  }
-
-  const handleReset = async (key: string): Promise<AdminSettingItem | null> => {
-    if (!data || saving || resettingKey) return null
-    setResettingKey(key)
-    try {
-      const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(key))
-      setData(updated)
-      setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, key))
-      setCustomExpanded((prev) => syncCustomExpandedOnReset(prev, updated.settings, key))
-      setFieldErrors((prev) => clearFieldError(prev, key))
-      setFailed(false)
-      syncBootFromSettings(updated.settings)
-      if (key.startsWith('aux_llm_')) {
-        markTranslateConfigStale({ broadcast: true })
-      }
-      if (key.startsWith('speech_')) {
-        void refreshSpeechConfig({ broadcast: true })
-      }
-      toast(t('admin.sysSettings.resetDone'))
-      return updated.settings.find((x) => x.key === key) ?? null
-    } catch (err) {
-      toast(errorText(err), true)
-      return null
-    } finally {
-      setResettingKey(null)
     }
   }
 
@@ -1092,26 +1146,39 @@ export function AdminSystemSettingsPage() {
 
   // Save ONLY the 3 new-user thinking default keys atomically without touching
   // unsaved edits on any other settings on the page.
-  const handleAuxDefaultsSave = async (val: { enabled: boolean; mode: string; lang: string }) => {
+  const handleAuxDefaultsSave = async (
+    val: { enabled: boolean; mode: string; lang: string },
+    resetKeys: string[],
+  ) => {
     if (!data) return
-    const { values, errors } = buildAuxThoughtDefaultsSavePayload(data.settings, val)
+    const resetSet = new Set(resetKeys)
+    const { values, errors, resetKeys: validResets } = buildAuxThoughtDefaultsSavePayload(data.settings, val, resetSet)
     const firstErr = Object.values(errors)[0]
     if (firstErr) {
       throw new Error(firstErr)
     }
-    if (Object.keys(values).length === 0) {
+    const putKeys = Object.keys(values)
+    if (putKeys.length === 0 && validResets.length === 0) {
       return
     }
-    const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
-    setData(updated)
-    setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, AUX_THOUGHT_DEFAULT_KEYS))
-    setFieldErrors((prev) => {
-      let next = prev
-      for (const k of AUX_THOUGHT_DEFAULT_KEYS) next = clearFieldError(next, k)
-      return next
-    })
+    let updated: AdminSystemSettingsResponse | null = null
+    if (putKeys.length > 0) {
+      updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    }
+    for (const k of validResets) {
+      updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(k))
+    }
+    if (updated) {
+      setData(updated)
+      setDraft((prev) => mergeKeysIntoDraft(prev, updated!.settings, AUX_THOUGHT_DEFAULT_KEYS))
+      setFieldErrors((prev) => {
+        let next = prev
+        for (const k of AUX_THOUGHT_DEFAULT_KEYS) next = clearFieldError(next, k)
+        return next
+      })
+    }
     markTranslateConfigStale({ broadcast: true })
-    toast(t('settings.saved'))
+    toast(putKeys.length === 0 && validResets.length > 0 ? t('admin.sysSettings.resetDone') : t('settings.saved'))
   }
 
   const handleAuxConnTest = async (val: LlmConnectionValue) => {
@@ -1220,7 +1287,7 @@ export function AdminSystemSettingsPage() {
                       urlItem={auxUrlItem}
                       modelItem={auxModelItem}
                       keyItem={auxKeyItem}
-                      busy={saving || !!resettingKey}
+                      busy={saving}
                       onOpen={() => setAuxDialogOpen(true)}
                     />
                   )}
@@ -1229,7 +1296,7 @@ export function AdminSystemSettingsPage() {
                       urlItem={speechUrlItem}
                       modelItem={speechModelItem}
                       keyItem={speechKeyItem}
-                      busy={saving || !!resettingKey}
+                      busy={saving}
                       onOpen={() => setSpeechDialogOpen(true)}
                     />
                   )}
@@ -1240,17 +1307,18 @@ export function AdminSystemSettingsPage() {
                       draftVal={draft[item.key]}
                       error={fieldErrors[item.key]}
                       busy={saving}
-                      resetting={resettingKey === item.key}
+                      dirty={dirtySet.has(item.key)}
+                      resetPending={pendingResets.has(item.key)}
                       customExpanded={Boolean(customExpanded[item.key])}
                       onCustomExpand={(open) => setCustomExpanded((prev) => ({ ...prev, [item.key]: open }))}
                       onChange={(val) => setDraftValue(item.key, val)}
-                      onReset={() => void handleReset(item.key)}
+                      onReset={() => handleQueueReset(item)}
                     />
                   ))}
                   {g.group === 'aux_llm' && (
                     <AuxThoughtDefaultsRow
                       items={auxThoughtDefaultItems}
-                      busy={saving || !!resettingKey}
+                      busy={saving}
                       onOpen={() => setDefaultsDialogOpen(true)}
                     />
                   )}
@@ -1262,27 +1330,56 @@ export function AdminSystemSettingsPage() {
 
           {hasChanges && (
             <div className="admin-sys-savebar" role="region" aria-label={t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
-              <span className="admin-sys-dirty" role="status">
-                {t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}
-              </span>
-              <div className="spacer" />
-              <div className="admin-sys-savebar-acts">
+              {dirtyListOpen && pendingSummaries.length > 0 && (
+                <ul id="admin-sys-dirty-list" className="admin-sys-savebar-list">
+                  {pendingSummaries.map((chg) => (
+                    <li key={chg.key}>
+                      <button
+                        type="button"
+                        className="admin-sys-savebar-item"
+                        onClick={() => {
+                          const el = document.querySelector<HTMLElement>(`[data-setting-item="${chg.key}"]`)
+                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                        }}
+                      >
+                        <span className="admin-sys-savebar-item-name">{chg.label}</span>
+                        <span className="admin-sys-savebar-item-val">{chg.summary}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="admin-sys-savebar-row">
                 <button
                   type="button"
-                  className="btn"
-                  disabled={saving || !!resettingKey}
-                  onClick={handleDiscard}
+                  className="admin-sys-dirty admin-sys-dirty-toggle"
+                  aria-expanded={dirtyListOpen}
+                  aria-controls="admin-sys-dirty-list"
+                  aria-label={t('admin.sysSettings.toggleChangesList')}
+                  onClick={() => setDirtyListOpen((v) => !v)}
                 >
-                  {t('admin.sysSettings.discard')}
+                  <span role="status">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+                  {dirtyListOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronUp size={15} aria-hidden="true" />}
                 </button>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={saving || !!resettingKey}
-                >
-                  <Save size={15} aria-hidden="true" />
-                  <span>{saving ? t('common.saving') : t('common.save')}</span>
-                </button>
+                <div className="spacer" />
+                <div className="admin-sys-savebar-acts">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={saving}
+                    onClick={handleDiscard}
+                  >
+                    {t('admin.sysSettings.discard')}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={saving}
+                  >
+                    <Save size={15} aria-hidden="true" />
+                    <span>{saving ? t('common.saving') : t('common.save')}</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1304,6 +1401,8 @@ export function AdminSystemSettingsPage() {
             }}
             allowEmptyClear={!auxUrlItem?.locked && !auxModelItem?.locked}
             canClearKey={Boolean(auxKeyItem?.value && !auxKeyItem.locked)}
+            saveLabel={t('admin.sysSettings.saveImmediate')}
+            immediateNote={t('admin.sysSettings.dialogImmediateNote')}
             onSave={handleAuxConnSave}
             onTest={handleAuxConnTest}
             onFetchModels={handleAuxFetchModels}
@@ -1330,6 +1429,8 @@ export function AdminSystemSettingsPage() {
             }}
             allowEmptyClear={!speechUrlItem?.locked && !speechModelItem?.locked}
             canClearKey={Boolean(speechKeyItem?.value && !speechKeyItem.locked)}
+            saveLabel={t('admin.sysSettings.saveImmediate')}
+            immediateNote={t('admin.sysSettings.dialogImmediateNote')}
             onSave={handleSpeechConnSave}
             onTest={handleSpeechConnTest}
             onFetchModels={handleSpeechFetchModels}
@@ -1340,9 +1441,7 @@ export function AdminSystemSettingsPage() {
         {defaultsDialogOpen && (
           <AuxThoughtDefaultsDialog
             items={auxThoughtDefaultItems}
-            resettingKey={resettingKey}
             onSave={handleAuxDefaultsSave}
-            onReset={handleReset}
             onClose={() => setDefaultsDialogOpen(false)}
           />
         )}
