@@ -77,11 +77,25 @@ export function FilesDialog(props: Props) {
 // a new ask of the page (start or reveal), gone to here, not by a new browser
 // (an upload going stays); active: its tab and page shown (a question of an
 // upload waits for it: not over another page).
-export function FilesBrowser(props: Omit<Props, 'onClose'> & { onFile: (path: string) => void; pane: string | null; go: number; active: boolean }) {
+export function FilesBrowser(
+  props: Omit<Props, 'onClose'> & { onFile: (path: string) => void; pane: string | null; go: number; active: boolean; onUploadingChange?: (count: number) => void },
+) {
   return <FilesPanel {...props} onClose={() => {}} docked={{ onFile: props.onFile }} />
 }
 
-function FilesPanel({ sessionId, start, reveal, onPath, onInsert, onClose, docked, pane, go = 0, active = true }: Props & { docked?: { onFile: (path: string) => void }; pane?: string | null; go?: number; active?: boolean }) {
+function FilesPanel({
+  sessionId,
+  start,
+  reveal,
+  onPath,
+  onInsert,
+  onClose,
+  docked,
+  pane,
+  go = 0,
+  active = true,
+  onUploadingChange,
+}: Props & { docked?: { onFile: (path: string) => void }; pane?: string | null; go?: number; active?: boolean; onUploadingChange?: (count: number) => void }) {
   const toast = useToast()
   const base = `/api/sessions/${sessionId}/files`
   const [path, setPath] = useState<string | null>(null)
@@ -125,6 +139,13 @@ function FilesPanel({ sessionId, start, reveal, onPath, onInsert, onClose, docke
   pathRef.current = path
   const uploadsRef = useRef<Upload[]>([])
   uploadsRef.current = uploads
+  const uploadingChangeRef = useRef(onUploadingChange)
+  uploadingChangeRef.current = onUploadingChange
+  const runningUploads = uploads.filter((u) => !u.error).length
+  useEffect(() => {
+    uploadingChangeRef.current?.(runningUploads)
+  }, [runningUploads])
+  useEffect(() => () => uploadingChangeRef.current?.(0), [])
   const pendingAsk = useRef<((ok: boolean) => void) | null>(null)
   // The file asked to be shown: marked while its folder is the one listed.
   // The folders opened in place under the one listed, as a tree (VS Code's

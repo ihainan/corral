@@ -17,3 +17,27 @@ export function viewRefusal(code: string | undefined): string | null {
   }
   return null
 }
+
+// Show a floating top toast for send failures only when the conversation is no
+// longer the active view; otherwise keep the feedback solely in the inline
+// banner above the composer so the header title is never covered and errors do
+// not duplicate.
+export function shouldToastSendError(opts: { sameBind: boolean; active: boolean }): boolean {
+  return !(opts.sameBind && opts.active)
+}
+
+const TERMINAL_ACTION_CODES = new Set([
+  'no_input',
+  'no_screen',
+  'cannot_verify',
+  'subagent_view',
+  'other_view',
+  'draft',
+  'box_draft',
+  'agent_waiting',
+  'picker',
+])
+
+export function needsTerminalActionOnSendError(code: string | undefined): boolean {
+  return !!code && TERMINAL_ACTION_CODES.has(code)
+}

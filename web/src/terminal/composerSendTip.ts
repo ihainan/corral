@@ -270,3 +270,32 @@ export function computeComposerTipBottomPx(
   }
   return base
 }
+
+export interface ComposerStopPlacement {
+  // Keep the Stop button anchored in the composer toolbar regardless of draft
+  // content or viewport size, so typing never moves Stop to the top header.
+  inComposer: boolean
+  // Only fall back to the top bar Stop button when the composer is hidden
+  // (e.g. replaced by an approval/question card).
+  inHeader: boolean
+  // Bare Esc in the composer stops the agent only from an empty input outside
+  // the brief post-send guard window.
+  escStops: boolean
+}
+
+export function resolveComposerStopPlacement(opts: {
+  pi: boolean
+  canPress: boolean
+  askHides: boolean
+  sending: boolean
+  sentAt: number
+  hasDraft: boolean
+  hasUpload: boolean
+}): ComposerStopPlacement {
+  const active = !opts.pi && opts.canPress
+  return {
+    inComposer: active && !opts.askHides,
+    inHeader: active && opts.askHides,
+    escStops: active && !opts.askHides && !opts.hasDraft && !opts.hasUpload && !opts.sending && !opts.sentAt,
+  }
+}

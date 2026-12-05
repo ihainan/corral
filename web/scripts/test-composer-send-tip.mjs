@@ -10,6 +10,7 @@ const { outputText } = ts.transpileModule(src, {
 })
 const {
   resolveComposerSendTips,
+  resolveComposerStopPlacement,
   shouldShowSendNowLabel,
   SEND_NOW_LABEL_MIN_W,
   SEND_TIP_LONG_PRESS_MS,
@@ -253,5 +254,39 @@ for (const key of [
   const hits = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
   assert.equal(hits?.length, 2, `expected zh and en entries for ${key}`)
 }
+
+// Stop button stays anchored in the composer regardless of draft state (019).
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: false, canPress: true, askHides: false, sending: false, sentAt: 0, hasDraft: false, hasUpload: false }),
+  { inComposer: true, inHeader: false, escStops: true },
+)
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: false, canPress: true, askHides: false, sending: false, sentAt: 0, hasDraft: true, hasUpload: false }),
+  { inComposer: true, inHeader: false, escStops: false },
+)
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: false, canPress: true, askHides: false, sending: false, sentAt: 1234, hasDraft: false, hasUpload: false }),
+  { inComposer: true, inHeader: false, escStops: false },
+)
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: false, canPress: true, askHides: true, sending: false, sentAt: 0, hasDraft: false, hasUpload: false }),
+  { inComposer: false, inHeader: true, escStops: false },
+)
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: false, canPress: false, askHides: false, sending: false, sentAt: 0, hasDraft: true, hasUpload: false }),
+  { inComposer: false, inHeader: false, escStops: false },
+)
+assert.deepEqual(
+  resolveComposerStopPlacement({ pi: true, canPress: true, askHides: false, sending: false, sentAt: 0, hasDraft: false, hasUpload: false }),
+  { inComposer: false, inHeader: false, escStops: false },
+)
+
+// Semantic labels distinguish Claude interrupt-and-send from Antigravity/Codex steer-this-turn (019).
+assert.match(i18nSrc, /'convo\.claudeSendNow': '打断并发送'/)
+assert.match(i18nSrc, /'convo\.claudeSendNow': 'Interrupt and send'/)
+assert.match(i18nSrc, /'convo\.agySendNow': '插入本轮'/)
+assert.match(i18nSrc, /'convo\.agySendNow': 'Steer this turn'/)
+assert.match(i18nSrc, /'convo\.sendNow': '打断并发送'/)
+assert.match(i18nSrc, /'convo\.sendNow': 'Interrupt and send'/)
 
 console.log('composer send tip tests: all passed')

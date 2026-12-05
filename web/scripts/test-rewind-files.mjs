@@ -14,6 +14,8 @@ const {
   rewindEditedFiles,
   formatRewindFiles,
   rewindDialogState,
+  shouldWarnRewindDraft,
+  stashRewindDraft,
   REWIND_FILES_MAX_SHOWN,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
@@ -214,5 +216,20 @@ assert.deepEqual(rewindDialogState('code', 2), {
   bodyKey: 'rewind.confirmCodeBody',
   confirmKey: 'rewind.confirmCode',
 })
+
+// 6. Unsent composer draft preservation across rewind (007)
+assert.equal(shouldWarnRewindDraft('', 'old message'), false)
+assert.equal(shouldWarnRewindDraft('   \n  ', 'old message'), false)
+assert.equal(shouldWarnRewindDraft('same text', 'same text'), false)
+assert.equal(shouldWarnRewindDraft('unsent new prompt', 'old message'), true)
+assert.equal(stashRewindDraft('', 'old message'), null)
+assert.equal(stashRewindDraft('   ', 'old message'), null)
+assert.equal(stashRewindDraft('old message', 'old message'), null)
+assert.equal(stashRewindDraft('unsent new prompt', 'old message'), 'unsent new prompt')
+
+const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+for (const key of ['rewind.draftReplaceNote', 'rewind.draftReplaced', 'rewind.restoreDraft']) {
+  assert.equal(i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length, 2, `expected zh and en for ${key}`)
+}
 
 console.log('rewindFiles: all tests passed')

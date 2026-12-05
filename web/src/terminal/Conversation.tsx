@@ -14,7 +14,7 @@ import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWo
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
-import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
@@ -30,7 +30,7 @@ import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
 import { ChangesView, type ChangesAgainst } from './changesView'
 import { SideQuestion } from './sideQuestion'
-import { Dock, dockKept, keepDock, type DockSink, type DockTab, type FilesAsk } from './dock'
+import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
 import { useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
@@ -411,6 +411,7 @@ export function ConversationView({
   onHostHistory,
   starting,
   sendError,
+  sendErrorAction,
   onClearSendError,
 }: {
   convo: Convo
@@ -446,6 +447,7 @@ export function ConversationView({
   onCopied: () => void
   composer?: ReactNode // (the terminal's composer, while it is open)
   sendError?: string // persistent send refusal shown above the composer until dismissed or retried
+  sendErrorAction?: { label: string; run: () => void }
   onClearSendError?: () => void
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
@@ -1811,6 +1813,8 @@ export function ConversationView({
     return () => mq.removeEventListener('change', on)
   }, [])
   const [dockOpen, setDockOpenState] = useState(() => dockKept().open)
+  const [dockUploads, setDockUploads] = useState(0)
+  const [confirmCloseDock, setConfirmCloseDock] = useState(false)
   const [dockTab, setDockTabState] = useState<DockTab>(() => dockKept().tab)
   const [dockW, setDockWState] = useState(() => dockKept().width)
   const [dockStart, setDockStart] = useState<{ against: ChangesAgainst; base?: string; n: number } | undefined>()
@@ -1824,6 +1828,18 @@ export function ConversationView({
     keepDock({ big: v })
   }
   const dockBtn = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!dockOpen || dockUploads === 0) setConfirmCloseDock(false)
+  }, [dockOpen, dockUploads])
+  const closeDockNow = () => {
+    setConfirmCloseDock(false)
+    setDockOpen(false)
+    requestAnimationFrame(() => dockBtn.current?.focus())
+  }
+  const requestCloseDock = () => {
+    if (shouldConfirmDockClose(dockUploads)) setConfirmCloseDock(true)
+    else closeDockNow()
+  }
   // (Another agent in the pane — its process or session: the card's last tap,
   // its base the last one's repository's, is not this one's — review, 11-15.)
   const bindIdent = convo.bind ? [convo.bind.pid, convo.bind.start, convo.bind.session].join(' ') : ''
@@ -2589,7 +2605,7 @@ export function ConversationView({
               type="button"
               className="icon-btn convo-tray-btn"
               aria-pressed={dockOpen}
-              onClick={() => setDockOpen(!dockOpen)}
+              onClick={() => (dockOpen ? requestCloseDock() : setDockOpen(true))}
               aria-label={t(dockOpen ? 'dock.close' : 'dock.open')}
               title={t(dockOpen ? 'dock.close' : 'dock.open')}
             >
@@ -3002,10 +3018,26 @@ export function ConversationView({
               <TriangleAlert size={14} aria-hidden="true" />
               {sendError}
             </span>
-            {onClearSendError && (
-              <button type="button" className="link-btn" onClick={onClearSendError}>
-                {t('common.close')}
-              </button>
+            {(sendErrorAction || onClearSendError) && (
+              <div className="convo-err-banner-acts">
+                {sendErrorAction && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      onClearSendError?.()
+                      sendErrorAction.run()
+                    }}
+                  >
+                    {sendErrorAction.label}
+                  </button>
+                )}
+                {onClearSendError && (
+                  <button type="button" className="link-btn" onClick={onClearSendError}>
+                    {t('common.close')}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -3208,11 +3240,19 @@ export function ConversationView({
           onExpand={setDockBig}
           width={dockW}
           onWidth={setDockW}
-          onClose={() => {
-            setDockOpen(false)
-            requestAnimationFrame(() => dockBtn.current?.focus())
-          }}
+          onClose={requestCloseDock}
+          onUploadingChange={setDockUploads}
           active={active}
+        />
+      )}
+      {confirmCloseDock && dockUploads > 0 && (
+        <Confirm
+          title={t('files.leaveTitle')}
+          body={t('files.leaveBody', { n: dockUploads })}
+          confirm={t('files.leaveConfirm')}
+          danger
+          onClose={() => setConfirmCloseDock(false)}
+          onConfirm={closeDockNow}
         />
       )}
       </div>

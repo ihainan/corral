@@ -4,13 +4,13 @@ import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Chevron
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
-import { resolveComposerSendTips } from '../terminal/composerSendTip'
+import { resolveComposerSendTips, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
 import { useSession } from '../app'
-import { getLang, t, type I18nKey } from '../i18n'
+import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -58,7 +58,9 @@ import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
-import { viewRefusal } from '../terminal/sendView'
+import { classifyCloseAgentError } from '../terminal/closeAgentError'
+import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
+import { needsTerminalActionOnSendError, shouldToastSendError, viewRefusal } from '../terminal/sendView'
 import {
   composerBlockKey,
   decideLiveTerminal,
@@ -137,6 +139,16 @@ import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from 
 import { AgentIcon, agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
 import { keyboardIsUp } from '../keyboard'
+
+function closeAgentError(e: unknown): { human: string } {
+  const res = classifyCloseAgentError(
+    e instanceof ApiError ? { status: e.status, code: e.code, message: e.message } : undefined,
+    (code) => hasKey('error.' + code),
+  )
+  if (res.shouldRefresh) readSessionsNow()
+  if (res.kind === 'api_error' && e instanceof ApiError) return { human: errorText(e) }
+  return { human: res.kind === 'key' ? t(res.key) : t('agents.closeErr.failed') }
+}
 
 // The session a Codex not yet begun on its log is sent to (the gateway's convoNoSession).
 const NO_SESSION = '00000000-0000-0000-0000-000000000000'
@@ -2376,7 +2388,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             try {
               await api('POST', `/api/sessions/${fallbackClosing.s.id}/herdr`, { action: 'close_pane', target: fallbackClosing.row!.a.pane_id })
             } catch (e) {
-              throw { human: e instanceof ApiError && e.code === 'herdr_busy' ? t('herdr.busy') : t('sc.herdrFailed') }
+              throw closeAgentError(e)
             }
             handleAgentClosed(fallbackClosing.key)
           }}
@@ -3574,8 +3586,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
   const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string } | null>(null)
-  const [sendErr, setSendErr] = useState<{ bind: string; text: string } | null>(null)
+  const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction } | null>(null)
   if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
+  const bindKeyNow = useRef(bindKey)
+  bindKeyNow.current = bindKey
+  const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
+    if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
+      toast(msg, true, action)
+    } else {
+      setSendErr({ bind: sentBind, text: msg, action })
+    }
+  }
   if (modelSwitchErr && modelSwitchErr.bind !== bindKey) setModelSwitchErr(null)
   // (Said once: a switch here left the default of new sessions changed, as
   // where its request was given up and it was found after.)
@@ -4676,9 +4697,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const timer = setTimeout(() => setSentAtState(0), Math.max(0, sentAt + STOP_AFTER_SEND_MS - Date.now()))
     return () => clearTimeout(timer)
   }, [sentAt])
-  const stopShown = canPress && !draft.trim() && !up && !sending && !sentAt
   // (The question's card in the box's place: the box, its stop too, out of sight.)
   const askHides = !!(waits && replyTo && agent?.status === 'blocked' && !answered && (convo.status === 'ready' || convo.status === 'none') && !draft.trim() && !up)
+  const stopPlacement = resolveComposerStopPlacement({
+    pi,
+    canPress,
+    askHides,
+    sending,
+    sentAt,
+    hasDraft: !!draft.trim(),
+    hasUpload: !!up,
+  })
   // (queue: a Codex's, queued after its turn — Tab, its own "tab to queue
   // message" — not into the turn it is at, as Enter is.)
   const send = (queue?: true) => {
@@ -4697,6 +4726,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const was = draft // (what is typed meanwhile is a new draft: it stays)
     const shown = normalizeSendText(was)
     onInteract?.()
+    const sentBind = bindKey
     setSendErr(null)
     setSending(true)
     setSentAt(Date.now())
@@ -4782,7 +4812,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           return
         }
         const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
-        const liveHint = liveRes?.action
+        const liveHint =
+          liveRes?.action ??
+          (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
+            ? { label: t('convo.showTerminal'), run: openTerminal }
+            : undefined)
         // Whether it went is not known (the gateway lost the host on the way,
         // or the answer was lost on its way here): it is looked for as one
         // sent, the draft staying until it is seen.
@@ -4791,7 +4825,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           // to another view before Enter. Not typed again from here — sent
           // again, it would be there twice: Enter, in the terminal. Looked for
           // as one sent meanwhile.)
-          toast(e.code === 'typed_not_sent' ? t('agents.typedNotSent') : e.code === 'enter_not_taken' ? t('agents.enterNotTaken') : t('convo.err.typedOtherView'), true)
+          const msg = e.code === 'typed_not_sent' ? t('agents.typedNotSent') : e.code === 'enter_not_taken' ? t('agents.enterNotTaken') : t('convo.err.typedOtherView')
+          reportSendError(sentBind, msg, liveHint)
           mark({ state: 'waiting', was })
           return
         }
@@ -4804,8 +4839,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
           // (It is looked for as one sent; the draft comes back until it is seen.)
           const msg = t('agents.sendUnknown')
-          setSendErr({ bind: bindKey, text: msg })
-          toast(msg, true, liveHint)
+          reportSendError(sentBind, msg, liveHint)
           putBack()
           mark({ state: 'waiting', was })
         } else {
@@ -4817,27 +4851,23 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           // read yet; read now, to be sent again there.)
           if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
             convo.refresh()
-            const msg = t('agents.codexBegun')
-            setSendErr({ bind: bindKey, text: msg })
-            return toast(msg, true)
+            reportSendError(sentBind, t('agents.codexBegun'))
+            return
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
           if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
-            const msg = t('agents.codexDraft')
-            setSendErr({ bind: bindKey, text: msg })
-            return toast(msg, true, liveHint)
+            reportSendError(sentBind, t('agents.codexDraft'), liveHint)
+            return
           }
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
             convo.refresh()
-            const msg = t('agents.changedRefresh')
-            setSendErr({ bind: bindKey, text: msg })
-            return toast(msg, true)
+            reportSendError(sentBind, t('agents.changedRefresh'))
+            return
           }
           const msg = refusal(e, false)
-          setSendErr({ bind: bindKey, text: msg })
-          toast(msg, true, liveHint)
+          reportSendError(sentBind, msg, liveHint)
         }
       })
       .finally(() => {
@@ -5035,7 +5065,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             // (Escape stops it, as in its terminal: from an empty box only, where it has no words to
             // take back, and no panel over the page is what it would be meant for.)
             // (A key held: for what it first closed, not on to stopping it.)
-            if (e.key === 'Escape' && !e.repeat && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && stopShown && !firstShown(ESC_HELD)) {
+            if (e.key === 'Escape' && !e.repeat && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && stopPlacement.escStops && !firstShown(ESC_HELD)) {
               e.preventDefault()
               press('stop')
               return
@@ -5176,24 +5206,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
             </span>
           )}
-          {/* (One in its place: stop while it works and nothing is to be
-              sent, see stopShown; else send. Send with nothing in the box
-              is grey, but while a file goes up: pressed, it says to wait.) */}
-          {/* (A phone, its bar without a stop: one kept beside send while
-              something is written, so a draft never stands between the
-              person and stopping it.) */}
-          {!stopShown && lead && canPress && !sending && !sentAt && (
-            <button type="button" className="composer-send is-stop" onClick={() => press('stop')} aria-label={t('convo.stop')} title={t('convo.stop')}>
-              <Square size={14} fill="currentColor" strokeWidth={0} />
-            </button>
-          )}
           <ComposerModelSlot shown={!(waits && agent?.status === 'blocked') && !askHides && !panelOpen} />
           <MicButton dictation={dictation} isTouch={isTouch} />
-          {stopShown ? (
-            <button type="button" className="composer-send is-stop" onClick={() => press('stop')} aria-label={t('convo.stop')} title={t('convo.stop') + (isTouch ? '' : ' (Esc)')}>
-              <Square size={14} fill="currentColor" strokeWidth={0} />
-            </button>
-          ) : (() => {
+          {(() => {
             const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
             const tipPlan = resolveComposerSendTips({
               agent: tipAgent,
@@ -5224,6 +5239,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                       </>
                     )}
                   </ComposerActionBtn>
+                )}
+                {stopPlacement.inComposer && (
+                  <button
+                    type="button"
+                    className="composer-send is-stop"
+                    disabled={sending}
+                    onClick={() => press('stop')}
+                    aria-label={t('convo.stop')}
+                    title={t('convo.stop') + (!isTouch && stopPlacement.escStops ? ' (Esc)' : '')}
+                  >
+                    <Square size={14} fill="currentColor" strokeWidth={0} />
+                  </button>
                 )}
                 <ComposerActionBtn
                   className="composer-send"
@@ -5834,19 +5861,41 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       ask={
         waits && replyTo ? (
           // (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.)
-          <InlineReply key={replyTo.key} target={replyTo} resizedAt={0} active={kActive} held={() => false} call={asked} pending={pendingCall} agentVersion={convo.meta?.version} onTyped={onInteract} onAct={onInteract} onAnswered={(yes) => {
-            setAnswered(yes)
-            // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
-            const pane = cur.pane
-            if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-          }} waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined} />
+          <InlineReply
+            key={replyTo.key}
+            target={replyTo}
+            resizedAt={0}
+            active={kActive}
+            held={() => false}
+            call={asked}
+            pending={pendingCall}
+            agentVersion={convo.meta?.version}
+            onTyped={onInteract}
+            onAct={onInteract}
+            onRefreshStatus={() => {
+              readSessionsNow()
+              convo.refresh()
+            }}
+            onNotWaiting={() => {
+              setAnswered(true)
+              const pane = cur.pane
+              if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              readSessionsNow()
+              convo.refresh()
+            }}
+            onAnswered={(yes) => {
+              setAnswered(yes)
+              // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
+              const pane = cur.pane
+              if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+            }}
+            waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
+          />
         ) : undefined
       }
-      // (The bar's stop only where the box's one is not there: words or files
-      // in the box make it send, or a question's card stands in its place —
-      // 11-04. A phone: the composer's button stops it, the bar keeps the room
-      // for the name.)
-      onStop={!pi && canPress && !lead && (!!draft.trim() || !!up || askHides) ? () => press('stop') : undefined}
+      // (The top bar's stop is only shown when the composer itself is hidden
+      // behind an approval card; otherwise Stop stays anchored in the composer.)
+      onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}
@@ -5914,6 +5963,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       onCopied={() => toast(t('common.copied'))}
       composer={composer}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
+      sendErrorAction={sendErr?.bind === bindKey ? sendErr.action : undefined}
       onClearSendError={() => setSendErr(null)}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
@@ -6060,9 +6110,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     {rewinding && (
       <RewindDialog
         target={rewinding}
+        hasDraft={shouldWarnRewindDraft(draft, rewinding.text)}
         onRefresh={() => convo.refresh()}
         onDone={(text, warning, restoredFiles) => {
           onInteract?.()
+          const prevDraft = stashRewindDraft(draft, text)
+          const key = draftKey
           setRewinding(null)
           setDraft(text)
           requestAnimationFrame(() => {
@@ -6072,8 +6125,33 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             f.setSelectionRange(f.value.length, f.value.length)
           })
           convo.refresh()
-          if (warning === 'input_not_cleared') toast(t('rewind.err.input_not_cleared'), true)
-          else if (restoredFiles && restoredFiles > 0) toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }))
+          const restore =
+            prevDraft !== null
+              ? {
+                  label: t('rewind.restoreDraft'),
+                  run: () => {
+                    keepDraft(key, prevDraft)
+                    if (draftKeyNow.current === key) {
+                      histPos.current = null
+                      setDraftShown(() => prevDraft)
+                      requestAnimationFrame(() => {
+                        const f = field.current
+                        if (!f) return
+                        f.focus()
+                        f.setSelectionRange(f.value.length, f.value.length)
+                      })
+                    }
+                  },
+                }
+              : undefined
+          if (warning === 'input_not_cleared') {
+            toast(t('rewind.err.input_not_cleared'), true)
+            if (restore) toast(t('rewind.draftReplaced'), false, restore)
+          } else if (restoredFiles && restoredFiles > 0) {
+            toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+          } else if (restore) {
+            toast(t('rewind.draftReplaced'), false, restore)
+          }
         }}
         onClose={() => setRewinding(null)}
       />
@@ -6107,7 +6185,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           try {
             await api('POST', `/api/sessions/${closing.s.id}/herdr`, { action: 'close_pane', target: closing.row!.a.pane_id })
           } catch (e) {
-            throw { human: e instanceof ApiError && e.code === 'herdr_busy' ? t('herdr.busy') : t('sc.herdrFailed') }
+            throw closeAgentError(e)
           }
           onClosed(closing.key)
         }}

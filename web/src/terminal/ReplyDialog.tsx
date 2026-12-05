@@ -11,7 +11,8 @@ import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
-import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
+import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
+import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
 import { AskHookHint, asksFromScreen } from './askHook'
@@ -134,7 +135,28 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
 // pane, so the screen is read again a moment later.
 // onSent: after an answer went through.
 // quiet: no toast once sent (the card in the thread says so in its place).
-export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onStart, quiet }: { onLoaded?: () => void; resizedAt?: number; onSent: () => void; onStart?: () => void; quiet?: boolean }) {
+export function useReply(
+  target: ReplyTarget,
+  {
+    onLoaded,
+    resizedAt,
+    onSent,
+    onStart,
+    onRefreshStatus,
+    onNotWaitingDismiss,
+    guard,
+    quiet,
+  }: {
+    onLoaded?: () => void
+    resizedAt?: number
+    onSent: () => void
+    onStart?: () => void
+    onRefreshStatus?: () => void
+    onNotWaitingDismiss?: () => void
+    guard?: AskSubmitGuard
+    quiet?: boolean
+  },
+) {
   const toast = useToast()
   const base = target.key
   const targetRef = useRef(target)
@@ -143,6 +165,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   const [failed, setFailed] = useState(false)
   const [reading, setReading] = useState(false) // the screen is being read (again)
   const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'menu' | 'unreadable'>('')
+  const [notWaitingState, setNotWaitingState] = useState<'' | 'dismissed' | 'in_terminal'>('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
@@ -172,6 +195,12 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   loadedRef.current = onLoaded
   const startRef = useRef(onStart)
   startRef.current = onStart
+  const refreshStatusRef = useRef(onRefreshStatus)
+  refreshStatusRef.current = onRefreshStatus
+  const notWaitingDismissRef = useRef(onNotWaitingDismiss)
+  notWaitingDismissRef.current = onNotWaitingDismiss
+  const guardRef = useRef(guard)
+  guardRef.current = guard
 
   const load = async () => {
     const n = ++seq.current
@@ -183,6 +212,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
       loadedRef.current?.()
       setScreen(s)
       setChanged('')
+      setNotWaitingState('')
       setError('')
     } catch {
       if (n === seq.current) setFailed(true)
@@ -191,6 +221,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
     }
   }
   useEffect(() => {
+    setNotWaitingState('')
     void load()
     return () => {
       seq.current++
@@ -209,11 +240,40 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resizedAt])
 
+  // On a `not_waiting` refusal, immediately refresh agent status and re-read the
+  // terminal screen: if the prompt is gone, collapse the card; if the terminal
+  // still shows the prompt, guide the user to choose directly in the terminal.
+  const handleNotWaiting = async () => {
+    const n = ++seq.current
+    refreshStatusRef.current?.()
+    let fresh: Screen | null = null
+    try {
+      fresh = await targetRef.current.screen()
+    } catch {
+      fresh = null
+    }
+    if (!live.current || n !== seq.current) return
+    if (classifyNotWaitingScreen(fresh, targetRef.current.agent) === 'in_terminal' && fresh) {
+      setScreen(fresh)
+      setChanged('')
+      setNotWaitingState('in_terminal')
+      setError(t('reply.notDeliveredInTerminal'))
+    } else {
+      setChanged('')
+      setNotWaitingState('dismissed')
+      setError(t('reply.notWaiting'))
+      notWaitingDismissRef.current?.()
+    }
+  }
+
   const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
     if (!screen || busy) return
+    if (guardRef.current && !guardRef.current.canSubmit()) return
+    guardRef.current?.markSubmit()
     startRef.current?.()
     setBusy(true)
     setError('')
+    setNotWaitingState('')
     seq.current++ // a refresh still on its way must not replace what this answer meets
     setReading(false)
     try {
@@ -240,8 +300,9 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
         if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
         else void load().then(() => live.current && setChanged(e.code === 'already_answered' ? 'answered' : 'changed'))
         setChanged(e.code === 'already_answered' ? 'answered' : 'changed')
-      } else if (e instanceof ApiError && e.code === 'not_waiting') setError(t('reply.notWaiting'))
-      else if (e instanceof ApiError && e.code === 'cannot_verify') setError(t('reply.cannotVerify'))
+      } else if (e instanceof ApiError && e.code === 'not_waiting') {
+        void handleNotWaiting()
+      } else if (e instanceof ApiError && e.code === 'cannot_verify') setError(t('reply.cannotVerify'))
       else setError(e instanceof ApiError && (e.code === 'herdr_busy' || e.code === 'busy') ? t('herdr.busy') : errorText(e))
     } finally {
       if (live.current) setBusy(false)
@@ -253,14 +314,26 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, busy, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
 // Answer an agent in a herdr pane: its screen as it is now, the choices on
 // it, Enter, Esc, or a line of text (see useReply).
 export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: { sessionId: string; agent: HerdrAgent; onLoaded?: () => void; onClose: () => void; resizedAt?: number }) {
-  const { screen, failed, reading, changed, busy: replying, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), { onLoaded, resizedAt, onSent: onClose })
+  const lastSubmitAt = useRef(0)
+  const submitGuard: AskSubmitGuard = {
+    canSubmit: () => !isAskCooldownActive(lastSubmitAt.current, Date.now()),
+    markSubmit: () => {
+      lastSubmitAt.current = Date.now()
+    },
+  }
+  const { screen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: replying, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+    onLoaded,
+    resizedAt,
+    onSent: onClose,
+    guard: submitGuard,
+  })
   // (Open still: a Codex answer in the person's words goes no further once it is closed — review p11-6.)
   const openNow = useRef(true)
   useEffect(() => {
@@ -269,7 +342,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
       openNow.current = false
     }
   }, [])
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }))
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, submitGuard.canSubmit)
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
   // The end of the screen is where the question is; where the screen is
@@ -305,7 +378,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const cleanText = normalizeInlineText(text).trim()
   const cxWords = cxq && !cxStuck ? cleanText : ''
   const codexOwn = (n: number, words: string) => {
-    if (!screen || busy || !askedKey) return
+    if (!screen || busy || !askedKey || !submitGuard.canSubmit()) return
+    submitGuard.markSubmit()
     const q = askedKey
     setOwn({ busy: true, error: '', stuck: '' })
     codexAnswerWith(target, screen, n, words, () => openNow.current && document.visibilityState === 'visible')
@@ -315,6 +389,11 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
         onClose()
       })
       .catch((e) => {
+        if (e instanceof ApiError && e.code === 'not_waiting') {
+          setOwn({ busy: false, error: '', stuck: '' })
+          void handleNotWaiting()
+          return
+        }
         if (isCorraldUnknownResult(e)) {
           setOwn({ busy: false, error: t('corrald.unknownResult'), stuck: q })
         } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
@@ -361,6 +440,21 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               {t(changed === 'answered' ? 'reply.answered' : 'reply.changed')}
             </p>
           ) : null}
+          {(error || own.error) &&
+            (notWaitingState === 'in_terminal' && !own.error ? (
+              <div className="convo-ask-conflict" role="alert">
+                <p className="convo-ask-conflict-text">{error}</p>
+                {!screenOpen && opts.length > 0 && (block || questionOnly) && (
+                  <button type="button" className="btn btn-sm convo-ask-act" onClick={() => setScreenOpen(true)}>
+                    {t('reply.showScreen')}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="err" role="alert">
+                {own.error || error}
+              </p>
+            ))}
           {opts.length > 0 && (
             <div className="reply-choices" role="group" aria-label={t('reply.choices')}>
               {opts.map((o) => {
@@ -428,11 +522,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               </button>
             )}
           </div>
-          {(error || own.error) && (
-            <p className="err" role="alert">
-              {own.error || error}
-            </p>
-          )}
         </>
       )}
       <div className="dialog-actions">
@@ -452,7 +541,13 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
 // (Of this screen only: another screen's choice of the same number is
 // another choice, asked anew. Enter takes the choice marked on the screen,
 // so it asks as that one does.)
-function useConfirm(screen: { text: string; digest: string } | null, opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[], send: (keys: string[], choice?: string) => void, onStart?: () => void) {
+function useConfirm(
+  screen: { text: string; digest: string } | null,
+  opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[],
+  send: (keys: string[], choice?: string) => void,
+  onStart?: () => void,
+  canAct?: () => boolean,
+) {
   const [asked, setAsked] = useState<{ key: string; digest: string } | null>(null)
   const digest = screen?.digest ?? ''
   useEffect(() => {
@@ -461,6 +556,7 @@ function useConfirm(screen: { text: string; digest: string } | null, opts: { key
     return () => clearTimeout(tm)
   }, [asked])
   const choose = (key: string, given?: string[]) => {
+    if (canAct && !canAct()) return
     onStart?.()
     const o = opts.find((x) => x.key === key)
     const keys = given ?? o?.keys ?? [key] // (a row chosen by the arrows: its own keys — cursorMenu)
@@ -472,6 +568,7 @@ function useConfirm(screen: { text: string; digest: string } | null, opts: { key
   // menu is at its end; one before it is of earlier output). None told,
   // where a choice lasts, Enter asks for its second too.
   const enter = () => {
+    if (canAct && !canAct()) return
     onStart?.()
     const marks = screen ? [...screen.text.matchAll(/^[\s│┃|]*❯\s*(\d)[.)]/gm)] : []
     const m = marks.length ? marks[marks.length - 1][1] : null
@@ -576,16 +673,26 @@ function Countdown({ secs }: { secs: number }) {
   )
 }
 
-// Keys that answer the card while it shows and no field has them: a
-// choice's number, Esc for no. (The terminal's own field counts as none:
-// the key is the card's, not the pane's.) While an answer is on its way, or
-// sent, or a key is held, such keys go nowhere: not on to the pane, where
+// Keys that answer the card while it shows and no field has them: a choice's
+// number. Esc only leaves card focus (consistent with Esc dismissing popups
+// across the app) instead of sending a refusal. While an answer is on its way,
+// or sent, or a key is held, digit keys go nowhere: not on to the pane, where
 // they would answer what comes next without the screen being checked.
 // Not with a modifier (the key bar's latched ones too: held), while an input
 // method composes, or while a menu or dialog is open (Esc is its).
-function useAnswerKeys(on: boolean, ready: boolean, keys: string[], held: (() => boolean) | undefined, card: { current: HTMLElement | null }, onKey: (k: string) => void) {
+function useAnswerKeys(
+  on: boolean,
+  ready: boolean,
+  keys: string[],
+  held: (() => boolean) | undefined,
+  card: { current: HTMLElement | null },
+  onKey: (k: string) => void,
+  onBlurCard: () => void,
+) {
   const ref = useRef(onKey)
   ref.current = onKey
+  const blurRef = useRef(onBlurCard)
+  blurRef.current = onBlurCard
   const heldRef = useRef(held)
   heldRef.current = held
   const readyRef = useRef(ready)
@@ -593,21 +700,28 @@ function useAnswerKeys(on: boolean, ready: boolean, keys: string[], held: (() =>
   const list = keys.join(' ')
   useEffect(() => {
     if (!on) return
-    const ks = list.split(' ')
+    const ks = list ? list.split(' ') : []
     const handle = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229 || heldRef.current?.()) return
-      const el = e.target as HTMLElement | null
-      const typing = !!el && !el.classList.contains('xterm-helper-textarea') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
       // (The changes panel open over this conversation: it may cover the card, and Esc is its.)
-      if (typing || modalShown('[aria-modal="true"], [role="menu"], [role="dialog"]') || card.current?.closest('.convo')?.querySelector('.convo-panel')) return
+      if (modalShown('[aria-modal="true"], [role="menu"], [role="dialog"]') || card.current?.closest('.convo')?.querySelector('.convo-panel')) return
       // (Only with the card in hand, its focus in it: not a key pressed for
       // the page, the card out of sight.)
       if (card.current && !card.current.contains(document.activeElement)) return
-      const k = e.key === 'Escape' ? 'esc' : e.key
-      if (!ks.includes(k) && !/^[0-9]$/.test(k)) return
+      const decision = resolveAskAnswerKey(e.key, ks)
+      if (decision.action === 'blur') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!e.repeat) blurRef.current()
+        return
+      }
+      const el = e.target as HTMLElement | null
+      const typing = !!el && !el.classList.contains('xterm-helper-textarea') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
+      if (typing) return
+      if (decision.action === 'ignore' && !/^[0-9]$/.test(e.key)) return
       e.preventDefault()
       e.stopPropagation()
-      if (!e.repeat && readyRef.current && ks.includes(k)) ref.current(k)
+      if (!e.repeat && readyRef.current && decision.action === 'choose') ref.current(decision.key)
     }
     window.addEventListener('keydown', handle, true)
     return () => window.removeEventListener('keydown', handle, true)
@@ -665,7 +779,37 @@ function useFreshAsk(id: string): boolean {
   return at.id === id && at.fresh
 }
 
-export function InlineReply({ target, onLoaded, resizedAt, active = true, held, call, pending, onAnswered, onTyped, onAct, waitSince, agentVersion }: { target: ReplyTarget; onLoaded?: () => void; resizedAt?: number; active?: boolean; held?: () => boolean; call?: ConvoTool; pending?: ConvoTool; onAnswered?: (yes: boolean) => void; onTyped?: () => void; onAct?: () => void; waitSince?: number; agentVersion?: string }) {
+export function InlineReply({
+  target,
+  onLoaded,
+  resizedAt,
+  active = true,
+  held,
+  call,
+  pending,
+  onAnswered,
+  onRefreshStatus,
+  onNotWaiting,
+  onTyped,
+  onAct,
+  waitSince,
+  agentVersion,
+}: {
+  target: ReplyTarget
+  onLoaded?: () => void
+  resizedAt?: number
+  active?: boolean
+  held?: () => boolean
+  call?: ConvoTool
+  pending?: ConvoTool
+  onAnswered?: (yes: boolean) => void
+  onRefreshStatus?: () => void
+  onNotWaiting?: () => void
+  onTyped?: () => void
+  onAct?: () => void
+  waitSince?: number
+  agentVersion?: string
+}) {
   const act = onAct ?? onTyped
   const toast = useToast()
   const showTerminal = useContext(ShowTerminal)
@@ -676,7 +820,23 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   useEffect(() => () => answeredRef.current?.(false), [])
   const [shown, setShown] = useState(false)
   const answered = useRef('')
-  const { screen, setScreen, failed, reading, changed, busy: sending, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, { onLoaded, resizedAt, onStart: act, onSent: () => setSent(answered.current), quiet: true })
+  const lastSubmitAt = useRef(0)
+  const submitGuard: AskSubmitGuard = {
+    canSubmit: () => !isAskCooldownActive(lastSubmitAt.current, Date.now()),
+    markSubmit: () => {
+      lastSubmitAt.current = Date.now()
+    },
+  }
+  const { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: sending, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+    onLoaded,
+    resizedAt,
+    onStart: act,
+    onSent: () => setSent(answered.current),
+    onRefreshStatus,
+    onNotWaitingDismiss: onNotWaiting,
+    guard: submitGuard,
+    quiet: true,
+  })
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
   // failed: said so, not offered again on this prompt.
@@ -694,7 +854,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const [amendError, setAmendError] = useState('')
   const [amendStuck, setAmendStuck] = useState('')
   const amend = (n: number, yes: boolean, words: string) => {
-    if (!screen || amending) return
+    if (!screen || amending || !submitGuard.canSubmit()) return
+    submitGuard.markSubmit()
     act?.()
     setAmending(true)
     setAmendError('')
@@ -705,6 +866,10 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         setSent(on)
       })
       .catch((e) => {
+        if (e instanceof ApiError && e.code === 'not_waiting') {
+          void handleNotWaiting()
+          return
+        }
         if (isCorraldUnknownResult(e)) {
           setAmendStuck(on)
           setAmendError(t('corrald.unknownResult'))
@@ -724,9 +889,10 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   // Not known what came of it: said so, not offered again on this question.
   const [codexStuck, setCodexStuck] = useState('') // (the question, as codexQuestionKey, whose answer is not known to have gone)
   const codexOwn = (n: number, words: string) => {
-    if (!screen || amending) return
+    if (!screen || amending || !submitGuard.canSubmit()) return
     const asked = codexQuestionKey(screen.text)
     if (!asked) return
+    submitGuard.markSubmit()
     act?.()
     setAmending(true)
     setAmendError('')
@@ -738,6 +904,10 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         setSent(on)
       })
       .catch((e) => {
+        if (e instanceof ApiError && e.code === 'not_waiting') {
+          void handleNotWaiting()
+          return
+        }
         if (isCorraldUnknownResult(e)) {
           setCodexStuck(asked)
           setAmendError(t('corrald.unknownResult'))
@@ -767,7 +937,15 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   // (Told first by when it began to wait — one wait, one question, known as the card comes,
   // gone back to or not; else by its call, from the log or read off the screen — review2.)
   const fresh = useFreshAsk(target.key + '|' + (waitSince ? '@' + waitSince : (call?.id ?? pending?.id ?? fromScreen?.id ?? '')))
-  const driven = useDrive(screen, setScreen, load, () => setSent(answered.current), logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')), act)
+  const driven = useDrive(
+    screen,
+    setScreen,
+    load,
+    () => setSent(answered.current),
+    logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
+    act,
+    { onNotWaiting: () => void handleNotWaiting(), guard: submitGuard },
+  )
   const busy = sending || driven.busy || amending
   const error = sendError || driven.error || amendError
   const state = !driven.unsure ? read : ({ kind: 'unknown' } as const)
@@ -929,21 +1107,54 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act)
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, submitGuard.canSubmit)
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
   const shownLive = needScreen && !!target.live && !failed && !structured && !settlingAsk
-  useAnswerKeys(active && !structured && !shownLive && !settlingAsk, ready, [...opts.map((o) => o.key), 'esc'], held, cardRef, (k) => {
-    act?.()
-    if (k === 'esc') void send({ keys: [k] })
-    else if (cxWords) codexOwn(Number(k), cxWords)
-    else confirm.choose(k)
-  })
+  useAnswerKeys(
+    active && !structured && !shownLive && !settlingAsk,
+    ready,
+    opts.map((o) => o.key),
+    held,
+    cardRef,
+    (k) => {
+      if (!submitGuard.canSubmit()) return
+      act?.()
+      if (cxWords) codexOwn(Number(k), cxWords)
+      else confirm.choose(k)
+    },
+    () => {
+      setArmedFor('')
+      const el = document.activeElement
+      if (el instanceof HTMLElement && cardRef.current?.contains(el)) el.blur()
+    },
+  )
+  if (notWaitingState === 'dismissed') return null
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+  // Errors are rendered at the top of the bottom-anchored card so option buttons
+  // never shift upward underneath the pointer on failure.
+  const errorBanner = error ? (
+    notWaitingState === 'in_terminal' ? (
+      <div className="convo-ask-conflict convo-ask-err-top" role="alert">
+        <p className="convo-ask-conflict-text">{error}</p>
+        <button
+          type="button"
+          className="btn btn-sm convo-ask-act"
+          onClick={() => (showTerminal ? showTerminal() : setShown(true))}
+        >
+          {t(showTerminal ? 'convo.openTerminal' : 'convo.showScreen')}
+        </button>
+      </div>
+    ) : (
+      <p className="err convo-ask-err-top" role="alert">
+        {error}
+      </p>
+    )
+  ) : null
   // (What it asks not made out: the terminal itself, with its colours and its
   // layout, keys going to it. Not the words of a screen and two buttons: that
   // was a third way of showing it, worse than either.)
@@ -973,13 +1184,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   if (structured && screen && (asking || state.kind === 'review')) {
     return (
       <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} aria-busy={busy}>
-        {state.kind === 'question' && asking ? (
-          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} />
-        ) : state.kind === 'review' ? (
-          <ReviewPanel shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} alive={stillHere} onAct={act} />
-        ) : state.kind === 'plan' && call ? (
-          <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
-        ) : null}
+        {errorBanner}
         {changed === 'menu' ? (
           <div className="convo-ask-conflict" role="alert">
             <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
@@ -992,6 +1197,13 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
             {t(changed === 'answered' ? 'reply.answered' : 'reply.changed')}
           </p>
         ) : null}
+        {state.kind === 'question' && asking ? (
+          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} />
+        ) : state.kind === 'review' ? (
+          <ReviewPanel shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} alive={stillHere} onAct={act} />
+        ) : state.kind === 'plan' && call ? (
+          <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
+        ) : null}
         <div className="convo-ask-more">
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
@@ -1001,11 +1213,6 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
           </button>
         </div>
         {shown && screenBox}
-        {error && (
-          <p className="err" role="alert">
-            {error}
-          </p>
-        )}
         {hookHint}
       </div>
     )
@@ -1031,6 +1238,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
       : opts
   return (
     <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} onPointerDown={arm} onFocus={arm}>
+      {errorBanner}
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
@@ -1175,11 +1383,6 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
             </div>
           )}
           {shown && !needScreen && screenBox}
-          {error && (
-            <p className="err" role="alert">
-              {error}
-            </p>
-          )}
         </>
       )}
     </div>

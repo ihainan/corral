@@ -8,7 +8,7 @@ const src = readFileSync(srcPath, 'utf8')
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
-const { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, parseDockKept } = await import(
+const { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, parseDockKept, shouldConfirmDockClose } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -48,5 +48,17 @@ assert.deepEqual(JSON.parse(fakeStorage.getItem('corral.dock')), {
   width: DOCK_W.max,
   big: false,
 })
+
+// 5. Closing the dock requires confirmation while any file upload is running/queued (014).
+assert.equal(shouldConfirmDockClose(0), false)
+assert.equal(shouldConfirmDockClose(-1), false)
+assert.equal(shouldConfirmDockClose(1), true)
+assert.equal(shouldConfirmDockClose(3), true)
+
+const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+assert.match(convoSrc, /onClick=\{\(\) => \(dockOpen \? requestCloseDock\(\) : setDockOpen\(true\)\)\}/)
+assert.match(convoSrc, /onClose=\{requestCloseDock\}/)
+assert.match(convoSrc, /onUploadingChange=\{setDockUploads\}/)
+assert.match(convoSrc, /title=\{t\('files\.leaveTitle'\)\}/)
 
 console.log('dock state tests: ok')

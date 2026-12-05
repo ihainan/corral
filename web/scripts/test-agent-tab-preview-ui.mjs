@@ -317,6 +317,9 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
         .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '')
         .replace(/[\n\t]+/g, ' '),
     isCorraldUnknownResult: () => false,
+    isAskCooldownActive: () => false,
+    classifyNotWaitingScreen: () => 'dismiss',
+    resolveAskAnswerKey: (k, ks) => (k === 'Escape' ? { action: 'blur' } : ks.includes(k) ? { action: 'choose', key: k } : { action: 'ignore' }),
     ApiError: class ApiError extends Error {},
     errorText: (e) => e?.message || '',
     NotAsShown: class NotAsShown extends Error {},

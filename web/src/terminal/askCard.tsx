@@ -190,10 +190,23 @@ async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s:
 
 type Drive = (run: (now: Screen) => Promise<Screen | null>) => void
 
+export interface AskSubmitGuard {
+  canSubmit: () => boolean
+  markSubmit: () => void
+}
+
 // The steps of an answer, one at a time; a refusal (the screen changed,
 // it no longer waits) reads it anew; one whose fate is not known leaves
 // the card to the screen.
-export function useDrive(screen: Screen | null, set: (s: Screen) => void, reload: () => Promise<void>, onDone: () => void, callId: string, onStart?: () => void) {
+export function useDrive(
+  screen: Screen | null,
+  set: (s: Screen) => void,
+  reload: () => Promise<void>,
+  onDone: () => void,
+  callId: string,
+  onStart?: () => void,
+  opts?: { onNotWaiting?: () => void; guard?: AskSubmitGuard },
+) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // (For the call it was not known on: a later one is answered here again.)
@@ -201,8 +214,12 @@ export function useDrive(screen: Screen | null, set: (s: Screen) => void, reload
   const unsure = !!unsureOn && unsureOn === callId
   const startRef = useRef(onStart)
   startRef.current = onStart
+  const optsRef = useRef(opts)
+  optsRef.current = opts
   const drive: Drive = (run) => {
     if (!screen || busy || unsure) return
+    if (optsRef.current?.guard && !optsRef.current.guard.canSubmit()) return
+    optsRef.current?.guard?.markSubmit()
     startRef.current?.()
     setBusy(true)
     setError('')
@@ -232,6 +249,10 @@ export function useDrive(screen: Screen | null, set: (s: Screen) => void, reload
           setUnsureOn(callId || '?')
           setError(t(e instanceof Filled ? 'own.filled' : 'own.maybeSent'))
           void reload()
+          return
+        }
+        if (e instanceof ApiError && e.code === 'not_waiting' && optsRef.current?.onNotWaiting) {
+          optsRef.current.onNotWaiting()
           return
         }
         if (!refused(e)) {

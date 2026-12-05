@@ -109,3 +109,15 @@ export function rewindDialogState(mode: RewindMode, filesCount: number): RewindD
     confirmKey: danger ? 'rewind.confirmCode' : 'rewind.confirmTitle',
   }
 }
+
+// Warn in the rewind confirmation dialog when the composer holds an unsent
+// draft that differs from the rewound message that will be filled in.
+export function shouldWarnRewindDraft(currentDraft: string, targetText: string): boolean {
+  return currentDraft.trim().length > 0 && currentDraft !== targetText
+}
+
+// Preserve the current composer draft before rewind overwrites it, returning
+// null when the composer is empty or already matches the restored message.
+export function stashRewindDraft(currentDraft: string, restoredText: string): string | null {
+  return shouldWarnRewindDraft(currentDraft, restoredText) ? currentDraft : null
+}

@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+import { Confirm } from '../components/ui'
 import { t } from '../i18n'
 
 // Native card shown above the composer when the agent's terminal input box
@@ -21,6 +23,10 @@ export function DraftCard({
   onTerminal: () => void
   onClose: () => void
 }) {
+  const [confirmClear, setConfirmClear] = useState(false)
+  useEffect(() => {
+    setConfirmClear(false)
+  }, [draft])
   const disabled = busy !== ''
   return (
     <div className="convo-draft-card" role="group" aria-label={t('draftCard.tag')}>
@@ -41,7 +47,7 @@ export function DraftCard({
         <button type="button" className="btn btn-primary convo-draft-card-act" disabled={disabled} onClick={onSend}>
           {busy === 'send' ? t('draftCard.sending') : t('draftCard.send')}
         </button>
-        <button type="button" className="btn btn-ghost convo-draft-card-act" disabled={disabled} onClick={onClear}>
+        <button type="button" className="btn btn-ghost convo-draft-card-act" disabled={disabled} onClick={() => setConfirmClear(true)}>
           {busy === 'clear' ? t('draftCard.clearing') : t('draftCard.clear')}
         </button>
       </div>
@@ -49,6 +55,19 @@ export function DraftCard({
         <p className="convo-draft-card-stat is-bad" role="status">
           {error}
         </p>
+      )}
+      {confirmClear && (
+        <Confirm
+          title={t('draftCard.clearTitle')}
+          body={t('draftCard.clearBody')}
+          confirm={t('draftCard.clearConfirm')}
+          danger
+          onClose={() => setConfirmClear(false)}
+          onConfirm={() => {
+            setConfirmClear(false)
+            onClear()
+          }}
+        />
       )}
     </div>
   )
