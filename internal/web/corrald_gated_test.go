@@ -173,7 +173,10 @@ func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request))
 	// Start fake corrald Unix socket server.
 	sockDir, err := os.MkdirTemp("/tmp", "corrald-gw-")
 	if err != nil {
-		t.Fatal(err)
+		sockDir, err = os.MkdirTemp("", "cgw-")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "d.sock")
@@ -205,6 +208,7 @@ func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request))
 							Epoch:    "ep-1",
 							PID:      os.Getpid(),
 							Manifest: proto.DefaultManifest(),
+							Features: proto.DefaultFeatures(),
 							State:    proto.StateRunning,
 						})
 						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
@@ -1091,6 +1095,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	sess := env.sess
 	sess.Persistence = "tmux"
 	sess.TmuxSession = "s1"
+	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}

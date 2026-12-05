@@ -238,6 +238,17 @@ func TestTmuxStep2RealTmuxSendScreenAndOwnership(t *testing.T) {
 	// 5. Server restart on the SAME socket: kill-server and start a brand-new server
 	//    so $0 and %0 are reused with a DIFFERENT server #{pid}. Bound old ServerPID MUST reject!
 	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "kill-server")
+	// kill-server is asynchronous: wait for the old tmux server process and its
+	// Unix socket to finish tearing down before starting a fresh server on the
+	// same socket, otherwise new-session can race the dying server ("server exited unexpectedly").
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		_, procErr := os.Stat(filepath.Join("/proc", srvPID))
+		_, sockErr := os.Stat(sockPath)
+		if errors.Is(procErr, os.ErrNotExist) && errors.Is(sockErr, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
 	restartedMeta := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{socket_path} #{pid} #{session_id} #{pane_id}")
 	rf := strings.Fields(restartedMeta)

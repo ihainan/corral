@@ -36,6 +36,8 @@ const (
 )
 
 var (
+	errTmuxBinaryUnavailable = errors.New("trusted tmux binary unavailable")
+
 	tmuxSessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	tmuxSessionIDRe   = regexp.MustCompile(`^\$[0-9]+$`)
 	tmuxDigitsRe      = regexp.MustCompile(`^[0-9]+$`)
@@ -282,7 +284,10 @@ func (e *TmuxExecutor) openTrustedBinary() (*os.File, error) {
 	uid := e.uid
 	if e.binaryPath != "" {
 		f, _, err := daemon.OpenTrustedTmuxBinary(e.binaryPath, uid)
-		return f, err
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errTmuxBinaryUnavailable, err)
+		}
+		return f, nil
 	}
 	searchDirs := []string{
 		filepath.Join(e.home, ".local", "bin"),
@@ -303,7 +308,7 @@ func (e *TmuxExecutor) openTrustedBinary() (*os.File, error) {
 			return f, nil
 		}
 	}
-	return nil, errors.New("trusted tmux binary not found in standard paths")
+	return nil, fmt.Errorf("%w: not found in standard paths", errTmuxBinaryUnavailable)
 }
 
 // validateTmuxArgs enforces that the ENTIRE argument slice matches one of the

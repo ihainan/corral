@@ -5,6 +5,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -158,20 +159,32 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 		if tmuxSessionIDRe.MatchString(tmuxSessionID) {
 			sessTarget = tmuxSessionID
 		}
-		if raw, err := l.tmux.QuerySessionPane(ctx, sessTarget); err == nil {
-			t = trimTmuxOutput(raw, 800)
+		rawSess, sessErr := l.tmux.QuerySessionPane(ctx, sessTarget)
+		if sessErr == nil {
+			t = trimTmuxOutput(rawSess, 800)
 		}
 		out.WriteString("tmux=")
 		out.WriteString(t)
 		out.WriteByte(0)
 		if tmuxPane != "" {
-			if tmuxSessionID == "" || !tmuxSessionIDRe.MatchString(tmuxSessionID) || (tmuxServerPID != "" && !tmuxDigitsRe.MatchString(tmuxServerPID)) {
+			if errors.Is(sessErr, errTmuxBinaryUnavailable) {
+				// Untrusted or missing tmux binary: degrade cleanly to empty
+				// panetty= so the gateway falls back to SSH instead of
+				// misreporting paneother=1 / panemissing=1.
+				out.WriteString("panetty=")
+				out.WriteByte(0)
+			} else if tmuxSessionID == "" || !tmuxSessionIDRe.MatchString(tmuxSessionID) || (tmuxServerPID != "" && !tmuxDigitsRe.MatchString(tmuxServerPID)) {
 				// Fail closed when targeting a specific pane without a valid session ID.
 				out.WriteString("paneother=1")
 				out.WriteByte(0)
 			} else if liveSrv, liveSess, livePane, err := l.tmux.QueryPaneIdentity(ctx, tmuxPane); err != nil {
-				out.WriteString("panemissing=1")
-				out.WriteByte(0)
+				if errors.Is(err, errTmuxBinaryUnavailable) {
+					out.WriteString("panetty=")
+					out.WriteByte(0)
+				} else {
+					out.WriteString("panemissing=1")
+					out.WriteByte(0)
+				}
 			} else if liveSess != tmuxSessionID || livePane != tmuxPane || (tmuxServerPID != "" && liveSrv != tmuxServerPID) {
 				out.WriteString("paneother=1")
 				out.WriteByte(0)
@@ -184,6 +197,9 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 					out.WriteString(trimTmuxOutput(rawTitle, 400))
 					out.WriteByte(0)
 				}
+			} else if errors.Is(err, errTmuxBinaryUnavailable) {
+				out.WriteString("panetty=")
+				out.WriteByte(0)
 			} else {
 				out.WriteString("panemissing=1")
 				out.WriteByte(0)
