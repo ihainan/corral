@@ -71,7 +71,11 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 - Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are licensed for individual use only.
 - On multi-user deployments, each person should use their own Linux host account or their own CLI login. Teams sharing hosts should use team or enterprise plans, or API keys, rather than sharing a personal subscription login.
 - Corral does not read, extract, or forward provider login tokens or OAuth credentials.
-- Subscription quota checks never poll Antigravity in the background: Corral runs the unmodified official CLI (`agy -p /usage` and `/credits`) on demand only when someone opens the conversation quota popover or the Subscriptions page / clicks Refresh, capped at once every 15 minutes per account on each host.
+- Subscription quota checks never run background polling loops when nobody is viewing:
+  - **Antigravity**: Runs the unmodified official CLI (`agy -p /usage` and `/credits`) on demand when someone opens the conversation quota popover or the Subscriptions page (when an online host's cache is missing or older than 15 minutes) or clicks Refresh, capped at once every 15 minutes per account on each host.
+  - **OpenCode**: Runs `opencode api experimental.usage.limits` against an already-running local OpenCode service (never `--standalone`) when someone opens the Subscriptions page (if an online host's cache is missing or older than 15 minutes) or clicks Refresh, sharing the same 5-minute per-account and per-host SQLite cooldowns, workspace verification, and singleflight deduplication.
+  - **Devin**: Passively re-reads Devin CLI's own local cache file (`~/.cache/devin/cli/user_status.*.bin`) in read-only isolated mode (`python3 -I` from `/` with `O_NOFOLLOW`) when viewing a Devin conversation, on `herdr` scans, on Subscriptions page open (when the host has an active session), or on manual Refresh, capped at once every 5 minutes per host. Corral never calls Devin servers, reads Devin credentials, or executes the `devin` CLI.
+  - **Codex**: Collected strictly passively from session logs; manual refresh is not supported.
 
 ## Host helper daemon (`corrald`)
 

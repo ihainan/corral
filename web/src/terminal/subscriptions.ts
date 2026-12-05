@@ -61,6 +61,7 @@ export interface SubscriptionItem {
   seen_at: number
   can_refresh: boolean
   refresh_reason?: string
+  refresh_error?: string
   next_refresh_at?: number
   refreshing?: boolean
 }
@@ -70,6 +71,13 @@ export interface SubscriptionsListResponse {
   server_time: number
   cooldown_seconds: number
   refreshing?: boolean
+}
+
+export interface SubscriptionRefreshResponse {
+  item: SubscriptionItem
+  server_time: number
+  cooldown_seconds?: number
+  unchanged?: boolean
 }
 
 export const SUBSCRIPTION_POLL_EVERY_MS = 3000
@@ -300,6 +308,21 @@ export function formatResetCountdown(resetsAt: number, nowSec: number, lang: str
 
 export type WindowTone = '' | 'warn' | 'danger' | 'stale'
 
+export type WindowDetailMode = 'expired' | 'stale' | 'countdown' | 'no_reset'
+
+// Determines how a quota row should display its usage and reset state:
+// - expired: recorded reset time has passed -> "Reset; waiting for new data"
+// - stale: snapshot is >24h old and reset time hasn't passed -> omit live
+//   countdown so old timestamps are never mistaken for live telemetry
+// - countdown: fresh snapshot with future reset time -> show countdown
+// - no_reset: fresh snapshot without reset timestamp -> usage only
+export function subscriptionWindowDetailMode(resetsAt: number, nowSec: number, stale: boolean): WindowDetailMode {
+  if (resetsAt > 0 && resetsAt <= nowSec) return 'expired'
+  if (stale) return 'stale'
+  if (resetsAt > 0) return 'countdown'
+  return 'no_reset'
+}
+
 export function subscriptionWindowState(
   w: SubQuotaWindow,
   nowSec: number,
@@ -365,6 +388,63 @@ export function subscriptionHostsSummary(item: Pick<SubscriptionItem, 'host_name
   return out
 }
 
+// Returns the primary host target (ID + display name) for opening an offline
+// host directly from a subscription card.
+export function subscriptionPrimaryHost(
+  item: Pick<SubscriptionItem, 'host_id' | 'host_name' | 'hosts'>,
+): { hostId: number; hostName: string } | null {
+  const primaryName = (item.host_name ?? '').trim()
+  if (item.host_id > 0 && primaryName) {
+    return { hostId: item.host_id, hostName: primaryName }
+  }
+  for (const h of item.hosts ?? []) {
+    const name = (h.host_name ?? '').trim()
+    if (h.host_id > 0 && name) {
+      return { hostId: h.host_id, hostName: name }
+    }
+  }
+  if (primaryName) {
+    return { hostId: item.host_id > 0 ? item.host_id : 0, hostName: primaryName }
+  }
+  for (const h of item.hosts ?? []) {
+    const name = (h.host_name ?? '').trim()
+    if (name) {
+      return { hostId: h.host_id > 0 ? h.host_id : 0, hostName: name }
+    }
+  }
+  return null
+}
+
+export type SubscriptionSourceKey =
+  | 'subs.fromHost'
+  | 'subs.fromDevinCache'
+  | 'subs.fromDevinCacheGeneric'
+  | 'subs.fromCodexLogs'
+  | 'subs.fromCodexLogsGeneric'
+
+// Builds a single merged footer source description combining provider source
+// semantics (e.g., Devin local cache or Codex session logs) with host names.
+export function subscriptionSourceCopy(
+  provider: string,
+  hosts: readonly string[],
+): { key: SubscriptionSourceKey; host?: string } | null {
+  const joined = hosts.join(' · ')
+  if (provider === 'devin') {
+    return joined ? { key: 'subs.fromDevinCache', host: joined } : { key: 'subs.fromDevinCacheGeneric' }
+  }
+  if (provider === 'codex') {
+    return joined ? { key: 'subs.fromCodexLogs', host: joined } : { key: 'subs.fromCodexLogsGeneric' }
+  }
+  return joined ? { key: 'subs.fromHost', host: joined } : null
+}
+
+export type SubscriptionRefreshResultKey = 'subs.devinUnchanged' | 'subs.refreshed'
+
+export function subscriptionRefreshResultToastKey(provider: string, unchanged?: boolean): SubscriptionRefreshResultKey {
+  if (provider === 'devin' && unchanged) return 'subs.devinUnchanged'
+  return 'subs.refreshed'
+}
+
 // Fresh accounts appear first, then unfetched refresh-only cards, then stale
 // ones; within each group newest updated_at first.
 export function sortSubscriptions(items: readonly SubscriptionItem[], nowSec: number): SubscriptionItem[] {
@@ -402,4 +482,12 @@ export function subscriptionRefreshErrorKey(code?: string): SubscriptionRefreshE
     default:
       return null
   }
+}
+
+export type SubscriptionBackgroundErrorKey = SubscriptionRefreshErrorKey | 'subs.refreshFailed'
+
+// Maps background refresh error codes recorded on an item to inline status copy.
+export function subscriptionBackgroundErrorKey(code?: string): SubscriptionBackgroundErrorKey | null {
+  if (!code) return null
+  return subscriptionRefreshErrorKey(code) ?? 'subs.refreshFailed'
 }

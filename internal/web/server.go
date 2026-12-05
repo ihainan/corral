@@ -124,7 +124,9 @@ type Server struct {
 	claudePlan             claudePlanCache                                                                                  // cached Claude Code subscription tier from `claude auth status`
 	agyQuota               agyQuotaCache                                                                                    // on-demand Antigravity quota cache & 15-min throttle (no background polling)
 	codexQuotaSeen         codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
-	devinQuotaSeen         hostThrottle                                                                                     // throttles passive Devin local cache reads per (owner, host)
+	devinQuota             devinQuotaTracker                                                                                // throttles & singleflights Devin local cache reads per (owner, host)
+	opencodeRefresh        openCodeRefreshTracker                                                                           // singleflights OpenCode quota fetches per (owner, host)
+	subRefreshErrors       subRefreshErrorStore                                                                             // records latest background refresh error code per subscription item
 	opencodeHostSeen       hostThrottle                                                                                     // deduplicates passive OpenCode host registration in SQLite
 	subscriptionRefreshFn  func(ctx context.Context, ownerID int64, provider, accountKey string) (quotaInfo, string, error) // test hook; nil uses real SSH refresh
 	turns                  turnIndexes                                                                                      // the person's turns in those logs, for the page's panel of them (convo_turns.go)

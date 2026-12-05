@@ -609,6 +609,267 @@ func (h *hostThrottle) allow(key string, ttl time.Duration, now time.Time) bool 
 	return true
 }
 
+type subRefreshErrorEntry struct {
+	code string
+	at   int64
+}
+
+// subRefreshErrorStore keeps the latest background refresh error code per
+// (owner, provider, account_key) so failures surface in item status without
+// popping error banners or toasts.
+type subRefreshErrorStore struct {
+	mu      sync.Mutex
+	entries map[string]subRefreshErrorEntry
+}
+
+func subRefreshErrorKey(ownerID int64, provider, accountKey string) string {
+	return fmt.Sprintf("%d\x00%s\x00%s", ownerID, provider, accountKey)
+}
+
+func (e *subRefreshErrorStore) set(ownerID int64, provider, accountKey, code string, at int64) {
+	if ownerID <= 0 || provider == "" || accountKey == "" || code == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.entries == nil {
+		e.entries = map[string]subRefreshErrorEntry{}
+	}
+	if len(e.entries) > 256 {
+		clear(e.entries)
+	}
+	e.entries[subRefreshErrorKey(ownerID, provider, accountKey)] = subRefreshErrorEntry{code: code, at: at}
+}
+
+func (e *subRefreshErrorStore) clear(ownerID int64, provider, accountKey string) {
+	if ownerID <= 0 || provider == "" || accountKey == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.entries, subRefreshErrorKey(ownerID, provider, accountKey))
+}
+
+func (e *subRefreshErrorStore) get(ownerID int64, provider, accountKey string, snapshotUpdatedAt int64) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ent, ok := e.entries[subRefreshErrorKey(ownerID, provider, accountKey)]
+	if !ok || ent.code == "" {
+		return ""
+	}
+	if snapshotUpdatedAt > ent.at {
+		return ""
+	}
+	return ent.code
+}
+
+type devinQuotaFlight struct {
+	done   chan struct{}
+	q      quotaInfo
+	accKey string
+	err    error
+}
+
+// devinQuotaTracker enforces the per-(owner, host) 5-minute rate limit and
+// singleflight deduplication across passive (convo/herdr), Subscriptions-view
+// background, and manual Devin local cache reads.
+type devinQuotaTracker struct {
+	mu     sync.Mutex
+	last   map[string]time.Time
+	flight map[string]*devinQuotaFlight
+}
+
+func (d *devinQuotaTracker) lastRun(key string) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.last[key]
+}
+
+func (d *devinQuotaTracker) isInFlight(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.flight[key]
+	return ok
+}
+
+func (d *devinQuotaTracker) nextAllowed(key string, now time.Time) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if t, ok := d.last[key]; ok && now.Sub(t) < devinQuotaPassive {
+		return t.Add(devinQuotaPassive)
+	}
+	return time.Time{}
+}
+
+func (d *devinQuotaTracker) joinFlight(key string) *devinQuotaFlight {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.flight[key]
+}
+
+func (d *devinQuotaTracker) startLocked(key string, now time.Time, fetch func(context.Context) (quotaInfo, string, error)) *devinQuotaFlight {
+	if d.last == nil {
+		d.last = map[string]time.Time{}
+	}
+	if len(d.last) > 256 {
+		for k, t := range d.last {
+			if now.Sub(t) >= devinQuotaPassive {
+				delete(d.last, k)
+			}
+		}
+	}
+	d.last[key] = now
+	if d.flight == nil {
+		d.flight = map[string]*devinQuotaFlight{}
+	}
+	fl := &devinQuotaFlight{done: make(chan struct{})}
+	d.flight[key] = fl
+	go func() {
+		fctx, cancel := context.WithTimeout(context.Background(), devinQuotaTimeout)
+		q, accKey, err := fetch(fctx)
+		cancel()
+		d.mu.Lock()
+		fl.q, fl.accKey, fl.err = q, accKey, err
+		delete(d.flight, key)
+		close(fl.done)
+		d.mu.Unlock()
+	}()
+	return fl
+}
+
+// startAsync starts a non-blocking singleflight Devin cache read if no read is
+// in flight and the 5-minute per-host interval allows. Returns true when a read
+// for key is in flight (newly started or already running).
+func (d *devinQuotaTracker) startAsync(key string, now time.Time, fetch func(context.Context) (quotaInfo, string, error)) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.flight[key]; ok {
+		return true
+	}
+	if t, ok := d.last[key]; ok && now.Sub(t) < devinQuotaPassive {
+		return false
+	}
+	d.startLocked(key, now, fetch)
+	return true
+}
+
+// runSync executes or joins a singleflight Devin cache read, enforcing the
+// 5-minute per-host rate limit.
+func (d *devinQuotaTracker) runSync(
+	ctx context.Context,
+	key string,
+	now time.Time,
+	fetch func(context.Context) (quotaInfo, string, error),
+) (quotaInfo, string, bool, time.Time, error) {
+	d.mu.Lock()
+	if fl, ok := d.flight[key]; ok {
+		d.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.q, fl.accKey, false, time.Time{}, fl.err
+		case <-ctx.Done():
+			return quotaInfo{}, "", false, time.Time{}, ctx.Err()
+		}
+	}
+	if t, ok := d.last[key]; ok && now.Sub(t) < devinQuotaPassive {
+		nextAt := t.Add(devinQuotaPassive)
+		d.mu.Unlock()
+		return quotaInfo{}, "", true, nextAt, nil
+	}
+	fl := d.startLocked(key, now, fetch)
+	d.mu.Unlock()
+	select {
+	case <-fl.done:
+		return fl.q, fl.accKey, false, time.Time{}, fl.err
+	case <-ctx.Done():
+		return quotaInfo{}, "", false, time.Time{}, ctx.Err()
+	}
+}
+
+type openCodeRefreshFlight struct {
+	done        chan struct{}
+	expectedKey string
+	resolvedKey string
+	err         error
+}
+
+// openCodeRefreshTracker singleflights OpenCode quota refreshes per
+// (owner, host) across manual Refresh clicks and Subscriptions page views.
+type openCodeRefreshTracker struct {
+	mu     sync.Mutex
+	flight map[string]*openCodeRefreshFlight
+}
+
+func (o *openCodeRefreshTracker) inFlightAccount(hostKey string) (string, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if fl, ok := o.flight[hostKey]; ok {
+		return fl.expectedKey, true
+	}
+	return "", false
+}
+
+func (o *openCodeRefreshTracker) joinFlight(hostKey, accountKey string) *openCodeRefreshFlight {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if fl, ok := o.flight[hostKey]; ok && fl.expectedKey == accountKey {
+		return fl
+	}
+	return nil
+}
+
+func (o *openCodeRefreshTracker) startOrJoin(
+	hostKey, expectedKey string,
+	run func(context.Context) (string, error),
+) (*openCodeRefreshFlight, bool) {
+	o.mu.Lock()
+	if fl, ok := o.flight[hostKey]; ok {
+		o.mu.Unlock()
+		return fl, false
+	}
+	if o.flight == nil {
+		o.flight = map[string]*openCodeRefreshFlight{}
+	}
+	fl := &openCodeRefreshFlight{done: make(chan struct{}), expectedKey: expectedKey}
+	o.flight[hostKey] = fl
+	o.mu.Unlock()
+	go func() {
+		fctx, cancel := context.WithTimeout(context.Background(), subscriptionManualTimeout)
+		resolved, err := run(fctx)
+		cancel()
+		o.mu.Lock()
+		fl.resolvedKey, fl.err = resolved, err
+		delete(o.flight, hostKey)
+		close(fl.done)
+		o.mu.Unlock()
+	}()
+	return fl, true
+}
+
+// readDevinQuotaCache performs the single read-only SSH probe of Devin CLI's
+// local user_status.*.bin cache file. Never invokes any provider API, reads
+// credentials, or executes the devin binary.
+func (s *Server) readDevinQuotaCache(ctx context.Context, sess *term.Session) (quotaInfo, string, error) {
+	if sess == nil || sess.State() != term.StateRunning {
+		return quotaInfo{}, "", errors.New("session not running")
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), devinQuotaReadCommand(), devinQuotaReadMax, sshx.ExecOptions{})
+	if err != nil {
+		return quotaInfo{}, "", err
+	}
+	q, accKey, ok := quotaOfDevinStatus(res.Out, s.subscriptionNow())
+	if !ok {
+		return quotaInfo{}, "", errors.New("devin cache parse failed")
+	}
+	if !q.Known {
+		return quotaInfo{}, "", nil
+	}
+	if accKey == "" {
+		accKey = fmt.Sprintf("host:%d", sess.HostID)
+	}
+	return q, accKey, nil
+}
+
 // readDevinQuotaPassive reads Devin CLI's local user_status.*.bin cache on the
 // host in the background (at most once per devinQuotaPassive per owner/host)
 // and persists the non-secret quota snapshot in SQLite. Never invokes any
@@ -618,36 +879,25 @@ func (s *Server) readDevinQuotaPassive(sess *term.Session) {
 		return
 	}
 	key := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-	if !s.devinQuotaSeen.allow(key, devinQuotaPassive, time.Now()) {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), devinQuotaTimeout)
-		defer cancel()
-		res, err := sshx.Exec(ctx, sess.Client(), devinQuotaReadCommand(), devinQuotaReadMax, sshx.ExecOptions{})
-		if err != nil {
-			return
+	s.devinQuota.startAsync(key, s.subscriptionNow(), func(ctx context.Context) (quotaInfo, string, error) {
+		q, accKey, err := s.readDevinQuotaCache(ctx, sess)
+		if err == nil && q.Known {
+			s.recordSubscriptionSnapshot(sess.OwnerID, "devin", accKey, "", sess.HostID, sess.HostName, q)
+			s.subRefreshErrors.clear(sess.OwnerID, "devin", accKey)
 		}
-		q, accKey, ok := quotaOfDevinStatus(res.Out, time.Now())
-		if !ok || !q.Known {
-			return
-		}
-		if accKey == "" {
-			accKey = fmt.Sprintf("host:%d", sess.HostID)
-		}
-		s.recordSubscriptionSnapshot(sess.OwnerID, "devin", accKey, "", sess.HostID, sess.HostName, q)
-	}()
+		return q, accKey, err
+	})
 }
 
 // recordOpenCodeHostSeen passively records that an OpenCode agent is present on
-// sess's host so the Subscriptions page can offer a manual Refresh card without
+// sess's host so the Subscriptions page can offer a Refresh card without
 // running any OpenCode CLI or provider calls in the background.
 func (s *Server) recordOpenCodeHostSeen(sess *term.Session) {
 	if s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
 		return
 	}
 	key := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-	if !s.opencodeHostSeen.allow(key, opencodeHostSeenTTL, time.Now()) {
+	if !s.opencodeHostSeen.allow(key, opencodeHostSeenTTL, s.subscriptionNow()) {
 		return
 	}
 	go func() {
@@ -658,9 +908,9 @@ func (s *Server) recordOpenCodeHostSeen(sess *term.Session) {
 }
 
 // fetchOpenCodeQuota executes OpenCode's own CLI command against an already
-// running OpenCode service during a user-initiated manual Refresh and persists
-// the parsed Go usage snapshot under the hashed workspace key ("ws:<16 hex>").
-// Returns the resolved workspace account key on success.
+// running OpenCode service and persists the parsed Go usage snapshot under the
+// hashed workspace key ("ws:<16 hex>"). Returns the resolved workspace account
+// key on success.
 func (s *Server) fetchOpenCodeQuota(ctx context.Context, sess *term.Session, expectedAccountKey string) (string, error) {
 	if sess == nil || sess.State() != term.StateRunning {
 		return "", errors.New("session not running")
@@ -678,7 +928,7 @@ func (s *Server) fetchOpenCodeQuota(ctx context.Context, sess *term.Session, exp
 		}
 		return "", err
 	}
-	q, wsKey, ok := quotaOfOpenCodeUsage(res.Out, time.Now())
+	q, wsKey, ok := quotaOfOpenCodeUsage(res.Out, s.subscriptionNow())
 	if !ok || !q.Known || wsKey == "" {
 		return "", errors.New("opencode go usage unavailable")
 	}

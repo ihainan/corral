@@ -473,10 +473,7 @@ func TestSubscriptionsDevinOpenCodeAndClaudeScopedFlows(t *testing.T) {
 	mustStatus(t, rHost, http.StatusCreated, "create host")
 	hostID := int64(rHost.json()["id"].(float64))
 
-	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
-	mustStatus(t, rSess, http.StatusCreated, "open session")
-
-	// 1. Seed a Devin passive snapshot, an unfetched OpenCode host placeholder, and a Claude snapshot with weekly_scoped.
+	// 1. Seed a Devin snapshot, an unfetched OpenCode host placeholder, and a Claude snapshot with weekly_scoped.
 	cap50 := 50.0
 	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "uuid-scoped-1", "alice@example.com", hostID, "oc-box", quotaInfo{
 		Known:     true,
@@ -498,11 +495,12 @@ func TestSubscriptionsDevinOpenCodeAndClaudeScopedFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Opening /api/subscriptions makes ZERO SSH/CLI calls and returns all three items properly classified.
+	// 2. While host has no running session, opening /api/subscriptions makes ZERO SSH/CLI calls
+	//    and classifies Devin and OpenCode as host_offline (can_refresh=false).
 	rList := alice.do("GET", "/api/subscriptions", nil)
 	mustStatus(t, rList, http.StatusOK, "list subscriptions")
 	if opencodeCalls.Load() != 0 {
-		t.Fatalf("GET /api/subscriptions must not invoke opencode CLI, got %d calls", opencodeCalls.Load())
+		t.Fatalf("GET /api/subscriptions on offline host must not invoke opencode CLI, got %d calls", opencodeCalls.Load())
 	}
 	var listResp subscriptionsListResponse
 	if err := json.Unmarshal(rList.Body, &listResp); err != nil {
@@ -518,19 +516,23 @@ func TestSubscriptionsDevinOpenCodeAndClaudeScopedFlows(t *testing.T) {
 	if cl := byProvider["claude"]; len(cl.Quota.WeeklyScoped) != 1 || cl.Quota.WeeklyScoped[0].Name != "Fable" || cl.Quota.WeeklyScoped[0].AllowancePctOfWeekly == nil || *cl.Quota.WeeklyScoped[0].AllowancePctOfWeekly != 50 {
 		t.Fatalf("claude weekly_scoped lost in round-trip: %+v", cl.Quota)
 	}
-	if dv := byProvider["devin"]; dv.CanRefresh || dv.RefreshReason != "passive_only" || dv.Plan != "Devin Max" {
-		t.Fatalf("devin should be passive_only: %+v", dv)
+	if dv := byProvider["devin"]; dv.CanRefresh || dv.RefreshReason != "host_offline" || dv.Plan != "Devin Max" || dv.AccountLabel != "" {
+		t.Fatalf("devin offline classification mismatch: %+v", dv)
 	}
-	if oc := byProvider["opencode"]; !oc.CanRefresh || oc.UpdatedAt != 0 || oc.Quota.Known {
-		t.Fatalf("opencode placeholder should be refreshable and unfetched: %+v", oc)
+	if oc := byProvider["opencode"]; oc.CanRefresh || oc.RefreshReason != "host_offline" || oc.UpdatedAt != 0 || oc.Quota.Known {
+		t.Fatalf("opencode offline placeholder classification mismatch: %+v", oc)
 	}
 
-	// 3. Manual refresh on Devin is rejected cleanly (passive_only).
+	// 3. Manual refresh on Devin while host is offline returns 409 host_offline.
 	rDevinRef := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "devin",
 		"account_key": "user-devin-1",
 	})
-	mustStatus(t, rDevinRef, http.StatusBadRequest, "devin refresh unsupported")
+	mustStatus(t, rDevinRef, http.StatusConflict, "devin offline refresh returns 409")
+
+	// Open a running session on oc-box for the subsequent OpenCode manual refresh checks.
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
 
 	// 4. Fix 2 [P1] & Fix2 Item 5 [P1]: When OpenCode service is not running (exit 75),
 	//    Refresh returns 409 opencode_not_running AND keeps the host-level + card cooldown claimed
@@ -1386,4 +1388,628 @@ func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
 	if subResp.Refreshing || usageCount() != 6 {
 		t.Fatalf("expected 6th agy call after >15m and refreshing=false, got refreshing=%v calls=%d", subResp.Refreshing, usageCount())
 	}
+}
+
+func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
+	type tc struct {
+		name               string
+		provider           string
+		snapshotAge        time.Duration // negative => unfetched host placeholder (updated_at=0)
+		hostOnline         bool
+		preCooldown        string // "", "sqlite_account", "sqlite_host", "devin_passive"
+		remoteAccountDiff  bool
+		remoteExitCode     byte
+		slowGate           bool
+		wantRefreshing     bool
+		wantCalls          int32
+		wantFinalWeekly    float64
+		wantRefreshError   string
+		wantPromotedToWS   bool
+		wantSecondAccount  bool
+	}
+
+	cases := []tc{
+		{
+			name:            "opencode_stale_online_refreshes",
+			provider:        "opencode",
+			snapshotAge:     20 * time.Minute,
+			hostOnline:      true,
+			wantRefreshing:  true,
+			wantCalls:       1,
+			wantFinalWeekly: 64,
+		},
+		{
+			name:             "opencode_unfetched_online_refreshes_and_promotes",
+			provider:         "opencode",
+			snapshotAge:      -1,
+			hostOnline:       true,
+			wantRefreshing:   true,
+			wantCalls:        1,
+			wantFinalWeekly:  64,
+			wantPromotedToWS: true,
+		},
+		{
+			name:            "opencode_fresh_online_skips",
+			provider:        "opencode",
+			snapshotAge:     5 * time.Minute,
+			hostOnline:      true,
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 20,
+		},
+		{
+			name:            "opencode_stale_offline_skips",
+			provider:        "opencode",
+			snapshotAge:     2 * time.Hour,
+			hostOnline:      false,
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 20,
+		},
+		{
+			name:            "opencode_stale_online_account_cooldown_skips",
+			provider:        "opencode",
+			snapshotAge:     2 * time.Hour,
+			hostOnline:      true,
+			preCooldown:     "sqlite_account",
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 20,
+		},
+		{
+			name:            "opencode_stale_online_host_cooldown_skips",
+			provider:        "opencode",
+			snapshotAge:     2 * time.Hour,
+			hostOnline:      true,
+			preCooldown:     "sqlite_host",
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 20,
+		},
+		{
+			name:            "opencode_stale_online_singleflight",
+			provider:        "opencode",
+			snapshotAge:     30 * time.Minute,
+			hostOnline:      true,
+			slowGate:        true,
+			wantRefreshing:  true,
+			wantCalls:       1,
+			wantFinalWeekly: 64,
+		},
+		{
+			name:              "opencode_stale_online_account_changed",
+			provider:          "opencode",
+			snapshotAge:       30 * time.Minute,
+			hostOnline:        true,
+			remoteAccountDiff: true,
+			wantRefreshing:    true,
+			wantCalls:         1,
+			wantFinalWeekly:   20,
+			wantRefreshError:  "account_changed",
+			wantSecondAccount: true,
+		},
+		{
+			name:             "opencode_stale_online_not_running_records_item_error",
+			provider:         "opencode",
+			snapshotAge:      30 * time.Minute,
+			hostOnline:       true,
+			remoteExitCode:   opencodeNotRunningExitCode,
+			wantRefreshing:   true,
+			wantCalls:        1,
+			wantFinalWeekly:  20,
+			wantRefreshError: "opencode_not_running",
+		},
+		{
+			name:            "devin_stale_online_rereads_cache",
+			provider:        "devin",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      true,
+			wantRefreshing:  true,
+			wantCalls:       1,
+			wantFinalWeekly: 75,
+		},
+		{
+			name:            "devin_fresh_online_outside_5m_rereads_cache",
+			provider:        "devin",
+			snapshotAge:     6 * time.Minute,
+			hostOnline:      true,
+			wantRefreshing:  true,
+			wantCalls:       1,
+			wantFinalWeekly: 75,
+		},
+		{
+			name:            "devin_stale_offline_skips",
+			provider:        "devin",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      false,
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 10,
+		},
+		{
+			name:            "devin_online_host_cooldown_skips",
+			provider:        "devin",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      true,
+			preCooldown:     "sqlite_host",
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 10,
+		},
+		{
+			name:            "devin_online_passive_5m_throttle_skips",
+			provider:        "devin",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      true,
+			preCooldown:     "devin_passive",
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 10,
+		},
+		{
+			name:            "devin_online_singleflight",
+			provider:        "devin",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      true,
+			slowGate:        true,
+			wantRefreshing:  true,
+			wantCalls:       1,
+			wantFinalWeekly: 75,
+		},
+		{
+			name:              "devin_online_account_changed",
+			provider:          "devin",
+			snapshotAge:       48 * time.Hour,
+			hostOnline:        true,
+			remoteAccountDiff: true,
+			wantRefreshing:    true,
+			wantCalls:         1,
+			wantFinalWeekly:   10,
+			wantRefreshError:  "account_changed",
+			wantSecondAccount: true,
+		},
+		{
+			name:            "codex_stale_online_remains_passive",
+			provider:        "codex",
+			snapshotAge:     48 * time.Hour,
+			hostOnline:      true,
+			wantRefreshing:  false,
+			wantCalls:       0,
+			wantFinalWeekly: 30,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			alice := h.member(admin, "alice")
+			aliceUser, err := h.store.UserByName(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			now := time.Now().Truncate(time.Second)
+			h.srv.agyQuota.nowFn = func() time.Time { return now }
+			h.store.SetClock(func() time.Time { return now })
+
+			var calls atomic.Int32
+			gate := make(chan struct{})
+			started := make(chan struct{}, 4)
+
+			srv := h.sshServer(t.TempDir())
+			srv.HandleExec(func(cmd string) func(ssh.Channel) {
+				switch {
+				case strings.Contains(cmd, "experimental.usage.limits"):
+					calls.Add(1)
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					return func(ch ssh.Channel) {
+						if c.slowGate {
+							<-gate
+						}
+						if c.remoteExitCode != 0 {
+							_ = ch.CloseWrite()
+							_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, c.remoteExitCode})
+							return
+						}
+						wsID := "wrk_main"
+						if c.remoteAccountDiff {
+							wsID = "wrk_other"
+						}
+						out := fmt.Sprintf(
+							`{"data":{"workspace":{"id":%q,"name":"ignored"},"go":{"weekly":{"percent":64,"limited":false,"resetsAt":%d}}}}`,
+							wsID, now.Add(48*time.Hour).UnixMilli(),
+						)
+						_, _ = ch.Write([]byte(out + "\n"))
+						_ = ch.CloseWrite()
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				case strings.Contains(cmd, "user_status"):
+					calls.Add(1)
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					return func(ch ssh.Channel) {
+						if c.slowGate {
+							<-gate
+						}
+						userID := "user-devin-main"
+						if c.remoteAccountDiff {
+							userID = "user-devin-other"
+						}
+						out := fmt.Sprintf(
+							`{"fetched_at":%d,"user_id":%q,"teams_tier":17,"is_devin":true,"hide_daily_quota":true,"has_weekly_remaining":true,"weekly_remaining_percent":25,"weekly_reset_at":%d}`,
+							now.Unix(), userID, now.Add(72*time.Hour).Unix(),
+						)
+						_, _ = ch.Write([]byte(out + "\n"))
+						_ = ch.CloseWrite()
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				return nil
+			})
+
+			rHost := alice.do("POST", "/api/hosts", map[string]any{
+				"name": "box-1", "address": "127.0.0.1", "port": srv.Addr.Port,
+				"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+			})
+			mustStatus(t, rHost, http.StatusCreated, "create host")
+			hostID := int64(rHost.json()["id"].(float64))
+
+			if c.hostOnline {
+				rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+				mustStatus(t, rSess, http.StatusCreated, "open session")
+			}
+
+			var seededKey string
+			switch c.provider {
+			case "opencode":
+				if c.snapshotAge < 0 {
+					seededKey = fmt.Sprintf("host:%d", hostID)
+					if err := h.store.EnsureSubscriptionHost(context.Background(), aliceUser.ID, "opencode", seededKey, hostID, "box-1"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					seededKey = opencodeWorkspaceKey("wrk_main")
+					h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", seededKey, "box-1", hostID, "box-1", quotaInfo{
+						Known:     true,
+						UpdatedAt: now.Add(-c.snapshotAge).Unix(),
+						Plan:      "OpenCode Go",
+						Weekly:    &quotaWindow{Used: 20, ResetsAt: now.Add(24 * time.Hour).Unix()},
+					})
+				}
+			case "devin":
+				seededKey = "user-devin-main"
+				h.srv.recordSubscriptionSnapshot(aliceUser.ID, "devin", seededKey, "", hostID, "box-1", quotaInfo{
+					Known:     true,
+					UpdatedAt: now.Add(-c.snapshotAge).Unix(),
+					Plan:      "Devin Max",
+					Weekly:    &quotaWindow{Used: 10, ResetsAt: now.Add(24 * time.Hour).Unix()},
+				})
+			case "codex":
+				seededKey = fmt.Sprintf("host:%d", hostID)
+				h.srv.recordSubscriptionSnapshot(aliceUser.ID, "codex", seededKey, "", hostID, "box-1", quotaInfo{
+					Known:     true,
+					UpdatedAt: now.Add(-c.snapshotAge).Unix(),
+					Plan:      "ChatGPT Pro",
+					Weekly:    &quotaWindow{Used: 30, ResetsAt: now.Add(24 * time.Hour).Unix()},
+				})
+			}
+
+			switch c.preCooldown {
+			case "sqlite_account":
+				if ok, _, _, err := h.store.TryClaimSubscriptionRefresh(context.Background(), aliceUser.ID, c.provider, seededKey, 300); err != nil || !ok {
+					t.Fatalf("seed account cooldown failed: ok=%v err=%v", ok, err)
+				}
+			case "sqlite_host":
+				if ok, _, _, err := h.store.TryClaimSubscriptionHostRefresh(context.Background(), aliceUser.ID, hostID, c.provider, 300); err != nil || !ok {
+					t.Fatalf("seed host cooldown failed: ok=%v err=%v", ok, err)
+				}
+			case "devin_passive":
+				h.srv.devinQuota.mu.Lock()
+				h.srv.devinQuota.last = map[string]time.Time{
+					fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID): now.Add(-1 * time.Minute),
+				}
+				h.srv.devinQuota.mu.Unlock()
+			}
+
+			t0 := time.Now()
+			r1 := alice.do("GET", "/api/subscriptions", nil)
+			elapsed := time.Since(t0)
+			mustStatus(t, r1, http.StatusOK, "GET /api/subscriptions")
+			if elapsed >= time.Second {
+				t.Fatalf("GET /api/subscriptions blocked for %v", elapsed)
+			}
+			var resp1 subscriptionsListResponse
+			if err := json.Unmarshal(r1.Body, &resp1); err != nil {
+				t.Fatal(err)
+			}
+			if resp1.Refreshing != c.wantRefreshing {
+				t.Fatalf("initial refreshing=%v, want %v (resp=%+v)", resp1.Refreshing, c.wantRefreshing, resp1)
+			}
+			if c.wantRefreshing {
+				if len(resp1.Items) != 1 || !resp1.Items[0].Refreshing {
+					t.Fatalf("expected item refreshing=true, got %+v", resp1.Items)
+				}
+			}
+
+			if c.slowGate {
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("background fetch did not start")
+				}
+				for i := 0; i < 3; i++ {
+					rRep := alice.do("GET", "/api/subscriptions", nil)
+					mustStatus(t, rRep, http.StatusOK, "repeated GET during in-flight")
+					var rep subscriptionsListResponse
+					_ = json.Unmarshal(rRep.Body, &rep)
+					if !rep.Refreshing || len(rep.Items) != 1 || !rep.Items[0].Refreshing {
+						t.Fatalf("expected refreshing=true while in flight, got %+v", rep)
+					}
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("singleflight broken: expected 1 SSH call while in flight, got %d", calls.Load())
+				}
+				close(gate)
+			}
+
+			var finalResp subscriptionsListResponse
+			if c.wantRefreshing {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					rPoll := alice.do("GET", "/api/subscriptions", nil)
+					mustStatus(t, rPoll, http.StatusOK, "poll GET /api/subscriptions")
+					finalResp = subscriptionsListResponse{}
+					_ = json.Unmarshal(rPoll.Body, &finalResp)
+					if !finalResp.Refreshing {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if finalResp.Refreshing {
+					t.Fatalf("expected refreshing=false after completion, got %+v", finalResp)
+				}
+			} else {
+				time.Sleep(40 * time.Millisecond)
+				finalResp = resp1
+			}
+
+			if calls.Load() != c.wantCalls {
+				t.Fatalf("calls=%d, want %d", calls.Load(), c.wantCalls)
+			}
+
+			wantKey := seededKey
+			if c.wantPromotedToWS {
+				wantKey = opencodeWorkspaceKey("wrk_main")
+			}
+			var targetItem *subscriptionItem
+			for i := range finalResp.Items {
+				if finalResp.Items[i].Provider == c.provider && finalResp.Items[i].AccountKey == wantKey {
+					targetItem = &finalResp.Items[i]
+				}
+			}
+			if targetItem == nil {
+				t.Fatalf("expected item %s/%s in final list, got %+v", c.provider, wantKey, finalResp.Items)
+			}
+			if targetItem.Quota.Weekly == nil || targetItem.Quota.Weekly.Used != c.wantFinalWeekly {
+				t.Fatalf("final weekly=%+v, want %.1f", targetItem.Quota.Weekly, c.wantFinalWeekly)
+			}
+			if targetItem.RefreshError != c.wantRefreshError {
+				t.Fatalf("refresh_error=%q, want %q", targetItem.RefreshError, c.wantRefreshError)
+			}
+			if c.wantSecondAccount {
+				if len(finalResp.Items) != 2 {
+					t.Fatalf("expected switched account persisted separately (2 items), got %d: %+v", len(finalResp.Items), finalResp.Items)
+				}
+			}
+		})
+	}
+}
+
+func TestDevinManualRefreshEndpoint(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Now().Truncate(time.Second)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+	h.srv.agyQuota.nowFn = clock
+	h.store.SetClock(clock)
+
+	var (
+		mu             sync.Mutex
+		curFetchedAt   = curTime.Add(-48 * time.Hour).Unix()
+		curUserID      = "user-devin-1"
+		curWeeklyRem   = 100 // 0% used
+		curEmpty       = false
+		devinReadCalls atomic.Int32
+	)
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "user_status") {
+			devinReadCalls.Add(1)
+			return func(ch ssh.Channel) {
+				mu.Lock()
+				fetchedAt, uid, rem, empty := curFetchedAt, curUserID, curWeeklyRem, curEmpty
+				mu.Unlock()
+				out := "{}"
+				if !empty {
+					out = fmt.Sprintf(
+						`{"fetched_at":%d,"user_id":%q,"teams_tier":17,"is_devin":true,"hide_daily_quota":true,"has_weekly_remaining":true,"weekly_remaining_percent":%d,"weekly_reset_at":%d}`,
+						fetchedAt, uid, rem, clock().Add(24*time.Hour).Unix(),
+					)
+				}
+				_, _ = ch.Write([]byte(out + "\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "devin-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	// Seed a stale Devin snapshot (matching curFetchedAt).
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "devin", "user-devin-1", "", hostID, "devin-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: curFetchedAt,
+		Plan:      "Devin Max",
+		Weekly:    &quotaWindow{Used: 0, ResetsAt: curTime.Add(24 * time.Hour).Unix()},
+	})
+
+	// 1. Offline host returns 409 host_offline with 0 SSH calls.
+	rOff := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rOff, http.StatusConflict, "offline devin refresh")
+	if rOff.code() != "host_offline" || devinReadCalls.Load() != 0 {
+		t.Fatalf("expected host_offline and 0 calls, got %s calls=%d", rOff.Body, devinReadCalls.Load())
+	}
+
+	// Open session on devin-box.
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+
+	// 2. First manual refresh when cache file has NOT changed -> 200 OK with unchanged=true.
+	rUnchanged := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rUnchanged, http.StatusOK, "devin refresh unchanged cache")
+	var respUnch subscriptionRefreshResponse
+	if err := json.Unmarshal(rUnchanged.Body, &respUnch); err != nil {
+		t.Fatal(err)
+	}
+	if !respUnch.Unchanged || respUnch.Item.UpdatedAt != curFetchedAt || respUnch.Item.NextRefreshAt <= clock().Unix() {
+		t.Fatalf("expected unchanged=true with preserved updated_at and 5m next_refresh_at, got %+v", respUnch)
+	}
+	if devinReadCalls.Load() != 1 {
+		t.Fatalf("expected 1 cache read, got %d", devinReadCalls.Load())
+	}
+
+	// 3. Immediate repeat within 5 minutes -> 429 rate_limited, 0 additional reads.
+	rLimited := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rLimited, http.StatusTooManyRequests, "devin 5m rate limit enforced")
+	if rLimited.code() != "rate_limited" || devinReadCalls.Load() != 1 {
+		t.Fatalf("expected rate_limited with 1 total read, got %s calls=%d", rLimited.Body, devinReadCalls.Load())
+	}
+
+	// 4. Advance > 5 minutes and update the cache file -> 200 OK with unchanged=false and updated quota.
+	advance(6 * time.Minute)
+	newFetchedAt := clock().Add(-30 * time.Second).Unix()
+	mu.Lock()
+	curFetchedAt = newFetchedAt
+	curWeeklyRem = 40 // 60% used
+	mu.Unlock()
+	rUpdated := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rUpdated, http.StatusOK, "devin refresh updated cache")
+	var respUpd subscriptionRefreshResponse
+	if err := json.Unmarshal(rUpdated.Body, &respUpd); err != nil {
+		t.Fatal(err)
+	}
+	if respUpd.Unchanged || respUpd.Item.UpdatedAt != newFetchedAt || respUpd.Item.Quota.Weekly == nil || respUpd.Item.Quota.Weekly.Used != 60 {
+		t.Fatalf("expected updated devin quota (60%%, unchanged=false), got %+v", respUpd)
+	}
+	if devinReadCalls.Load() != 2 {
+		t.Fatalf("expected 2 cache reads, got %d", devinReadCalls.Load())
+	}
+
+	// 5. Advance > 5 minutes, trigger passive read via readDevinQuotaPassive -> shares 5m limit with manual refresh.
+	advance(6 * time.Minute)
+	sess := h.srv.findRunningSessionForHosts(aliceUser.ID, hostID, nil)
+	if sess == nil {
+		t.Fatal("expected running session")
+	}
+	h.srv.readDevinQuotaPassive(sess)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && devinReadCalls.Load() < 3 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if devinReadCalls.Load() != 3 {
+		t.Fatalf("expected passive read to run (3rd call), got %d", devinReadCalls.Load())
+	}
+	rAfterPassive := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rAfterPassive, http.StatusTooManyRequests, "manual refresh shares 5m limit with passive read")
+	if devinReadCalls.Load() != 3 {
+		t.Fatalf("rate-limited refresh after passive read must not run SSH, calls=%d", devinReadCalls.Load())
+	}
+
+	// 6. Advance > 5 minutes with missing/empty cache -> 200 OK with unchanged=true.
+	advance(6 * time.Minute)
+	mu.Lock()
+	curEmpty = true
+	mu.Unlock()
+	rEmpty := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rEmpty, http.StatusOK, "devin empty cache returns unchanged")
+	var respEmpty subscriptionRefreshResponse
+	_ = json.Unmarshal(rEmpty.Body, &respEmpty)
+	if !respEmpty.Unchanged || respEmpty.Item.UpdatedAt != newFetchedAt {
+		t.Fatalf("expected unchanged=true preserving prior snapshot, got %+v", respEmpty)
+	}
+
+	// 7. Advance > 5 minutes with switched Devin user_id -> 409 account_changed, preserves original, saves new, keeps cooldown.
+	advance(6 * time.Minute)
+	mu.Lock()
+	curEmpty = false
+	curUserID = "user-devin-2"
+	curFetchedAt = clock().Unix()
+	curWeeklyRem = 80 // 20% used
+	mu.Unlock()
+	rSwitched := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rSwitched, http.StatusConflict, "devin account changed")
+	if rSwitched.code() != "account_changed" {
+		t.Fatalf("expected account_changed, got %s", rSwitched.Body)
+	}
+	sn2, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "devin", "user-devin-2")
+	if err != nil {
+		t.Fatalf("expected switched devin account persisted separately: %v", err)
+	}
+	if sn2.AccountKey != "user-devin-2" {
+		t.Fatalf("unexpected switched snapshot: %+v", sn2)
+	}
+	rSwitchedRetry := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "devin",
+		"account_key": "user-devin-1",
+	})
+	mustStatus(t, rSwitchedRetry, http.StatusTooManyRequests, "devin cooldown kept after account_changed")
 }

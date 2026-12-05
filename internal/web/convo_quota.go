@@ -1147,7 +1147,16 @@ func (s *Server) startAgyQuotaAsync(ctx context.Context, sess *term.Session) boo
 	cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
 	persisted := s.loadPersistedAgyQuota(ctx, sess.OwnerID, sess.HostID)
 	return s.agyQuota.startAsync(cacheKey, persisted, func(fctx context.Context) (quotaInfo, bool, time.Time, error) {
-		return s.fetchAgyQuotaHost(fctx, sess)
+		q, throttled, hostLastRun, err := s.fetchAgyQuotaHost(fctx, sess)
+		accKey := fmt.Sprintf("host:%d", sess.HostID)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				s.subRefreshErrors.set(sess.OwnerID, "agy", accKey, "refresh_failed", s.subscriptionNow().Unix())
+			}
+		} else if q.Known {
+			s.subRefreshErrors.clear(sess.OwnerID, "agy", accKey)
+		}
+		return q, throttled, hostLastRun, err
 	})
 }
 
