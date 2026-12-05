@@ -5,7 +5,7 @@
 <h1 align="center">Corral</h1>
 
 <p align="center">
-  A self-hosted SSH gateway and coding-agent workbench for running Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi on your own servers — monitor, reply to, and continue sessions from desktop, tablet, or phone browsers.
+  A self-hosted SSH gateway and coding-agent workbench for running Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi (read-only) on your own servers — monitor, reply to, and continue sessions from desktop, tablet, or phone browsers.
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@ Corral holds persistent SSH connections on a gateway you control and serves both
 
 ### Agent Workbench
 
-- **Live agent list and tree (`herdr`)** — Collects running agents across open `herdr` panes on Linux hosts (supporting Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi) with waiting-first grouping, pinning, filtering, parent–child subagent nesting, and background command tracking. Open `tmux` sessions appear under **Others** without background status polling, and conversation views inspect only the active `tmux` pane; see [Host Requirements and Capabilities](docs/hosts.md).
+- **Live agent list and tree (`herdr`)** — Collects running agents across open `herdr` panes on Linux hosts (supporting Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and read-only Pi) with waiting-first grouping, pinning, filtering, parent–child subagent nesting, and background command tracking. Open `tmux` sessions appear under **Others** without background status polling, and conversation views inspect only the active `tmux` pane; see [Host Requirements and Capabilities](docs/hosts.md).
 - **Structured conversations** — Reads each agent's native session log over SSH (or via the optional `corrald` host helper) and renders turns with formatted answers, collapsed tool calls, per-turn file-change summaries and inline diffs, turn navigation, in-thread search, and Markdown export. Supports multiple agent tabs and side-by-side or top–bottom split views.
 - **Direct interaction without stealing terminal focus** — Send prompts, queue messages ("send now"), stop a running turn, or answer permission and question cards directly to a `herdr` pane without changing what another terminal tab displays.
 - **Composer, voice input, and agent actions** — Complete `@` files, `/` commands, and `$` skills; attach images, PDFs, or text files; dictate with configurable server-side speech-to-text (`CORRAL_SPEECH_*` or user settings); switch models, reasoning effort, and permission modes; ask side questions (`/btw` on Claude Code); fork or rewind conversations; and launch or resume agents (including git worktrees) from the browser.
