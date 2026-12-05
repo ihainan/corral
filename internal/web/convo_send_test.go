@@ -924,6 +924,7 @@ case "$1" in
   display-message)
     case "$*" in
       *pane_tty*) printf '%%s\n' %q ;;
+      *session_id*) printf '%%s\n' '504 $0 %%1' ;;
       *session_name*) printf 's1\n' ;;
     esac
     exit 0 ;;
@@ -982,7 +983,7 @@ exit 0
 					}
 				}
 
-				pane, sess, sock := "%1", "s1", ""
+				pane, sess, sock := "%1", "$0", ""
 				if mode == "herdr" {
 					pane, sess, sock = "p1", "", "/run/x.sock"
 				}

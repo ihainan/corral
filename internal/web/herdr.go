@@ -1998,12 +1998,34 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		Round   int64  `json:"round"`
 		Session string `json:"session"`
 	}
-	if err := readJSON(r, &b); err != nil || !herdrPaneID.MatchString(pane) || b.Round <= 0 || len(b.Session) > 128 {
+	if err := readJSON(r, &b); err != nil || b.Round <= 0 || len(b.Session) > 128 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane and round are required")
 		return
 	}
-	sess, socket := s.herdrSession(w, r)
-	if sess == nil {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	if !validSessionPane(sess.CurrentPersistence(), pane) {
+		writeError(w, http.StatusBadRequest, "bad_request", "pane and round are required")
+		return
+	}
+	if sess.CurrentPersistence() == store.PersistTmux {
+		marked, err := s.tmuxWatch.markSeenRound(r.Context(), sess, pane, b.Round, b.Session)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
+		return
+	}
+	if sess.CurrentPersistence() != store.PersistHerdr {
+		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
+		return
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
 	rs := s.herdrSocks.roundsOf(sess.ID)
@@ -2011,15 +2033,15 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	ok, err := rs.markSeen(pane, b.Round, b.Session)
+	marked, err := rs.markSeen(pane, b.Round, b.Session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
-	if ok {
+	if marked {
 		go s.syncHerdrSeen(sess, socket, pane)
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"seen": ok})
+	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 }
 
 // syncHerdrSeen mirrors a Chat Mode "seen" acknowledgment to Herdr CLI so the

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { currentHerdrSnapshot, knownSession, registerKeptConvoReader } from './agents'
+import { currentHerdrSnapshot, knownSession, readSessionsNow, registerKeptConvoReader } from './agents'
+import { isPaneOwnershipErrorCode } from './busyCode'
 import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
@@ -913,6 +914,9 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         }
       } catch (e) {
         if (stopped || mine.signal.aborted || (e instanceof ApiError && e.code === 'aborted')) return
+        if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
+          readSessionsNow()
+        }
         if (e instanceof ApiError && (e.code === 'ssh_channels_busy' || e.code === 'host_error' || e.code === 'sftp_unavailable')) {
           triggerCorraldHintsCheck()
         }

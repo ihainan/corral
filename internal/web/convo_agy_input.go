@@ -22,20 +22,58 @@ import (
 // scrolled up in the pane (whereas --source visible returns the scrolled-up
 // viewport without the input box), falling back to --source visible if needed.
 func agyScreenCommand(mode, pane, socket string) string {
+	return agyScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func agyScreenForSession(sess *term.Session, pane, socket string) string {
+	return agyScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func agyScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // agyColorScreenCommand is agyScreenCommand with ANSI SGR colours preserved,
 // used to distinguish greyed placeholders/suggestions from user drafts and to
 // show the live bottom in PanelWindow even if the herdr pane was scrolled up.
 func agyColorScreenCommand(mode, pane, socket string) string {
+	return agyColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func agyColorScreenForSession(sess *term.Session, pane, socket string) string {
+	return agyColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func agyColorScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -e -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source recent --lines 60 --format ansi 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible --format ansi 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 --format ansi 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible --format ansi 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // Antigravity CLI (agy) process and screen helpers.
@@ -583,7 +621,7 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		}
 	} else {
 		var res sshx.ExecResult
-		res, err = sshx.Exec(rctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err = sshx.Exec(rctx, sess.Client(), agyScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
 			screen = string(res.Out)
 		}

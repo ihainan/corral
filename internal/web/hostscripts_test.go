@@ -38,11 +38,20 @@ func TestHostScriptsParse(t *testing.T) {
 		"fork find claude":          forkFindCommand("claude", "11111111-2222-4333-8444-555555555501"),
 		"logs wrote claude":         logsWroteCommand([]string{"claude:11111111-2222-4333-8444-555555555501"}) + "; " + hostNowCommand,
 		"gated herdr":               convoGatedCommand("free", "herdr", "", "w1:p1", "/tmp/herdr.sock", 100, 200, "11111111-2222-4333-8444-555555555501", 0, []string{"enter"}, 0),
+		"gated tmux":                convoGatedWithTmux("free", "tmux", "main", "%1", "", 100, 200, "11111111-2222-4333-8444-555555555501", "keys", []string{"Up", "Enter"}, 0, tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"rewind check herdr":        claudeRewindCheckSh("herdr", "w1:p1", "/tmp/herdr.sock", "", 100, 200, "11111111-2222-4333-8444-555555555501"),
+		"rewind check tmux":         claudeRewindCheckShWithTmux("tmux", "%1", "", "9001", 100, 200, "11111111-2222-4333-8444-555555555501", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"rewind tmux pane":          claudeRewindTmuxPaneShWithIdentity("%1", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"side question":             sideQuestionCommand(100, 200, "11111111-2222-4333-8444-555555555501", "claude-opus-5-5", "f00d"),
 		"tmux claude fork":          agentTmuxCmd("fork-1", "/tmp/work", "claude", "/tmp/my cfg/.claude-alt", agentStart{resume: "11111111-2222-4333-8444-555555555501"}),
 		"screen":                    convoScreenCommand("herdr", "w1:p1", "/tmp/herdr.sock"),
-		"screen joined":             convoScreenJoinedCommand("tmux", "%1", ""),
+		"screen tmux":               convoScreenCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"screen color tmux":         convoColorScreenCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"screen joined":             convoScreenJoinedCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux cwd id":               tmuxCwdCommandWithIdentity("main", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux pane cwd id":          tmuxPaneCwdCommandWithIdentity("main", "%1", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux fg id":                tmuxForegroundCommandWithIdentity("main", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"codex title tmux":          codexTitleCommandWithTmux("%1", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"tails":                     convoTailsCommand([]string{"/home/u/.claude/projects/-w/a.jsonl"}),
 		"title":                     convoTitleCommand("/home/u/.claude/projects/-w/a.jsonl", "11111111-2222-4333-8444-555555555501", 4096),
 		"complete":                  completeCommand("/home/u/proj"),
@@ -58,6 +67,12 @@ func TestHostScriptsParse(t *testing.T) {
 		shells = append(shells, dash)
 	}
 	for name, cmd := range cmds {
+		// Linux MAX_ARG_STRLEN is 131072 bytes per argv element; keep every
+		// remote command safely under 120 KiB so `sh -c <cmd>` never fails
+		// with E2BIG ("argument list too long") even with longer session/socket names.
+		if len(cmd) >= 120*1024 {
+			t.Errorf("%s: command length %d exceeds 120 KiB safety budget (Linux MAX_ARG_STRLEN=131072)", name, len(cmd))
+		}
 		for _, bin := range shells {
 			// (Read, not run: "sh -n", a script's quoting undone by the shell
 			// around it; a command line itself as it is.)

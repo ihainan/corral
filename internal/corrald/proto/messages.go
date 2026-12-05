@@ -64,11 +64,15 @@ const (
 	// ShutdownParams.OnlyIfSoleGateway and rejects new daemon.hello once a
 	// conditional shutdown is accepted.
 	FeatureConditionalShutdown = "conditional_shutdown"
+	// FeatureTmuxPaneOwnership indicates the daemon enforces immutable tmux
+	// server PID + session_id + pane_id ownership checks inside pane.send
+	// (including before every key in multi-key sequences and every paste part).
+	FeatureTmuxPaneOwnership = "tmux_pane_ownership"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
@@ -321,13 +325,15 @@ type ReconnectEventData struct {
 // positional arguments of convoLocateWith plus optional structured fast-path
 // fields (ShellPID + PIDs).
 type AgentLocateParams struct {
-	Mode     string `json:"mode,omitempty"`
-	TmuxName string `json:"tmux_name,omitempty"`
-	TmuxPane string `json:"tmux_pane,omitempty"`
-	Times    bool   `json:"times,omitempty"`
-	Only     string `json:"only,omitempty"`
-	ShellPID int    `json:"shell_pid,omitempty"`
-	PIDs     []int  `json:"pids,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	TmuxName      string `json:"tmux_name,omitempty"`
+	TmuxPane      string `json:"tmux_pane,omitempty"`
+	TmuxSessionID string `json:"tmux_session_id,omitempty"`
+	TmuxServerPID string `json:"tmux_server_pid,omitempty"`
+	Times         bool   `json:"times,omitempty"`
+	Only          string `json:"only,omitempty"`
+	ShellPID      int    `json:"shell_pid,omitempty"`
+	PIDs          []int  `json:"pids,omitempty"`
 }
 
 // AgentLocateResult is returned by agent.locate.
@@ -413,19 +419,21 @@ type AgentStatusEventData struct {
 // Text is base64-encoded in JSON ([]byte) so arbitrary input bytes survive
 // wire framing verbatim.
 type PaneSendParams struct {
-	OpID    string   `json:"op_id"`
-	Mode    string   `json:"mode"`
-	Session string   `json:"session,omitempty"`
-	Pane    string   `json:"pane"`
-	Socket  string   `json:"socket,omitempty"`
-	PID     int64    `json:"pid"`
-	Start   int64    `json:"start"`
-	SID     string   `json:"sid"`
-	LenSpec string   `json:"len_spec"`
-	Keys    []string `json:"keys,omitempty"`
-	Read    int      `json:"read,omitempty"`
-	Gate    string   `json:"gate,omitempty"`
-	Text    []byte   `json:"text,omitempty"`
+	OpID      string   `json:"op_id"`
+	Mode      string   `json:"mode"`
+	Session   string   `json:"session,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	ServerPID string   `json:"server_pid,omitempty"`
+	Pane      string   `json:"pane"`
+	Socket    string   `json:"socket,omitempty"`
+	PID       int64    `json:"pid"`
+	Start     int64    `json:"start"`
+	SID       string   `json:"sid"`
+	LenSpec   string   `json:"len_spec"`
+	Keys      []string `json:"keys,omitempty"`
+	Read      int      `json:"read,omitempty"`
+	Gate      string   `json:"gate,omitempty"`
+	Text      []byte   `json:"text,omitempty"`
 }
 
 // PaneSendResult is returned by pane.send.

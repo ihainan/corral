@@ -44,16 +44,31 @@ func (s *Server) codexWaits(ctx context.Context, sess *term.Session, st *convoSt
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), codexTitleCommand(b.Pane), 4<<10, sshx.ExecOptions{})
+	res, err := sshx.Exec(ctx, sess.Client(), codexTitleForSession(sess, b.Pane), 4<<10, sshx.ExecOptions{})
 	waits := err == nil && codexTitleWaits(strings.TrimRight(string(res.Out), "\n"))
 	st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail, st.cxTitleFailAt = began, who, waits, err != nil, time.Now()
 	return waits
 }
 
 // codexTitleCommand prints a tmux pane's title (pane: an id of tmux's,
-// validated as the bind's).
+// validated as the bind's), after verifying bound server/session/pane identity.
 func codexTitleCommand(pane string) string {
-	return `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" tmux -u display-message -p -t ` + sshx.QuoteShell(pane) + " '#{pane_title}'"
+	return codexTitleCommandWithTmux(pane, tmuxTargetID{})
+}
+
+func codexTitleForSession(sess *term.Session, pane string) string {
+	return codexTitleCommandWithTmux(pane, tmuxTargetOf(sess))
+}
+
+func codexTitleCommandWithTmux(pane string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+pane=$1 sidwant=$2 pidwant=$3 tsock=$4
+` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
+out=$(tcmd display-message -p -t "$pane" '#{pane_title}' 2>/dev/null 9>&-) || exit 1
+check_tmux_pane || exit 22
+printf '%s\n' "$out"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // codexPressed: keys or text go (or went) to a Codex's pane now: what was

@@ -458,7 +458,7 @@ func (s *Server) lineProbeOf(ctx context.Context, sess *term.Session, p *store.S
 			if idleInput(shown, func() string {
 				// (As greyedSuggestion, of the pane kept: by its own mode, which
 				// may not be this session's.)
-				raw, err := lineExec(ctx, sess, running, convoColorScreenCommand(p.Mode, p.Pane, p.Socket), nil, 512<<10)
+				raw, err := lineExec(ctx, sess, running, convoColorScreenCommandWithTmux(p.Mode, p.Pane, p.Socket, tmuxTargetOf(sess)), nil, 512<<10)
 				if err != nil || claudeOwner(sgr.ReplaceAllString(string(raw), ""), false) != "main" {
 					return ""
 				}
@@ -731,7 +731,7 @@ func (s *Server) convoModelLine(w http.ResponseWriter, ctx context.Context, sess
 	host := func(ctx context.Context) lineIO {
 		return lineIO{
 			look: func() (string, error) {
-				out, err := lineExec(ctx, sess, &running, convoScreenCommand(mode, pane, socket), nil, 512<<10)
+				out, err := lineExec(ctx, sess, &running, convoScreenForSession(sess, pane, socket), nil, 512<<10)
 				if err != nil {
 					return "", err
 				}
@@ -757,7 +757,7 @@ func (s *Server) convoModelLine(w http.ResponseWriter, ctx context.Context, sess
 				return err
 			},
 			dialog: func() (string, string, error) {
-				out, err := lineExec(ctx, sess, &running, convoColorScreenCommand(mode, pane, socket), nil, 512<<10)
+				out, err := lineExec(ctx, sess, &running, convoColorScreenForSession(sess, pane, socket), nil, 512<<10)
 				if err != nil {
 					return "", "", err
 				}
