@@ -222,24 +222,13 @@ func TestMigration0041FinalSchemaAndDowngradeGuard(t *testing.T) {
 		}
 	}
 
-	// Verify webhook_config_version_seq exists and 0041 is the highest migration (no 0042).
+	// Verify webhook_config_version_seq exists and downgrade guard rejects an unknown future migration.
 	var seqTbl string
 	if err := st.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webhook_config_version_seq'`).Scan(&seqTbl); err != nil {
 		st.Close()
 		t.Fatalf("missing webhook_config_version_seq table: %v", err)
 	}
-	var count42 int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name LIKE '%0042%'`).Scan(&count42); err != nil {
-		st.Close()
-		t.Fatal(err)
-	}
-	if count42 != 0 {
-		st.Close()
-		t.Fatalf("expected no 0042 migration in schema_migrations, got %d", count42)
-	}
-
-	// Verify downgrade guard rejects a DB marked with 0042.
-	if _, err := st.db.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES ('migrations/0042_future.sql', 1700000000)`); err != nil {
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES ('migrations/0099_future.sql', 1700000000)`); err != nil {
 		st.Close()
 		t.Fatal(err)
 	}
@@ -247,7 +236,7 @@ func TestMigration0041FinalSchemaAndDowngradeGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Open(dir); !errors.Is(err, ErrDatabaseTooNew) {
-		t.Fatalf("Open with 0042_future.sql: err = %v, want ErrDatabaseTooNew", err)
+		t.Fatalf("Open with 0099_future.sql: err = %v, want ErrDatabaseTooNew", err)
 	}
 }
 

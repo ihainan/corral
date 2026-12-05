@@ -35,6 +35,7 @@ export interface Bootstrap {
   code: boolean // hosts can be opened in VS Code (code-server)
   upload_max_bytes: number
   recording: boolean // sessions are recorded
+  recording_days?: number // configured retention days while recording is enabled
   recordings?: boolean // there are recordings this user may see (or sessions are recorded)
   user: Me | null
   oidc?: { enabled: boolean; button: string } // single sign-on is set up
@@ -727,6 +728,7 @@ export interface Recording {
   owner_name: string
   host_id: number
   host_name: string
+  session_name?: string
   started_at: number
   ended_at: number // 0 while recording
   bytes: number

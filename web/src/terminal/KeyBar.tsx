@@ -6,6 +6,14 @@ import { builtins, isBuiltin, longOf, type KeyLayout, type LayoutKey } from './l
 
 export type ModState = 'off' | 'once' | 'lock'
 
+export function isLongKeyLabel(label: string): boolean {
+  let width = 0
+  for (const ch of label) {
+    width += ch.codePointAt(0)! > 0x7f ? 2 : 1
+  }
+  return width >= 5
+}
+
 interface KeyProps {
   label: React.ReactNode
   aria: string
@@ -15,6 +23,7 @@ interface KeyProps {
   repeat?: boolean
   mod?: ModState
   wide?: boolean
+  longLabel?: boolean
   hint?: boolean // it has a long press (a mark in its corner)
   opener?: boolean // it opens the shortcut panel (a press on it is not one outside)
   describedBy?: string // what its long press does, read after its name
@@ -45,7 +54,7 @@ function Key(p: KeyProps) {
     <button
       type="button"
       tabIndex={-1}
-      className={'kb-key' + (p.wide ? ' wide' : '') + (p.mod && p.mod !== 'off' ? ' mod-' + p.mod : '') + (p.hint ? ' has-long' : '')}
+      className={'kb-key' + (p.wide ? ' wide' : '') + (p.longLabel ? ' is-long-label' : '') + (p.mod && p.mod !== 'off' ? ' mod-' + p.mod : '') + (p.hint ? ' has-long' : '')}
       aria-label={p.aria}
       aria-describedby={p.describedBy}
       data-sc-opener={p.opener ? '' : undefined}
@@ -137,24 +146,37 @@ const fkeys: SpecialKey[] = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9
 export function KeyBar(p: KeyBarProps) {
   const uid = useId()
   const rowRef = useRef<HTMLDivElement>(null)
+  const pinnedRef = useRef<HTMLDivElement>(null)
   const [atEnd, setAtEnd] = useState(false)
+  const [pinnedMore, setPinnedMore] = useState(false)
   const onScroll = () => {
     const el = rowRef.current
     if (el) setAtEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 2)
   }
+  const onPinnedScroll = () => {
+    const el = pinnedRef.current
+    if (!el) return setPinnedMore(false)
+    setPinnedMore(el.scrollWidth > el.clientWidth + 2 && el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
+  }
   useEffect(() => {
     onScroll()
+    onPinnedScroll()
     const el = rowRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(onScroll)
-    ro.observe(el)
+    const pel = pinnedRef.current
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      onScroll()
+      onPinnedScroll()
+    })
+    if (el) ro.observe(el)
+    if (pel) ro.observe(pel)
     return () => ro.disconnect()
   }, [p.fn, p.layout])
   const key = (k: LayoutKey, i: number) => {
     const long = longOf(k)
     const onLong = long ? () => p.onSteps(long) : undefined
     if (!isBuiltin(k)) {
-      return <Key key={'c' + i} label={<span className="kb-text">{k.label}</span>} aria={k.label} wide onPress={() => p.onSteps(k.keys)} onLong={onLong} hint={!!long} />
+      return <Key key={'c' + i} label={<span className="kb-text">{k.label}</span>} aria={k.label} wide longLabel={isLongKeyLabel(k.label)} onPress={() => p.onSteps(k.keys)} onLong={onLong} hint={!!long} />
     }
     const b = builtins[k.k]
     if ('mod' in b) {
@@ -207,7 +229,15 @@ export function KeyBar(p: KeyBarProps) {
       {p.panel}
       <span id={uid + '-ctrl'} className="sr-only">{t('keybar.ctrlLong')}</span>
       <span id={uid + '-kb'} className="sr-only">{t('keybar.kbLong')}</span>
-      {p.layout.pinned.length > 0 && <div className="kb-group kb-fixed kb-pinned">{p.layout.pinned.map(key)}</div>}
+      {p.layout.pinned.length > 0 && (
+        <div
+          className={'kb-group kb-fixed kb-pinned' + (pinnedMore ? ' has-more' : '')}
+          ref={pinnedRef}
+          onScroll={onPinnedScroll}
+        >
+          {p.layout.pinned.map(key)}
+        </div>
+      )}
       <div className={'kb-row' + (atEnd ? ' at-end' : '')} ref={rowRef} onScroll={onScroll}>
         {p.fn ? (
           <>

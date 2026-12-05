@@ -7,13 +7,13 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, uploadFile, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
 import { relTime, t } from '../i18n'
-import { navigate } from '../router'
+import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, Menu, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
+import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
 import { clampSize, TermConnection, type EndInfo, type Status } from '../terminal/connection'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
@@ -29,7 +29,8 @@ import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
-import { handleTerminalCopyShortcut } from '../terminal/copyShortcut'
+import { buildTerminalContextMenuPlan, COPY_HINT_KEY, handleTerminalCopyShortcut, shouldShowCopyShortcutHint } from '../terminal/copyShortcut'
+import { findTerminalChatTarget, parseTerminalReturnTarget } from '../terminal/viewSwitch'
 import { inferSessionPersistence, shouldBlockAlternateWheel, type SessionPersistence } from '../terminal/wheelPolicy'
 import { endedBannerModel, looksDetachedFromTerminalTail } from '../terminal/endedBanner'
 import { layoutIn } from '../terminal/layout'
@@ -359,6 +360,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
   }, [])
   const [copyText, setCopyText] = useState<string | null>(null)
+  const [copyHint, setCopyHint] = useState(false)
+  const copyHintTimerRef = useRef<number | undefined>(undefined)
+  const [ctxMenu, setCtxMenu] = useState<{ anchor: DOMRect; hasSelection: boolean } | null>(null)
+  const [returnTarget, setReturnTarget] = useState(() => parseTerminalReturnTarget(location.search))
+  useEffect(() => {
+    setReturnTarget(parseTerminalReturnTarget(location.search))
+    return onNavigate(() => setReturnTarget(parseTerminalReturnTarget(location.search)))
+  }, [id, active])
+  useEffect(() => {
+    return () => clearTimeout(copyHintTimerRef.current)
+  }, [])
   const [dragOver, setDragOver] = useState(false)
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
   const [herdr, setHerdr] = useState<HerdrSummary | null>(null)
@@ -1665,6 +1677,26 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return true
     })
 
+    const selSub = term.onSelectionChange(() => {
+      const hasSel = term.hasSelection() && !!term.getSelection()
+      if (!hasSel) return
+      let seen = false
+      try {
+        seen = sessionStorage.getItem(COPY_HINT_KEY) === '1'
+      } catch {
+        /* ignore */
+      }
+      if (!shouldShowCopyShortcutHint({ isMac, isTouch, hasSelection: hasSel, alreadyShown: seen })) return
+      try {
+        sessionStorage.setItem(COPY_HINT_KEY, '1')
+      } catch {
+        /* ignore */
+      }
+      setCopyHint(true)
+      clearTimeout(copyHintTimerRef.current)
+      copyHintTimerRef.current = window.setTimeout(() => setCopyHint(false), 4000)
+    })
+
     // What the screen shows, for the session list (the owner's windows only).
 
     let fitTimer: number | undefined
@@ -1694,6 +1726,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       el.removeEventListener('paste', onPasteEv, true)
       alive = false
       dataSub.dispose()
+      selSub.dispose()
       clipSub.dispose()
       bellSub.dispose()
       for (const s of noticeSubs) s.dispose()
@@ -2736,11 +2769,74 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     { label: t('settings.termTheme'), icon: <Palette size={16} />, separator: true, onSelect: () => setSchemesOpen(true) },
     ...fontItems(),
   ]
+  const chatTarget = useMemo(
+    () => findTerminalChatTarget({ sessionId: id, ended, herdr, meta: info?.meta }),
+    [id, ended, herdr, info?.meta],
+  )
+  const pasteFromClipboard = useCallback(async () => {
+    if (watch || ended) return
+    try {
+      const text = await navigator.clipboard?.readText()
+      if (text) {
+        termRef.current?.paste(text)
+        termRef.current?.focus()
+      }
+    } catch {
+      toast(t('term.pasteFailed'), true)
+    }
+  }, [watch, ended, toast])
+  const handleTermContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (e.shiftKey || isTouch) return
+      e.preventDefault()
+      const hasSel = !!termRef.current?.hasSelection() && !!termRef.current?.getSelection()
+      setCtxMenu({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), hasSelection: hasSel })
+    },
+    [],
+  )
+  const contextMenuItems = useCallback((): MenuItem[] => {
+    const plan = buildTerminalContextMenuPlan({
+      isMac,
+      hasSelection: ctxMenu?.hasSelection ?? false,
+      canPaste: !watch && !ended,
+    })
+    return plan.map((item) => {
+      if (item.id === 'copy') {
+        return {
+          label: t('common.copy'),
+          icon: <Copy size={16} />,
+          keys: item.keys,
+          disabled: item.disabled,
+          onSelect: () => {
+            const selected = termRef.current?.getSelection() ?? ''
+            if (!selected) return
+            void copyToClipboard(selected).then(
+              (ok) => toast(ok ? t('common.copied') : t('term.remoteCopyFailed'), !ok),
+              () => toast(t('term.remoteCopyFailed'), true),
+            )
+          },
+        }
+      }
+      if (item.id === 'paste') {
+        return {
+          label: t('term.paste'),
+          icon: <Clipboard size={16} />,
+          keys: item.keys,
+          onSelect: () => void pasteFromClipboard(),
+        }
+      }
+      return {
+        label: t('term.copyMode'),
+        icon: <TextSelect size={16} />,
+        onSelect: openCopyMode,
+      }
+    })
+  }, [ctxMenu?.hasSelection, watch, ended, toast, pasteFromClipboard, openCopyMode])
+
   const moreItems = (): (MenuItem | null)[] => watch ? watchItems() : [
-    // The agent in the pane in front, on the agents page (its conversation
-    // there): only one that page reads, and only while herdr's word is fresh.
-    !ended && herdr && !herdr.lost && herdr.focused_pane && ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'].includes(herdr.focused_agent ?? '')
-      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate('/agents?' + new URLSearchParams({ s: id, pane: herdr.focused_pane! })) }
+    // Conversation view for any recognized agent in this session (herdr or tmux).
+    chatTarget
+      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane })) }
       : null,
     { label: t('term.upload'), icon: <ImagePlus size={16} />, onSelect: () => fileRef.current?.click() },
     ended ? null : { label: t('files.menu'), icon: <FolderOpen size={16} />, onSelect: openFiles },
@@ -3130,7 +3226,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       <header className="term-bar">
         {/* (The way back to the hosts is the rail's, on the workbench.) */}
         {!wbOn && (
-          <button className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+          <button
+            className="icon-btn"
+            onClick={() => navigate(returnTarget.path)}
+            aria-label={t(returnTarget.isAgents ? 'term.backToChat' : 'term.backToHosts')}
+            title={t(returnTarget.isAgents ? 'term.backToChat' : 'term.backToHosts')}
+          >
             <ChevronLeft size={20} />
           </button>
         )}
@@ -3180,7 +3281,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         <div className="spacer" />
         {/* (Connection trouble shows on the tab; what else the bar would say,
             here: by the bar's icons, apart from the tabs — ux1101 T26.) */}
-        {tabs && !watch && tabRec && <span className="term-rec" title={t('term.recordingTab')}>{t('term.recording')}</span>}
+        {tabs && !watch && tabRec && (
+          <span
+            className="term-rec"
+            role="img"
+            aria-label={boot.recording_days ? t('term.recordingTabDays', { days: boot.recording_days }) : t('term.recordingTab')}
+            title={boot.recording_days ? t('term.recordingTabDays', { days: boot.recording_days }) : t('term.recordingTab')}
+          >
+            <CircleDot size={14} strokeWidth={2} aria-hidden="true" />
+          </span>
+        )}
         {tabs && !watch && tabNote && (
           <span className={'term-status term-tab-note ' + statusClass} aria-live="polite" title={tabNote}><span className="term-tab-note-text">{tabNote}</span></span>
         )}
@@ -3238,6 +3348,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             onInstallHerdr={() => setHerdrInstallOpen(true)}
             onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
           />
+        )}
+        {!ended && !watch && chatTarget && (
+          <button
+            type="button"
+            className="icon-btn term-chat-btn"
+            onClick={() => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane }))}
+            aria-label={t('convo.view.chat')}
+            title={t('convo.view.chat')}
+          >
+            <MessagesSquare size={18} aria-hidden="true" />
+          </button>
         )}
         {!ended && !watch && (
           <button className="icon-btn" aria-pressed={composer} onClick={toggleComposer} aria-label={t('term.composer')} title={t('term.composer') + (isTouch ? '' : isMac ? ' (⇧⌘↩)' : ' (Ctrl+Shift+Enter)')}>
@@ -3387,7 +3508,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         </div>
       )}
 
-      {paused && <div className="term-paused" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
       {status === 'full' && (
         <div className="term-paused term-following term-full" role="alert">
           <span>{t('term.full')}</span>
@@ -3407,7 +3527,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         </div>
       )}
       <div className={'term-body' + (paused ? ' is-paused' : '') + (ended ? ' is-ended' : '')}>
-        <div className="term-host-el" ref={hostEl} />
+        {paused && <div className="term-paused is-overlay" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
+        <div className="term-host-el" ref={hostEl} onContextMenu={handleTermContextMenu} />
+        {copyHint && (
+          <div className="term-copy-hint" role="status">
+            <span>{t('term.copyShortcutHint')}</span>
+            <button type="button" className="icon-btn term-copy-hint-close" onClick={() => setCopyHint(false)} aria-label={t('common.close')}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
         {sending && (
           <div className="term-sending" role="status">
@@ -3511,6 +3640,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           a hidden tab keeps them open but draws them only when back. */}
       {active && (
         <>
+          {ctxMenu && (
+            <MenuLayer
+              label={t('term.contextMenu')}
+              anchor={ctxMenu.anchor}
+              at="point"
+              sheet={false}
+              trigger={() => hostEl.current}
+              items={contextMenuItems()}
+              onClose={() => setCtxMenu(null)}
+            />
+          )}
           <SpeechNoticeDialog dictation={dictation} />
           {copyText !== null && (
             <CopyMode
@@ -3580,7 +3720,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             {info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
-          {statusClass !== 's-open' && <span>{statusText}</span>}
+          {statusClass !== 's-open' && !paused && <span>{statusText}</span>}
         </StatusBar>
       )}
       {herdrInstallOpen && info && (

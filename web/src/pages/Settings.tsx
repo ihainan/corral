@@ -2178,37 +2178,53 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'general':
       if (sub === 'shortcuts') {
         return (
-          <section className="section" data-setting-item="shortcuts">
-            <h2>{t('settings.sub.shortcuts')}</h2>
-            <div className="settings-group">
-              <Setting label={t('settings.general.scSettings')}>
-                <span className="sm-kbd">{isMac ? '⌘,' : 'Ctrl+,'}</span>
-              </Setting>
-              <Setting label={t('settings.general.scSettingsSearch')} hint={t('settings.general.scSettingsSearchHint')}>
-                <span className="sm-kbd">{isMac ? '⌘F' : 'Ctrl+F'}</span>
-              </Setting>
-              {isMac && (
-                <Setting label={t('settings.general.scPalette')}>
-                  <span className="sm-kbd">⌘K</span>
+          <>
+            <section className="section" data-setting-item="shortcuts">
+              <h2>{t('settings.sub.shortcuts')}</h2>
+              <div className="settings-group">
+                <Setting label={t('settings.general.scSettings')}>
+                  <span className="sm-kbd">{isMac ? '⌘,' : 'Ctrl+,'}</span>
                 </Setting>
-              )}
-              <Setting label={t('settings.general.scSearch')}>
-                <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
-              </Setting>
-              <Setting label={t('settings.general.scSidebar')}>
-                <span className="sm-kbd">{isMac ? '⌘B' : 'Ctrl+B'}</span>
-              </Setting>
-              <Setting label={t('settings.general.scSwitch')}>
-                <span className="sm-kbd">{isMac ? '⌥↑↓' : 'Alt+↑↓'}</span>
-              </Setting>
-              <Setting label={t('settings.general.scRail')}>
-                <span className="sm-kbd">{isMac ? '⌥1–9' : 'Alt+1–9'}</span>
-              </Setting>
-              <Setting label={t('settings.general.scTermView')}>
-                <span className="sm-kbd">Ctrl+`</span>
-              </Setting>
-            </div>
-          </section>
+                <Setting label={t('settings.general.scSettingsSearch')} hint={t('settings.general.scSettingsSearchHint')}>
+                  <span className="sm-kbd">{isMac ? '⌘F' : 'Ctrl+F'}</span>
+                </Setting>
+                {isMac && (
+                  <Setting label={t('settings.general.scPalette')}>
+                    <span className="sm-kbd">⌘K</span>
+                  </Setting>
+                )}
+                <Setting label={t('settings.general.scSearch')}>
+                  <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scSidebar')}>
+                  <span className="sm-kbd">{isMac ? '⌘B' : 'Ctrl+B'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scSwitch')}>
+                  <span className="sm-kbd">{isMac ? '⌥↑↓' : 'Alt+↑↓'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scRail')}>
+                  <span className="sm-kbd">{isMac ? '⌥1–9' : 'Alt+1–9'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scTermView')}>
+                  <span className="sm-kbd">Ctrl+`</span>
+                </Setting>
+              </div>
+            </section>
+            <section className="section" data-setting-item="shortcuts-terminal">
+              <h2>{t('pageKeys.gTerminal')}</h2>
+              <div className="settings-group">
+                <Setting label={t('pageKeys.termCopy')}>
+                  <span className="sm-kbd">{isMac ? '⌘C' : 'Ctrl+Shift+C'}</span>
+                </Setting>
+                <Setting label={t('pageKeys.termPaste')}>
+                  <span className="sm-kbd">{isMac ? '⌘V' : 'Ctrl+Shift+V'}</span>
+                </Setting>
+                <Setting label={t('pageKeys.termComposer')}>
+                  <span className="sm-kbd">{isMac ? '⇧⌘↩' : 'Ctrl+Shift+Enter'}</span>
+                </Setting>
+              </div>
+            </section>
+          </>
         )
       }
       if (sub === 'advanced') {
@@ -2287,7 +2303,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onChange={(v) => setPrefs({ theme: v })}
                 />
               </Setting>
-              <Setting label={t('settings.language')} icon={<Languages {...ROW_ICON} />} id={langId} itemId="language">
+              <Setting label={t('settings.language')} hint={t('settings.themeHint')} icon={<Languages {...ROW_ICON} />} id={langId} itemId="language">
                 <Seg
                   labelledBy={langId}
                   value={lang}
@@ -2340,7 +2356,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.sub.sidebar')}</h2>
             <div className="settings-group">
-              <Setting label={t('convo.order.groupBy')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup">
+              <Setting label={t('convo.order.groupBy')} hint={t('settings.syncedHint')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup">
                 <Seg
                   labelledBy={grpId}
                   value={prefs.sidebarGroup}
@@ -2459,13 +2475,13 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.terminal.display')}</h2>
             <div className="settings-group">
-              <Setting label={t('settings.termTheme')} icon={<Palette {...ROW_ICON} />} id={ttId} itemId="termTheme">
+              <Setting label={t('settings.termTheme')} hint={t('settings.syncedHint')} icon={<Palette {...ROW_ICON} />} id={ttId} itemId="termTheme">
                 <button type="button" className="btn scheme-btn" aria-labelledby={`${ttId} ${ttId}-v`} onClick={onOpenSchemes}>
                   <span id={`${ttId}-v`}><CurrentScheme /></span>
                   <ChevronRight size={15} />
                 </button>
               </Setting>
-              <Setting label={t('settings.fontSize')} icon={<Type {...ROW_ICON} />} id={fsId} itemId="fontSize">
+              <Setting label={t('settings.fontSize')} hint={t('settings.fontSizeHint')} icon={<Type {...ROW_ICON} />} id={fsId} itemId="fontSize">
                 <div className="font-size-ctl">
                   <div className="font-presets" role="group" aria-label={t('settings.fontSizePresets')}>
                     {FONT_SIZE_PRESETS.map((sz) => (
@@ -2523,6 +2539,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <div className="settings-group">
             <Switch
               label={t('settings.keybar')}
+              hint={t('settings.keybarHint')}
               icon={<Keyboard {...ROW_ICON} />}
               itemId="keybar"
               checked={prefs.keybar}

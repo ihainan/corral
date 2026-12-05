@@ -155,6 +155,19 @@ html.term-mode body { position: fixed; inset: 0; }
   flex: none; height: 28px; display: flex; align-items: center; justify-content: center;
   background: var(--term-chrome); border-bottom: 1px solid var(--term-line); color: var(--term-fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
 }
+.term-paused.is-overlay {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 10; padding: 0 12px;
+}
+.term-copy-hint {
+  position: absolute; right: 12px; bottom: 12px; z-index: 12;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--term-line); border-radius: var(--r-md);
+  background: var(--term-chrome); color: var(--term-fg);
+  font-size: var(--fs-note); line-height: var(--lh-note);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.16);
+}
+.term-copy-hint-close { width: 24px; height: 24px; }
 
 /* Plain-terminal hint banner (when host has neither tmux nor herdr) */
 .term-plain-hint {
@@ -657,9 +670,14 @@ html.term-mode body { position: fixed; inset: 0; }
 html.kb-open .keybar { padding-bottom: 6px; }
 .kb-group { display: flex; gap: 4px; flex: none; }
 /* Pinned keys yield to the keyboard toggle: past 60% of the bar they scroll too. */
-.kb-pinned { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow-x: auto; scrollbar-width: none; }
+.kb-pinned { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+.kb-pinned.has-more {
+  padding-right: 16px;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+}
 .kb-pinned::-webkit-scrollbar { display: none; }
-.kb-key .kb-text { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-key .kb-text { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb-row {
   flex: 1; min-width: 0; display: flex; gap: 12px; overflow-x: auto; scrollbar-width: none; touch-action: pan-x;
   padding-right: 28px; scroll-padding-right: 28px;
@@ -670,7 +688,7 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .kb-row.at-end { padding-right: 0; -webkit-mask-image: none; mask-image: none; }
 .kb-row::-webkit-scrollbar { display: none; }
 .kb-key {
-  flex: none; min-width: 36px; height: 40px; padding: 0 8px; border-radius: var(--r); border: 0;
+  flex: none; min-width: 36px; max-width: 9em; height: 40px; padding: 0 8px; border-radius: var(--r); border: 0; overflow: hidden;
   background: var(--term-key); color: var(--term-fg);
   font: 500 14px/1 var(--font-mono); display: grid; place-items: center; cursor: pointer; touch-action: manipulation;
 }
@@ -728,7 +746,7 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .sc-item:active { background: var(--term-key-active); }
 .sc-label { display: flex; align-items: center; min-height: 18px; font: 500 14px/1.2 var(--font-mono); color: var(--term-fg); }
 .sc-desc { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
-@media (max-width: 479.98px) { .kb-key { min-width: 44px; padding: 0 8px; font-size: 13px; } .kb-key.wide { min-width: 48px; } .keybar { gap: 6px; } .kb-row { gap: 8px; } }
+@media (max-width: 479.98px) { .kb-key { min-width: 44px; padding: 0 8px; font-size: 13px; } .kb-key.wide { min-width: 48px; } .kb-key.is-long-label .kb-text { font-size: 12px; } .kb-pinned { max-width: 68%; } .keybar { gap: 6px; } .kb-row { gap: 8px; } }
 @media (max-width: 380px) { .kb-key { min-width: 40px; padding: 0 6px; } }
 @media (pointer: coarse) and (min-width: 700px) { .kb-key { min-width: 44px; height: 44px; } }
 /* A finger's keys: 44 high on any width (ux1101 T06). */
@@ -857,16 +875,19 @@ html.kb-open .keybar { padding-bottom: 6px; }
    set apart by room alone (redesign 11-23: no "·" between them). */
 .term-tab-host { font-weight: 400; color: var(--term-fg-3); }
 .term-tab-which { color: inherit; }
-/* Recorded: red words, a plain dot before them — no ground, no halo (11-05). */
-.term-rec { flex: none; display: inline-flex; align-items: center; gap: 6px; margin: 0 4px 0 12px; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-danger-text); white-space: nowrap; }
-.term-rec::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+/* Recorded: neutral small icon while healthy; alert colour only on error. */
+.term-rec { flex: none; display: inline-flex; align-items: center; justify-content: center; margin: 0 4px 0 8px; color: var(--term-fg-3); }
+.term-rec.is-error { color: var(--term-danger-text); }
 .term-tab[aria-current="page"] .term-tab-title { color: var(--term-fg-2); }
 .term-tab-name { display: flex; gap: 6px; min-width: 0; flex: 0 1 auto; white-space: nowrap; }
 .agent-tabs .term-tab-name { display: block; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; text-align: left; } /* (its words alone: cut with an ellipsis as the tab narrows) */
-/* A long name is cut, its host kept longest: the title gives way first,
-   then the session's name, then the host (ux1101 T27). */
-.term-tab-host { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.term-tab-which { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A long name is cut, its session name kept longest so tabs on the same host
+   stay distinguishable; host name shrinks first (full pair is in the tooltip). */
+.term-tab-host { flex: 0 1000 auto; max-width: 48%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.term-tab-which { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1024px) {
+  .term-tab-host { max-width: 36%; }
+}
 .term-tab-title { flex: 0 100000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--term-fg-3); font-weight: 400; }
 /* Agents waiting for you, working, background running, failed, and finished:
    one mark per state matching the sidebar's colours and hollow-ring style. */
@@ -1021,7 +1042,8 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
   padding: 8px max(12px, env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
   background: var(--term-chrome); border-top: 1px solid var(--term-line); color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
-.player-time { flex: none; min-width: 92px; }
+.player-time { flex: none; min-width: 92px; display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+.player-time-actual { color: var(--term-fg-3); font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; }
 /* (Neutral, not the scheme's accent: ux1101 PG-48.) */
 .player-seek { flex: 1; min-width: 60px; accent-color: var(--term-fg-2); }
 .player-speed { flex: none; background: var(--term-key) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%238a919c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 6px center / 14px 14px; color: var(--term-fg); border: 1px solid var(--term-line); border-radius: var(--r-sm); height: 30px; padding: 0 24px 0 8px; font: inherit; appearance: none; -webkit-appearance: none; }

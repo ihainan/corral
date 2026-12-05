@@ -15,7 +15,8 @@ import { relTime, t } from '../i18n'
 import { local } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
-import { Confirm, copyText, Dialog, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, isCoarse, LoadError, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { terminalsHomeViewState, type TerminalsHomeState } from '../terminal/terminalsHomeState'
 import { openInNewTab } from '../components/AppLink'
 import { estimateSize, useConnect } from '../connect'
 import type { TabInfo } from './Terminal'
@@ -207,6 +208,7 @@ export function TerminalTabs({ current }: { current: string }) {
   const agents = current === AGENTS
   const termId = agents || current === TERMINALS ? null : current // (the terminal in front, if one is)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
+  const [initialError, setInitialError] = useState('')
   const [mounted, setMounted] = useState<string[]>(termId ? [termId] : [])
   const [agentsSeen, setAgentsSeen] = useState(agents)
   if (agents && !agentsSeen) setAgentsSeen(true)
@@ -239,11 +241,17 @@ export function TerminalTabs({ current }: { current: string }) {
         const next = inPlace(running)
         markRead(next, readAtGw)
         setSessions(next)
+        setInitialError('')
         setListAt(at)
         void keepTabs(running, inst, signedIn)
       })
       // (The tabs stay as they were; the next poll tries again. The counts are said to be of before.)
-      .catch(() => authGen() === signedIn && noteSessions(null))
+      .catch((e) => {
+        if (authGen() === signedIn) {
+          noteSessions(null)
+          setInitialError(errorText(e))
+        }
+      })
       .finally(() => {
         const again = loading.current === 'again'
         loading.current = 'no'
@@ -582,7 +590,18 @@ export function TerminalTabs({ current }: { current: string }) {
       {drawn.map((id) => (
         <TerminalPage key={id} id={id} active={id === current} tabs={bar} onInfo={onInfo} onEnd={() => endTab(id)} />
       ))}
-      {current === TERMINALS && <TerminalsHome bar={bar} none={sessions?.length === 0} onNew={() => setNewOpen(true)} />}
+      {current === TERMINALS && (
+        <TerminalsHome
+          bar={bar}
+          state={terminalsHomeViewState(sessions, !!initialError)}
+          errorText={initialError}
+          onRetry={() => {
+            setInitialError('')
+            load()
+          }}
+          onNew={() => setNewOpen(true)}
+        />
+      )}
       {/* (Kept once shown, as the terminals are: what it is sending, and what was sent, stay.) */}
       {agentsSeen && <AgentsChat bar={bar} active={agents} />}
       {newOpen && (
@@ -877,9 +896,21 @@ export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; wait
   )
 }
 
-// The terminals' page with none of them in front (/t): while the list is
-// read, nothing; none running, says so, with the ways to one.
-function TerminalsHome({ bar, none, onNew }: { bar: React.ReactNode; none: boolean; onNew: () => void }) {
+// The terminals' page with none of them in front (/t): shows loading on the
+// initial fetch, an error with retry if that fails, or the empty state once confirmed.
+function TerminalsHome({
+  bar,
+  state,
+  errorText: errMsg,
+  onRetry,
+  onNew,
+}: {
+  bar: React.ReactNode
+  state: TerminalsHomeState
+  errorText?: string
+  onRetry: () => void
+  onNew: () => void
+}) {
   const wb = useWorkbench()
   usePrefs() // (drawn again when the theme changes, the system's included)
   const scheme = isDark() ? corralDark : corralLight
@@ -901,7 +932,17 @@ function TerminalsHome({ bar, none, onNew }: { bar: React.ReactNode; none: boole
         {bar}
       </header>
       <div className="term-body">
-        {none && (
+        {state === 'loading' && (
+          <div className="agents-chat-empty" role="status">
+            <p className="hint">{t('common.loading')}</p>
+          </div>
+        )}
+        {state === 'error' && (
+          <div className="agents-chat-empty">
+            <LoadError text={errMsg || t('term.sessionsFailed')} onRetry={onRetry} />
+          </div>
+        )}
+        {state === 'empty' && (
           <div className="agents-chat-empty">
             <p>{t('terms.none')}</p>
             <button type="button" className="btn btn-primary" onClick={onNew}>

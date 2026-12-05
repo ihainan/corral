@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -102,6 +103,23 @@ func (s *Server) finishStale() {
 	}
 }
 
+func recordingSessionName(info term.Info) string {
+	for _, s := range []string{info.DisplayName, info.MuxSession, info.Title} {
+		if v := strings.TrimSpace(s); v != "" {
+			if len([]rune(v)) > 120 {
+				v = string([]rune(v)[:120])
+			}
+			return v
+		}
+	}
+	switch info.Persistence {
+	case "herdr", "tmux":
+		return info.Persistence
+	default:
+		return ""
+	}
+}
+
 // newRecorder is the terminal manager's hook for each new session. It
 // returns at once: the database row and the file are made on the
 // recorder's own goroutine. A recording that cannot be made is logged and
@@ -111,6 +129,7 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 		return nil
 	}
 	info := sess.Info()
+	initialSessionName := recordingSessionName(info)
 	started := time.Now().Unix()
 	created := false
 	s.rec.mu.Lock()
@@ -124,7 +143,11 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 		if u, err := s.store.UserByID(ctx, sess.OwnerID); err == nil {
 			owner = u.Username
 		}
-		row := &store.Recording{ID: sess.ID, OwnerID: sess.OwnerID, OwnerName: owner, HostID: sess.HostID, HostName: sess.HostName, StartedAt: started}
+		latestName := recordingSessionName(sess.Info())
+		if latestName == "" {
+			latestName = initialSessionName
+		}
+		row := &store.Recording{ID: sess.ID, OwnerID: sess.OwnerID, OwnerName: owner, HostID: sess.HostID, HostName: sess.HostName, SessionName: latestName, StartedAt: started}
 		if err := s.store.CreateRecording(ctx, row); err != nil {
 			return nil, err
 		}
@@ -153,9 +176,13 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 		if res.Err != nil {
 			s.log.Error("recording write failed", "session", sess.ID, "err", res.Err)
 		}
+		finalName := recordingSessionName(sess.Info())
 		// A few tries; one that never succeeds is caught by finishStale.
 		for i := 0; i < 3; i++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if finalName != "" && finalName != initialSessionName {
+				_ = s.store.UpdateRecordingSessionName(ctx, sess.ID, finalName)
+			}
 			err := s.store.FinishRecording(ctx, sess.ID, res.Bytes, res.Truncated || res.Err != nil, res.Gaps)
 			cancel()
 			if err == nil {

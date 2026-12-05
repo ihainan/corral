@@ -1600,7 +1600,7 @@ func TestScanDetachedReparentedAgySubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeAgy := filepath.Join(binDir, "agy")
-	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexec 3<\"$FAKE_OPEN\"\nprintf '%s\\n' \"$$\" >\"$FAKE_PIDFILE\"\nwhile :; do sleep 30; done\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexec 3<\"$FAKE_OPEN\"\nprintf '%s\\n' \"$$\" >\"$FAKE_PIDFILE\"\nwhile sleep 30; do :; done\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1631,9 +1631,7 @@ func TestScanDetachedReparentedAgySubagents(t *testing.T) {
 
 	var pids []int
 	t.Cleanup(func() {
-		for _, pid := range pids {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+		killAndWaitPIDs(pids, 2*time.Second)
 	})
 
 	spawnDetached := func(tag, openFile string, extraEnv []string, args ...string) int {

@@ -111,6 +111,9 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	if rec {
 		out["recordings"] = true
+		if days := s.sysSettings.RecordingDays(); days > 0 {
+			out["recording_days"] = days
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -313,7 +316,11 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"termThemeDark":       matches(regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)),
 	"termThemeLight":      matches(regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)),
 	"fontSize":            intRange(9, 28),
+	"fontSizePhone":       intRange(9, 28),
+	"fontSizeTablet":      intRange(9, 28),
 	"keybar":              isBool,
+	"keybarPhone":         isBool,
+	"keybarTablet":        isBool,
 	"optionIsMeta":        isBool,
 	"webgl":               isBool,
 	"remoteClipboard":     isBool,

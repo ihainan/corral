@@ -1146,6 +1146,12 @@ details.adv > .form { margin-top: 16px; }
 .pick-new-name .err { margin: 0; }
 .pick-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-lg); overflow: hidden; }
 .pick-list li + li { border-top: 1px solid var(--line); }
+.pick-row-with-menu { display: flex; align-items: stretch; }
+.pick-row-with-menu > .pick-item { flex: 1; min-width: 0; }
+.pick-row-menu { flex: none; align-self: center; margin-right: 6px; min-width: 36px; min-height: 36px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .pick-row-menu { min-width: 44px; min-height: 44px; }
+}
 .pick-item {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 9px 14px; border: 0;
   background: none; color: var(--fg); text-align: left; cursor: pointer;

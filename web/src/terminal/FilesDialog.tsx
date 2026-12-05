@@ -24,6 +24,14 @@ type Upload = { key: number; name: string; progress: number; error?: string; abo
 const HIDDEN_KEY = 'corral.files.hidden'
 
 const join = (dir: string, name: string) => (dir === '/' ? '/' + name : dir + '/' + name)
+
+export function canUploadInFilesDialog(path: string | null, loading: boolean): boolean {
+  return path !== null && !loading
+}
+
+export function replaceFilePath(dir: string, name: string): string {
+  return join(dir, name)
+}
 // cleanPath spells a path the way the server answers with it (as Go's
 // path.Clean does), so two spellings of one folder compare equal.
 export function cleanPath(p: string): string {
@@ -373,13 +381,14 @@ function FilesPanel({
   const saveHostFile = useDownload()
   const download = (dir: string, e: FileEntry) => saveHostFile(sessionId, join(dir, e.name))
 
+  const canUpload = canUploadInFilesDialog(path, loading)
   // Uploads wait in one queue and go one after another, each into the folder
   // shown when it was chosen; only one question is asked at a time.
   type Job = { key: number; file: File; dir: string; abort: AbortController }
   const queue = useRef<Job[]>([])
   const working = useRef(false)
   const upload = (files: File[]) => {
-    if (path === null || files.length === 0) return
+    if (!canUpload || path === null || files.length === 0) return
     const jobs = files.map((file) => ({ key: ++uploadKey.current, file, dir: path, abort: new AbortController() }))
     queue.current.push(...jobs)
     setUploads((u) => [...u, ...jobs.map((j) => ({ key: j.key, name: j.file.name, progress: 0, abort: j.abort }))])
@@ -403,7 +412,7 @@ function FilesPanel({
         await send(false)
       } catch (e) {
         if (!(e instanceof ApiError && e.code === 'file_exists')) throw e
-        if (!(await ask(t('files.replaceBody', { name: f.name }))) || abort.signal.aborted) return drop()
+        if (!(await ask(t('files.replaceBody', { path: replaceFilePath(dir, f.name) }))) || abort.signal.aborted) return drop()
         set({ progress: 0 })
         await send(true)
       }
@@ -575,7 +584,12 @@ function FilesPanel({
       e.stopPropagation()
       if (!e.dataTransfer.types.includes('Files')) return
       e.preventDefault()
-      if (path !== null) setDragOver(true)
+      if (canUpload) {
+        setDragOver(true)
+      } else {
+        e.dataTransfer.dropEffect = 'none'
+        setDragOver(false)
+      }
     },
     onDragLeave: (e: React.DragEvent) => {
       e.stopPropagation()
@@ -587,6 +601,7 @@ function FilesPanel({
       const files = [...e.dataTransfer.files]
       if (files.length === 0) return
       e.preventDefault()
+      if (!canUpload) return
       upload(files)
     },
   }
@@ -705,7 +720,7 @@ function FilesPanel({
             </button>
           )}
         />
-        <button className="btn files-upload" onClick={() => fileInput.current?.click()} disabled={path === null}>
+        <button className="btn files-upload" onClick={() => fileInput.current?.click()} disabled={!canUpload}>
           <Upload size={16} />
           <span className="files-upload-label">{t('files.upload')}</span>
         </button>

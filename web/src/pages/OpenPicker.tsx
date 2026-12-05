@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, Plus, SquareTerminal, X } from 'lucide-react'
+import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, MoreHorizontal, Plus, SquareTerminal, X } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { local } from '../storage'
-import { Dialog } from '../components/ui'
+import { Dialog, Menu } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { dismissPlainHintHost, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { filterUnopenedPickerSessions, openAnotherTabChoice } from '../terminal/openPickerLogic'
 import { isDuplicateMuxName, validateMuxSessionName } from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
@@ -114,13 +115,9 @@ export function OpenPicker(props: {
     return () => cancelAnimationFrame(f)
   }, [])
 
-  // Whether Corral has this herdr or tmux session open already (in "running"
-  // above): said on its row, as opening it again opens a second window on it
-  // (pages-1105 1.6). By kind and name, herdr's default one by either of its
-  // names; not by the host's own "running", which is its program, not ours.
-  const plain = (n?: string, dflt = false) => (dflt || !n || n === 'default' ? '' : n)
-  const isOpen = (kind: 'herdr' | 'tmux', name: string, dflt = false) =>
-    found.running.some((r) => r.kind === kind && (kind === 'herdr' ? plain(r.name) === plain(name, dflt) : (r.name ?? '') === name))
+  // Sessions already open in Corral appear once under "Running" above;
+  // opening another tab on the same mux session lives in that row's secondary menu.
+  const unopened = filterUnopenedPickerSessions(found)
 
   const pickChoice = (choice: OpenChoice) => {
     if (choice.kind === 'tmux_new' || choice.kind === 'herdr_new') {
@@ -233,8 +230,9 @@ export function OpenPicker(props: {
             {found.running.map((r) => {
               const what = r.display_name || (r.kind === 'shell' ? t('picker.shell') : r.kind + ' · ' + (r.name || t('picker.herdrDefault')))
               const when = relTime(r.created_at)
+              const anotherChoice = openAnotherTabChoice(r)
               return (
-                <li key={r.id}>
+                <li key={r.id} className={anotherChoice ? 'pick-row-with-menu' : undefined}>
                   <button type="button" className="pick-item" disabled={props.busy} onClick={() => navigate('/t/' + r.id)}>
                     <span className="pick-icon">
                       <CornerDownRight size={16} />
@@ -245,38 +243,64 @@ export function OpenPicker(props: {
                     </span>
                     <span className="pick-meta">{when}</span>
                   </button>
+                  {anotherChoice && (
+                    <Menu
+                      label={`${t('common.more')}：${r.title || what}`}
+                      items={() => [
+                        {
+                          label: t('picker.openAnotherTab'),
+                          icon: <Plus size={16} />,
+                          disabled: props.busy,
+                          onSelect: () => pickChoice(anotherChoice),
+                        },
+                      ]}
+                      button={(open, toggle) => (
+                        <button
+                          type="button"
+                          className="icon-btn pick-row-menu"
+                          disabled={props.busy}
+                          aria-expanded={open}
+                          aria-label={`${t('common.more')}：${r.title || what}`}
+                          title={t('common.more')}
+                          onClick={toggle}
+                        >
+                          <MoreHorizontal size={16} />
+                        </button>
+                      )}
+                    />
+                  )}
                 </li>
               )
             })}
           </ul>
         </section>
       )}
-      {c.herdr_sessions.length > 0 && (
+      {unopened.herdr.length > 0 && (
         <section className="pick-group" aria-labelledby="pick-herdr">
           <h3 id="pick-herdr">{t('picker.herdr')}</h3>
           <ul className="pick-list">
-            {c.herdr_sessions.map((s) =>
+            {unopened.herdr.map((s) =>
               item(
                 { kind: 'herdr', name: s.name },
                 <LayoutGrid size={16} />,
                 s.display_name || s.name,
-                [s.default ? t('picker.herdrDefault') : '', isOpen('herdr', s.name, s.default) ? t('picker.openAgain') : s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined,
+                [s.default ? t('picker.herdrDefault') : '', s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined,
                 s.display_name && s.display_name !== s.name ? s.name : undefined,
               ),
             )}
           </ul>
         </section>
       )}
-      {(c.tmux || c.unknown) && c.tmux_sessions.length > 0 && (
+      {(c.tmux || c.unknown) && unopened.tmux.length > 0 && (
         <section className="pick-group" aria-labelledby="pick-tmux">
           <h3 id="pick-tmux">{t('picker.tmux')}</h3>
           <ul className="pick-list">
-            {c.tmux_sessions.map((s) =>
+            {unopened.tmux.map((s) =>
               item(
                 { kind: 'tmux', name: s.name },
                 <Layers size={16} />,
                 s.name,
-                isOpen('tmux', s.name) ? t('picker.openAgain') : t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
+                t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
               ),
             )}
           </ul>

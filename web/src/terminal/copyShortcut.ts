@@ -55,3 +55,42 @@ export function handleTerminalCopyShortcut(
   )
   return true
 }
+
+export const COPY_HINT_KEY = 'corral.copyShortcutHintShown'
+
+export function shouldShowCopyShortcutHint(opts: {
+  isMac: boolean
+  isTouch: boolean
+  hasSelection: boolean
+  alreadyShown: boolean
+}): boolean {
+  return !opts.isMac && !opts.isTouch && opts.hasSelection && !opts.alreadyShown
+}
+
+export interface TerminalContextMenuItemPlan {
+  id: 'copy' | 'paste' | 'selectText'
+  disabled?: boolean
+  keys?: string[]
+}
+
+export function buildTerminalContextMenuPlan(opts: {
+  isMac: boolean
+  hasSelection: boolean
+  canPaste: boolean
+}): TerminalContextMenuItemPlan[] {
+  const items: TerminalContextMenuItemPlan[] = [
+    {
+      id: 'copy',
+      disabled: !opts.hasSelection,
+      keys: [opts.isMac ? '⌘C' : 'Ctrl+Shift+C'],
+    },
+  ]
+  if (opts.canPaste) {
+    items.push({
+      id: 'paste',
+      keys: [opts.isMac ? '⌘V' : 'Ctrl+Shift+V'],
+    })
+  }
+  items.push({ id: 'selectText' })
+  return items
+}

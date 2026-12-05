@@ -409,6 +409,14 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 		t.Fatalf("unexpected tmux identity output %q", string(metaOut))
 	}
 	sessionID, serverPID, paneID := metaFields[0], metaFields[1], metaFields[2]
+	if srvPID, perr := strconv.Atoi(serverPID); perr == nil && srvPID > 1 {
+		t.Cleanup(func() {
+			killCmd := exec.Command(tmuxBin, "-L", socketName, "kill-server")
+			killCmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmuxTmpDir)
+			_ = killCmd.Run()
+			killAndWaitPIDs([]int{int(agentPID), srvPID}, 2*time.Second)
+		})
+	}
 
 	sessFile := filepath.Join(clcfg, "sessions", fmt.Sprintf("%d.json", agentPID))
 
@@ -1242,9 +1250,7 @@ time.sleep(60)`, paneID, sockPath))
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if p, err := os.FindProcess(int(pid)); err == nil {
-			_ = p.Kill()
-		}
+		killAndWaitPIDs([]int{int(pid)}, 2*time.Second)
 	})
 	time.Sleep(100 * time.Millisecond)
 	startStr := waitForProcStart(t, int(pid))

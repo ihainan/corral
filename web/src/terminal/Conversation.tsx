@@ -2637,6 +2637,17 @@ export function ConversationView({
               ))}
             </div>
           )}
+          {!canTermView && dockTerminal?.onFull && (
+            <button
+              type="button"
+              className="icon-btn convo-bar-term"
+              onClick={dockTerminal.onFull}
+              aria-label={t('convo.view.term')}
+              title={t('convo.view.term')}
+            >
+              <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
           {hideDesktopLineage && canSplitNow && !splitShown && ((lineageChildren.length > 0 && preferredChild && lineageBar?.onSplitChild) || (!lineageChildren.length && lineageParent && lineageBar?.onSplitWithParent)) && (
             <button
               type="button"
@@ -7357,6 +7368,14 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
       ],
     ],
     ['pageKeys.gCard', [[['1–9', 'Esc'], 'pageKeys.card']]],
+    [
+      'pageKeys.gTerminal',
+      [
+        [[mac ? '⌘C' : 'Ctrl+Shift+C'], 'pageKeys.termCopy'],
+        [[mac ? '⌘V' : 'Ctrl+Shift+V'], 'pageKeys.termPaste'],
+        [[mac ? '⇧⌘Return' : 'Ctrl+Shift+Enter'], 'pageKeys.termComposer'],
+      ],
+    ],
   ]
   return (
     <Dialog title={t('pageKeys.title')} onClose={onClose} hideTitle className="dlg page-keys-dialog">

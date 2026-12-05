@@ -64,8 +64,29 @@ export interface CustomKey {
 export const maxCustomKeys = 24
 export const maxPinned = 20 // (as the server's maxPinned)
 
-// Phones get a slightly smaller default so common output fits without wrapping.
+// Screen-bound settings (fontSize, keybar) are stored separately per device class
+// so desktop, tablet, and phone never overwrite each other across account sync.
+export type DeviceClass = 'phone' | 'tablet' | 'desktop'
 const phone = window.matchMedia('(pointer: coarse) and (max-width: 599px)').matches
+const tablet = !phone && window.matchMedia('(pointer: coarse) and (min-width: 600px)').matches
+export const deviceClass: DeviceClass = phone ? 'phone' : tablet ? 'tablet' : 'desktop'
+export const FONT_SIZE_PREF_KEY = deviceClass === 'phone' ? 'fontSizePhone' : deviceClass === 'tablet' ? 'fontSizeTablet' : 'fontSize'
+export const KEYBAR_PREF_KEY = deviceClass === 'phone' ? 'keybarPhone' : deviceClass === 'tablet' ? 'keybarTablet' : 'keybar'
+
+function toRemoteKey(k: string): string {
+  if (k === 'fontSize') return FONT_SIZE_PREF_KEY
+  if (k === 'keybar') return KEYBAR_PREF_KEY
+  return k
+}
+
+function serializeForStorage(s: Prefs): Record<string, unknown> {
+  const { theme: _theme, fontSize, keybar, ...rest } = s
+  const out: Record<string, unknown> = { ...rest }
+  out[FONT_SIZE_PREF_KEY] = fontSize
+  out[KEYBAR_PREF_KEY] = keybar
+  return out
+}
+
 const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
@@ -130,8 +151,7 @@ function readCache(uid: number | null): Prefs {
       // Scrub legacy plaintext webhook URLs from existing browser localStorage caches.
       if (parsed && typeof parsed === 'object' && 'webhook' in parsed && key) {
         try {
-          const { theme: _theme, ...toStore } = { ...defaults, ...cleaned }
-          localStorage.setItem(key, JSON.stringify(toStore))
+          localStorage.setItem(key, JSON.stringify(serializeForStorage({ ...defaults, ...cleaned })))
         } catch {
           /* ignore */
         }
@@ -157,8 +177,7 @@ function emit(write = true) {
   try {
     const key = cacheKey(owner)
     if (key && write) {
-      const { theme: _theme, ...syncedState } = state
-      localStorage.setItem(key, JSON.stringify(syncedState))
+      localStorage.setItem(key, JSON.stringify(serializeForStorage(state)))
     }
   } catch {
     /* ignore */
@@ -200,7 +219,7 @@ export function setPrefsErrorHandler(fn: ((err: PrefsSaveError) => void) | null)
 
 function request(p: typeof pending) {
   const set: Record<string, unknown> = {}
-  for (const [k, v] of p) set[k] = v.value
+  for (const [k, v] of p) set[toRemoteKey(k)] = v.value
   return { user: owner, writer, seq: ++seq, set }
 }
 
@@ -255,7 +274,7 @@ export async function savePrefStrict<K extends keyof Prefs>(key: K, value: Prefs
   if (frozen || owner === null) return
   const gen = generation
   const reqSeq = ++seq
-  await api('PATCH', '/api/me/settings', { user: owner, writer, seq: reqSeq, set: { [key]: value } })
+  await api('PATCH', '/api/me/settings', { user: owner, writer, seq: reqSeq, set: { [toRemoteKey(key)]: value } })
   if (gen !== generation) return
   pending.delete(key)
   edits++
@@ -421,7 +440,10 @@ function sanitize(raw: unknown): Partial<Prefs> {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out: Partial<Prefs> = {}
   for (const k of ['termTheme', 'termThemeDark', 'termThemeLight'] as const) if (typeof o[k] === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(o[k] as string)) out[k] = o[k] as string
-  if (Number.isInteger(o.fontSize) && (o.fontSize as number) >= 9 && (o.fontSize as number) <= 28) out.fontSize = o.fontSize as number
+  const rawFont = o[FONT_SIZE_PREF_KEY]
+  if (Number.isInteger(rawFont) && (rawFont as number) >= 9 && (rawFont as number) <= 28) out.fontSize = rawFont as number
+  const rawKeybar = o[KEYBAR_PREF_KEY]
+  if (typeof rawKeybar === 'boolean') out.keybar = rawKeybar
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter
   if (o.keysFirst === 'terminal' || o.keysFirst === 'corral') out.keysFirst = o.keysFirst
   if (o.installHints === 'ask' || o.installHints === 'never') out.installHints = o.installHints
@@ -431,7 +453,7 @@ function sanitize(raw: unknown): Partial<Prefs> {
   if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
-  for (const k of ['keybar', 'optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
+  for (const k of ['optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
   if (Array.isArray(o.customKeys) && o.customKeys.length <= maxCustomKeys) {
     const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() !== '' && [...v].length <= max && !controlChars.test(v)
     const keys = o.customKeys.filter((k): k is CustomKey => !!k && typeof k === 'object' && text(k.label, 12) && text(k.keys, 200))

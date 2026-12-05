@@ -3,23 +3,24 @@ package store
 import "context"
 
 type Recording struct {
-	ID        string `json:"id"`
-	OwnerID   int64  `json:"owner_id"`
-	OwnerName string `json:"owner_name"`
-	HostID    int64  `json:"host_id"`
-	HostName  string `json:"host_name"`
-	StartedAt int64  `json:"started_at"`
-	EndedAt   int64  `json:"ended_at"` // 0 while recording
-	Bytes     int64  `json:"bytes"`
-	Truncated bool   `json:"truncated"`
-	Gaps      bool   `json:"gaps"`
+	ID          string `json:"id"`
+	OwnerID     int64  `json:"owner_id"`
+	OwnerName   string `json:"owner_name"`
+	HostID      int64  `json:"host_id"`
+	HostName    string `json:"host_name"`
+	SessionName string `json:"session_name,omitempty"`
+	StartedAt   int64  `json:"started_at"`
+	EndedAt     int64  `json:"ended_at"` // 0 while recording
+	Bytes       int64  `json:"bytes"`
+	Truncated   bool   `json:"truncated"`
+	Gaps        bool   `json:"gaps"`
 }
 
-const recordingCols = `id, owner_id, owner_name, host_id, host_name, started_at, ended_at, bytes, truncated, gaps`
+const recordingCols = `id, owner_id, owner_name, host_id, host_name, session_name, started_at, ended_at, bytes, truncated, gaps`
 
 func scanRecording(row interface{ Scan(...any) error }) (*Recording, error) {
 	r := &Recording{}
-	err := row.Scan(&r.ID, &r.OwnerID, &r.OwnerName, &r.HostID, &r.HostName, &r.StartedAt, &r.EndedAt, &r.Bytes, &r.Truncated, &r.Gaps)
+	err := row.Scan(&r.ID, &r.OwnerID, &r.OwnerName, &r.HostID, &r.HostName, &r.SessionName, &r.StartedAt, &r.EndedAt, &r.Bytes, &r.Truncated, &r.Gaps)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -27,8 +28,13 @@ func scanRecording(row interface{ Scan(...any) error }) (*Recording, error) {
 }
 
 func (s *Store) CreateRecording(ctx context.Context, r *Recording) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO recordings (`+recordingCols+`) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
-		r.ID, r.OwnerID, r.OwnerName, r.HostID, r.HostName, r.StartedAt)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO recordings (`+recordingCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
+		r.ID, r.OwnerID, r.OwnerName, r.HostID, r.HostName, r.SessionName, r.StartedAt)
+	return err
+}
+
+func (s *Store) UpdateRecordingSessionName(ctx context.Context, id, sessionName string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE recordings SET session_name = ? WHERE id = ?`, sessionName, id)
 	return err
 }
 

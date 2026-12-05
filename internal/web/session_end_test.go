@@ -177,8 +177,9 @@ case "$cmd" in
     # Record attached client PID for the session so kill-session terminates it.
     sid="$7"
     printf '%s\n' "$$" > "$ATT/tmux-$sid.pid"
+    printf '%s\n' "$$" >> "$ATT/all.pids"
     printf 'attached\n'
-    while true; do sleep 1; done
+    while sleep 1; do :; done
     ;;
   capture-pane)
     printf 'scrollback-line-1\nscrollback-line-2\ncurrent-screen\n\n'
@@ -223,8 +224,9 @@ if [ "$1" = "session" ] && [ "$2" = "list" ]; then
 fi
 key="${sess:-default}"
 printf '%s\n' "$$" > "$ATT/herdr-$key.pid"
+printf '%s\n' "$$" >> "$ATT/all.pids"
 printf 'herdr attached %s\n' "$sess"
-while true; do sleep 1; done
+while sleep 1; do :; done
 `
 	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -245,6 +247,26 @@ while true; do sleep 1; done
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, "tmux") || strings.Contains(cmd, "herdr")
 	}, "PATH="+sys))
+	// Registered after both t.TempDir() calls so LIFO cleanup stops all spawned
+	// fake tmux/herdr processes before temp dirs (and their sleep symlink) go away.
+	t.Cleanup(func() {
+		srv.Close()
+		sweep := func() {
+			var files []string
+			files = append(files, filepath.Join(attachedDir, "all.pids"))
+			if entries, err := os.ReadDir(attachedDir); err == nil {
+				for _, e := range entries {
+					if strings.HasSuffix(e.Name(), ".pid") {
+						files = append(files, filepath.Join(attachedDir, e.Name()))
+					}
+				}
+			}
+			killAndWaitPIDs(readPIDFiles(files...), 2*time.Second)
+		}
+		sweep()
+		time.Sleep(30 * time.Millisecond)
+		sweep()
+	})
 
 	r := admin.do("POST", "/api/hosts", map[string]any{
 		"name": "endbox", "address": "127.0.0.1", "port": srv.Addr.Port,

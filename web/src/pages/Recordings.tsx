@@ -27,6 +27,36 @@ export function formatDuration(secs: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`
 }
 
+export function recordingSessionLabel(r: { host_name: string; session_name?: string }): {
+  host: string
+  session: string
+  combined: string
+} {
+  const host = r.host_name || ''
+  const session = (r.session_name ?? '').trim()
+  const combined = session && session !== host ? `${host} · ${session}` : host
+  return { host, session: session !== host ? session : '', combined }
+}
+
+export function playerDurationInfo(opts: {
+  pos: number
+  total: number
+  actualTotal: number
+  skipIdle: boolean
+}): {
+  compressed: boolean
+  posText: string
+  totalText: string
+  actualText: string
+} {
+  const posText = formatDuration(opts.pos)
+  const totalText = formatDuration(opts.total)
+  const actual = Math.max(opts.actualTotal, opts.total)
+  const actualText = formatDuration(actual)
+  const compressed = opts.skipIdle && actual > opts.total + 0.5 && actualText !== totalText
+  return { compressed, posText, totalText, actualText }
+}
+
 type Choice = { id: number; name: string; owner?: string }
 type List = { recordings: Recording[]; enabled: boolean; days: number; hosts?: Choice[]; owners?: Choice[] }
 // What the list is narrowed to (pages-1105 3.1): a host, an owner (an
@@ -357,12 +387,20 @@ export function RecordingsPage() {
                         }}
                       >
                         <td>
-                          <span className="desk-name">
-                            <span className="desk-ellipsis">{r.host_name}</span>
-                            {admin && <span className="desk-dim desk-sub">{r.owner_name}</span>}
-                            {r.truncated && <span className="warn-text desk-sub">{t('rec.truncated')}</span>}
-                            {r.gaps && <span className="warn-text desk-sub">{t('rec.gaps')}</span>}
-                          </span>
+                          {(() => {
+                            const lbl = recordingSessionLabel(r)
+                            return (
+                              <span className="desk-name">
+                                <span className="desk-ellipsis">
+                                  {lbl.host}
+                                  {lbl.session && <span className="desk-dim"> · {lbl.session}</span>}
+                                </span>
+                                {admin && <span className="desk-dim desk-sub">{r.owner_name}</span>}
+                                {r.truncated && <span className="warn-text desk-sub">{t('rec.truncated')}</span>}
+                                {r.gaps && <span className="warn-text desk-sub">{t('rec.gaps')}</span>}
+                              </span>
+                            )
+                          })()}
                         </td>
                         <td className="tnum desk-dim" title={new Date(r.started_at * 1000).toLocaleString()}>{clockText(r.started_at)}</td>
                         <td className={'tnum' + (live ? ' rec-len is-live' : ' desk-dim')}>
@@ -450,7 +488,7 @@ export function RecordingsPage() {
                 >
                   {/* (Host first; how long — or recording, in red words — a column of its own;
                       the time it began after: 11-05. No icon: every row's was the same.) */}
-                  <span className="row-title">{r.host_name}</span>
+                  <span className="row-title">{recordingSessionLabel(r).combined}</span>
                   {/* (A length, in words: "13:10:24" reads as a time of day — ux1101 PG-44.) */}
                   <span className={'rec-len tnum' + (live ? ' is-live' : '')}>{live ? <><span className="rec-live-dot" aria-hidden="true" />{t('rec.live')}</> : durationText(dur)}</span>
                   <span className="row-meta tnum" title={new Date(r.started_at * 1000).toLocaleString()}>{clockText(r.started_at)}</span>
@@ -654,6 +692,9 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     return i >= 0 ? times[i] : 0
   }, [cast, times])
   const total = times.length ? times[times.length - 1] : 0
+  const rawCastTotal = cast && cast.events.length ? cast.events[cast.events.length - 1].t : 0
+  const actualTotal = meta && meta.ended_at > meta.started_at ? Math.max(meta.ended_at - meta.started_at, rawCastTotal) : rawCastTotal
+  const timeInfo = playerDurationInfo({ pos, total, actualTotal, skipIdle })
   const marker = useMemo(() => {
     const ms = cast?.events.filter((e) => e.kind === 'm') ?? []
     return ms.some((m) => m.data === 'truncated') ? 'truncated' : ms.length > 0 ? 'gaps' : ''
@@ -884,7 +925,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
           <ChevronLeft size={20} />
         </button>
         <div className="player-title">
-          <span className="term-host-name">{meta?.host_name ?? ''}</span>
+          <span className="term-host-name">{meta ? recordingSessionLabel(meta).combined : ''}</span>
           {meta && (
             <span className="term-status">
               {meta.owner_name} · {new Date(meta.started_at * 1000).toLocaleString()}
@@ -927,7 +968,14 @@ export function RecordingPlayerPage({ id }: { id: string }) {
         <button className="icon-btn player-play" onClick={toggle} disabled={!cast} aria-label={playing ? t('rec.pause') : t('rec.play')} title={(playing ? t('rec.pause') : t('rec.play')) + ' (Space)'}>
           {playing ? <Pause size={20} /> : <Play size={20} />}
         </button>
-        <span className="tnum player-time">{formatDuration(pos)} / {formatDuration(total)}</span>
+        <span className="tnum player-time">
+          <span>{timeInfo.posText} / {timeInfo.totalText}</span>
+          {timeInfo.compressed && (
+            <span className="player-time-actual">
+              {t('rec.compressedDuration', { actual: timeInfo.actualText, compressed: timeInfo.totalText })}
+            </span>
+          )}
+        </span>
         <input
           className="player-seek"
           type="range"

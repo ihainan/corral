@@ -141,7 +141,10 @@ func TestTmuxPrefixReadOnOpenAndFallbacks(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			pidsFile := filepath.Join(home, "all.pids")
 			tmuxScript := `#!/bin/sh
+PIDS="` + pidsFile + `"
+printf '%s\n' "$$" >> "$PIDS"
 if [ "$1" = "-u" ]; then shift; fi
 case "$1" in
   list-sessions)
@@ -159,7 +162,7 @@ case "$1" in
     ;;
   attach-session|new-session)
     printf 'tmux attached\n'
-    while true; do sleep 1; done
+    while sleep 1; do :; done
     ;;
 esac
 exit 0
@@ -180,6 +183,12 @@ exit 0
 			srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 				return strings.Contains(cmd, "tmux")
 			}, "PATH="+sys))
+			t.Cleanup(func() {
+				srv.Close()
+				killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+				time.Sleep(30 * time.Millisecond)
+				killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+			})
 
 			r := admin.do("POST", "/api/hosts", map[string]any{
 				"name": "tbox", "address": "127.0.0.1", "port": srv.Addr.Port,

@@ -58,6 +58,7 @@ import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_R
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { convoExitedAt, isExitedTurn, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
@@ -1758,7 +1759,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !stack && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
-      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane && e.s.persistence === 'herdr' ? '?pane=' + encodeURIComponent(e.pane) : '')) },
+      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', returnTo: chatAddress(e) })) },
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
         icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
@@ -2109,7 +2110,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving((a) => a && { ...a, late: false, until: Date.now() + 30000 })}>
                 {t('newAgent.again')}
               </button>
-              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => navigate(`/t/${arriving.s.id}?pane=` + encodeURIComponent(arriving.pane))}>
+              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => navigate(buildTerminalUrlFromChat(arriving.s.id, { pane: arriving.pane, isHerdr: true, returnTo: '/agents' }))}>
                 {t('convo.showTerminal')}
               </button>
               <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving(null)}>
@@ -4953,7 +4954,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
-  const terminalOf = (e: Entry) => () => navigate(`/t/${e.s.id}` + (e.pane && e.s.persistence === 'herdr' ? '?pane=' + encodeURIComponent(e.pane) : ''))
+  const terminalOf = (e: Entry) => () =>
+    navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', returnTo: chatAddress(e) }))
   const openTerminal = terminalOf(cur)
   const composer = pi ? (
     <div className="composer is-readonly">
