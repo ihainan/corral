@@ -1474,7 +1474,7 @@ function ChatHome({
 
   return (
     <section className="section">
-      <h2>{t('settings.cat.chat')}</h2>
+      <h2>{t('settings.chat.inputDisplay')}</h2>
       <div className="settings-group">
         {isSettingItemVisible('composerEnter', visibility) && (
           <Setting

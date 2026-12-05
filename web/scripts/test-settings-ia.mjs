@@ -289,7 +289,7 @@ const linkPolicy = await import(linkPolicyUrl)
   const chatHomeSrc = settingsSrc.slice(chatHomeStart, chatHomeEnd)
   assert.equal(chatHomeSrc.includes('TranslateSettingsCard'), false, 'ChatHome must not render TranslateSettingsCard inline')
   assert.equal(chatHomeSrc.includes('settings.translateEnable'), false, 'ChatHome must not render the thinking translation switch directly')
-  assert.ok(chatHomeSrc.includes("t('settings.cat.chat')"), 'ChatHome uses Chat group heading')
+  assert.ok(chatHomeSrc.includes("t('settings.chat.inputDisplay')"), 'ChatHome uses the Input & Display group heading')
   assert.ok(
     chatHomeSrc.includes("label={t('settings.translate')}") &&
       chatHomeSrc.includes("hint={t('settings.sub.translateHint')}") &&
