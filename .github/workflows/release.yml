@@ -21,7 +21,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - name: Version and notes
         env:
@@ -68,7 +68,7 @@ jobs:
       contents: write # the release
       packages: write # the image
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with: { persist-credentials: false, fetch-depth: 0 } # (all tags, to find the highest)
       - uses: actions/download-artifact@v8
         with: { name: release, path: out }
