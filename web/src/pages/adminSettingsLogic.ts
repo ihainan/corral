@@ -83,7 +83,7 @@ const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
   storage: ['recording', 'recording_days', 'recording_max_mb', 'upload_max_mb'],
   sessions: ['max_sessions_per_user', 'ssh_max_sessions', 'detach_timeout'],
   security: ['login_idle_timeout', 'login_max_age'],
-  features: ['code_server', 'corrald_enabled', 'default_language'],
+  features: ['code_server', 'corrald_enabled', 'default_language', 'webhook_prefixes'],
 }
 
 export function normalizeSettingGroup(item: Pick<AdminSettingItem, 'group' | 'key'>): SettingGroupKey | string {
@@ -337,6 +337,89 @@ export function clearFieldError(
   return next
 }
 
+export function isWebhookPrefixesKey(key: string): boolean {
+  return key === 'webhook_prefixes'
+}
+
+export function splitWebhookPrefixes(raw: string): string[] {
+  return raw
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+export function validateWebhookPrefixesDraft(raw: string): ValidationResult {
+  if (raw.length > 16384) {
+    return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+  }
+  const items = splitWebhookPrefixes(raw)
+  if (items.length === 0) {
+    return { ok: true, value: '' }
+  }
+  if (items.length > 64) {
+    return { ok: false, error: t('admin.sysSettings.err.webhookPrefixesTooMany') }
+  }
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const p of items) {
+    if (p.includes('?') || p.includes('#') || /\s/.test(p)) {
+      return { ok: false, error: t('admin.sysSettings.err.webhookPrefixInvalid', { prefix: p }) }
+    }
+    const schemeEnd = p.indexOf('://')
+    const rawPath = schemeEnd >= 0 ? p.slice(schemeEnd + 3).replace(/^[^/]*/, '') : ''
+    if (rawPath.split('/').some((seg) => seg === '.' || seg === '..')) {
+      return { ok: false, error: t('admin.sysSettings.err.webhookPrefixInvalid', { prefix: p }) }
+    }
+    try {
+      const u = new URL(p)
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.hostname || u.username || u.password) {
+        return { ok: false, error: t('admin.sysSettings.err.webhookPrefixInvalid', { prefix: p }) }
+      }
+      const segs = u.pathname.split('/')
+      if (segs.some((seg) => seg === '.' || seg === '..')) {
+        return { ok: false, error: t('admin.sysSettings.err.webhookPrefixInvalid', { prefix: p }) }
+      }
+      let path = u.pathname || '/'
+      if (!path.endsWith('/')) path += '/'
+      const canonical = `${u.protocol}//${u.host.toLowerCase()}${path}`
+      if (!seen.has(canonical)) {
+        seen.add(canonical)
+        normalized.push(canonical)
+      }
+    } catch {
+      return { ok: false, error: t('admin.sysSettings.err.webhookPrefixInvalid', { prefix: p }) }
+    }
+  }
+  return { ok: true, value: normalized.join('\n') }
+}
+
+export function appendWebhookPrefix(raw: string, prefix: string): string {
+  const existing = splitWebhookPrefixes(raw)
+  const target = prefix.trim()
+  if (!target) return raw
+  const res = validateWebhookPrefixesDraft(target)
+  const canonical = res.ok && typeof res.value === 'string' ? res.value : target
+  const existingNorm = new Set(
+    existing.map((e) => {
+      const r = validateWebhookPrefixesDraft(e)
+      return r.ok && typeof r.value === 'string' ? r.value : e
+    }),
+  )
+  if (existingNorm.has(canonical)) return existing.join('\n')
+  return [...existing, target].join('\n')
+}
+
+export const WEBHOOK_PREFIX_PRESETS: readonly { id: string; labelKey: I18nKey; prefix: string }[] = [
+  { id: 'bark', labelKey: 'push.channel.bark', prefix: 'https://api.day.app/' },
+  { id: 'dingtalk', labelKey: 'push.channel.dingtalk', prefix: 'https://oapi.dingtalk.com/robot/send/' },
+  { id: 'wecom', labelKey: 'push.channel.wecom', prefix: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send/' },
+  { id: 'feishu', labelKey: 'push.channel.feishu', prefix: 'https://open.feishu.cn/open-apis/bot/v2/hook/' },
+  { id: 'telegram', labelKey: 'push.channel.telegram', prefix: 'https://api.telegram.org/' },
+  { id: 'ntfy', labelKey: 'push.channel.ntfy', prefix: 'https://ntfy.sh/' },
+  { id: 'slack', labelKey: 'push.channel.slack', prefix: 'https://hooks.slack.com/services/' },
+  { id: 'discord', labelKey: 'push.channel.discord', prefix: 'https://discord.com/api/webhooks/' },
+]
+
 export function isSettingControlDisabled(item: AdminSettingItem, busy: boolean): boolean {
   return busy || item.locked
 }
@@ -547,6 +630,9 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
     }
     if ((item.key === 'aux_llm_model' || item.key === 'speech_model') && s.length > 128) {
       return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+    }
+    if (item.key === 'webhook_prefixes') {
+      return validateWebhookPrefixesDraft(s)
     }
     return { ok: true, value: s }
   }

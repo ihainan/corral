@@ -19,6 +19,7 @@ type notifyPrefs struct {
 	NotifySubagentDelay int    // 0 | 30 | 60 | 120 (seconds)
 	NotifyBells         bool
 	NotifyTitleOnly     bool
+	Lang                string // "zh-CN" | "en" | "" (unset -> fallback to site default)
 }
 
 func defaultNotifyPrefs() notifyPrefs {
@@ -48,6 +49,7 @@ func parseNotifyPrefs(raw string) notifyPrefs {
 		NotifySubagentDelay *int    `json:"notifySubagentDelay"`
 		NotifyBells         *bool   `json:"notifyBells"`
 		NotifyTitleOnly     *bool   `json:"notifyTitleOnly"`
+		Lang                *string `json:"lang"`
 	}
 	if json.Unmarshal([]byte(raw), &j) != nil {
 		// Fail closed on malformed settings JSON so privacy mode is never downgraded.
@@ -83,6 +85,12 @@ func parseNotifyPrefs(raw string) notifyPrefs {
 	}
 	if j.NotifyTitleOnly != nil {
 		p.NotifyTitleOnly = *j.NotifyTitleOnly
+	}
+	if j.Lang != nil {
+		switch *j.Lang {
+		case "zh-CN", "en":
+			p.Lang = *j.Lang
+		}
 	}
 	return p
 }

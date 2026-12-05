@@ -164,6 +164,111 @@ export interface PushDeliveryItem {
   reason: string
 }
 
+export interface PushTestResult {
+  channel: string
+  target?: string
+  status: 'sent' | 'suppressed' | 'failed' | string
+  reason?: string
+}
+
+export interface PushTestResponse {
+  ok: boolean
+  target?: 'all' | 'webpush' | 'webhook' | string
+  results?: PushTestResult[]
+}
+
+export type WebhookDraftMap = Partial<Record<WebhookChannel, WebhookFormState>>
+
+export function createBlankWebhookFormForChannel(
+  ch: WebhookChannel,
+  saved: WebhookConfigResponse | null,
+): WebhookFormState {
+  const savedSame = Boolean(saved?.configured && saved.channel === ch)
+  return {
+    channel: ch,
+    url: '',
+    signSecret: '',
+    clearSecret: false,
+    serverUrl:
+      ch === 'telegram'
+        ? savedSame
+          ? saved?.server_url || ''
+          : DEFAULT_TELEGRAM_SERVER_URL
+        : ch === 'ntfy'
+          ? savedSame
+            ? saved?.server_url || ''
+            : DEFAULT_NTFY_SERVER_URL
+          : '',
+    botToken: '',
+    chatId: ch === 'telegram' && savedSame ? saved?.chat_id || '' : '',
+    topic: '',
+    accessToken: '',
+  }
+}
+
+// Switch channels while preserving unsaved per-channel form drafts.
+export function switchWebhookChannelDraft(
+  currentForm: WebhookFormState,
+  nextChannel: WebhookChannel,
+  drafts: WebhookDraftMap,
+  saved: WebhookConfigResponse | null,
+): { form: WebhookFormState; drafts: WebhookDraftMap } {
+  if (currentForm.channel === nextChannel) {
+    return { form: currentForm, drafts }
+  }
+  const nextDrafts: WebhookDraftMap = { ...drafts, [currentForm.channel]: currentForm }
+  const restored = nextDrafts[nextChannel]
+  return {
+    form: restored ? { ...restored, channel: nextChannel } : createBlankWebhookFormForChannel(nextChannel, saved),
+    drafts: nextDrafts,
+  }
+}
+
+// Whether the current webhook form has any unsaved edits compared to saved config.
+export function isWebhookFormDirty(
+  form: WebhookFormState,
+  saved: WebhookConfigResponse | null,
+): boolean {
+  const sameSaved = Boolean(saved?.configured && saved.channel === form.channel)
+  if (form.channel === 'telegram') {
+    const rawSrv = form.serverUrl.trim()
+    const rawChat = form.chatId.trim()
+    const rawTok = form.botToken.trim()
+    if (!sameSaved) {
+      return Boolean(rawChat || rawTok || (rawSrv && normalizeBaseUrl(rawSrv, DEFAULT_TELEGRAM_SERVER_URL) !== DEFAULT_TELEGRAM_SERVER_URL))
+    }
+    const savedSrv = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_TELEGRAM_SERVER_URL) : ''
+    const srvChanged = rawSrv !== '' && normalizeBaseUrl(rawSrv, DEFAULT_TELEGRAM_SERVER_URL) !== savedSrv
+    return Boolean(rawTok || rawChat !== (saved?.chat_id || '') || srvChanged)
+  }
+  if (form.channel === 'ntfy') {
+    const rawSrv = form.serverUrl.trim()
+    const rawTopic = form.topic.trim()
+    const rawTok = form.accessToken.trim()
+    if (!sameSaved) {
+      return Boolean(rawTopic || rawTok || (rawSrv && normalizeBaseUrl(rawSrv, DEFAULT_NTFY_SERVER_URL) !== DEFAULT_NTFY_SERVER_URL))
+    }
+    const savedSrv = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_NTFY_SERVER_URL) : ''
+    const srvChanged = rawSrv !== '' && normalizeBaseUrl(rawSrv, DEFAULT_NTFY_SERVER_URL) !== savedSrv
+    return Boolean(rawTopic || rawTok || form.clearSecret || srvChanged)
+  }
+  const rawUrl = form.url.replace(/[\r\n]+/g, '').trim()
+  const rawSecret = form.signSecret.trim()
+  return Boolean(rawUrl || rawSecret || (sameSaved && form.clearSecret))
+}
+
+export function isWebhookChannelOfficialBlocked(
+  ch: WebhookChannel,
+  webhooksEnabled: boolean,
+  origins: readonly string[] | null | undefined,
+  channelAllowed?: Readonly<Record<string, boolean>> | null,
+): boolean {
+  if (!webhooksEnabled) return false
+  const meta = getWebhookChannelMeta(ch)
+  if (meta.defaultPrefix === null) return false
+  return !isChannelPresetAllowed(ch, origins, channelAllowed)
+}
+
 export function isWebhookChannel(v: string | null | undefined): v is WebhookChannel {
   return WEBHOOK_CHANNELS.some((c) => c.id === v)
 }
@@ -653,6 +758,8 @@ export function formatDeliveryReason(status: string, reason: string): string {
       return t('push.delivery.reasonRateLimited')
     case 'no_channel':
       return t('push.delivery.reasonNoChannel')
+    case 'not_subscribed':
+      return t('push.delivery.reasonNotSubscribed')
     case 'prefix_not_allowed':
       return t('push.delivery.reasonPrefixNotAllowed')
     case 'webhooks_disabled':
@@ -677,5 +784,64 @@ export function formatDeliveryReason(status: string, reason: string): string {
       return t('push.delivery.reasonRequestFailed')
     default:
       return status === 'sent' ? '' : r
+  }
+}
+
+// Formats synchronous POST /api/push/test delivery results into an accurate
+// user-facing status or error message (distinguishing delivered vs failed).
+export function formatPushTestOutcome(
+  res: PushTestResponse | null | undefined,
+  target: 'all' | 'webpush' | 'webhook' = 'all',
+): { text: string; error: boolean } {
+  const results = Array.isArray(res?.results) ? res.results : []
+  if (results.length === 0) {
+    return { text: t('push.testNoChannel'), error: true }
+  }
+  const sent = results.filter((r) => r.status === 'sent')
+  const failed = results.filter((r) => r.status === 'failed')
+  const suppressed = results.filter((r) => r.status === 'suppressed')
+
+  if (failed.length === 0 && suppressed.length === 0 && sent.length > 0) {
+    if (target === 'webpush' && sent.length === 1) {
+      return { text: t('push.testDeliveredDevice'), error: false }
+    }
+    if (sent.length === 1) {
+      return {
+        text: t('push.testDeliveredOne', { channel: formatWebhookChannelLabel(sent[0].channel) }),
+        error: false,
+      }
+    }
+    return { text: t('push.testDeliveredAll', { n: sent.length }), error: false }
+  }
+
+  if (sent.length === 0) {
+    const first = failed[0] ?? suppressed[0]
+    const chLabel = formatWebhookChannelLabel(first.channel)
+    const reason = formatDeliveryReason(first.status, first.reason || '')
+    if (first.status === 'suppressed') {
+      return {
+        text: reason ? t('push.testSuppressedWithReason', { reason }) : t('push.testNoChannel'),
+        error: true,
+      }
+    }
+    return {
+      text: reason
+        ? t('push.testChannelFailed', { channel: chLabel, reason })
+        : t('push.testFailed'),
+      error: true,
+    }
+  }
+
+  const firstErr = failed[0] ?? suppressed[0]
+  const chLabel = formatWebhookChannelLabel(firstErr.channel)
+  const reason = formatDeliveryReason(firstErr.status, firstErr.reason || '')
+  return {
+    text: t('push.testPartial', {
+      sent: sent.length,
+      failed: failed.length + suppressed.length,
+      channel: chLabel,
+      reason: reason || t('push.delivery.statusFailed'),
+    }),
+    error: true,
   }
 }

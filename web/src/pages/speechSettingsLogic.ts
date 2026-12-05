@@ -233,3 +233,26 @@ export function formatSpeechQuotaSummary(usedSeconds: number, limitSeconds: numb
   const limitMin = Math.round(limitSeconds / 60)
   return t('settings.speech.orgQuotaHint', { used: usedMin, limit: limitMin })
 }
+
+// Accurate post-clear feedback showing which source is active after removing
+// the personal speech connection.
+export function formatClearPersonalSpeechResult(saved: UserSpeechConfig): string {
+  if (saved.active_source === 'org') {
+    return t('settings.speech.clearedNowOrg')
+  }
+  return t('settings.speech.clearedNowUnset')
+}
+
+// Merge a connection-only server response (source switch, connection save, or
+// personal connection clear) without discarding unsaved glossary/terms edits.
+export function mergeSpeechConnectionUpdate(
+  prev: { terms: string; termsErr: string; language: SpeechLanguage },
+  saved: UserSpeechConfig,
+): { draftSource: 'org' | 'user'; terms: string; termsErr: string; language: SpeechLanguage } {
+  return {
+    draftSource: initialSpeechSelectedSource(saved),
+    terms: prev.terms,
+    termsErr: prev.termsErr,
+    language: prev.language,
+  }
+}

@@ -208,8 +208,9 @@ type Notifier struct {
 	subscriber    string
 	publicURL     string
 	pushHosts     []string
+	webhookMu     sync.RWMutex
 	webhookPrefix []webhookPrefix
-	webhookZh     atomic.Bool // webhooks in Chinese (Options.WebhookChinese)
+	webhookZh     atomic.Bool // site default webhooks in Chinese (Options.WebhookChinese)
 	http          *http.Client
 	nowFn         func() time.Time
 	mu            sync.Mutex
@@ -232,6 +233,7 @@ type Notifier struct {
 	badgeOf       func(userID int64) int                       // (SetBadges; nil: no badge said)
 	summaryFilter func(userID int64, item SummaryItem) bool    // (SetSummaryFilter; nil: keep all)
 	titleOnlyOf   func(userID int64) bool                      // (SetTitleOnlyCheck; nil: reads UserSettings)
+	userLangOf    func(userID int64) string                    // (SetUserLangCheck; nil: reads UserSettings)
 	skipSub       func(userID int64, endpointHash string) bool // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
 	onInPageAlert func(userID int64, note Note) map[string]struct{} // (SetInPageAlert; returns subscription hashes that received WS inpage_alert)
@@ -385,17 +387,59 @@ func vapidKeys(ctx context.Context, st *store.Store) (string, string, error) {
 	return pub, priv, nil
 }
 
+// ParseWebhookPrefixes validates raw webhook prefixes and returns their
+// canonical normalized form ("scheme://host/path/").
+func ParseWebhookPrefixes(raw []string) ([]string, error) {
+	parsed, err := parseWebhookPrefixes(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(parsed))
+	for _, p := range parsed {
+		out = append(out, p.scheme+"://"+p.host+p.path)
+	}
+	return out, nil
+}
+
+// SetWebhookPrefixes validates and atomically updates the allowed webhook URL
+// prefixes at runtime (used when administrators edit webhook_prefixes in
+// System Settings without restarting the gateway).
+func (n *Notifier) SetWebhookPrefixes(raw []string) error {
+	if n == nil {
+		return nil
+	}
+	parsed, err := parseWebhookPrefixes(raw)
+	if err != nil {
+		return err
+	}
+	n.webhookMu.Lock()
+	n.webhookPrefix = parsed
+	n.webhookMu.Unlock()
+	return nil
+}
+
+func (n *Notifier) prefixesSnapshot() []webhookPrefix {
+	if n == nil {
+		return nil
+	}
+	n.webhookMu.RLock()
+	out := n.webhookPrefix
+	n.webhookMu.RUnlock()
+	return out
+}
+
 func (n *Notifier) PublicKey() string { return n.vapidPublic }
 
-func (n *Notifier) WebhooksEnabled() bool { return len(n.webhookPrefix) > 0 }
+func (n *Notifier) WebhooksEnabled() bool { return len(n.prefixesSnapshot()) > 0 }
 
 // WebhookPrefixes returns the normalized administrator-allowed webhook URL prefixes.
 // Full prefixes may contain path-scoped credentials and must ONLY be exposed to
 // administrators. Non-admin endpoints should use WebhookAllowedOrigins and
 // WebhookAllowedChannels instead.
 func (n *Notifier) WebhookPrefixes() []string {
-	out := make([]string, 0, len(n.webhookPrefix))
-	for _, p := range n.webhookPrefix {
+	prefixes := n.prefixesSnapshot()
+	out := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
 		out = append(out, p.scheme+"://"+p.host+p.path)
 	}
 	return out
@@ -405,9 +449,10 @@ func (n *Notifier) WebhookPrefixes() []string {
 // permitted by CORRAL_WEBHOOK_PREFIXES, without exposing any path prefix that
 // might contain path-embedded credentials.
 func (n *Notifier) WebhookAllowedOrigins() []string {
-	out := make([]string, 0, len(n.webhookPrefix))
-	seen := make(map[string]struct{}, len(n.webhookPrefix))
-	for _, p := range n.webhookPrefix {
+	prefixes := n.prefixesSnapshot()
+	out := make([]string, 0, len(prefixes))
+	seen := make(map[string]struct{}, len(prefixes))
+	for _, p := range prefixes {
 		origin := p.scheme + "://" + p.host
 		if _, dup := seen[origin]; dup {
 			continue
@@ -423,29 +468,30 @@ func (n *Notifier) WebhookAllowedOrigins() []string {
 // official endpoint (or, for generic, whether webhooks are enabled at all).
 // Computed strictly server-side so full path prefixes never leave the server.
 func (n *Notifier) WebhookAllowedChannels() map[string]bool {
+	prefixes := n.prefixesSnapshot()
 	out := make(map[string]bool, len(AllWebhookChannels))
 	for _, ch := range AllWebhookChannels {
-		out[ch] = n.isChannelAllowed(ch)
+		out[ch] = isChannelAllowedForPrefixes(prefixes, ch)
 	}
 	return out
 }
 
-func (n *Notifier) isChannelAllowed(ch string) bool {
-	if len(n.webhookPrefix) == 0 {
+func isChannelAllowedForPrefixes(prefixes []webhookPrefix, ch string) bool {
+	if len(prefixes) == 0 {
 		return false
 	}
 	switch ch {
 	case ChannelGeneric:
 		return true
 	case ChannelBark:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "api.day.app" {
 				return true
 			}
 		}
 		return false
 	case ChannelDingTalk:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "oapi.dingtalk.com" &&
 				(p.path == "/" || strings.HasPrefix("/robot/send/", p.path) || strings.HasPrefix(p.path, "/robot/send/")) {
 				return true
@@ -453,7 +499,7 @@ func (n *Notifier) isChannelAllowed(ch string) bool {
 		}
 		return false
 	case ChannelWeCom:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "qyapi.weixin.qq.com" &&
 				(p.path == "/" || strings.HasPrefix("/cgi-bin/webhook/send/", p.path) || strings.HasPrefix(p.path, "/cgi-bin/webhook/send/")) {
 				return true
@@ -461,7 +507,7 @@ func (n *Notifier) isChannelAllowed(ch string) bool {
 		}
 		return false
 	case ChannelFeishu:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "open.feishu.cn" &&
 				(p.path == "/" || strings.HasPrefix("/open-apis/bot/v2/hook/", p.path) || strings.HasPrefix(p.path, "/open-apis/bot/v2/hook/")) {
 				return true
@@ -469,7 +515,7 @@ func (n *Notifier) isChannelAllowed(ch string) bool {
 		}
 		return false
 	case ChannelTelegram:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "api.telegram.org" &&
 				(p.path == "/" || strings.HasPrefix(p.path, "/bot")) {
 				return true
@@ -477,14 +523,14 @@ func (n *Notifier) isChannelAllowed(ch string) bool {
 		}
 		return false
 	case ChannelNtfy:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "ntfy.sh" {
 				return true
 			}
 		}
 		return false
 	case ChannelSlack:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "hooks.slack.com" &&
 				(p.path == "/" || strings.HasPrefix("/services/", p.path) || strings.HasPrefix(p.path, "/services/")) {
 				return true
@@ -492,7 +538,7 @@ func (n *Notifier) isChannelAllowed(ch string) bool {
 		}
 		return false
 	case ChannelDiscord:
-		for _, p := range n.webhookPrefix {
+		for _, p := range prefixes {
 			if p.scheme == "https" && p.host == "discord.com" &&
 				(p.path == "/" || strings.HasPrefix("/api/webhooks/", p.path) || strings.HasPrefix(p.path, "/api/webhooks/")) {
 				return true
@@ -535,7 +581,7 @@ func (n *Notifier) CheckWebhook(raw string) error {
 		path = "/"
 	}
 	host := strings.ToLower(u.Host)
-	for _, p := range n.webhookPrefix {
+	for _, p := range n.prefixesSnapshot() {
 		if u.Scheme == p.scheme && host == p.host && (path+"/" == p.path || strings.HasPrefix(path, p.path)) {
 			return nil
 		}
@@ -781,6 +827,43 @@ func (n *Notifier) SetTitleOnlyCheck(fn func(userID int64) bool) {
 	n.mu.Unlock()
 }
 
+// SetUserLangCheck registers a fast lookup for a user's preferred UI language
+// ("zh-CN", "en", or "" when unset). When unset, Notifier reads lang from
+// store.UserSettings and falls back to the site default (Options.WebhookChinese).
+func (n *Notifier) SetUserLangCheck(fn func(userID int64) string) {
+	n.mu.Lock()
+	n.userLangOf = fn
+	n.mu.Unlock()
+}
+
+func (n *Notifier) isWebhookChinese(ctx context.Context, userID int64) bool {
+	if n == nil {
+		return false
+	}
+	if userID > 0 {
+		n.mu.Lock()
+		fn := n.userLangOf
+		n.mu.Unlock()
+		var lang string
+		if fn != nil {
+			lang = strings.TrimSpace(fn(userID))
+		} else if n.store != nil {
+			if raw, err := n.store.UserSettings(ctx, userID); err == nil && strings.TrimSpace(raw) != "" {
+				var prefs struct {
+					Lang string `json:"lang"`
+				}
+				if json.Unmarshal([]byte(raw), &prefs) == nil {
+					lang = strings.TrimSpace(prefs.Lang)
+				}
+			}
+		}
+		if lang != "" {
+			return strings.HasPrefix(strings.ToLower(lang), "zh")
+		}
+	}
+	return n.webhookZh.Load()
+}
+
 func (n *Notifier) now() time.Time {
 	if n != nil && n.nowFn != nil {
 		return n.nowFn()
@@ -817,14 +900,14 @@ func (n *Notifier) isTitleOnly(ctx context.Context, userID int64) bool {
 	return prefs.NotifyTitleOnly
 }
 
-// deliveryTitle returns the sanitized fixed status title recorded in
-// push_deliveries. It ALWAYS runs through ApplyTitleOnly so raw pane labels,
-// session titles, workspace names, prompts, or commands are never written to
-// the delivery log (even when title-only mode is off or for suppressed notes).
-func (n *Notifier) deliveryTitle(note Note) string {
+// deliveryTitleFor returns the sanitized fixed status title recorded in
+// push_deliveries in the user's preferred language (falling back to site default).
+// It ALWAYS runs through ApplyTitleOnly so raw pane labels, session titles,
+// workspace names, prompts, or commands are never written to the delivery log.
+func (n *Notifier) deliveryTitleFor(ctx context.Context, userID int64, note Note) string {
 	safe := ApplyTitleOnly(note)
 	title := strings.TrimSpace(safe.Title)
-	if n != nil && n.webhookZh.Load() && strings.TrimSpace(safe.TitleZh) != "" {
+	if n != nil && n.isWebhookChinese(ctx, userID) && strings.TrimSpace(safe.TitleZh) != "" {
 		title = strings.TrimSpace(safe.TitleZh)
 	}
 	return clipRunes(title, 120)
@@ -859,7 +942,7 @@ func (n *Notifier) RecordSuppression(ctx context.Context, userID int64, channel,
 	if channel == "" {
 		channel = "all"
 	}
-	safeTitle := n.deliveryTitle(Note{Kind: kind, Agent: agent})
+	safeTitle := n.deliveryTitleFor(ctx, userID, Note{Kind: kind, Agent: agent})
 	n.recordDelivery(ctx, userID, channel, target, kind, safeTitle, store.DeliverySuppressed, reason)
 }
 
@@ -1022,7 +1105,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 		if allSubsSkipped {
 			n.mu.Unlock()
 			if !isSilentDismissReplace(note) {
-				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "viewing")
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "viewing")
 			}
 			return SendDropped
 		}
@@ -1034,7 +1117,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 			blocked := !(lastDone && !curDone) && !(note.Kind == "failed" && last.kind != "failed")
 			if blocked {
 				n.mu.Unlock()
-				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "cooldown")
+				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "cooldown")
 				return SendDropped
 			}
 		}
@@ -1049,7 +1132,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 			if note.SummaryKind == SummaryNeeds || note.SummaryKind == SummaryFailed {
 				held := n.holdRateLimitedLocked(userID, note, now, recent[0].Add(win))
 				n.mu.Unlock()
-				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "rate_limited")
+				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "rate_limited")
 				if held {
 					n.log.Info("push: rate limited, queued for summary", "user", userID, "tag", note.Tag, "kind", note.SummaryKind)
 					return SendHeld
@@ -1057,7 +1140,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 				return SendDropped
 			}
 			n.mu.Unlock()
-			n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "rate_limited")
+			n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "rate_limited")
 			n.log.Info("push: rate limited, dropped", "user", userID, "tag", note.Tag)
 			return SendDropped
 		}
@@ -1548,7 +1631,7 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 		n.log.Error("push: list subscriptions", "err", err)
 	}
 	if note.Kind == "test" && len(subs) == 0 && !n.UserHasWebhook(ctx, userID) {
-		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "no_channel")
+		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
 		return
 	}
 	isDoneKind := isDoneOrQuietKind(note.Kind)
@@ -1573,7 +1656,7 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 					onSkipReplace(userID, subHash, note.Tag, note.Seq)
 				}
 				if !isSilentDismissReplace(note) {
-					n.recordDelivery(ctx, userID, "webpush", SummarizeUserAgent(s.UserAgent), note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "viewing")
+					n.recordDelivery(ctx, userID, "webpush", SummarizeUserAgent(s.UserAgent), note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "viewing")
 				}
 				continue
 			}
@@ -1590,15 +1673,20 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 // pushOne delivers to one registration of a device; false when the user's
 // access ended (the rest of the note is dropped).
 func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *store.PushSubscription, payload []byte, note Note) bool {
+	ok, _ := n.pushOneResult(ctx, userID, gen, s, payload, note)
+	return ok
+}
+
+func (n *Notifier) pushOneResult(ctx context.Context, userID int64, gen uint64, s *store.PushSubscription, payload []byte, note Note) (bool, *TestDeliveryResult) {
 	sctx, end, ok := n.begin(ctx, &sending{userID: userID, loginHash: s.LoginHash, endpoint: s.Endpoint, version: s.Version}, gen)
 	if !ok {
-		return false
+		return false, nil
 	}
 	defer end()
 	// Checked after registering, so a sign-out or the endpoint being
 	// registered again from here on cancels the send.
 	if cur, err := n.store.PushSubscriptionCurrent(sctx, s.ID, s.Version); err != nil || !cur {
-		return true // registered again (maybe by someone else), or cannot tell: not this note's device now
+		return true, nil // registered again (maybe by someone else), or cannot tell: not this note's device now
 	}
 	// A device whose login ended (expired, signed out, password changed) gets
 	// nothing more, even before the login row is cleaned up. Only a login
@@ -1608,13 +1696,14 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 		valid, err = n.loginValid(sctx, s.LoginHash)
 	}
 	if err != nil {
-		return true
+		return true, nil
 	}
 	if !valid || n.CheckEndpoint(s.Endpoint) != nil {
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
-		return true
+		return true, nil
 	}
 	target := SummarizeUserAgent(s.UserAgent)
+	noteTitle := n.deliveryTitleFor(ctx, userID, note)
 	res, err := n.push(sctx, s, payload, note)
 	if err != nil {
 		if sctx.Err() == nil {
@@ -1622,10 +1711,11 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			n.log.Warn("push: send failed", "user", userID, "reason", reason)
 			_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
 			if !isSilentDismissReplace(note) {
-				n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, reason)
+				n.recordDelivery(ctx, userID, "webpush", target, note.Kind, noteTitle, store.DeliveryFailed, reason)
 			}
+			return true, &TestDeliveryResult{Channel: "webpush", Target: target, Status: store.DeliveryFailed, Reason: reason}
 		}
-		return true
+		return true, &TestDeliveryResult{Channel: "webpush", Target: target, Status: store.DeliveryFailed, Reason: "timeout"}
 	}
 	defer res.Body.Close()
 	switch {
@@ -1636,14 +1726,17 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			"kind", note.Kind,
 		)
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
+		reason := fmt.Sprintf("HTTP %d (subscription expired)", res.StatusCode)
 		if !isSilentDismissReplace(note) {
-			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, fmt.Sprintf("HTTP %d (subscription expired)", res.StatusCode))
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, noteTitle, store.DeliveryFailed, reason)
 		}
+		return true, &TestDeliveryResult{Channel: "webpush", Target: target, Status: store.DeliveryFailed, Reason: reason}
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, true)
 		if !isSilentDismissReplace(note) {
-			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliverySent, "")
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, noteTitle, store.DeliverySent, "")
 		}
+		return true, &TestDeliveryResult{Channel: "webpush", Target: target, Status: store.DeliverySent}
 	default:
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		n.log.Warn("push: rejected",
@@ -1655,11 +1748,12 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			"topic", topic(note.Tag),
 		)
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
+		reason := fmt.Sprintf("HTTP %d", res.StatusCode)
 		if !isSilentDismissReplace(note) {
-			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, fmt.Sprintf("HTTP %d", res.StatusCode))
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, noteTitle, store.DeliveryFailed, reason)
 		}
+		return true, &TestDeliveryResult{Channel: "webpush", Target: target, Status: store.DeliveryFailed, Reason: reason}
 	}
-	return true
 }
 
 // classifyPushRejectStatus maps a non-2xx Web Push HTTP status code to a fixed
@@ -1807,43 +1901,48 @@ func (n *Notifier) UserHasWebhook(ctx context.Context, userID int64) bool {
 }
 
 func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, note Note) {
+	_, _ = n.sendWebhookResult(ctx, userID, gen, note)
+}
+
+func (n *Notifier) sendWebhookResult(ctx context.Context, userID int64, gen uint64, note Note) (bool, *TestDeliveryResult) {
 	if !n.WebhooksEnabled() {
-		return
+		return false, nil
 	}
 	// Registered like a push, so disabling the user cancels it; the account
 	// is checked after registering.
 	ctx, end, ok := n.begin(ctx, &sending{userID: userID}, gen)
 	if !ok {
-		return
+		return false, nil
 	}
 	defer end()
 	if u, err := n.store.UserByID(ctx, userID); err != nil || u.Disabled {
-		return
+		return false, nil
 	}
 	target, configured, err := n.resolveWebhookTarget(ctx, userID)
 	if !configured {
-		return
+		return false, nil
 	}
 	if n.isTitleOnly(ctx, userID) {
 		note = ApplyTitleOnly(note)
 	}
 	ch := NormalizeChannel(target.Channel)
 	targetLabel := target.SafeTargetLabel()
-	noteTitle := n.deliveryTitle(note)
+	zh := n.isWebhookChinese(ctx, userID)
+	noteTitle := n.deliveryTitleFor(ctx, userID, note)
 	if err != nil {
 		n.log.Warn("webhook credentials unreadable", "user", userID, "channel", ch)
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "credentials unreadable")
-		return
+		return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: "credentials unreadable"}
 	}
-	req, err := BuildWebhookRequest(ctx, target, note, n.publicURL, n.webhookZh.Load(), n.now())
+	req, err := BuildWebhookRequest(ctx, target, note, n.publicURL, zh, n.now())
 	if err != nil {
 		n.log.Warn("webhook build failed", "user", userID, "channel", ch, "reason", "invalid_config")
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "invalid_config")
-		return
+		return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: "invalid_config"}
 	}
 	if n.CheckWebhook(req.URL.String()) != nil {
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "prefix_not_allowed")
-		return
+		return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: "prefix_not_allowed"}
 	}
 	res, err := n.http.Do(req) // does not follow redirects
 	if err != nil {
@@ -1851,15 +1950,152 @@ func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, no
 			reason := ClassifyTransportError(err)
 			n.log.Warn("webhook failed", "user", userID, "channel", ch, "reason", reason)
 			n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
+			return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: reason}
 		}
-		return
+		return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: "timeout"}
 	}
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	res.Body.Close()
 	if okResp, reason := CheckWebhookResponse(ch, res.StatusCode, body); !okResp {
 		n.log.Warn("webhook rejected", "user", userID, "channel", ch, "reason", reason)
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
-		return
+		return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliveryFailed, Reason: reason}
 	}
 	n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliverySent, "")
+	return true, &TestDeliveryResult{Channel: ch, Target: targetLabel, Status: store.DeliverySent}
+}
+
+const (
+	TestTargetAll     = "all"
+	TestTargetWebPush = "webpush"
+	TestTargetWebhook = "webhook"
+)
+
+// TestDeliveryResult reports the actual delivery outcome for one channel/device
+// during a synchronous POST /api/push/test call.
+type TestDeliveryResult struct {
+	Channel string `json:"channel"`
+	Target  string `json:"target,omitempty"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// SendTest synchronously delivers a test notification to the requested target
+// ("all", "webpush", or "webhook") and returns per-channel delivery results.
+// When target is "webpush" and endpoint is non-empty, only that browser
+// subscription is tested.
+func (n *Notifier) SendTest(ctx context.Context, userID int64, target, endpoint string, note Note) []TestDeliveryResult {
+	if n == nil || userID <= 0 {
+		return nil
+	}
+	switch target {
+	case "", TestTargetAll:
+		target = TestTargetAll
+	case TestTargetWebPush, TestTargetWebhook:
+	default:
+		target = TestTargetAll
+	}
+
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	win := n.window()
+	recent := n.sent[userID][:0]
+	for _, t := range n.sent[userID] {
+		if now.Sub(t) < win {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) >= n.rateMax {
+		n.sent[userID] = recent
+		n.mu.Unlock()
+		n.recordDelivery(ctx, userID, target, "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "rate_limited")
+		return []TestDeliveryResult{{Channel: target, Status: store.DeliverySuppressed, Reason: "rate_limited"}}
+	}
+	n.sent[userID] = append(recent, now)
+	n.stampBadge(userID, &note)
+	note.Seq = n.nextSeqLocked(now)
+	gen := n.revoked[userID]
+	n.mu.Unlock()
+
+	pushNote := note
+	if n.isTitleOnly(ctx, userID) {
+		pushNote = ApplyTitleOnly(pushNote)
+	}
+
+	var (
+		mu      sync.Mutex
+		results []TestDeliveryResult
+		wg      sync.WaitGroup
+	)
+	addRes := func(r TestDeliveryResult) {
+		mu.Lock()
+		results = append(results, r)
+		mu.Unlock()
+	}
+
+	if target == TestTargetAll || target == TestTargetWebPush {
+		subs, err := n.store.PushSubscriptions(ctx, userID)
+		if err != nil {
+			n.log.Error("push: list subscriptions", "err", err)
+		}
+		if target == TestTargetWebPush && strings.TrimSpace(endpoint) != "" {
+			var filtered []*store.PushSubscription
+			for _, s := range subs {
+				if s.Endpoint == endpoint {
+					filtered = append(filtered, s)
+				}
+			}
+			subs = filtered
+		}
+		if len(subs) > 0 {
+			payload := marshalPushPayload(pushNote)
+			for _, sub := range subs {
+				wg.Add(1)
+				go func(s *store.PushSubscription) {
+					defer wg.Done()
+					if _, r := n.pushOneResult(ctx, userID, gen, s, payload, pushNote); r != nil {
+						addRes(*r)
+					}
+				}(sub)
+			}
+		} else if target == TestTargetWebPush {
+			reason := "no_channel"
+			if strings.TrimSpace(endpoint) != "" {
+				reason = "not_subscribed"
+			}
+			n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, reason)
+			addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliverySuppressed, Reason: reason})
+		}
+	}
+
+	if target == TestTargetAll || target == TestTargetWebhook {
+		if target == TestTargetWebhook && !n.WebhooksEnabled() {
+			n.recordDelivery(ctx, userID, "webhook", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliveryFailed, "webhooks_disabled")
+			addRes(TestDeliveryResult{Channel: "webhook", Status: store.DeliveryFailed, Reason: "webhooks_disabled"})
+		} else if n.WebhooksEnabled() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				configured, r := n.sendWebhookResult(ctx, userID, gen, note)
+				if r != nil {
+					addRes(*r)
+				} else if target == TestTargetWebhook && !configured {
+					n.recordDelivery(ctx, userID, "webhook", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
+					addRes(TestDeliveryResult{Channel: "webhook", Status: store.DeliverySuppressed, Reason: "no_channel"})
+				}
+			}()
+		}
+	}
+
+	wg.Wait()
+
+	if target == TestTargetAll && len(results) == 0 {
+		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
+		results = append(results, TestDeliveryResult{Channel: "all", Status: store.DeliverySuppressed, Reason: "no_channel"})
+	}
+	return results
 }

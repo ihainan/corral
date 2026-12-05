@@ -37,6 +37,8 @@ import {
   AUX_THOUGHT_DEFAULT_KEYS,
   DISK_POLL_INTERVAL_MS,
   SPEECH_CONN_KEYS,
+  WEBHOOK_PREFIX_PRESETS,
+  appendWebhookPrefix,
   applyResetToAuxDefaultsDraft,
   buildAuxConnSavePayload,
   buildAuxConnTestPayload,
@@ -60,6 +62,7 @@ import {
   isAuxConnectionKey,
   isAuxThoughtDefaultKey,
   isSpeechConnectionKey,
+  isWebhookPrefixesKey,
   isDifferentFromDefault,
   isSettingControlDisabled,
   mergeKeysIntoDraft,
@@ -746,6 +749,44 @@ function SettingRow({
         {showCustomInput && <div className="admin-sys-custom-row">{customBox}</div>}
       </div>
     )
+  } else if (item.type === 'string' && isWebhookPrefixesKey(item.key)) {
+    const rawStr = typeof draftVal === 'string' ? draftVal : ''
+    controlNode = (
+      <div className="admin-sys-prefixes-wrap">
+        <textarea
+          id={inputId}
+          className="input mono admin-sys-prefixes-input"
+          rows={4}
+          value={rawStr}
+          placeholder={t('admin.sysSettings.webhookPrefixes.placeholder')}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errId : undefined}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {!disabled && (
+          <div className="admin-sys-presets" role="group" aria-label={t('admin.sysSettings.webhookPrefixes.quickAdd')}>
+            {WEBHOOK_PREFIX_PRESETS.map((preset) => {
+              const present = rawStr.split(/[\r\n,]+/).some((line) => line.trim() === preset.prefix)
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={'admin-sys-preset-chip' + (present ? ' is-active' : '')}
+                  disabled={present}
+                  onClick={() => onChange(appendWebhookPrefix(rawStr, preset.prefix))}
+                >
+                  + {t(preset.labelKey)}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
   } else if (item.type === 'string') {
     controlNode = (
       <input
@@ -806,7 +847,7 @@ function SettingRow({
       id={`${inputId}-label`}
       labelFor={showCustomInput || !presets ? inputId : undefined}
       itemId={item.key}
-      stack={Boolean(presets)}
+      stack={Boolean(presets) || isWebhookPrefixesKey(item.key)}
       className={'admin-sys-row' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}
       label={settingLabel(item.key)}
       hint={settingDesc(item.key)}
@@ -1214,28 +1255,6 @@ export function AdminSystemSettingsPage() {
                     />
                   )}
                   {g.group === 'security' && <SecurityPolicyRows onDialog={setSecurityDialog} />}
-                  {g.group === 'features' && (
-                    <Setting
-                      itemId="webhook_prefixes"
-                      stack
-                      className="admin-sys-row is-locked"
-                      label={t('admin.sysSettings.webhookPrefixes.label')}
-                      hint={t('admin.sysSettings.webhookPrefixes.desc')}
-                      badge={
-                        <span className="admin-sys-badge is-env">CORRAL_WEBHOOK_PREFIXES</span>
-                      }
-                    >
-                      {data.status.webhook_prefixes && data.status.webhook_prefixes.length > 0 ? (
-                        <ul className="webhook-prefix-list" aria-label={t('admin.sysSettings.webhookPrefixes.label')}>
-                          {data.status.webhook_prefixes.map((prefix) => (
-                            <li key={prefix} className="webhook-prefix-chip mono">{prefix}</li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <span className="hint">{t('admin.sysSettings.webhookPrefixes.empty')}</span>
-                      )}
-                    </Setting>
-                  )}
                 </div>
               </section>
             )

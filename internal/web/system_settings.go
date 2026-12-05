@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/vault"
 )
@@ -44,6 +45,7 @@ const (
 	SettingSpeechAPIKey                = "speech_api_key"
 	SettingSpeechAllowUser             = "speech_allow_user"
 	SettingSpeechDailyMinutes          = "speech_daily_minutes"
+	SettingWebhookPrefixes             = "webhook_prefixes"
 )
 
 // Setting sources in precedence order: env > db > default.
@@ -136,6 +138,7 @@ var systemSettingSpecs = []settingSpec{
 	{Key: SettingDefaultLanguage, Env: "CORRAL_DEFAULT_LANGUAGE", Group: "general", Type: "enum", Options: []string{"", "zh-CN", "en"}},
 	{Key: SettingCodeServer, Env: "CORRAL_CODE_SERVER", Group: "features", Type: "bool"},
 	{Key: SettingCorraldEnabled, Env: "CORRAL_CORRALD_DISABLED", Group: "features", Type: "bool"},
+	{Key: SettingWebhookPrefixes, Env: "CORRAL_WEBHOOK_PREFIXES", Group: "features", Type: "string"},
 }
 
 var systemSettingSpecByKey = func() map[string]settingSpec {
@@ -207,6 +210,8 @@ type resolvedSettings struct {
 	auxLLMThoughtDefaultMode    string
 	auxLLMThoughtDefaultLang    string
 	speechOrg                   orgSpeechSnapshot
+	webhookPrefixes             string
+	webhookPrefixesManaged      bool
 }
 
 // systemSettings caches effective runtime settings with precedence:
@@ -394,6 +399,8 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		auxLLMThoughtDefaultMode:    ss.baseAuxLLMThoughtDefaultMode(),
 		auxLLMThoughtDefaultLang:    ss.baseAuxLLMThoughtDefaultLang(),
 		speechOrg:                   speechOrg,
+		webhookPrefixes:             ss.baseWebhookPrefixes(),
+		webhookPrefixesManaged:      ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_WEBHOOK_PREFIXES"),
 	}
 
 	// Apply database overrides only when not locked by environment or prerequisite.
@@ -609,6 +616,14 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 			}
 		}
 	}
+	if !ss.isLocked(SettingWebhookPrefixes) {
+		if r := rows[SettingWebhookPrefixes]; r != nil {
+			res.webhookPrefixesManaged = true
+			if _, canonical, err := parseWebhookPrefixList(r.Value); err == nil {
+				res.webhookPrefixes = canonical
+			}
+		}
+	}
 	res.speechOrg.Configured = res.speechOrg.BaseURL != "" && res.speechOrg.Model != ""
 	return res
 }
@@ -817,6 +832,15 @@ func (ss *systemSettings) baseSpeechDailyMinutes() int {
 		return ss.cfg.SpeechDailyMinutes
 	}
 	return defaultSpeechDailyMinutes
+}
+
+func (ss *systemSettings) baseWebhookPrefixes() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_WEBHOOK_PREFIXES") {
+		if _, canonical, err := parseWebhookPrefixList(strings.Join(ss.cfg.WebhookPrefixes, "\n")); err == nil {
+			return canonical
+		}
+	}
+	return ""
 }
 
 func secretNameForSetting(key string) string {
@@ -1142,6 +1166,8 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 		return res.speechOrg.AllowUser
 	case SettingSpeechDailyMinutes:
 		return res.speechOrg.DailyMinutes
+	case SettingWebhookPrefixes:
+		return res.webhookPrefixes
 	default:
 		return nil
 	}
@@ -1197,6 +1223,8 @@ func (ss *systemSettings) defaultAPIValue(key string) any {
 		return true
 	case SettingSpeechDailyMinutes:
 		return defaultSpeechDailyMinutes
+	case SettingWebhookPrefixes:
+		return ""
 	default:
 		return nil
 	}
@@ -1215,6 +1243,11 @@ func auditValueFor(key string, apiVal any) any {
 	if key == SettingDefaultLanguage {
 		if s, ok := apiVal.(string); ok && s == "" {
 			return "auto"
+		}
+	}
+	if key == SettingWebhookPrefixes {
+		if s, ok := apiVal.(string); ok {
+			return summarizeWebhookPrefixesForAudit(s)
 		}
 	}
 	return apiVal
@@ -1764,6 +1797,12 @@ func parseAndValidateSetting(sp settingSpec, raw json.RawMessage) (string, any, 
 				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: "model must be at most 128 characters", Field: sp.Key}
 			}
 			return s, s, nil
+		case SettingWebhookPrefixes:
+			_, canonical, err := parseWebhookPrefixList(s)
+			if err != nil {
+				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
+			}
+			return canonical, canonical, nil
 		default:
 			return s, s, nil
 		}
@@ -1826,4 +1865,78 @@ func formatCanonicalDuration(d time.Duration) string {
 
 func isValidLanguage(s string) bool {
 	return s == "" || s == "zh-CN" || s == "en"
+}
+
+const (
+	maxWebhookPrefixes      = 64
+	maxWebhookPrefixesBytes = 16 << 10
+)
+
+func splitWebhookPrefixLines(raw string) []string {
+	var items []string
+	for _, field := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ','
+	}) {
+		if p := strings.TrimSpace(field); p != "" {
+			items = append(items, p)
+		}
+	}
+	return items
+}
+
+func parseWebhookPrefixList(raw string) ([]string, string, error) {
+	if len(raw) > maxWebhookPrefixesBytes {
+		return nil, "", errors.New("webhook prefixes list is too long")
+	}
+	items := splitWebhookPrefixLines(raw)
+	if len(items) == 0 {
+		return nil, "", nil
+	}
+	if len(items) > maxWebhookPrefixes {
+		return nil, "", fmt.Errorf("at most %d webhook prefixes are allowed", maxWebhookPrefixes)
+	}
+	parsed, err := notify.ParseWebhookPrefixes(items)
+	if err != nil {
+		return nil, "", err
+	}
+	seen := make(map[string]struct{}, len(parsed))
+	deduped := make([]string, 0, len(parsed))
+	for _, p := range parsed {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		deduped = append(deduped, p)
+	}
+	return deduped, strings.Join(deduped, "\n"), nil
+}
+
+func summarizeWebhookPrefixesForAudit(canonical string) string {
+	lines := splitWebhookPrefixLines(canonical)
+	if len(lines) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(lines))
+	origins := make([]string, 0, len(lines))
+	for _, line := range lines {
+		origin := originOnlyServerURL(line)
+		if origin == "" {
+			if idx := strings.Index(line, "://"); idx > 0 {
+				rest := line[idx+3:]
+				if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+					origin = line[:idx+3+slash]
+				} else {
+					origin = line
+				}
+			} else {
+				origin = line
+			}
+		}
+		if _, dup := seen[origin]; dup {
+			continue
+		}
+		seen[origin] = struct{}{}
+		origins = append(origins, origin)
+	}
+	return strings.Join(origins, ", ")
 }

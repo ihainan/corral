@@ -217,6 +217,7 @@ func New(d Deps) *Server {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)
 		s.notifier.SetSummaryFilter(s.allowSummaryItem)
 		s.notifier.SetTitleOnlyCheck(func(uid int64) bool { return s.notifyPrefs(uid).NotifyTitleOnly })
+		s.notifier.SetUserLangCheck(func(uid int64) string { return s.notifyPrefs(uid).Lang })
 		s.notifier.SetSkipFocusedSubscription(s.events.IsSubscriptionFocused, s.events.BroadcastAlertDismiss)
 		s.notifier.SetInPageAlert(s.events.BroadcastInPageAlert)
 	}

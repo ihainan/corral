@@ -9,7 +9,7 @@ export type SettingsCatId =
   | 'account'
   | 'subscriptions'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries'
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries' | 'keybar'
 
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
@@ -92,6 +92,7 @@ export function isSettingItemVisible(itemId: string, vis?: Partial<SettingsVisib
     case 'notifyNeeds':
     case 'notifyFailed':
     case 'notifyDone':
+    case 'notifyDoneSound':
     case 'notifyTitleOnly':
       return v.pushEnabled
     default:
@@ -127,7 +128,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'general',
     group: 'general',
     labelKey: 'settings.cat.general',
-    keywords: 'appearance theme dark light system language shortcuts hotkeys confirm leave close tab cmd+w ctrl+w about notices third party 中文 english 外观 主题 深色 浅色 语言 快捷键 终端获得焦点 关闭 离开 确认 误关 关于 第三方声明',
+    keywords: 'appearance theme dark light system language shortcuts hotkeys confirm leave close tab cmd+w ctrl+w about version commit notices third party 中文 english 外观 主题 深色 浅色 语言 快捷键 终端获得焦点 关闭 离开 确认 误关 关于 版本 版本号 提交号 第三方声明',
     iconKey: 'sliders',
   },
   {
@@ -141,7 +142,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'notifications',
     group: 'general',
     labelKey: 'settings.cat.notifications',
-    keywords: 'notification push alert sound chime bell tone subagent delay webhook bark dingtalk wecom feishu telegram ntfy slack discord delivery log title only privacy failed done helper daemon corrald install hint herdr tmux 通知 推送 提醒 声音 提示音 铃声 音色 子智能体 延迟 钉钉 企业微信 飞书 群机器人 投递记录 隐私 只推标题 出错 完成 终端 响铃 辅助进程 安装建议',
+    keywords: 'notification push alert sound chime bell tone subagent delay webhook bark dingtalk wecom feishu telegram ntfy slack discord delivery log hide details title only privacy failed done helper daemon corrald install hint herdr tmux 通知 推送 提醒 声音 提示音 铃声 音色 子智能体 延迟 钉钉 企业微信 飞书 群机器人 投递记录 隐私 隐藏具体内容 只推标题 出错 完成 终端 响铃 辅助进程 安装建议',
     iconKey: 'bell',
   },
   {
@@ -191,7 +192,7 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     cat: 'general',
     id: 'about',
     labelKey: 'settings.sub.about',
-    keywords: 'about notices license third party open source 关于 声明 第三方声明 开源 许可',
+    keywords: 'about version commit build release notices license third party open source 关于 版本 版本号 提交号 声明 第三方声明 开源 许可',
   },
   {
     cat: 'chat',
@@ -235,6 +236,12 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     labelKey: 'settings.sub.advanced',
     keywords: 'advanced webgl gpu render screen reader clipboard 高级 渲染 读屏 剪贴板',
   },
+  {
+    cat: 'touch',
+    id: 'keybar',
+    labelKey: 'keybar.customizeTitle',
+    keywords: 'custom keys keybar layout macro preset tmux long press builtin 自定义 按键栏 按键 布局 宏 预设 长按 内置',
+  },
 ]
 
 export const SETTINGS_ITEMS: SettingsItemDef[] = [
@@ -244,6 +251,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'shortcuts', cat: 'general', sub: 'shortcuts', labelKey: 'settings.sub.shortcuts', keywords: 'shortcuts hotkeys cmd ctrl alt palette sidebar switch rail 快捷键 命令面板 筛选 切换 侧栏' },
   { id: 'keysFirst', cat: 'general', sub: 'advanced', labelKey: 'settings.general.keysFirst', keywords: 'keys first focus terminal corral alt ctrl+p 终端获得焦点 终端优先 应用优先' },
   { id: 'confirmLeave', cat: 'general', sub: 'advanced', labelKey: 'settings.confirmLeave', keywords: 'confirm leave close refresh tab cmd+w ctrl+w 关闭 刷新 确认 离开 误关' },
+  { id: 'version', cat: 'general', sub: 'about', labelKey: 'settings.about.version', keywords: 'version commit build release about info 版本 版本号 提交号 构建 关于' },
   { id: 'notices', cat: 'general', sub: 'about', labelKey: 'settings.notices', keywords: 'third party notices license open source about 第三方声明 关于 开源 许可' },
 
   // Chat
@@ -264,8 +272,9 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'pushDevice', cat: 'notifications', labelKey: 'push.thisDevice', keywords: 'push notification browser device test 浏览器 推送 通知 设备 测试' },
   { id: 'notifyNeeds', cat: 'notifications', labelKey: 'push.notifyNeeds', keywords: 'notify needs approval input alert 需要操作 审批 通知' },
   { id: 'notifyFailed', cat: 'notifications', labelKey: 'push.notifyFailed', keywords: 'notify failed error limit stop 出错 停止 限流 通知' },
-  { id: 'notifyDone', cat: 'notifications', labelKey: 'push.notifyDone', keywords: 'notify done finished sound 完成 通知 出声' },
-  { id: 'notifyTitleOnly', cat: 'notifications', labelKey: 'push.notifyTitleOnly', keywords: 'title only privacy hide command code path 只推标题 隐私 隐藏 命令 代码 路径' },
+  { id: 'notifyDone', cat: 'notifications', labelKey: 'push.notifyDone', keywords: 'notify done finished 完成 通知' },
+  { id: 'notifyDoneSound', cat: 'notifications', labelKey: 'push.notifyDoneSound', keywords: 'notify done sound mute quiet system notification 完成 通知 声音 出声 静音 系统通知' },
+  { id: 'notifyTitleOnly', cat: 'notifications', labelKey: 'push.notifyTitleOnly', keywords: 'hide details title only privacy command code path 隐藏具体内容 只推标题 隐私 隐藏 命令 代码 路径' },
   { id: 'notifySubagents', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagents', keywords: 'subagent notification badge 子智能体 通知 角标' },
   { id: 'notifySubagentDelay', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagentDelay', keywords: 'subagent delay seconds minutes 子智能体 延迟' },
   { id: 'notifyBells', cat: 'notifications', sub: 'advanced', labelKey: 'push.notifyBells', keywords: 'terminal program alerts osc bell 终端程序 提醒 响铃' },
@@ -286,7 +295,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   // Touch & Key Bar
   { id: 'keybar', cat: 'touch', labelKey: 'settings.keybar', keywords: 'keybar show bar touch 按键栏 键栏 触控' },
   { id: 'tapKeyboard', cat: 'touch', labelKey: 'settings.tapKeyboard', keywords: 'tap terminal keyboard soft ime 轻点 键盘 弹出' },
-  { id: 'customKeys', cat: 'touch', labelKey: 'keybar.title', keywords: 'custom keys keybar macro preset tmux long press 自定义 按键 宏 预设 长按' },
+  { id: 'customKeys', cat: 'touch', sub: 'keybar', labelKey: 'keybar.customizeTitle', keywords: 'custom keys keybar macro preset tmux long press 自定义 按键栏 按键 宏 预设 长按' },
 
   // Account & Security
   { id: 'avatar', cat: 'account', labelKey: 'settings.avatar', keywords: 'avatar photo picture upload 头像 图片 上传' },
@@ -294,6 +303,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'password', cat: 'account', labelKey: 'settings.passwordRow', keywords: 'password change 修改密码 密码' },
   { id: 'sso', cat: 'account', labelKey: 'sso.row', keywords: 'sso oidc single sign on link unlink 单点登录 绑定' },
   { id: 'twoStep', cat: 'account', labelKey: 'totp.title', keywords: 'two step 2fa totp authenticator recovery 两步验证 验证码 恢复码' },
+  { id: 'signOut', cat: 'account', labelKey: 'nav.signOut', keywords: 'sign out logout log out exit session account 退出登录 退出 登出 注销 登录状态' },
 
   // Subscriptions
   { id: 'subscriptions', cat: 'subscriptions', labelKey: 'settings.cat.subscriptions', keywords: 'subscriptions quota usage plan claude codex antigravity gemini 订阅 额度 用量 套餐' },
@@ -412,6 +422,7 @@ export function filterSettingsNav(opts: {
   visibility?: Partial<SettingsVisibility>
 }): {
   cats: SettingsCatDef[]
+  unmatchedCats: SettingsCatDef[]
   links: SettingsLinkDef[]
   groups: FilteredSettingsGroup[]
   items: SettingsItemDef[]
@@ -450,6 +461,9 @@ export function filterSettingsNav(opts: {
   const cats = SETTINGS_CATS.filter(
     (c) => matches(c.group, c.labelKey, c.keywords) || matchedItemCats.has(c.id),
   )
+  // Categories that matched via category-level keywords even though no
+  // individual item matched, so the results pane never contradicts the sidebar.
+  const unmatchedCats = q ? cats.filter((c) => !matchedItemCats.has(c.id)) : []
   const links = visibleLinks.filter((l) => matches(l.group, l.labelKey, l.keywords))
   const groups: FilteredSettingsGroup[] = SETTINGS_GROUPS.map((g) => ({
     ...g,
@@ -457,5 +471,27 @@ export function filterSettingsNav(opts: {
     links: links.filter((l) => l.group === g.id),
   })).filter((g) => g.cats.length > 0 || g.links.length > 0)
 
-  return { cats, links, groups, items }
+  return { cats, unmatchedCats, links, groups, items }
+}
+
+// Ctrl/⌘+F shortcut policy in Settings:
+// - Never intercept in full-page mode so browser find-in-page always works.
+// - In modal mode, only intercept when focus is inside the settings modal AND
+//   NOT already in the search input (so a second Ctrl/⌘+F passes through to the
+//   browser's native find-in-page).
+export function shouldInterceptSettingsSearchShortcut(opts: {
+  modal: boolean
+  key: string
+  metaKey: boolean
+  ctrlKey: boolean
+  shiftKey?: boolean
+  altKey?: boolean
+  focusInModal: boolean
+  focusInSearch: boolean
+}): boolean {
+  if (!opts.modal) return false
+  if (!(opts.metaKey || opts.ctrlKey) || opts.shiftKey || opts.altKey) return false
+  if (opts.key.toLowerCase() !== 'f') return false
+  if (!opts.focusInModal || opts.focusInSearch) return false
+  return true
 }

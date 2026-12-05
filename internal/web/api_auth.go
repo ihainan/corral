@@ -73,6 +73,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 	rec := s.sysSettings.Recording()
 	out := map[string]any{
 		"version":          Version,
+		"commit":           buildCommit(),
 		"instance":         instance,
 		"setup_needed":     needed,
 		"default_language": s.sysSettings.DefaultLanguage(),
@@ -342,6 +343,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"confirmLeave": isBool,
 	"corraldHints": isBool,
 	"installHints": oneOf("ask", "never"),
+	"lang":         oneOf("zh-CN", "en"),
 }
 
 // validSetting is true for a known setting with a valid value. null is no

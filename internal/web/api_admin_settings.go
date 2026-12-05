@@ -267,6 +267,9 @@ func (s *Server) applySystemSettingsSnapshot(ctx context.Context, prev, next res
 	}
 	if s.notifier != nil {
 		s.notifier.SetWebhookChinese(strings.HasPrefix(strings.ToLower(next.defaultLanguage), "zh"))
+		if next.webhookPrefixesManaged || prev.webhookPrefixesManaged || next.webhookPrefixes != prev.webhookPrefixes {
+			_ = s.notifier.SetWebhookPrefixes(splitWebhookPrefixLines(next.webhookPrefixes))
+		}
 	}
 	if s.corrald != nil {
 		s.corrald.SetAdminDisabled(ctx, !next.corraldEnabled)

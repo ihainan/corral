@@ -67,15 +67,15 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
+import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
 import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
 import { reloadPage } from '../leaveGuard'
-import { setPrefs, setPrefsNow, usePrefs } from '../prefs'
+import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
-import { Confirm, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -91,6 +91,8 @@ import {
   isSettingItemVisible,
   parseSettingsPath,
   SETTINGS_CATS,
+  shouldInterceptSettingsSearchShortcut,
+  type SettingsCatDef,
   type SettingsCatId,
   type SettingsIconKey,
   type SettingsItemDef,
@@ -103,22 +105,25 @@ import {
   checkWebhookFormPrefix,
   createInitialWebhookForm,
   buildWebhookDeletePayload,
-  DEFAULT_NTFY_SERVER_URL,
-  DEFAULT_TELEGRAM_SERVER_URL,
   formatDeliveryKindLabel,
   formatDeliveryReason,
   formatDeliveryStatusLabel,
+  formatPushTestOutcome,
   formatWebhookChannelLabel,
   formatWebhookEntrySummary,
   getWebhookChannelMeta,
-  isChannelPresetAllowed,
+  isWebhookChannelOfficialBlocked,
+  isWebhookFormDirty,
   resolveChannelFillUrl,
+  switchWebhookChannelDraft,
   validateAndBuildWebhookPayload,
   WEBHOOK_CHANNELS,
   type PushDeliveryItem,
+  type PushTestResponse,
   type WebhookChannel,
   type WebhookChannelIconKey,
   type WebhookConfigResponse,
+  type WebhookDraftMap,
   type WebhookFormState,
 } from './webhookSettingsLogic'
 import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
@@ -135,6 +140,7 @@ import {
   createImmediatePatchQueue,
   formatTranslateEntrySummary,
   hasPersonalConnectionConfigured,
+  hasUsableTranslateConnection,
   initialSelectedSource,
   needsPersonalApiKey,
   resolveTranslateUiState,
@@ -145,9 +151,11 @@ import {
   buildUserSpeechConnSavePayload,
   buildUserSpeechConnTestPayload,
   countSpeechTermsChars,
+  formatClearPersonalSpeechResult,
   formatSpeechQuotaSummary,
   hasPersonalSpeechConnection,
   initialSpeechSelectedSource,
+  mergeSpeechConnectionUpdate,
   resolveSpeechUiState,
   validateSpeechTerms,
   type SpeechLanguage,
@@ -411,6 +419,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
 
   const ui = resolveTranslateUiState(config, auxSource)
   const personalConfigured = hasPersonalConnectionConfigured(config)
+  const usableConnection = hasUsableTranslateConnection(config, auxSource)
   const personalSummary = describeLlmConnection({
     baseUrl: config?.base_url,
     model: config?.model,
@@ -478,9 +487,16 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
       <div className="settings-group">
         <Switch
           label={t('settings.translateEnable')}
-          hint={t('settings.translateEnableHint')}
+          hint={
+            usableConnection
+              ? t('settings.translateEnableHint')
+              : ui.locked
+                ? t('settings.translateNeedOrgConnectionHint')
+                : t('settings.translateNeedConnectionHint')
+          }
           icon={<Sparkles {...ROW_ICON} />}
           checked={enabled}
+          disabled={!usableConnection && !enabled}
           onChange={toggleEnabled}
         />
         <Setting
@@ -600,7 +616,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   )
 }
 
-function SpeechSubpage() {
+function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   const toast = useToast()
   const [config, setConfig] = useState<UserSpeechConfig | null>(null)
   const [failed, setFailed] = useState(false)
@@ -611,7 +627,14 @@ function SpeechSubpage() {
   const [savingSource, setSavingSource] = useState(false)
   const [savingPrefs, setSavingPrefs] = useState(false)
   const [clearingConn, setClearingConn] = useState(false)
+  const [clearAsk, setClearAsk] = useState(false)
   const [connOpen, setConnOpen] = useState(false)
+  const termsRef = useRef(terms)
+  termsRef.current = terms
+  const termsErrRef = useRef(termsErr)
+  termsErrRef.current = termsErr
+  const languageRef = useRef(language)
+  languageRef.current = language
 
   const srcId = useId()
   const orgModelId = useId()
@@ -626,6 +649,16 @@ function SpeechSubpage() {
     setLanguage(cfg.language || 'auto')
     setTerms(cfg.terms || '')
     setTermsErr('')
+  }, [])
+
+  const applyConnectionConfig = useCallback((cfg: UserSpeechConfig) => {
+    setConfig(cfg)
+    setFailed(false)
+    const merged = mergeSpeechConnectionUpdate(
+      { terms: termsRef.current, termsErr: termsErrRef.current, language: languageRef.current },
+      cfg,
+    )
+    setDraftSource(merged.draftSource)
   }, [])
 
   const load = useCallback(() => {
@@ -654,6 +687,11 @@ function SpeechSubpage() {
   const termsOverLimit = termsCount > SPEECH_TERMS_MAX_CHARS
   const termsDirty = config !== null && terms.trim() !== (config.terms || '').trim()
 
+  useEffect(() => {
+    onDirty?.(termsDirty)
+  }, [termsDirty, onDirty])
+  useEffect(() => () => onDirty?.(false), [onDirty])
+
   const handleSourceChange = async (next: 'org' | 'user') => {
     setDraftSource(next)
     if (next === 'user' && !personalConfigured) {
@@ -662,7 +700,7 @@ function SpeechSubpage() {
     setSavingSource(true)
     try {
       const saved = await api<UserSpeechConfig>('PUT', '/api/speech/user-connection', { source: next })
-      applyConfig(saved)
+      applyConnectionConfig(saved)
       void refreshSpeechConfig({ broadcast: true })
     } catch (err) {
       toast(errorText(err), true)
@@ -678,7 +716,7 @@ function SpeechSubpage() {
       '/api/speech/user-connection',
       buildUserSpeechConnSavePayload(val),
     )
-    applyConfig(saved)
+    applyConnectionConfig(saved)
     void refreshSpeechConfig({ broadcast: true })
     toast(t('settings.saved'))
   }
@@ -709,11 +747,12 @@ function SpeechSubpage() {
     setClearingConn(true)
     try {
       const saved = await api<UserSpeechConfig>('DELETE', '/api/speech/user-connection')
-      applyConfig(saved)
+      applyConnectionConfig(saved)
       void refreshSpeechConfig({ broadcast: true })
-      toast(t('settings.saved'))
+      toast(formatClearPersonalSpeechResult(saved))
     } catch (err) {
       toast(errorText(err), true)
+      throw err
     } finally {
       setClearingConn(false)
     }
@@ -869,9 +908,9 @@ function SpeechSubpage() {
                 {personalSummary.configured && (
                   <button
                     type="button"
-                    className="btn"
+                    className="btn btn-danger"
                     disabled={clearingConn}
-                    onClick={() => void handleClearPersonal()}
+                    onClick={() => setClearAsk(true)}
                   >
                     {t('settings.speech.userConnClear')}
                   </button>
@@ -970,6 +1009,16 @@ function SpeechSubpage() {
           onClose={() => setConnOpen(false)}
         />
       )}
+      {clearAsk && (
+        <Confirm
+          title={t('settings.speech.clearTitle')}
+          body={t('settings.speech.clearBody')}
+          confirm={t('settings.speech.userConnClear')}
+          danger
+          onConfirm={handleClearPersonal}
+          onClose={() => setClearAsk(false)}
+        />
+      )}
     </>
   )
 }
@@ -991,7 +1040,7 @@ function webhookChannelIcon(iconKey: WebhookChannelIconKey): ReactNode {
   }
 }
 
-function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
+function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo>; onDirty?: (dirty: boolean) => void }) {
   const toast = useToast()
   const urlId = useId()
   const signSecretId = useId()
@@ -1006,8 +1055,10 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
   const [form, setForm] = useState<WebhookFormState>(() => createInitialWebhookForm(null))
+  const [drafts, setDrafts] = useState<WebhookDraftMap>({})
   const [busy, setBusy] = useState(false)
   const [testBusy, setTestBusy] = useState(false)
+  const [deleteAsk, setDeleteAsk] = useState(false)
   const [err, setErr] = useState('')
 
   const loadConfig = useCallback(async () => {
@@ -1017,6 +1068,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       const cfg = await api<WebhookConfigResponse>('GET', '/api/push/webhook')
       setSaved(cfg)
       setForm(createInitialWebhookForm(cfg))
+      setDrafts({})
     } catch {
       setLoadFailed(true)
     } finally {
@@ -1041,34 +1093,21 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const hasSavedTopic = Boolean(sameSavedChannel && saved?.has_topic)
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
   const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
+  const formDirty = isWebhookFormDirty(form, saved)
+  const saveBlocked = prefixCheck.checked && !prefixCheck.allowed
+  const currentChannelOfficialBlocked = isWebhookChannelOfficialBlocked(form.channel, webhooksEnabled, origins, channelAllowed)
+
+  useEffect(() => {
+    onDirty?.(formDirty)
+  }, [formDirty, onDirty])
+  useEffect(() => () => onDirty?.(false), [onDirty])
 
   const selectChannel = (ch: WebhookChannel) => {
     setErr('')
-    setForm((prev) => {
-      if (prev.channel === ch) return prev
-      const savedSame = Boolean(saved?.configured && saved.channel === ch)
-      const next: WebhookFormState = {
-        channel: ch,
-        url: '',
-        signSecret: '',
-        clearSecret: false,
-        serverUrl:
-          ch === 'telegram'
-            ? savedSame
-              ? saved?.server_url || ''
-              : DEFAULT_TELEGRAM_SERVER_URL
-            : ch === 'ntfy'
-              ? savedSame
-                ? saved?.server_url || ''
-                : DEFAULT_NTFY_SERVER_URL
-              : '',
-        botToken: '',
-        chatId: ch === 'telegram' && savedSame ? saved?.chat_id || '' : '',
-        topic: '',
-        accessToken: '',
-      }
-      return next
-    })
+    if (form.channel === ch) return
+    const nextState = switchWebhookChannelDraft(form, ch, drafts, saved)
+    setForm(nextState.form)
+    setDrafts(nextState.drafts)
   }
 
   const applyChannelTemplate = () => {
@@ -1093,7 +1132,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || !formDirty || saveBlocked) return
     const res = validateAndBuildWebhookPayload(form, saved, origins, channelAllowed)
     if (!res.ok) {
       setErr(res.error)
@@ -1105,6 +1144,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       const next = await api<WebhookConfigResponse>('PUT', '/api/push/webhook', res.payload)
       setSaved(next)
       setForm(createInitialWebhookForm(next))
+      setDrafts((prev) => {
+        const copy = { ...prev }
+        delete copy[form.channel]
+        return copy
+      })
       void push.refresh()
       toast(t('push.webhookSaved'))
     } catch (e) {
@@ -1135,6 +1179,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       toast(t('push.webhookCleared'))
     } catch (e) {
       setErr(errorText(e))
+      throw e
     } finally {
       setBusy(false)
     }
@@ -1144,10 +1189,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
     if (testBusy) return
     setTestBusy(true)
     try {
-      await api('POST', '/api/push/test')
-      toast(t('push.testSent'))
+      const res = await api<PushTestResponse>('POST', '/api/push/test', { target: 'webhook' })
+      const outcome = formatPushTestOutcome(res, 'webhook')
+      toast(outcome.text, outcome.error)
     } catch (e) {
-      toast(t('push.testFailed') + ' ' + errorText(e))
+      toast(t('push.testFailed') + ' ' + errorText(e), true)
     } finally {
       setTestBusy(false)
     }
@@ -1173,24 +1219,6 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
 
   return (
     <>
-      <section className="section">
-        <h2>{t('push.webhookOriginsTitle')}</h2>
-        <div className="settings-group">
-          <div className="setting setting-stack">
-            <div className="setting-label">
-              <span className="hint">{origins.length > 0 ? t('push.webhookOriginsHint') : t('push.webhookOriginsNone')}</span>
-            </div>
-            {origins.length > 0 && (
-              <ul className="webhook-prefix-list" aria-label={t('push.webhookOriginsTitle')}>
-                {origins.map((origin) => (
-                  <li key={origin} className="webhook-prefix-chip mono">{origin}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
-      </section>
-
       {webhooksEnabled && saved?.configured && (
         <section className="section">
           <h2>{t('push.webhookSavedCardTitle')}</h2>
@@ -1200,14 +1228,6 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                 <div className="webhook-saved-title">
                   <span className="setting-icon">{webhookChannelIcon(getWebhookChannelMeta(saved.channel).iconKey)}</span>
                   <strong>{formatWebhookChannelLabel(saved.channel)}</strong>
-                </div>
-                <div className="webhook-saved-acts">
-                  <button type="button" className="btn" disabled={testBusy || busy} onClick={() => void handleSendTest()}>
-                    {t('push.sendTestNotification')}
-                  </button>
-                  <button type="button" className="btn" disabled={busy} onClick={() => void handleClear()}>
-                    {t('push.webhookClear')}
-                  </button>
                 </div>
               </div>
               <dl className="webhook-saved-meta">
@@ -1236,6 +1256,24 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                   </div>
                 )}
               </dl>
+              <div className="webhook-saved-foot">
+                <button type="button" className="btn" disabled={testBusy || busy} onClick={() => void handleSendTest()}>
+                  {t('push.sendTestNotification')}
+                </button>
+                <button type="button" className="btn btn-danger" disabled={busy} onClick={() => setDeleteAsk(true)}>
+                  {t('push.webhookClear')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!webhooksEnabled && (
+        <section className="section">
+          <div className="settings-group">
+            <div className="setting setting-stack">
+              <span className="hint">{t('push.webhookOriginsNone')}</span>
             </div>
           </div>
         </section>
@@ -1247,15 +1285,14 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
           <div className="webhook-channel-list" role="radiogroup" aria-label={t('push.webhookChannelTitle')}>
             {WEBHOOK_CHANNELS.map((ch) => {
               const selected = form.channel === ch.id
-              const allowed = webhooksEnabled && isChannelPresetAllowed(ch.id, origins, channelAllowed)
-              const needsAllow = webhooksEnabled && ch.defaultPrefix !== null && !allowed
+              const needsAllow = isWebhookChannelOfficialBlocked(ch.id, webhooksEnabled, origins, channelAllowed)
               return (
                 <button
                   key={ch.id}
                   type="button"
                   role="radio"
                   aria-checked={selected}
-                  className={'webhook-channel-row' + (selected ? ' is-selected' : '')}
+                  className={'webhook-channel-row' + (selected ? ' is-selected' : '') + (needsAllow ? ' is-blocked' : '')}
                   disabled={!webhooksEnabled}
                   onClick={() => selectChannel(ch.id)}
                 >
@@ -1438,7 +1475,6 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                         <InfoTip label={t('push.webhook')}>{t('push.webhookPayloadInfo')}</InfoTip>
                       )}
                     </span>
-                    <span className="hint">{t(channelMeta.descKey)}</span>
                   </div>
                   <div className="push-webhook-wrap">
                     <input
@@ -1461,7 +1497,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                       spellCheck={false}
                       aria-invalid={!!err}
                     />
-                    {channelMeta.templateUrl && (
+                    {channelMeta.templateUrl && !currentChannelOfficialBlocked && (
                       <div className="webhook-preset-inline">
                         <button
                           type="button"
@@ -1518,7 +1554,20 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
               </>
             )}
 
-            {prefixCheck.checked && !prefixCheck.allowed && prefixCheck.requiredPrefix && (
+            {origins.length > 0 && (
+              <div className="setting setting-stack webhook-origins-inline">
+                <div className="setting-label">
+                  <span className="hint">{t('push.webhookOriginsTitle')} · {t('push.webhookOriginsHint')}</span>
+                </div>
+                <ul className="webhook-prefix-list" aria-label={t('push.webhookOriginsTitle')}>
+                  {origins.map((origin) => (
+                    <li key={origin} className="webhook-prefix-chip mono">{origin}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {saveBlocked && prefixCheck.requiredPrefix && (
               <div className="setting setting-stack">
                 <p className="webhook-prefix-warn" role="status">
                   {t('push.webhookPrefixNeededHint', { prefix: prefixCheck.requiredPrefix })}
@@ -1528,7 +1577,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
 
             <div className="setting setting-stack">
               <div className="push-webhook-acts">
-                <button type="submit" className="btn btn-primary" disabled={busy}>
+                <button type="submit" className="btn btn-primary" disabled={busy || !formDirty || saveBlocked}>
                   {t(busy ? 'common.saving' : 'common.save')}
                 </button>
               </div>
@@ -1536,6 +1585,17 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
             </div>
           </form>
         </section>
+      )}
+
+      {deleteAsk && (
+        <Confirm
+          title={t('push.webhookDeleteTitle')}
+          body={t('push.webhookDeleteBody')}
+          confirm={t('push.webhookClear')}
+          danger
+          onConfirm={handleClear}
+          onClose={() => setDeleteAsk(false)}
+        />
       )}
     </>
   )
@@ -1589,12 +1649,12 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
     if (testBusy) return
     setTestBusy(true)
     try {
-      await api('POST', '/api/push/test')
-      toast(t('push.testSent'))
-      timersRef.current.push(window.setTimeout(() => void loadDeliveries(), 400))
-      timersRef.current.push(window.setTimeout(() => void loadDeliveries(), 1200))
+      const res = await api<PushTestResponse>('POST', '/api/push/test', { target: 'all' })
+      const outcome = formatPushTestOutcome(res, 'all')
+      toast(outcome.text, outcome.error)
+      void loadDeliveries()
     } catch (e) {
-      toast(t('push.testFailed') + ' ' + errorText(e))
+      toast(t('push.testFailed') + ' ' + errorText(e), true)
     } finally {
       setTestBusy(false)
     }
@@ -1674,6 +1734,14 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   )
 }
 
+function deniedPushGuideKey(): 'push.deniedGuideIOS' | 'push.deniedGuideSafari' | 'push.deniedGuideDesktop' {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  if (isIOS) return 'push.deniedGuideIOS'
+  if (/Safari/.test(ua) && !/Chrome|Chromium|Edg|Firefox|OPR/.test(ua)) return 'push.deniedGuideSafari'
+  return 'push.deniedGuideDesktop'
+}
+
 function NotificationsHome({
   push,
   visibility,
@@ -1705,10 +1773,19 @@ function NotificationsHome({
     deviceBody = <p className="hint push-device-note" data-setting-item="pushDevice">{t('push.unsupported')}</p>
   } else if (push.view === 'denied') {
     deviceBody = (
-      <p className="hint push-denied push-device-note" data-setting-item="pushDevice">
-        <span>{t('push.denied')}</span>{' '}
-        <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('push.recheck')}</button>
-      </p>
+      <div className="sm-aux-note is-warn push-denied-banner" role="note" data-setting-item="pushDevice">
+        <CircleAlert size={15} aria-hidden="true" />
+        <div className="sm-aux-note-body">
+          <div className="sm-aux-note-title">{t('push.denied')}</div>
+          <p className="sm-aux-note-desc">{t(deniedPushGuideKey())}</p>
+          <p className="sm-aux-note-desc">
+            {t(push.info?.webhook_configured ? 'push.deniedScopeWithWebhook' : 'push.deniedScopeNoWebhook')}
+          </p>
+          <div className="push-denied-acts">
+            <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('push.recheck')}</button>
+          </div>
+        </div>
+      </div>
     )
   } else {
     const on = push.view === 'on'
@@ -1741,8 +1818,13 @@ function NotificationsHome({
               disabled={push.busy}
               onClick={() =>
                 void push.run(async () => {
-                  await api('POST', '/api/push/test')
-                  toast(t('push.testSent'))
+                  const endpoint = await currentPushEndpoint()
+                  const res = await api<PushTestResponse>('POST', '/api/push/test', {
+                    target: 'webpush',
+                    ...(endpoint ? { endpoint } : {}),
+                  })
+                  const outcome = formatPushTestOutcome(res, 'webpush')
+                  toast(outcome.text, outcome.error)
                 }, t('push.testFailed'))
               }
             >
@@ -1793,15 +1875,6 @@ function NotificationsHome({
           checked={prefs.notifyDone}
           onChange={(v) => setPrefs({ notifyDone: v })}
         />
-        {prefs.notifyDone && (
-          <Switch
-            label={t('push.notifyDoneSound')}
-            hint={t('push.notifyDoneSoundHint')}
-            icon={<Volume1 {...ROW_ICON} />}
-            checked={prefs.notifyDoneSound}
-            onChange={(v) => setPrefs({ notifyDoneSound: v })}
-          />
-        )}
         <Switch
           label={t('push.notifyTitleOnly')}
           hint={t('push.notifyTitleOnlyHint')}
@@ -1843,6 +1916,17 @@ function NotificationsHome({
                 </button>
               </div>
             </Setting>
+          )}
+          {isSettingItemVisible('notifyDoneSound', visibility) && (
+            <Switch
+              label={t('push.notifyDoneSound')}
+              hint={prefs.notifyDone ? t('push.notifyDoneSoundHint') : t('push.notifyDoneSoundDisabledHint')}
+              icon={<Volume1 {...ROW_ICON} />}
+              itemId="notifyDoneSound"
+              checked={prefs.notifyDoneSound}
+              disabled={!prefs.notifyDone}
+              onChange={(v) => setPrefs({ notifyDoneSound: v })}
+            />
           )}
         </div>
       </section>
@@ -2053,6 +2137,8 @@ interface SettingsContentProps {
   onOpenSub: (sub: SettingsSubId) => void
   onProfileDirty: (dirty: boolean) => void
   onTranslateDirty: (dirty: boolean) => void
+  onSpeechDirty: (dirty: boolean) => void
+  onWebhookDirty: (dirty: boolean) => void
   lang: Lang
   onRequestLang: (next: Lang) => void
   onOpenSchemes: () => void
@@ -2060,11 +2146,12 @@ interface SettingsContentProps {
 }
 
 function SettingsCategoryContent(props: SettingsContentProps) {
-  const { cat, sub, visibility, desktopView, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, lang, onRequestLang, onOpenSchemes, push } = props
-  const { me, setMe } = useSession()
+  const { cat, sub, visibility, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, onSpeechDirty, onWebhookDirty, lang, onRequestLang, onOpenSchemes, push } = props
+  const { boot, me, setMe } = useSession()
   const prefs = usePrefs()
   const reader = useScreenReader()
   const toast = useToast()
+  const [unpinAsk, setUnpinAsk] = useState(false)
 
   const themeId = useId()
   const langId = useId()
@@ -2086,6 +2173,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             <div className="settings-group">
               <Setting label={t('settings.general.scSettings')}>
                 <span className="sm-kbd">{isMac ? '⌘,' : 'Ctrl+,'}</span>
+              </Setting>
+              <Setting label={t('settings.general.scSettingsSearch')} hint={t('settings.general.scSettingsSearchHint')}>
+                <span className="sm-kbd">{isMac ? '⌘F' : 'Ctrl+F'}</span>
               </Setting>
               {isMac && (
                 <Setting label={t('settings.general.scPalette')}>
@@ -2147,6 +2237,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         )
       }
       if (sub === 'about') {
+        const versionText = boot?.commit ? `${boot.version} (${boot.commit})` : (boot?.version || 'dev')
         return (
           <section className="section">
             <h2>{t('settings.sub.about')}</h2>
@@ -2158,6 +2249,12 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   <span className="hint">{t('settings.about.appDesc')}</span>
                 </div>
               </div>
+              <Setting label={t('settings.about.version')} icon={<Hash {...ROW_ICON} />} itemId="version">
+                <div className="settings-inline">
+                  <span className="sm-version-val mono">{versionText}</span>
+                  <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
+                </div>
+              </Setting>
               <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab data-setting-item="notices">
                 <span className="setting-row-ic" aria-hidden="true"><FileText {...ROW_ICON} /></span>
                 <span className="setting-label"><span>{t('settings.notices')}</span></span>
@@ -2222,12 +2319,13 @@ function SettingsCategoryContent(props: SettingsContentProps) {
 
     case 'chat':
       if (sub === 'speech') {
-        return <SpeechSubpage />
+        return <SpeechSubpage onDirty={onSpeechDirty} />
       }
       if (sub === 'translate') {
         return <TranslateSettingsCard onDirty={onTranslateDirty} />
       }
       if (sub === 'sidebar') {
+        const pinnedCount = prefs.pinnedAgents.length
         return (
           <section className="section">
             <h2>{t('settings.sub.sidebar')}</h2>
@@ -2264,16 +2362,33 @@ function SettingsCategoryContent(props: SettingsContentProps) {
               />
               <Setting
                 label={t('settings.pinned')}
-                hint={prefs.pinnedAgents.length ? t('settings.pinnedHint', { n: prefs.pinnedAgents.length }) : t('settings.pinnedNone')}
+                hint={pinnedCount ? t('settings.pinnedHint', { n: pinnedCount }) : t('settings.pinnedNone')}
                 icon={<PinOff {...ROW_ICON} />}
                 id={pinId}
                 itemId="pinnedAgents"
               >
-                <button type="button" className="btn" aria-describedby={pinId} disabled={!prefs.pinnedAgents.length} onClick={() => setPrefs({ pinnedAgents: [] })}>
+                <button type="button" className="btn" aria-describedby={pinId} disabled={!pinnedCount} onClick={() => setUnpinAsk(true)}>
                   {t('settings.unpinAll')}
                 </button>
               </Setting>
             </div>
+            {unpinAsk && (
+              <Confirm
+                title={t('settings.unpinAllTitle', { n: pinnedCount })}
+                body={t('settings.unpinAllBody', { n: pinnedCount })}
+                confirm={t('settings.unpinAll')}
+                danger
+                onConfirm={() => {
+                  const prev = [...prefs.pinnedAgents]
+                  setPrefs({ pinnedAgents: [] })
+                  toast(t('settings.unpinAllDone', { n: prev.length }), false, {
+                    label: t('common.undo'),
+                    run: () => setPrefs({ pinnedAgents: prev }),
+                  })
+                }}
+                onClose={() => setUnpinAsk(false)}
+              />
+            )}
           </section>
         )
       }
@@ -2281,7 +2396,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
 
     case 'notifications':
       if (sub === 'advanced') return <NotificationsAdvancedSubpage visibility={visibility} />
-      if (sub === 'webhook') return <WebhookSubpage push={push} />
+      if (sub === 'webhook') return <WebhookSubpage push={push} onDirty={onWebhookDirty} />
       if (sub === 'deliveries') return <DeliveriesSubpage push={push} />
       return <NotificationsHome push={push} visibility={visibility} onOpenSub={onOpenSub} />
 
@@ -2382,37 +2497,50 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         </>
       )
 
-    case 'touch':
-      return (
-        <>
-          <section className="section">
-            <h2>{t('settings.touch')}</h2>
-            <div className="settings-group">
-              <Switch
-                label={t('settings.keybar')}
-                icon={<Keyboard {...ROW_ICON} />}
-                itemId="keybar"
-                checked={prefs.keybar}
-                onChange={(v) => setPrefs({ keybar: v })}
-              />
-              {isSettingItemVisible('tapKeyboard', visibility) && (
-                <Switch
-                  label={t('settings.tapKeyboard')}
-                  hint={t('settings.tapKeyboardHint')}
-                  info={t('settings.tapKeyboardInfo')}
-                  icon={<Hand {...ROW_ICON} />}
-                  itemId="tapKeyboard"
-                  checked={prefs.tapKeyboard}
-                  onChange={(v) => setPrefs({ tapKeyboard: v })}
-                />
-              )}
-            </div>
-          </section>
-          <div className="sm-card-wrap" data-setting-item="customKeys">
+    case 'touch': {
+      if (sub === 'keybar') {
+        return (
+          <div data-setting-item="customKeys">
             <CustomKeysSection />
           </div>
-        </>
+        )
+      }
+      const touchLayout = layoutIn(prefs.keyLayout, prefs.customKeys)
+      const customKeyCount = [...touchLayout.pinned, ...touchLayout.row].filter((k) => !isBuiltin(k)).length
+      return (
+        <section className="section">
+          <h2>{t('settings.touch')}</h2>
+          <div className="settings-group">
+            <Switch
+              label={t('settings.keybar')}
+              icon={<Keyboard {...ROW_ICON} />}
+              itemId="keybar"
+              checked={prefs.keybar}
+              onChange={(v) => setPrefs({ keybar: v })}
+            />
+            {isSettingItemVisible('tapKeyboard', visibility) && (
+              <Switch
+                label={t('settings.tapKeyboard')}
+                hint={t('settings.tapKeyboardHint')}
+                info={t('settings.tapKeyboardInfo')}
+                icon={<Hand {...ROW_ICON} />}
+                itemId="tapKeyboard"
+                checked={prefs.tapKeyboard}
+                onChange={(v) => setPrefs({ tapKeyboard: v })}
+              />
+            )}
+            <SettingNavRow
+              label={t('keybar.customizeTitle')}
+              hint={t('keybar.customizeHint')}
+              summary={customKeyCount > 0 ? t('settings.status.customKeyCount', { n: customKeyCount }) : t('keybar.defaultSummary')}
+              icon={<SlidersHorizontal {...ROW_ICON} />}
+              itemId="customKeys"
+              onClick={() => onOpenSub('keybar')}
+            />
+          </div>
+        </section>
       )
+    }
 
     case 'subscriptions':
       return (
@@ -2449,31 +2577,24 @@ function SettingsCategoryContent(props: SettingsContentProps) {
               <TwoStepSetting />
             </div>
           </section>
-          {modal ? (
-            <section className="section">
-              <h2>{t('settings.account.session')}</h2>
-              <div className="settings-group">
-                <Setting label={t('nav.signOut')} hint={me?.username} icon={<LogOut {...ROW_ICON} />}>
-                  <button type="button" className="btn" onClick={() => { onClose?.(); void signOut(setMe, toast) }}>
-                    <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{t('nav.signOut')}</span>
-                  </button>
-                </Setting>
-              </div>
-            </section>
-          ) : !desktopView ? (
-            <section className="section phone-only-section">
-              <div className="settings-group">
-                <button type="button" className="setting setting-link phone-only" onClick={() => signOut(setMe, toast)}>
-                  <LogOut size={18} strokeWidth={1.75} className="row-icon" aria-hidden="true" />
-                  <span className="setting-label">
-                    <span>{t('nav.signOut')}</span>
-                    <span className="hint">{me?.username}</span>
-                  </span>
+          <section className="section">
+            <h2>{t('settings.account.session')}</h2>
+            <div className="settings-group">
+              <Setting label={t('nav.signOut')} hint={me?.username ? `@${me.username}` : undefined} icon={<LogOut {...ROW_ICON} />} itemId="signOut">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    if (modal) onClose?.()
+                    void signOut(setMe, toast)
+                  }}
+                >
+                  <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t('nav.signOut')}</span>
                 </button>
-              </div>
-            </section>
-          ) : null}
+              </Setting>
+            </div>
+          </section>
         </>
       )
   }
@@ -2481,11 +2602,14 @@ function SettingsCategoryContent(props: SettingsContentProps) {
 
 function SettingsSearchResults(props: {
   items: SettingsItemDef[]
+  cats?: SettingsCatDef[]
   links: SettingsLinkDef[]
   onSelectItem: (item: SettingsItemDef) => void
+  onSelectCat?: (cat: SettingsCatId) => void
   onSelectLink?: (e: React.MouseEvent<HTMLAnchorElement>) => void
 }) {
-  if (props.items.length === 0 && props.links.length === 0) {
+  const fallbackCats = props.cats ?? []
+  if (props.items.length === 0 && props.links.length === 0 && fallbackCats.length === 0) {
     return <p className="sm-empty">{t('settings.searchNone')}</p>
   }
   return (
@@ -2517,6 +2641,25 @@ function SettingsSearchResults(props: {
           </div>
         </section>
       )}
+      {fallbackCats.length > 0 && props.onSelectCat && (
+        <section className="section">
+          <h2>{t('settings.searchCategories')}</h2>
+          <div className="settings-group">
+            {fallbackCats.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className="setting setting-link"
+                onClick={() => props.onSelectCat?.(c.id)}
+              >
+                {renderSettingsIcon(c.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                <span className="setting-label"><span>{t(c.labelKey)}</span></span>
+                <ChevronRight size={15} className="chev" aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       {props.links.length > 0 && (
         <section className="section">
           <h2>{t('settings.more')}</h2>
@@ -2540,7 +2683,7 @@ function SettingsSearchResults(props: {
   )
 }
 
-function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void }) {
+function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const { me, boot } = useSession()
   const prefs = usePrefs()
   const path = usePath()
@@ -2549,14 +2692,23 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
   const [lang, setLangState] = useState<Lang>(getLang())
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
+  const [speechDirty, setSpeechDirty] = useState(false)
+  const [webhookDirty, setWebhookDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
+  const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
   const [modalCat, setModalCat] = useState<SettingsCatId>(initialCat ?? 'general')
   const [modalSub, setModalSub] = useState<SettingsSubId | null>(null)
   const [query, setQuery] = useState('')
   const [focusItemId, setFocusItemId] = useState<string | null>(null)
+  const shellRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
+
+  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty
+  useEffect(() => {
+    onDirtyChange?.(hasDirty)
+  }, [hasDirty, onDirtyChange])
 
   useEffect(() => {
     if (modal && initialCat) {
@@ -2580,16 +2732,29 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
   const switchLang = (v: Lang) => {
     setLang(v)
     setLangState(v)
-    reloadPage()
+    void syncUserLang(v).finally(() => reloadPage())
   }
   const requestLang = (v: Lang) => {
-    if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
+    if (v !== lang && hasDirty) setLangAsk(v)
     else if (v !== lang) switchLang(v)
   }
 
   useEffect(() => {
+    if (!modal) return
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      const active = document.activeElement
+      if (
+        shouldInterceptSettingsSearchShortcut({
+          modal: true,
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          focusInModal: Boolean(shellRef.current && active && shellRef.current.contains(active)),
+          focusInSearch: active === searchRef.current,
+        })
+      ) {
         e.preventDefault()
         searchRef.current?.focus()
         searchRef.current?.select()
@@ -2597,7 +2762,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [modal])
 
   const isAdmin = me?.role === 'admin'
   const hasRecordings = !!boot?.recordings
@@ -2614,7 +2779,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
-  const { cats: matchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
+  const { cats: matchedCats, unmatchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
     [query, isAdmin, hasRecordings, visibility],
   )
@@ -2624,7 +2789,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
   const activeSubDef = sub ? getSubpageDef(activeCat, sub) : null
   const searching = query.trim().length > 0
 
-  const selectCat = (id: SettingsCatId, nextSub: SettingsSubId | null = null) => {
+  const doSelectCat = (id: SettingsCatId, nextSub: SettingsSubId | null = null) => {
     if (modal) {
       setModalCat(id)
       setModalSub(nextSub)
@@ -2634,26 +2799,39 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
     bodyRef.current?.scrollTo({ top: 0 })
   }
 
+  const guardNavigation = (run: () => void) => {
+    if (hasDirty) {
+      setLeaveAction(() => run)
+      return
+    }
+    run()
+  }
+
+  const selectCat = (id: SettingsCatId, nextSub: SettingsSubId | null = null) => {
+    if (id === activeCat && nextSub === (activeSubDef?.id ?? null)) return
+    guardNavigation(() => doSelectCat(id, nextSub))
+  }
+
+  const requestClose = () => {
+    if (!onClose) return
+    guardNavigation(onClose)
+  }
+
   const handleSelectSearchItem = (item: SettingsItemDef) => {
-    setQuery('')
-    selectCat(item.cat, item.sub ?? null)
-    setFocusItemId(item.id)
+    guardNavigation(() => {
+      setQuery('')
+      doSelectCat(item.cat, item.sub ?? null)
+      setFocusItemId(item.id)
+    })
   }
 
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
   return (
-    <div className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
+    <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
       <aside className="sm-side" aria-label={t('settings.title')}>
         <div className="sm-side-top">
-          {modal && onClose ? (
-            <button type="button" className="sm-back" onClick={onClose}>
-              <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t('settings.backToApp')}</span>
-            </button>
-          ) : (
-            <span className="sm-brand">{t('settings.title')}</span>
-          )}
+          <span className="sm-brand">{t('settings.title')}</span>
         </div>
         <div className="sm-search-wrap">
           <label className="sm-search">
@@ -2676,9 +2854,9 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
               <button type="button" className="icon-btn sm-search-clear" onClick={() => setQuery('')} aria-label={t('settings.searchClear')}>
                 <X size={13} aria-hidden="true" />
               </button>
-            ) : (
+            ) : modal ? (
               <span className="sm-search-kbd" aria-hidden="true">{isMac ? '⌘F' : 'Ctrl+F'}</span>
-            )}
+            ) : null}
           </label>
         </div>
         <nav className="sm-nav" aria-label={t('settings.title')}>
@@ -2692,8 +2870,10 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
                   className="sm-nav-item"
                   aria-current={!searching && activeCat === item.id ? 'page' : undefined}
                   onClick={() => {
-                    setQuery('')
-                    selectCat(item.id, null)
+                    guardNavigation(() => {
+                      setQuery('')
+                      doSelectCat(item.id, null)
+                    })
                   }}
                 >
                   {renderSettingsIcon(item.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
@@ -2706,7 +2886,17 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
                   href={link.href}
                   className="sm-nav-item sm-nav-link"
                   onClick={(e) => {
-                    if (isPlainPrimaryClick(e)) onClose?.()
+                    if (isPlainPrimaryClick(e)) {
+                      if (hasDirty) {
+                        e.preventDefault()
+                        setLeaveAction(() => () => {
+                          onClose?.()
+                          navigate(link.href)
+                        })
+                      } else {
+                        onClose?.()
+                      }
+                    }
                   }}
                 >
                   {renderSettingsIcon(link.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
@@ -2756,7 +2946,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
             </nav>
           </div>
           {modal && onClose && (
-            <button type="button" className="icon-btn sm-close" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
+            <button type="button" className="icon-btn sm-close" onClick={requestClose} aria-label={t('common.close')} title={t('common.close')}>
               <X size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
@@ -2765,8 +2955,15 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
           {searching ? (
             <SettingsSearchResults
               items={matchedItems}
+              cats={unmatchedCats}
               links={matchedLinks}
               onSelectItem={handleSelectSearchItem}
+              onSelectCat={(cid) => {
+                guardNavigation(() => {
+                  setQuery('')
+                  doSelectCat(cid, null)
+                })
+              }}
               onSelectLink={(e) => {
                 if (isPlainPrimaryClick(e)) onClose?.()
               }}
@@ -2782,6 +2979,8 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
               onOpenSub={(s) => selectCat(activeCat, s)}
               onProfileDirty={setProfileDirty}
               onTranslateDirty={setTranslateDirty}
+              onSpeechDirty={setSpeechDirty}
+              onWebhookDirty={setWebhookDirty}
               lang={lang}
               onRequestLang={requestLang}
               onOpenSchemes={() => setSchemesOpen(true)}
@@ -2794,14 +2993,33 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
       {langAsk && (
         <Confirm title={t('settings.langTitle')} body={t('settings.langUnsaved')} confirm={t('settings.langSwitch')} onClose={() => setLangAsk(null)} onConfirm={() => switchLang(langAsk)} />
       )}
+      {leaveAction && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('settings.unsavedLeave')}
+          danger
+          onClose={() => setLeaveAction(null)}
+          onConfirm={() => {
+            const run = leaveAction
+            setLeaveAction(null)
+            setProfileDirty(false)
+            setTranslateDirty(false)
+            setSpeechDirty(false)
+            setWebhookDirty(false)
+            run()
+          }}
+        />
+      )}
     </div>
   )
 }
 
 export function SettingsDialog({ initialCat, onClose }: { initialCat?: SettingsCatId; onClose: () => void }) {
+  const [dirty, setDirty] = useState(false)
   return (
-    <Dialog title={t('settings.title')} onClose={onClose} hideTitle className="dlg settings-modal">
-      <SettingsWorkbench modal initialCat={initialCat} onClose={onClose} />
+    <Dialog title={t('settings.title')} onClose={onClose} hideTitle guard={dirty} className="dlg settings-modal">
+      <SettingsWorkbench modal initialCat={initialCat} onClose={onClose} onDirtyChange={setDirty} />
     </Dialog>
   )
 }
@@ -2875,23 +3093,35 @@ export function SettingsPage() {
   const [lang, setLangState] = useState<Lang>(getLang())
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
+  const [speechDirty, setSpeechDirty] = useState(false)
+  const [webhookDirty, setWebhookDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
+  const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
   const [query, setQuery] = useState('')
   const [focusItemId, setFocusItemId] = useState<string | null>(null)
   const pageRef = useRef<HTMLElement>(null)
 
+  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
 
   const switchLang = (v: Lang) => {
     setLang(v)
     setLangState(v)
-    reloadPage()
+    void syncUserLang(v).finally(() => reloadPage())
   }
   const requestLang = (v: Lang) => {
-    if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
+    if (v !== lang && hasDirty) setLangAsk(v)
     else if (v !== lang) switchLang(v)
+  }
+
+  const guardMobileNav = (run: () => void) => {
+    if (hasDirty) {
+      setLeaveAction(() => run)
+      return
+    }
+    run()
   }
 
   // OIDC callback lands on /settings?sso=linked or ?sso_error=... — jump to account so SSOSetting handles it.
@@ -2931,7 +3161,7 @@ export function SettingsPage() {
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
-  const { items: matchedItems, links: matchedLinks } = useMemo(
+  const { items: matchedItems, unmatchedCats, links: matchedLinks } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
     [query, isAdmin, hasRecordings, visibility],
   )
@@ -2973,19 +3203,19 @@ export function SettingsPage() {
             type="button"
             className="icon-btn settings-back-btn"
             aria-label={t('settings.back')}
-            onClick={() => navigate(backHref)}
+            onClick={() => guardMobileNav(() => navigate(backHref))}
           >
             <ArrowLeft size={20} strokeWidth={1.75} aria-hidden="true" />
           </button>
           <div className="settings-mobile-head-text">
             <nav className="sm-crumb settings-mobile-crumb" aria-label={t('settings.title')}>
-              <button type="button" className="sm-crumb-btn" onClick={() => navigate('/settings')}>
+              <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate('/settings'))}>
                 {t('settings.title')}
               </button>
               {validSub && (
                 <>
                   <span className="sm-crumb-sep" aria-hidden="true">/</span>
-                  <button type="button" className="sm-crumb-btn" onClick={() => navigate(buildSettingsPath(activeCat))}>
+                  <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate(buildSettingsPath(activeCat)))}>
                     {t(catDef.labelKey)}
                   </button>
                 </>
@@ -2999,9 +3229,11 @@ export function SettingsPage() {
           cat={activeCat}
           sub={validSub?.id ?? null}
           visibility={visibility}
-          onOpenSub={(s) => openCat(activeCat, s)}
+          onOpenSub={(s) => guardMobileNav(() => openCat(activeCat, s))}
           onProfileDirty={setProfileDirty}
           onTranslateDirty={setTranslateDirty}
+          onSpeechDirty={setSpeechDirty}
+          onWebhookDirty={setWebhookDirty}
           lang={lang}
           onRequestLang={requestLang}
           onOpenSchemes={() => setSchemesOpen(true)}
@@ -3011,6 +3243,24 @@ export function SettingsPage() {
         {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
         {langAsk && (
           <Confirm title={t('settings.langTitle')} body={t('settings.langUnsaved')} confirm={t('settings.langSwitch')} onClose={() => setLangAsk(null)} onConfirm={() => switchLang(langAsk)} />
+        )}
+        {leaveAction && (
+          <Confirm
+            title={t('settings.unsavedTitle')}
+            body={t('settings.unsavedBody')}
+            confirm={t('settings.unsavedLeave')}
+            danger
+            onClose={() => setLeaveAction(null)}
+            onConfirm={() => {
+              const run = leaveAction
+              setLeaveAction(null)
+              setProfileDirty(false)
+              setTranslateDirty(false)
+              setSpeechDirty(false)
+              setWebhookDirty(false)
+              run()
+            }}
+          />
         )}
       </main>
     )
@@ -3048,8 +3298,13 @@ export function SettingsPage() {
       {searching ? (
         <SettingsSearchResults
           items={matchedItems}
+          cats={unmatchedCats}
           links={matchedLinks}
           onSelectItem={handleSelectSearchItem}
+          onSelectCat={(cid) => {
+            setQuery('')
+            openCat(cid)
+          }}
           onSelectLink={morePage}
         />
       ) : (
@@ -3165,6 +3420,7 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
   const [busy, setBusy] = useState(false)
   const dirty = display !== (me?.display_name ?? '')
   useEffect(() => onDirty(dirty), [dirty, onDirty])
+  useEffect(() => () => onDirty(false), [onDirty])
   const save = async (e: FormEvent) => {
     e.preventDefault()
     if (busy || !dirty) return

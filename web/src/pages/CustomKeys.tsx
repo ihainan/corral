@@ -1,8 +1,8 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { ChevronLeft, ChevronRight, Keyboard } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, Keyboard } from 'lucide-react'
 import { t } from '../i18n'
 import { getPrefs, setPrefs, usePrefs } from '../prefs'
-import { Confirm, Dialog, DialogHead, Field, keysInUse } from '../components/ui'
+import { Confirm, Dialog, DialogHead, Field, Menu, useToast } from '../components/ui'
 import { InfoTip } from '../components/SettingsControls'
 import { controlChars, describeMacro, parseMacro } from '../terminal/macro'
 import {
@@ -41,6 +41,7 @@ export function keyName(k: LayoutKey): string {
 // keys, which stay on the left, which hide, keys of one's own, and what a
 // long press sends. Kept with the other settings, so every device has it.
 export function CustomKeysSection() {
+  const toast = useToast()
   const prefs = usePrefs()
   const layout = layoutIn(prefs.keyLayout, prefs.customKeys)
   // The key being edited (or a new one): where it was and what it was.
@@ -48,6 +49,7 @@ export function CustomKeysSection() {
   const [form, setForm] = useState<{ at: Pos | null; was: LayoutKey | null } | null>(null)
   const [conflict, setConflict] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const [deleting, setDeleting] = useState<{ at: Pos; key: LayoutKey } | null>(null)
   const [label, setLabel] = useState('')
   const [keys, setKeys] = useState('')
   const [long, setLong] = useState('')
@@ -58,7 +60,6 @@ export function CustomKeysSection() {
   const keysRef = useRef<HTMLInputElement>(null)
   const longRef = useRef<HTMLInputElement>(null)
   const missing = builtinIds.filter((id) => ![...layout.pinned, ...layout.row].some((k) => isBuiltin(k) && k.k === id))
-  const [adding, setAdding] = useState<BuiltinId | ''>('')
 
   // Saved with the other settings; the keys from before layouts are in it
   // now. One too large for the gateway is not saved.
@@ -96,12 +97,19 @@ export function CustomKeysSection() {
       return { ...l, [p.group]: l[p.group].filter((_, j) => j !== p.i), [to]: [...l[to], k] } as KeyLayout
     })
   const remove = (p: Pos, k: LayoutKey) => {
-    change(p, k, (l) => ({ ...l, [p.group]: l[p.group].filter((_, j) => j !== p.i) }))
+    const prevLayout = current()
+    const ok = change(p, k, (l) => ({ ...l, [p.group]: l[p.group].filter((_, j) => j !== p.i) }))
     if (form?.at && form.at.group === p.group && form.at.i === p.i) close()
+    if (ok) {
+      const name = keyName(k)
+      toast(
+        t(isBuiltin(k) ? 'keybar.hiddenToast' : 'keybar.deletedToast', { label: name }),
+        false,
+        { label: t('common.undo'), run: () => { save(prevLayout) } },
+      )
+    }
   }
-  const addBuiltin = (id: BuiltinId | '' = adding) => {
-    if (!id) return
-    setAdding('')
+  const addBuiltin = (id: BuiltinId) => {
     const l = current()
     if (l.row.length >= maxRow || [...l.pinned, ...l.row].some((k) => isBuiltin(k) && k.k === id)) return
     save({ ...l, row: [...l.row, { k: id }] })
@@ -248,11 +256,16 @@ export function CustomKeysSection() {
               {t('common.edit')}
             </button>
           )}
-          <button type="button" className="btn btn-ghost btn-sm" aria-label={t(isBuiltin(k) ? 'keybar.hide' : 'customKeys.remove', { label: name })}
+          <button type="button" className={'btn btn-ghost btn-sm' + (!isBuiltin(k) ? ' danger' : '')} aria-label={t(isBuiltin(k) ? 'keybar.hide' : 'customKeys.remove', { label: name })}
             onClick={() => {
               const v = live()
-              if (v) remove(v.at, v.key)
-              setSel(null)
+              if (!v) return
+              if (isBuiltin(v.key)) {
+                remove(v.at, v.key)
+                setSel(null)
+              } else {
+                setDeleting(v)
+              }
             }}>
             {t(isBuiltin(k) ? 'keybar.hideShort' : 'common.delete')}
           </button>
@@ -275,44 +288,45 @@ export function CustomKeysSection() {
   const activePresetTarget = editingBuiltin || (target === 'long' && longAllowed) ? long.trim() : keys.trim()
 
   return (
-    <section className="section section-ruled">
+    <section className="section">
       <div className="kl-head-row">
-        <h2>{t('keybar.title')}</h2>
-        <InfoTip label={t('keybar.title')}>{t('keybar.leadInfo')}</InfoTip>
+        <h2>{t('keybar.customizeTitle')}</h2>
+        <InfoTip label={t('keybar.customizeTitle')}>{t('keybar.leadInfo')}</InfoTip>
       </div>
-      <p className="hint">{t('keybar.lead')}</p>
-      {(['pinned', 'row'] as Group[]).map((g) => (
-        <div key={g} className="kl-group">
-          <h3 id={'kl-' + g}>{t(g === 'pinned' ? 'keybar.pinned' : 'keybar.row')}</h3>
-          {layout[g].length > 0 ? (
-            <div className="kl-chips" role="group" aria-labelledby={'kl-' + g}>{layout[g].map(chip(g))}</div>
-          ) : (
-            <p className="hint">{t('keybar.groupEmpty')}</p>
-          )}
-        </div>
-      ))}
-      {actions()}
-      {tooBig && <p className="err" role="alert">{t('keybar.tooBig')}</p>}
-      <div className="kl-add">
-        {missing.length > 0 && (
-          <div className="kl-add-builtin">
-            {/* Picked, added (ux1101 PG-53); from the keyboard, whose arrows
-                pick as they go, only with the button beside it. */}
-            <select className="input" aria-label={t('keybar.addBuiltin')} value={adding}
-              onChange={(e) => (keysInUse() ? setAdding(e.target.value as BuiltinId | '') : addBuiltin(e.target.value as BuiltinId | ''))}>
-              <option value="">{t('keybar.addBuiltin')}</option>
-              {missing.map((id) => (
-                <option key={id} value={id}>{keyName({ k: id })}</option>
-              ))}
-            </select>
-            {adding && <button type="button" className="btn" onClick={() => addBuiltin()}>{t('customKeys.add')}</button>}
+      <div className="settings-group kl-editor-card">
+        <p className="hint kl-lead">{t('keybar.lead')}</p>
+        {(['pinned', 'row'] as Group[]).map((g) => (
+          <div key={g} className="kl-group">
+            <h3 id={'kl-' + g}>{t(g === 'pinned' ? 'keybar.pinned' : 'keybar.row')}</h3>
+            {layout[g].length > 0 ? (
+              <div className="kl-chips" role="group" aria-labelledby={'kl-' + g}>{layout[g].map(chip(g))}</div>
+            ) : (
+              <p className="hint">{t('keybar.groupEmpty')}</p>
+            )}
           </div>
-        )}
-        <div className="kl-add-actions">
-          <button type="button" className="btn" disabled={ownFull} onClick={() => open(null, null)}>{t('keybar.new')}</button>
-          <button type="button" className="btn" onClick={() => setResetting(true)}>{t('keybar.reset')}</button>
+        ))}
+        {actions()}
+        {tooBig && <p className="err" role="alert">{t('keybar.tooBig')}</p>}
+        <div className="kl-add">
+          <div className="kl-add-actions">
+            {missing.length > 0 && (
+              <Menu
+                label={t('keybar.addBuiltin')}
+                heading={t('keybar.addBuiltin')}
+                button={(open, toggle) => (
+                  <button type="button" className="btn kl-builtin-btn" aria-haspopup="menu" aria-expanded={open} onClick={toggle}>
+                    <span>{t('keybar.addBuiltin')}</span>
+                    <ChevronDown size={14} aria-hidden="true" />
+                  </button>
+                )}
+                items={() => missing.map((id) => ({ label: keyName({ k: id }), onSelect: () => addBuiltin(id) }))}
+              />
+            )}
+            <button type="button" className="btn" disabled={ownFull} onClick={() => open(null, null)}>{t('keybar.new')}</button>
+            <button type="button" className="btn" onClick={() => setResetting(true)}>{t('keybar.reset')}</button>
+          </div>
+          {ownFull && <p className="hint">{t('customKeys.full', { n: maxCustom })}</p>}
         </div>
-        {ownFull && <p className="hint">{t('customKeys.full', { n: maxCustom })}</p>}
       </div>
 
       {form && (
@@ -432,6 +446,20 @@ export function CustomKeysSection() {
             </div>
           </form>
         </Dialog>
+      )}
+      {deleting && (
+        <Confirm
+          title={t('keybar.deleteConfirmTitle', { label: keyName(deleting.key) })}
+          body={t('keybar.deleteConfirmBody')}
+          confirm={t('common.delete')}
+          danger
+          onConfirm={() => {
+            remove(deleting.at, deleting.key)
+            setSel(null)
+            setDeleting(null)
+          }}
+          onClose={() => setDeleting(null)}
+        />
       )}
       {resetting && (
         <Confirm title={t('keybar.reset')} body={t('keybar.resetBody')} confirm={t('keybar.reset')} onConfirm={reset} onClose={() => setResetting(false)} />
