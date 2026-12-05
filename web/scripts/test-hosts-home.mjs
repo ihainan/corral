@@ -32,6 +32,7 @@ const {
   HOSTS_SEARCH_THRESHOLD,
   SWIPE_DIRECTION_RATIO,
   SWIPE_EDGE_GUARD_PX,
+  buildCloseSessionConfirmSub,
   buildCloseSessionConfirmTitle,
   buildHostRowMeta,
   buildSessionRowModel,
@@ -57,6 +58,7 @@ const tr = (key, params = {}) => {
     'hosts.sessionCount': `${params.n} 个会话`,
     'hosts.startedAgo': `${params.when}开始`,
     'hosts.closeSessionOf': `结束「${params.name}」？`,
+    'term.disconnectNamed': `断开「${params.name}」？`,
   }
   return map[key] ?? key
 }
@@ -268,16 +270,29 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.deepEqual(filterSharedSessions(shared, 'no-such-term'), [])
 }
 
-// 5. End-session confirmation title includes host, label, started time, and short session id.
+// 5. Disconnect / end-session confirmation title shows only session name (no internal id),
+//    while host and started time move to the subtitle.
 {
-  const title = buildCloseSessionConfirmTitle({
-    hostName: '101',
+  const disconnectTitle = buildCloseSessionConfirmTitle({
     label: 'ZGCAI Services',
-    startedWhen: '16 分钟前',
-    sessionId: 'abcdef123456',
+    disconnectOnly: true,
     tr,
   })
-  assert.equal(title, '结束「101：ZGCAI Services（16 分钟前开始 · #abcdef）」？')
+  assert.equal(disconnectTitle, '断开「ZGCAI Services」？')
+
+  const plainTitle = buildCloseSessionConfirmTitle({
+    label: '终端',
+    disconnectOnly: false,
+    tr,
+  })
+  assert.equal(plainTitle, '结束「终端」？')
+
+  const sub = buildCloseSessionConfirmSub({
+    hostName: '101',
+    startedWhen: '16 分钟前',
+    tr,
+  })
+  assert.equal(sub, '101 · 16 分钟前开始')
 }
 
 // 6. Hosts.tsx, ui.tsx, CorraldDialogs.tsx & app.css structural and behavioral contracts
@@ -353,11 +368,11 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   // Edge case B: Horizontal swipe uses shouldLockHorizontalSwipe
   assert.match(hostsSrc, /shouldLockHorizontalSwipe\(\{ dx, dy, startX: x0, wasOpen \}\)/)
 
-  // End session confirmation dialog & preserved features
-  assert.match(hostsSrc, /<Confirm[\s\S]*body=\{t\('hosts\.closeSessionConfirm'\)\}[\s\S]*confirm=\{t\('hosts\.closeSession'\)\}[\s\S]*danger/)
+  // Disconnect / end session confirmation dialog & preserved features
+  assert.match(hostsSrc, /<Confirm[\s\S]*sub=\{buildCloseSessionConfirmSub\([\s\S]*body=\{t\(pol\.bodyKey\)\}[\s\S]*confirm=\{t\(pol\.actionKey\)\}[\s\S]*danger=\{pol\.danger\}/)
   assert.match(hostsSrc, /await api\('DELETE', '\/api\/sessions\/' \+ s\.id\)/)
   assert.ok(!hostsSrc.includes('live-close'), 'session rows must not render a permanent × close button')
-  assert.match(hostsSrc, /className="hosts-swipe-end"/)
+  assert.match(hostsSrc, /hosts-swipe-end hosts-swipe-disconnect/)
   assert.match(hostsSrc, /t\('hosts\.newSession'\)/)
   assert.match(hostsSrc, /<DeleteHostAlert/)
   assert.match(hostsSrc, /<AccessTierBadge/)

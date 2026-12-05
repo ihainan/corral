@@ -16,6 +16,7 @@ import { AppLink } from '../components/AppLink'
 import { Avatar } from '../components/Avatar'
 import { Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
 import { Switch } from '../components/SettingsControls'
+import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 import {
   auditAction,
   auditDetail,
@@ -813,8 +814,8 @@ export function AdminUserDetailPage({ id }: { id: number }) {
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
-          await api('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
-          toast(t('admin.sessions.endDone'))
+          const res = await api<{ ok?: boolean; status?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t(adminEndSessionToastKey(res?.status)))
           load()
         }}
       />,

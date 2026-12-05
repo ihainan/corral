@@ -1,5 +1,5 @@
 import { useEffect, useState, type SyntheticEvent } from 'react'
-import { Check, ChevronRight, Copy, Download, KeyRound, Layers, PlugZap, RotateCw, Settings2, Stethoscope, Terminal } from 'lucide-react'
+import { Check, ChevronRight, Copy, Download, KeyRound, Layers, PlugZap, Plus, RotateCw, Settings2, Stethoscope, Terminal } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type HostDiagnostics } from '../api'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
@@ -310,22 +310,31 @@ export function AccessTierDetails({
               </div>
             )}
             {(item.action === 'reopen_herdr' || item.action === 'reopen_mux') && onReopen && (
-              <div className="access-tier-acts">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => triggerReopen(item.action === 'reopen_herdr' ? 'herdr' : 'mux')}
-                >
-                  <RotateCw size={15} aria-hidden="true" />
-                  {t(
-                    item.id === 'plain_session_herdr'
-                      ? 'access.act.reopenInHerdr'
-                      : item.action === 'reopen_herdr'
-                        ? 'access.act.reopenHerdr'
-                        : 'access.act.reopenMux',
-                  )}
-                </button>
-              </div>
+              <>
+                <div className="access-tier-acts">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => triggerReopen(item.action === 'reopen_herdr' ? 'herdr' : 'mux')}
+                  >
+                    {item.action === 'reopen_herdr' ? (
+                      <Plus size={15} aria-hidden="true" />
+                    ) : (
+                      <RotateCw size={15} aria-hidden="true" />
+                    )}
+                    {t(
+                      item.id === 'plain_session_herdr'
+                        ? 'access.act.reopenInHerdr'
+                        : item.action === 'reopen_herdr'
+                          ? 'access.act.reopenHerdr'
+                          : 'access.act.reopenMux',
+                    )}
+                  </button>
+                </div>
+                {item.id === 'tmux_on_herdr_host' && (
+                  <p className="access-tier-note">{t('access.act.newHerdrNote')}</p>
+                )}
+              </>
             )}
             {(item.action === 'edit_auth' || item.action === 'reenter_cred' || item.action === 'enable_corrald') && ctx.hostId && (
               <div className="access-tier-acts">

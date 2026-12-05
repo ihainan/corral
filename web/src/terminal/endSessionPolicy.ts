@@ -30,6 +30,89 @@ export function knownRunningAgents(s: Pick<SessionInfo, 'meta'>): number | null 
   return panes.size
 }
 
+export type SessionCloseActionKey = 'term.disconnect' | 'term.closeSession'
+export type SessionCloseTitleKey = 'term.disconnectNamed' | 'hosts.closeSessionOf'
+export type SessionCloseBodyKey =
+  | 'term.disconnectConfirmTmux'
+  | 'term.disconnectConfirmHerdr'
+  | 'term.closePlainConfirm'
+
+export interface SessionClosePolicy {
+  disconnectOnly: boolean
+  danger: boolean
+  actionKey: SessionCloseActionKey
+  titleKey: SessionCloseTitleKey
+  bodyKey: SessionCloseBodyKey
+}
+
+// Single source of truth for closing/disconnecting a gateway session across
+// Hosts, TerminalTabs, and Terminal menus:
+// - tmux / herdr: only disconnects Corral (programs keep running on the host),
+//   never styled as a red destructive action.
+// - plain SSH: actually ends the terminal and its programs, stays destructive.
+export function sessionClosePolicy(
+  s: Pick<SessionInfo, 'persistence'> | null | undefined,
+): SessionClosePolicy {
+  if (s?.persistence === 'tmux') {
+    return {
+      disconnectOnly: true,
+      danger: false,
+      actionKey: 'term.disconnect',
+      titleKey: 'term.disconnectNamed',
+      bodyKey: 'term.disconnectConfirmTmux',
+    }
+  }
+  if (s?.persistence === 'herdr') {
+    return {
+      disconnectOnly: true,
+      danger: false,
+      actionKey: 'term.disconnect',
+      titleKey: 'term.disconnectNamed',
+      bodyKey: 'term.disconnectConfirmHerdr',
+    }
+  }
+  return {
+    disconnectOnly: false,
+    danger: true,
+    actionKey: 'term.closeSession',
+    titleKey: 'hosts.closeSessionOf',
+    bodyKey: 'term.closePlainConfirm',
+  }
+}
+
+export interface EndRemoteSessionKeys {
+  menuKey: 'tabs.menu.endTmux' | 'tabs.menu.stopHerdr'
+  titleKey: 'tabs.endTmuxTitle' | 'tabs.stopHerdrTitle'
+  confirmKey: 'tabs.menu.endTmux' | 'tabs.menu.stopHerdr'
+  doneKey: 'tabs.endedTmux' | 'tabs.stoppedHerdr'
+  dispatchedKey: 'tabs.endDispatchedTmux' | 'tabs.stopDispatchedHerdr'
+}
+
+export function endRemoteSessionKeys(
+  persistence: SessionInfo['persistence'] | 'tmux' | 'herdr',
+): EndRemoteSessionKeys {
+  if (persistence === 'tmux') {
+    return {
+      menuKey: 'tabs.menu.endTmux',
+      titleKey: 'tabs.endTmuxTitle',
+      confirmKey: 'tabs.menu.endTmux',
+      doneKey: 'tabs.endedTmux',
+      dispatchedKey: 'tabs.endDispatchedTmux',
+    }
+  }
+  return {
+    menuKey: 'tabs.menu.stopHerdr',
+    titleKey: 'tabs.stopHerdrTitle',
+    confirmKey: 'tabs.menu.stopHerdr',
+    doneKey: 'tabs.stoppedHerdr',
+    dispatchedKey: 'tabs.stopDispatchedHerdr',
+  }
+}
+
+export function adminEndSessionToastKey(status?: string): 'admin.sessions.endDone' | 'admin.sessions.endDispatched' {
+  return status === 'dispatched' ? 'admin.sessions.endDispatched' : 'admin.sessions.endDone'
+}
+
 export function endSessionEndpoint(id: string): { method: 'POST'; path: string } {
   return { method: 'POST', path: `/api/sessions/${encodeURIComponent(id)}/end` }
 }

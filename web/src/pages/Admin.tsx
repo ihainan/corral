@@ -14,6 +14,7 @@ import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
 import { AdminUserDetailPage, DeleteUserDialog, UserDetailAside } from './AdminPhase2'
 import { AdminSystemSettingsPage } from './AdminSystemSettings'
+import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
 
@@ -348,8 +349,8 @@ export function AdminUsersPage() {
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
-          await api('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
-          toast(t('admin.sessions.endDone'))
+          const res = await api<{ ok?: boolean; status?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t(adminEndSessionToastKey(res?.status)))
           loadSessions()
           load()
         }}

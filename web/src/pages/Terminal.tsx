@@ -9,7 +9,7 @@ import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, uploadFile, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
-import { t } from '../i18n'
+import { relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
@@ -30,6 +30,8 @@ import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
 import { handleTerminalCopyShortcut } from '../terminal/copyShortcut'
+import { inferSessionPersistence, shouldBlockAlternateWheel, type SessionPersistence } from '../terminal/wheelPolicy'
+import { endedBannerModel, looksDetachedFromTerminalTail } from '../terminal/endedBanner'
 import { layoutIn } from '../terminal/layout'
 import { atCursor, inPromptBox } from '../terminal/prompt'
 import { ReplyDialog } from '../terminal/ReplyDialog'
@@ -42,7 +44,7 @@ import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
-import { canEndRemoteSession } from '../terminal/endSessionPolicy'
+import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
@@ -273,6 +275,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // person last pressed a key here, the key bar's too.)
   const infoRef = useRef(info)
   infoRef.current = info
+  const savedChoiceKind = useMemo(() => {
+    try {
+      const parsed = JSON.parse(local.get('corral.sessOpen.' + id) ?? 'null') as { kind?: string } | null
+      return parsed?.kind
+    } catch {
+      return undefined
+    }
+  }, [id])
+  const sessionPersistenceRef = useRef<SessionPersistence>(inferSessionPersistence(info?.persistence, savedChoiceKind))
+  sessionPersistenceRef.current = inferSessionPersistence(info?.persistence, savedChoiceKind)
+  const lastWheelHintRef = useRef(0)
   const lastKey = useRef(0)
   const [status, setStatus] = useState<Status>('connecting')
   const [latency, setLatency] = useState<number | null>(null)
@@ -672,6 +685,25 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     let wheelRest = 0
     term.attachCustomWheelEventHandler((e) => {
       const mode = term.modes.mouseTrackingMode // (x10 reports presses only, not the wheel)
+      const persistence = sessionPersistenceRef.current
+      if (
+        shouldBlockAlternateWheel({
+          persistence,
+          bufferType: term.buffer.active.type,
+          mouseTrackingMode: mode,
+          shiftKey: e.shiftKey,
+        })
+      ) {
+        e.preventDefault()
+        if (!e.shiftKey && e.deltaY !== 0 && persistence === 'tmux') {
+          const now = Date.now()
+          if (now - lastWheelHintRef.current > 10_000) {
+            lastWheelHintRef.current = now
+            toast(t('term.tmuxScrollBlocked'))
+          }
+        }
+        return false
+      }
       if (!e.isTrusted || mode === 'none' || mode === 'x10' || e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL || e.shiftKey || e.deltaY === 0) return true
       const legacy = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY
       if (legacy && legacy % 120 === 0 && Math.abs(legacy) !== Math.abs(e.deltaY) * 3) return true
@@ -2357,6 +2389,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // (Fitted to its text up to a part of what is visible: the terminal and the key bar keep some room.)
   useComposerFit(composerRef, draft, suggestion ?? t('term.composerPlaceholder'), composer)
 
+  const copyReqRef = useRef(0)
   const openCopyMode = () => {
     const term = termRef.current
     if (!term) return
@@ -2374,7 +2407,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       else lines.push(text)
     }
     while (lines.length && lines[lines.length - 1] === '') lines.pop()
+    const req = ++copyReqRef.current
     setCopyText(lines.join('\n'))
+    if (!watch && !ended && info?.persistence === 'tmux') {
+      void api<{ text?: string }>('GET', '/api/sessions/' + encodeURIComponent(id) + '/scrollback')
+        .then((res) => {
+          if (pageGone.current || copyReqRef.current !== req) return
+          if (typeof res?.text === 'string' && res.text.length > 0) setCopyText(res.text)
+        })
+        .catch(() => {
+          /* fall back to viewport buffer already displayed */
+        })
+    }
   }
 
   linkTarget.current = (uri: string, e?: MouseEvent) => {
@@ -2594,9 +2638,32 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
   }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting])
 
-  const endText = status === 'revoked' ? t('watch.revoked') : status === 'gone' ? (watch ? t('watch.gone') : t('term.ended.gone')) :
-    end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : adminEnded ? t('term.ended.admin') : t('term.ended.closed')) :
-    ended ? t('term.ended.closed') : ''
+  const endBanner = useMemo(() => {
+    if (!ended) return null
+    const tail: string[] = []
+    const term = termRef.current
+    if (term) {
+      const buf = term.buffer.active
+      const start = Math.max(0, buf.length - 12)
+      for (let i = start; i < buf.length; i++) {
+        tail.push(buf.getLine(i)?.translateToString(true) ?? '')
+      }
+    }
+    const saved = againChoice()
+    const muxName = info?.mux_session || saved?.name || ''
+    return endedBannerModel({
+      status,
+      end,
+      watch,
+      gatewayStopped,
+      adminEnded,
+      goneByRestart,
+      persistence: sessionPersistenceRef.current,
+      muxName,
+      detached: looksDetachedFromTerminalTail(tail),
+    })
+  }, [ended, status, end, watch, gatewayStopped, adminEnded, goneByRestart, info?.persistence, info?.mux_session, savedChoiceKind])
+  const endText = endBanner ? t(endBanner.textKey, endBanner.textParams) : ''
 
   const loadSessions = () => {
     setSessionsFailed(false)
@@ -2688,32 +2755,42 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     isTouch ? { label: prefs.keybar ? t('term.hideKeybar') : t('term.showKeybar'), icon: <KeyboardIcon size={16} />, onSelect: () => setPrefs({ keybar: !prefs.keybar }) } : null,
     ended
       ? null
-      : {
-          // (tmux/herdr: this only disconnects — the host session goes on; "End session" below stops it.
-          // Plain SSH: closing really ends what runs, so it keeps that name.)
-          label: canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession'),
-          icon: <X size={16} />,
-          danger: true,
-          separator: true,
-          onSelect: () =>
-            setConfirm(
-              <Confirm
-                title={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
-                body={(canEndRemoteSession(info) ? t('term.disconnectConfirm') : t('hosts.closeSessionConfirm')) + (tabs ? t('term.closeSessionTab') : '')}
-                confirm={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
-                danger
-                onClose={() => setConfirm(null)}
-                onConfirm={async () => {
-                  await api('DELETE', '/api/sessions/' + id)
-                  if (onEnd) onEnd()
-                  else navigate('/', true)
-                }}
-              />,
-            ),
-        },
+      : (() => {
+          const closePol = sessionClosePolicy(info)
+          const label = info ? sessionWhich(info, sessions ?? [info]) : t('tabs.shell')
+          const sub = info?.host_name
+            ? info.created_at
+              ? `${info.host_name} · ${t('hosts.startedAgo', { when: relTime(info.created_at) })}`
+              : info.host_name
+            : undefined
+          return {
+            // (tmux/herdr: this only disconnects — the host session goes on; "End/Stop session" below stops it.
+            // Plain SSH: closing really ends what runs, so it stays destructive.)
+            label: t(closePol.actionKey),
+            icon: <X size={16} />,
+            danger: closePol.danger,
+            separator: true,
+            onSelect: () =>
+              setConfirm(
+                <Confirm
+                  title={t(closePol.titleKey, { name: label })}
+                  sub={sub}
+                  body={t(closePol.bodyKey)}
+                  confirm={t(closePol.actionKey)}
+                  danger={closePol.danger}
+                  onClose={() => setConfirm(null)}
+                  onConfirm={async () => {
+                    await api('DELETE', '/api/sessions/' + id)
+                    if (onEnd) onEnd()
+                    else navigate('/', true)
+                  }}
+                />,
+              ),
+          }
+        })(),
     !ended && info && canEndRemoteSession(info)
       ? {
-          label: t('tabs.menu.endSession'),
+          label: t(endRemoteSessionKeys(info.persistence).menuKey),
           icon: <Power size={16} />,
           danger: true,
           onSelect: () => {
@@ -3369,7 +3446,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             )}
             {hostIdForReconnect > 0 && (
               <button className="btn btn-primary" onClick={() => { stopAuto(); void reconnect() }}>
-                {autoIn !== null || autoWaiting ? t('term.reopenNow') : t('term.reopen')}
+                {autoIn !== null || autoWaiting ? t('term.reopenNow') : t(endBanner?.actionKey ?? 'term.reopen')}
               </button>
             )}
           </div>
@@ -3435,7 +3512,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {active && (
         <>
           <SpeechNoticeDialog dictation={dictation} />
-          {copyText !== null && <CopyMode text={copyText} fontSize={prefs.fontSize} onClose={() => setCopyText(null)} />}
+          {copyText !== null && (
+            <CopyMode
+              text={copyText}
+              fontSize={prefs.fontSize}
+              onClose={() => {
+                copyReqRef.current++
+                setCopyText(null)
+              }}
+            />
+          )}
           {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
           {closingPane && !ended && (
             <Confirm
@@ -3522,11 +3608,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 function CopyMode({ text, fontSize, onClose }: { text: string; fontSize: number; onClose: () => void }) {
   const toast = useToast()
   const ref = useFocusTrap<HTMLDivElement>(onClose)
-  // Start at the bottom once; later renders must not move a reader back down.
+  // Start at the bottom once, and follow an async tmux full-history update unless
+  // the user already scrolled up.
   const pre = useRef<HTMLPreElement>(null)
+  const userScrolled = useRef(false)
   useLayoutEffect(() => {
-    if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
-  }, [])
+    const el = pre.current
+    if (el && !userScrolled.current) el.scrollTop = el.scrollHeight
+  }, [text])
   // Whether some of it is selected: the button copies that, else all of it,
   // and says which (ux1101 T05).
   const [selected, setSelected] = useState(false)
@@ -3558,7 +3647,18 @@ function CopyMode({ text, fontSize, onClose }: { text: string; fontSize: number;
         <button className="icon-btn" onClick={onClose} aria-label={t('common.close')}><X size={20} /></button>
       </div>
       {/* (At the terminal's text size, so its lines wrap as there — ux1101 T04.) */}
-      <pre className="copy-text" tabIndex={0} ref={pre} style={{ fontSize }}>{text}</pre>
+      <pre
+        className="copy-text"
+        tabIndex={0}
+        ref={pre}
+        style={{ fontSize }}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          userScrolled.current = el.scrollHeight - el.scrollTop - el.clientHeight > 8
+        }}
+      >
+        {text}
+      </pre>
     </div>
   )
 }

@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
-import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, X } from 'lucide-react'
+import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
-import { api, authGen, choiceOf, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
-import { canEndRemoteSession } from '../terminal/endSessionPolicy'
+import { api, authGen, choiceOf, errorText, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
+import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
+import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { sessionWhich } from '../terminal/sessionName'
 import { renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
-import { t } from '../i18n'
+import { relTime, t } from '../i18n'
 import { local } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
-import { Confirm, copyText, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { openInNewTab } from '../components/AppLink'
 import { estimateSize, useConnect } from '../connect'
 import type { TabInfo } from './Terminal'
@@ -496,20 +497,31 @@ export function TerminalTabs({ current }: { current: string }) {
     if (dialogs) setNewOpen(false)
   }, [dialogs])
 
-  // A session the user ended: its neighbour (the next tab, else the one
-  // before) comes to the front, or the terminals' page, saying none runs,
-  // when it was the last (still in this frame: not the hosts' page).
+  // A session the user ended or disconnected: only switch tabs when it was
+  // the currently active tab; closing a background tab keeps the current
+  // terminal and its focus untouched (item 074).
   // (Read when it happens: the confirmation holds an older copy of this.)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
+  const currentRef = useRef(current)
+  currentRef.current = current
   const endTab = (id: string) => {
-    const tabs = tabsRef.current
-    const i = tabs.findIndex((s) => s.id === id)
-    const rest = tabs.filter((s) => s.id !== id && s.host_id !== 0)
-    const next = rest[Math.min(Math.max(i, 0), rest.length - 1)]
+    const nextRoute = nextRouteAfterClosingTab(tabsRef.current, id, currentRef.current)
     endedAt.current.set(id, Date.now())
     setSessions((l) => l && l.filter((s) => s.id !== id))
-    navigate(next ? '/t/' + next.id : '/t', true)
+    if (nextRoute !== null) navigate(nextRoute, true)
+    load()
+  }
+  const applyBatchClosed = (keep: SessionInfo, succeeded: SessionInfo[]) => {
+    if (succeeded.length === 0) {
+      load()
+      return
+    }
+    const gone = new Set(succeeded.map((x) => x.id))
+    for (const id of gone) endedAt.current.set(id, Date.now())
+    setSessions((l) => l && l.filter((x) => !gone.has(x.id)))
+    const nextRoute = nextRouteAfterBatchClose(tabsRef.current, gone, keep.id, currentRef.current)
+    if (nextRoute !== null) navigate(nextRoute, true)
     load()
   }
 
@@ -585,38 +597,38 @@ export function TerminalTabs({ current }: { current: string }) {
       )}
       {dialogs}
       {closingMany && (
-        <Confirm
-          title={t('tabs.closeMany', { n: closingMany.list.length })}
-          body={t('tabs.closeManyConfirm', { n: closingMany.list.length, names: closingMany.list.map((x) => (x.host_name ?? '') + ' · ' + sessionWhich(x, tabs)).join('、') })}
-          confirm={t('tabs.closeMany', { n: closingMany.list.length })}
-          danger
+        <CloseManyTabsDialog
+          keep={closingMany.keep}
+          initialList={closingMany.list}
+          allTabs={tabs}
+          onApplyClosed={applyBatchClosed}
           onClose={() => setClosingMany(null)}
-          onConfirm={async () => {
-            const { keep, list } = closingMany
-            // (Each ended on its own: one that fails does not keep the others open.)
-            await Promise.allSettled(list.map((x) => api('DELETE', '/api/sessions/' + x.id)))
-            const gone = new Set(list.map((x) => x.id))
-            for (const id of gone) endedAt.current.set(id, Date.now())
-            setSessions((l) => l && l.filter((x) => !gone.has(x.id)))
-            if (gone.has(current)) navigate('/t/' + keep.id, true) // (the one shown closed: the tab the menu was of)
-            load()
-          }}
         />
       )}
       {renaming && <RenameSessionDialog session={renaming} onClose={() => setRenaming(null)} />}
-      {closing && (
-        <Confirm
-          title={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
-          body={t('tabs.closeConfirm', { name: (closing.host_name ?? '') + ' · ' + sessionWhich(closing, tabs) })}
-          confirm={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
-          danger
-          onClose={() => setClosing(null)}
-          onConfirm={async () => {
-            await api('DELETE', '/api/sessions/' + closing.id)
-            endTab(closing.id)
-          }}
-        />
-      )}
+      {closing && (() => {
+        const pol = sessionClosePolicy(closing)
+        const name = sessionWhich(closing, tabs)
+        const sub = closing.host_name
+          ? closing.created_at
+            ? `${closing.host_name} · ${t('hosts.startedAgo', { when: relTime(closing.created_at) })}`
+            : closing.host_name
+          : undefined
+        return (
+          <Confirm
+            title={t(pol.titleKey, { name })}
+            sub={sub}
+            body={t(pol.bodyKey)}
+            confirm={t(pol.actionKey)}
+            danger={pol.danger}
+            onClose={() => setClosing(null)}
+            onConfirm={async () => {
+              await api('DELETE', '/api/sessions/' + closing.id)
+              endTab(closing.id)
+            }}
+          />
+        )
+      })()}
       {ending && (
         <EndSessionConfirm
           session={ending}
@@ -643,6 +655,9 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
     const others = open.filter((x) => x.id !== s.id)
     const right = at < 0 ? [] : open.slice(at + 1)
     const url = location.origin + '/t/' + s.id
+    const closePol = sessionClosePolicy(s)
+    const othersPol = batchClosePolicy(others)
+    const rightPol = batchClosePolicy(right)
     return [
       { label: t('tabs.menu.rename'), icon: <TextCursorInput size={16} />, onSelect: () => p.onRename(s) },
       { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: true, onSelect: () => openInNewTab(url) },
@@ -650,11 +665,23 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
       { label: t('tabs.new'), icon: <Plus size={16} />, onSelect: p.onNew },
       { label: t('tabs.menu.first'), icon: <ArrowLeftToLine size={16} />, separator: true, disabled: at <= 0, onSelect: () => p.onMove(s.id, 0) },
       { label: t('tabs.menu.last'), icon: <ArrowRightToLine size={16} />, disabled: at < 0 || at === open.length - 1, onSelect: () => p.onMove(s.id, open.length - 1) },
-      { label: t('tabs.close'), icon: <X size={16} />, separator: true, danger: true, onSelect: () => p.onClose(s) },
-      { label: t('tabs.menu.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, danger: true, disabled: !others.length, onSelect: () => p.onCloseMany(s, others) },
-      { label: t('tabs.menu.closeRight', { n: right.length }), icon: <span className="menu-icon-space" />, danger: true, disabled: !right.length, onSelect: () => p.onCloseMany(s, right) },
+      { label: t(closePol.actionKey), icon: <X size={16} />, separator: true, danger: closePol.danger, onSelect: () => p.onClose(s) },
+      {
+        label: t(others.length > 0 && !othersPol.danger ? 'tabs.menu.disconnectOthers' : 'tabs.menu.closeOthers', { n: others.length }),
+        icon: <span className="menu-icon-space" />,
+        danger: others.length > 0 && othersPol.danger,
+        disabled: !others.length,
+        onSelect: () => p.onCloseMany(s, others),
+      },
+      {
+        label: t(right.length > 0 && !rightPol.danger ? 'tabs.menu.disconnectRight' : 'tabs.menu.closeRight', { n: right.length }),
+        icon: <span className="menu-icon-space" />,
+        danger: right.length > 0 && rightPol.danger,
+        disabled: !right.length,
+        onSelect: () => p.onCloseMany(s, right),
+      },
       ...(canEndRemoteSession(s)
-        ? [{ label: t('tabs.menu.endSession'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => p.onEnd(s) }]
+        ? [{ label: t(endRemoteSessionKeys(s.persistence).menuKey), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => p.onEnd(s) }]
         : []),
     ]
   }
@@ -791,18 +818,21 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
               </span>
             )}
           </button>
-          {s.host_name && (
-            <button
-              type="button"
-              className="term-tab-x"
-              aria-label={t('tabs.closeTab', { name: s.host_name + ' · ' + which(s) })}
-              title={t('tabs.close')}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => p.onClose(s)}
-            >
-              <X size={14} aria-hidden="true" />
-            </button>
-          )}
+          {s.host_name && (() => {
+            const xPol = sessionClosePolicy(s)
+            return (
+              <button
+                type="button"
+                className="term-tab-x"
+                aria-label={t(xPol.disconnectOnly ? 'tabs.disconnectTab' : 'tabs.closeTab', { name: s.host_name + ' · ' + which(s) })}
+                title={t(xPol.actionKey)}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => p.onClose(s)}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )
+          })()}
           </div>
         )
       })}
@@ -890,4 +920,84 @@ function TerminalsHome({ bar, none, onNew }: { bar: React.ReactNode; none: boole
     </div>
   )
 }
+
+function CloseManyTabsDialog(props: {
+  keep: SessionInfo
+  initialList: SessionInfo[]
+  allTabs: SessionInfo[]
+  onApplyClosed: (keep: SessionInfo, succeeded: SessionInfo[]) => void
+  onClose: () => void
+}) {
+  const { keep, initialList, allTabs, onApplyClosed, onClose } = props
+  const [pending, setPending] = useState<SessionInfo[]>(initialList)
+  const [failures, setFailures] = useState<BatchCloseFailure<SessionInfo>[]>([])
+  const [closedCount, setClosedCount] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const close = () => !busy && onClose()
+  const pol = batchClosePolicy(pending)
+  const hasFailures = failures.length > 0
+
+  const run = async () => {
+    setBusy(true)
+    const results = await Promise.allSettled(pending.map((x) => api('DELETE', '/api/sessions/' + x.id)))
+    const { succeeded, failed } = partitionBatchCloseResults(pending, results, errorText)
+    onApplyClosed(keep, succeeded)
+    if (failed.length === 0) {
+      onClose()
+      return
+    }
+    setClosedCount((n) => n + succeeded.length)
+    setPending(failed.map((f) => f.item))
+    setFailures(failed)
+    setBusy(false)
+  }
+
+  const labelOf = (x: SessionInfo) => (x.host_name ? x.host_name + ' · ' : '') + sessionWhich(x, allTabs)
+  const names = pending.map(labelOf).join('、')
+  const title = hasFailures ? t('tabs.closeManyPartialTitle') : t(pol.titleKey, { n: pending.length })
+  const danger = hasFailures ? true : pol.danger
+
+  return (
+    <Dialog
+      title={title}
+      onClose={close}
+      busy={busy}
+      icon={danger ? <TriangleAlert size={18} /> : <CircleHelp size={18} />}
+      tone={danger ? 'danger' : undefined}
+    >
+      {hasFailures ? (
+        <>
+          <p className="lead">
+            {closedCount > 0
+              ? t('tabs.closeManyPartialSummary', { ok: closedCount, failed: failures.length })
+              : t('tabs.closeManyFailedSummary', { failed: failures.length })}
+          </p>
+          <ul className="batch-close-failures" role="alert">
+            {failures.map(({ item, reason }) => (
+              <li key={item.id} className="batch-close-failure-item">
+                <span className="batch-close-failure-name">{labelOf(item)}</span>
+                <span className="batch-close-failure-reason">{reason}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="lead">{t(pol.bodyKey, { n: pending.length, names })}</p>
+      )}
+      <div className="dialog-actions">
+        <button className="btn" onClick={close} disabled={busy}>
+          {hasFailures ? t('common.close') : t('common.cancel')}
+        </button>
+        <button
+          className={'btn ' + (danger ? 'btn-danger' : 'btn-primary')}
+          disabled={busy}
+          onClick={() => void run()}
+        >
+          {hasFailures ? t('tabs.retryFailed', { n: pending.length }) : t(pol.confirmKey, { n: pending.length })}
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
 

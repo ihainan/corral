@@ -184,14 +184,22 @@ export function filterSharedSessions(shared: SharedSession[], query: string): Sh
 }
 
 export function buildCloseSessionConfirmTitle(opts: {
-  hostName: string
   label: string
-  startedWhen: string
-  sessionId: string
+  disconnectOnly?: boolean
   tr: (key: string, params?: Record<string, string | number>) => string
 }): string {
-  const { hostName, label, startedWhen, sessionId, tr } = opts
-  return tr('hosts.closeSessionOf', {
-    name: `${hostName}：${label}（${tr('hosts.startedAgo', { when: startedWhen })} · #${sessionId.slice(0, 6)}）`,
+  const { label, disconnectOnly, tr } = opts
+  return tr(disconnectOnly ? 'term.disconnectNamed' : 'hosts.closeSessionOf', {
+    name: label,
   })
+}
+
+export function buildCloseSessionConfirmSub(opts: {
+  hostName: string
+  startedWhen: string
+  tr: (key: string, params?: Record<string, string | number>) => string
+}): string {
+  const { hostName, startedWhen, tr } = opts
+  const started = tr('hosts.startedAgo', { when: startedWhen })
+  return hostName ? `${hostName} · ${started}` : started
 }
