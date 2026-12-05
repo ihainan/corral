@@ -76,7 +76,50 @@ export interface EntryLikeForInterrupt {
   seq: number
   role: string
   gone?: boolean
-  parts: { kind?: string; text?: string }[]
+  ts?: string
+  parts: { kind?: string; text?: string; event?: { kind?: string; ic?: string } }[]
+}
+
+const EXIT_BYE_RE = /^(Goodbye|Bye|See ya|Catch you later)!?$/
+const EXIT_CMD_RE = /^\/(?:exit|quit)(?:\s|$)/
+
+function isExitEntry(e: EntryLikeForInterrupt): boolean {
+  if (e.role === 'note') {
+    return e.parts.some(
+      (p) =>
+        (p.kind === 'event' && p.event?.kind === 'said' && p.event?.ic === 'exit') ||
+        (!!p.text && EXIT_BYE_RE.test(p.text.trim())),
+    )
+  }
+  if (e.role === 'user') {
+    return e.parts.length === 1 && e.parts[0]?.kind === 'text' && !!e.parts[0]?.text && EXIT_CMD_RE.test(e.parts[0].text.trim())
+  }
+  return false
+}
+
+// isExitedTurn reports whether the latest non-gone, non-empty entry in a
+// conversation is an explicit agent exit (/exit, /quit, "Goodbye!", etc.).
+// Any subsequent user or assistant entry clears it.
+export function isExitedTurn(entries: EntryLikeForInterrupt[]): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone || e.parts.length === 0) continue
+    return isExitEntry(e)
+  }
+  return false
+}
+
+// convoExitedAt returns the unix-ms timestamp of the trailing exit entry when
+// isExitedTurn(entries) is true, or undefined otherwise.
+export function convoExitedAt(entries: EntryLikeForInterrupt[]): number | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone || e.parts.length === 0) continue
+    if (!isExitEntry(e)) return undefined
+    const ms = e.ts ? Date.parse(e.ts) : NaN
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined
+  }
+  return undefined
 }
 
 function entryUserText(e: EntryLikeForInterrupt): string {

@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -10,10 +10,10 @@ import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
-import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
+import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -56,7 +56,7 @@ import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } 
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
-import { taskEventMeta, toolObjectIsCode } from './stepFormat'
+import { summarizeFoldSteps, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
@@ -66,7 +66,7 @@ import { useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
-import { initialPickerHighlight, nextPickerHighlight } from './pickerNav'
+import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { resolveSubPeers } from './sideState'
@@ -78,6 +78,7 @@ const PeerCtx = createContext<{
   failing?: boolean
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void
 }>({})
+const WaitSince = createContext<number | undefined>(undefined)
 
 // The conversation view: the agent's log as turns, over the terminal (which
 // stays mounted under it). Each turn is what the person wrote, then one line
@@ -149,6 +150,8 @@ export interface ConvoAgent {
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
   interrupted?: boolean // latest ended turn was interrupted by the user
+  exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!)
+  since?: number // reconciled status-change timestamp (shared with sidebar row)
 }
 
 // A message sent from the composer while the conversation shows: "waiting"
@@ -397,6 +400,7 @@ export function ConversationView({
   effort,
   lead,
   more,
+  moreSub,
   query,
   onQuery,
   answered,
@@ -458,6 +462,7 @@ export function ConversationView({
   sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
   mode?: ModeSwitch // (its permission mode can be switched from here)
   more?: () => (MenuItem | null)[] // (a menu at the bar's end: what else is done with it)
+  moreSub?: () => (MenuItem | null)[] // (infrequent items tucked into the "More" submenu)
   query?: string // what the side list is searched for, kept by the page (it outlives this view)
   onQuery?: (q: string) => void
   model?: ModelSwitch // (so can its model)
@@ -829,7 +834,7 @@ export function ConversationView({
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
   const folds = useMemo(() => {
-    const at = new Map<number, { key: string; label: string }>() // (the first of a fold: its line goes over it)
+    const at = new Map<number, { key: string; label: string; summary: FoldStepSummary }>() // (the first of a fold: its line goes over it)
     const of = new Map<Item, string>()
     const starts: number[] = []
     list.forEach((it, i) => {
@@ -845,14 +850,22 @@ export function ConversationView({
       for (let j = a + 1; j < ans; j++) if (list[j].kind === 'work' || list[j].kind === 'text') way.push(j)
       if (way.length < 2) return
       const key = 'fold:' + itemKey(list[ans])
-      const n = new Map<Category, number>()
+      const tools: { name: string; error?: boolean }[] = []
       for (const j of way) {
         const it = list[j]
         if (it.kind !== 'work') continue
-        for (const st of it.steps) if ('kind' in st && st.kind === 'tool' && st.tool) n.set(category(st.tool.name), (n.get(category(st.tool.name)) ?? 0) + 1)
+        for (const st of it.steps) if ('kind' in st && st.kind === 'tool' && st.tool) tools.push(st.tool)
       }
-      const said = (['cmd', 'edit', 'read', 'search', 'web', 'agent', 'other'] as Category[]).filter((c) => n.get(c)).map((c) => count(c, n.get(c)!))
-      at.set(way[0], { key, label: said.length ? said.join(t('convo.listSep')) : t('convo.fold.way') })
+      const summary = summarizeFoldSteps(
+        tools,
+        (name) => category(name),
+        (c, cnt) => count(c as Category, cnt),
+        (c, f) => t(c === 'cmd' ? 'convo.fold.errCmdPart' : 'convo.fold.errPart', { n: f }),
+      )
+      const label = summary.parts.length
+        ? summary.parts.map((p) => p.text + (p.failedText ?? '')).join(t('convo.listSep'))
+        : t('convo.fold.way')
+      at.set(way[0], { key, label, summary })
       for (const j of way) of.set(list[j], key)
     })
     return { at, of }
@@ -1075,6 +1088,9 @@ export function ConversationView({
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
   const work = buildWorkItems(runningItems, bgLiveCmds, { subsOk, isSubId, endedCmds: convo.endedCmds })
+  const workHasAgents = work.some((r) => r.kind === 'agent')
+  const workHasCmds = work.some((r) => r.kind === 'cmd')
+  const workMixed = workHasAgents && workHasCmds
   const workNav = (id: string): WorkNav | undefined => {
     const i = work.findIndex((r) => r.id === id)
     if (i < 0 || work.length < 2) return undefined
@@ -1083,7 +1099,7 @@ export function ConversationView({
       if (r.kind === 'agent') openSub({ agent: r.id, title: r.what, cli: r.agent, since: r.ts ? Date.parse(r.ts) || undefined : undefined })
       else openCmd(r)
     }
-    return { i, n: work.length, prev: () => go(i - 1), next: () => go(i + 1) }
+    return { i, n: work.length, mixed: workMixed, prev: () => go(i - 1), next: () => go(i + 1) }
   }
   const shownEdits = changes ? (list.find((it) => it.kind === 'answer' && it.key === changes.key) as Extract<Item, { kind: 'answer' }> | undefined)?.edits : null
   useEffect(() => {
@@ -2078,7 +2094,12 @@ export function ConversationView({
               </p>
             )}
             {folds.at.has(i) && (
-              <FoldLine label={folds.at.get(i)!.label} open={!foldShut(folds.at.get(i)!.key)} onToggle={(o) => setUnfolded((u) => ({ ...u, [folds.at.get(i)!.key]: o }))} />
+              <FoldLine
+                label={folds.at.get(i)!.label}
+                summary={folds.at.get(i)!.summary}
+                open={!foldShut(folds.at.get(i)!.key)}
+                onToggle={(o) => setUnfolded((u) => ({ ...u, [folds.at.get(i)!.key]: o }))}
+              />
             )}
             {/* (Not shown, held in its place: the column's children stay one to an item, as jumps and the scroll kept count them.) */}
             {compactSum.taken.has(it) || foldShut(folds.of.get(it)) ? (
@@ -2114,13 +2135,22 @@ export function ConversationView({
       </>
     )
 
-  let status = agent ? t(agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked' ? 'convo.status.interrupted' : (`convo.status.${agent.status}` as I18nKey)) : ''
+  let status = agent
+    ? t(
+        agent.exited && agent.status !== 'working' && agent.status !== 'blocked'
+          ? 'convo.status.exited'
+          : agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked'
+            ? 'convo.status.interrupted'
+            : (`convo.status.${agent.status}` as I18nKey),
+      )
+    : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
   if (answered && waits) status = t('convo.answered')
   if (agent?.bg) status = t(agent.bg === 'running' ? 'convo.status.bg' : agent.bg === 'stale' ? 'convo.status.bgStale' : 'convo.status.working')
   else if (compacting && working) status = t('convo.status.compacting')
+  else if (working && quietLong > 0 && agentsOut === 0 && !retrying && !reviewing) status = t('convo.status.maybeStuck')
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
   // bar had them the other way round. Where the list has no row of it, fall back
@@ -2654,42 +2684,55 @@ export function ConversationView({
           {more && (
             <Menu
               label={t('common.more')}
-              items={() => [
-                // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
-                { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
-                ...(!inWb ? [{ label: t('palette.title'), icon: <Command size={16} />, onSelect: openPalette }] : []),
-                ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
-                ...(sideBind ? [{ label: t('side.item'), icon: <MessageCircleQuestion size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
-                ...(onHostHistory ? [{ label: t('hostHistory.open'), icon: <History size={16} />, onSelect: onHostHistory }] : []),
-                ...(canTermView ? [{ label: t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm'), icon: termShown ? <MessagesSquare size={16} /> : <SquareTerminal size={16} />, keys: [TERM_VIEW_KEY], onSelect: () => showTermView(!termShown) }] : []),
-                ...(hideDesktopLineage && lineageBar?.onNewSubagent ? [{ label: t('convo.lineage.newSubagent'), icon: <Plus size={16} />, onSelect: () => lineageBar.onNewSubagent?.() }] : []),
-                // (All steps opened or folded: the menu's, as Ctrl+O is a Mac's only.)
-                { label: t(allOpen === 0 ? 'pageKeys.openAll' : allOpen === 1 ? 'pageKeys.openFull' : 'pageKeys.foldAll'), icon: allOpen === 2 ? <ChevronsDownUp size={16} /> : <ChevronsUpDown size={16} />, keys: mac ? ['Ctrl+O'] : undefined, disabled: !list.length, onSelect: toggleAllOpen },
-                // (Only where the bar shows no ⓘ for it, as the menu opens: beside the dock's button, a way to its info
-                // tab; a phone's width or a split, where terminal.css hides the ⓘ. Doc item 38, 11-24: the menu said
-                // again what the button next to it does; review of 11-24: then a phone, a split, had no way to it.)
-                ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
-                  ? [{
-                      label: t('card.open'),
-                      icon: <Info size={16} />,
-                      onSelect: () => {
-                        if (dockable) {
-                          setChanges(null)
-                          setSubs(null)
-                          setBgCmd(null)
-                          setDockTab('info')
-                          setDockOpen(true)
-                        } else {
-                          setCard(cardMode())
-                        }
-                      },
-                    }]
-                  : []),
-                { label: t('convoExport.item'), icon: <Download size={16} />, disabled: !list.length, onSelect: () => doExport() },
-                // (Hidden on phones; kept on tablets and desktops where a keyboard may be attached.)
-                ...(!isPhone ? [{ label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') }] : []),
-                ...more().map((m, i) => (m && i === 0 ? { ...m, separator: true } : m)),
-              ]}
+              items={() => {
+                const rawMore = more().filter(Boolean) as MenuItem[]
+                const mainMore: MenuItem[] = []
+                const dangerMore: MenuItem[] = []
+                for (const m of rawMore) {
+                  if (m.danger) dangerMore.push(m)
+                  else mainMore.push(m)
+                }
+                const subItems: (MenuItem | null)[] = [
+                  ...(moreSub ? moreSub() : []),
+                  ...(onHostHistory ? [{ label: t('hostHistory.open'), icon: <History size={16} />, onSelect: onHostHistory }] : []),
+                  { label: t('convoExport.item'), icon: <Download size={16} />, disabled: !list.length, onSelect: () => doExport() },
+                  ...(!isPhone ? [{ label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') }] : []),
+                ].filter(Boolean) as MenuItem[]
+                return [
+                  // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
+                  { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
+                  ...(!inWb ? [{ label: t('palette.title'), icon: <Command size={16} />, onSelect: openPalette }] : []),
+                  ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
+                  ...(sideBind ? [{ label: t('side.item'), icon: <MessageSquarePlus size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
+                  ...(canTermView ? [{ label: t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm'), icon: termShown ? <MessagesSquare size={16} /> : <SquareTerminal size={16} />, keys: [TERM_VIEW_KEY], onSelect: () => showTermView(!termShown) }] : []),
+                  ...(hideDesktopLineage && lineageBar?.onNewSubagent ? [{ label: t('convo.lineage.newSubagent'), icon: <Plus size={16} />, onSelect: () => lineageBar.onNewSubagent?.() }] : []),
+                  // (All steps opened or folded: the menu's, as Ctrl+O is a Mac's only.)
+                  { label: t(allOpen === 0 ? 'pageKeys.openAll' : allOpen === 1 ? 'pageKeys.openFull' : 'pageKeys.foldAll'), icon: allOpen === 2 ? <ChevronsDownUp size={16} /> : <ChevronsUpDown size={16} />, keys: mac ? ['Ctrl+O'] : undefined, disabled: !list.length, onSelect: toggleAllOpen },
+                  // (Only where the bar shows no ⓘ for it, as the menu opens: beside the dock's button, a way to its info
+                  // tab; a phone's width or a split, where terminal.css hides the ⓘ. Doc item 38, 11-24: the menu said
+                  // again what the button next to it does; review of 11-24: then a phone, a split, had no way to it.)
+                  ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
+                    ? [{
+                        label: t('card.open'),
+                        icon: <Info size={16} />,
+                        onSelect: () => {
+                          if (dockable) {
+                            setChanges(null)
+                            setSubs(null)
+                            setBgCmd(null)
+                            setDockTab('info')
+                            setDockOpen(true)
+                          } else {
+                            setCard(cardMode())
+                          }
+                        },
+                      }]
+                    : []),
+                  ...mainMore.map((m, i) => (i === 0 ? { ...m, separator: true } : m)),
+                  ...(subItems.length > 0 ? [{ label: t('menu.moreSub'), icon: <MoreHorizontal size={16} />, separator: true, submenu: subItems }] : []),
+                  ...dangerMore.map((m, i) => (i === 0 ? { ...m, separator: true } : m)),
+                ]
+              }}
               button={(open, toggle) => (
                 <button type="button" className="icon-btn convo-bar-more" aria-expanded={open} onClick={toggle} aria-label={t('common.more')} title={t('common.more')}>
                   <MoreVertical size={16} strokeWidth={1.75} />
@@ -2894,7 +2937,9 @@ export function ConversationView({
               <ShowTerminal.Provider value={onShowTerminal}>
                 <OpenSub.Provider value={openSub}>
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
-                    <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                    <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : undefined}>
+                      <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                    </WaitSince.Provider>
                   </SubSummaryCtx.Provider>
                 </OpenSub.Provider>
               </ShowTerminal.Provider>
@@ -2933,25 +2978,6 @@ export function ConversationView({
             {t('convo.toUnread')}
           </button>
         )}
-        {away && convo.status === 'ready' && (
-          <button
-            type="button"
-            className="convo-latest"
-            onClick={() => {
-              const el = box.current
-              if (!el) return
-              // (Following again: the end is glided to, not jumped to, on the way.)
-              upAfterOlder.current = null
-              stuck.current = true
-              did.current.glide = true
-              setAway(false)
-              el.scrollTo({ top: el.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-            }}
-          >
-            <ArrowDown size={15} aria-hidden="true" />
-            {t('convo.latest')}
-          </button>
-        )}
       </div>
       {!termShown && (() => {
         const showTasks = convo.status === 'ready' && hasVisibleTasks(convo.tasks)
@@ -2975,6 +3001,27 @@ export function ConversationView({
           setOpenStrip(next ? id : null)
         return (
       <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
+        {away && convo.status === 'ready' && (
+          <div className="convo-latest-row">
+            <button
+              type="button"
+              className="convo-latest is-docked"
+              onClick={() => {
+                const el = box.current
+                if (!el) return
+                // (Following again: the end is glided to, not jumped to, on the way.)
+                upAfterOlder.current = null
+                stuck.current = true
+                did.current.glide = true
+                setAway(false)
+                el.scrollTo({ top: el.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+              }}
+            >
+              <ArrowDown size={15} aria-hidden="true" />
+              {t('convo.latest')}
+            </button>
+          </div>
+        )}
         {hasScrollStrips && (
           <DockStripsStack compact={compactStrips}>
             {showTasks && convo.tasks && (
@@ -3382,8 +3429,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
   // (Waited on with nothing else going on: said so, here, in place of a line in the thread.)
   const sum = (
     <span className="convo-running-sum" role="status">
-      {waiting ? t(waiting === 1 ? 'convo.bgWaiting1' : 'convo.bgWaiting', { n: waiting }) : t(items.length === 1 ? 'convo.bg1' : 'convo.bg', { n: items.length })}
-      {nested.length > 0 && t('convo.bgNested', { n: nested.length })}
+      {formatRunningWorkSummary(items, waiting, nested.length, t)}
     </span>
   )
   return (
@@ -3451,7 +3497,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
 const BG_CMD_SHUT = 6 // (lines of the command shown before "show all")
 const BG_WHAT_LONG = 80 // (characters of what it is for past which the title, two lines, may not hold it)
 // One way through the work going on, from whichever panel shows one of it.
-type WorkNav = { i: number; n: number; prev: () => void; next: () => void }
+type WorkNav = { i: number; n: number; mixed?: boolean; prev: () => void; next: () => void }
 
 function WorkStep({ nav }: { nav: WorkNav }) {
   return (
@@ -3660,7 +3706,7 @@ function BgPanel({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose, active])
   const title = r.what || r.cmd || t('convo.bgCmds1')
-  const kindLabel = nav ? t('convo.workOf', { what: t('convo.bgCmds1'), i: nav.i + 1, n: nav.n }) : t('convo.bgCmds1')
+  const kindLabel = formatWorkPanelKindLabel(t('convo.bgCmds1'), nav, t)
   const elapsed = !gone && r.ts ? since(r.ts) : ''
   const exitFailed = !!gone && (exitInfo?.status === 'failed' || (exitInfo?.code !== undefined && exitInfo.code !== 0))
   const exitBaseLabel = !gone
@@ -5263,7 +5309,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       {onSide && (
         // (A side question (/btw): the thread's own, beside the composer — a Claude Code's.)
         <button type="button" className="convo-runs-item convo-runs-side is-switch" onClick={onSide} aria-label={t('side.item')} title={t('side.note')}>
-          <MessageCircleQuestion size={13} aria-hidden="true" />
+          <MessageSquarePlus size={13} aria-hidden="true" />
           <span className="convo-runs-side-name">{t('side.item')}</span>
         </button>
       )}
@@ -5990,7 +6036,7 @@ function useIdleExpanded(): readonly string[] {
 const SIDE_TASKS_OPEN_KEY = 'corral.convo.tasksOpen'
 const TASKS_SHOWN = 6 // listed opened out, before "N more"
 
-export function ListOrderMenu() {
+export function ListOrderMenu({ disabled }: { disabled?: boolean } = {}) {
   const prefs = usePrefs()
   const active = prefs.sidebarGroup !== 'status' || prefs.sidebarSort !== 'recent' || prefs.pinFixedOrder || !prefs.sidebarNestChildren
   const tick = (on: boolean) => (on ? <Check size={15} /> : undefined)
@@ -6014,6 +6060,7 @@ export function ListOrderMenu() {
           aria-expanded={open}
           aria-label={t('convo.order.menu')}
           title={t('convo.order.menu')}
+          disabled={disabled}
           onClick={toggle}
         >
           <ArrowUpDown size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -6023,7 +6070,7 @@ export function ListOrderMenu() {
   )
 }
 
-export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty, openTaskIds }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
+export function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -6215,14 +6262,22 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
   const place = (r: ConvoListRow) => (first.includes(r.key) ? first.indexOf(r.key) : first.length)
-  const found = query.trim() ? rows.filter((r) => rowMatchesQuery(r, query, matchQuery)) : rows
+  const [searchExpanded, setSearchExpanded] = useState(false)
+  const [searchFocusTick, setSearchFocusTick] = useState(0)
+  const found = query.trim() ? rankSearchMatches(rows.filter((r) => rowMatchesQuery(r, query, matchQuery)), query) : rows
   const foundKeys = new Set(found.map((r) => r.key))
   // Global approval protection: blocked agents filtered out by search remain 1 click away.
   const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
-  const inOrder = placed ? [...found].sort((a, b) => place(a) - place(b)) : found
-  const groups = buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
-  const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch
-  const showOrder = rows.length > 1
+  const inOrder = query.trim() ? found : placed ? [...found].sort((a, b) => place(a) - place(b)) : found
+  const groups: AgentGroup[] = query.trim()
+    ? inOrder.length
+      ? [{ id: 'search', kind: 'other', collapsible: false, rows: inOrder.map(at), headerCount: inOrder.length }]
+      : []
+    : buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
+  const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch || searchExpanded
+  const showOrder = Math.max(rows.length, totalCount ?? 0) > 1
+  const orderDisabled = rows.length <= 1
+  const showSearchTrigger = !showBar && Math.max(rows.length, totalCount ?? 0) > 0
   // Up and Down from its search box go through the rows as they are shown, Return opens the one marked — the
   // focus kept in the box, to go on typing; some words typed, the first found is marked (UI notes of 11-23:
   // the list over a full-width conversation, "/" opened it, the keys then did nothing).
@@ -6286,13 +6341,39 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   }
   return (
     <>
-      {(showBar || showOrder || showNew || tools) && (
+      {(showBar || showOrder || showNew || showSearchTrigger || tools) && (
         <div className={'list-toolbar' + (showBar ? '' : ' is-compact')} ref={toolbarRef}>
-          {showBar && <ListSearch value={query} onChange={setQuery} focus={search} onLeft={onSearchLeft} hint={hint ? keySearch(wbList) : undefined} onNav={navKey} />}
+          {showBar && (
+            <ListSearch
+              value={query}
+              onChange={setQuery}
+              focus={(search ?? 0) + searchFocusTick}
+              onLeft={() => {
+                setSearchExpanded(false)
+                onSearchLeft?.()
+              }}
+              hint={hint ? keySearch(wbList) : undefined}
+              onNav={navKey}
+            />
+          )}
           {/* (One group, to go under the search together where a narrow list wraps them: the phone's.) */}
           <div className="list-toolbar-end">
             {tools}
-            {showOrder && <ListOrderMenu />}
+            {showSearchTrigger && (
+              <button
+                type="button"
+                className="icon-btn list-search-btn"
+                aria-label={t('convo.search')}
+                title={hint ? `${t('convo.search')} (${keySearch(wbList)})` : t('convo.search')}
+                onClick={() => {
+                  setSearchExpanded(true)
+                  setSearchFocusTick((n) => n + 1)
+                }}
+              >
+                <Search size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+            {showOrder && <ListOrderMenu disabled={orderDisabled} />}
             {showNew && (
               <button
                 type="button"
@@ -6540,6 +6621,20 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
+          const sinceTip = since
+            ? t(
+                bgSaid
+                  ? 'convo.list.timeTip.bg'
+                  : r.status === 'blocked'
+                    ? 'convo.list.timeTip.blocked'
+                    : r.status === 'working'
+                      ? 'convo.list.timeTip.working'
+                      : r.status === 'done'
+                        ? 'convo.list.timeTip.done'
+                        : 'convo.list.timeTip.idle',
+                { d: since },
+              )
+            : undefined
           const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
             since || bgWords || drafted || (!flat && mark) ? (
@@ -6548,11 +6643,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 {/* (The words in their own span: a single-line row's menu button
                     takes their place on hover or focus, and its mark stays.) */}
                 {(bgWords || since || drafted) && (
-                  <span className="convo-list-when-t">
+                  <span className="convo-list-when-t" title={!drafted ? sinceTip : undefined}>
                     {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
                     {bgWords && (since || drafted) && ' · '}
                     {drafted ? (
-                      <span className="convo-list-draft" title={since || undefined}>
+                      <span className="convo-list-draft" title={sinceTip || since || undefined}>
                         <PencilLine size={11} aria-hidden="true" />
                         {t('convo.list.draft')}
                       </span>
@@ -7742,14 +7837,13 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
   }
   const done = tasks.filter((x) => x.status === 'completed').length
   if (done === tasks.length) return null
-  const now = tasks.find((x) => x.status === 'in_progress')
-  const next = now ?? tasks.find((x) => x.status !== 'completed')
+  const summary = formatTasksSummary(tasks, open, t)
   return (
     <div className="convo-tasks" data-strip-expanded={open ? '1' : undefined}>
       <button type="button" className="convo-tasks-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="convo-tasks-sum">
-          {t('convo.tasks', { done, n: tasks.length })}
-          {!open && next && <> · {t(now ? 'convo.taskNow' : 'convo.taskNext', { s: next.subject })}</>}
+          {summary.head}
+          {summary.detail && <> · {summary.detail}</>}
         </span>
         <span className="convo-tasks-toggle">{t(open ? 'convo.tasksHide' : 'convo.tasksShow')}</span>
       </button>
@@ -8000,11 +8094,22 @@ function TroubleNote({ t: tr }: { t: ConvoTrouble }) {
 // across (what it came to, how long it took: the summary it wrote follows,
 // folded), or a turn a scheduled task set going, its prompt behind a tap.
 // A finished turn's way there, folded: what it did, in a line, to open it by.
-function FoldLine({ label, open, onToggle }: { label: string; open: boolean; onToggle: (open: boolean) => void }) {
+function FoldLine({ label, summary, open, onToggle }: { label: string; summary?: FoldStepSummary; open: boolean; onToggle: (open: boolean) => void }) {
+  const hasFailed = !!summary && summary.failedTotal > 0
   return (
-    <button type="button" className="convo-work-head convo-fold" data-aside="" aria-expanded={open} onClick={() => onToggle(!open)}>
+    <button type="button" className={'convo-work-head convo-fold' + (hasFailed ? ' is-failed' : '')} data-aside="" aria-expanded={open} onClick={() => onToggle(!open)}>
       <ChevronRight size={16} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
-      <span className="convo-work-text">{label}</span>
+      <span className="convo-work-text">
+        {summary && summary.parts.length > 0
+          ? summary.parts.map((p, idx) => (
+              <Fragment key={p.cat}>
+                {idx > 0 && t('convo.listSep')}
+                {p.text}
+                {p.failedText && <span className="convo-failed is-inline">{p.failedText}</span>}
+              </Fragment>
+            ))
+          : label}
+      </span>
     </button>
   )
 }
@@ -8439,7 +8544,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   }, [onBack, onClose, active, depth])
   const cliEyebrow = isCli ? t('sub.cliReadOnly', { cli: agentName(sub.cli) }) : ''
   const cliSince = isCli && sub.since ? since(new Date(sub.since).toISOString()) : ''
-  const kindLabel = nav ? t('convo.workOf', { what: isCli ? cliEyebrow : t('sub.kind'), i: nav.i + 1, n: nav.n }) : isCli ? cliEyebrow : t('sub.kind')
+  const kindLabel = formatWorkPanelKindLabel(isCli ? cliEyebrow : t('sub.kind'), nav, t)
   const stateLabel =
     going || report || isCli
       ? going
@@ -9363,10 +9468,12 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   const head = sum ? '' : thought ? t('convo.thinking') : it.live ? t('convo.workingNow') : t('convo.steps')
   // While a step is under way, the line says it (what it runs, for how long);
   // the counts come back once it is done.
-  const since = busy && partTime.has(busy) ? ms(partTime.get(busy)) : 0
+  const waitSince = useContext(WaitSince)
+  const rawSince = busy && partTime.has(busy) ? ms(partTime.get(busy)) : 0
   // (Under way while the agent is not at work: it waits for the person, to
   // be let run it or to be answered — not running, not for that long.)
   const asks = !!busy && !it.moving
+  const since = asks && waitSince && waitSince > 0 ? waitSince : rawSince
   // (At work between its steps — "Working", no step under way: the same
   // light over its word as over a step's, not a word that looks left behind. 11-14.)
   const between = !busy && !!it.live && !thought && !sum
@@ -9416,12 +9523,6 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
         <ToolRow tool={(it.steps[0] as ConvoPart).tool!} onCopy={onCopy} live={false} />
       </div>
     )
-  // (The fold mark after the words: the kind is what comes first.)
-  const chev = (
-    <span className="convo-chev-box" aria-hidden="true">
-      <ChevronRight size={14} className="convo-chev" />
-    </span>
-  )
   // (Nothing yet to open — the agent just begun, its step under way said on this line: a line, not a
   // button that opens on nothing. 11-13: "Working ›" opened on an empty run every time.)
   const shows = it.steps.some((x) => isNote(x) || (x !== busy && (!!x.tool || x.kind === 'thinking')))
@@ -9454,18 +9555,17 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   return (
     <div ref={setWorkEl} className="convo-work" data-work={it.key}>
       <button type="button" className={'convo-work-head' + ((busy && !asks) || between ? ' is-live' : '') + (!busy && failed > 0 ? ' is-failed' : '')} aria-expanded={open} onClick={() => onToggle(it.key, !open)} title={isTouchOnly ? undefined : t(open ? (mac ? 'convo.foldHint' : 'convo.foldHintPlain') : mac ? 'convo.openHint' : 'convo.openHintPlain')}>
+        <ChevronRight size={14} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
         <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
         {busy && asks ? (
           <span className="convo-work-text is-live is-asking">
             <span className="convo-asking-text">{waitText(busy.tool)}</span>
             {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
-            {chev}
           </span>
         ) : busy ? (
           <span className="convo-work-text is-live">
             <span ref={setShine} className="convo-shimmer">{busy.tool ? liveText(busy.tool) : t('convo.live.thinking')}</span>
             <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
-            {chev}
           </span>
         ) : (
           <span className={'convo-work-text' + (thought ? ' is-thought' : '')}>
@@ -9478,7 +9578,6 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
                 <span className="convo-failed is-inline">{failed === 1 ? t('convo.failedOne', { s: clip(object(failedOnes[0]).text, 32) }) : t('convo.failed', { n: failed })}</span>
               </>
             )}
-            {chev}
           </span>
         )}
       </button>

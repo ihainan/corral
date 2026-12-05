@@ -50,16 +50,16 @@ import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
-import { dedupeRowSubtitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
+import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
-import { isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+import { convoExitedAt, isExitedTurn, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
 import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError, viewRefusal } from '../terminal/sendView'
@@ -85,6 +85,7 @@ import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
 import { DictationBar } from '../speech/DictationBar'
 import { SpeechNoticeDialog } from '../speech/NoticeDialog'
+import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
@@ -1127,9 +1128,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const chooseFromList = (e: Entry, how?: PickHow) => {
     const pickReq = !how ? takePickInTabRequest() : { inTab: false, groupId: undefined }
+    const alreadyOpen = pickReq.inTab && flattenWorkspaceTabs(workspaceRef.current).some((x) => x.key === e.key)
     if (!how && pickReq.inTab) how = 'tab' // (picked in the switcher ⌘T or group "+" opened)
-    if (how) return choose(e, how, pickReq.groupId)
-    choose(e, undefined, pickReq.groupId)
+    if (how) choose(e, how, pickReq.groupId)
+    else choose(e, undefined, pickReq.groupId)
+    if (alreadyOpen) {
+      const name = sidebarRows.find((r) => r.key === e.key)?.title || e.row?.a.agent || e.s.host_name
+      toast(t('agentTabs.alreadyOpen', { name }))
+    }
   }
   // An alert tapped while a dialog was up here: held, said over the page, gone to when asked.
   const [held, setHeld] = useState(() => !!heldOpen())
@@ -1434,11 +1440,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         kept,
       })
       const hostShort = e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined
-      const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || overlay.cachedTitle || paneName(r.a, hostShort)
+      const named =
+        ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
+        overlay.cachedTitle ||
+        paneName(r.a, hostShort) ||
+        readPersistedAgentTitle(r.a.session) ||
+        ''
       title =
         e.s.persistence === 'tmux'
           ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
-          : labelOf(e, named || dirName(r.a.cwd) || r.a.agent, hostCount(entries), !!named).title
+          : labelOf(e, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
     } else if (e) {
       const kept = keptConvoState(e.s.id, e.pane)
       const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
@@ -1744,10 +1755,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (autoFixed) toast(t('agents.pinFixedAuto'))
     }
     return [
-      !stack
-        ? previewTabKey === e.key
-          ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
-          : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+      !stack && previewTabKey !== e.key
+        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
       { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane && e.s.persistence === 'herdr' ? '?pane=' + encodeURIComponent(e.pane) : '')) },
       {
@@ -1787,6 +1796,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       isHerdrLive && r.wsId
         ? {
             label: t('rename.item'),
+            hint: t('rename.menuHint'),
             icon: <TextCursorInput size={16} />,
             onSelect: () =>
               setFallbackRenaming({
@@ -2348,10 +2358,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         {phonePaletteBtn}
       </header>
     ) : (
-      <header className="term-bar">
-        <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('common.back')} title={t('common.back')}>
-          <ChevronLeft size={20} />
-        </button>
+      <header className="term-bar agents-phone-list-bar">
         <span className="agents-chat-title">{t('nav.agents')}</span>
         {phonePaletteBtn}
       </header>
@@ -2368,6 +2375,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <NewAgentDialog
           sessions={sessions}
           parent={typeof newAgent === 'object' && 'sessionId' in newAgent ? newAgent : undefined}
+          currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
@@ -2435,6 +2443,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           {phoneHeaderBar}
           {banners}
           <div className="term-body">{phoneBody}</div>
+          {screen === 'list' && <PhoneTabBar active="agents" />}
         </>
       ) : (
         <>
@@ -2651,7 +2660,9 @@ function buildAgentListRows(opts: {
     const sessionTitle =
       ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
       overlay.cachedTitle ||
-      pTitle
+      pTitle ||
+      readPersistedAgentTitle(r.a.session) ||
+      ''
     tmuxLabelInputs.push({
       key: e.key,
       sessionKey: tmuxSessionGroupKey(e.s),
@@ -2694,8 +2705,10 @@ function buildAgentListRows(opts: {
       const named =
         ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
         overlay.cachedTitle ||
-        paneName(r.a, hostShort)
-      const said = named || dirName(r.a.cwd) || r.a.agent
+        paneName(r.a, hostShort) ||
+        readPersistedAgentTitle(r.a.session) ||
+        ''
+      const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
       const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
       const rec = reconcileAgentStatus({
         herdrStatus: r.status,
@@ -2710,6 +2723,8 @@ function buildAgentListRows(opts: {
         convoStatus: overlay.convoStatus,
         convoWaitingFor: overlay.convoWaitingFor,
         convoWorkingSince: overlay.convoWorkingSince,
+        convoExited: overlay.exited,
+        convoExitedAt: overlay.exitedAt,
       })
       const rawSt = rec.sideStatus
       const bg = rec.bg
@@ -2848,7 +2863,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -3010,6 +3025,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (herdr && convo.bind.pane !== cur.pane) return undefined
     return convo.endedCmds
   }, [convo.status, convo.failing, convo.bind, convo.endedCmds, herdr, cur.pane])
+  const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
+  const convoEndedExited = useMemo(() => isExitedTurn(convo.entries), [convo.entries])
+  const convoEndedExitedAt = useMemo(() => convoExitedAt(convo.entries), [convo.entries])
   const reconciled = useMemo(() => {
     if (!herdr || !row) return null
     const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(row.a.status as AgentStatus) ? (row.a.status as AgentStatus) : 'unknown'
@@ -3026,9 +3044,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoStatus: convo.agentStatus,
       convoWaitingFor: convo.waitingFor,
       convoWorkingSince,
+      convoExited: convoEndedExited,
+      convoExitedAt: convoEndedExitedAt,
     })
-  }, [herdr, row, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince])
-  const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
+  }, [herdr, row, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt])
   // What the bar says of it: reconciled from herdr and the live conversation
   // for a herdr agent; a tmux one's from its process file / log.
   const agent = useMemo((): ConvoAgent | null => {
@@ -3039,13 +3058,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // log's not answered yet, where that file says nothing.)
       const asks = st === 'waiting' ? answerable(convo.waitingFor) : !!st && asking(convo.entries)
       const dialog = st === 'waiting' && !asks
-      const status = asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
+      const status = convoEndedExited ? 'idle' : asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
       const rawCmds = st && st !== 'waiting' ? convo.bgCmds : undefined
       const bgTasks = resolveAgentBgTasks({ herdrTasks: rowTasks(convo.bgAgents, convo.bgCmds), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: convo.bgCmds })
       const tasks = bgTasks.tasks
       const cmds = liveRowCmds(tasks, { rawCmds, endedCmds: liveConvoEndedCmds, turnOver: !!st && st !== 'waiting' && status !== 'working', blocked: status === 'blocked' })
-      const interrupted = status === 'idle' && convoEndedInterrupted
-      return { title: convoTitle || convo.bind.title, status, interrupted, dialog, cmds, tasks, bgTasks, program: convo.bind.agent }
+      const interrupted = status === 'idle' && !convoEndedExited && convoEndedInterrupted
+      return { title: convoTitle || convo.bind.title, status, interrupted, exited: convoEndedExited, since: convoEndedExitedAt ?? convoWorkingSince, dialog, cmds, tasks, bgTasks, program: convo.bind.agent }
     }
     if (!row || !reconciled) {
       const fallbackProg = convo.bind?.agent || starting?.kind
@@ -3079,11 +3098,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const namedTitle =
       ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) ||
       (convo.bind?.pane === row.a.pane_id && convoTitle) ||
-      paneName(row.a, hostShort)
+      paneName(row.a, hostShort) ||
+      readPersistedAgentTitle(row.a.session) ||
+      ''
     const title =
       row.s.persistence === 'tmux'
         ? tmuxRowTitle({ sessionTitle: namedTitle, cwd: row.a.cwd, agent: row.a.agent })
-        : namedTitle || dirName(row.a.cwd) || agentMark(row.a.agent)?.name || row.a.agent
+        : namedTitle || fallbackAgentTitle(row.a.cwd, row.a.agent) || row.a.agent
     const where =
       row.s.persistence === 'tmux'
         ? tmuxSingleSubtitle({
@@ -3108,8 +3129,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where, cwd: row.a.cwd, title, status: viewStatus, interrupted, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted])
+    return { where, cwd: row.a.cwd, title, status: viewStatus, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     onHead?.(
@@ -5471,6 +5492,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (e.s.persistence !== 'herdr' || !r || r.lost || !r.wsId) return null
     return {
       label: t('rename.item'),
+      hint: t('rename.menuHint'),
       icon: <TextCursorInput size={16} />,
       onSelect: () => setRenaming({ sessionId: e.s.id, ws: { id: r.wsId, label: r.ws }, tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined, pane: { id: r.a.pane_id, label: r.a.label ?? '' } }),
     }
@@ -5636,11 +5658,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (Claude Code's own commands on it are not there: they are of the one
   // shown, its process known.)
   rowMenu.current = (e) => [
-    onPinTab && previewTabKey === e.key
-      ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => onPinTab(e.key) }
-      : onOpenTab && e.key !== cur.key
-        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
-        : null,
+    onOpenTab && e.key !== cur.key && previewTabKey !== e.key
+      ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+      : null,
     { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) },
     splitRowItem(e),
     pinItem(e.key),
@@ -5740,9 +5760,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     ((f) => f && { ...f, separator: false })(forkItem(cur)),
     newSubagentItem(cur),
     renameItem(cur),
-    copySessionItem(cur),
-    linkItem(cur),
-    unlinkItem(cur),
     ((on, sum) => ({
       label: t('convo.translate.menu'),
       icon: <Languages size={16} />,
@@ -5752,12 +5769,25 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         { label: t('convo.translate.summaryLong'), text: t('convo.translate.summaryShort'), on: on && sum, onSelect: () => (!on || !sum) && setTranslate('summarize') },
       ],
     }))(!!translateCfg?.enabled, translateCfg?.mode === 'summarize'),
-    boot.forwarding ? { label: t('ports.title'), icon: <Globe size={16} />, separator: true, onSelect: () => setPortsOpen(true) } : null,
-    boot.code ? { label: t('code.open'), icon: <Code2 size={16} />, separator: !boot.forwarding, onSelect: () => code.open(cur.s.host_id, cur.s.host_name) } : null,
-    boot.code && code.running[cur.s.host_id] ? { label: t('code.stop'), icon: <CircleStop size={16} />, onSelect: () => code.stop(cur.s.host_id) } : null,
-    { label: t('share.title'), icon: <Eye size={16} />, separator: !boot.forwarding && !boot.code, onSelect: () => setShareOpen(true) },
     ...opsOf.map((o, i): MenuItem | null =>
-      bound ? { label: t(codex && o === 'clear' ? 'ops.clear.itemCodex' : `ops.${o}.item`), icon: OP_ICONS[o], separator: i === 0, group: i === 0 ? t('menu.group.convo') : undefined, disabled: !canOps, title: canOps ? undefined : t('ops.onlyIdle'), hint: canOps || i < opsOf.length - 1 ? undefined : t(opsOf.length > 1 ? 'ops.onlyIdleGroup' : 'ops.onlyIdle'), onSelect: () => convo.bind && setOp({ op: o, bind: convo.bind, key: bindKey }) } : null,
+      bound
+        ? {
+            label: t(codex && o === 'clear' ? 'ops.clear.itemCodex' : `ops.${o}.item`),
+            icon: OP_ICONS[o],
+            separator: i === 0,
+            group: i === 0 ? t('menu.group.convo') : undefined,
+            disabled: !canOps,
+            title: canOps ? undefined : t('ops.onlyIdle'),
+            hint: !canOps
+              ? i < opsOf.length - 1
+                ? undefined
+                : t(opsOf.length > 1 ? 'ops.onlyIdleGroup' : 'ops.onlyIdle')
+              : o === 'rename'
+                ? t('ops.rename.hint')
+                : undefined,
+            onSelect: () => convo.bind && setOp({ op: o, bind: convo.bind, key: bindKey }),
+          }
+        : null,
     ),
     // (A Codex's commands that only show something in its terminal: run, then its terminal shown here.)
     // (Codex's commands that only show something in its terminal: one row, each its command — they were four.)
@@ -5791,6 +5821,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         }
       : null,
     canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: workingChildEntries.length < 2, onSelect: () => setClosing(cur) } : null,
+  ]
+  // Infrequent conversation / host actions grouped into the "More" submenu so the root ⋮ menu stays compact.
+  const moreSub = (): (MenuItem | null)[] => [
+    copySessionItem(cur),
+    linkItem(cur),
+    unlinkItem(cur),
+    boot.forwarding ? { label: t('ports.title'), icon: <Globe size={16} />, separator: true, onSelect: () => setPortsOpen(true) } : null,
+    boot.code ? { label: t('code.open'), icon: <Code2 size={16} />, separator: !boot.forwarding, onSelect: () => code.open(cur.s.host_id, cur.s.host_name) } : null,
+    boot.code && code.running[cur.s.host_id] ? { label: t('code.stop'), icon: <CircleStop size={16} />, onSelect: () => code.stop(cur.s.host_id) } : null,
+    { label: t('share.title'), icon: <Eye size={16} />, separator: !boot.forwarding && !boot.code, onSelect: () => setShareOpen(true) },
   ]
   const curSubagentParent = subagentParentOf(cur)
   const lineageBar: ConvoLineageBar | undefined =
@@ -6052,6 +6092,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       effort={{ now: effortNow?.bind === bindKey ? effortNow.effort : undefined, busy: effortBusy, can: canEffort, onPick: pickEffort }}
       lead={lead}
       more={more}
+      moreSub={moreSub}
       query={query}
       onQuery={onQuery}
       answered={answered}
@@ -6374,6 +6415,7 @@ function PhoneList({
       <AgentList
         rows={shown}
         menus
+        totalCount={rows.length}
         query={query}
         onQuery={onQuery}
         compact

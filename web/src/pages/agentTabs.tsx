@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeftRight, ArrowUpDown, ChevronDown, Columns2, ExternalLink, Link2, Pin, Plus, Rows2, X } from 'lucide-react'
+import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, ListPlus, Rows2, X } from 'lucide-react'
 import { t, type I18nKey } from '../i18n'
 import { local, session } from '../storage'
 import { AgentIcon } from '../terminal/agentIcons'
@@ -297,7 +297,7 @@ export function AgentTabBar(p: {
             },
           ]
     return [
-      ...(v.tab.preview ? [{ label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => p.onPin(v.tab) }] : []),
+      ...(v.tab.preview ? [{ label: t('agentTabs.pin'), icon: <BookmarkCheck size={16} />, onSelect: () => p.onPin(v.tab) }] : []),
       ...splitItems,
       { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: !!v.tab.preview || splitItems.length > 0, onSelect: () => openInNewTab(url) },
       { label: t('tabs.menu.copyLink'), icon: <Link2 size={16} />, onSelect: () => void copyText(url).then((ok) => toast(ok ? t('tabs.menu.copied') : url)) },
@@ -322,7 +322,7 @@ export function AgentTabBar(p: {
           const front = v.tab.id === p.front
           const label = statusWord(v.mark, v.status)
           const markCls = !v.ended && v.mark ? MARK_CLASS[v.mark] : ''
-          const tip = [v.title, v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : label].filter(Boolean).join(' · ')
+          const tip = [v.title, v.tab.preview ? t('agentTabs.previewTip') : '', v.ended ? t('agentTabs.ended') : label].filter(Boolean).join(' · ')
           const isHeld = drag?.id === v.tab.id
           return (
             <Fragment key={v.tab.id}>
@@ -395,7 +395,7 @@ export function AgentTabBar(p: {
         </button>
       )}
       <button type="button" className="icon-btn term-tab-new" onClick={p.onNew} aria-label={t('agentTabs.new')} title={p.newKey ? `${t('agentTabs.new')} (${p.newKey})` : t('agentTabs.new')}>
-        <Plus size={17} />
+        <ListPlus size={17} />
       </button>
       {p.endExtra}
       {menu && menuView && (

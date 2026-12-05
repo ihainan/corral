@@ -58,20 +58,23 @@ export const ConvoRail = memo(function ConvoRail({ turns, at, onGo }: { turns: R
   return (
     // (Hidden from readers of the screen: the keys and the turns panel are
     // theirs, and a hundred unnamed stops in the tab order would not be.)
-    <nav className="convo-rail" aria-hidden="true" onPointerLeave={() => setOver(null)}>
+    <nav className="convo-rail" aria-hidden="true" title={t('convoRail.label')} onPointerLeave={() => setOver(null)}>
       {lines.map((l, i) => (
         <button
           key={i}
           type="button"
           tabIndex={-1}
           className={'convo-rail-tick' + (nowAt >= l.from && nowAt < l.to ? ' is-at' : '')}
+          title={t('convoRail.turnN', { i: l.from + 1, n: turns.length })}
           onPointerEnter={(e) => setOver({ i, top: e.currentTarget.offsetTop + e.currentTarget.offsetHeight / 2 })}
           onClick={() => turns[l.from] && onGo(turns[l.from].key)}
         />
       ))}
-      {first && (
+      {first && shown && (
         <div className="convo-rail-tip" style={{ top: over.top }}>
-          {said(first.ts) && <span className="convo-rail-when">{said(first.ts)}</span>}
+          <span className="convo-rail-when">
+            {[t('convoRail.turnN', { i: shown.from + 1, n: turns.length }), said(first.ts)].filter(Boolean).join(' · ')}
+          </span>
           <span className="convo-rail-text">{first.text || t('convoRail.noText')}</span>
           {shown.to - shown.from > 1 && <span className="convo-rail-when">{t('convoRail.more', { n: shown.to - shown.from - 1 })}</span>}
         </div>

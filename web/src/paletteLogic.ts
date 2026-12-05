@@ -197,6 +197,8 @@ export function resolveInitialAgentSession(opts: {
   herdrs: readonly { id: string; host_id: number }[]
   parentSessionId?: string
   initialHostId?: number
+  currentSessionId?: string
+  lastUsedSessionId?: string
 }): { sid: string; hostMissing: boolean } {
   if (opts.parentSessionId) {
     return { sid: opts.parentSessionId, hostMissing: false }
@@ -205,6 +207,14 @@ export function resolveInitialAgentSession(opts: {
     const hit = opts.herdrs.find((s) => s.host_id === opts.initialHostId)
     if (hit) return { sid: hit.id, hostMissing: false }
     return { sid: '', hostMissing: true }
+  }
+  if (opts.currentSessionId) {
+    const cur = opts.herdrs.find((s) => s.id === opts.currentSessionId)
+    if (cur) return { sid: cur.id, hostMissing: false }
+  }
+  if (opts.lastUsedSessionId) {
+    const last = opts.herdrs.find((s) => s.id === opts.lastUsedSessionId)
+    if (last) return { sid: last.id, hostMissing: false }
   }
   return { sid: opts.herdrs[0]?.id ?? '', hostMissing: false }
 }

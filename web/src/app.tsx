@@ -476,6 +476,42 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   )
 }
 
+// Reusable mobile bottom tabbar so peer top-level pages that render outside
+// <Shell> (such as the phone Agents list) keep the exact same bottom navigation.
+export function PhoneTabBar({ active }: { active: NavKey }) {
+  const waiting = useWaitingCount(false)
+  const items: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
+    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
+    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
+    { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
+  ]
+  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
+  return (
+    <nav className="tabbar agents-phone-tabbar" aria-label={t('nav.main')}>
+      {items.map((i) => {
+        const label =
+          i.key === 'agents' && waiting.n
+            ? `${i.label}，${t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n: waiting.n })}`
+            : undefined
+        return (
+          <AppLink key={i.key} className="tab" href={i.href} aria-current={i.key === tabActive ? 'page' : undefined} aria-label={label}>
+            <span className="tab-icon">
+              {i.icon}
+              {i.key === 'agents' && waiting.n ? (
+                <span className={'tab-badge' + (waiting.stale ? ' is-stale' : '')} title={waiting.stale ? t('nav.waitingStale') : undefined} aria-hidden="true">
+                  {waiting.n > 99 ? '99+' : waiting.n}
+                </span>
+              ) : null}
+            </span>
+            <span>{i.label}</span>
+          </AppLink>
+        )
+      })}
+    </nav>
+  )
+}
+
 // On phones the recordings and admin pages are reached from Settings (no
 // sidebar there): a way back to it, to where it was scrolled (ux1101 PG-07).
 const SETTINGS_Y = 'corral.settingsY'

@@ -5,7 +5,7 @@ import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, wa
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
 import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
-import { isDefaultShellTitle, tmuxCwdName } from './tmuxRow'
+import { fallbackAgentTitle, herdrRowTitle, isDefaultShellTitle, tmuxRowTitle } from './tmuxRow'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -353,15 +353,114 @@ export function countedAgents(opts?: CountAgentsOpts): { waiting: AgentRow[]; wo
   return lastList ? selectCountedAgents(lastList, opts) : { waiting: [], working: [] }
 }
 
-// What an agent is called where it is listed alone (the palette, the status
-// bar's list): a Codex's or Antigravity's thread, the conversation's title,
-// the pane's, its folder, its program.
-export const rowTitle = (r: AgentRow) => {
+// Persisted read conversation titles keyed by conversation session ID so once
+// an agent's real title is read, sidebar / tabs / status bar / alerts keep it
+// across reloads without jumping back to a fallback name.
+const PERSISTED_TITLES_KEY = 'corral.agentReadTitles.v1'
+const PERSISTED_TITLES_MAX = 200
+let persistedTitlesCache: Map<string, string> | null = null
+
+function loadPersistedTitles(): Map<string, string> {
+  if (persistedTitlesCache) return persistedTitlesCache
+  const map = new Map<string, string>()
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PERSISTED_TITLES_KEY) : null
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        for (const pair of parsed) {
+          if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string' && pair[0] && pair[1]) {
+            map.set(pair[0], pair[1])
+          }
+        }
+      }
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  persistedTitlesCache = map
+  return map
+}
+
+export function persistAgentTitle(sessionId: string | undefined, title: string | undefined): void {
+  const sid = (sessionId ?? '').trim()
+  const t = (title ?? '').trim()
+  if (!sid || !t || sid === '00000000-0000-0000-0000-000000000000') return
+  const map = loadPersistedTitles()
+  if (map.get(sid) === t) return
+  map.delete(sid)
+  map.set(sid, t)
+  while (map.size > PERSISTED_TITLES_MAX) {
+    const first = map.keys().next().value
+    if (first === undefined) break
+    map.delete(first)
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PERSISTED_TITLES_KEY, JSON.stringify([...map.entries()]))
+    }
+  } catch {
+    /* quota exceeded or private mode */
+  }
+}
+
+export function readPersistedAgentTitle(sessionId: string | undefined): string | undefined {
+  const sid = (sessionId ?? '').trim()
+  if (!sid || sid === '00000000-0000-0000-0000-000000000000') return undefined
+  return loadPersistedTitles().get(sid)
+}
+
+// Single shared agent naming function used across sidebar, tabs, status bar
+// popup, command palette, peer senders, and in-page alerts so the same agent
+// never appears under different names in different places.
+export function unifiedAgentTitle(
+  r: AgentRow,
+  opts?: { cachedTitle?: string; sameWsParent?: boolean },
+): string {
   const hostShort = r.s.meta?.t === 'tmux' ? r.s.meta.host_short : undefined
-  const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || titleRead(r) || paneName(r.a, hostShort)
-  if (named) return named
-  if (r.s.persistence === 'tmux') return tmuxCwdName(r.a.cwd) || r.a.agent
-  return r.a.cwd.split('/').filter(Boolean).pop() || r.a.agent
+  const named =
+    ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
+    opts?.cachedTitle ||
+    titleRead(r) ||
+    paneName(r.a, hostShort) ||
+    readPersistedAgentTitle(r.a.session) ||
+    ''
+  if (r.s.persistence === 'tmux') {
+    return tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
+  }
+  const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
+  return herdrRowTitle({
+    ws: r.ws,
+    label: r.a.label,
+    agentName: r.a.name,
+    agent: r.a.agent,
+    said,
+    named: !!named,
+    sameWsParent: opts?.sameWsParent,
+  })
+}
+
+// What an agent is called where it is listed alone (the palette, the status
+// bar's list, in-page alerts): delegates to unifiedAgentTitle so it matches
+// the sidebar and tabs.
+export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
+
+// Resolve the unified display title for an /agents?s=...&pane=... alert URL
+// when the corresponding agent is in the latest session snapshot.
+export function resolveAlertAgentTitle(url?: string): string | undefined {
+  if (!url || !lastList) return undefined
+  try {
+    const u = new URL(url, 'https://corral.local')
+    if (u.pathname !== '/agents') return undefined
+    const sid = u.searchParams.get('s')
+    const pane = u.searchParams.get('pane')
+    if (!sid) return undefined
+    const { rows } = listAgents(lastList)
+    const hit = rows.find((r) => r.s.id === sid && (!pane || r.a.pane_id === pane))
+    return hit ? rowTitle(hit) : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // Agents at work across the sessions, each once (the status bar's count).

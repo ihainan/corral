@@ -809,6 +809,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   }
 
   const quotaText = formatSpeechQuotaSummary(config.used_today_seconds, config.daily_quota_seconds)
+  const insecureContext = typeof window !== 'undefined' && !window.isSecureContext
 
   return (
     <>
@@ -822,6 +823,15 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
           )}
         </div>
         <div className="settings-group">
+          {insecureContext && (
+            <div className="sm-aux-note is-warn" role="note" data-speech-https-note="">
+              <Info size={14} aria-hidden="true" />
+              <div className="sm-aux-note-body">
+                <div className="sm-aux-note-title">{t('settings.speech.httpsRequiredTitle')}</div>
+                <p className="sm-aux-note-desc">{t('settings.speech.httpsRequiredHint')}</p>
+              </div>
+            </div>
+          )}
           {ui.showSourceSelector && (
             <Setting
               label={t('settings.speech.source')}

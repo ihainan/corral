@@ -3,6 +3,7 @@ import { Bell, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, X } from 'luci
 import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
+import { resolveAlertAgentTitle } from '../terminal/agents'
 import { onPushAlertDismiss, onPushInPageAlert } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
@@ -241,7 +242,9 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     }
     const id = ++seqRef.current
     clearLeaving()
-    setItems((xs) => pushAlertQueue(xs, { id, ...decision.item! }))
+    const unifiedTask = resolveAlertAgentTitle(decision.item.url)
+    const nextItem = unifiedTask ? { ...decision.item, task: unifiedTask } : decision.item
+    setItems((xs) => pushAlertQueue(xs, { id, ...nextItem }))
     return decision.ack
   }, [userId, clearLeaving, dismissByTag])
 
