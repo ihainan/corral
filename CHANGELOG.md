@@ -42,6 +42,9 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 #### Notifications
 - Added rich in-page alert cards for focused browsers alongside OS Web Push notifications and webhooks, with unified notification preferences and a Bark webhook preset.
 - Added per-user rate-limit end-of-window summary notifications for waiting and failed agents so overflowing alerts are summarized rather than lost.
+- Added notification channel templates for DingTalk, WeCom, and Feishu group bots (with optional signing secrets), Telegram bots, ntfy, Slack, Discord, and Bark, alongside the generic JSON webhook. Channel URLs, tokens, ntfy topics, and signing secrets are stored encrypted with the master key and are never shown again after saving. Every request URL is still checked against `CORRAL_WEBHOOK_PREFIXES`; official provider hosts are not exempt.
+- Added a **Title only** privacy option that replaces notification text with a fixed status line (no prompts, commands, questions, or paths) for browser push and every webhook channel.
+- Added a delivery log under **Settings → Notifications** showing the last 50 push attempts per user (sent, suppressed with the reason, or failed with the HTTP status), plus a **Send test notification** button.
 
 #### Administration and authentication
 - Added OpenID Connect (OIDC) single sign-on (`CORRAL_OIDC_*`, `CORRAL_LOCAL_LOGIN`) with PKCE (`S256`), manual account linking, group-based access and administrator roles, back-channel logout, and optional provider end-session redirect.
@@ -68,6 +71,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Moved thinking-translation settings into their own subpage under **Settings → Chat**, matching voice input; the entry row shows whether translation is off or which display mode is in use.
 - Server error messages are now in English; the web interface shows localized text by error code.
 - Corral refuses to start on a database whose schema is newer than the running version, instead of writing to it after a downgrade.
+- Webhook URLs saved by earlier versions are migrated to encrypted storage on first start and removed from the plaintext settings record. Notifications for `tmux` panes now use the agent's own title or the pane's project directory instead of the window name.
 
 #### Notifications
 - Unified waiting, error, completion, and subagent alert wording and bilingual titles across Web Push, webhooks, and in-page alert cards, capping Web Push plaintext payloads at 3,000 bytes so encrypted payloads stay within the 4,096-byte push service limit.
