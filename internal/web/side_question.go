@@ -344,7 +344,7 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 			TmuxServerPID: boundSrv,
 		}
 		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
-		if sess.CurrentPersistence() == "tmux" && tmuxTarget != "" {
+		if sess.CurrentPersistence() == "tmux" {
 			cmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
 		}
 		fastTry := attempt == 0 && fastPlan.mode == herdrFastPIDs

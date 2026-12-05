@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
@@ -392,5 +394,246 @@ func main() {
 	lines := strings.Fields(string(loggedBytes))
 	if len(lines) != 1 || lines[0] != "Up" {
 		t.Fatalf("expected only 1st key 'Up' before pane moved, got %v", lines)
+	}
+}
+
+// TestPaneSenderApprovalCardParityAndRenameRealTmux verifies on a real isolated
+// tmux server (corrald path):
+//  1. Raw capture-pane bytes and steady/panel digests match byte-for-byte between
+//     tmux CLI (what SSH card screen read returns) and TmuxExecutor.CapturePane
+//     (what corrald PaneSender compares), including all trailing blank rows.
+//  2. Approval menu reply (reply:<digest>:<hexTarget> with Enter) succeeds on a
+//     static inactive pane without mutating active pane focus.
+//  3. After external `tmux rename-session -t '=dev:' dev-renamed`, text paste
+//     send, locate (with and without pane), screen capture, and approval reply
+//     all succeed using immutable SessionID + ServerPID even when passed the
+//     stale Session/TmuxName "dev".
+func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	socketName, tmpDir, tmuxBin := startIsolatedTmuxForAgentTest(t)
+	home := t.TempDir()
+	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+		_ = os.Chmod(d, 0o700)
+	}
+	localTmux := filepath.Join(binDir, "tmux")
+	if rawBin, err := os.ReadFile(tmuxBin); err != nil {
+		t.Fatalf("read tmux binary: %v", err)
+	} else if err := os.WriteFile(localTmux, rawBin, 0o755); err != nil {
+		t.Fatalf("write local tmux copy: %v", err)
+	}
+	uid := uint32(os.Geteuid())
+	const sidA = "11111111-1111-4111-8111-111111111111"
+	const sidC = "22222222-2222-4222-8222-222222222222"
+
+	promptCmd := `printf '[Claude-API] status=waiting\n────────────────────────────────────────\nBash command\n  Approve DB migration\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n'; exec cat`
+	idleCmd := `printf '[Claude-Web] status=idle\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n'; IFS= read -r line; printf '\033[2J\033[HECHO:%s\n' "$line"; exec sleep 60`
+
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "dev", "-n", "backend", "-x", "80", "-y", "24", "sh", "-c", promptCmd)
+	paneA := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "list-panes", "-t", "dev:backend", "-F", "#{pane_id}")
+	paneB := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-t", "dev:backend", "-h", "-P", "-F", "#{pane_id}", "sleep 60")
+	paneC := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-window", "-t", "dev", "-n", "frontend", "-P", "-F", "#{pane_id}", "sh", "-c", idleCmd)
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "select-window", "-t", "dev:backend")
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "select-pane", "-t", paneB)
+
+	metaA := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneA, "#{pid} #{session_id} #{pane_id} #{pane_tty}"))
+	metaC := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneC, "#{pid} #{session_id} #{pane_id} #{pane_tty}"))
+	if len(metaA) < 4 || len(metaC) < 4 {
+		t.Fatalf("unexpected pane metadata: A=%v C=%v", metaA, metaC)
+	}
+	srvPID, sessID, ttyA, ttyC := metaA[0], metaA[1], metaA[3], metaC[3]
+
+	pidA, startA := waitForPaneClaudeProc(t, ttyA, home, sidA)
+	pidC, startC := waitForPaneClaudeProc(t, ttyC, home, sidC)
+	writeSess := func(pid, start int64, sid, status, wf string) {
+		t.Helper()
+		p := filepath.Join(home, ".claude", "sessions", strconv.FormatInt(pid, 10)+".json")
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"procStart":%d,"status":%q,"waitingFor":%q}`, pid, sid, start, status, wf)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSess(pidA, startA, sidA, "waiting", "permission prompt")
+	writeSess(pidC, startC, sidC, "idle", "")
+
+	tmuxExec := NewTmuxExecutorWithPath(home, localTmux, uid)
+	tmuxExec.SetSocketForTest(socketName, tmpDir)
+	val := NewPathValidator(home, uid, "/proc")
+	loc, err := NewLocator(LocatorOptions{ProcRoot: "/proc", Home: home, UID: &uid, Tmux: tmuxExec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader("/proc"), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	rawCLICapture := func(pane string, ansi bool) []byte {
+		t.Helper()
+		args := []string{"-L", socketName, "-u", "capture-pane", "-p"}
+		if ansi {
+			args = append(args, "-e")
+		}
+		args = append(args, "-t", pane)
+		cmd := exec.Command(tmuxBin, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, e := range os.Environ() {
+			if strings.HasPrefix(e, "TMUX=") || strings.HasPrefix(e, "TMUX_PANE=") || strings.HasPrefix(e, "TMUX_TMPDIR=") {
+				continue
+			}
+			env = append(env, e)
+		}
+		cmd.Env = append(env, "TMUX_TMPDIR="+tmpDir)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("raw capture-pane %s failed: %v", pane, err)
+		}
+		return out
+	}
+
+	// Wait until static screens render.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bA, errA := tmuxExec.CapturePane(context.Background(), paneA, false)
+		bC, errC := tmuxExec.CapturePane(context.Background(), paneC, false)
+		if errA == nil && strings.Contains(string(bA), "❯ 1. Yes") && errC == nil && strings.Contains(string(bC), "❯") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 1. Byte-for-byte parity between CLI capture (card read) and corrald TmuxExecutor.CapturePane.
+	cliPlain := rawCLICapture(paneA, false)
+	corraldPlain, err := tmuxExec.CapturePane(context.Background(), paneA, false)
+	if err != nil {
+		t.Fatalf("CapturePane(plain) failed: %v", err)
+	}
+	if !bytes.Equal(cliPlain, corraldPlain) {
+		t.Fatalf("CLI capture != corrald CapturePane (plain): cli=%d corrald=%d", len(cliPlain), len(corraldPlain))
+	}
+	if trailing := len(corraldPlain) - len(bytes.TrimRight(corraldPlain, "\n")); trailing < 5 {
+		t.Fatalf("expected trailing blank rows in 24-row tmux capture, got %d", trailing)
+	}
+	cliANSI := rawCLICapture(paneA, true)
+	corraldANSI, err := tmuxExec.CapturePane(context.Background(), paneA, true)
+	if err != nil {
+		t.Fatalf("CapturePane(ansi) failed: %v", err)
+	}
+	if !bytes.Equal(cliANSI, corraldANSI) {
+		t.Fatalf("CLI capture != corrald CapturePane (ansi): cli=%d corrald=%d", len(cliANSI), len(corraldANSI))
+	}
+	if steadyDigest(cliPlain) != steadyDigest(corraldPlain) || panelDigest(cliANSI) != panelDigest(corraldANSI) {
+		t.Fatal("steady/panel digests diverged between CLI capture and corrald CapturePane")
+	}
+
+	// 2. Approval menu reply (reply:<digest>:<hexTarget> + Enter) on inactive paneA via corrald.
+	cardDigest := steadyDigest(cliPlain)
+	wantTarget, err := convo.ResolveMenuEnterTarget("claude", string(cliPlain), []string{"enter"}, "")
+	if err != nil || !strings.Contains(wantTarget, "Yes") {
+		t.Fatalf("ResolveMenuEnterTarget = (%q, %v), want Yes", wantTarget, err)
+	}
+	replyGate := "reply:" + cardDigest + ":" + hex.EncodeToString([]byte(wantTarget))
+	res := ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   "dev",
+		SessionID: sessID,
+		ServerPID: srvPID,
+		Pane:      paneA,
+		PID:       pidA,
+		Start:     startA,
+		SID:       sidA,
+		LenSpec:   "keys",
+		Keys:      []string{"Enter"},
+		Gate:      replyGate,
+	})
+	if res.Exit != 0 {
+		t.Fatalf("corrald approval reply on inactive paneA failed: exit=%d", res.Exit)
+	}
+	if activeNow := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != paneB {
+		t.Fatalf("active pane mutated after corrald approval reply: got %s, want %s", activeNow, paneB)
+	}
+
+	// 3. External `tmux rename-session -t '=dev:' dev-renamed`:
+	//    Locate (with and without pane), text send to inactive paneC, and approval
+	//    reply to inactive paneA MUST all succeed with stale Session/TmuxName="dev".
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "rename-session", "-t", "=dev:", "dev-renamed")
+
+	locWithPane := string(loc.Locate(context.Background(), proto.AgentLocateParams{
+		Mode:          "tmux",
+		TmuxName:      "dev", // stale session name
+		TmuxPane:      paneC,
+		TmuxSessionID: sessID,
+		TmuxServerPID: srvPID,
+	}))
+	if !strings.Contains(locWithPane, "panetty="+ttyC+"\x00") || !strings.Contains(locWithPane, "panetitle=") {
+		t.Fatalf("corrald locate(paneC) after rename missing panetty/panetitle: %q", locWithPane)
+	}
+	locNoPane := string(loc.Locate(context.Background(), proto.AgentLocateParams{
+		Mode:          "tmux",
+		TmuxName:      "dev", // stale session name
+		TmuxSessionID: sessID,
+		TmuxServerPID: srvPID,
+	}))
+	if !strings.Contains(locNoPane, "tmux="+paneB+" "+srvPID+" ") {
+		t.Fatalf("corrald locate(no pane) after rename missing tmux active pane: %q", locNoPane)
+	}
+
+	// Send text to inactive paneC after external rename (full paste-buffer + Enter).
+	msgText := "e2e-hello-two"
+	res = ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   "dev", // stale session name
+		SessionID: sessID,
+		ServerPID: srvPID,
+		Pane:      paneC,
+		PID:       pidC,
+		Start:     startC,
+		SID:       sidC,
+		LenSpec:   strconv.Itoa(len(msgText)),
+		Text:      []byte(msgText),
+		Gate:      "free",
+	})
+	if res.Exit != 0 {
+		t.Fatalf("corrald text send to inactive paneC after rename failed: exit=%d", res.Exit)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	var afterSend []byte
+	for time.Now().Before(deadline) {
+		afterSend, err = tmuxExec.CapturePane(context.Background(), paneC, false)
+		if err == nil && strings.Contains(string(afterSend), "ECHO:"+msgText) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil || !strings.Contains(string(afterSend), "ECHO:"+msgText) {
+		t.Fatalf("expected ECHO:%s in paneC after corrald send, err=%v screen=%q", msgText, err, string(afterSend))
+	}
+
+	// Approval reply on inactive paneA after external rename.
+	afterPlain := rawCLICapture(paneA, false)
+	replyGateAfter := "reply:" + steadyDigest(afterPlain) + ":" + hex.EncodeToString([]byte(wantTarget))
+	res = ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   "dev", // stale session name
+		SessionID: sessID,
+		ServerPID: srvPID,
+		Pane:      paneA,
+		PID:       pidA,
+		Start:     startA,
+		SID:       sidA,
+		LenSpec:   "keys",
+		Keys:      []string{"Enter"},
+		Gate:      replyGateAfter,
+	})
+	if res.Exit != 0 {
+		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d", res.Exit)
 	}
 }

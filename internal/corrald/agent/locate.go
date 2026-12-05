@@ -179,6 +179,11 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 				out.WriteString("panetty=")
 				out.WriteString(trimTmuxOutput(raw, 200))
 				out.WriteByte(0)
+				if rawTitle, terr := l.tmux.QueryPaneTitle(ctx, tmuxPane); terr == nil {
+					out.WriteString("panetitle=")
+					out.WriteString(trimTmuxOutput(rawTitle, 400))
+					out.WriteByte(0)
+				}
 			} else {
 				out.WriteString("panemissing=1")
 				out.WriteByte(0)

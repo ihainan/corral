@@ -2390,7 +2390,14 @@ func (s *Server) refreshCodexClaims(sess *term.Session) {
 		defer cancel()
 		tScan := time.Now()
 		tmuxName := sess.CurrentTmuxSession()
-		out, _, looked, shared, err := s.runConvoScan(ctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName}, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), time.Time{})
+		boundID := sess.CurrentTmuxSessionID()
+		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		locParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv}
+		locCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
+		if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
+			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, "")
+		}
+		out, _, looked, shared, err := s.runConvoScan(ctx, sess, locParams, locCmd, time.Time{})
 		if err != nil {
 			s.perfLocate(locateOp("locate.full", shared), tScan, err, 0, sess.HostID)
 			return
@@ -4114,13 +4121,18 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		var shared bool
 		tmuxName := sess.CurrentTmuxSession()
 		tmuxPaneArg := ""
+		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
 		if sess.CurrentPersistence() == "tmux" && pane != "" {
 			tmuxPaneArg = pane
 		}
-		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxPaneArg}
+		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxPaneArg, TmuxSessionID: boundID, TmuxServerPID: boundSrv}
 		params := fullParams
-		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
+		fullCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
+		if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
+			fullCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, "")
+		}
+		cmd := fullCmd
 		useTmuxShared := sess.CurrentPersistence() == "tmux" && tmuxPaneArg != ""
 		if useTmuxShared {
 			cmd = convoLocateTmuxAllWithSocket(boundSock)
@@ -4129,7 +4141,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		var fullGate func() bool
 		if ocOnly {
 			params.Only = "opencode"
-			cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
+			if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
+				cmd = convoLocateWithSession("tmux", tmuxName, "", "", "opencode", boundID, boundSrv, boundSock)
+			} else {
+				cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
+			}
 			base = "locate.fast"
 		} else if locatingRetry {
 			fullGate = func() bool { return s.forceRescans.allow(hostKey) }
@@ -4148,7 +4164,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			s.perfLocate(locateOp(base, shared), tScan, err, 0, sess.HostID)
 			ocOnly, base = false, "locate.full"
 			tScan = time.Now()
-			out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), after, nil)
+			out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, fullCmd, after, nil)
 		}
 		if errors.Is(err, errScanRateLimited) {
 			st.located = now
@@ -4201,7 +4217,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		if ocOnly && !l.noProc && !ocPaneOwn(l.procs, pane, socket) {
 			ocOnly = false
 			tFull := time.Now()
-			if out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), after, nil); err != nil {
+			if out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, fullCmd, after, nil); err != nil {
 				s.perfLocate(locateOp("locate.full", shared), tFull, err, 0, sess.HostID)
 				return err
 			}
@@ -6012,6 +6028,15 @@ taken() {
     else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" enter >/dev/null 2>&1 9>&- || exit 18; fi
   done
 }
+steady_pipe() { STEADYSCREEN; }
+panel_digest() { PANELDIGEST; }
+card_digest() { tr -d '\000' | awk 'CARDAWK' | sha256sum; }
+tmux_cap() {
+  lk=$(mktemp) || exit 10
+  check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+  tcmd capture-pane -p "$@" -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 10; }
+  check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+}
 if [ -n "$gate" ]; then
   waiting
   case $gate in
@@ -6028,7 +6053,7 @@ if [ -n "$gate" ]; then
     # (Read first, on its own: a read that failed is no screen — review572.)
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
-      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
+      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || { check_tmux_pane || exit 22; exit 10; }
       check_tmux_pane || exit 22
     else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 10; fi
     d=$(printf '%s\n' "$bs" | awk 'BOXAWK' | sha256sum)
@@ -6037,11 +6062,9 @@ if [ -n "$gate" ]; then
     [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11
     command -v sha256sum >/dev/null 2>&1 || exit 11
     if [ "$mode" = tmux ]; then
-      check_tmux_pane || exit 22
-      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
-      check_tmux_pane || exit 22
-      d=$(printf '%s\n' "$bs" | STEADYSCREEN | sha256sum)
-    else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | STEADYSCREEN | sha256sum); fi
+      tmux_cap
+      d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
     [ "${d%% *}" = "${gate#screen:}" ] || exit 10 ;;
   idle) [ "$st" = idle ] || exit 12 ;;
   dialog|panel|panel:*)
@@ -6057,11 +6080,9 @@ if [ -n "$gate" ]; then
     case $gate in panel:*)
       command -v sha256sum >/dev/null 2>&1 || exit 11
       if [ "$mode" = tmux ]; then
-        check_tmux_pane || exit 22
-        bs=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || exit 10
-        check_tmux_pane || exit 22
-        d=$(printf '%s\n' "$bs" | PANELDIGEST)
-      else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null | PANELDIGEST); fi
+        tmux_cap -e
+        d=$(cat "$lk" | panel_digest); rm -f "$lk"; lk=
+      else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null | panel_digest); fi
       [ "${d%% *}" = "${gate#panel:}" ] || exit 10 ;;
     esac ;;
   look) ;;
@@ -6071,25 +6092,25 @@ if [ -n "$gate" ]; then
   look:*)
     command -v sha256sum >/dev/null 2>&1 || exit 11
     # (Read first, on its own: a read that failed names no screen, whatever came of it.)
-    lk=$(mktemp) || exit 10
     if [ "$mode" = tmux ]; then
-      check_tmux_pane || { rm -f "$lk"; exit 22; }
-      tcmd capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
-      check_tmux_pane || { rm -f "$lk"; exit 22; }
-    elif [ "$kind" = agy ]; then { HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 --format ansi >"$lk" 2>/dev/null || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null; } || { rm -f "$lk"; exit 10; }
-    else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
-    [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
+      tmux_cap -e
+    else
+      lk=$(mktemp) || exit 10
+      if [ "$kind" = agy ]; then { HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 --format ansi >"$lk" 2>/dev/null || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null; } || { rm -f "$lk"; lk=; exit 10; }
+      else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; lk=; exit 10; }; fi
+    fi
+    [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
   rawlook:*)
     command -v sha256sum >/dev/null 2>&1 || exit 11
-    lk=$(mktemp) || exit 10
     if [ "$mode" = tmux ]; then
-      check_tmux_pane || { rm -f "$lk"; exit 22; }
-      tcmd capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
-      check_tmux_pane || { rm -f "$lk"; exit 22; }
-    else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
-    [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
+      tmux_cap -e
+    else
+      lk=$(mktemp) || exit 10
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; lk=; exit 10; }
+    fi
+    [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
     d=$(cat "$lk" | RAWLOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#rawlook:}" ] || exit 10 ;;
   reply:*)
@@ -6097,11 +6118,9 @@ if [ -n "$gate" ]; then
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
     command -v sha256sum >/dev/null 2>&1 || exit 11
     if [ "$mode" = tmux ]; then
-      check_tmux_pane || exit 22
-      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
-      check_tmux_pane || exit 22
-      d=$(printf '%s\n' "$bs" | STEADYSCREEN | sha256sum)
-    else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | STEADYSCREEN | sha256sum); fi
+      tmux_cap
+      d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
     [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
   card:*)
     # (A card's key: not while it waits; its region of the screen, read with
@@ -6111,10 +6130,15 @@ if [ -n "$gate" ]; then
     [ "$st" = waiting ] && exit 9
     command -v sha256sum >/dev/null 2>&1 || exit 11
     if [ "$mode" = tmux ]; then
-      check_tmux_pane || exit 22
-      d=$({ tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | tr -d '\000' | awk 'CARDAWK' | sha256sum)
-      check_tmux_pane || exit 22
-    else d=$({ HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | tr -d '\000' | awk 'CARDAWK' | sha256sum); fi
+      lk=$(mktemp) || exit 10
+      check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+      if ! tcmd capture-pane -p -e -t "$p" >"$lk" 2>/dev/null 9>&-; then
+        check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+        printf '\n\001corral: unread\n' >"$lk"
+      fi
+      check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+      d=$(cat "$lk" | card_digest); rm -f "$lk"; lk=
+    else d=$({ HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | card_digest); fi
     [ "${d%% *}" = "${gate#card:}" ] || exit 10 ;;
   *) exit 4 ;;
   esac
@@ -6949,7 +6973,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				TmuxServerPID: boundSrv,
 			}
 			cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
-			if sess.CurrentPersistence() == "tmux" && tmuxTarget != "" {
+			if sess.CurrentPersistence() == "tmux" && (tmuxTarget != "" || boundID != "" || boundSrv != "" || boundSock != "") {
 				cmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
 			}
 			fastTry := attempt == 0 && plan.mode != herdrFastFull
@@ -6958,8 +6982,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 					params = proto.AgentLocateParams{Mode: "herdr", ShellPID: plan.shellPID, PIDs: plan.pids}
 					cmd = convoLocatePidsCommand(plan.shellPID, plan.pids)
 				} else {
-					params = proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, Only: "opencode"}
-					cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
+					params = proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv, Only: "opencode"}
+					if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
+						cmd = convoLocateWithSession("tmux", tmuxName, "", "", "opencode", boundID, boundSrv, boundSock)
+					} else {
+						cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
+					}
 				}
 			}
 			op := "locate.full"

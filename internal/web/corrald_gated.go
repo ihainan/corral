@@ -123,15 +123,20 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		SocketPath: req.TmuxSocket,
 	})
 	if req.Mode == "tmux" {
-		if tmuxTarget.SessionID == "" && sess != nil {
-			bound := s.ensureTmuxTarget(ctx, sess)
+		if sess != nil {
+			var bound tmuxTargetID
+			if tmuxTarget.SessionID == "" {
+				bound = s.ensureTmuxTarget(ctx, sess)
+			} else {
+				bound = tmuxTargetOf(sess)
+			}
 			if tmuxTarget.SessionID == "" {
 				tmuxTarget.SessionID = bound.SessionID
 			}
-			if tmuxTarget.ServerPID == "" {
+			if tmuxTarget.ServerPID == "" && (bound.SessionID == "" || bound.SessionID == tmuxTarget.SessionID) {
 				tmuxTarget.ServerPID = bound.ServerPID
 			}
-			if tmuxTarget.SocketPath == "" {
+			if tmuxTarget.SocketPath == "" && (bound.SessionID == "" || bound.SessionID == tmuxTarget.SessionID) {
 				tmuxTarget.SocketPath = bound.SocketPath
 			}
 		}

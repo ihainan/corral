@@ -744,6 +744,7 @@ type tmuxTransitionResult struct {
 	boundID         string
 	boundServerPID  string
 	boundSocketPath string
+	resolvedName    string
 	serverLost      bool
 }
 
@@ -1021,6 +1022,9 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 	}
 	if resolvedName != "" {
 		tr.sessionName = resolvedName
+		if len(sessPanes) > 0 {
+			res.resolvedName = resolvedName
+		}
 	}
 	if serverPID != "" {
 		tr.serverPID = serverPID
@@ -2668,6 +2672,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		boundID         string
 		boundServerPID  string
 		boundSocketPath string
+		resolvedName    string
 		serverLost      bool
 	}
 
@@ -2757,6 +2762,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			boundID:         res.boundID,
 			boundServerPID:  res.boundServerPID,
 			boundSocketPath: res.boundSocketPath,
+			resolvedName:    res.resolvedName,
 			serverLost:      res.serverLost,
 		})
 	}
@@ -2771,13 +2777,30 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	seenTrans := map[string]struct{}{}
 	for _, it := range items {
 		sess := it.ws.sess
+		nameUpdated := false
 		if it.serverLost {
 			sess.ClearTmuxIdentity()
-		} else if it.boundID != "" && tmuxSessionIDRE.MatchString(it.boundID) {
-			sess.SetTmuxIdentity(it.boundID, it.boundServerPID, it.boundSocketPath)
+		} else {
+			if it.boundID != "" && tmuxSessionIDRE.MatchString(it.boundID) {
+				sess.SetTmuxIdentity(it.boundID, it.boundServerPID, it.boundSocketPath)
+			}
+			// Reflect external `tmux rename-session` in gateway display state
+			// (read-only: never mutates user tmux). Only persist names matching
+			// tmuxNameRE so restore.go keeps accepting the tab on restart.
+			if it.resolvedName != "" && tmuxNameRE.MatchString(it.resolvedName) && it.resolvedName != sess.CurrentTmuxSession() {
+				sess.SetTmuxSession(it.resolvedName)
+				nameUpdated = true
+				if w.mgr != nil && w.mgr.s != nil && w.mgr.s.store != nil {
+					rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = w.mgr.s.store.RenameTab(rctx, sess.OwnerID, sess.ID, it.resolvedName)
+					rcancel()
+				}
+			}
 		}
 		if it.changed && len(it.bytes) > 0 {
 			it.ws.publishMeta(it.seq, it.bytes, events)
+		} else if nameUpdated && events != nil {
+			events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		if w.mgr != nil && w.mgr.s != nil {
 			for _, p := range it.relocPanes {

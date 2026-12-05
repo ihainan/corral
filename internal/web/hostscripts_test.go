@@ -48,6 +48,9 @@ func TestHostScriptsParse(t *testing.T) {
 		"screen tmux":               convoScreenCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"screen color tmux":         convoColorScreenCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"screen joined":             convoScreenJoinedCommandWithTmux("tmux", "%1", "", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux cwd id":               tmuxCwdCommandWithIdentity("main", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux pane cwd id":          tmuxPaneCwdCommandWithIdentity("main", "%1", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
+		"tmux fg id":                tmuxForegroundCommandWithIdentity("main", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"codex title tmux":          codexTitleCommandWithTmux("%1", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"tails":                     convoTailsCommand([]string{"/home/u/.claude/projects/-w/a.jsonl"}),
 		"title":                     convoTitleCommand("/home/u/.claude/projects/-w/a.jsonl", "11111111-2222-4333-8444-555555555501", 4096),
@@ -64,6 +67,12 @@ func TestHostScriptsParse(t *testing.T) {
 		shells = append(shells, dash)
 	}
 	for name, cmd := range cmds {
+		// Linux MAX_ARG_STRLEN is 131072 bytes per argv element; keep every
+		// remote command safely under 120 KiB so `sh -c <cmd>` never fails
+		// with E2BIG ("argument list too long") even with longer session/socket names.
+		if len(cmd) >= 120*1024 {
+			t.Errorf("%s: command length %d exceeds 120 KiB safety budget (Linux MAX_ARG_STRLEN=131072)", name, len(cmd))
+		}
 		for _, bin := range shells {
 			// (Read, not run: "sh -n", a script's quoting undone by the shell
 			// around it; a command line itself as it is.)

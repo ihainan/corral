@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1012,5 +1013,299 @@ func TestTmuxStep2SeenEndpointAndLookUnlook(t *testing.T) {
 	mustStatus(t, rUnlook, http.StatusNoContent, "POST unlook tmux pane")
 	if h.srv.looks.recent(sessID, "%0") {
 		t.Fatal("expected look to be cleared after POST /conversation/unlook")
+	}
+}
+
+// TestTmuxStep2ApprovalCardScreenParityAndRenameSSH reproduces both E2E bugs on
+// a real isolated tmux server (SSH path):
+//  1. Card screen read (convoScreenJoinedCommandWithTmux) and pre-send screen
+//     read (convoScreenCommandWithTmux / convoGatedWithTmux reply:/screen:/panel:
+//     gates) MUST agree byte-for-byte on a static inactive pane with trailing
+//     blank rows, and approval menu reply MUST succeed (not exit 10 screen_changed).
+//  2. After external `tmux rename-session -t '=dev:' dev-renamed`, inactive pane
+//     send (text paste + Enter), screen read, approval reply, locate (both with
+//     and without pane), and CWD/foreground queries MUST all succeed using
+//     immutable session_id / pane_id even when passed the stale name "dev".
+func TestTmuxStep2ApprovalCardScreenParityAndRenameSSH(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	socketName, tmpDir, tmuxBin := startIsolatedTmuxForWebTest(t)
+	home := t.TempDir()
+	xdgDir := t.TempDir()
+	shTmp := t.TempDir()
+	const sidA = "11111111-1111-4111-8111-111111111111"
+	const sidC = "22222222-2222-4222-8222-222222222222"
+
+	// Mirror e2e-scene.sh layout:
+	//   Window 0 ("backend"):
+	//     - paneA: static approval prompt (INACTIVE)
+	//     - paneB: plain sleep (ACTIVE)
+	//   Window 1 ("frontend"):
+	//     - paneC: static idle prompt + cat (INACTIVE)
+	promptCmd := `printf '[Claude-API] status=waiting\n────────────────────────────────────────\nBash command\n  Approve DB migration\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n'; exec cat`
+	idleCmd := `printf '[Claude-Web] status=idle\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n'; IFS= read -r line; printf '\033[2J\033[HECHO:%s\n' "$line"; exec sleep 60`
+
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "dev", "-n", "backend", "-x", "80", "-y", "24", "sh", "-c", promptCmd)
+	paneA := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "list-panes", "-t", "dev:backend", "-F", "#{pane_id}")
+	paneB := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "split-window", "-t", "dev:backend", "-h", "-P", "-F", "#{pane_id}", "sleep 60")
+	paneC := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-window", "-t", "dev", "-n", "frontend", "-P", "-F", "#{pane_id}", "sh", "-c", idleCmd)
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "select-window", "-t", "dev:backend")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "select-pane", "-t", paneB)
+
+	metaA := strings.Fields(runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneA, "#{socket_path} #{pid} #{session_id} #{pane_id} #{pane_tty}"))
+	metaC := strings.Fields(runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneC, "#{socket_path} #{pid} #{session_id} #{pane_id} #{pane_tty}"))
+	if len(metaA) < 5 || len(metaC) < 5 {
+		t.Fatalf("unexpected pane metadata: A=%v C=%v", metaA, metaC)
+	}
+	sockPath, srvPID, sessID, ttyA, ttyC := metaA[0], metaA[1], metaA[2], metaA[4], metaC[4]
+	tid := tmuxTargetID{SessionID: sessID, ServerPID: srvPID, SocketPath: sockPath}
+	baseEnv := append(cleanTmuxEnv(tmpDir), "HOME="+home, "XDG_RUNTIME_DIR="+xdgDir, "TMPDIR="+shTmp)
+
+	pidA, startA := waitForWebPaneProc(t, ttyA, home, sidA)
+	pidC, startC := waitForWebPaneProc(t, ttyC, home, sidC)
+
+	// Mark paneA as waiting for permission prompt (so reply:<digest> gate runs).
+	writeSessionStatus := func(pid, start int64, sid, status, wf string) {
+		t.Helper()
+		p := filepath.Join(home, ".claude", "sessions", strconv.FormatInt(pid, 10)+".json")
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"procStart":%d,"status":%q,"waitingFor":%q}`, pid, sid, start, status, wf)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSessionStatus(pidA, startA, sidA, "waiting", "permission prompt")
+	writeSessionStatus(pidC, startC, sidC, "idle", "")
+
+	// Wait until paneA and paneC finish printing their initial static screens.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		outA, rcA := runShellWithEnv(t, convoScreenCommandWithTmux("tmux", paneA, "", tid), "", baseEnv)
+		outC, rcC := runShellWithEnv(t, convoScreenCommandWithTmux("tmux", paneC, "", tid), "", baseEnv)
+		if rcA == 0 && strings.Contains(outA, "❯ 1. Yes") && rcC == 0 && strings.Contains(outC, "❯") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 1. Byte-for-byte parity between card read (convoScreenJoinedCommandWithTmux)
+	//    and pre-send read (convoScreenCommandWithTmux) on static inactive paneA.
+	joinedOut, rc := runShellWithEnv(t, convoScreenJoinedCommandWithTmux("tmux", paneA, "", tid), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("convoScreenJoinedCommandWithTmux failed: rc=%d out=%q", rc, joinedOut)
+	}
+	shown, _, ok := screenJoined([]byte(joinedOut))
+	if !ok {
+		t.Fatalf("screenJoined failed to parse framed output: %q", joinedOut)
+	}
+	plainOut, rc := runShellWithEnv(t, convoScreenCommandWithTmux("tmux", paneA, "", tid), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("convoScreenCommandWithTmux failed: rc=%d out=%q", rc, plainOut)
+	}
+	if !bytes.Equal(shown, []byte(plainOut)) {
+		t.Fatalf("card screen bytes != pre-send screen bytes:\nshown len=%d %q\nplain len=%d %q", len(shown), string(shown), len(plainOut), plainOut)
+	}
+	if trailing := len(shown) - len(bytes.TrimRight(shown, "\n")); trailing < 5 {
+		t.Fatalf("expected static 24-row tmux pane to include trailing blank rows, got only %d trailing newlines", trailing)
+	}
+
+	_, cardDigest, _ := screenOf(shown)
+	_, plainDigest, _ := screenOf([]byte(plainOut))
+	if cardDigest != plainDigest {
+		t.Fatalf("cardDigest=%s != plainDigest=%s", cardDigest, plainDigest)
+	}
+	wantTarget, code, msg, ok := replyMenuTargetForScreen("claude", []byte(plainOut), cardDigest, []string{"enter"}, "")
+	if !ok || !strings.Contains(wantTarget, "Yes") {
+		t.Fatalf("replyMenuTargetForScreen = (%q, %q, %q, %v), want Yes target", wantTarget, code, msg, ok)
+	}
+
+	// 2. SSH reply:<cardDigest> gate MUST pass and send key to inactive paneA
+	//    (previously failed with exit 10 because bs=$(...) stripped trailing newlines).
+	replyCmd := convoGatedWithTmux("reply:"+cardDigest, "tmux", "dev", paneA, "", pidA, startA, sidA, "keys", []string{"Enter"}, 0, tid)
+	if out, code := runShellWithEnv(t, replyCmd, "", baseEnv); code != 0 {
+		t.Fatalf("reply:<digest> gate on static inactive paneA failed: code=%d out=%q", code, out)
+	}
+	// Verify active pane stayed paneB (never mutated tmux focus).
+	if activeNow := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != paneB {
+		t.Fatalf("active pane mutated after reply: got %s, want %s", activeNow, paneB)
+	}
+
+	// 3. Also verify screen:<digest> and panel:<digest> gates preserve trailing newlines!
+	screenC, rc := runShellWithEnv(t, convoScreenCommandWithTmux("tmux", paneC, "", tid), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("screenC failed: rc=%d", rc)
+	}
+	_, digestC, _ := screenOf([]byte(screenC))
+	screenGateCmd := convoGatedWithTmux("screen:"+digestC, "tmux", "dev", paneC, "", pidC, startC, sidC, "keys", []string{}, 0, tid)
+	if out, code := runShellWithEnv(t, screenGateCmd, "", baseEnv); code != 0 {
+		t.Fatalf("screen:<digest> gate on static inactive paneC failed: code=%d out=%q", code, out)
+	}
+
+	writeSessionStatus(pidA, startA, sidA, "waiting", "dialog open")
+	colorA, rc := runShellWithEnv(t, convoColorScreenCommandWithTmux("tmux", paneA, "", tid), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("colorA failed: rc=%d", rc)
+	}
+	pDigestA := panelDigest([]byte(colorA))
+	panelGateCmd := convoGatedWithTmux("panel:"+pDigestA, "tmux", "dev", paneA, "", pidA, startA, sidA, "keys", []string{}, 0, tid)
+	if out, code := runShellWithEnv(t, panelGateCmd, "", baseEnv); code != 0 {
+		t.Fatalf("panel:<digest> gate on static inactive paneA failed: code=%d out=%q", code, out)
+	}
+	writeSessionStatus(pidA, startA, sidA, "waiting", "permission prompt")
+
+	// 4. External `tmux rename-session -t '=dev:' dev-renamed`:
+	//    All operations using stale session name "dev" + immutable SessionID MUST succeed!
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "rename-session", "-t", "=dev:", "dev-renamed")
+
+	// 4a. Locate (both with paneC and without pane) succeeds via session_id.
+	locWithPane, rc := runShellWithEnv(t, convoLocateTmuxWithIdentity("dev", sessID, srvPID, sockPath, paneC), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("convoLocateTmuxWithIdentity(paneC) after rename failed: rc=%d", rc)
+	}
+	parsedLoc := parseConvoLocate(locWithPane)
+	if parsedLoc.paneOther || parsedLoc.paneMissing || parsedLoc.paneTTY != ttyC || parsedLoc.tmuxPID != srvPID {
+		t.Fatalf("locate(paneC) after rename unexpected: %+v (want tty=%s pid=%s)", parsedLoc, ttyC, srvPID)
+	}
+	locNoPane, rc := runShellWithEnv(t, convoLocateTmuxWithIdentity("dev", sessID, srvPID, sockPath, ""), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("convoLocateTmuxWithIdentity(no pane) after rename failed: rc=%d", rc)
+	}
+	if parsedNoPane := parseConvoLocate(locNoPane); parsedNoPane.tmuxPID != srvPID || parsedNoPane.tmuxActive == "" {
+		t.Fatalf("locate(no pane) after rename missing tmux active info: %+v", parsedNoPane)
+	}
+
+	// 4b. CWD & foreground commands target session_id after rename.
+	for name, cmdStr := range map[string]string{
+		"cwd":      tmuxCwdCommandWithIdentity("dev", tid),
+		"pane_cwd": tmuxPaneCwdCommandWithIdentity("dev", paneC, tid),
+		"fg":       tmuxForegroundCommandWithIdentity("dev", tid),
+	} {
+		out, rc := runShellWithEnv(t, cmdStr, "", baseEnv)
+		if rc != 0 || strings.TrimSpace(out) == "" {
+			t.Fatalf("%s after rename failed: rc=%d out=%q", name, rc, out)
+		}
+	}
+
+	// 4c. Screen read + approval reply on inactive paneA after rename.
+	joinedAfter, rc := runShellWithEnv(t, convoScreenJoinedCommandWithTmux("tmux", paneA, "", tid), "", baseEnv)
+	if rc != 0 {
+		t.Fatalf("screen joined after rename failed: rc=%d", rc)
+	}
+	shownAfter, _, ok := screenJoined([]byte(joinedAfter))
+	if !ok {
+		t.Fatalf("screenJoined after rename failed")
+	}
+	_, digestAfter, _ := screenOf(shownAfter)
+	replyAfterCmd := convoGatedWithTmux("reply:"+digestAfter, "tmux", "dev", paneA, "", pidA, startA, sidA, "keys", []string{"Enter"}, 0, tid)
+	if out, code := runShellWithEnv(t, replyAfterCmd, "", baseEnv); code != 0 {
+		t.Fatalf("approval reply after rename failed: code=%d out=%q", code, out)
+	}
+
+	// 4d. Sending text (full paste-buffer + Enter) to inactive paneC after rename succeeds & lands on paneC!
+	msgText := "e2e-hello-two"
+	pasteCmd := convoGatedWithTmux("free", "tmux", "dev", paneC, "", pidC, startC, sidC, strconv.Itoa(len(msgText)), nil, 0, tid)
+	if out, code := runShellWithEnv(t, pasteCmd, msgText, baseEnv); code != 0 {
+		t.Fatalf("text send to inactive paneC after rename failed: code=%d out=%q", code, out)
+	}
+	// Verify both pasted text AND Enter arrived (echoed by read loop).
+	deadline = time.Now().Add(3 * time.Second)
+	var afterSend string
+	for time.Now().Before(deadline) {
+		afterSend, rc = runShellWithEnv(t, convoScreenCommandWithTmux("tmux", paneC, "", tid), "", baseEnv)
+		if rc == 0 && strings.Contains(afterSend, "ECHO:"+msgText) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rc != 0 || !strings.Contains(afterSend, "ECHO:"+msgText) {
+		t.Fatalf("expected ECHO:%s in paneC screen after send, got rc=%d screen=%q", msgText, rc, afterSend)
+	}
+}
+
+// TestTmuxStep2WatcherUpdatesDisplayNameOnExternalRename verifies that when a
+// tmux session is externally renamed (`tmux rename-session`), the read-only
+// watcher keeps all panes intact via immutable session_id, updates the session's
+// display name (CurrentTmuxSession / MuxSession) and open_tabs row, and never
+// mutates remote tmux state.
+func TestTmuxStep2WatcherUpdatesDisplayNameOnExternalRename(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	const sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+	logPath := filepath.Join(dir, sid+".jsonl")
+	_ = os.WriteFile(logPath, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+
+	var sessName atomic.Value
+	sessName.Store("dev")
+	var sawMutatingTmux atomic.Bool
+	srv := h.sshServer(dir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "rename-session") || strings.Contains(cmd, "set-option") || strings.Contains(cmd, "select-pane") || strings.Contains(cmd, "select-window") {
+			sawMutatingTmux.Store(true)
+		}
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			curName := sessName.Load().(string)
+			row0 := fmt.Sprintf("/tmp/tmux-1000/default\x1f504\x1f$0\x1f%s\x1f1\x1f@0\x1f0\x1fbackend\x1f1\x1f0\x1f0\x1f%%0\x1f0\x1f100\x1f/dev/pts/0\x1fbash\x1f/w\x1f1\x1f0\x1f0\x1fbox\x1fbash", curName)
+			row2 := fmt.Sprintf("/tmp/tmux-1000/default\x1f504\x1f$0\x1f%s\x1f1\x1f@1\x1f1\x1ffrontend\x1f0\x1f0\x1f0\x1f%%2\x1f0\x1f102\x1f/dev/pts/2\x1fclaude\x1f/w\x1f0\x1f0\x1f0\x1fbox\x1fRefactor nav bar", curName)
+			out := fmt.Sprintf("tmuxpanes=%s\n%s\x00hostnow=%d\x00pid=202\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/2\ncwd=/w\nanc=102:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%2\x00",
+				row0, row2, time.Now().Unix(), sid, logPath, time.Now().Unix())
+			return sshExecReply(out, 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(hr.json()["id"].(float64))})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+
+	sess, err := h.terms.Get(h.userID(admin), sessID)
+	if err != nil {
+		t.Fatalf("session missing: %v", err)
+	}
+	eventually(t, "initial watcher scan sees dev + %2", func() bool {
+		_, st, _, found := h.srv.tmuxWatch.currentRound(sessID, "%2")
+		return found && st == herdr.StatusIdle && sess.CurrentTmuxSession() == "dev"
+	})
+
+	// Simulate external `tmux rename-session -t '=dev:' dev-renamed`.
+	sessName.Store("dev-renamed")
+	h.srv.tmuxWatch.nudge(sessID)
+
+	eventually(t, "watcher syncs gateway display name to dev-renamed", func() bool {
+		return sess.CurrentTmuxSession() == "dev-renamed" && sess.Info().MuxSession == "dev-renamed"
+	})
+
+	// Pane %2 must remain tracked and bound session_id must remain $0.
+	if _, st, _, found := h.srv.tmuxWatch.currentRound(sessID, "%2"); !found || st != herdr.StatusIdle {
+		t.Fatalf("pane %%2 lost or status changed after external rename: found=%v status=%q", found, st)
+	}
+	if got := sess.CurrentTmuxSessionID(); got != "$0" {
+		t.Fatalf("bound session_id changed: got %q, want $0", got)
+	}
+	var meta tmuxSummary
+	if err := json.Unmarshal(sess.Info().Meta, &meta); err != nil {
+		t.Fatalf("unmarshal session meta: %v", err)
+	}
+	if meta.Session != "dev-renamed" || meta.SessionID != "$0" {
+		t.Fatalf("meta after external rename = %+v, want session=dev-renamed session_id=$0", meta)
+	}
+	tab, err := h.srv.store.OpenTabByID(context.Background(), sess.OwnerID, sessID)
+	if err != nil {
+		t.Fatalf("OpenTabByID: %v", err)
+	}
+	if tab.Name != "dev-renamed" {
+		t.Fatalf("open_tabs.name after external rename = %q, want dev-renamed", tab.Name)
+	}
+	if sawMutatingTmux.Load() {
+		t.Fatal("watcher must remain read-only and never invoke mutating tmux commands")
 	}
 }

@@ -86,11 +86,7 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 		}
 		return nil, false
 	}
-	if params.Mode == "tmux" && params.TmuxPane != "" {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
-			return nil, false
-		}
+	if params.Mode == "tmux" {
 		target := sanitizeTmuxTarget(tmuxTargetID{
 			SessionID: params.TmuxSessionID,
 			ServerPID: params.TmuxServerPID,
@@ -103,9 +99,22 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 			}
 			target.SocketPath = bound.SocketPath
 		} else {
-			target.SocketPath = sanitizeTmuxTarget(tmuxTargetOf(sess)).SocketPath
+			bound := sanitizeTmuxTarget(tmuxTargetOf(sess))
+			if target.ServerPID == "" && (bound.SessionID == "" || bound.SessionID == target.SessionID) {
+				target.ServerPID = bound.ServerPID
+			}
+			target.SocketPath = bound.SocketPath
 		}
-		if !isDefaultTmuxSocketPath(target.SocketPath) || target.SessionID == "" {
+		if !isDefaultTmuxSocketPath(target.SocketPath) {
+			return nil, false
+		}
+		if params.TmuxPane != "" || target.SessionID != "" {
+			hello := cl.LastHello()
+			if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+				return nil, false
+			}
+		}
+		if params.TmuxPane != "" && target.SessionID == "" {
 			return nil, false
 		}
 		params.TmuxSessionID = target.SessionID
