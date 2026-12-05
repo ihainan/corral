@@ -102,6 +102,7 @@ import {
   buildUserConnectionSavePatch,
   buildUserConnectionTestPayload,
   createImmediatePatchQueue,
+  formatTranslateEntrySummary,
   hasPersonalConnectionConfigured,
   initialSelectedSource,
   needsPersonalApiKey,
@@ -1446,6 +1447,78 @@ function NotificationsAdvancedSubpage({ visibility }: { visibility: SettingsVisi
   )
 }
 
+function ChatHome({
+  visibility,
+  onOpenSub,
+}: {
+  visibility: SettingsVisibility
+  onOpenSub: (sub: SettingsSubId) => void
+}) {
+  const prefs = usePrefs()
+  const { config: translateCfg } = useTranslateConfig()
+  const ceId = useId()
+
+  const groupText =
+    prefs.sidebarGroup === 'status'
+      ? t('convo.order.groupStatus')
+      : prefs.sidebarGroup === 'project'
+        ? t('convo.order.groupProject')
+        : t('convo.order.groupSession')
+  const sortText =
+    prefs.sidebarSort === 'recent'
+      ? t('convo.order.sortRecent')
+      : prefs.sidebarSort === 'smart'
+        ? t('convo.order.sortSmart')
+        : t('convo.order.sortName')
+  const translateSummary = formatTranslateEntrySummary(translateCfg)
+
+  return (
+    <section className="section">
+      <h2>{t('settings.cat.chat')}</h2>
+      <div className="settings-group">
+        {isSettingItemVisible('composerEnter', visibility) && (
+          <Setting
+            label={t('settings.composerEnter')}
+            hint={t('settings.composerEnterHint')}
+            info={t('settings.composerEnterInfo', { mod: isMac ? t('settings.modEnterMac') : t('settings.modEnterOther') })}
+            icon={<CornerDownLeft {...ROW_ICON} />}
+            id={ceId}
+            itemId="composerEnter"
+          >
+            <Seg
+              labelledBy={ceId}
+              value={prefs.composerEnter}
+              options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
+              onChange={(v) => setPrefs({ composerEnter: v })}
+            />
+          </Setting>
+        )}
+        <SettingNavRow
+          label={t('settings.sub.sidebar')}
+          hint={t('settings.sub.sidebarHint')}
+          summary={`${groupText} · ${sortText}`}
+          icon={<PanelLeft {...ROW_ICON} />}
+          onClick={() => onOpenSub('sidebar')}
+        />
+        <SettingNavRow
+          label={t('settings.sub.speech')}
+          hint={t('settings.sub.speechHint')}
+          icon={<Mic {...ROW_ICON} />}
+          onClick={() => onOpenSub('speech')}
+        />
+        <SettingNavRow
+          label={t('settings.translate')}
+          hint={t('settings.sub.translateHint')}
+          summary={translateSummary}
+          icon={<Sparkles {...ROW_ICON} />}
+          itemId="translate"
+          onClick={() => onOpenSub('translate')}
+        />
+      </div>
+    </section>
+  )
+}
+
 interface SettingsContentProps {
   cat: SettingsCatId
   sub: SettingsSubId | null
@@ -1472,7 +1545,6 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const themeId = useId()
   const langId = useId()
   const keysFirstId = useId()
-  const ceId = useId()
   const grpId = useId()
   const srtId = useId()
   const pinId = useId()
@@ -1628,6 +1700,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'speech') {
         return <SpeechSubpage />
       }
+      if (sub === 'translate') {
+        return <TranslateSettingsCard onDirty={onTranslateDirty} />
+      }
       if (sub === 'sidebar') {
         return (
           <section className="section">
@@ -1678,60 +1753,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           </section>
         )
       }
-      {
-        const groupText =
-          prefs.sidebarGroup === 'status'
-            ? t('convo.order.groupStatus')
-            : prefs.sidebarGroup === 'project'
-              ? t('convo.order.groupProject')
-              : t('convo.order.groupSession')
-        const sortText =
-          prefs.sidebarSort === 'recent'
-            ? t('convo.order.sortRecent')
-            : prefs.sidebarSort === 'smart'
-              ? t('convo.order.sortSmart')
-              : t('convo.order.sortName')
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.chat.composerSidebar')}</h2>
-              <div className="settings-group">
-                {isSettingItemVisible('composerEnter', visibility) && (
-                  <Setting
-                    label={t('settings.composerEnter')}
-                    hint={t('settings.composerEnterHint')}
-                    info={t('settings.composerEnterInfo', { mod: isMac ? t('settings.modEnterMac') : t('settings.modEnterOther') })}
-                    icon={<CornerDownLeft {...ROW_ICON} />}
-                    id={ceId}
-                    itemId="composerEnter"
-                  >
-                    <Seg
-                      labelledBy={ceId}
-                      value={prefs.composerEnter}
-                      options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
-                      onChange={(v) => setPrefs({ composerEnter: v })}
-                    />
-                  </Setting>
-                )}
-                <SettingNavRow
-                  label={t('settings.sub.sidebar')}
-                  hint={t('settings.sub.sidebarHint')}
-                  summary={`${groupText} · ${sortText}`}
-                  icon={<PanelLeft {...ROW_ICON} />}
-                  onClick={() => onOpenSub('sidebar')}
-                />
-                <SettingNavRow
-                  label={t('settings.sub.speech')}
-                  hint={t('settings.sub.speechHint')}
-                  icon={<Mic {...ROW_ICON} />}
-                  onClick={() => onOpenSub('speech')}
-                />
-              </div>
-            </section>
-            <TranslateSettingsCard onDirty={onTranslateDirty} />
-          </>
-        )
-      }
+      return <ChatHome visibility={visibility} onOpenSub={onOpenSub} />
 
     case 'notifications':
       if (sub === 'advanced') return <NotificationsAdvancedSubpage visibility={visibility} />

@@ -125,6 +125,22 @@ export function resolveTranslateUiState(
   }
 }
 
+// Concise right-side summary shown on the Chat settings entry row.
+// Returns undefined while config has not loaded yet so no stale or error text flashes.
+export function formatTranslateEntrySummary(config: TranslateConfig | null): string | undefined {
+  if (!config) return undefined
+  const ui = resolveTranslateUiState(config, initialSelectedSource(config))
+  if (ui.badgeTone === 'warn') {
+    return ui.showLockedUnconfigured
+      ? t('settings.status.unconfigured')
+      : ui.badgeText || t('settings.status.unconfigured')
+  }
+  if (!config.enabled) return t('settings.status.off')
+  return config.mode === 'summarize'
+    ? t('settings.translateModeSummarize')
+    : t('settings.translateModeTranslate')
+}
+
 export function isTranslateFormDirty(
   config: TranslateConfig | null,
   draft: {

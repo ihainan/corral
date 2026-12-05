@@ -54,6 +54,8 @@ const linkPolicy = await import(linkPolicyUrl)
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/general/advanced'), { cat: 'general', sub: 'advanced' })
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/general/about'), { cat: 'general', sub: 'about' })
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/chat/sidebar'), { cat: 'chat', sub: 'sidebar' })
+  assert.deepEqual(settingsNav.parseSettingsPath('/settings/chat/speech'), { cat: 'chat', sub: 'speech' })
+  assert.deepEqual(settingsNav.parseSettingsPath('/settings/chat/translate'), { cat: 'chat', sub: 'translate' })
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/notifications/advanced'), { cat: 'notifications', sub: 'advanced' })
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/notifications/webhook'), { cat: 'notifications', sub: 'webhook' })
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/terminal/advanced'), { cat: 'terminal', sub: 'advanced' })
@@ -67,12 +69,14 @@ const linkPolicy = await import(linkPolicyUrl)
   assert.equal(settingsNav.buildSettingsPath(null), '/settings')
   assert.equal(settingsNav.buildSettingsPath('notifications'), '/settings/notifications')
   assert.equal(settingsNav.buildSettingsPath('notifications', 'webhook'), '/settings/notifications/webhook')
+  assert.equal(settingsNav.buildSettingsPath('chat', 'translate'), '/settings/chat/translate')
   assert.equal(settingsNav.buildSettingsPath('touch', 'advanced'), '/settings/touch')
 
   // SPA linkPolicy recognizes settings category & subpage routes.
   assert.equal(linkPolicy.isAppRoutePath('/settings'), true)
   assert.equal(linkPolicy.isAppRoutePath('/settings/notifications'), true)
   assert.equal(linkPolicy.isAppRoutePath('/settings/notifications/webhook'), true)
+  assert.equal(linkPolicy.isAppRoutePath('/settings/chat/translate'), true)
 }
 
 // 3. Search locates items inside subpages (zh-CN and en) and matches actual rendering visibility.
@@ -88,6 +92,9 @@ const linkPolicy = await import(linkPolicyUrl)
 
   const sidebarRes = settingsNav.filterSettingsNav({ query: '置顶', isAdmin: false, hasRecordings: false })
   assert.ok(sidebarRes.items.some((it) => it.cat === 'chat' && it.sub === 'sidebar' && it.id === 'pinnedAgents'), '置顶 search locates chat/sidebar')
+
+  const translateZhRes = settingsNav.filterSettingsNav({ query: '翻译', isAdmin: false, hasRecordings: false })
+  assert.ok(translateZhRes.items.some((it) => it.cat === 'chat' && it.sub === 'translate' && it.id === 'translate'), '翻译 search locates chat/translate subpage')
 
   const helperRes = settingsNav.filterSettingsNav({ query: '辅助进程', isAdmin: false, hasRecordings: false })
   assert.ok(helperRes.items.some((it) => it.cat === 'notifications' && it.sub === 'advanced' && it.id === 'corraldHints'), '辅助进程 search locates notifications/advanced')
@@ -132,6 +139,10 @@ const linkPolicy = await import(linkPolicyUrl)
   assert.ok(enWebhook.items.some((it) => it.cat === 'notifications' && it.sub === 'webhook'), 'en search finds notifications/webhook')
   const enClipboard = settingsNav.filterSettingsNav({ query: 'clipboard', isAdmin: false, hasRecordings: false })
   assert.ok(enClipboard.items.some((it) => it.cat === 'terminal' && it.sub === 'advanced' && it.id === 'remoteClipboard'), 'en search finds terminal/advanced clipboard')
+  const enThinking = settingsNav.filterSettingsNav({ query: 'thinking', isAdmin: false, hasRecordings: false })
+  assert.ok(enThinking.items.some((it) => it.cat === 'chat' && it.sub === 'translate' && it.id === 'translate'), 'en thinking search locates chat/translate subpage')
+  const enTranslate = settingsNav.filterSettingsNav({ query: 'translate', isAdmin: false, hasRecordings: false })
+  assert.ok(enTranslate.items.some((it) => it.cat === 'chat' && it.sub === 'translate' && it.id === 'translate'), 'en translate search locates chat/translate subpage')
   const enSsoOff = settingsNav.filterSettingsNav({ query: 'oidc', isAdmin: false, hasRecordings: false, visibility: { isMac: false, oidcEnabled: false } })
   assert.equal(enSsoOff.items.length, 0, 'en OIDC search returns nothing when OIDC is disabled')
 }
@@ -270,6 +281,29 @@ const linkPolicy = await import(linkPolicyUrl)
   // CustomKeys dialog uses sheet modal, presets, and InfoTip syntax disclosure.
   assert.ok(customKeysSrc.includes('<Dialog') && customKeysSrc.includes('sheet') && customKeysSrc.includes('CUSTOM_KEY_PRESETS'), 'CustomKeys opens edit form in a sheet-capable Dialog with presets')
   assert.ok(customKeysSrc.includes('<InfoTip') && customKeysSrc.includes('customKeys.keysSyntaxInfo'), 'CustomKeys puts detailed syntax in InfoTip')
+
+  // Chat home puts thinking translation behind a SettingNavRow entry and moves TranslateSettingsCard to sub === 'translate'.
+  const chatHomeStart = settingsSrc.indexOf('function ChatHome(')
+  const chatHomeEnd = settingsSrc.indexOf('interface SettingsContentProps')
+  assert.ok(chatHomeStart > 0 && chatHomeEnd > chatHomeStart, 'Settings.tsx defines ChatHome')
+  const chatHomeSrc = settingsSrc.slice(chatHomeStart, chatHomeEnd)
+  assert.equal(chatHomeSrc.includes('TranslateSettingsCard'), false, 'ChatHome must not render TranslateSettingsCard inline')
+  assert.equal(chatHomeSrc.includes('settings.translateEnable'), false, 'ChatHome must not render the thinking translation switch directly')
+  assert.ok(chatHomeSrc.includes("t('settings.cat.chat')"), 'ChatHome uses Chat group heading')
+  assert.ok(
+    chatHomeSrc.includes("label={t('settings.translate')}") &&
+      chatHomeSrc.includes("hint={t('settings.sub.translateHint')}") &&
+      chatHomeSrc.includes('itemId="translate"') &&
+      chatHomeSrc.includes("onOpenSub('translate')") &&
+      chatHomeSrc.includes('formatTranslateEntrySummary('),
+    'ChatHome renders Thinking translation entry row with summary and data-setting-item="translate"',
+  )
+  assert.ok(
+    settingsSrc.includes("if (sub === 'translate')") &&
+      settingsSrc.includes('<TranslateSettingsCard onDirty={onTranslateDirty} />') &&
+      settingsSrc.includes('data-settings-translate="" data-setting-item="translate"'),
+    'chat translate subpage renders TranslateSettingsCard with data-setting-item="translate"',
+  )
 
   // zh-CN copy cleanup.
   i18n.setLang('zh-CN')

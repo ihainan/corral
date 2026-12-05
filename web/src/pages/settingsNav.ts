@@ -9,7 +9,7 @@ export type SettingsCatId =
   | 'account'
   | 'subscriptions'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'webhook'
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook'
 
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
@@ -205,6 +205,12 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     keywords: 'speech voice dictation microphone asr stt bailian openai openrouter groq siliconflow language terms glossary 语音 输入 听写 麦克风 识别 语言 常用术语 百炼',
   },
   {
+    cat: 'chat',
+    id: 'translate',
+    labelKey: 'settings.translate',
+    keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥',
+  },
+  {
     cat: 'notifications',
     id: 'advanced',
     labelKey: 'settings.sub.advanced',
@@ -235,7 +241,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
 
   // Chat
   { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行' },
-  { id: 'translate', cat: 'chat', labelKey: 'settings.translate', keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥' },
+  { id: 'translate', cat: 'chat', sub: 'translate', labelKey: 'settings.translate', keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥' },
   { id: 'sidebarGroup', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.groupBy', keywords: 'sidebar group status project session 侧栏 分组 状态 项目 会话' },
   { id: 'sidebarSort', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.sortBy', keywords: 'sidebar sort recent smart name 侧栏 排序 最近 智能 名称' },
   { id: 'sidebarNestChildren', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.nestChildren', keywords: 'nest children subagent sidebar 侧栏 子代理 归属 嵌套' },

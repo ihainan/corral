@@ -26,6 +26,7 @@ const logic = await import(logicUrl)
 // 1. i18n keys exist in zh-CN and en, with no exclamation marks.
 {
   const keys = [
+    'settings.sub.translateHint',
     'settings.translateSource',
     'settings.translateSourceOrg',
     'settings.translateSourceUser',
@@ -512,6 +513,100 @@ const logic = await import(logicUrl)
   assert.ok(settingsSrc.includes('enqueue({ target_lang: next })'), 'target language saves via immediate queue')
   assert.ok(settingsSrc.includes("enqueue({ aux_source: 'user' })"), 'source switch saves via immediate queue')
   assert.ok(settingsSrc.includes('val.signal'), 'personal /models fetch forwards AbortSignal')
+  assert.ok(
+    settingsSrc.includes("if (sub === 'translate')") &&
+      settingsSrc.includes('<TranslateSettingsCard onDirty={onTranslateDirty} />') &&
+      settingsSrc.includes('formatTranslateEntrySummary(translateCfg)'),
+    'Thinking translation lives in chat/translate subpage with summary on ChatHome entry row',
+  )
+}
+
+// 6b. ChatHome entry-row summary reflects loading, off, display mode, and warn states in zh-CN and en.
+{
+  const baseCfg = {
+    enabled: false,
+    mode: 'translate',
+    target_lang: 'zh-CN',
+    aux_source: 'user',
+    active_source: 'user',
+    active_model: 'deepseek-flash',
+    org_aux: { configured: false, allow_user: true },
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    has_key: true,
+  }
+
+  for (const [lang, expected] of [
+    ['zh-CN', { off: '已关闭', translate: '逐句直译', summarize: '原文 + 白话总结', keyMissing: '未配置密钥', unconfigured: '未配置' }],
+    ['en', { off: 'Off', translate: 'Literal translation', summarize: 'Original + Plain summary', keyMissing: 'API key needed', unconfigured: 'Not set' }],
+  ]) {
+    i18n.setLang(lang)
+    assert.equal(logic.formatTranslateEntrySummary(null), undefined, `${lang}: unloaded config hides summary`)
+    assert.equal(logic.formatTranslateEntrySummary({ ...baseCfg, enabled: false }), expected.off, `${lang}: disabled shows Off`)
+    assert.equal(
+      logic.formatTranslateEntrySummary({ ...baseCfg, enabled: true, mode: 'translate' }),
+      expected.translate,
+      `${lang}: enabled translate mode shows mode label`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({ ...baseCfg, enabled: true, mode: 'summarize' }),
+      expected.summarize,
+      `${lang}: enabled summarize mode shows mode label`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({ ...baseCfg, enabled: true, mode: 'translate', has_key: false }),
+      expected.keyMissing,
+      `${lang}: missing personal API key shows warn summary`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({
+        ...baseCfg,
+        enabled: true,
+        mode: 'translate',
+        base_url: 'http://localhost:11434/v1',
+        has_key: false,
+      }),
+      expected.translate,
+      `${lang}: local endpoint without key shows display mode`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({
+        ...baseCfg,
+        enabled: false,
+        active_source: 'none',
+        active_model: '',
+        org_aux: { configured: false, allow_user: false },
+      }),
+      expected.unconfigured,
+      `${lang}: locked + unconfigured shows warn summary even when disabled`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({
+        ...baseCfg,
+        enabled: true,
+        mode: 'summarize',
+        active_source: 'org',
+        active_model: 'qwen3-8b',
+        org_aux: { configured: true, model: 'qwen3-8b', allow_user: false },
+        has_key: false,
+      }),
+      expected.summarize,
+      `${lang}: locked + org configured shows display mode when enabled`,
+    )
+    assert.equal(
+      logic.formatTranslateEntrySummary({
+        ...baseCfg,
+        enabled: false,
+        active_source: 'org',
+        active_model: 'qwen3-8b',
+        org_aux: { configured: true, model: 'qwen3-8b', allow_user: false },
+        has_key: false,
+      }),
+      expected.off,
+      `${lang}: locked + org configured shows Off when disabled`,
+    )
+  }
+  i18n.setLang('zh-CN')
 }
 
 // 7. Fix 2: Immediate patch queue coalesces in-flight updates (e.g. mode/lang + aux_source)
