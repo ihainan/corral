@@ -13,7 +13,7 @@ import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
 import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
-import type { ConvoTool } from './conversation'
+import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
 import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
@@ -81,22 +81,44 @@ export interface ReplyTarget {
 
 export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
   const base = `/api/sessions/${sessionId}/herdr/panes/${encodeURIComponent(agent.pane_id)}`
-  const screen = async () => keepShown(await api<Screen>('GET', base + '/screen'))
-  return { key: sessionId + ' ' + agent.pane_id, agent: agent.agent, screen, reply: ({ alive, once, ...b }) => steadily((x) => api('POST', base + '/reply', x), screen, b, alive, !once && agent.agent === 'claude') }
+  const screen = async () => {
+    const s = keepShown(await api<Screen>('GET', base + '/screen'))
+    noteKeptScreen(sessionId, agent.pane_id, s.text, agent.agent)
+    return s
+  }
+  return {
+    key: sessionId + ' ' + agent.pane_id,
+    agent: agent.agent,
+    screen,
+    reply: async ({ alive, once, ...b }) => {
+      const res = await steadily((x) => api('POST', base + '/reply', x), screen, b, alive, !once && agent.agent === 'claude')
+      clearKeptScreen(sessionId, agent.pane_id)
+      return res
+    },
+  }
 }
 
 export function convoTarget(sessionId: string, bind: { pane: string; pid: number; start: number; session: string; agent?: string }, canFill = false): ReplyTarget {
   const base = `/api/sessions/${sessionId}/conversation`
   const who = { pane: bind.pane, pid: bind.pid, start: bind.start, session: bind.session }
+  const cachePane = bind.pane || undefined
   // (Its screens kept, an answer refused as only a countdown on it went on
   // sent again: steadyReply.ts.)
-  const screen = async () => keepShown(await api<Screen>('POST', base + '/screen', who))
+  const screen = async () => {
+    const s = keepShown(await api<Screen>('POST', base + '/screen', who))
+    noteKeptScreen(sessionId, cachePane, s.text, bind.agent)
+    return s
+  }
   return {
     key: [sessionId, bind.pane, bind.pid, bind.start, bind.session].join(' '),
     agent: bind.agent,
     screen,
     // (Claude Code's alone count down: another's answers are not sent again — review587.)
-    reply: ({ alive, once, ...b }) => steadily((x) => api('POST', base + '/reply', { ...who, ...x }), screen, b, alive, !once && bind.agent === 'claude'),
+    reply: async ({ alive, once, ...b }) => {
+      const res = await steadily((x) => api('POST', base + '/reply', { ...who, ...x }), screen, b, alive, !once && bind.agent === 'claude')
+      clearKeptScreen(sessionId, cachePane)
+      return res
+    },
     // (Claude Code's, in tmux and herdr: as tried — plans/5-claude-own-words.md.
     // Its tries made by ownWords.)
     fill: canFill && bind.agent === 'claude' ? (b) => api('POST', base + '/reply', { ...who, ...b, fill: true }) : undefined,

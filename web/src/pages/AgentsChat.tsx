@@ -10,7 +10,7 @@ import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host,
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
 import { useSession } from '../app'
-import { t, type I18nKey } from '../i18n'
+import { getLang, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -46,7 +46,9 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, keptConvoState, keptEndedCmds, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
+import { questionText, waitKindLabel } from '../terminal/askText'
+import { resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
@@ -1421,8 +1423,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         },
         kept,
       })
-      const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || overlay.cachedTitle || paneName(r.a)
-      title = labelOf(e, named || dirName(r.a.cwd) || r.a.agent, hostCount(entries), !!named).title
+      const hostShort = e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined
+      const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || overlay.cachedTitle || paneName(r.a, hostShort)
+      title =
+        e.s.persistence === 'tmux'
+          ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
+          : labelOf(e, named || dirName(r.a.cwd) || r.a.agent, hostCount(entries), !!named).title
     } else if (e) {
       const kept = keptConvoState(e.s.id, e.pane)
       const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
@@ -1682,6 +1688,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // current) so switching sessions never remounts the sidebar, changes row
   // tasks/status/counts, or shifts layout.
   const keptConvoVer = useKeptConvoVersion()
+  const lang = getLang()
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
@@ -1809,7 +1816,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, lang])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
@@ -2590,6 +2597,55 @@ function buildAgentListRows(opts: {
   for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
   const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
   const now = Date.now()
+  const waitFmt: TmuxWaitFormatter = {
+    waitApprove: (s) => t('convo.waitApprove', { s }),
+    waitAnswer: (s) => t('convo.waitAnswer', { s }),
+    questionText,
+    waitKindLabel,
+  }
+  const tmuxLabelInputs: TmuxLabelInput[] = []
+  for (const e of entries) {
+    if (!e.row || e.s.persistence !== 'tmux') continue
+    const r = e.row
+    const kept = keptConvoState(e.s.id, e.pane)
+    const overlay = resolveHerdrKeptOverlay({
+      herdr: {
+        paneId: r.a.pane_id,
+        session: r.a.session,
+        lost: r.lost,
+        gen: herdrRowGen(r),
+      },
+      kept,
+    })
+    const meta = e.s.meta?.t === 'tmux' ? e.s.meta : undefined
+    const hostShort = meta?.host_short
+    const pTitle = paneName(r.a, hostShort)
+    const sessionTitle =
+      ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
+      overlay.cachedTitle ||
+      pTitle
+    tmuxLabelInputs.push({
+      key: e.key,
+      sessionKey: tmuxSessionGroupKey(e.s),
+      hostName: e.s.host_name,
+      sessionName: meta?.session || e.s.mux_session || '',
+      hostShort,
+      windowName: r.ws,
+      windowIndex: r.wsNum,
+      autoRename: r.wsAutoRename,
+      paneId: r.a.pane_id,
+      paneIndex: r.a.pane_index,
+      currentCmd: r.a.current_cmd,
+      agent: r.a.agent,
+      cwd: r.a.cwd,
+      paneTitle: pTitle,
+      sessionTitle,
+    })
+  }
+  const tmuxLabels = resolveTmuxRowLabels(tmuxLabelInputs, {
+    hosts,
+    hasAgentIcon: (a) => !!agentMark(a),
+  })
   return entries.map((e): ConvoListRow => {
     const sideCurrent = currentKey !== null && e.key === currentKey
     const sideInSplit = !sideCurrent && !!splitKeys?.has(e.key)
@@ -2606,10 +2662,11 @@ function buildAgentListRows(opts: {
         },
         kept,
       })
+      const hostShort = e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined
       const named =
         ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
         overlay.cachedTitle ||
-        paneName(r.a)
+        paneName(r.a, hostShort)
       const said = named || dirName(r.a.cwd) || r.a.agent
       const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
       const rec = reconcileAgentStatus({
@@ -2650,10 +2707,31 @@ function buildAgentListRows(opts: {
       const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
       const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
       const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
+      const scr = r.lost || bg || st !== 'blocked' ? undefined : keptScreen(e.s.id, e.pane, r.a.since)
+      const waitNow =
+        r.lost || bg || st !== 'blocked'
+          ? undefined
+          : glanceOf(e.s.id, e.pane, st, r.a.since) ||
+            (e.s.persistence === 'tmux'
+              ? tmuxWaitingNow(
+                  {
+                    screenText: scr?.text,
+                    agent: r.a.agent,
+                    waitingFor: overlay.convoLive ? overlay.convoWaitingFor : undefined,
+                    waitKind: r.a.wait_kind,
+                  },
+                  waitFmt,
+                )
+              : tmuxWaitTextFromScreen(scr?.text, r.a.agent, waitFmt)) ||
+            undefined
+      const rowLabel =
+        e.s.persistence === 'tmux'
+          ? tmuxLabels.get(e.key) ?? { title: tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent }), where: '' }
+          : labelOf(e, said, hosts, !!named, sameWsParent)
       return {
         key: e.key,
-        ...labelOf(e, said, hosts, !!named, sameWsParent),
-        now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined,
+        ...rowLabel,
+        now: waitNow,
         program: r.a.agent,
         mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
         status: st,
@@ -2665,7 +2743,7 @@ function buildAgentListRows(opts: {
         failed: failedOf(r, st),
         interrupted,
         model: r.lost ? undefined : r.a.model,
-        glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since),
+        glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
         cmds,
         tasks,
         bgOverflow: bgInfo.overflowCount || undefined,
@@ -2701,10 +2779,25 @@ function buildAgentListRows(opts: {
     const tmuxTasks = tmuxBgInfo.tasks
     const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
     const title = (keptFresh && (kept.title || kept.bind?.title)) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+    const legacyScr = tmuxStatus === 'blocked' ? keptScreen(e.s.id, e.pane ?? kept?.bind?.pane) : undefined
+    const legacyNow =
+      tmuxStatus === 'blocked'
+        ? glanceOf(e.s.id, e.pane, tmuxStatus) ||
+          tmuxWaitingNow(
+            {
+              screenText: legacyScr?.text,
+              agent: keptFresh ? kept?.bind?.agent : undefined,
+              waitingFor: keptFresh ? kept?.waitingFor : undefined,
+            },
+            waitFmt,
+          ) ||
+          undefined
+        : undefined
     return {
       key: e.key,
       title,
       where: whereOf(e, hosts),
+      now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
       mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
       status: tmuxStatus,
@@ -2932,7 +3025,28 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     // (A Codex's: its thread's name, as the gateway has it, before its log's
     // first message, which a session imported or compacted begins with what
     // is no name.)
-    const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd) || agentMark(row.a.agent)?.name || row.a.agent
+    const hostShort = row.s.meta?.t === 'tmux' ? row.s.meta.host_short : undefined
+    const namedTitle =
+      ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) ||
+      (convo.bind?.pane === row.a.pane_id && convoTitle) ||
+      paneName(row.a, hostShort)
+    const title =
+      row.s.persistence === 'tmux'
+        ? tmuxRowTitle({ sessionTitle: namedTitle, cwd: row.a.cwd, agent: row.a.agent })
+        : namedTitle || dirName(row.a.cwd) || agentMark(row.a.agent)?.name || row.a.agent
+    const where =
+      row.s.persistence === 'tmux'
+        ? tmuxSingleSubtitle({
+            hostName: row.s.host_name,
+            sessionName: (row.s.meta?.t === 'tmux' ? row.s.meta.session : '') || row.s.mux_session,
+            windowName: row.ws,
+            autoRename: row.wsAutoRename,
+            currentCmd: row.a.current_cmd,
+            title,
+          })
+        : row.ws === '~'
+          ? ''
+          : row.ws
     const bgTasks = resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: rawCmdsOf(row), lost: row.lost })
     const tasks = bgTasks.tasks
     const logBound = !row.lost && !convo.failing && convo.bind?.pane === row.a.pane_id
@@ -2944,7 +3058,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: viewStatus, interrupted, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+    return { where, cwd: row.a.cwd, title, status: viewStatus, interrupted, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
@@ -6094,6 +6208,7 @@ function PhoneList({
   }
   const pins = usePrefs().pinnedAgents
   const keptConvoVer = useKeptConvoVersion()
+  const lang = getLang()
   const onPickRef = useRef(onPick)
   onPickRef.current = onPick
   const menuOfRef = useRef(menuOf)
@@ -6110,7 +6225,7 @@ function PhoneList({
         menuOf: menuOfRef.current ? (e) => menuOfRef.current!(e) : undefined,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, all, pins, keptConvoVer],
+    [entries, all, pins, keptConvoVer, lang],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const mineRows = useMemo(

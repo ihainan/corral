@@ -114,6 +114,10 @@ type herdrAgent struct {
 	// Interrupted: true when the pane's latest ended turn was interrupted by
 	// the user so the sidebar and header show "已中断" instead of "已完成".
 	Interrupted bool `json:"interrupted,omitempty"`
+	// Tmux-only metadata (omitted for herdr panes): pane index inside its
+	// window and the pane's foreground command (`pane_current_command`).
+	PaneIndex  *int   `json:"pane_index,omitempty"`
+	CurrentCmd string `json:"current_cmd,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -136,12 +140,13 @@ func sameTerminal(a, b string) bool {
 }
 
 type herdrWorkspace struct {
-	ID      string       `json:"id"`
-	Label   string       `json:"label"`
-	Number  int          `json:"number"`
-	Status  string       `json:"status"`
-	Focused bool         `json:"focused"`
-	Agents  []herdrAgent `json:"agents"`
+	ID         string       `json:"id"`
+	Label      string       `json:"label"`
+	Number     int          `json:"number"`
+	Status     string       `json:"status"`
+	Focused    bool         `json:"focused"`
+	AutoRename *bool        `json:"auto_rename,omitempty"` // tmux #{automatic-rename} option (nil for herdr)
+	Agents     []herdrAgent `json:"agents"`
 }
 
 type herdrSummary struct {

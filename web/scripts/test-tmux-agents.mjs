@@ -24,6 +24,17 @@ const sessionNameUrl = transpileToDataURL('../src/terminal/sessionName.ts', [
 ])
 const sideStateUrl = transpileToDataURL('../src/terminal/sideState.ts')
 const agentOrderUrl = transpileToDataURL('../src/terminal/agentOrder.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts')
+const menuUrl = transpileToDataURL('../src/terminal/menu.ts')
+const agentTabPolicyUrl = transpileToDataURL('../src/terminal/agentTabPolicy.ts')
+const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
+  ["import type { HerdrAgent, SessionInfo } from '../api'", ''],
+  ["import { readAskScreen } from './askScreen'", `import { readAskScreen } from '${askScreenUrl}'`],
+  [
+    "import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from './menu'",
+    `import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from '${menuUrl}'`,
+  ],
+])
 const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
   ["import { useEffect, useState } from 'react'", 'const useEffect = () => {}; const useState = (v) => [typeof v === "function" ? v() : v, () => {}]'],
   ["import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'", 'const api = () => Promise.resolve([])'],
@@ -41,19 +52,34 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
     `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
   ],
+  ["import { isTmuxHostTitle, tmuxCwdName } from './tmuxRow'", `import { isTmuxHostTitle, tmuxCwdName } from '${tmuxRowUrl}'`],
 ])
 
+const askTextData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))
 const { agentKey } = await import(sessionNameUrl)
 const { buildAgentGroups } = await import(agentOrderUrl)
+const { resolvePaneHeader } = await import(agentTabPolicyUrl)
+const {
+  isExplicitTmuxWindow,
+  isTmuxHostTitle,
+  resolveTmuxRowLabels,
+  tmuxCwdName,
+  tmuxRowTitle,
+  tmuxSessionGroupKey,
+  tmuxSingleSubtitle,
+  tmuxWaitingNow,
+} = await import(tmuxRowUrl)
 const {
   listAgents,
   waitingAgents,
   workingAgents,
   sessionAgents,
   answeredHerdr,
+  paneName,
   paneWaits,
   noteSessions,
   currentHerdrSnapshot,
+  rowTitle,
 } = await import(agentsUrl)
 
 function makeSession(overrides) {
@@ -348,6 +374,444 @@ function makeSession(overrides) {
   assert.equal(rows[0].last, 'blocked')
   assert.equal(waitingAgents([lostTmux]), 0)
   assert.equal(workingAgents([lostTmux]), 0)
+}
+
+// 4. Tmux row title priority: agent session title > cwd basename (home -> ~) > agent.
+//    Explicit window names only appear as subtitle reference; auto-named windows are hidden.
+{
+  assert.equal(tmuxCwdName('/home/alice/proj-web'), 'proj-web')
+  assert.equal(tmuxCwdName('/home/alice/proj-cli/'), 'proj-cli')
+  assert.equal(tmuxCwdName('/home/alice'), '~')
+  assert.equal(tmuxCwdName('/Users/bob'), '~')
+  assert.equal(tmuxCwdName('/root'), '~')
+  assert.equal(tmuxCwdName('~'), '~')
+  assert.equal(tmuxCwdName(''), '')
+
+  assert.equal(tmuxRowTitle({ sessionTitle: 'Approve DB migration', cwd: '/home/alice/proj-api', agent: 'claude' }), 'Approve DB migration')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice/proj-web', agent: 'claude' }), 'proj-web')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice', agent: 'claude' }), '~')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '', agent: 'codex' }), 'codex')
+
+  // Automatic-rename vs explicit window detection.
+  assert.equal(isExplicitTmuxWindow({ windowName: 'backend', autoRename: false, currentCmd: 'python3' }), true)
+  assert.equal(isExplicitTmuxWindow({ windowName: 'claude', autoRename: false, currentCmd: 'claude' }), true)
+  assert.equal(isExplicitTmuxWindow({ windowName: 'sleep', autoRename: true, currentCmd: 'sleep' }), false)
+  assert.equal(isExplicitTmuxWindow({ windowName: 'sleep', autoRename: true, currentCmd: 'claude' }), false)
+  // Legacy fallback (autoRename undefined): explicit iff windowName !== currentCmd.
+  assert.equal(isExplicitTmuxWindow({ windowName: 'sleep', currentCmd: 'sleep' }), false)
+  assert.equal(isExplicitTmuxWindow({ windowName: 'backend', currentCmd: 'python3' }), true)
+
+  // E2E scene: session dev, explicit windows backend & frontend, plus auto-named sleep session.
+  const devSess = makeSession({
+    id: 'tmux-dev',
+    host_name: 'tmux-box',
+    mux_session: 'dev',
+    meta: {
+      t: 'tmux',
+      session: 'dev',
+      session_id: '$6',
+      server_pid: '504',
+      socket_path: '/tmp/tmux-1000/default',
+      host_short: 'dc200318ea8f',
+      waiting: 1,
+      workspaces: [
+        {
+          id: '@7',
+          label: 'backend',
+          number: 0,
+          status: 'blocked',
+          focused: true,
+          auto_rename: false,
+          agents: [
+            {
+              pane_id: '%8',
+              pane_index: 0,
+              current_cmd: 'python3',
+              agent: 'claude',
+              status: 'blocked',
+              title: 'Approve DB migration',
+              cwd: '/home/alice/proj-api',
+              wait_kind: 'approve',
+            },
+          ],
+        },
+        {
+          id: '@8',
+          label: 'frontend',
+          number: 1,
+          status: 'working',
+          focused: false,
+          auto_rename: false,
+          agents: [
+            {
+              pane_id: '%9',
+              pane_index: 0,
+              current_cmd: 'python3',
+              agent: 'claude',
+              status: 'idle',
+              title: '✳ Refactor nav bar',
+              cwd: '/home/alice/proj-web',
+            },
+            {
+              pane_id: '%10',
+              pane_index: 1,
+              current_cmd: 'codex',
+              agent: 'codex',
+              status: 'working',
+              title: 'Fix auth | proj-cli',
+              thread_title: 'Fix auth',
+              cwd: '/home/alice/proj-cli',
+            },
+          ],
+        },
+      ],
+    },
+  })
+  const autoSess = makeSession({
+    id: 'tmux-auto',
+    host_name: 'tmux-box',
+    mux_session: 'corral-admin',
+    meta: {
+      t: 'tmux',
+      session: 'corral-admin',
+      session_id: '$7',
+      server_pid: '504',
+      socket_path: '/tmp/tmux-1000/default',
+      host_short: 'dc200318ea8f',
+      waiting: 0,
+      workspaces: [
+        {
+          id: '@9',
+          label: 'sleep',
+          number: 0,
+          status: 'working',
+          focused: true,
+          auto_rename: true,
+          agents: [
+            {
+              pane_id: '%11',
+              pane_index: 0,
+              current_cmd: 'sleep',
+              agent: 'claude',
+              status: 'working',
+              title: 'dc200318ea8f',
+              cwd: '/home/alice/ops-tool',
+            },
+          ],
+        },
+      ],
+    },
+  })
+
+  const { rows } = listAgents([devSess, autoSess])
+  const inputs = rows.map((r) => {
+    const m = r.s.meta
+    const hs = m?.t === 'tmux' ? m.host_short : undefined
+    const pTitle = paneName(r.a, hs)
+    return {
+      key: r.key,
+      sessionKey: tmuxSessionGroupKey(r.s),
+      hostName: r.s.host_name,
+      sessionName: (m?.t === 'tmux' ? m.session : '') || r.s.mux_session || '',
+      hostShort: hs,
+      windowName: r.ws,
+      windowIndex: r.wsNum,
+      autoRename: r.wsAutoRename,
+      paneId: r.a.pane_id,
+      paneIndex: r.a.pane_index,
+      currentCmd: r.a.current_cmd,
+      agent: r.a.agent,
+      cwd: r.a.cwd,
+      paneTitle: pTitle,
+      sessionTitle: (r.a.agent === 'codex' && r.a.thread_title) || pTitle,
+    }
+  })
+
+  // Two hosts (hosts=2): host name appears in subtitle.
+  const labels = resolveTmuxRowLabels(inputs, { hosts: 2, hasAgentIcon: () => true })
+  const byPane = (pid) => labels.get(rows.find((r) => r.a.pane_id === pid).key)
+
+  assert.deepEqual(byPane('%8'), { title: 'Approve DB migration', where: 'tmux-box · dev · backend' })
+  assert.deepEqual(byPane('%9'), { title: 'Refactor nav bar', where: 'tmux-box · dev · frontend' })
+  assert.deepEqual(byPane('%10'), { title: 'Fix auth', where: 'tmux-box · dev · frontend' })
+  // Auto-named window "sleep" and default hostname title "dc200318ea8f" are both omitted.
+  assert.deepEqual(byPane('%11'), { title: 'ops-tool', where: 'tmux-box · corral-admin' })
+
+  // rowTitle (palette / status bar) also omits host_short and falls back to cwd basename.
+  assert.equal(rowTitle(rows.find((r) => r.a.pane_id === '%11')), 'ops-tool')
+  assert.equal(
+    tmuxSingleSubtitle({ hostName: 'tmux-box', sessionName: 'corral-admin', windowName: 'sleep', autoRename: true, currentCmd: 'sleep', title: 'ops-tool' }),
+    'tmux-box · corral-admin',
+  )
+
+  // Conversation topbar uses the exact same title and subtitle from selfRow.
+  const row8 = byPane('%8')
+  const header = resolvePaneHeader({
+    selfRow: { key: 'k8', title: row8.title, where: row8.where, program: 'claude' },
+    selfKey: 'k8',
+  })
+  assert.equal(header.title, 'Approve DB migration')
+  assert.equal(header.where, 'tmux-box · dev · backend')
+}
+
+// 5. Default hostname pane title omission and non-matching pane title in subtitle.
+{
+  assert.equal(isTmuxHostTitle('dc200318ea8f', 'dc200318ea8f'), true)
+  assert.equal(isTmuxHostTitle('DC200318EA8F', 'dc200318ea8f'), true)
+  assert.equal(isTmuxHostTitle('Approve DB migration', 'dc200318ea8f'), false)
+  assert.equal(
+    paneName({ pane_id: '%0', agent: 'claude', status: 'idle', title: 'dc200318ea8f', cwd: '/home/alice/app' }, 'dc200318ea8f'),
+    '',
+  )
+
+  // When a log/thread title differs from paneTitle, non-hostname paneTitle is shown in subtitle.
+  const labels = resolveTmuxRowLabels(
+    [
+      {
+        key: 'a',
+        sessionKey: 's1',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        hostShort: 'dc200318ea8f',
+        windowName: 'sleep',
+        windowIndex: 0,
+        autoRename: true,
+        paneId: '%1',
+        paneIndex: 0,
+        currentCmd: 'sleep',
+        agent: 'claude',
+        cwd: '/home/alice/proj-api',
+        paneTitle: 'Approve DB migration',
+        sessionTitle: 'Renamed task',
+      },
+      {
+        key: 'b',
+        sessionKey: 's2',
+        hostName: 'tmux-box',
+        sessionName: 'ops',
+        hostShort: 'dc200318ea8f',
+        windowName: 'bash',
+        windowIndex: 0,
+        autoRename: true,
+        paneId: '%2',
+        paneIndex: 0,
+        currentCmd: 'bash',
+        agent: 'claude',
+        cwd: '/home/alice',
+        paneTitle: 'dc200318ea8f',
+        sessionTitle: '',
+      },
+    ],
+    { hosts: 2, hasAgentIcon: () => true },
+  )
+  assert.deepEqual(labels.get('a'), { title: 'Renamed task', where: 'tmux-box · dev · Approve DB migration' })
+  assert.deepEqual(labels.get('b'), { title: '~', where: 'tmux-box · ops' })
+}
+
+// 6. Duplicate titles within the same tmux session put the distinguishing token FIRST.
+{
+  const labels = resolveTmuxRowLabels(
+    [
+      // Same explicit window "frontend", two panes with same cwd title "proj-web" -> frontend.0 / frontend.1 first!
+      {
+        key: 'same-win-0',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'frontend',
+        windowIndex: 1,
+        autoRename: false,
+        paneId: '%1',
+        paneIndex: 0,
+        currentCmd: 'claude',
+        agent: 'claude',
+        cwd: '/home/alice/proj-web',
+        paneTitle: '',
+        sessionTitle: '',
+      },
+      {
+        key: 'same-win-1',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'frontend',
+        windowIndex: 1,
+        autoRename: false,
+        paneId: '%2',
+        paneIndex: 1,
+        currentCmd: 'codex',
+        agent: 'codex',
+        cwd: '/home/alice/proj-web',
+        paneTitle: '',
+        sessionTitle: '',
+      },
+      // Auto-named window 2, two panes at home "~" -> 2.0 / 2.1 first (never leaking "sleep")!
+      {
+        key: 'auto-0',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'sleep',
+        windowIndex: 2,
+        autoRename: true,
+        paneId: '%3',
+        paneIndex: 0,
+        currentCmd: 'sleep',
+        agent: 'claude',
+        cwd: '/home/alice',
+        paneTitle: '',
+        sessionTitle: '',
+      },
+      {
+        key: 'auto-1',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'sleep',
+        windowIndex: 2,
+        autoRename: true,
+        paneId: '%4',
+        paneIndex: 1,
+        currentCmd: 'sleep',
+        agent: 'claude',
+        cwd: '/home/alice',
+        paneTitle: '',
+        sessionTitle: '',
+      },
+      // Same cached title "Fix bug", distinct pane titles "API" vs "UI" -> pane title first!
+      {
+        key: 'pt-0',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'backend',
+        windowIndex: 0,
+        autoRename: false,
+        paneId: '%5',
+        paneIndex: 0,
+        currentCmd: 'claude',
+        agent: 'claude',
+        cwd: '/home/alice/api',
+        paneTitle: 'API',
+        sessionTitle: 'Fix bug',
+      },
+      {
+        key: 'pt-1',
+        sessionKey: 's-dev',
+        hostName: 'tmux-box',
+        sessionName: 'dev',
+        windowName: 'frontend',
+        windowIndex: 1,
+        autoRename: false,
+        paneId: '%6',
+        paneIndex: 2,
+        currentCmd: 'claude',
+        agent: 'claude',
+        cwd: '/home/alice/web',
+        paneTitle: 'UI',
+        sessionTitle: 'Fix bug',
+      },
+      // Different tmux session with same title "proj-web" -> NOT treated as duplicate!
+      {
+        key: 'other-sess',
+        sessionKey: 's-other',
+        hostName: 'tmux-box',
+        sessionName: 'other',
+        windowName: 'main',
+        windowIndex: 0,
+        autoRename: false,
+        paneId: '%9',
+        paneIndex: 0,
+        currentCmd: 'claude',
+        agent: 'claude',
+        cwd: '/home/alice/proj-web',
+        paneTitle: '',
+        sessionTitle: '',
+      },
+    ],
+    { hosts: 2, hasAgentIcon: () => true },
+  )
+
+  assert.deepEqual(labels.get('same-win-0'), { title: 'proj-web', where: 'frontend.0 · tmux-box · dev' })
+  assert.deepEqual(labels.get('same-win-1'), { title: 'proj-web', where: 'frontend.1 · tmux-box · dev' })
+  assert.deepEqual(labels.get('auto-0'), { title: '~', where: '2.0 · tmux-box · dev' })
+  assert.deepEqual(labels.get('auto-1'), { title: '~', where: '2.1 · tmux-box · dev' })
+  assert.deepEqual(labels.get('pt-0'), { title: 'Fix bug', where: 'API · tmux-box · dev · backend' })
+  assert.deepEqual(labels.get('pt-1'), { title: 'Fix bug', where: 'UI · tmux-box · dev · frontend' })
+  assert.deepEqual(labels.get('other-sess'), { title: 'proj-web', where: 'tmux-box · other · main' })
+}
+
+// 7. Waiting second line for tmux rows (screen read + waitingFor / wait_kind, zh & en).
+{
+  const makeFmt = (lang) => ({
+    waitApprove: (s) => (lang === 'zh-CN' ? `等你批准：${s}` : `Waiting for your approval: ${s}`),
+    waitAnswer: (s) => (lang === 'zh-CN' ? `等你回答：${s}` : `Waiting for your answer: ${s}`),
+    questionText: (q) => q,
+    waitKindLabel: (k) => (lang === 'zh-CN' ? askTextData.waitKinds[k]?.zh ?? '' : askTextData.waitKinds[k]?.en ?? ''),
+  })
+  const zh = makeFmt('zh-CN')
+  const en = makeFmt('en')
+
+  // Claude Bash approval screen (e2e-scene.sh shape).
+  const claudeBashScreen = [
+    '────────────────────────────────────────',
+    'Bash command',
+    '  Approve DB migration',
+    'Do you want to proceed?',
+    '❯ 1. Yes',
+    '  2. No',
+  ].join('\n')
+  assert.equal(tmuxWaitingNow({ screenText: claudeBashScreen, agent: 'claude', waitingFor: 'permission prompt' }, zh), '等你批准：Approve DB migration')
+  assert.equal(tmuxWaitingNow({ screenText: claudeBashScreen, agent: 'claude', waitingFor: 'permission prompt' }, en), 'Waiting for your approval: Approve DB migration')
+
+  // Claude Bash command with cd prefix and box gutter matches herdr format.
+  const claudeRuledScreen = [
+    '────────────────────────────────────────',
+    'Bash command',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    '│ cd /home/alice/app && go test ./... -run Integration',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    'Do you want to proceed?',
+    '❯ 1. Yes',
+    '  2. No',
+  ].join('\n')
+  assert.equal(tmuxWaitingNow({ screenText: claudeRuledScreen, agent: 'claude' }, zh), '等你批准：go test ./... -run Integration')
+
+  // Claude AskUserQuestion screen.
+  const claudeAskScreen = [
+    '────────────────────',
+    '☐ Database',
+    'Which database should we migrate first?',
+    '❯ 1. PostgreSQL',
+    '  2. SQLite',
+    '  3. Type something.',
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  assert.equal(tmuxWaitingNow({ screenText: claudeAskScreen, agent: 'claude', waitingFor: 'input needed' }, zh), '等你回答：Which database should we migrate first?')
+  assert.equal(tmuxWaitingNow({ screenText: claudeAskScreen, agent: 'claude', waitingFor: 'input needed' }, en), 'Waiting for your answer: Which database should we migrate first?')
+
+  // Codex command approval screen (e2e-scene.sh fake_codex shape).
+  const codexCmdScreen = [
+    'Would you like to run the following command?',
+    '  $ pytest -q',
+    '› 1. Yes, proceed (y)',
+    '  2. No, cancel (n)',
+  ].join('\n')
+  assert.equal(tmuxWaitingNow({ screenText: codexCmdScreen, agent: 'codex' }, zh), '等你批准：pytest -q')
+  assert.equal(tmuxWaitingNow({ screenText: codexCmdScreen, agent: 'codex' }, en), 'Waiting for your approval: pytest -q')
+
+  // Fallback to waitingFor / waitKind when screen hasn't been read yet (no extra remote call).
+  assert.equal(tmuxWaitingNow({ waitingFor: 'permission prompt' }, zh), '需要批准')
+  assert.equal(tmuxWaitingNow({ waitingFor: 'permission prompt' }, en), 'Approval needed')
+  assert.equal(tmuxWaitingNow({ waitingFor: 'input needed' }, zh), '需要回答')
+  assert.equal(tmuxWaitingNow({ waitingFor: 'input needed' }, en), 'Question')
+  assert.equal(tmuxWaitingNow({ waitKind: 'plan' }, zh), '计划待批准')
+  assert.equal(tmuxWaitingNow({ waitKind: 'plan' }, en), 'Plan to approve')
+
+  // Nothing concrete known (generic "waiting" or non-answerable dialog) -> empty string (not shown).
+  assert.equal(tmuxWaitingNow({ waitingFor: 'dialog open' }, zh), '')
+  assert.equal(tmuxWaitingNow({ waitKind: 'waiting' }, zh), '')
+  assert.equal(tmuxWaitingNow({}, zh), '')
 }
 
 console.log('test-tmux-agents: ok')

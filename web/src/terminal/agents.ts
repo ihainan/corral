@@ -5,6 +5,7 @@ import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, wa
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
 import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
+import { isTmuxHostTitle, tmuxCwdName } from './tmuxRow'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -20,6 +21,8 @@ export interface AgentRow {
   a: HerdrAgent
   ws: string
   wsId: string // (its workspace's id: what renaming it names)
+  wsNum?: number // (its workspace/window number)
+  wsAutoRename?: boolean // (tmux #{automatic-rename}: true=on, false=off)
   status: AgentStatus
   last?: AgentStatus // (herdr lost: what it said last)
   lost?: boolean // (the gateway lost herdr after this summary)
@@ -89,10 +92,11 @@ export const paneTitle = (s: string) => s.replace(/^[\s·✢✳✶✻✽*⠀-⣿
 // (Nor where it is only the command the agent was started by — "claude
 // --enable-auto-mode" — as its pane shows it till the agent names it: 11-15.)
 const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
-export const paneName = (a: HerdrAgent) => {
+export const paneName = (a: HerdrAgent, hostShort?: string) => {
   if (a.thread_title) return a.thread_title
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)
   let t = a.bare_title ? '' : paneTitle(a.title)
+  if (isTmuxHostTitle(t, hostShort)) return ''
   if (isDevin(a.agent)) {
     t = t.replace(/^devin:\s*/i, '')
     if (t === a.cwd.split('/').filter(Boolean).pop()) t = ''
@@ -124,7 +128,8 @@ export function listAgents(sessions: SessionInfo[]): { rows: AgentRow[]; others:
         // (Of two tabs' word, a current summary's over one the gateway lost.)
         if (had && !(had.lost && !m.lost)) continue
         const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
-        byKey.set(key, m.lost ? { key, s, a, ws: w.label, wsId: w.id, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ws: w.label, wsId: w.id, ...withBg(key, a, known, now) })
+        const wsMeta = { ws: w.label, wsId: w.id, wsNum: w.number, wsAutoRename: w.auto_rename }
+        byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
       }
     }
     // A tmux session with no agent panes stays in "others" so users can still open it.
@@ -305,7 +310,13 @@ export function countedAgents(): { waiting: AgentRow[]; working: AgentRow[] } {
 // What an agent is called where it is listed alone (the palette, the status
 // bar's list): a Codex's or Antigravity's thread, the conversation's title,
 // the pane's, its folder, its program.
-export const rowTitle = (r: AgentRow) => ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || titleRead(r) || paneName(r.a) || r.a.cwd.split('/').filter(Boolean).pop() || r.a.agent
+export const rowTitle = (r: AgentRow) => {
+  const hostShort = r.s.meta?.t === 'tmux' ? r.s.meta.host_short : undefined
+  const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || titleRead(r) || paneName(r.a, hostShort)
+  if (named) return named
+  if (r.s.persistence === 'tmux') return tmuxCwdName(r.a.cwd) || r.a.agent
+  return r.a.cwd.split('/').filter(Boolean).pop() || r.a.agent
+}
 
 // Agents at work across the sessions, each once (the status bar's count).
 export function workingAgents(list: SessionInfo[]): number {

@@ -1,0 +1,371 @@
+import type { HerdrAgent, SessionInfo } from '../api'
+import { readAskScreen } from './askScreen'
+import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from './menu'
+
+// Pure formatting helpers for tmux per-pane agent rows (sidebar, PhoneList,
+// conversation header, tabs, command palette) — tested directly in
+// web/scripts/test-tmux-agents.mjs without React or DOM dependencies.
+
+const HOME_DIR_RE = /^(?:\/home\/[^/]+|\/Users\/[^/]+|\/root)$/
+const CD_PREFIX_RE = /^cd\s+(?:"[^"]*"|'[^']*'|[^\s&;|]+)\s*&&\s*/
+const GUTTER_RE = /^(\s*)│ ?/
+const GENERIC_PROCEED_RE = /^(?:Do|Would) you (?:want|like) to proceed\?$/i
+const MAX_WAIT_DETAIL = 120
+
+// Directory label for tmux row fallback: last path component, or "~" for a
+// user's home directory (empty only when cwd is empty).
+export function tmuxCwdName(cwd?: string): string {
+  const raw = (cwd ?? '').trim()
+  if (!raw) return ''
+  if (raw === '~') return '~'
+  const p = raw.replace(/\/+$/, '')
+  if (!p) return '/'
+  if (HOME_DIR_RE.test(p)) return '~'
+  return p.slice(p.lastIndexOf('/') + 1)
+}
+
+// Whether a tmux pane title is just tmux's default short hostname (#{host_short}).
+export function isTmuxHostTitle(title?: string, hostShort?: string): boolean {
+  const t = (title ?? '').trim()
+  const hs = (hostShort ?? '').trim()
+  return !!t && !!hs && t.toLowerCase() === hs.toLowerCase()
+}
+
+// Whether a tmux window was explicitly named by the user rather than
+// auto-named by tmux's automatic-rename option.
+export function isExplicitTmuxWindow(opts: {
+  windowName?: string
+  autoRename?: boolean
+  currentCmd?: string
+}): boolean {
+  const name = (opts.windowName ?? '').trim()
+  if (!name || name === '~') return false
+  if (opts.autoRename === true) return false
+  if (opts.autoRename === false) return true
+  const cmd = (opts.currentCmd ?? '').trim()
+  return !cmd || name !== cmd
+}
+
+// Canonical identity of the tmux session a row belongs to, used to scope
+// duplicate-title disambiguation to rows within the same tmux session.
+export function tmuxSessionGroupKey(
+  s: Pick<SessionInfo, 'id' | 'host_id' | 'mux_session' | 'meta'>,
+): string {
+  const m = s.meta?.t === 'tmux' ? s.meta : undefined
+  return `${s.host_id}|${m?.socket_path ?? ''}|${m?.server_pid ?? ''}|${m?.session_id || m?.session || s.mux_session || s.id}`
+}
+
+// Title priority for a tmux agent row:
+//   1. Agent's own session title (thread_title / log title / non-default pane title)
+//   2. Last directory component of cwd ("~" for home directory)
+//   3. Agent program name
+export function tmuxRowTitle(input: {
+  sessionTitle?: string
+  cwd?: string
+  agent: string
+}): string {
+  const st = (input.sessionTitle ?? '').trim()
+  if (st) return st
+  return tmuxCwdName(input.cwd) || input.agent
+}
+
+export interface TmuxLabelInput {
+  key: string
+  sessionKey: string
+  hostName: string
+  sessionName: string
+  hostShort?: string
+  windowName?: string
+  windowIndex?: number
+  autoRename?: boolean
+  paneId: string
+  paneIndex?: number
+  currentCmd?: string
+  agent: string
+  cwd: string
+  // Cleaned pane title (after stripping spinners, launch commands, bare_title,
+  // and default host_short).
+  paneTitle: string
+  // Agent's own session title (thread_title / cached log title / paneTitle).
+  sessionTitle: string
+}
+
+function dedupeParts(parts: string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of parts) {
+    const p = raw.trim()
+    if (!p || seen.has(p)) continue
+    seen.add(p)
+    out.push(p)
+  }
+  return out
+}
+
+// Resolve { title, where } for all tmux AgentRow entries at once so duplicate
+// titles within the same tmux session get distinguishing info placed FIRST in
+// `where` (preventing narrow sidebars from truncating it away).
+export function resolveTmuxRowLabels(
+  items: ReadonlyArray<TmuxLabelInput>,
+  opts: { hosts: number; hasAgentIcon?: (agent: string) => boolean },
+): Map<string, { title: string; where: string }> {
+  type Prepared = {
+    item: TmuxLabelInput
+    title: string
+    explicitWin: string
+    pTitle: string
+    dupKey: string
+  }
+
+  const prepared: Prepared[] = []
+  const groups = new Map<string, Prepared[]>()
+
+  for (const item of items) {
+    const title = tmuxRowTitle({
+      sessionTitle: item.sessionTitle,
+      cwd: item.cwd,
+      agent: item.agent,
+    })
+    const explicitWin = isExplicitTmuxWindow({
+      windowName: item.windowName,
+      autoRename: item.autoRename,
+      currentCmd: item.currentCmd,
+    })
+      ? (item.windowName ?? '').trim()
+      : ''
+    const rawPaneTitle = (item.paneTitle ?? '').trim()
+    const pTitle =
+      rawPaneTitle && rawPaneTitle !== title && !isTmuxHostTitle(rawPaneTitle, item.hostShort)
+        ? rawPaneTitle
+        : ''
+    const dupKey = `${item.sessionKey}\x00${title}`
+    const entry: Prepared = { item, title, explicitWin, pTitle, dupKey }
+    prepared.push(entry)
+    const list = groups.get(dupKey)
+    if (list) list.push(entry)
+    else groups.set(dupKey, [entry])
+  }
+
+  const out = new Map<string, { title: string; where: string }>()
+  for (const entry of prepared) {
+    const { item, title, explicitWin, pTitle, dupKey } = entry
+    const host = opts.hosts > 1 ? item.hostName : ''
+    const tmuxSess = item.sessionName && item.sessionName !== title ? item.sessionName : ''
+    const winRef = explicitWin && explicitWin !== title && explicitWin !== tmuxSess ? explicitWin : ''
+    const unknownAgent = opts.hasAgentIcon?.(item.agent) ? '' : item.agent
+    const group = groups.get(dupKey)!
+
+    if (group.length <= 1) {
+      const parts = dedupeParts([host, tmuxSess, winRef, pTitle, unknownAgent])
+      out.set(item.key, { title, where: parts.join(' · ') })
+      continue
+    }
+
+    // Duplicate titles in the same tmux session: choose the most informative
+    // unique distinguisher and place it FIRST so narrow lists never clip it.
+    const pTitleCount = pTitle ? group.filter((g) => g.pTitle === pTitle).length : 0
+    const winCount = explicitWin ? group.filter((g) => g.explicitWin === explicitWin).length : 0
+    let distinguisher = ''
+    let winIncluded = false
+    let pTitleIncluded = false
+
+    if (pTitle && pTitleCount === 1) {
+      distinguisher = pTitle
+      pTitleIncluded = true
+    } else if (explicitWin && explicitWin !== title && winCount === 1) {
+      distinguisher = explicitWin
+      winIncluded = true
+    } else {
+      const winBase = explicitWin || (item.windowIndex !== undefined ? String(item.windowIndex) : '')
+      if (winBase && item.paneIndex !== undefined) {
+        distinguisher = `${winBase}.${item.paneIndex}`
+        winIncluded = !!explicitWin
+      } else if (explicitWin) {
+        distinguisher = `${explicitWin} ${item.paneId}`
+        winIncluded = true
+      } else {
+        distinguisher = item.paneId
+      }
+    }
+
+    const parts = dedupeParts([
+      distinguisher,
+      host,
+      tmuxSess,
+      winIncluded ? '' : winRef,
+      pTitleIncluded ? '' : pTitle,
+      unknownAgent,
+    ])
+    out.set(item.key, { title, where: parts.join(' · ') })
+  }
+
+  return out
+}
+
+// Helper for palette / single-row contexts that only need one tmux row's subtitle.
+export function tmuxSingleSubtitle(opts: {
+  hostName?: string
+  sessionName?: string
+  windowName?: string
+  autoRename?: boolean
+  currentCmd?: string
+  title?: string
+}): string {
+  const title = (opts.title ?? '').trim()
+  const sess = (opts.sessionName ?? '').trim()
+  const explicitWin = isExplicitTmuxWindow({
+    windowName: opts.windowName,
+    autoRename: opts.autoRename,
+    currentCmd: opts.currentCmd,
+  })
+    ? (opts.windowName ?? '').trim()
+    : ''
+  return dedupeParts([
+    opts.hostName ?? '',
+    sess && sess !== title ? sess : '',
+    explicitWin && explicitWin !== title && explicitWin !== sess ? explicitWin : '',
+  ]).join(' · ')
+}
+
+// Waiting-explanation line helpers -----------------------------------------
+
+export interface TmuxWaitFormatter {
+  waitApprove: (s: string) => string
+  waitAnswer: (s: string) => string
+  questionText: (q: string) => string
+  waitKindLabel: (kind: string) => string
+}
+
+function clipDetail(s: string): string {
+  const flat = s.replace(/\s+/g, ' ').trim()
+  if (!flat) return ''
+  return flat.length > MAX_WAIT_DETAIL ? flat.slice(0, MAX_WAIT_DETAIL - 1) + '…' : flat
+}
+
+function firstPromptLine(lines: string[], stripCd: boolean): string {
+  const rules = lines.flatMap((l, i) => (dashedRule.test(l) ? [i] : []))
+  const main = rules.length >= 2 ? lines.slice(rules[0] + 1, rules[rules.length - 1]) : lines
+  for (const raw of main) {
+    if (dashedRule.test(raw)) continue
+    let l = raw.replace(GUTTER_RE, '').trim()
+    if (!l) continue
+    if (stripCd) l = l.replace(CD_PREFIX_RE, '').trim()
+    if (l) return l
+  }
+  return ''
+}
+
+// Extract a concise waiting explanation from a terminal screen snapshot that
+// was already read (e.g. by InlineReply / ReplyDialog). Returns "" when no
+// actionable approval/question prompt is recognized.
+export function tmuxWaitTextFromScreen(
+  text: string | undefined,
+  agent: string | undefined,
+  fmt: TmuxWaitFormatter,
+): string {
+  if (!text || !text.trim()) return ''
+
+  const ask = readAskScreen(text)
+  if (ask.kind === 'question' && ask.question) {
+    return fmt.waitAnswer(clipDetail(ask.question))
+  }
+  if (ask.kind === 'plan') {
+    return fmt.waitKindLabel('plan')
+  }
+
+  const cx = codexAsk(text)
+  if (cx) {
+    if (cx.kind === 'question' && cx.question) {
+      return fmt.waitAnswer(clipDetail(cx.question))
+    }
+    if (cx.kind === 'run') {
+      const dollarLine = cx.lines.find((l) => /^\s*\$\s+/.test(l))
+      const rawCmd = dollarLine
+        ? dollarLine.replace(/^\s*\$\s+/, '').replace(CD_PREFIX_RE, '').trim()
+        : (cx.lines.find((l) => l.trim() && !/^(?:Environment|Reason|Permission rule):/i.test(l.trim())) ?? '').trim()
+      if (rawCmd) return fmt.waitApprove(clipDetail(rawCmd))
+    }
+    if (cx.kind === 'edits') {
+      const dest = cx.lines.find((l) => /^Destination:\s*/i.test(l.trim()))
+      const desc = cx.lines.find((l) => /^Description:\s*/i.test(l.trim()))
+      const raw = dest
+        ? dest.trim().replace(/^Destination:\s*/i, '')
+        : desc
+          ? desc.trim().replace(/^Description:\s*/i, '')
+          : (cx.lines.find((l) => l.trim()) ?? '')
+      if (raw.trim()) return fmt.waitApprove(clipDetail(raw))
+    }
+    if (cx.kind === 'trust' || cx.kind === 'update') {
+      const q = clipDetail(fmt.questionText(cx.question))
+      if (q) return q
+    }
+  }
+
+  const dv = devinAsk(text)
+  if (dv) {
+    if (dv.kind === 'exec') {
+      const dollarLine = dv.lines.find((l) => /^\s*\$\s+/.test(l))
+      const cmd = dollarLine ? dollarLine.replace(/^\s*\$\s+/, '').replace(CD_PREFIX_RE, '').trim() : dv.title
+      if (cmd) return fmt.waitApprove(clipDetail(cmd))
+    } else if (dv.title) {
+      return fmt.waitApprove(clipDetail(dv.title))
+    }
+  }
+
+  const block = promptBlock(text)
+  if (block) {
+    const line = firstPromptLine(block.lines, /^Bash command$/i.test(block.head))
+    if (line) return fmt.waitApprove(clipDetail(line))
+  }
+
+  if (choices(text, agent).length > 0) {
+    const q = question(text)
+    if (q) {
+      if (asksQuestion(text)) return fmt.waitAnswer(clipDetail(q))
+      if (!GENERIC_PROCEED_RE.test(q.trim())) return clipDetail(fmt.questionText(q))
+    }
+  }
+
+  return ''
+}
+
+// Fallback waiting explanation derived solely from conversation locate's
+// `waitingFor` or the watcher's classified `wait_kind` (never returns generic
+// "Waiting for you" so rows without specific wait metadata stay clean).
+export function tmuxWaitTextFromKind(
+  opts: { waitingFor?: string; waitKind?: string },
+  fmt: TmuxWaitFormatter,
+): string {
+  const wf = (opts.waitingFor ?? '').trim().toLowerCase()
+  let kind = ''
+  if (wf === 'input needed') {
+    kind = 'question'
+  } else if (wf === 'permission prompt' || wf === 'sandbox request' || wf === 'worker request') {
+    kind = 'approve'
+  } else if (opts.waitKind && opts.waitKind !== 'waiting') {
+    kind = opts.waitKind
+  }
+  if (kind === 'approve' || kind === 'question' || kind === 'plan' || kind === 'confirm' || kind === 'relogin') {
+    return fmt.waitKindLabel(kind)
+  }
+  return ''
+}
+
+// Combined second-line waiting text for a blocked tmux row (after log-based
+// glanceOf): prefers cached screen prompt detail, falls back to waitingFor /
+// wait_kind classification, or "" when nothing concrete is known.
+export function tmuxWaitingNow(
+  opts: {
+    screenText?: string
+    agent?: string
+    waitingFor?: string
+    waitKind?: string
+  },
+  fmt: TmuxWaitFormatter,
+): string {
+  const fromScreen = tmuxWaitTextFromScreen(opts.screenText, opts.agent, fmt)
+  if (fromScreen) return fromScreen
+  return tmuxWaitTextFromKind({ waitingFor: opts.waitingFor, waitKind: opts.waitKind }, fmt)
+}
+
+export type TmuxAgentLike = Pick<HerdrAgent, 'agent' | 'title' | 'cwd' | 'thread_title' | 'bare_title'>

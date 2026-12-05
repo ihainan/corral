@@ -594,6 +594,9 @@ export interface HerdrAgent {
   wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
   // True when the pane's latest ended turn was interrupted by the user.
   interrupted?: boolean
+  // Tmux-only pane metadata (omitted for herdr panes).
+  pane_index?: number
+  current_cmd?: string
 }
 
 export interface HerdrWorkspace {
@@ -602,6 +605,7 @@ export interface HerdrWorkspace {
   number: number
   status: string
   focused: boolean
+  auto_rename?: boolean // tmux #{automatic-rename} option (omitted for herdr)
   agents: HerdrAgent[]
 }
 
@@ -625,6 +629,7 @@ export interface TmuxSummary {
   session_id?: string
   server_pid?: string
   socket_path?: string
+  host_short?: string
   workspaces: HerdrWorkspace[]
   waiting: number
   focused_window?: string

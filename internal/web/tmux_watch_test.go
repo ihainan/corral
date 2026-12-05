@@ -829,13 +829,19 @@ func TestTmuxListPanesRealTmuxFixture(t *testing.T) {
 	if out, err := runTmux("resize-pane", "-Z"); err != nil {
 		t.Fatalf("tmux resize-pane -Z failed: %v (%s)", err, out)
 	}
+	// Add a second window WITHOUT -n so tmux keeps automatic-rename=on and default host_short pane_title.
+	if out, err := runTmux("new-window", "-t", "$0", "-c", workDir, "sleep 30"); err != nil {
+		t.Fatalf("tmux new-window failed: %v (%s)", err, out)
+	}
 
 	us := "\x1f"
 	formatStr := strings.Join([]string{
 		"#{socket_path}", "#{pid}", "#{session_id}", "#{session_name}", "#{session_attached}",
 		"#{window_id}", "#{window_index}", "#{window_name}", "#{window_active}", "#{window_zoomed_flag}",
+		"#{?automatic-rename,1,0}",
 		"#{pane_id}", "#{pane_index}", "#{pane_pid}", "#{pane_tty}", "#{pane_current_command}",
-		"#{pane_current_path}", "#{pane_active}", "#{pane_dead}", "#{?@corral_ephemeral,1,0}", "#{pane_title}",
+		"#{pane_current_path}", "#{pane_active}", "#{pane_dead}", "#{?@corral_ephemeral,1,0}",
+		"#{host_short}", "#{pane_title}",
 	}, us)
 	raw, err := runTmux("list-panes", "-a", "-F", formatStr)
 	if err != nil {
@@ -843,10 +849,12 @@ func TestTmuxListPanesRealTmuxFixture(t *testing.T) {
 	}
 
 	panes := parseTmuxListPanes(raw)
-	if len(panes) != 2 {
-		t.Fatalf("parseTmuxListPanes(real tmux) got %d panes, want 2 (raw=%q)", len(panes), raw)
+	if len(panes) != 3 {
+		t.Fatalf("parseTmuxListPanes(real tmux) got %d panes, want 3 (raw=%q)", len(panes), raw)
 	}
 	foundZoomedActive := false
+	foundExplicitWin := false
+	foundAutoWin := false
 	for _, p := range panes {
 		if !strings.HasPrefix(p.SocketPath, tmpDir) {
 			t.Fatalf("unexpected socket_path %q (want under %q)", p.SocketPath, tmpDir)
@@ -857,21 +865,38 @@ func TestTmuxListPanesRealTmuxFixture(t *testing.T) {
 		if p.SessionName != sessName {
 			t.Fatalf("SessionName = %q, want %q (raw=%q)", p.SessionName, sessName, raw)
 		}
-		if p.WindowName != winName {
-			t.Fatalf("WindowName = %q, want %q (raw=%q)", p.WindowName, winName, raw)
-		}
 		if p.CurrentPath != workDir {
 			t.Fatalf("CurrentPath = %q, want %q", p.CurrentPath, workDir)
 		}
-		if !p.WindowZoomed {
-			t.Fatalf("expected WindowZoomed=true after resize-pane -Z: %+v", p)
+		if !p.WindowAutoRenameSet {
+			t.Fatalf("expected WindowAutoRenameSet=true in 22-col real tmux output: %+v", p)
 		}
-		if p.PaneActive && p.PaneTitle == `Approve\x | 中文` {
-			foundZoomedActive = true
+		if p.HostShort == "" {
+			t.Fatalf("expected non-empty HostShort in 22-col real tmux output: %+v", p)
+		}
+		if p.WindowName == winName {
+			foundExplicitWin = true
+			if p.WindowAutoRename {
+				t.Fatalf("explicitly named window %q should have WindowAutoRename=false: %+v", winName, p)
+			}
+			if !p.WindowZoomed {
+				t.Fatalf("expected WindowZoomed=true after resize-pane -Z: %+v", p)
+			}
+			if p.PaneActive && p.PaneTitle == `Approve\x | 中文` {
+				foundZoomedActive = true
+			}
+		} else {
+			foundAutoWin = true
+			if !p.WindowAutoRename {
+				t.Fatalf("auto-renamed window %q should have WindowAutoRename=true: %+v", p.WindowName, p)
+			}
+			if !isTmuxDefaultHostTitle(p.PaneTitle, p.HostShort) {
+				t.Fatalf("expected default pane title %q to match host_short %q", p.PaneTitle, p.HostShort)
+			}
 		}
 	}
-	if !foundZoomedActive {
-		t.Fatalf("expected active zoomed pane with special-char title, got %+v (raw=%q)", panes, raw)
+	if !foundZoomedActive || !foundExplicitWin || !foundAutoWin {
+		t.Fatalf("expected zoomed explicit pane and auto-renamed window, got zoomed=%v explicit=%v auto=%v panes=%+v (raw=%q)", foundZoomedActive, foundExplicitWin, foundAutoWin, panes, raw)
 	}
 }
 
@@ -1616,5 +1641,91 @@ func TestTmuxWatchLifecycleFallbackAndMonotonicPublish(t *testing.T) {
 
 	if string(tmuxSess.Info().Meta) != string(idleJSON) {
 		t.Fatalf("stale seq=1 overwrote newer seq=2: got %s, want %s", string(tmuxSess.Info().Meta), string(idleJSON))
+	}
+}
+
+func TestTmuxListPanes22ColAndSummaryTitles(t *testing.T) {
+	// 22-col escaped lines (tmux 3.5a format): explicit window (auto_rename=0),
+	// auto-renamed window (auto_rename=1) with default host_short title,
+	// Codex thread title, and malformed rows that must be rejected.
+	sep := `\037`
+	goodExplicit := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`,
+		`@7`, `0`, `backend`, `1`, `0`, `0`,
+		`%8`, `0`, `244005`, `/dev/pts/5`, `python3`, `/home/alice/proj-api`,
+		`0`, `0`, `0`, `dc200318ea8f`, `Approve DB migration`,
+	}, sep)
+	goodCodex := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`,
+		`@8`, `1`, `frontend`, `0`, `0`, `0`,
+		`%9`, `1`, `244010`, `/dev/pts/6`, `codex`, `/home/alice/proj-cli`,
+		`1`, `0`, `0`, `dc200318ea8f`, `Fix auth | proj-cli`,
+	}, sep)
+	goodAutoHostTitle := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`,
+		`@9`, `2`, `sleep`, `0`, `0`, `1`,
+		`%10`, `0`, `244020`, `/dev/pts/7`, `sleep`, `/home/alice/proj-web`,
+		`1`, `0`, `0`, `dc200318ea8f`, `dc200318ea8f`,
+	}, sep)
+	badAutoRename := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`,
+		`@9`, `2`, `sleep`, `0`, `0`, `maybe`,
+		`%11`, `0`, `244021`, `/dev/pts/8`, `sleep`, `/home/alice/proj-web`,
+		`1`, `0`, `0`, `dc200318ea8f`, `ok`,
+	}, sep)
+	badHostShort := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`,
+		`@9`, `2`, `sleep`, `0`, `0`, `1`,
+		`%12`, `0`, `244022`, `/dev/pts/9`, `sleep`, `/home/alice/proj-web`,
+		`1`, `0`, `0`, `bad host`, `ok`,
+	}, sep)
+
+	raw := strings.Join([]string{goodExplicit, goodCodex, goodAutoHostTitle, badAutoRename, badHostShort}, "\n")
+	panes := parseTmuxListPanes(raw)
+	if len(panes) != 3 {
+		t.Fatalf("parseTmuxListPanes(22-col) got %d panes, want 3: %+v", len(panes), panes)
+	}
+	if panes[0].WindowAutoRename || !panes[0].WindowAutoRenameSet || panes[0].HostShort != "dc200318ea8f" {
+		t.Fatalf("pane[0] unexpected auto_rename/host_short: %+v", panes[0])
+	}
+	if !panes[2].WindowAutoRename || !panes[2].WindowAutoRenameSet || panes[2].HostShort != "dc200318ea8f" {
+		t.Fatalf("pane[2] unexpected auto_rename/host_short: %+v", panes[2])
+	}
+
+	// Verify applyScan propagates host_short, auto_rename, pane_index, current_cmd,
+	// Codex thread_title, and bare_title for default host_short pane titles.
+	tr := newTmuxSessionTracker()
+	matched := map[string]*convoProc{
+		tmuxPaneMatchKey("504", "%8"):  {agent: "claude", pid: 244005, start: 100, cwd: "/home/alice/proj-api", procStatus: "waiting", waitingFor: "permission prompt"},
+		tmuxPaneMatchKey("504", "%9"):  {agent: "codex", pid: 244010, start: 200, cwd: "/home/alice/proj-cli", codexTurnState: "working"},
+		tmuxPaneMatchKey("504", "%10"): {agent: "claude", pid: 244020, start: 300, cwd: "/home/alice/proj-web", procStatus: "idle"},
+	}
+	res := tr.applyScan("dev", "$6", "504", "/tmp/tmux-1000/default", panes, matched, nil, 10000, time.UnixMilli(10000), nil)
+	if res.summary.HostShort != "dc200318ea8f" {
+		t.Fatalf("summary.HostShort = %q, want dc200318ea8f", res.summary.HostShort)
+	}
+	if len(res.summary.Workspaces) != 3 {
+		t.Fatalf("workspaces = %d, want 3", len(res.summary.Workspaces))
+	}
+	// Window 0 ("backend"): explicit (auto_rename=false), pane_index=0, non-bare title.
+	w0 := res.summary.Workspaces[0]
+	if w0.AutoRename == nil || *w0.AutoRename {
+		t.Fatalf("w0.AutoRename = %v, want false", w0.AutoRename)
+	}
+	if w0.Agents[0].PaneIndex == nil || *w0.Agents[0].PaneIndex != 0 || w0.Agents[0].CurrentCmd != "python3" || w0.Agents[0].BareTitle {
+		t.Fatalf("w0.Agents[0] unexpected metadata: %+v", w0.Agents[0])
+	}
+	// Window 1 ("frontend"): Codex extracts thread_title="Fix auth", pane_index=1.
+	w1 := res.summary.Workspaces[1]
+	if w1.Agents[0].ThreadTitle != "Fix auth" || w1.Agents[0].BareTitle || w1.Agents[0].PaneIndex == nil || *w1.Agents[0].PaneIndex != 1 {
+		t.Fatalf("w1.Agents[0] unexpected codex metadata: %+v", w1.Agents[0])
+	}
+	// Window 2 ("sleep"): auto_rename=true, default host_short title marked bare_title=true.
+	w2 := res.summary.Workspaces[2]
+	if w2.AutoRename == nil || !*w2.AutoRename {
+		t.Fatalf("w2.AutoRename = %v, want true", w2.AutoRename)
+	}
+	if !w2.Agents[0].BareTitle || w2.Agents[0].CurrentCmd != "sleep" {
+		t.Fatalf("w2.Agents[0] expected BareTitle=true and CurrentCmd=sleep, got %+v", w2.Agents[0])
 	}
 }

@@ -333,7 +333,7 @@ tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; f
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
-  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}#{pane_dead}${us}#{?@corral_ephemeral,1,0}${us}#{pane_title}" 2>/dev/null); then
+  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}#{pane_dead}${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{pane_title}" 2>/dev/null); then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else

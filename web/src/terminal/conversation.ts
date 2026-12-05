@@ -428,6 +428,7 @@ interface Kept {
   pendingRename?: PendingRenameTitle
 }
 const kept = new Map<string, Kept>()
+const keptScreens = new Map<string, { text: string; agent?: string; at: number }>()
 const pendingRenames = new Map<string, PendingRenameTitle>()
 const KEEP = 40 // (as many as the agents' page keeps drawn — 20 tabs, each of two with a split — see its tabs)
 const keyOf = (session: string, pane?: string) => session + ' ' + (pane ?? '')
@@ -658,11 +659,39 @@ export function keptConvoState(sessionId: string, pane: string | undefined): Kep
 }
 registerKeptConvoReader(keptConvoState)
 
+// Remember the latest terminal screen text already read by ReplyDialog / InlineReply
+// so blocked sidebar rows can show the exact prompt without extra remote calls.
+export function noteKeptScreen(sessionId: string, pane: string | undefined, text: string, agent?: string) {
+  const key = keyOf(sessionId, pane)
+  const prev = keptScreens.get(key)
+  const at = Date.now()
+  if (prev && prev.text === text && prev.agent === agent) {
+    prev.at = at
+    return
+  }
+  keptScreens.delete(key)
+  keptScreens.set(key, { text, agent, at })
+  while (keptScreens.size > KEEP) keptScreens.delete(keptScreens.keys().next().value!)
+  notifyKept()
+}
+
+export function clearKeptScreen(sessionId: string, pane: string | undefined) {
+  if (keptScreens.delete(keyOf(sessionId, pane))) notifyKept()
+}
+
+export function keptScreen(sessionId: string, pane: string | undefined, since?: number): { text: string; agent?: string; at: number } | undefined {
+  const item = keptScreens.get(keyOf(sessionId, pane))
+  if (!item || (since && item.at < since)) return undefined
+  return item
+}
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
   pendingRenames.clear()
-  if (!kept.size) return
+  const had = kept.size > 0 || keptScreens.size > 0
   kept.clear()
+  keptScreens.clear()
+  if (!had) return
   notifyKept()
 }
 

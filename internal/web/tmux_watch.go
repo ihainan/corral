@@ -41,7 +41,8 @@ const (
 	tmuxListPanesMaxBytes  = 256 << 10
 	tmuxWatchMaxOutput     = convoLocateMax + tmuxListPanesMaxBytes
 	tmuxListPanesCols19    = 19 // legacy format without window_zoomed_flag
-	tmuxListPanesCols20    = 20 // current format with window_zoomed_flag at col 9
+	tmuxListPanesCols20    = 20 // previous format with window_zoomed_flag at col 9
+	tmuxListPanesCols22    = 22 // current format adding automatic-rename (col 10) and host_short (col 20)
 	tmuxInterruptArmWindow = 20 * time.Second
 )
 
@@ -59,6 +60,7 @@ type tmuxSummary struct {
 	SessionID     string           `json:"session_id,omitempty"`
 	ServerPID     string           `json:"server_pid,omitempty"`
 	SocketPath    string           `json:"socket_path,omitempty"`
+	HostShort     string           `json:"host_short,omitempty"`
 	Workspaces    []herdrWorkspace `json:"workspaces"`
 	Waiting       int              `json:"waiting"`
 	FocusedWindow string           `json:"focused_window,omitempty"`
@@ -70,26 +72,29 @@ type tmuxSummary struct {
 
 // tmuxPaneRecord is one row from the fixed read-only `tmux list-panes -a -F ...` query.
 type tmuxPaneRecord struct {
-	SocketPath   string
-	ServerPID    string
-	SessionID    string
-	SessionName  string
-	Attached     int
-	WindowID     string
-	WindowIndex  int
-	WindowName   string
-	WindowActive bool
-	WindowZoomed bool
-	PaneID       string
-	PaneIndex    int
-	PanePID      int64
-	PaneTTY      string
-	CurrentCmd   string
-	CurrentPath  string
-	PaneActive   bool
-	PaneDead     bool
-	Ephemeral    bool
-	PaneTitle    string
+	SocketPath          string
+	ServerPID           string
+	SessionID           string
+	SessionName         string
+	Attached            int
+	WindowID            string
+	WindowIndex         int
+	WindowName          string
+	WindowActive        bool
+	WindowZoomed        bool
+	WindowAutoRename    bool
+	WindowAutoRenameSet bool
+	PaneID              string
+	PaneIndex           int
+	PanePID             int64
+	PaneTTY             string
+	CurrentCmd          string
+	CurrentPath         string
+	PaneActive          bool
+	PaneDead            bool
+	Ephemeral           bool
+	HostShort           string
+	PaneTitle           string
 }
 
 func sanitizeTmuxText(s string, maxRunes int) string {
@@ -120,6 +125,26 @@ func isOctalDigit(b byte) bool {
 
 func isZeroOrOne(s string) bool {
 	return s == "0" || s == "1"
+}
+
+func isValidTmuxHostShort(s string) bool {
+	if len(s) > 255 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isTmuxDefaultHostTitle(paneTitle, hostShort string) bool {
+	hs := strings.TrimSpace(hostShort)
+	if hs == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(paneTitle), hs)
 }
 
 // unescapeTmuxField decodes tmux's printable-output escaping (`\\` -> `\`,
@@ -156,25 +181,40 @@ func unescapeTmuxField(s string) string {
 // by character according to tmux's escaping rules (`\\` -> `\`, `\ooo` -> byte).
 // Unescaped 0x1F bytes (including tmux 3.5a's `\037` escape sequence and raw
 // 0x1F from older tmux versions) act as field boundaries up to the last column
-// (pane_title). Supports both the 20-column format (with window_zoomed_flag at
-// col 9) and the 19-column format (with pane_id %N directly at col 9).
+// (pane_title). Supports the 22-column format (window_zoomed_flag at col 9,
+// automatic-rename at col 10, host_short at col 20), the 20-column format
+// (window_zoomed_flag at col 9, pane_id at col 10), and the 19-column format
+// (pane_id directly at col 9).
 func splitUnescapeTmuxLine(line string) ([]string, bool) {
-	fields := make([]string, 0, tmuxListPanesCols20)
+	fields := make([]string, 0, tmuxListPanesCols22)
 	buf := make([]byte, 0, 64)
-	maxCols := tmuxListPanesCols20
+	maxCols := tmuxListPanesCols22
 
 	flushField := func() bool {
 		f := string(buf)
 		buf = buf[:0]
 		fields = append(fields, f)
-		if len(fields) == 10 {
-			// Disambiguate 20-col (col 9 is 0/1 window_zoomed_flag) vs 19-col
-			// (col 9 is %N pane_id). Any other value is malformed and dropped.
-			if isZeroOrOne(f) {
-				maxCols = tmuxListPanesCols20
-			} else if tmuxPane.MatchString(f) {
+		switch len(fields) {
+		case 10:
+			// Disambiguate 19-col (col 9 is %N pane_id) vs 20/22-col (col 9 is 0/1 window_zoomed_flag).
+			if tmuxPane.MatchString(f) {
 				maxCols = tmuxListPanesCols19
+			} else if isZeroOrOne(f) {
+				maxCols = tmuxListPanesCols22
 			} else {
+				return false
+			}
+		case 11:
+			if maxCols == tmuxListPanesCols22 {
+				// Disambiguate 20-col (col 10 is %N pane_id) vs 22-col (col 10 is 0/1 automatic-rename).
+				if tmuxPane.MatchString(f) {
+					maxCols = tmuxListPanesCols20
+				} else if !isZeroOrOne(f) {
+					return false
+				}
+			}
+		case 12:
+			if maxCols == tmuxListPanesCols22 && !tmuxPane.MatchString(f) {
 				return false
 			}
 		}
@@ -252,12 +292,25 @@ func parseTmuxListPanes(raw string) []tmuxPaneRecord {
 
 		base := 9
 		winZoomed := false
-		if len(f) == tmuxListPanesCols20 {
+		winAutoRename := false
+		winAutoRenameSet := false
+		hasHostShort := false
+		switch len(f) {
+		case tmuxListPanesCols20:
 			if !isZeroOrOne(f[9]) {
 				continue
 			}
 			winZoomed = f[9] == "1"
 			base = 10
+		case tmuxListPanesCols22:
+			if !isZeroOrOne(f[9]) || !isZeroOrOne(f[10]) {
+				continue
+			}
+			winZoomed = f[9] == "1"
+			winAutoRename = f[10] == "1"
+			winAutoRenameSet = true
+			hasHostShort = true
+			base = 11
 		}
 
 		paneID := f[base+0]
@@ -269,7 +322,15 @@ func parseTmuxListPanes(raw string) []tmuxPaneRecord {
 		paneActiveStr := f[base+6]
 		paneDeadStr := f[base+7]
 		ephemeralStr := f[base+8]
+		hostShort := ""
 		paneTitle := f[base+9]
+		if hasHostShort {
+			hostShort = f[base+9]
+			paneTitle = f[base+10]
+			if !isValidTmuxHostShort(hostShort) {
+				continue
+			}
+		}
 
 		// Strict validation of every structural field; any failure drops the whole line.
 		if !isValidTmuxSocketPath(sock) {
@@ -318,26 +379,29 @@ func parseTmuxListPanes(raw string) []tmuxPaneRecord {
 		}
 
 		out = append(out, tmuxPaneRecord{
-			SocketPath:   sanitizeTmuxText(sock, 256),
-			ServerPID:    serverPID,
-			SessionID:    sessionID,
-			SessionName:  sanitizeTmuxText(f[3], 128),
-			Attached:     attached,
-			WindowID:     windowID,
-			WindowIndex:  winIdx,
-			WindowName:   sanitizeTmuxText(f[7], 128),
-			WindowActive: winActiveStr == "1",
-			WindowZoomed: winZoomed,
-			PaneID:       paneID,
-			PaneIndex:    paneIdx,
-			PanePID:      panePID,
-			PaneTTY:      tty,
-			CurrentCmd:   sanitizeTmuxText(curCmd, 64),
-			CurrentPath:  sanitizeTmuxText(curPath, 1024),
-			PaneActive:   paneActiveStr == "1",
-			PaneDead:     false,
-			Ephemeral:    false,
-			PaneTitle:    sanitizeTmuxText(paneTitle, 120),
+			SocketPath:          sanitizeTmuxText(sock, 256),
+			ServerPID:           serverPID,
+			SessionID:           sessionID,
+			SessionName:         sanitizeTmuxText(f[3], 128),
+			Attached:            attached,
+			WindowID:            windowID,
+			WindowIndex:         winIdx,
+			WindowName:          sanitizeTmuxText(f[7], 128),
+			WindowActive:        winActiveStr == "1",
+			WindowZoomed:        winZoomed,
+			WindowAutoRename:    winAutoRename,
+			WindowAutoRenameSet: winAutoRenameSet,
+			PaneID:              paneID,
+			PaneIndex:           paneIdx,
+			PanePID:             panePID,
+			PaneTTY:             tty,
+			CurrentCmd:          sanitizeTmuxText(curCmd, 64),
+			CurrentPath:         sanitizeTmuxText(curPath, 1024),
+			PaneActive:          paneActiveStr == "1",
+			PaneDead:            false,
+			Ephemeral:           false,
+			HostShort:           sanitizeTmuxText(hostShort, 128),
+			PaneTitle:           sanitizeTmuxText(paneTitle, 120),
 		})
 	}
 	return out
@@ -860,6 +924,7 @@ func (tr *tmuxSessionTracker) applyScan(
 	resolvedName := sessionName
 	serverPID := wantServerPID
 	socketPath := wantSocket
+	hostShort := ""
 	focusedWindow := ""
 	focusedPane := ""
 	inView := map[string]bool{}
@@ -872,6 +937,9 @@ func (tr *tmuxSessionTracker) applyScan(
 		}
 		if p.SocketPath != "" {
 			socketPath = p.SocketPath
+		}
+		if p.HostShort != "" && hostShort == "" {
+			hostShort = p.HostShort
 		}
 		if p.WindowActive {
 			focusedWindow = p.WindowID
@@ -1133,22 +1201,46 @@ func (tr *tmuxSessionTracker) applyScan(
 
 		ws := wsMap[pane.WindowID]
 		if ws == nil {
+			var autoRename *bool
+			if pane.WindowName == "" {
+				ar := true
+				autoRename = &ar
+			} else if pane.WindowAutoRenameSet {
+				ar := pane.WindowAutoRename
+				autoRename = &ar
+			}
 			ws = &herdrWorkspace{
-				ID:      pane.WindowID,
-				Label:   winLabel,
-				Number:  pane.WindowIndex,
-				Status:  herdr.StatusUnknown,
-				Focused: pane.WindowActive,
+				ID:         pane.WindowID,
+				Label:      winLabel,
+				Number:     pane.WindowIndex,
+				Status:     herdr.StatusUnknown,
+				Focused:    pane.WindowActive,
+				AutoRename: autoRename,
 			}
 			wsMap[pane.WindowID] = ws
 			wsOrder = append(wsOrder, pane.WindowID)
 		}
 		ws.Status = higherAgentStatus(ws.Status, st.status)
+		thread, bare := codexTitleParts(proc.agent, pane.PaneTitle, cwd)
+		if isCodexAgent(proc.agent) && codexTitleWaits(pane.PaneTitle) {
+			thread, bare = "", true
+		}
+		if !bare && agyTitleBare(proc.agent, pane.PaneTitle, cwd) {
+			bare = true
+		}
+		if isTmuxDefaultHostTitle(pane.PaneTitle, pane.HostShort) {
+			thread, bare = "", true
+		}
+		pIdx := pane.PaneIndex
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
+			PaneIndex:   &pIdx,
+			CurrentCmd:  pane.CurrentCmd,
 			Agent:       proc.agent,
 			Status:      st.status,
 			Title:       pane.PaneTitle,
+			ThreadTitle: truncate(thread, 120),
+			BareTitle:   bare,
 			Cwd:         cwd,
 			Session:     sid,
 			Since:       st.since,
@@ -1197,6 +1289,7 @@ func (tr *tmuxSessionTracker) applyScan(
 		SessionID:     tr.sessionID,
 		ServerPID:     tr.serverPID,
 		SocketPath:    tr.socketPath,
+		HostShort:     hostShort,
 		Workspaces:    workspaces,
 		Waiting:       waiting,
 		FocusedWindow: focusedWindow,
