@@ -806,7 +806,7 @@ func (m *Manager) Remove(owner int64, id string) error {
 	if err != nil {
 		return err
 	}
-	s.Close("closed by user")
+	s.Close(ReasonUserClosed)
 	m.mu.Lock()
 	delete(m.sessions, id)
 	m.mu.Unlock()

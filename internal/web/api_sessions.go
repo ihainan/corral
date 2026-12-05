@@ -784,26 +784,42 @@ func (s *Server) stopWaitDuration() time.Duration {
 }
 
 // waitForRemoteExit waits up to wait for a detached delayed stop command to
-// cause the attached remote terminal process to exit cleanly.
+// cause the attached remote terminal session to finish.
 func waitForRemoteExit(ctx context.Context, sess *term.Session, wait time.Duration) bool {
+	select {
+	case <-sess.Finished():
+		return true
+	default:
+	}
 	if wait <= 0 {
-		return sess.State() == term.StateExited
+		return false
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-sess.Finished():
-		return sess.State() == term.StateExited
+		return true
 	case <-timer.C:
-		return false
+		select {
+		case <-sess.Finished():
+			return true
+		default:
+			return false
+		}
 	case <-ctx.Done():
-		return sess.State() == term.StateExited
+		select {
+		case <-sess.Finished():
+			return true
+		default:
+			return false
+		}
 	}
 }
 
 type endSessionOpts struct {
 	auditAction string
 	extraAudit  map[string]any
+	closeReason string
 	closeLocal  func()
 }
 
@@ -825,6 +841,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.endSession(w, r, sess, endSessionOpts{
 		auditAction: "session.end",
+		closeReason: term.ReasonUserClosed,
 		closeLocal:  func() { _ = s.terms.Remove(u.ID, id) },
 	})
 }
@@ -979,6 +996,9 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 				return
 			}
+			if opts.closeReason != "" {
+				sess.SetPendingCloseReason(opts.closeReason)
+			}
 			confirmed := waitForRemoteExit(ctx, sess, s.stopWaitDuration())
 			opts.closeLocal()
 			if confirmed {
@@ -1112,6 +1132,9 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 			auditEnd(auditName, "failed", "end_failed")
 			writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 			return
+		}
+		if opts.closeReason != "" {
+			sess.SetPendingCloseReason(opts.closeReason)
 		}
 		confirmed := waitForRemoteExit(ctx, sess, s.stopWaitDuration())
 		opts.closeLocal()

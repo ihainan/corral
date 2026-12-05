@@ -1251,7 +1251,10 @@ func TestTmuxStep2WatcherUpdatesDisplayNameOnExternalRename(t *testing.T) {
 	var sawMutatingTmux atomic.Bool
 	srv := h.sshServer(dir)
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
-		if strings.Contains(cmd, "rename-session") || strings.Contains(cmd, "set-option") || strings.Contains(cmd, "select-pane") || strings.Contains(cmd, "select-window") {
+		// Exclude `set-option` in the initial session startup command (`new-session ... \; set-option ... mouse on`);
+		// watcher commands must never invoke any mutating tmux command.
+		isStartup := strings.Contains(cmd, "new-session")
+		if strings.Contains(cmd, "rename-session") || (!isStartup && strings.Contains(cmd, "set-option")) || strings.Contains(cmd, "select-pane") || strings.Contains(cmd, "select-window") {
 			sawMutatingTmux.Store(true)
 		}
 		switch {

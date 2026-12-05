@@ -36,6 +36,8 @@ const (
 	// The reason of sessions closed because the gateway is stopping (an
 	// update): the browser opens tmux and herdr sessions again by itself.
 	ReasonShutdown = "server shutting down"
+	// The reason of sessions closed or ended by their owner.
+	ReasonUserClosed = "closed by user"
 	// The reason of sessions ended by an administrator from the admin page.
 	ReasonAdminEnded = "ended by administrator"
 )
@@ -176,8 +178,8 @@ type Session struct {
 	TmuxSocketPath string
 	TmuxPrefix     string
 	HerdrSession   string
-	DisplayName   string
-	NoMux         bool
+	DisplayName    string
+	NoMux          bool
 
 	client *ssh.Client
 	ssh    *ssh.Session
@@ -193,42 +195,43 @@ type Session struct {
 	roomy   [2]int                     // the size held by Roomy, or zero; under sizeMu
 	winch   func(rows, cols int) error // sends a size to the host (ssh.Session.WindowChange)
 
-	mu        sync.Mutex
-	buf       *ring
-	subs      map[*Sub]struct{}
-	state     string
-	exitCode  int
-	reason    string
-	cols      int
-	rows      int
-	sizeBy    string                 // the viewer (window) in charge of the size; "" if none, or it left
-	viewers   map[string]*viewerSize // per-viewer reported size and handover priority (owner viewers only)
-	sizeRank  uint64                 // monotonic order for viewer attach, input and size control
-	subSeq    int                    // numbers viewers that did not name themselves
-	idleSince time.Time // when the last viewer left; zero while viewed
-	endedAt   time.Time
-	title     string
-	finished  chan struct{}    // closed when the session reached a final state
-	grants    map[int64]*grant // users the owner let watch, read-only
+	mu                 sync.Mutex
+	buf                *ring
+	subs               map[*Sub]struct{}
+	state              string
+	exitCode           int
+	reason             string
+	pendingCloseReason string // if non-empty, remote exit/drop ends as StateClosed with this reason
+	cols               int
+	rows               int
+	sizeBy             string                 // the viewer (window) in charge of the size; "" if none, or it left
+	viewers            map[string]*viewerSize // per-viewer reported size and handover priority (owner viewers only)
+	sizeRank           uint64                 // monotonic order for viewer attach, input and size control
+	subSeq             int                    // numbers viewers that did not name themselves
+	idleSince          time.Time              // when the last viewer left; zero while viewed
+	endedAt            time.Time
+	title              string
+	finished           chan struct{}    // closed when the session reached a final state
+	grants             map[int64]*grant // users the owner let watch, read-only
 
-	onEnd      func(*Session)
-	ends       *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
-	rec        Recorder        // nil when the session is not recorded; fixed before output starts
-	uploads    chan struct{}   // limits concurrent file transfers on this connection
-	meta       []byte          // latest side information, replayed to new viewers
-	preview    *Preview        // what a window last showed; nil until one sent it
-	prevRev    int64           // previews kept so far
-	winSeqs    []winSeq        // the windows that sent previews (the latest last), and their numbers for them
-	alerts     alertScanner
-	onAlert    func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
-	alertq     chan<- *Session       // the manager's alert queue
-	spill      func(*Session)        // the manager's overflow list, for when alertq is full
-	alert      *Alert                // waiting for the alert worker; later alerts merge into it
-	queued     bool                  // the session is in alertq
-	mux        *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
-	published  bool                  // true once Manager.Start registered & published the session (under mu)
-	onFallback   func(*Session) // called asynchronously if plain fallback is detected after publish
-	lastActivity atomic.Int64   // unix seconds of last input, output or owner attach
+	onEnd        func(*Session)
+	ends         *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
+	rec          Recorder        // nil when the session is not recorded; fixed before output starts
+	uploads      chan struct{}   // limits concurrent file transfers on this connection
+	meta         []byte          // latest side information, replayed to new viewers
+	preview      *Preview        // what a window last showed; nil until one sent it
+	prevRev      int64           // previews kept so far
+	winSeqs      []winSeq        // the windows that sent previews (the latest last), and their numbers for them
+	alerts       alertScanner
+	onAlert      func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
+	alertq       chan<- *Session       // the manager's alert queue
+	spill        func(*Session)        // the manager's overflow list, for when alertq is full
+	alert        *Alert                // waiting for the alert worker; later alerts merge into it
+	queued       bool                  // the session is in alertq
+	mux          *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	published    bool                  // true once Manager.Start registered & published the session (under mu)
+	onFallback   func(*Session)        // called asynchronously if plain fallback is detected after publish
+	lastActivity atomic.Int64          // unix seconds of last input, output or owner attach
 }
 
 // LastActivityAt returns the unix timestamp (seconds) of the last observed
@@ -1125,6 +1128,9 @@ func (s *Session) end(state string, code int, reason string) {
 		s.mu.Unlock()
 		return
 	}
+	if state != StateClosed && s.pendingCloseReason != "" {
+		state, code, reason = StateClosed, 0, s.pendingCloseReason
+	}
 	s.state, s.exitCode, s.reason, s.endedAt = state, code, reason, time.Now()
 	s.finishMuxProbeLocked()
 	// (Counted where the final state is set: one who sees it ended knows its
@@ -1164,6 +1170,22 @@ func (s *Session) end(state string, code int, reason string) {
 }
 
 func (s *Session) Close(reason string) { s.end(StateClosed, 0, reason) }
+
+// SetPendingCloseReason records an intentional close reason before waiting for
+// a remote stop command to terminate the session. If the remote process exits
+// or the SSH connection drops before Close is called, the session ends in
+// StateClosed with this reason instead of StateExited/StateLost. Explicit Close
+// calls (such as gateway shutdown) keep their own reason.
+func (s *Session) SetPendingCloseReason(reason string) {
+	if reason == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.state == StateRunning && s.pendingCloseReason == "" {
+		s.pendingCloseReason = reason
+	}
+	s.mu.Unlock()
+}
 
 // waitPumps waits (briefly) for remaining output to be read after the remote
 // program exited.

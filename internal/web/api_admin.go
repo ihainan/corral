@@ -92,6 +92,7 @@ func (s *Server) apiAdminEndSession(w http.ResponseWriter, r *http.Request) {
 			"owner":    ownerName,
 			"owner_id": sess.OwnerID,
 		},
+		closeReason: term.ReasonAdminEnded,
 		// Keep the closed session lingering in Manager so returning tabs see
 		// ReasonAdminEnded ("ended by administrator"), while live lists filter
 		// strictly on StateRunning.
