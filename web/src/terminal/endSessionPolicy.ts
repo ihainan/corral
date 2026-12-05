@@ -20,7 +20,7 @@ export function isNotConnectedEndError(err: unknown): boolean {
 // Known count of agents running inside a session (deduplicated by pane_id).
 // Returns null when Corral does not have live agent metadata (e.g. tmux or lost herdr).
 export function knownRunningAgents(s: Pick<SessionInfo, 'meta'>): number | null {
-  if (s.meta?.t !== 'herdr' || s.meta.lost) return null
+  if ((s.meta?.t !== 'herdr' && s.meta?.t !== 'tmux') || s.meta.lost) return null
   const panes = new Set<string>()
   for (const w of s.meta.workspaces) {
     for (const a of w.agents) {

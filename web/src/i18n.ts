@@ -35,6 +35,7 @@ const zh = {
 
   'error.network': '无法连接服务器，请检查网络后重试。',
   'error.pane_gone': '这个窗格已经关闭，刷新后再试。',
+  'error.pane_not_in_session': '这个窗格不属于当前 tmux 会话。',
   'error.occupant_changed': '这个窗格里运行的程序已经换了，刷新后再试。',
   'error.lineage_cycle': '不能挂到它自己下面的会话里。',
   'error.internal': '服务器出错了，请稍后重试。',
@@ -4109,6 +4110,7 @@ const en: Record<Key, string> = {
 
   'error.network': 'Cannot reach the server. Check your connection and try again.',
   'error.pane_gone': 'That pane has closed. Refresh and try again.',
+  'error.pane_not_in_session': 'That pane does not belong to this tmux session.',
   'error.occupant_changed': 'What runs in that pane has changed. Refresh and try again.',
   'error.lineage_cycle': 'It cannot go under a session that is under it.',
   'error.internal': 'Something went wrong on the server. Try again later.',

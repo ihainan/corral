@@ -1482,10 +1482,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Refresh log state and build rewind plan.
-	stateKey := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		stateKey += b.Pane
-	}
+	stateKey := convoStateKey(sess, b.Pane)
 	st := s.convos.get(stateKey)
 	defer st.done()
 	st.mu.Lock()

@@ -30,6 +30,7 @@ export interface ConvoListRow {
   where: string // its workspace or session (its host too, where there are several)
   now?: string // what it is about now, where known: waits to be allowed, the step under way, how its answer begins
   program?: string // the program in it, for its icon
+  mux?: 'tmux' // subtle badge distinguishing tmux pane rows from herdr rows
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
   // Real-time status distinct from frozen placeAs.status so approval alerts
   // ("blocked") always surface immediately in the uncollapsible attention group.

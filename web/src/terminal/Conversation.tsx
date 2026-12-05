@@ -6626,6 +6626,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               <span className="convo-list-text">
                 <span className="convo-list-line">
                   <span className="convo-list-title">{r.title}</span>
+                  {r.mux === 'tmux' && <span className="convo-list-mux">tmux</span>}
                   {r.lost && (
                     <span className="convo-list-lost" title={lostHint}>
                       <WifiOff size={12} aria-hidden="true" />

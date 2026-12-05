@@ -354,15 +354,12 @@ func (s *Server) apiConversationTurns(w http.ResponseWriter, r *http.Request) {
 	}
 	deadline := time.Now().Add(turnTime)
 	pane := r.URL.Query().Get("pane")
-	if pane != "" && !herdrPane.MatchString(pane) {
+	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	key := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	key := convoStateKey(sess, pane)
 	main := s.convos.peek(key)
 	if main == nil {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")

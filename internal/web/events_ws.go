@@ -334,6 +334,31 @@ func (h *eventHub) IsSubscriptionFocused(userID int64, endpointHash string) bool
 	return false
 }
 
+// HasFocusedFrontend reports whether userID currently has at least one
+// connected /api/events/ws tab whose focused+visible+active state has not expired.
+func (h *eventHub) HasFocusedFrontend(userID int64) bool {
+	if h == nil || userID <= 0 {
+		return false
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		if ok, _ := sub.focusedTargetAt(now); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // BroadcastAlertDismiss notifies connected /api/events/ws tabs for userID
 // matching endpointHash (or all tabs if endpointHash is empty) to dismiss any
 // open in-page alert for tag and inform their Service Worker that tag has been
@@ -1761,7 +1786,7 @@ func (s *Server) recordConvoHintBinding(sess *term.Session, pane string, st *con
 		return
 	}
 	keyPane := ""
-	if sess.CurrentPersistence() == "herdr" {
+	if sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "") {
 		keyPane = pane
 	}
 	bindPane := keyPane

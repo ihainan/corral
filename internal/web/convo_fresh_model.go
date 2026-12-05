@@ -1170,11 +1170,7 @@ func (s *Server) rememberFreshModel(sess *term.Session, pane string, pid, start 
 	if s == nil || sess == nil || (model == "" && effort == "") {
 		return
 	}
-	p := ""
-	if sess.CurrentPersistence() == "herdr" {
-		p = pane
-	}
-	exact := sess.ID + "\x00" + p
+	exact := convoStateKey(sess, pane)
 	tmuxKey := sess.ID + "\x00"
 	s.convos.mu.Lock()
 	var targets []*convoState
@@ -1228,7 +1224,7 @@ func (s *Server) invalidateFreshMeta(sess *term.Session, pane string, pid, start
 		return
 	}
 	p := ""
-	if sess.CurrentPersistence() == "herdr" {
+	if sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "") {
 		p = pane
 	}
 	s.convos.invalidateFreshMeta(sess.ID, p, pid, start)

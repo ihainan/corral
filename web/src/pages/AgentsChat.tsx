@@ -344,7 +344,8 @@ const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsPare
   }
   if (!ws && !own) return { title, where: whereOf(e, hosts) }
   const host = hosts > 1 ? e.s.host_name : ''
-  const where = [host, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent].filter(Boolean)
+  const tmuxSess = e.s.persistence === 'tmux' && e.s.mux_session && e.s.mux_session !== title && e.s.mux_session !== ws ? e.s.mux_session : ''
+  const where = [host, tmuxSess, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent].filter(Boolean)
   // (Nothing else to say under it — a Codex not named, say, its first message
   // not used for a name — the folder it runs in, rather than an empty line.)
   if (!where.length && !sameWsParent && said && said !== title) where.push(said)
@@ -643,16 +644,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const pickedSession = pick ? sessions?.find((x) => x.id === pick.s) : undefined
   const picked = pick
     ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '')) ??
+      (pickedSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
       (pickedSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(pickedSession)) : undefined) ??
       (pickedSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
-      (pick.pane === undefined ? entries.find((e) => e.s.id === pick.s && e.s.meta?.t === 'herdr' && e.pane === e.s.meta.focused_pane) ?? entries.find((e) => e.s.id === pick.s) : undefined) ??
+      (pick.pane === undefined
+        ? entries.find((e) => e.s.id === pick.s && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.pane === e.s.meta.focused_pane) ??
+          entries.find((e) => e.s.id === pick.s)
+        : undefined) ??
       (!pickedSession && keyOf(pick) ? entries.find((e) => e.key === keyOf(pick)) : undefined)
     : undefined
   // One picked that is not in the list for a moment, as herdr's summary of
   // its session is not there or not current, stays shown as last seen; one
   // a current summary no longer has (its pane closed) does not.
   const lastCur = useRef<Entry | undefined>(undefined)
-  const summaryMissing = (x: SessionInfo) => x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)
+  const summaryMissing = (x: SessionInfo) =>
+    (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
+    (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
   const unsure = !!pickedSession && summaryMissing(pickedSession)
   const kept = !picked && pick && unsure && lastCur.current?.s.id === pick.s && (lastCur.current.pane ?? '') === (pick.pane ?? '') && !gone.has(lastCur.current.key) ? lastCur.current : undefined
   // (None seen yet, as opened from an address while the summary is missing:
@@ -1725,7 +1732,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
           : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
-      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : '')) },
+      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane && e.s.persistence === 'herdr' ? '?pane=' + encodeURIComponent(e.pane) : '')) },
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
         icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
@@ -2648,6 +2655,7 @@ function buildAgentListRows(opts: {
         ...labelOf(e, said, hosts, !!named, sameWsParent),
         now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined,
         program: r.a.agent,
+        mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
         status: st,
         liveStatus: st,
         lost: r.lost,
@@ -2698,6 +2706,7 @@ function buildAgentListRows(opts: {
       title,
       where: whereOf(e, hosts),
       program: keptFresh ? kept.bind?.agent : undefined,
+      mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
       status: tmuxStatus,
       liveStatus: tmuxStatus,
       interrupted: keptFresh && tmuxStatus === 'idle' ? kept.interrupted : undefined,
@@ -3169,7 +3178,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       const sess = all.find((x) => x.id === sessionId)
       const target =
         entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '')) ??
-        (sess?.persistence === 'herdr' && pane ? entries.find((e) => e.key === agentKey(sess, pane)) : undefined) ??
+        ((sess?.persistence === 'herdr' || sess?.persistence === 'tmux') && pane ? entries.find((e) => e.key === agentKey(sess, pane)) : undefined) ??
         (sess?.persistence === 'tmux' && !pane ? entries.find((e) => !e.pane && e.key === tmuxKey(sess)) : undefined)
       if (target) {
         onPick(target, how)
@@ -4733,7 +4742,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
-  const terminalOf = (e: Entry) => () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : ''))
+  const terminalOf = (e: Entry) => () => navigate(`/t/${e.s.id}` + (e.pane && e.s.persistence === 'herdr' ? '?pane=' + encodeURIComponent(e.pane) : ''))
   const openTerminal = terminalOf(cur)
   const composer = pi ? (
     <div className="composer is-readonly">
@@ -4791,7 +4800,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
       {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
-      {panelOpen && <PanelWindow key={bindKey} sid={sid} agent={convo.bind?.agent} active={active} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
+      {panelOpen && <PanelWindow key={bindKey} sid={sid} agent={convo.bind?.agent} active={active} allowPty={herdr} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
       {showDraftCard && activeBlocker?.draft && (
         <DraftCard
           draft={activeBlocker.draft}
@@ -4809,6 +4818,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           sid={sid}
           agent={convo.bind?.agent}
           active={active}
+          allowPty={herdr}
           press={pressBody}
           onSettled={() => {
             convo.refresh()
@@ -5221,15 +5231,24 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const forkOf = (e: Entry, at?: string) => {
     const r = e.row
     const shown = e.key === cur.key && e.s.id === cur.s.id
-    if (e.s.persistence === 'tmux' && !r) {
-      // (A tmux session's: the one shown, by its conversation's own id; its
-      // folder the log's, as the gateway finds it.)
-      const b = shown ? convo.bind : null
-      const kind = b?.agent === 'claude' || b?.agent === 'codex' ? b.agent : null
-      if (!b || !kind || !b.session) return null
-      const rewind = at && kind === 'codex' ? codexRewindOf(at) : undefined
-      if (at && kind === 'codex' && !rewind) return null
-      return { s: e.s, kind, source: b.session, at: rewind ? undefined : at, rewind, dir: '~', name: e.s.mux_session || 'tmux', key: e.key } as const
+    if (e.s.persistence === 'tmux') {
+      if (!r) {
+        // (A tmux session's: the one shown, by its conversation's own id; its
+        // folder the log's, as the gateway finds it.)
+        const b = shown ? convo.bind : null
+        const kind = b?.agent === 'claude' || b?.agent === 'codex' ? b.agent : null
+        if (!b || !kind || !b.session) return null
+        const rewind = at && kind === 'codex' ? codexRewindOf(at) : undefined
+        if (at && kind === 'codex' && !rewind) return null
+        return { s: e.s, kind, source: b.session, at: rewind ? undefined : at, rewind, dir: '~', name: e.s.mux_session || 'tmux', key: e.key } as const
+      }
+      if (r.lost) return null
+      const prog = (shown && convo.bind?.agent) || (isCodex(r.a.agent) ? 'codex' : /claude/i.test(r.a.agent) ? 'claude' : '')
+      const source = (shown && convo.bind?.session) || r.a.session || ''
+      if ((prog !== 'claude' && prog !== 'codex') || !source) return null
+      const rewind = at && prog === 'codex' && shown ? codexRewindOf(at) : undefined
+      if (at && prog === 'codex' && !rewind) return null
+      return { s: e.s, kind: prog, source, at: rewind ? undefined : at, rewind, dir: r.a.cwd || '~', name: e.s.mux_session || 'tmux', key: e.key } as const
     }
     if (e.s.persistence !== 'herdr' || !r || r.lost) return null
     const prog = (shown && convo.bind?.agent) || (isCodex(r.a.agent) ? 'codex' : isOpenCode(r.a.agent) ? 'opencode' : isAgy(r.a.agent) ? 'agy' : /claude/i.test(r.a.agent) ? 'claude' : '')

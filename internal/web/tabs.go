@@ -66,6 +66,7 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string) func(conte
 // hint banner shows right away.
 func (s *Server) onSessionFallback(sess *term.Session) {
 	s.stopHerdrWatch(sess)
+	s.stopTmuxWatch(sess)
 	ctx, cancel := s.endCtx()
 	defer cancel()
 	if err := s.store.DeleteTab(ctx, sess.OwnerID, sess.ID); err != nil {

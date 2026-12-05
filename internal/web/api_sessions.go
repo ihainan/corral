@@ -424,6 +424,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(ctx, sess)
 		s.readTmuxPrefixOnAttach(ctx, sess)
+		s.startTmuxWatch(sess, h)
 	}
 	{
 		fp := ""

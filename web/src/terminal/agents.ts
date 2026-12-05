@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, type HerdrAgent, type Host, type SessionInfo } from '../api'
+import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
@@ -100,18 +100,25 @@ export const paneName = (a: HerdrAgent) => {
   return LAUNCH.test(t) ? '' : t
 }
 
+function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
+  return !!m && (m.t === 'herdr' || m.t === 'tmux')
+}
+
 export function listAgents(sessions: SessionInfo[]): { rows: AgentRow[]; others: SessionInfo[] } {
   const now = Date.now()
   const byKey = new Map<string, AgentRow>()
   const others: SessionInfo[] = []
   for (const s of sessions) {
     const m = s.meta
-    if (s.persistence !== 'herdr' || !m || m.t !== 'herdr') {
+    const hasSummary = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
+    if (!hasSummary || !isMuxSummary(m)) {
       if (s.persistence === 'tmux' || s.persistence === 'herdr') others.push(s)
       continue
     }
+    let added = 0
     for (const w of m.workspaces) {
       for (const a of w.agents) {
+        added++
         const key = agentKey(s, a.pane_id)
         const had = byKey.get(key)
         // (Of two tabs' word, a current summary's over one the gateway lost.)
@@ -119,6 +126,10 @@ export function listAgents(sessions: SessionInfo[]): { rows: AgentRow[]; others:
         const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
         byKey.set(key, m.lost ? { key, s, a, ws: w.label, wsId: w.id, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ws: w.label, wsId: w.id, ...withBg(key, a, known, now) })
       }
+    }
+    // A tmux session with no agent panes stays in "others" so users can still open it.
+    if (s.persistence === 'tmux' && added === 0) {
+      others.push(s)
     }
   }
   const rows = [...byKey.values()]
@@ -246,10 +257,10 @@ export function expectSession(id: string, apply: (s: SessionInfo) => SessionInfo
 
 // A pane's agent at work again, as an answer to it puts it (not waiting for the person).
 export function answeredHerdr(s: SessionInfo, pane: string): SessionInfo {
-  if (s.meta?.t !== 'herdr') return s
+  if (!isMuxSummary(s.meta)) return s
   return { ...s, meta: { ...s.meta, workspaces: s.meta.workspaces.map((w) => ({ ...w, agents: w.agents.map((a) => (a.pane_id === pane && a.status === 'blocked' ? { ...a, status: 'working' } : a)) })) } }
 }
-export const paneWaits = (s: SessionInfo, pane: string) => s.meta?.t === 'herdr' && s.meta.workspaces.some((w) => w.agents.some((a) => a.pane_id === pane && a.status === 'blocked'))
+export const paneWaits = (s: SessionInfo, pane: string) => isMuxSummary(s.meta) && s.meta.workspaces.some((w) => w.agents.some((a) => a.pane_id === pane && a.status === 'blocked'))
 
 // herdr's names, as a rename gives them: a workspace's, a tab's, a pane's.
 export function renamedHerdr(s: SessionInfo, ws?: { id: string; label: string }, tab?: { id: string; label: string }, pane?: { id: string; label: string }): SessionInfo {
@@ -274,7 +285,7 @@ export function waitingAgents(list: SessionInfo[]): number {
   const skipSub = getPrefs().notifySubagents === 'off'
   const seen = new Set<string>()
   for (const s of list) {
-    if (s.meta?.t !== 'herdr' || s.meta.lost) continue
+    if (!isMuxSummary(s.meta) || s.meta.lost) continue
     for (const w of s.meta.workspaces)
       for (const a of w.agents) {
         if (a.status === 'blocked' && !(skipSub && a.parent_pane)) seen.add(agentKey(s, a.pane_id))
@@ -301,7 +312,7 @@ export function workingAgents(list: SessionInfo[]): number {
   const seen = new Set<string>()
   const now = Date.now()
   for (const s of list) {
-    if (s.meta?.t !== 'herdr' || s.meta.lost) continue
+    if (!isMuxSummary(s.meta) || s.meta.lost) continue
     for (const w of s.meta.workspaces)
       for (const a of w.agents) {
         // (As the list has it: one done or idle whose background work still runs works.)
@@ -319,25 +330,24 @@ export function workingAgents(list: SessionInfo[]): number {
 export function sessionAgents(s: SessionInfo): { waiting: number; working: number; done: number; lost: boolean } | null {
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
-  if (s.meta?.t !== 'herdr') return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
+  if (!isMuxSummary(s.meta)) return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
   // Subagent completion is excluded from done badge counts unless notifySubagents === 'all';
   // subagent waiting is excluded when notifySubagents === 'off'.
   const subMode = getPrefs().notifySubagents
+  const m = s.meta
   const n = (st: string) =>
-    s.meta!.t === 'herdr'
-      ? s.meta!.workspaces.reduce(
-          (k, w) =>
-            k +
-            w.agents.filter((a) => {
-              if (a.status !== st) return false
-              if (st === 'done' && a.parent_pane && subMode !== 'all') return false
-              if (st === 'blocked' && a.parent_pane && subMode === 'off') return false
-              return true
-            }).length,
-          0,
-        )
-      : 0
-  return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!s.meta.lost }
+    m.workspaces.reduce(
+      (k, w) =>
+        k +
+        w.agents.filter((a) => {
+          if (a.status !== st) return false
+          if (st === 'done' && a.parent_pane && subMode !== 'all') return false
+          if (st === 'blocked' && a.parent_pane && subMode === 'off') return false
+          return true
+        }).length,
+      0,
+    )
+  return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!m.lost }
 }
 
 // How many agents wait for the user, for the navigation: null until known;
@@ -555,7 +565,7 @@ function observeHerdrGenerations(list: SessionInfo[]) {
 export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { gen: number; paneTitle: string } | undefined {
   if (!pane || !lastList) return undefined
   const s = lastList.find((x) => x.id === sessionId)
-  if (!s || s.persistence !== 'herdr') return undefined
+  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux')) return undefined
   const key = agentKey(s, pane)
   const { rows } = listAgents(lastList)
   const hit = rows.find((r) => r.key === key)

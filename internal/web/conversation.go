@@ -180,8 +180,40 @@ const codexArgsAwk = `BEGIN { RS = "\001" } NR == 1 { next } skip { skip = 0; ne
     else if (s == want && length(a[2]) == 36 && a[2] ~ /^[0-9a-fA-F-]+$/) print tolower(a[2])
   }`
 
+var errPaneForbidden = errors.New("pane does not belong to this tmux session")
+
+func validSessionPane(persistence, pane string) bool {
+	switch persistence {
+	case "herdr":
+		return herdrPane.MatchString(pane)
+	case "tmux":
+		return tmuxPane.MatchString(pane)
+	default:
+		return herdrPane.MatchString(pane)
+	}
+}
+
+func convoStateKey(sess *term.Session, pane string) string {
+	p := sess.CurrentPersistence()
+	if p == "herdr" || (p == "tmux" && pane != "") {
+		return sess.ID + "\x00" + pane
+	}
+	return sess.ID + "\x00"
+}
+
 func convoLocateCommand(mode, tmuxName, tmuxPane string) string {
 	return convoLocateWith(mode, tmuxName, tmuxPane, "", "")
+}
+
+func convoLocateTmuxCommand(tmuxName, tmuxSessionID, tmuxPane string) string {
+	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
+		tmuxSessionID = ""
+	}
+	return convoLocateWithSession("tmux", tmuxName, tmuxPane, "", "", tmuxSessionID)
+}
+
+func convoLocateTmuxAllCommand() string {
+	return convoLocateWithSession("tmux_all", "", "", "watch", "", "")
 }
 
 // ocPaneOwn: what a scan of OpenCode's processes only found is enough for
@@ -228,14 +260,39 @@ func convoLocateTimesCommand(mode, tmuxName string) string {
 }
 
 func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
+	return convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, "")
+}
+
+func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-times=$4 only=$5
-if [ "$1" = tmux ]; then
-  t=$(tmux -u display-message -p -t "=$2:" '#{pane_id} #{pid} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
+mode=$1 times=$4 only=$5 sidwant=$6
+if [ "$mode" = tmux_all ]; then
+  unset TMUX TMUX_PANE
+  us=$(printf '\037')
+  tp=$(tmux -u list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}#{pane_dead}${us}#{?@corral_ephemeral,1,0}${us}#{pane_title}" 2>/dev/null | head -c 262144)
+  printf 'tmuxpanes=%s\0' "$tp"
+elif [ "$mode" = tmux ]; then
+  unset TMUX TMUX_PANE
+  sess_tgt="=$2:"
+  if [ -n "$sidwant" ]; then sess_tgt="$sidwant:"; fi
+  t=$(tmux -u display-message -p -t "$sess_tgt" '#{pane_id} #{pid} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
   printf 'tmux=%s\0' "$t"
   if [ -n "$3" ]; then
-    t=$(tmux -u display-message -p -t "$3" '#{pane_tty}' 2>/dev/null | head -c 200 | tr -d '\n')
-    printf 'panetty=%s\0' "$t"
+    want=$sidwant
+    if [ -z "$want" ]; then
+      want=$(tmux -u display-message -p -t "=$2:" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
+    fi
+    got=$(tmux -u display-message -p -t "$3" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then
+      pt=$(tmux -u display-message -p -t "$3" '#{pane_tty}' 2>/dev/null | head -c 200 | tr -d '\n')
+      printf 'panetty=%s\0' "$pt"
+      ptt=$(tmux -u display-message -p -t "$3" '#{pane_title}' 2>/dev/null | head -c 400 | tr -d '\n')
+      printf 'panetitle=%s\0' "$ptt"
+    elif [ -n "$got" ]; then
+      printf 'paneother=1\0'
+    else
+      printf 'panemissing=1\0'
+    fi
   fi
 fi
 [ -r /proc/self/stat ] || { printf 'noproc\0'; exit 0; }
@@ -290,13 +347,18 @@ rec() { # pid start fg procstart sid log agent [via]
   # read where a conversation is shown, not in the rounds the list makes,
   # which are over every agent of the host.
   ep= auth= ac=
-  if [ "$times" != times ]; then
+  if [ "$times" != times ] && [ "$times" != watch ]; then
     case $7 in
     claude) claude_ep "$1" "$cwd";;
     codex) codex_ep "$1";;
     esac
   fi
-  printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$env"
+  if [ "$mode" = tmux_all ]; then
+    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\nprocstatus=%s\nwaitingfor=%s\n%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_rec_pst" "$_rec_pwf" "$env"
+    _rec_pst= _rec_pwf=
+  else
+    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$env"
+  fi
 }
 # (A file's lines joined by $2, as tr would put it in place of each
 # newline, the last one's left out: x. The shell's own: a name of a
@@ -410,6 +472,11 @@ emit_claude() { # pid sessionfile cfgdir
     done
   fi
   _seen_claude="$_seen_claude $_ecpid"
+  _rec_pst= _rec_pwf=
+  if [ "$mode" = tmux_all ]; then
+    json_str status; _rec_pst=$v
+    json_str waitingFor; _rec_pwf=$v
+  fi
   rec "$_ecpid" "$st" "$fg" "$ps" "$sid" "$log" claude
   return 0
 }
@@ -721,7 +788,11 @@ for d in $agys; do
 done
 # Devin CLI: see devinLocateSh.` + devinLocateSh + `
 # pi coding agent: see piLocateSh.` + piLocateSh + `exit 0`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(tmuxName) + " " + sshx.QuoteShell(tmuxPane) + " " + sshx.QuoteShell(times) + " " + sshx.QuoteShell(only)
+	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(tmuxName) + " " + sshx.QuoteShell(tmuxPane) + " " + sshx.QuoteShell(times) + " " + sshx.QuoteShell(only)
+	if tmuxSessionID != "" {
+		cmd += " " + sshx.QuoteShell(tmuxSessionID)
+	}
+	return cmd
 }
 
 // convoScreenCommand prints the pane's screen as it is now. Fixed script;
@@ -850,6 +921,9 @@ type convoProc struct {
 	ep   string
 	auth string
 	ac   string
+	// Claude Code session file status/waitingFor (populated in tmux_all watcher scans).
+	procStatus string
+	waitingFor string
 }
 
 // convoAuths: how an agent signs in, as its process and settings say —
@@ -960,6 +1034,10 @@ type convoLocated struct {
 	tmuxActive, tmuxPID, tmuxTitle string
 	tmuxTTY                        string           // (the active pane's terminal)
 	paneTTY                        string           // (the terminal of the pane asked of)
+	paneTitle                      string           // (the title of the tmux pane asked of)
+	paneOther                      bool             // (the asked tmux pane belongs to another tmux session)
+	paneMissing                    bool             // (the asked tmux pane does not exist)
+	tmuxPanesRaw                   string           // (tmux_all list-panes output)
 	noProc                         bool             // the host has no /proc
 	fastIncomplete                 bool             // pane-tree fast locate could not confirm a single candidate
 	hostNow                        int64            // the host's clock when it was looked at, unix milliseconds (0: not known)
@@ -1051,6 +1129,22 @@ func parseConvoLocate(out string) (l convoLocated) {
 			}
 			continue
 		}
+		if v, ok := strings.CutPrefix(rec, "panetitle="); ok {
+			l.paneTitle = sanitizeTmuxText(v, 120)
+			continue
+		}
+		if rec == "paneother=1" {
+			l.paneOther = true
+			continue
+		}
+		if rec == "panemissing=1" {
+			l.paneMissing = true
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "tmuxpanes="); ok {
+			l.tmuxPanesRaw = v
+			continue
+		}
 		if v, ok := strings.CutPrefix(rec, "tmux="); ok {
 			// One query, so the pane, its server, its terminal and its title go together.
 			f := strings.SplitN(v, " ", 4)
@@ -1133,6 +1227,14 @@ func parseConvoLocate(out string) (l convoLocated) {
 			case "ac":
 				if len(v) <= 512 {
 					p.ac = v
+				}
+			case "procstatus":
+				if len(v) <= 32 {
+					p.procStatus = v
+				}
+			case "waitingfor":
+				if len(v) <= 64 {
+					p.waitingFor = v
 				}
 			case "HERDR_PANE_ID":
 				p.herdrPane = v
@@ -1243,10 +1345,7 @@ var convoBoundWait = 5 * time.Second
 // why: "busy", a read still holds it past convoBoundWait; "weak", what it has
 // is no proof (see convoState.weak); "" otherwise.
 func (s *Server) convoBound(ctx context.Context, sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
-	key := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	key := convoStateKey(sess, pane)
 	st := s.convos.get(key)
 	defer st.done()
 	// Wait up to convoBoundWait for a concurrent background conversation read
@@ -2609,7 +2708,7 @@ func (s *Server) apiConversationUnlook(w http.ResponseWriter, r *http.Request) {
 		Pane string `json:"pane"`
 		Look string `json:"look"`
 	}
-	if err := readJSON(r, &b); err != nil || !herdrPane.MatchString(b.Pane) || !lookID.MatchString(b.Look) {
+	if err := readJSON(r, &b); err != nil || !validSessionPane(sess.CurrentPersistence(), b.Pane) || !lookID.MatchString(b.Look) {
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane or look")
 		return
 	}
@@ -2636,7 +2735,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	pane := q.Get("pane")
-	if pane != "" && !herdrPane.MatchString(pane) {
+	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
 		perfOutcome = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 		return
@@ -2646,7 +2745,8 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	older := q.Get("older") == "1"
 	// (Read by an agents page in front, showing this agent: it is looked
 	// at, not alerted about meanwhile. Only the owner reads it here.)
-	if look := q.Get("look"); lookID.MatchString(look) && sess.CurrentPersistence() == "herdr" && pane != "" {
+	look := q.Get("look")
+	if lookID.MatchString(look) && (sess.CurrentPersistence() == "herdr" || sess.CurrentPersistence() == "tmux") && pane != "" {
 		s.looks.note(sess.ID, pane, look)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -2655,13 +2755,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}})
 		return
 	}
-	// One state per pane read (herdr's pane asked for; tmux has its active
-	// one): a tab and another page reading other panes do not take turns
-	// rebuilding a single one.
-	key := sess.ID + "\x00" // (tmux reads its active pane: the pane asked for does not matter)
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	// One state per pane read (herdr's pane asked for; tmux's pane_id when
+	// requested, or its active pane when omitted for backward compatibility):
+	// a tab and another page reading other panes do not take turns rebuilding
+	// a single one.
+	key := convoStateKey(sess, pane)
 	st := s.convos.get(key)
 	defer st.done()
 	var postUnlock []func()
@@ -2701,17 +2799,23 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if now {
 		st.scanAfter = time.Unix(0, reloc) // (a scan begun before the press saw what was there then)
 	}
-	if due && !now && !st.relocFailed.Load() && !fresh && st.bind != nil && st.reason == "" && !(sess.CurrentPersistence() == "herdr" && pane != st.pane) {
+	paneChanged := (sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "")) && pane != st.pane
+	if due && !now && !st.relocFailed.Load() && !fresh && st.bind != nil && st.reason == "" && !paneChanged {
 		s.relocateLater(sess, key, st, pane)
 		due = false
 	}
-	if fresh || due || now || (sess.CurrentPersistence() == "herdr" && pane != st.pane) {
+	if fresh || due || now || paneChanged {
 		err := s.locateConvo(ctx, sess, st, pane)
-		st.relocFailed.Store(err != nil) // (made before answering till one succeeds)
+		st.relocFailed.Store(err != nil && !errors.Is(err, errPaneForbidden)) // (made before answering till one succeeds)
 		if err == nil && now {
 			st.relocAfter.CompareAndSwap(reloc, 0) // (not one marked since)
 		}
 		if err != nil {
+			if errors.Is(err, errPaneForbidden) {
+				perfOutcome = "forbidden"
+				writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+				return
+			}
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 			s.logConvoReadWarn(sess, pane, st.agent, "locate", reqStart, err)
 			if errors.Is(err, sshx.ErrBusy) {
@@ -2983,6 +3087,19 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if !st.grewAt.IsZero() {
 		ans.QuietMs = max(0, time.Since(st.grewAt).Milliseconds())
 	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" && !st.sub {
+		if st.bind != nil && ans.AgentStatus != "" {
+			pid, start, aStatus, aWait := st.bind.PID, st.bind.Start, ans.AgentStatus, ans.WaitingFor
+			postUnlock = append(postUnlock, func() {
+				s.tmuxWatch.noteConvoStatus(sess, pane, pid, start, aStatus, aWait)
+			})
+		}
+		if lookID.MatchString(look) && st.reason == "" {
+			postUnlock = append(postUnlock, func() {
+				s.tmuxWatch.markSeen(sess, pane)
+			})
+		}
+	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
@@ -3240,7 +3357,8 @@ func (s *Server) relocateLater(sess *term.Session, key string, st *convoState, p
 		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if (!st.located.IsZero() && s.locateNow().Sub(st.located) <= st.locateTTL()) || (sess.CurrentPersistence() == "herdr" && pane != st.pane) {
+		paneChanged := (sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "")) && pane != st.pane
+		if (!st.located.IsZero() && s.locateNow().Sub(st.located) <= st.locateTTL()) || paneChanged {
 			return // (checked meanwhile)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -3296,7 +3414,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		return nil
 	}
 	now := s.locateNow()
-	if sess.CurrentPersistence() == "herdr" && pane != st.pane {
+	if (sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "")) && pane != st.pane {
 		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 	}
 	var after time.Time
@@ -3406,6 +3524,24 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	} else if !cooldownShared && hasHP && sess.CurrentPersistence() == "herdr" && pane != "" && socket != "" && isOpenCodeAgent(hp.Agent) {
 		ocOnly = true
 	}
+	if !cooldownShared && !fastHit && sess.CurrentPersistence() == "tmux" && pane != "" && !hasScanAfter && after.IsZero() {
+		if rp, rl, rat, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheForbidden {
+			st.bind = nil
+			st.adopt("", "", "", convoNoAgent)
+			return errPaneForbidden
+		} else if state == tmuxCacheHit {
+			l = rl
+			l.tmuxPID = rp.ServerPID
+			l.paneTTY = rp.PaneTTY
+			l.paneTitle = rp.PaneTitle
+			l.tmuxActive = rp.PaneID
+			l.tmuxTTY = rp.PaneTTY
+			l.tmuxTitle = rp.PaneTitle
+			at, looked = rat, rat
+			fastHit = true
+			scanMode = "tmux_watch"
+		}
+	}
 	if cooldownShared {
 		// Already parsed shared full scan above.
 	} else if fastHit {
@@ -3415,9 +3551,16 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	} else {
 		var shared bool
 		tmuxName := sess.CurrentTmuxSession()
-		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName}
+		tmuxPaneArg := ""
+		if sess.CurrentPersistence() == "tmux" && pane != "" {
+			tmuxPaneArg = pane
+		}
+		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxPaneArg}
 		params := fullParams
 		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
+		if sess.CurrentPersistence() == "tmux" && tmuxPaneArg != "" {
+			cmd = convoLocateTmuxCommand(tmuxName, sess.CurrentTmuxSessionID(), tmuxPaneArg)
+		}
 		base := "locate.full"
 		var fullGate func() bool
 		if ocOnly {
@@ -3428,7 +3571,13 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			fullGate = func() bool { return s.forceRescans.allow(hostKey) }
 		}
 		tScan := time.Now()
-		out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, params, cmd, after, fullGate)
+		if sess.CurrentPersistence() == "tmux" && tmuxPaneArg != "" {
+			// Per-pane tmux locate enforces #{session_id} ownership on the host;
+			// bypass corrald Locate until corrald carries session_id checks (Step 4).
+			out, at, looked, shared, fullInFlight, err = s.convoScans.runWithGate(ctx, sess, cmd, after, nil, fullGate)
+		} else {
+			out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, params, cmd, after, fullGate)
+		}
 		// (If OpenCode-only failed, fall back to full scan, which may reuse a
 		// cached full scan.)
 		if err != nil && ocOnly && ctx.Err() == nil {
@@ -3497,11 +3646,25 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	case l.noProc:
 		reason = convoUnsupported
 	default:
-		in := pane // (herdr: the pane asked of; tmux: the active one)
-		if sess.CurrentPersistence() == "tmux" {
-			in = l.tmuxActive
+		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
+			st.bind = nil
+			st.adopt("", "", "", convoNoAgent)
+			return errPaneForbidden
 		}
-		p := pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+		in := pane // (herdr: the pane asked of; tmux: pane asked of, or active pane when omitted)
+		tty := l.tmuxTTY
+		if sess.CurrentPersistence() == "tmux" {
+			if pane != "" {
+				in = pane
+				tty = l.paneTTY
+			} else {
+				in = l.tmuxActive
+			}
+		}
+		var p *convoProc
+		if !(sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing) {
+			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrSocks.sid(sess.ID, pane))
+		}
 		claudeActiveMiss := false
 		missReason := convoNoAgent
 		if p == nil && sess.CurrentPersistence() == "herdr" && pane != "" && hasHP && isClaudeAgent(hp.Agent) {
@@ -3689,7 +3852,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 				}
 			}
 			if sess.CurrentPersistence() == "tmux" {
-				b.Pane, b.Title = p.tmuxPane, l.tmuxTitle
+				title := l.tmuxTitle
+				if pane != "" {
+					title = l.paneTitle
+				}
+				b.Pane, b.Title = p.tmuxPane, title
 			}
 			// (Another process of the same session, resumed: what the one
 			// before had queued is not this one's.)
@@ -5861,6 +6028,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		if reason == "agent_changed" {
 			s.convoRelocNow(sess, b.Pane)
 		}
+		if outcome == "typed" && sess.CurrentPersistence() == "tmux" {
+			switch what {
+			case "send", "reply", "interrupt", "command", "mode", "panel", "card", "sent_enter", "box_draft":
+				s.nudgeTmuxWatch(sess)
+			}
+		}
 		// (The suggestion is looked for by the page itself, at each turn's end:
 		// only a screen that could not be read is noted, not each look, nor
 		// one not made, the agent gone from the pane say.)
@@ -6045,6 +6218,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			tmuxName := sess.CurrentTmuxSession()
 			params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
 			cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
+			if sess.CurrentPersistence() == "tmux" && tmuxTarget != "" {
+				cmd = convoLocateTmuxCommand(tmuxName, sess.CurrentTmuxSessionID(), tmuxTarget)
+			}
 			fastTry := attempt == 0 && plan.mode != herdrFastFull
 			if fastTry {
 				if plan.mode == herdrFastPIDs {
@@ -6062,7 +6238,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			tLoc := time.Now()
 			var out []byte
 			var err error
-			if cout, ok := s.tryCorraldLocate(ctx, sess, params); ok {
+			if cout, ok := s.tryCorraldLocate(ctx, sess, params); ok && !(sess.CurrentPersistence() == "tmux" && tmuxTarget != "" && sess.CurrentTmuxSessionID() != "") {
 				out = cout
 			} else {
 				lr, err := sshx.Exec(ctx, sess.Client(), cmd, convoLocateMax, sshx.ExecOptions{Interactive: pressInteractive(what), AwaitSlot: pressSlotWait(what)})
@@ -6118,11 +6294,18 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			break
 		}
 		if front == nil {
+			if sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneOther {
+				reason = "pane_not_in_session"
+				writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+				return
+			}
 			// The process must be the one the pane's conversation shows now (chosen
 			// as reading chooses it): a Claude Code started inside it since, or a
 			// restart, is not the one the press was asked for.
 			tty := l.paneTTY // (tmux: the pane's terminal, active or not)
-			front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, tty, wantSID)
+			if !(sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing) {
+				front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, tty, wantSID)
+			}
 			// A Codex whose log its daemon keeps: the session this gateway gave
 			// that very process when it read its conversation (not the one asked
 			// of it, which is no word on what the pane runs).
@@ -6389,10 +6572,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	if what == "sent_missing" {
 		release := turn
 		turn = func() {}        // (the screen read gives it back, once it has ended on the host)
-		key := sess.ID + "\x00" // (the conversation read for it: see apiConversationSubagent)
-		if sess.CurrentPersistence() == "herdr" {
-			key += b.Pane
-		}
+		key := convoStateKey(sess, b.Pane) // (the conversation read for it: see apiConversationSubagent)
 		s.sentMissing(w, ctx, sess, b.Pane, socket, front.agent, text, key, b.Session, b.Ago, b.Only == "log", &outcome, &reason, release)
 		return
 	}
@@ -7045,7 +7225,7 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	pane, agent, cli := q.Get("pane"), q.Get("agent"), q.Get("cli")
-	if (pane != "" && !herdrPane.MatchString(pane)) || (!convo.SubagentID(agent) && !convo.CodexAgentID(agent)) {
+	if (pane != "" && !validSessionPane(sess.CurrentPersistence(), pane)) || (!convo.SubagentID(agent) && !convo.CodexAgentID(agent)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane or subagent")
 		return
 	}
@@ -7105,10 +7285,7 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// (The conversation's own reading, as it stands: whose log it is.)
-	key := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	key := convoStateKey(sess, pane)
 	main := s.convos.peek(key)
 	if main == nil {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
@@ -7759,10 +7936,7 @@ CORRAL_FD_LINKS
 // convoLocateTTL) — the page shows the agent there now at once. (Its state
 // only marked, if there is one: its lock is not waited for here.)
 func (s *Server) convoRelocNow(sess *term.Session, pane string) {
-	key := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	key := convoStateKey(sess, pane)
 	if st := s.convos.peek(key); st != nil {
 		// (Only ever later: two refusals at once, the earlier stored last,
 		// would let a scan begun before the later one pass for it — review500.)

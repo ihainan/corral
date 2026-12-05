@@ -21,6 +21,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -163,7 +164,10 @@ func (s *Server) paneWatched(session, pane string) bool {
 	if s.looks.recent(session, pane) {
 		return true
 	}
-	return s.vis.watched(session) && s.herdrSocks.shows(session, pane)
+	if !s.vis.watched(session) {
+		return false
+	}
+	return s.herdrSocks.shows(session, pane) && s.tmuxWatch.shows(session, pane)
 }
 
 // agentsWaiting: how many of a person's agents wait for them now, as the
@@ -189,6 +193,7 @@ func (s *Server) agentsWaiting(user int64) int {
 		}
 	}
 	n += s.corraldAgentsWaiting(user)
+	n += s.tmuxWatch.waitingCount(user)
 	return n
 }
 
@@ -1096,7 +1101,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	// to know what was left running goes only if it is the round still.
 	var round int64
 	var roundStart time.Time
-	if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+	isTmux := sess.CurrentPersistence() == store.PersistTmux
+	if isTmux {
+		if rn, _, ts, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID); ok {
+			round = rn
+			roundStart = ts
+		}
+	} else if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
 		if x, ok := rs.current(tr.Pane.ID); ok {
 			round = x.n
 		}
@@ -1107,6 +1118,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	still := func() bool {
 		if !sessRunning(sess) {
 			return false
+		}
+		if isTmux {
+			if round == 0 {
+				return true
+			}
+			rn, st, _, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID)
+			return ok && rn == round && st == herdr.StatusDone
 		}
 		rs := s.herdrSocks.roundsOf(sess.ID)
 		if round == 0 {
@@ -1124,6 +1142,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	moved := func() bool {
 		if !sessRunning(sess) {
 			return true
+		}
+		if isTmux {
+			if round == 0 {
+				return false
+			}
+			rn, _, _, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID)
+			return !ok || rn != round
 		}
 		rs := s.herdrSocks.roundsOf(sess.ID)
 		if round == 0 {
@@ -1990,13 +2015,47 @@ func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, stri
 	return waitAsk{kind: waitKindUnknown}, ""
 }
 
-// readPaneScreen reads a waiting pane's screen via herdr (or waitScreenHook in tests).
+// tmuxReadPaneScreenCommand verifies pane belongs to sessionID and captures
+// its visible screen (read-only). Fixed script; validated sessionID and pane
+// are passed as shell-quoted positional arguments.
+func tmuxReadPaneScreenCommand(sessionID, pane string) string {
+	if !tmuxSessionIDRE.MatchString(sessionID) {
+		sessionID = ""
+	}
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+unset TMUX TMUX_PANE
+[ -n "$1" ] || exit 1
+got=$(tmux -u display-message -p -t "$2" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
+[ "$got" = "$1" ] || exit 1
+tmux -u capture-pane -p -t "$2" 2>/dev/null 9>&-`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(pane)
+}
+
+// readPaneScreen reads a waiting pane's screen via herdr or read-only tmux
+// capture-pane (or waitScreenHook in tests). For tmux, digest is returned
+// empty so push action buttons (which target herdr) are never attached.
 func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest string, ok bool) {
 	if hook := getWaitScreenHook(); hook != nil {
 		return hook(sess, pane)
 	}
+	if sess.Client() == nil {
+		return "", "", false
+	}
+	if sess.CurrentPersistence() == store.PersistTmux {
+		sid := sess.CurrentTmuxSessionID()
+		if sid == "" || !tmuxPane.MatchString(pane) {
+			return "", "", false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), waitScreenTimeout)
+		defer cancel()
+		res, err := sshx.Exec(ctx, sess.Client(), tmuxReadPaneScreenCommand(sid, pane), 256<<10, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
+		if err != nil {
+			return "", "", false
+		}
+		return string(res.Out), "", true
+	}
 	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" || sess.Client() == nil {
+	if socket == "" {
 		return "", "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), waitScreenTimeout)
@@ -2083,8 +2142,8 @@ func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
 		return
 	}
 	info := sess.Info()
-	isHerdr := info.Persistence == "herdr" || s.herdrSocks.get(sess.ID) != ""
-	if isHerdr && s.recentHerdrAgentAlert(sess.ID) {
+	isMux := info.Persistence == "herdr" || s.herdrSocks.get(sess.ID) != "" || info.Persistence == "tmux"
+	if isMux && s.recentHerdrAgentAlert(sess.ID) {
 		return
 	}
 	sessName := terminalSessionName(info)

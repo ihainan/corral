@@ -75,7 +75,8 @@ export function countsOf(sessions: SessionInfo[]): Map<string, Counts> {
   const out = new Map<string, Counts>()
   for (const s of sessions) {
     const m = s.meta
-    if (s.persistence !== 'herdr' || !m || m.t !== 'herdr' || m.lost) continue
+    const ok = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
+    if (!ok || !m || m.lost) continue
     for (const w of m.workspaces) for (const a of w.agents) out.set(s.id + ' ' + a.pane_id, { done: a.chime_done ?? 0, needs: a.chime_needs ?? 0 })
   }
   return out

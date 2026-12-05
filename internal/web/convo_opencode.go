@@ -497,8 +497,13 @@ func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocate
 		}
 		return title, true
 	}
-	if sess.CurrentPersistence() == "tmux" && pane == l.tmuxActive {
-		return ocTitleFromPane(l.tmuxTitle)
+	if sess.CurrentPersistence() == "tmux" {
+		if pane != "" && l.paneTitle != "" {
+			return ocTitleFromPane(l.paneTitle)
+		}
+		if pane == "" || pane == l.tmuxActive {
+			return ocTitleFromPane(l.tmuxTitle)
+		}
 	}
 	return "", false
 }

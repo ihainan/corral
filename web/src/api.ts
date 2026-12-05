@@ -138,7 +138,7 @@ export interface SessionInfo {
   title: string
   recording?: boolean // its output is being recorded
   watching?: number // windows of others watching it
-  meta?: HerdrSummary | SessionMetaNotice // last side information published by the session
+  meta?: HerdrSummary | TmuxSummary | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
@@ -617,6 +617,20 @@ export interface HerdrSummary {
   lost_at?: number // (unix ms) when the current disconnect began
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
   keys_unknown?: boolean // not read (yet, or it failed): the panel presses none of herdr's keys
+}
+
+export interface TmuxSummary {
+  t: 'tmux'
+  session: string
+  session_id?: string
+  server_pid?: string
+  workspaces: HerdrWorkspace[]
+  waiting: number
+  focused_window?: string
+  focused_pane?: string
+  focused_agent?: string
+  lost?: boolean
+  lost_at?: number
 }
 
 export interface Forward {

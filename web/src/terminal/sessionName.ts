@@ -14,9 +14,15 @@ export function sessionWhich(s: SessionInfo, all: SessionInfo[]): string {
   return shells.length > 1 ? t('tabs.shellN', { n: shells.indexOf(s) + 1 }) : t('tabs.shell')
 }
 
-// One agent of one herdr session on a host, whichever of the gateway's
-// sessions (tabs) shows it.
+// One agent of one herdr or tmux session on a host, whichever of the gateway's
+// sessions (tabs) shows it. For tmux, keyed by immutable session_id + pane_id
+// so external session/window renames keep tabs, pins and drafts stable.
 export function agentKey(s: SessionInfo, pane: string): string {
+  if (s.persistence === 'tmux') {
+    const sid = s.meta?.t === 'tmux' && s.meta.session_id ? s.meta.session_id : ''
+    if (sid) return `${s.host_id}|tmux||${sid}|${pane}`
+    return `${s.host_id}|tmux||name:${s.mux_session ?? ''}|${pane}`
+  }
   const name = !s.mux_session || s.mux_session === 'default' ? '' : s.mux_session
   return `${s.host_id}|${name}|${pane}`
 }

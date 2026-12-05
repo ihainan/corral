@@ -99,7 +99,7 @@ export type PanelLive = { onClose?: () => void; onFull?: () => void; note?: stri
 const PTY_TRIES = 2
 // active: in sight (its screen read, said when old); keys: whether it may take the keys as it comes — not so the side
 // of a split without them (review of 36e1069). Unsaid, as active.
-export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast, live, onFull, onInput }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void }) {
+export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast, live, onFull, onInput, allowPty = true }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void; allowPty?: boolean }) {
   const [screen, setScreen] = useState({ text: '', digest: '' })
   const [loaded, setLoaded] = useState(false)
   const [pumping, setPumping] = useState(false)
@@ -308,9 +308,10 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
     () => (allowNotice && loaded ? readNoticeDialog(lines.map((runs) => runs.map((r) => r.text).join(''))) : null),
     [allowNotice, loaded, lines],
   )
-  const usePty = !!paneId && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
+  const canPty = allowPty && !!paneId
+  const usePty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
   // (Counted only while it is in front: one behind is not read — its look waits — and would go to the terminal unread.)
-  const waitingLook = active && !!paneId && !ptyFailed && needNoticeCheck && !loaded && !lookGaveUp
+  const waitingLook = active && canPty && !ptyFailed && needNoticeCheck && !loaded && !lookGaveUp
   useEffect(() => {
     if (!waitingLook) return
     const timer = setTimeout(() => setLookGaveUp(true), NOTICE_LOOK_MS)

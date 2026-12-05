@@ -68,6 +68,7 @@ type Server struct {
 	static        fs.FS
 
 	herdrSocks             herdrSockets
+	tmuxWatch              tmuxWatchManager // shared per-host tmux per-pane watcher (tmux_watch.go)
 	herdrSeenSync          sync.Map         // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
 	paneAttaches           paneAttachSlots  // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
 	gitCalls               gitCalls         // the session card's git state, per folder (git_info.go)
@@ -192,6 +193,7 @@ func New(d Deps) *Server {
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
 		loginExpiryCh: make(chan struct{})}
+	s.tmuxWatch.s = s
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
 	initSnap := s.sysSettings.snapshot()

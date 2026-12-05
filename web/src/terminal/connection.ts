@@ -288,7 +288,7 @@ export class TermConnection {
           this.takeSeq = 0
           this.drop()
           this.setStatus('full')
-        } else if (m.t === 'herdr' || m.t === 'meta') {
+        } else if (m.t === 'herdr' || m.t === 'tmux' || m.t === 'meta') {
           this.h.onMeta?.(m)
         } else if (m.t === 'size') {
           if (this.takeSeq > 0 && (m.ack ?? 0) >= this.takeSeq) this.takeSeq = 0 // the takeover arrived

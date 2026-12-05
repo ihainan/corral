@@ -249,15 +249,12 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	}
 	q := r.URL.Query()
 	pane, detail := q.Get("pane"), q.Get("detail") == "1"
-	if pane != "" && !herdrPane.MatchString(pane) {
+	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	key := sess.ID + "\x00"
-	if sess.CurrentPersistence() == "herdr" {
-		key += pane
-	}
+	key := convoStateKey(sess, pane)
 	main := s.convos.peek(key)
 	if main == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
