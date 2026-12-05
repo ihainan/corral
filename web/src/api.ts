@@ -27,6 +27,7 @@ export interface SSOIdentity {
 
 export interface Bootstrap {
   version: string
+  commit?: string
   instance?: string // this run of the gateway (a restart changes it)
   setup_needed: boolean
   default_language: string

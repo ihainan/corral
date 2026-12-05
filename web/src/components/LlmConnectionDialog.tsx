@@ -8,10 +8,12 @@ import {
   inferLlmProviderFromUrl,
   isModelsFetchResponseCurrent,
   isPresetDefaultModel,
+  isTestConnectionResponseCurrent,
   llmProviderName,
   llmProvidersForScope,
   resolveProviderForUrlInput,
   validateLlmBaseUrlInput,
+  type LlmConnectionTestParams,
   type LlmProviderId,
   type LlmProviderPreset,
   type LlmProviderScope,
@@ -123,14 +125,28 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   const modelPickerRef = useRef<HTMLDivElement>(null)
   const modelsReqSeqRef = useRef(0)
   const modelsAbortRef = useRef<AbortController | null>(null)
+  const testReqSeqRef = useRef(0)
   const currentBaseUrlRef = useRef(baseUrl)
   currentBaseUrlRef.current = baseUrl
+  const currentTestParamsRef = useRef<LlmConnectionTestParams>({
+    baseUrl,
+    model,
+    apiKey,
+    clearKey: clearKeyPending && !apiKey.trim(),
+  })
+  currentTestParamsRef.current = {
+    baseUrl,
+    model,
+    apiKey,
+    clearKey: clearKeyPending && !apiKey.trim(),
+  }
 
   useEffect(() => {
     return () => {
       modelsReqSeqRef.current += 1
       modelsAbortRef.current?.abort()
       modelsAbortRef.current = null
+      testReqSeqRef.current += 1
     }
   }, [])
 
@@ -161,10 +177,16 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     setModelsFilter('')
   }
 
+  const invalidateTest = () => {
+    testReqSeqRef.current += 1
+    setTesting(false)
+    setTestState(null)
+  }
+
   const selectProvider = (id: LlmProviderId) => {
     if (baseUrlLocked) return
     setSelectedProvider(id)
-    setTestState(null)
+    invalidateTest()
     setFormError('')
     invalidateModelsFetch()
     if (id === 'custom') {
@@ -284,26 +306,55 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
       setTestState({ ok: false, error: t('llm.conn.needUrlAndModel') })
       return
     }
+    const check = validateLlmBaseUrlInput(trimmedUrl, false)
+    if (!check.ok) {
+      setTestState({ ok: false, error: t('llm.conn.errUrl') })
+      return
+    }
+    const seq = ++testReqSeqRef.current
+    const reqParams: LlmConnectionTestParams = {
+      baseUrl: check.value,
+      model: trimmedModel,
+      apiKey: trimmedKey,
+      clearKey: clearKeyPending && !trimmedKey,
+    }
     setTesting(true)
     setTestState(null)
     setFormError('')
     try {
-      const check = validateLlmBaseUrlInput(trimmedUrl, false)
-      if (!check.ok) {
-        setTestState({ ok: false, error: t('llm.conn.errUrl') })
+      const res = await onTest({
+        baseUrl: reqParams.baseUrl,
+        model: reqParams.model,
+        apiKey: reqParams.apiKey,
+        clearKey: reqParams.clearKey,
+      })
+      if (
+        !isTestConnectionResponseCurrent({
+          reqSeq: seq,
+          latestSeq: testReqSeqRef.current,
+          req: reqParams,
+          current: currentTestParamsRef.current,
+        })
+      ) {
         return
       }
-      const res = await onTest({
-        baseUrl: check.value,
-        model: trimmedModel,
-        apiKey: trimmedKey,
-        clearKey: clearKeyPending && !trimmedKey,
-      })
       setTestState({ ok: true, latency: res.latency_ms, sample: res.sample })
     } catch (err) {
+      if (
+        !isTestConnectionResponseCurrent({
+          reqSeq: seq,
+          latestSeq: testReqSeqRef.current,
+          req: reqParams,
+          current: currentTestParamsRef.current,
+        })
+      ) {
+        return
+      }
       setTestState({ ok: false, error: errorText(err) })
     } finally {
-      setTesting(false)
+      if (testReqSeqRef.current === seq) {
+        setTesting(false)
+      }
     }
   }
 
@@ -311,7 +362,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     if (!canClearKey || !hasSavedKey || saving || apiKeyLocked) return
     setClearKeyPending((prev) => !prev)
     setApiKey('')
-    setTestState(null)
+    invalidateTest()
     setFormError('')
     invalidateModelsFetch()
   }
@@ -486,7 +537,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
                     if (nextProvider !== 'custom') {
                       setAdvancedOpen(true)
                     }
-                    setTestState(null)
+                    invalidateTest()
                     setFormError('')
                     invalidateModelsFetch()
                   }}
@@ -526,7 +577,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
                     const nextKey = e.target.value
                     setApiKey(nextKey)
                     if (nextKey) setClearKeyPending(false)
-                    setTestState(null)
+                    invalidateTest()
                     setFormError('')
                     invalidateModelsFetch()
                   }}
@@ -585,7 +636,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
                   }}
                   onChange={(e) => {
                     setModel(e.target.value)
-                    setTestState(null)
+                    invalidateTest()
                     setFormError('')
                   }}
                 />
@@ -642,7 +693,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
                             onClick={() => {
                               setModel(id)
                               setModelsOpen(false)
-                              setTestState(null)
+                              invalidateTest()
                               setFormError('')
                             }}
                           >

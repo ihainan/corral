@@ -11,22 +11,34 @@ function notifyPushSubChange() {
   }
 }
 
-// pushEndpointHash returns the lowercase SHA-256 hex digest of this browser's
-// active Web Push subscription endpoint (or '' if push is not subscribed).
-export async function pushEndpointHash(): Promise<string> {
+// currentPushEndpoint returns this browser's active Web Push subscription
+// endpoint URL (or '' if push is not subscribed on this device).
+export async function currentPushEndpoint(): Promise<string> {
   if (
     typeof navigator === 'undefined' ||
     !('serviceWorker' in navigator) ||
     typeof window === 'undefined' ||
-    !('PushManager' in window) ||
-    !globalThis.crypto?.subtle
+    !('PushManager' in window)
   ) {
     return ''
   }
   try {
     const reg = await navigator.serviceWorker.getRegistration()
     const sub = await reg?.pushManager.getSubscription()
-    const endpoint = sub?.endpoint
+    return sub?.endpoint ?? ''
+  } catch {
+    return ''
+  }
+}
+
+// pushEndpointHash returns the lowercase SHA-256 hex digest of this browser's
+// active Web Push subscription endpoint (or '' if push is not subscribed).
+export async function pushEndpointHash(): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    return ''
+  }
+  try {
+    const endpoint = await currentPushEndpoint()
     if (!endpoint) return ''
     const buf = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint))
     const bytes = new Uint8Array(buf)

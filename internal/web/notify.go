@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -2381,9 +2382,37 @@ func (s *Server) apiPushTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "notifications are not available")
 		return
 	}
-	s.notifier.Send(r.Context(), currentUser(r).ID, notify.Note{
+	var b struct {
+		Target   string `json:"target"`
+		Endpoint string `json:"endpoint"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
+	target := strings.TrimSpace(b.Target)
+	switch target {
+	case "", notify.TestTargetAll:
+		target = notify.TestTargetAll
+	case notify.TestTargetWebPush, notify.TestTargetWebhook:
+	default:
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid test target")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	results := s.notifier.SendTest(ctx, currentUser(r).ID, target, strings.TrimSpace(b.Endpoint), notify.Note{
 		Title: "Corral", Body: "This is a test notification.", TitleZh: "Corral", BodyZh: "这是一条测试通知。", URL: "/settings",
 		Tag: fmt.Sprintf("test-%d", time.Now().Unix()), Kind: "test",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if results == nil {
+		results = []notify.TestDeliveryResult{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"target":  target,
+		"results": results,
+	})
 }

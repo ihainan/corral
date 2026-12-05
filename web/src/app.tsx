@@ -5,10 +5,10 @@ import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
-import { api, ApiError, bumpAuthGen, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
-import { applyDefaultLanguage, subscribeLang, t } from './i18n'
+import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
+import { applyDefaultLanguage, getLang, subscribeLang, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
-import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, syncPrefsFromServer } from './prefs'
+import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { match, navigate, usePath } from './router'
 import { BrandMark, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
@@ -129,7 +129,7 @@ export function App() {
           else setTimeout(() => void preloadTerminal().catch(() => {}), 1500)
         }
         bootUser.current = b.user ? `${b.user.id} ${!!b.user.must_change_password} ${!!b.user.mfa_required}` : ''
-        if (b.user && !b.user.must_change_password && !b.user.mfa_required) syncPrefsFromServer(b.user.id)
+        if (b.user && !b.user.must_change_password && !b.user.mfa_required) syncPrefsFromServer(b.user.id, getLang())
       })
       .catch(() => setError(true))
   }, [])
@@ -193,6 +193,7 @@ export function App() {
   return (
     <SessionCtx.Provider value={{ boot, patchBoot, me, setMe, patchMe }}>
       <ToastProvider>
+        <PrefsErrorNotices />
         <PushSync userId={activeUserId} />
         <CorraldUpdateNotices userId={activeUserId} />
         <InPageAlerts userId={activeUserId} />
@@ -204,6 +205,20 @@ export function App() {
       </ToastProvider>
     </SessionCtx.Provider>
   )
+}
+
+function PrefsErrorNotices() {
+  const toast = useToast()
+  useEffect(() => {
+    setPrefsErrorHandler((err) => {
+      const detail = err.status === 409
+        ? t('settings.saveConflict')
+        : errorText(new ApiError(err.status, err.code, err.message))
+      toast(t('settings.saveRejected', { reason: detail }), true)
+    })
+    return () => setPrefsErrorHandler(null)
+  }, [toast])
+  return null
 }
 
 function WaitingTitleSync() {

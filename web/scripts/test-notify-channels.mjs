@@ -305,7 +305,7 @@ const settingsNav = await import(settingsNavUrl)
   assert.ok(settingsSrc.includes('itemId="notifyTitleOnly"'), 'NotificationsHome renders notifyTitleOnly switch')
   assert.ok(settingsSrc.includes("onOpenSub('deliveries')"), 'NotificationsHome has Deliveries entry row')
   assert.ok(settingsSrc.includes('function DeliveriesSubpage('), 'Settings.tsx defines DeliveriesSubpage')
-  assert.ok(settingsSrc.includes("api('POST', '/api/push/test')"), 'Test notification button reuses POST /api/push/test')
+  assert.ok(settingsSrc.includes("api<PushTestResponse>('POST', '/api/push/test'"), 'Test notification button reuses POST /api/push/test with typed target response')
   assert.ok(settingsSrc.includes("api<WebhookConfigResponse>('GET', '/api/push/webhook')"), 'WebhookSubpage loads encrypted masked config from /api/push/webhook')
   assert.ok(settingsSrc.includes("api('DELETE', '/api/push/webhook', buildWebhookDeletePayload(saved))"), 'WebhookSubpage sends current version on DELETE /api/push/webhook')
   assert.equal(settingsSrc.includes('saved.topic'), false, 'WebhookSubpage never renders plaintext ntfy topic')
@@ -316,7 +316,7 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(settingsSrc.includes('webhook-channel-badge'), false, 'Channel selector no longer uses orange warning badge')
 
   const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
-  assert.ok(adminSrc.includes('data.status.webhook_prefixes'), 'AdminSystemSettings displays full CORRAL_WEBHOOK_PREFIXES to admins')
+  assert.ok(adminSrc.includes('isWebhookPrefixesKey'), 'AdminSystemSettings renders editable webhook_prefixes setting for admins')
 }
 
 console.log('notify-channels: all assertions passed')

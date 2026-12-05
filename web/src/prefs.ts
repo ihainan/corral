@@ -180,11 +180,23 @@ const writer = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.t
 let seq = 0
 let edits = 0 // counts changes made on this page
 const editedAt = new Map<string, number>() // field -> edits count when last changed here
-let pending = new Map<string, { value: unknown; edit: number }>()
+let pending = new Map<string, { value: unknown; prev: unknown; edit: number }>()
 let generation = 0
 let saveTimer: number | undefined
 let queue: Promise<void> = Promise.resolve()
 let retryTimer: number | undefined
+
+export interface PrefsSaveError {
+  status: number
+  code: string
+  message: string
+  keys: string[]
+}
+
+let onPrefsSaveError: ((err: PrefsSaveError) => void) | null = null
+export function setPrefsErrorHandler(fn: ((err: PrefsSaveError) => void) | null) {
+  onPrefsSaveError = fn
+}
 
 function request(p: typeof pending) {
   const set: Record<string, unknown> = {}
@@ -201,6 +213,7 @@ export function freezePrefs(on: boolean) {
 }
 
 function applyPatch(patch: Partial<Prefs>): boolean {
+  const prevState = state
   const next = { ...state, ...patch }
   if (patch.theme !== undefined) {
     const theme = parseTheme(patch.theme) ?? 'system'
@@ -214,7 +227,9 @@ function applyPatch(patch: Partial<Prefs>): boolean {
     hasRemote = true
     edits++
     editedAt.set(k, edits)
-    pending.set(k, { value: v, edit: edits })
+    const existing = pending.get(k)
+    const prevVal = existing ? existing.prev : (prevState as unknown as Record<string, unknown>)[k]
+    pending.set(k, { value: v, prev: prevVal, edit: edits })
   }
   emit(hasRemote)
   return hasRemote
@@ -271,8 +286,39 @@ function save() {
         for (const [k, v] of sent) if (pending.get(k)?.edit === v.edit) pending.delete(k)
       } else if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 409 || res.status === 422) {
         // Refused for good: invalid, disabled, signed out, or now another account.
-        for (const [k, v] of sent) if (pending.get(k)?.edit === v.edit) pending.delete(k)
-        if (res.status === 401) unauthorized(sentAt) // signed out: let the app notice
+        let code = ''
+        let message = ''
+        try {
+          const body = (await res.json()) as { error?: { code?: string; message?: string } } | null
+          code = body?.error?.code ?? ''
+          message = body?.error?.message ?? ''
+        } catch {
+          /* ignore unreadable error body */
+        }
+        if (gen !== generation) return
+        const rolledBack: string[] = []
+        const restored = { ...state } as unknown as Record<string, unknown>
+        for (const [k, v] of sent) {
+          if (pending.get(k)?.edit === v.edit) {
+            pending.delete(k)
+            if (res.status !== 401) {
+              restored[k] = v.prev
+              rolledBack.push(k)
+            }
+          }
+        }
+        if (res.status === 401) {
+          unauthorized(sentAt) // signed out: let the app notice
+        } else {
+          if (rolledBack.length > 0) {
+            state = restored as unknown as Prefs
+            emit(true)
+            onPrefsSaveError?.({ status: res.status, code, message, keys: rolledBack })
+          }
+          if (res.status === 409 && owner !== null) {
+            void syncPrefsFromServer(owner)
+          }
+        }
       } else scheduleRetry()
     } catch {
       if (gen === generation) scheduleRetry()
@@ -398,7 +444,20 @@ function sanitize(raw: unknown): Partial<Prefs> {
   return out
 }
 
-export async function syncPrefsFromServer(userId: number) {
+// syncUserLang sends the signed-in user's UI language to the server so
+// server-side notifications (e.g. webhooks and delivery log titles) match the
+// user's own language rather than the site-wide default.
+export async function syncUserLang(lang: 'zh-CN' | 'en'): Promise<void> {
+  if (frozen || owner === null) return
+  const reqSeq = ++seq
+  try {
+    await api('PATCH', '/api/me/settings', { user: owner, writer, seq: reqSeq, set: { lang } }, { timeoutMs: 3000 })
+  } catch {
+    /* non-fatal: UI language stays saved locally */
+  }
+}
+
+export async function syncPrefsFromServer(userId: number, currentLang?: 'zh-CN' | 'en') {
   if (owner !== userId) {
     resetPrefsSession()
     owner = userId
@@ -414,7 +473,8 @@ export async function syncPrefsFromServer(userId: number) {
   const startedAt = edits
   lastSync = Date.now()
   try {
-    const remote = sanitize(await api<unknown>('GET', '/api/me/settings'))
+    const rawRemote = await api<Record<string, unknown>>('GET', '/api/me/settings')
+    const remote = sanitize(rawRemote)
     if (gen !== generation || owner !== userId) return // signed out or switched meanwhile
     // Fields changed on this page after the request went out keep their
     // local value, saved or not: the response may predate them.
@@ -424,6 +484,9 @@ export async function syncPrefsFromServer(userId: number) {
     state = { ...defaults, ...state, ...remote }
     synced = userId
     emit()
+    if (currentLang && rawRemote?.lang !== currentLang) {
+      void syncUserLang(currentLang)
+    }
   } catch {
     /* keep local */
   }

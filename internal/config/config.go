@@ -113,6 +113,9 @@ type Config struct {
 	SpeechAllowUser    bool
 	SpeechDailyMinutes int
 
+	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
+	WebhookPrefixes []string
+
 	// EnvSet records environment variable names that were explicitly set to a
 	// non-empty value when Load() ran. Settings locked by deployment config
 	// cannot be overridden from the admin UI.
@@ -393,9 +396,17 @@ func Load() (*Config, error) {
 		"CORRAL_SPEECH_API_KEY",
 		"CORRAL_SPEECH_ALLOW_USER",
 		"CORRAL_SPEECH_DAILY_MINUTES",
+		"CORRAL_WEBHOOK_PREFIXES",
 	} {
 		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
 			c.EnvSet[k] = true
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_WEBHOOK_PREFIXES")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				c.WebhookPrefixes = append(c.WebhookPrefixes, p)
+			}
 		}
 	}
 

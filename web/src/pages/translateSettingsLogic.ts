@@ -264,6 +264,20 @@ export function hasPersonalConnectionConfigured(config: TranslateConfig | null):
   return Boolean(config?.base_url?.trim() && config?.model?.trim())
 }
 
+// Whether the currently selected source has a usable connection (org configured,
+// or personal connection with URL + model + either API key or local endpoint).
+export function hasUsableTranslateConnection(
+  config: TranslateConfig | null,
+  draftSource: 'org' | 'user',
+): boolean {
+  if (!config) return false
+  const ui = resolveTranslateUiState(config, draftSource)
+  if (ui.locked || ui.selectedSource === 'org') {
+    return ui.orgConfigured
+  }
+  return hasPersonalConnectionConfigured(config) && (Boolean(config.has_key) || isLocalTranslateUrl(config.base_url || ''))
+}
+
 export function buildUserConnectionSavePatch(val: {
   baseUrl: string
   model: string

@@ -358,6 +358,30 @@ export function isModelsFetchResponseCurrent(opts: {
   return Boolean(reqNorm && reqNorm === curNorm)
 }
 
+export interface LlmConnectionTestParams {
+  baseUrl: string
+  model: string
+  apiKey: string
+  clearKey: boolean
+}
+
+// Guard against stale async connection-test responses arriving after the user
+// edited the URL, model, API key, or clear-key toggle while the test ran.
+export function isTestConnectionResponseCurrent(opts: {
+  reqSeq: number
+  latestSeq: number
+  req: LlmConnectionTestParams
+  current: LlmConnectionTestParams
+}): boolean {
+  if (opts.reqSeq !== opts.latestSeq) return false
+  return (
+    normalizeLlmBaseUrl(opts.req.baseUrl) === normalizeLlmBaseUrl(opts.current.baseUrl) &&
+    opts.req.model.trim() === opts.current.model.trim() &&
+    opts.req.apiKey.trim() === opts.current.apiKey.trim() &&
+    opts.req.clearKey === opts.current.clearKey
+  )
+}
+
 const MODEL_PROVIDER_SET = new Set<LlmPresetId>([
   'anthropic',
   'openai',
