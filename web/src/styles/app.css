@@ -3085,14 +3085,9 @@ details.adv > .form { margin-top: 16px; }
   display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
 }
-.subs-badge.is-stale { background: var(--danger-soft); color: var(--warn); }
-.subs-stale-note {
-  margin: 0; padding: 6px 10px; border-radius: var(--r-sm); background: var(--danger-soft);
-  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--warn);
-}
+.subs-badge.is-stale { background: var(--surface); border: 1px solid var(--line-strong); color: var(--warn); }
 .subs-act { flex: none; display: flex; align-items: center; gap: 6px; }
 .subs-refresh-btn { gap: 6px; }
-.subs-passive-note { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
 .subs-windows { display: flex; flex-direction: column; gap: 10px; }
 .subs-group { display: flex; flex-direction: column; gap: 6px; }
 .subs-group + .subs-group { padding-top: 8px; border-top: 1px dashed var(--line); }
@@ -3123,9 +3118,17 @@ details.adv > .form { margin-top: 16px; }
   display: inline-flex; align-items: center; gap: 4px;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
 }
+.subs-offline-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
+}
+.subs-open-host { font-weight: 500; }
 .subs-updating { color: var(--fg-2); white-space: nowrap; }
 .subs-hosts { min-width: 0; overflow-wrap: anywhere; }
-.subs-offline { color: var(--warn); }
+.subs-bg-error { color: var(--warn); }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .subs-open-host { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+}
 .page-subscriptions .page-head { display: flex; align-items: center; gap: 8px; }
 
 /* Experience tier badges, detail sheet, picker hint, and host capabilities (access2) */

@@ -25,11 +25,16 @@ const {
   formatRefreshWaitButton,
   subscriptionRefreshCooldownMinutes,
   formatResetCountdown,
+  subscriptionWindowDetailMode,
   subscriptionWindowState,
   providerDisplayName,
   providerIconProgram,
   subscriptionHostsSummary,
+  subscriptionPrimaryHost,
+  subscriptionSourceCopy,
+  subscriptionRefreshResultToastKey,
   subscriptionRefreshErrorKey,
+  subscriptionBackgroundErrorKey,
   sortSubscriptions,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
@@ -368,9 +373,79 @@ function makePollHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
   assert.equal(h.visListeners.size, 0)
 }
 
-// 6. Subscriptions.tsx wires startSubscriptionRefreshPoll and renders the updating indicator.
+// 6. Stale window detail mode: expired -> 'expired'; stale with future reset -> 'stale' (no countdown);
+//    fresh with future reset -> 'countdown'; fresh without reset -> 'no_reset'.
+assert.equal(subscriptionWindowDetailMode(now - 60, now, false), 'expired')
+assert.equal(subscriptionWindowDetailMode(now - 60, now, true), 'expired')
+assert.equal(subscriptionWindowDetailMode(now + 3600, now, true), 'stale')
+assert.equal(subscriptionWindowDetailMode(0, now, true), 'stale')
+assert.equal(subscriptionWindowDetailMode(now + 3600, now, false), 'countdown')
+assert.equal(subscriptionWindowDetailMode(0, now, false), 'no_reset')
+
+// 7. Primary host resolution for offline open-host links.
+assert.deepEqual(
+  subscriptionPrimaryHost({ host_id: 101, host_name: 'box-101', hosts: [{ host_id: 102, host_name: 'box-102', seen_at: 10 }] }),
+  { hostId: 101, hostName: 'box-101' },
+)
+assert.deepEqual(
+  subscriptionPrimaryHost({ host_id: 0, host_name: '', hosts: [{ host_id: 102, host_name: 'box-102', seen_at: 10 }] }),
+  { hostId: 102, hostName: 'box-102' },
+)
+assert.equal(subscriptionPrimaryHost({ host_id: 0, host_name: '', hosts: [] }), null)
+
+// 8. Merged footer source copy (no duplicate top-right cache/log labels).
+assert.deepEqual(subscriptionSourceCopy('devin', ['101']), { key: 'subs.fromDevinCache', host: '101' })
+assert.deepEqual(subscriptionSourceCopy('devin', []), { key: 'subs.fromDevinCacheGeneric' })
+assert.deepEqual(subscriptionSourceCopy('codex', ['101', '102']), { key: 'subs.fromCodexLogs', host: '101 · 102' })
+assert.deepEqual(subscriptionSourceCopy('codex', []), { key: 'subs.fromCodexLogsGeneric' })
+assert.deepEqual(subscriptionSourceCopy('opencode', ['101']), { key: 'subs.fromHost', host: '101' })
+assert.equal(subscriptionSourceCopy('opencode', []), null)
+
+// 9. Devin manual refresh toast & background error inline status mapping.
+assert.equal(subscriptionRefreshResultToastKey('devin', true), 'subs.devinUnchanged')
+assert.equal(subscriptionRefreshResultToastKey('devin', false), 'subs.refreshed')
+assert.equal(subscriptionRefreshResultToastKey('opencode', true), 'subs.refreshed')
+assert.equal(subscriptionBackgroundErrorKey(undefined), null)
+assert.equal(subscriptionBackgroundErrorKey(''), null)
+assert.equal(subscriptionBackgroundErrorKey('opencode_not_running'), 'subs.opencodeNotRunning')
+assert.equal(subscriptionBackgroundErrorKey('account_changed'), 'subs.accountChanged')
+assert.equal(subscriptionBackgroundErrorKey('refresh_failed'), 'subs.refreshFailed')
+assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed')
+
+// 10. Subscriptions.tsx UI wiring: polling, stale deduplication, offline open-host flow, Devin refresh toast.
 const pageSrc = readFileSync(fileURLToPath(new URL('../src/pages/Subscriptions.tsx', import.meta.url)), 'utf8')
 assert.match(pageSrc, /startSubscriptionRefreshPoll\(/, 'Subscriptions.tsx must use startSubscriptionRefreshPoll')
 assert.match(pageSrc, /t\('subs\.updating'\)/, 'Subscriptions.tsx must display subs.updating indicator')
+assert.doesNotMatch(pageSrc, /subs-stale-note/, 'Subscriptions.tsx must not render duplicate stale banner')
+assert.doesNotMatch(pageSrc, /subs-passive-note/, 'Subscriptions.tsx must not render duplicate top-right passive source label')
+assert.match(pageSrc, /subscriptionWindowDetailMode\(/, 'Subscriptions.tsx must use subscriptionWindowDetailMode for stale countdown handling')
+assert.match(pageSrc, /useConnect\(/, 'Subscriptions.tsx must reuse useConnect for opening offline hosts')
+assert.match(pageSrc, /t\('subs\.offlineAutoUpdate'/, 'Subscriptions.tsx must render offline auto-update guidance')
+assert.match(pageSrc, /t\('subs\.openHost'\)/, 'Subscriptions.tsx must render open-host button when offline')
+assert.match(pageSrc, /\{item\.can_refresh && \(/, 'Subscriptions.tsx must hide refresh button when host is offline')
+assert.match(pageSrc, /subscriptionRefreshResultToastKey\(/, 'Subscriptions.tsx must handle Devin unchanged toast')
+assert.match(pageSrc, /subscriptionBackgroundErrorKey\(/, 'Subscriptions.tsx must show background refresh error inline')
+
+// 11. CSS & i18n checks: neutral/soft stale badge (no pink danger-soft), bilingual copy without emojis.
+const cssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+assert.doesNotMatch(cssSrc, /\.subs-badge\.is-stale\s*\{[^}]*--danger-soft/, 'stale badge must not use pink --danger-soft')
+assert.doesNotMatch(cssSrc, /\.subs-stale-note\b/, 'duplicate .subs-stale-note banner CSS must be removed')
+
+const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+for (const key of [
+  'subs.windowUsedStale',
+  'subs.scopedUsedStale',
+  'subs.creditsUsedStale',
+  'subs.fromDevinCache',
+  'subs.fromCodexLogs',
+  'subs.devinUnchanged',
+  'subs.refreshTipDevin',
+  'subs.offlineAutoUpdate',
+  'subs.openHost',
+  'subs.refreshFailed',
+]) {
+  const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
+  assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
+}
 
 console.log('subscriptions: all tests passed')

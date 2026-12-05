@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, ChevronLeft, RefreshCw, Server } from 'lucide-react'
-import { api, ApiError, errorText } from '../api'
+import { api, ApiError, errorText, type Host } from '../api'
+import { useConnect } from '../connect'
 import { getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { LoadError, useToast } from '../components/ui'
@@ -21,26 +22,35 @@ import {
   scopedAllowancePct,
   sortSubscriptions,
   startSubscriptionRefreshPoll,
+  subscriptionBackgroundErrorKey,
   subscriptionCreditsState,
   subscriptionHostsSummary,
+  subscriptionPrimaryHost,
   subscriptionRefreshErrorKey,
+  subscriptionRefreshResultToastKey,
+  subscriptionSourceCopy,
+  subscriptionWindowDetailMode,
   subscriptionWindowState,
   validWeeklyScoped,
   type SubQuotaCredits,
   type SubQuotaScopedLimit,
   type SubQuotaWindow,
   type SubscriptionItem,
+  type SubscriptionRefreshResponse,
   type SubscriptionsListResponse,
 } from '../terminal/subscriptions'
 
 function WindowRow({ label, win, nowSec, stale }: { label: string; win: SubQuotaWindow; nowSec: number; stale: boolean }) {
   const lang = getLang()
   const st = subscriptionWindowState(win, nowSec, stale)
-  const resetAtText = win.resets_at > 0 ? new Date(win.resets_at * 1000).toLocaleString() : ''
+  const mode = subscriptionWindowDetailMode(win.resets_at, nowSec, stale)
+  const resetAtText = mode === 'countdown' && win.resets_at > 0 ? new Date(win.resets_at * 1000).toLocaleString() : ''
   let detail: string
-  if (st.expired) {
+  if (mode === 'expired') {
     detail = t('subs.windowReset', { n: st.usedPct })
-  } else if (win.resets_at > 0) {
+  } else if (mode === 'stale') {
+    detail = t('subs.windowUsedStale', { n: st.usedPct })
+  } else if (mode === 'countdown') {
     detail = t('subs.windowUsed', { n: st.usedPct, in: formatResetCountdown(win.resets_at, nowSec, lang) })
   } else {
     detail = t('subs.windowUsedNoReset', { n: st.usedPct })
@@ -64,20 +74,25 @@ function WindowRow({ label, win, nowSec, stale }: { label: string; win: SubQuota
 function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit; nowSec: number; stale: boolean }) {
   const lang = getLang()
   const st = subscriptionWindowState(entry, nowSec, stale)
+  const mode = subscriptionWindowDetailMode(entry.resets_at, nowSec, stale)
   const cap = scopedAllowancePct(entry)
-  const resetAtText = entry.resets_at > 0 ? new Date(entry.resets_at * 1000).toLocaleString() : ''
+  const resetAtText = mode === 'countdown' && entry.resets_at > 0 ? new Date(entry.resets_at * 1000).toLocaleString() : ''
   let detail: string
   if (cap !== undefined) {
-    if (st.expired) {
+    if (mode === 'expired') {
       detail = t('subs.scopedReset', { n: st.usedPct, cap })
-    } else if (entry.resets_at > 0) {
+    } else if (mode === 'stale') {
+      detail = t('subs.scopedUsedStale', { n: st.usedPct, cap })
+    } else if (mode === 'countdown') {
       detail = t('subs.scopedUsed', { n: st.usedPct, cap, in: formatResetCountdown(entry.resets_at, nowSec, lang) })
     } else {
       detail = t('subs.scopedUsedNoReset', { n: st.usedPct, cap })
     }
-  } else if (st.expired) {
+  } else if (mode === 'expired') {
     detail = t('subs.windowReset', { n: st.usedPct })
-  } else if (entry.resets_at > 0) {
+  } else if (mode === 'stale') {
+    detail = t('subs.windowUsedStale', { n: st.usedPct })
+  } else if (mode === 'countdown') {
     detail = t('subs.windowUsed', { n: st.usedPct, in: formatResetCountdown(entry.resets_at, nowSec, lang) })
   } else {
     detail = t('subs.windowUsedNoReset', { n: st.usedPct })
@@ -103,11 +118,14 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
   const st = subscriptionCreditsState(credits, nowSec, stale)
   const amt = formatCreditsAmount(credits)
   const resetAt = credits.resets_at ?? 0
-  const resetAtText = resetAt > 0 ? new Date(resetAt * 1000).toLocaleString() : ''
+  const mode = subscriptionWindowDetailMode(resetAt, nowSec, stale)
+  const resetAtText = mode === 'countdown' && resetAt > 0 ? new Date(resetAt * 1000).toLocaleString() : ''
   let detail: string
-  if (st.expired) {
+  if (mode === 'expired') {
     detail = t('subs.creditsReset', { amt })
-  } else if (resetAt > 0) {
+  } else if (mode === 'stale') {
+    detail = t('subs.creditsUsedStale', { amt })
+  } else if (mode === 'countdown') {
     detail = t('subs.creditsUsed', { amt, in: formatResetCountdown(resetAt, nowSec, lang) })
   } else {
     detail = t('subs.creditsUsedNoReset', { amt })
@@ -132,21 +150,29 @@ function SubscriptionCard({
   item,
   nowSec,
   refreshing,
+  openingHost,
   onRefresh,
+  onOpenHost,
 }: {
   item: SubscriptionItem
   nowSec: number
   refreshing: boolean
+  openingHost: boolean
   onRefresh: (item: SubscriptionItem) => void
+  onOpenHost: (hostId: number) => void
 }) {
   const lang = getLang()
   const unfetched = isSubscriptionUnfetched(item)
   const stale = !unfetched && isSubscriptionStale(item.updated_at, nowSec)
   const plan = quotaPlanLabel(item.plan || item.quota.plan)
   const hosts = subscriptionHostsSummary(item)
+  const primaryHost = subscriptionPrimaryHost(item)
+  const source = subscriptionSourceCopy(item.provider, hosts)
   const cooldownLeft = refreshCooldownRemaining(item.next_refresh_at, nowSec)
   const isUpdating = !!item.refreshing
   const showCooldown = !isUpdating && cooldownLeft > 0
+  const isOffline = item.refresh_reason === 'host_offline'
+  const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
   const hasWindows =
@@ -179,25 +205,21 @@ function SubscriptionCard({
             {item.provider !== 'devin' && item.account_label && <span className="subs-account">{item.account_label}</span>}
           </div>
         </div>
-        <div className="subs-act">
-          {item.refresh_reason === 'passive_only' ? (
-            <span className="subs-passive-note">
-              {item.provider === 'devin' ? t('subs.passiveCache') : t('subs.passiveOnly')}
-            </span>
-          ) : (
+        {item.can_refresh && (
+          <div className="subs-act">
             <button
               type="button"
               className="btn btn-sm subs-refresh-btn"
-              disabled={refreshing || isUpdating || !item.can_refresh || cooldownLeft > 0}
+              disabled={refreshing || isUpdating || cooldownLeft > 0}
               title={
-                !item.can_refresh
-                  ? t('subs.hostOfflineHint')
-                  : isUpdating
-                    ? t('subs.updating')
-                    : showCooldown
-                      ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
-                      : item.provider === 'agy'
-                        ? t('subs.refreshTipAgy')
+                isUpdating
+                  ? t('subs.updating')
+                  : showCooldown
+                    ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
+                    : item.provider === 'agy'
+                      ? t('subs.refreshTipAgy')
+                      : item.provider === 'devin'
+                        ? t('subs.refreshTipDevin')
                         : t('subs.refreshTip')
               }
               onClick={() => onRefresh(item)}
@@ -211,11 +233,9 @@ function SubscriptionCard({
                     : t('subs.refresh')}
               </span>
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </header>
-
-      {stale && <p className="subs-stale-note">{t('subs.staleNote', { at: updatedWhen })}</p>}
 
       <div className="subs-windows">
         {hasGroups ? (
@@ -242,11 +262,35 @@ function SubscriptionCard({
             {item.quota.credits && <CreditsRow credits={item.quota.credits} nowSec={nowSec} stale={stale} />}
           </>
         ) : unfetched ? (
-          <p className="hint">{t('subs.unfetchedHint')}</p>
+          <p className="hint">
+            {isUpdating
+              ? t('subs.updating')
+              : isOffline
+                ? t('subs.unfetchedOfflineHint')
+                : t('subs.unfetchedHint')}
+          </p>
         ) : (
           <p className="hint">{t('subs.noWindows')}</p>
         )}
       </div>
+
+      {isOffline && (
+        <div className="subs-offline-bar">
+          <span>
+            {primaryHost
+              ? t('subs.offlineAutoUpdate', { host: primaryHost.hostName })
+              : t('subs.offlineAutoUpdateGeneric')}
+          </span>
+          <button
+            type="button"
+            className="link-btn subs-open-host"
+            disabled={openingHost}
+            onClick={() => onOpenHost(primaryHost?.hostId ?? 0)}
+          >
+            {openingHost ? t('subs.openingHost') : t('subs.openHost')}
+          </button>
+        </div>
+      )}
 
       <footer className="subs-card-foot">
         <span className="subs-meta" title={updatedTitle || undefined}>
@@ -258,13 +302,13 @@ function SubscriptionCard({
             <span>{t('subs.updating')}</span>
           </span>
         )}
-        {hosts.length > 0 && (
-          <span className="subs-meta subs-hosts" title={hosts.join(', ')}>
+        {source && (
+          <span className="subs-meta subs-hosts" title={hosts.join(', ') || undefined}>
             <Server size={12} aria-hidden="true" />
-            <span>{t('subs.fromHost', { host: hosts.join(' · ') })}</span>
+            <span>{source.host ? t(source.key, { host: source.host }) : t(source.key)}</span>
           </span>
         )}
-        {item.refresh_reason === 'host_offline' && <span className="subs-meta subs-offline">{t('subs.hostOffline')}</span>}
+        {bgErrKey && <span className="subs-meta subs-bg-error">{t(bgErrKey)}</span>}
       </footer>
     </article>
   )
@@ -273,10 +317,12 @@ function SubscriptionCard({
 // heading: false on the standalone page, whose page head already names it.
 export function SubscriptionsSection({ heading = true }: { heading?: boolean } = {}) {
   const toast = useToast()
+  const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
   const [items, setItems] = useState<SubscriptionItem[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [bgRefreshing, setBgRefreshing] = useState(false)
   const [refreshingKey, setRefreshingKey] = useState('')
+  const [openingHostId, setOpeningHostId] = useState<number | null>(null)
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
 
   // Local clock tick only: redraws countdowns and relative timestamps with zero
@@ -286,9 +332,9 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
     return () => window.clearInterval(id)
   }, [])
 
-  // Load subscription snapshots immediately on mount; for Antigravity, the
-  // server returns cached data right away and marks `refreshing: true` while a
-  // background singleflight read runs.
+  // Load subscription snapshots immediately on mount; the server returns cached
+  // data right away and marks `refreshing: true` while any background
+  // singleflight refresh runs (Antigravity, OpenCode, Devin).
   const load = useCallback(async () => {
     setFailed(false)
     try {
@@ -328,12 +374,29 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
 
   const sorted = useMemo(() => (items ? sortSubscriptions(items, nowSec) : []), [items, nowSec])
 
+  const onOpenHost = async (hostId: number) => {
+    if (openingHostId !== null || busyHost !== null) return
+    if (hostId <= 0) {
+      navigate('/')
+      return
+    }
+    setOpeningHostId(hostId)
+    try {
+      const h = await api<Host>('GET', '/api/hosts/' + hostId)
+      connect(h)
+    } catch {
+      navigate('/')
+    } finally {
+      setOpeningHostId(null)
+    }
+  }
+
   const onRefresh = async (item: SubscriptionItem) => {
     const key = `${item.provider}\0${item.account_key}`
     if (refreshingKey) return
     setRefreshingKey(key)
     try {
-      const res = await api<{ item: SubscriptionItem; server_time: number }>('POST', '/api/subscriptions/refresh', {
+      const res = await api<SubscriptionRefreshResponse>('POST', '/api/subscriptions/refresh', {
         provider: item.provider,
         account_key: item.account_key,
       }, { timeoutMs: 40000 })
@@ -347,7 +410,7 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
         )
       }
       setNowSec(Math.floor(Date.now() / 1000))
-      toast(t('subs.refreshed'))
+      toast(t(subscriptionRefreshResultToastKey(item.provider, res.unchanged)))
     } catch (err) {
       if (err instanceof ApiError && err.code === 'rate_limited') {
         const extra = err.extra as { retry_after?: number; next_refresh_at?: number } | undefined
@@ -403,17 +466,23 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
         </div>
       ) : (
         <div className="subs-list">
-          {sorted.map((item) => (
-            <SubscriptionCard
-              key={`${item.provider}\0${item.account_key}`}
-              item={item}
-              nowSec={nowSec}
-              refreshing={refreshingKey === `${item.provider}\0${item.account_key}`}
-              onRefresh={onRefresh}
-            />
-          ))}
+          {sorted.map((item) => {
+            const targetHostId = subscriptionPrimaryHost(item)?.hostId ?? 0
+            return (
+              <SubscriptionCard
+                key={`${item.provider}\0${item.account_key}`}
+                item={item}
+                nowSec={nowSec}
+                refreshing={refreshingKey === `${item.provider}\0${item.account_key}`}
+                openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
+                onRefresh={onRefresh}
+                onOpenHost={onOpenHost}
+              />
+            )
+          })}
         </div>
       )}
+      {dialogs}
     </section>
   )
 }
