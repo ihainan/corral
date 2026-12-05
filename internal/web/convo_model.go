@@ -1069,7 +1069,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			}
 		}
 		running.Add(1)
-		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
 			return "", "", err
 		}
@@ -1083,7 +1083,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
 			running.Add(1)
-			res, err := sshx.Exec(lctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(lctx, sess.Client(), convoScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 			if err != nil {
 				return "", "", err
 			}

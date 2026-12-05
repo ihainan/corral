@@ -198,6 +198,15 @@ func TestPickerEnterGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := string(raw)
+	foeStart := strings.Index(script, "front_or_exit() {")
+	if foeStart < 0 {
+		t.Fatal("front_or_exit not found")
+	}
+	foeEnd := strings.Index(script[foeStart:], "\n}\n")
+	if foeEnd < 0 {
+		t.Fatal("front_or_exit end not found")
+	}
+	frontOrExit := script[foeStart : foeStart+foeEnd+3]
 	start := strings.Index(script, "gate_enter() {")
 	if start < 0 {
 		t.Fatal("gate_enter not found")
@@ -206,29 +215,36 @@ func TestPickerEnterGate(t *testing.T) {
 	if end < 0 {
 		t.Fatal("gate_enter not found")
 	}
-	gate := script[start : start+end]
+	gate := frontOrExit + script[start:start+end]
 	for _, mode := range []string{"herdr", "tmux"} {
 		for _, tc := range []struct {
 			name, owner, state, why, screen string
 			front                           bool
+			tmuxOwned                       bool
+			tmuxOnly                        bool
 			want                            int
 			escape                          bool
 		}{
-			{"palette", "none", "idle", "", "    /model Switch model\n    /effort Effort", true, 0, true},
-			{"one selected match", "none", "waiting", "dialog open", "  ❯ /model Switch model", true, 0, true},
-			{"wrapped description", "none", "idle", "", "    /model Switch the\n           model", true, 0, true},
-			{"question over old commands", "none", "waiting", "permission prompt", " /model Switch\n /effort Effort", true, 5, false},
-			{"process changed", "none", "idle", "", " /model Switch\n /effort Effort", false, 16, false},
-			{"subagent", "subagent", "idle", "", " /model Switch\n /effort Effort", true, 16, false},
-			{"list", "list", "idle", "", " /model Switch\n /effort Effort", true, 16, false},
-			{"commands quoted above dialog", "none", "idle", "", "    /model Switch\n    /effort Effort\nSwitch model?\n❯ 1. Yes", true, 16, false},
-			{"main input", "main", "idle", "", ownerMain, true, 0, false},
+			{"palette", "none", "idle", "", "    /model Switch model\n    /effort Effort", true, true, false, 0, true},
+			{"one selected match", "none", "waiting", "dialog open", "  ❯ /model Switch model", true, true, false, 0, true},
+			{"wrapped description", "none", "idle", "", "    /model Switch the\n           model", true, true, false, 0, true},
+			{"question over old commands", "none", "waiting", "permission prompt", " /model Switch\n /effort Effort", true, true, false, 5, false},
+			{"process changed", "none", "idle", "", " /model Switch\n /effort Effort", false, true, false, 16, false},
+			{"pane moved", "none", "idle", "", "    /model Switch model\n    /effort Effort", true, false, true, 22, false},
+			{"subagent", "subagent", "idle", "", " /model Switch\n /effort Effort", true, true, false, 16, false},
+			{"list", "list", "idle", "", " /model Switch\n /effort Effort", true, true, false, 16, false},
+			{"commands quoted above dialog", "none", "idle", "", "    /model Switch\n    /effort Effort\nSwitch model?\n❯ 1. Yes", true, true, false, 16, false},
+			{"main input", "main", "idle", "", ownerMain, true, true, false, 0, false},
 		} {
+			if tc.tmuxOnly && mode != "tmux" {
+				continue
+			}
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				log := filepath.Join(t.TempDir(), "keys")
 				stubs := `
-kind=claude cx= gate=free cmd1=/ p=p1 sock=sock escaped=
+kind=claude cx= gate=free cmd1=/ p=p1 sock=sock tsock= escaped=
 front() { [ "$CASE_FRONT" = true ]; }
+check_tmux_pane() { [ "$CASE_TMUX_OWNED" = true ]; }
 waiting() { st=$CASE_STATE wf=$CASE_WHY; [ -z "$escaped" ] || { st=idle; wf=; }; }
 owner() { o=$CASE_OWNER os=$CASE_SCREEN; [ -z "$escaped" ] || o=main; }
 owned() { owner 1; [ "$o" = main ] || exit 16; }
@@ -237,7 +253,7 @@ herdr() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=1; }
 tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=1; }
 `
 				c := exec.Command("sh", "-c", stubs+gate+"\ngate_enter\n")
-				c.Env = append(os.Environ(), "mode="+mode, "CASE_FRONT="+fmt.Sprint(tc.front), "CASE_STATE="+tc.state, "CASE_WHY="+tc.why, "CASE_OWNER="+tc.owner, "CASE_SCREEN="+tc.screen, "CASE_LOG="+log)
+				c.Env = append(os.Environ(), "mode="+mode, "CASE_FRONT="+fmt.Sprint(tc.front), "CASE_TMUX_OWNED="+fmt.Sprint(tc.tmuxOwned), "CASE_STATE="+tc.state, "CASE_WHY="+tc.why, "CASE_OWNER="+tc.owner, "CASE_SCREEN="+tc.screen, "CASE_LOG="+log)
 				out, err := c.CombinedOutput()
 				code := 0
 				if err != nil {

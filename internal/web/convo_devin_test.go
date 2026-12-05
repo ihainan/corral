@@ -1508,6 +1508,7 @@ except OSError:
 		c := exec.Command("sh", "-c", cmd)
 		c.Env = []string{
 			"HOME=" + home,
+			"TMPDIR=" + t.TempDir(),
 			"PATH=" + binDir + ":/usr/bin:/bin",
 			"SCREEN_FILE=" + screenFile,
 			"HERDR_LOG=" + logFile,

@@ -545,7 +545,10 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 
 	tmuxTmp, err := os.MkdirTemp("/tmp", "corrald-tmux-*")
 	if err != nil {
-		t.Fatal(err)
+		tmuxTmp, err = os.MkdirTemp("", "ct-*")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Chmod(tmuxTmp, 0o700); err != nil {
 		t.Fatal(err)
@@ -553,7 +556,7 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxTmp) })
 	t.Setenv("TMUX_TMPDIR", tmuxTmp)
 
-	sockName := fmt.Sprintf("corrald-agent-test-%d-%d", os.Getpid(), time.Now().UnixNano())
+	sockName := fmt.Sprintf("ca-%d-%d", os.Getpid(), time.Now().UnixNano()%1000000)
 	startCmd := exec.Command(tmuxBin, "-L", sockName, "-f", "/dev/null", "new-session", "-d", "-s", "corraltest", "sleep", "60")
 	if out, err := startCmd.CombinedOutput(); err != nil {
 		t.Skipf("unable to start isolated tmux server in sandbox: %v (%s)", err, bytes.TrimSpace(out))
@@ -562,14 +565,15 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 		_ = exec.Command(tmuxBin, "-L", sockName, "kill-server").Run()
 	})
 
-	paneIDOut, err := exec.Command(tmuxBin, "-L", sockName, "-u", "display-message", "-p", "-t", "=corraltest:", "#{pane_id}").Output()
+	identOut, err := exec.Command(tmuxBin, "-L", sockName, "-u", "display-message", "-p", "-t", "=corraltest:", "#{session_id} #{pid} #{pane_id}").Output()
 	if err != nil {
-		t.Fatalf("tmux display-message pane_id failed: %v", err)
+		t.Fatalf("tmux display-message identity failed: %v", err)
 	}
-	paneID := strings.TrimSpace(string(paneIDOut))
-	if paneID == "" {
-		t.Fatal("empty tmux pane id")
+	identFields := strings.Fields(strings.TrimSpace(string(identOut)))
+	if len(identFields) != 3 {
+		t.Fatalf("unexpected tmux identity output: %q", string(identOut))
 	}
+	sessID, srvPID, paneID := identFields[0], identFields[1], identFields[2]
 	_ = exec.Command(tmuxBin, "-L", sockName, "select-pane", "-t", paneID, "-T", "corrald-isolated-title").Run()
 
 	wantInfo, err := exec.Command(tmuxBin, "-L", sockName, "-u", "display-message", "-p", "-t", "=corraltest:", "#{pane_id} #{pid} #{pane_tty} #{pane_title}").Output()
@@ -595,9 +599,11 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := loc.Locate(context.Background(), proto.AgentLocateParams{
-		Mode:     "tmux",
-		TmuxName: "corraltest",
-		TmuxPane: paneID,
+		Mode:          "tmux",
+		TmuxName:      "corraltest",
+		TmuxPane:      paneID,
+		TmuxSessionID: sessID,
+		TmuxServerPID: srvPID,
 	})
 	recs := strings.Split(string(out), "\x00")
 	if len(recs) < 3 {
@@ -610,6 +616,17 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 	}
 	if recs[1] != wantPaneTTYRec {
 		t.Errorf("panetty record:\ngot:  %q\nwant: %q", recs[1], wantPaneTTYRec)
+	}
+
+	// Missing TmuxSessionID when targeting a specific pane must fail closed with paneother=1.
+	outNoSID := loc.Locate(context.Background(), proto.AgentLocateParams{
+		Mode:     "tmux",
+		TmuxName: "corraltest",
+		TmuxPane: paneID,
+	})
+	noSIDRecs := strings.Split(string(outNoSID), "\x00")
+	if len(noSIDRecs) < 3 || noSIDRecs[0] != wantTmuxRec || noSIDRecs[1] != "paneother=1" {
+		t.Fatalf("missing TmuxSessionID should fail closed with paneother=1, got %q", outNoSID)
 	}
 
 	// 3. Round 3 #3: when tmux fails safe-path validation (e.g. group-writable
@@ -635,9 +652,11 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	outUntrusted := locUntrusted.Locate(context.Background(), proto.AgentLocateParams{
-		Mode:     "tmux",
-		TmuxName: "corraltest",
-		TmuxPane: paneID,
+		Mode:          "tmux",
+		TmuxName:      "corraltest",
+		TmuxPane:      paneID,
+		TmuxSessionID: sessID,
+		TmuxServerPID: srvPID,
 	})
 	untrustedRecs := strings.Split(string(outUntrusted), "\x00")
 	if len(untrustedRecs) < 3 || untrustedRecs[0] != "tmux=" || untrustedRecs[1] != "panetty=" {
