@@ -3,6 +3,7 @@ package config
 import (
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -529,5 +530,61 @@ func TestLoadAuxLLMEnvVars(t *testing.T) {
 	}
 	if cfgNorm.AuxLLMBaseURL != "https://api.openai.com/v1" {
 		t.Fatalf("expected normalized URL https://api.openai.com/v1, got %q", cfgNorm.AuxLLMBaseURL)
+	}
+}
+
+func TestResolveBundledDir(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "release")
+	fallbackDir := filepath.Join(root, "share", "corrald")
+	siblingDir := filepath.Join(binDir, "corrald")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(binDir, "corral")
+	if err := os.WriteFile(exePath, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Neither sibling nor fallback exists -> returns sibling candidate path.
+	t.Setenv("CORRAL_TEST_BUNDLED_DIR", "")
+	if got := resolveBundledDirWithExe("CORRAL_TEST_BUNDLED_DIR", "corrald", fallbackDir, exePath); got != siblingDir {
+		t.Fatalf("missing both: got %q, want %q", got, siblingDir)
+	}
+
+	// 2. Fallback exists while sibling does not -> returns fallback (Docker/system layout).
+	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveBundledDirWithExe("CORRAL_TEST_BUNDLED_DIR", "corrald", fallbackDir, exePath); got != fallbackDir {
+		t.Fatalf("fallback only: got %q, want %q", got, fallbackDir)
+	}
+
+	// 3. Sibling exists alongside fallback -> sibling wins (standalone release tarball).
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveBundledDirWithExe("CORRAL_TEST_BUNDLED_DIR", "corrald", fallbackDir, exePath); got != siblingDir {
+		t.Fatalf("sibling + fallback: got %q, want %q", got, siblingDir)
+	}
+
+	// 4. Symlink to executable finds sibling next to symlink target.
+	linkDir := filepath.Join(root, "usr-local-bin")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(linkDir, "corral")
+	if err := os.Symlink(exePath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveBundledDirWithExe("CORRAL_TEST_BUNDLED_DIR", "corrald", fallbackDir, linkPath); got != siblingDir {
+		t.Fatalf("symlink exe: got %q, want %q", got, siblingDir)
+	}
+
+	// 5. Explicit env var always wins.
+	customDir := filepath.Join(root, "custom")
+	t.Setenv("CORRAL_TEST_BUNDLED_DIR", customDir)
+	if got := resolveBundledDirWithExe("CORRAL_TEST_BUNDLED_DIR", "corrald", fallbackDir, exePath); got != customDir {
+		t.Fatalf("env override: got %q, want %q", got, customDir)
 	}
 }

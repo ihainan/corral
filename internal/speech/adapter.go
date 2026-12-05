@@ -74,30 +74,30 @@ func (e *CallError) Error() string {
 func (e *CallError) UserMessage() string {
 	switch e.Code {
 	case CodeTimeout:
-		return "语音识别超时，请重试"
+		return "speech recognition timed out; please try again"
 	case CodeTooLong:
-		return "录音过长，请缩短后重试"
+		return "recording is too long; please shorten it and try again"
 	case CodeBadAudio:
-		return "录音格式无效，请重试"
+		return "invalid audio format; please try again"
 	}
 	switch e.Kind {
 	case "upstream_status":
 		switch {
 		case e.UpstreamStatus == http.StatusUnauthorized || e.UpstreamStatus == http.StatusForbidden:
-			return "语音识别服务鉴权失败，请联系管理员或检查 API Key"
+			return "speech recognition authentication failed; contact your administrator or check your API key"
 		case e.UpstreamStatus == http.StatusPaymentRequired:
-			return "语音识别服务余额不足，请联系管理员或检查账户额度"
+			return "speech recognition account balance or quota is insufficient; contact your administrator or check your account"
 		case e.UpstreamStatus == http.StatusTooManyRequests:
-			return "语音识别服务限流，请稍后重试"
+			return "speech recognition service is rate-limited; please try again later"
 		case e.UpstreamStatus >= 500:
-			return "语音识别服务暂时不可用，请稍后重试"
+			return "speech recognition service is temporarily unavailable; please try again later"
 		default:
-			return "语音识别服务拒绝了请求"
+			return "speech recognition service rejected the request"
 		}
 	case "invalid_response":
-		return "语音识别服务返回格式异常"
+		return "speech recognition service returned an invalid response"
 	default:
-		return "语音识别服务连接失败，请稍后重试"
+		return "failed to connect to speech recognition service; please try again later"
 	}
 }
 

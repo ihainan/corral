@@ -18,7 +18,7 @@ var ErrMenuChanged = errors.New("approval menu changed")
 // clearly read the cursor option, cannot resolve the target option, finds a
 // mismatch between the frontend-clicked option name and the backend target, or
 // receives an empty target. No keys are sent.
-var ErrMenuUnreadable = errors.New("终端里的选项没读清，请在终端里操作")
+var ErrMenuUnreadable = errors.New("could not read the options clearly in the terminal; please answer in the terminal")
 
 // MenuEnterRepaintPause is the brief settle delay after sending arrow keys
 // before re-reading the live screen to verify cursor position prior to Enter.

@@ -8,9 +8,11 @@ build: web
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o corral ./cmd/corral
 
 corrald:
+	rm -rf dist/corrald
 	mkdir -p dist/corrald/linux-amd64 dist/corrald/linux-arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.release=$(RELEASE) -X main.commit=$(COMMIT)" -o dist/corrald/linux-amd64/corrald ./cmd/corrald
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.release=$(RELEASE) -X main.commit=$(COMMIT)" -o dist/corrald/linux-arm64/corrald ./cmd/corrald
+	go run ./cmd/corrald manifest > dist/corrald/manifest.json
 
 herdr:
 	sh scripts/fetch-herdr.sh --out dist/herdr

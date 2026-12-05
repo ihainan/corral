@@ -1434,7 +1434,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 						return nil, before, before, &settingError{
 							Status:  400,
 							Code:    "api_key_required",
-							Message: "更换地址需重新填写 API Key",
+							Message: "API key is required when changing endpoint URL",
 							Field:   b.keyKey,
 						}
 					}
@@ -1492,7 +1492,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 			return nil, before, before, &settingError{
 				Status:  409,
 				Code:    "settings_conflict",
-				Message: "设置已被修改，请重新打开",
+				Message: "settings were modified elsewhere; please reopen and try again",
 			}
 		}
 		return nil, before, before, err

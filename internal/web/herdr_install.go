@@ -131,6 +131,9 @@ func (s *Server) initHerdrDist() {
 		return
 	}
 	s.herdrDist = d
+	if s.log != nil {
+		s.log.Info("herdr binaries loaded", "dir", s.cfg.HerdrDir, "version", d.Version, "platforms", len(d.Binaries))
+	}
 }
 
 // SetHerdrDist sets the bundled herdr distribution (for tests).

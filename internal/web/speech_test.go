@@ -977,7 +977,7 @@ func TestSpeechConcurrentSaveConflict(t *testing.T) {
 		keyB       = "sk-speech-key-B-2222"
 		orgKeyA    = "sk-org-speech-key-A-3333"
 		orgKeyB    = "sk-org-speech-key-B-4444"
-		conflictZh = "设置已被修改，请重新打开"
+		conflictMsg = "settings were modified elsewhere; please reopen and try again"
 	)
 
 	t.Run("personal_keep_key_vs_concurrent_url_and_key_change", func(t *testing.T) {
@@ -1027,8 +1027,8 @@ func TestSpeechConcurrentSaveConflict(t *testing.T) {
 		if r1.json()["code"] != "settings_conflict" {
 			t.Fatalf("expected settings_conflict code, got %+v", r1.json())
 		}
-		if r1.json()["message"] != conflictZh {
-			t.Fatalf("expected conflict message %q, got %+v", conflictZh, r1.json())
+		if r1.json()["message"] != conflictMsg {
+			t.Fatalf("expected conflict message %q, got %+v", conflictMsg, r1.json())
 		}
 
 		// Verify DB kept (urlB, m3-b, keyB) and NEVER paired urlA with keyB.
@@ -1186,8 +1186,8 @@ func TestSpeechConcurrentSaveConflict(t *testing.T) {
 		if r.json()["error"] != "settings_conflict" {
 			t.Fatalf("expected settings_conflict, got %+v", r.json())
 		}
-		if r.json()["message"] != conflictZh {
-			t.Fatalf("expected conflict message %q, got %+v", conflictZh, r.json())
+		if r.json()["message"] != conflictMsg {
+			t.Fatalf("expected conflict message %q, got %+v", conflictMsg, r.json())
 		}
 
 		snap := h.srv.sysSettings.SpeechOrgSnapshot()

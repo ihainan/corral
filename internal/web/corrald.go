@@ -112,6 +112,9 @@ func (s *Server) initCorrald() {
 			}
 		} else {
 			dist = d
+			if s.log != nil {
+				s.log.Info("corrald binaries loaded", "dir", s.cfg.CorraldDir, "version", d.Version, "release", d.Release)
+			}
 		}
 	}
 	gwID := ""

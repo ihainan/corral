@@ -787,23 +787,44 @@ func (c *Config) loadRecording() error {
 	return nil
 }
 
+func resolveBundledDir(envKey, subDir, fallback string) string {
+	exe, _ := os.Executable()
+	return resolveBundledDirWithExe(envKey, subDir, fallback, exe)
+}
+
+func resolveBundledDirWithExe(envKey, subDir, fallback, exe string) string {
+	if v := env(envKey, ""); v != "" {
+		return v
+	}
+	if exe != "" {
+		cand := filepath.Join(filepath.Dir(exe), subDir)
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return cand
+		}
+		if realExe, err := filepath.EvalSymlinks(exe); err == nil && realExe != exe {
+			realCand := filepath.Join(filepath.Dir(realExe), subDir)
+			if st, err := os.Stat(realCand); err == nil && st.IsDir() {
+				return realCand
+			}
+		}
+		if fallback != "" {
+			if st, err := os.Stat(fallback); err == nil && st.IsDir() {
+				return fallback
+			}
+		}
+		return cand
+	}
+	if fallback != "" {
+		if st, err := os.Stat(fallback); err == nil && st.IsDir() {
+			return fallback
+		}
+	}
+	return subDir
+}
+
 func (c *Config) loadCorrald() error {
-	c.CorraldDir = env("CORRAL_CORRALD_DIR", "")
-	if c.CorraldDir == "" {
-		if exe, err := os.Executable(); err == nil {
-			c.CorraldDir = filepath.Join(filepath.Dir(exe), "corrald")
-		} else {
-			c.CorraldDir = "corrald"
-		}
-	}
-	c.HerdrDir = env("CORRAL_HERDR_DIR", "")
-	if c.HerdrDir == "" {
-		if exe, err := os.Executable(); err == nil {
-			c.HerdrDir = filepath.Join(filepath.Dir(exe), "herdr")
-		} else {
-			c.HerdrDir = "herdr"
-		}
-	}
+	c.CorraldDir = resolveBundledDir("CORRAL_CORRALD_DIR", "corrald", "/usr/local/share/corral/corrald")
+	c.HerdrDir = resolveBundledDir("CORRAL_HERDR_DIR", "herdr", "/usr/local/share/corral/herdr")
 	c.GatewayID = strings.TrimSpace(env("CORRAL_GATEWAY_ID", ""))
 	if c.GatewayID == "" && c.PublicURL != nil {
 		c.GatewayID = c.PublicURL.Hostname()

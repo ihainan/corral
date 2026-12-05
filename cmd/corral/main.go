@@ -55,9 +55,15 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "backup":
+			if err := runBackup(context.Background(), os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|version]\n")
+			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|backup|version]\n")
 			os.Exit(2)
 		}
 	}

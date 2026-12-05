@@ -629,7 +629,7 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 	base, _ := herdrReplyEnv(t, h, admin, hd)
 
 	// 1. Unreadable screen (no menu parsed): MUST refuse with 409 menu_unreadable
-	//    ("终端里的选项没读清，请在终端里操作") and send ZERO keys.
+	//    and send ZERO keys.
 	hd.mu.Lock()
 	hd.sent = nil
 	hd.screen = "Claude is waiting...\n(half-rendered terminal output)\n"
@@ -643,8 +643,8 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 	if r.code() != "menu_unreadable" {
 		t.Fatalf("unreadable code = %q, want menu_unreadable (%s)", r.code(), r.Body)
 	}
-	if !strings.Contains(string(r.Body), "终端里的选项没读清，请在终端里操作") {
-		t.Fatalf("unreadable body missing Chinese hint: %s", r.Body)
+	if !strings.Contains(string(r.Body), convo.ErrMenuUnreadable.Error()) {
+		t.Fatalf("unreadable body missing expected message %q: %s", convo.ErrMenuUnreadable.Error(), r.Body)
 	}
 	if len(hd.typed()) != 0 {
 		t.Fatalf("unreadable menu MUST NOT send any keys (not even arrows), sent: %v", hd.typed())

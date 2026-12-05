@@ -3,6 +3,7 @@
 Thank you for helping. Bug reports, ideas and pull requests are all welcome;
 for anything large, open an issue first so we can agree on the shape of it.
 Security problems go to [SECURITY.md](SECURITY.md), not to issues.
+Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md), and pull requests should follow the [pull request template](.github/pull_request_template.md).
 
 ## Setting up
 

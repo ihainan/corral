@@ -42,12 +42,17 @@ jobs:
       - name: Binaries
         run: |
           v="$(cat version.txt)"
+          rel="$(git log -1 --format=%ct)"
+          commit="$(git rev-parse --short=12 HEAD)"
           make web
-          mkdir -p dist
+          make corrald VERSION="$v" RELEASE="$rel" COMMIT="$commit"
+          make herdr
           for arch in amd64 arm64; do
             d="corral-$v-linux-$arch"
             mkdir -p "dist/$d"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v" -o "dist/$d/corral" ./cmd/corral
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v -X main.commit=$commit" -o "dist/$d/corral" ./cmd/corral
+            cp -R dist/corrald "dist/$d/corrald"
+            cp -R dist/herdr "dist/$d/herdr"
             cp LICENSE README.md CHANGELOG.md web/public/THIRD-PARTY-NOTICES.txt "dist/$d/"
             tar -C dist -czf "dist/$d.tar.gz" "$d"
           done

@@ -23,3 +23,20 @@ jobs:
         with:
           name: codex-browser
           path: ${{ runner.temp }}/codex-browser
+
+  vulncheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      - run: govulncheck ./...
+
+  race:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: go test -race -timeout 10m ./internal/term ./internal/sshx ./internal/herdr/... ./internal/notify/... ./internal/store ./internal/record ./internal/auth

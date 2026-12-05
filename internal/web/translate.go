@@ -547,7 +547,7 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if saveErr != nil {
 		if errors.Is(saveErr, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "settings_conflict", "设置已被修改，请重新打开")
+			writeError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
 			return
 		}
 		s.internalError(w, r, saveErr)

@@ -48,6 +48,8 @@ USER corral
 ENV CORRAL_LISTEN=0.0.0.0:8080 CORRAL_DATA_DIR=/data CORRAL_CORRALD_DIR=/usr/local/share/corral/corrald CORRAL_HERDR_DIR=/usr/local/share/corral/herdr
 VOLUME /data
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD h="${CORRAL_LISTEN%:*}"; p="${CORRAL_LISTEN##*:}"; [ -n "$p" ] && [ "$p" != "$CORRAL_LISTEN" ] || p=8080; case "$h" in ""|0.0.0.0|"[::]"|"*") h=127.0.0.1 ;; esac; http_proxy="" HTTP_PROXY="" wget -q -T 3 -O /dev/null "http://${h}:${p}/healthz"
 LABEL org.opencontainers.image.source=https://github.com/ihainan/corral org.opencontainers.image.licenses=Apache-2.0
 ENTRYPOINT ["/usr/local/bin/corral"]
 CMD ["serve"]

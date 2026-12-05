@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,10 @@ var ErrNotFound = errors.New("not found")
 // concurrently since it was validated.
 var ErrConflict = errors.New("conflict")
 
+// ErrDatabaseTooNew is returned when the database contains schema migrations
+// newer than the highest migration known to this Corral binary.
+var ErrDatabaseTooNew = errors.New("database schema is newer than this version of Corral")
+
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
@@ -37,16 +42,16 @@ type Store struct {
 
 func Open(dataDir string) (*Store, error) {
 	dsn := "file:" + filepath.Join(dataDir, "corral.db") +
-		"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
-	return open(dsn)
+		"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	return open(dsn, true)
 }
 
 // OpenMemory opens a private in-memory database, for tests.
 func OpenMemory() (*Store, error) {
-	return open("file::memory:?_pragma=foreign_keys(1)")
+	return open("file::memory:?_pragma=foreign_keys(1)", false)
 }
 
-func open(dsn string) (*Store, error) {
+func open(dsn string, enableWAL bool) (*Store, error) {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -54,7 +59,20 @@ func open(dsn string) (*Store, error) {
 	// SQLite allows one writer; a single connection also keeps :memory: databases alive.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, now: time.Now}
-	if err := s.migrate(context.Background()); err != nil {
+	ctx := context.Background()
+	// Check schema version before enabling WAL or running migrations so a
+	// database created by a newer version of Corral is never modified.
+	if err := s.checkSchemaNotNewer(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if enableWAL {
+		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -76,6 +94,94 @@ func (s *Store) Now() time.Time { return s.now() }
 
 func (s *Store) unix() int64      { return s.now().Unix() }
 func (s *Store) unixMilli() int64 { return s.now().UnixMilli() }
+
+// migrationVersion parses the leading integer prefix of a migration file name
+// (e.g. "migrations/0040_speech.sql" -> 40).
+func migrationVersion(name string) (int, bool) {
+	base := filepath.Base(name)
+	prefix, _, ok := strings.Cut(base, "_")
+	if !ok || prefix == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(prefix)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func isMigrationNewer(applied, maxKnownName string, maxKnownVer int, hasMaxVer bool) bool {
+	if v, ok := migrationVersion(applied); ok && hasMaxVer {
+		if v != maxKnownVer {
+			return v > maxKnownVer
+		}
+		return applied > maxKnownName
+	}
+	return applied > maxKnownName
+}
+
+// checkSchemaNotNewer verifies in read-only mode that the database has not been
+// migrated past the highest schema migration known to this binary.
+func (s *Store) checkSchemaNotNewer(ctx context.Context) error {
+	var tableName string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&tableName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		return err
+	}
+	sort.Strings(names)
+	known := make(map[string]struct{}, len(names))
+	var maxKnownName string
+	var maxKnownVer int
+	var hasMaxVer bool
+	for _, n := range names {
+		known[n] = struct{}{}
+		if maxKnownName == "" || isMigrationNewer(n, maxKnownName, maxKnownVer, hasMaxVer) {
+			maxKnownName = n
+			maxKnownVer, hasMaxVer = migrationVersion(n)
+		}
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM schema_migrations`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var highestNewer string
+	var highestNewerVer int
+	var hasHighestNewerVer bool
+	for rows.Next() {
+		var applied string
+		if err := rows.Scan(&applied); err != nil {
+			return err
+		}
+		if _, ok := known[applied]; ok {
+			continue
+		}
+		if isMigrationNewer(applied, maxKnownName, maxKnownVer, hasMaxVer) {
+			if highestNewer == "" || isMigrationNewer(applied, highestNewer, highestNewerVer, hasHighestNewerVer) {
+				highestNewer = applied
+				highestNewerVer, hasHighestNewerVer = migrationVersion(applied)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if highestNewer != "" {
+		return fmt.Errorf("%w (database has %s, maximum supported is %s): this database was created by a newer version of Corral; please upgrade Corral or restore from a backup",
+			ErrDatabaseTooNew, highestNewer, maxKnownName)
+	}
+	return nil
+}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {

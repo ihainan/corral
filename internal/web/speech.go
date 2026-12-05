@@ -264,19 +264,19 @@ func formatSpeechTestError(err error, secretToRedact string) string {
 		}
 		if ce.Kind == "network" && detail != "" {
 			if strings.Contains(detail, errAuxAddrBlocked.Error()) {
-				return "目标地址受策略限制，不允许访问"
+				return "target address is blocked by policy"
 			}
 			if strings.Contains(detail, errAuxRedirectBlocked.Error()) {
-				return "语音识别请求不允许重定向"
+				return "speech recognition requests cannot follow redirects"
 			}
 			return ce.UserMessage() + ": " + detail
 		}
 		return ce.UserMessage()
 	}
 	if errors.Is(err, errAuxAddrBlocked) {
-		return "目标地址受策略限制，不允许访问"
+		return "target address is blocked by policy"
 	}
-	return "语音识别连接测试失败"
+	return "speech recognition connection test failed"
 }
 
 // GET /api/speech/config (SignedIn)
@@ -335,14 +335,14 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 		ct = strings.TrimSpace(ct[:semi])
 	}
 	if ct != "audio/wav" && ct != "audio/wave" && ct != "audio/x-wav" {
-		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "请上传 16 kHz 单声道 PCM16 WAV 音频")
+		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "please upload 16 kHz mono PCM16 WAV audio")
 		return
 	}
 
 	// Validate optional lang query param.
 	queryLang := strings.TrimSpace(r.URL.Query().Get("lang"))
 	if queryLang != "" && queryLang != store.SpeechLangAuto && queryLang != store.SpeechLangZh && queryLang != store.SpeechLangEn {
-		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "不支持的识别语言参数")
+		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "unsupported recognition language")
 		return
 	}
 
@@ -356,17 +356,17 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 	conn, _, err := s.resolveEffectiveSpeech(snap, cfg)
 	if err != nil {
 		if errors.Is(err, errSpeechNotConfigured) {
-			writeSpeechError(w, http.StatusConflict, speech.CodeNotConfigured, "尚未配置语音识别服务")
+			writeSpeechError(w, http.StatusConflict, speech.CodeNotConfigured, "speech recognition is not configured")
 			return
 		}
-		writeSpeechError(w, http.StatusBadGateway, speech.CodeUpstreamError, "语音识别配置不可用，请检查设置")
+		writeSpeechError(w, http.StatusBadGateway, speech.CodeUpstreamError, "speech recognition configuration is unavailable; please check settings")
 		return
 	}
 
 	// Enforce per-user concurrency = 1.
 	release, ok := s.speechFlight.acquire(uid)
 	if !ok {
-		writeSpeechError(w, http.StatusTooManyRequests, speech.CodeBusy, "上一段语音还在识别中，请稍候")
+		writeSpeechError(w, http.StatusTooManyRequests, speech.CodeBusy, "another transcription is still in progress; please wait")
 		return
 	}
 	defer release()
@@ -380,30 +380,30 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "音频体积超过 4 MB 上限")
+			writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "audio size exceeds the 4 MB limit")
 			return
 		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			writeSpeechError(w, http.StatusGatewayTimeout, speech.CodeTimeout, "音频上传超时，请重试")
+			writeSpeechError(w, http.StatusGatewayTimeout, speech.CodeTimeout, "audio upload timed out; please try again")
 			return
 		}
-		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "读取音频数据失败")
+		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "failed to read audio data")
 		return
 	}
 	if len(body) > speech.MaxRequestBodyBytes {
-		writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "音频体积超过 4 MB 上限")
+		writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "audio size exceeds the 4 MB limit")
 		return
 	}
 
 	// Strict WAV validation & duration computation.
 	wavInfo, err := speech.ParseWAV(body)
 	if err != nil {
-		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "音频格式无效，仅支持 16 kHz 单声道 PCM16 WAV")
+		writeSpeechError(w, http.StatusBadRequest, speech.CodeBadAudio, "invalid audio format; only 16 kHz mono PCM16 WAV is supported")
 		return
 	}
 	if wavInfo.DurationMs > int64(speech.MaxAudioSeconds)*1000 {
-		writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "单次录音超过 120 秒上限")
+		writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "recording exceeds the 120-second limit")
 		return
 	}
 
@@ -420,7 +420,7 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !allowed {
-			writeSpeechError(w, http.StatusTooManyRequests, speech.CodeQuotaExceeded, "今日语音输入时长已用完")
+			writeSpeechError(w, http.StatusTooManyRequests, speech.CodeQuotaExceeded, "daily voice input quota has been reached")
 			return
 		}
 	}
@@ -446,7 +446,7 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 		code := speech.CodeUpstreamError
 		status := http.StatusBadGateway
 		upstreamStatus := 0
-		msg := "语音识别服务暂时不可用，请稍后重试"
+		msg := "speech recognition service is temporarily unavailable; please try again later"
 		var ce *speech.CallError
 		if errors.As(callErr, &ce) {
 			code = ce.Code
@@ -532,7 +532,7 @@ func (s *Server) apiPutSpeechPrefs(w http.ResponseWriter, r *http.Request) {
 	if b.Terms != nil {
 		tStr := strings.TrimSpace(*b.Terms)
 		if utf8.RuneCountInString(tStr) > speech.MaxTermsRunes {
-			writeSpeechError(w, http.StatusBadRequest, "invalid_value", "常用术语最多 400 个字符")
+			writeSpeechError(w, http.StatusBadRequest, "invalid_value", "common terms must be at most 400 characters")
 			return
 		}
 		terms = tStr
@@ -631,7 +631,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 
 	snap := s.speechOrgSnapshot()
 	if !snap.AllowUser {
-		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "管理员已统一配置语音识别服务，无法改用个人连接")
+		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "speech recognition is managed by your administrator; personal connections are disabled")
 		return
 	}
 
@@ -668,7 +668,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 			// Reject blocked literal IPs / localhost when using real strict policy.
 			if s.speechUserClient == nil {
 				if err := validateUserSpeechURLAddress(norm); err != nil {
-					writeSpeechError(w, http.StatusBadRequest, "blocked_address", "个人连接不允许使用回环、内网或保留地址")
+					writeSpeechError(w, http.StatusBadRequest, "blocked_address", "personal connections cannot use loopback, private, or reserved addresses")
 					return
 				}
 			}
@@ -713,7 +713,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 			keyTouched = true
 			newKey = ""
 		} else if prevURL == "" || !sameNormalizedAuxURL(cfg.BaseURL, prevURL) {
-			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
 			return
 		}
 	}
@@ -747,7 +747,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.store.SaveSpeechConfigKeepKey(r.Context(), cfg, prevHasSaved, prevURL, hadKey); err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				writeSpeechError(w, http.StatusConflict, "settings_conflict", "设置已被修改，请重新打开")
+				writeSpeechError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
 				return
 			}
 			s.internalError(w, r, err)
@@ -772,7 +772,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiDeleteSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 	snap := s.speechOrgSnapshot()
 	if !snap.AllowUser {
-		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "管理员已统一配置语音识别服务，无法修改个人连接")
+		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "speech recognition is managed by your administrator; personal connections cannot be modified")
 		return
 	}
 	uid := currentUser(r).ID
@@ -810,7 +810,7 @@ func (s *Server) apiTestSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 
 	snap := s.speechOrgSnapshot()
 	if !snap.AllowUser {
-		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "管理员已统一配置语音识别服务，无法测试个人连接")
+		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "speech recognition is managed by your administrator; personal connections cannot be tested")
 		return
 	}
 
@@ -832,7 +832,7 @@ func (s *Server) apiTestSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.speechUserClient == nil {
 		if err := validateUserSpeechURLAddress(baseURL); err != nil {
-			writeSpeechError(w, http.StatusBadRequest, "blocked_address", "个人连接不允许使用回环、内网或保留地址")
+			writeSpeechError(w, http.StatusBadRequest, "blocked_address", "personal connections cannot use loopback, private, or reserved addresses")
 			return
 		}
 	}
@@ -859,7 +859,7 @@ func (s *Server) apiTestSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if len(cfg.Ciphertext) > 0 {
-			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
 			return
 		}
 	}
@@ -908,7 +908,7 @@ func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request)
 	}
 	snap := s.speechOrgSnapshot()
 	if !snap.AllowUser {
-		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "管理员已统一配置语音识别服务")
+		writeSpeechError(w, http.StatusForbidden, speechUserConnLockedCode, "speech recognition is managed by your administrator")
 		return
 	}
 	uid := currentUser(r).ID
@@ -928,7 +928,7 @@ func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request)
 	}
 	if s.speechUserClient == nil {
 		if err := validateUserSpeechURLAddress(baseURL); err != nil {
-			writeSpeechError(w, http.StatusBadRequest, "blocked_address", "个人连接不允许使用回环、内网或保留地址")
+			writeSpeechError(w, http.StatusBadRequest, "blocked_address", "personal connections cannot use loopback, private, or reserved addresses")
 			return
 		}
 	}
@@ -945,7 +945,7 @@ func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request)
 				return
 			}
 		} else if len(cfg.Ciphertext) > 0 {
-			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
 			return
 		}
 	}
@@ -1036,7 +1036,7 @@ func (s *Server) apiAdminTestSpeech(w http.ResponseWriter, r *http.Request) {
 			}
 			apiKey = snap.APIKey
 		} else if snap.KeySet {
-			writeError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
 			return
 		}
 	}
@@ -1126,7 +1126,7 @@ func (s *Server) apiAdminListSpeechModels(w http.ResponseWriter, r *http.Request
 			}
 			apiKey = snap.APIKey
 		} else if snap.KeySet {
-			writeError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
 			return
 		}
 	}

@@ -164,3 +164,19 @@ Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) 
 - Give each person their own Linux account on target hosts, or ensure each person uses their own CLI login.
 - For shared hosts or team workflows, use team/enterprise plans or API keys rather than sharing a personal subscription login across users.
 - Corral does not read, extract, or forward provider login tokens or OAuth credentials.
+
+## Standalone release archives
+
+Each standalone Linux release archive (`corral-<version>-linux-<arch>.tar.gz`) unpacks to a single directory containing `corral`, `corrald/` (`linux-amd64/corrald`, `linux-arm64/corrald`, `manifest.json`), `herdr/` (`<os>-<arch>/herdr`, `version.json`), and documentation (`LICENSE`, `README.md`, `CHANGELOG.md`, `THIRD-PARTY-NOTICES.txt`). When `CORRAL_CORRALD_DIR` and `CORRAL_HERDR_DIR` are unset, `corral` automatically looks for `corrald/` and `herdr/` next to the executable before falling back to `/usr/local/share/corral/`.
+
+## Backup and upgrades
+
+Create a consistent online backup of the SQLite database (safe while the gateway is running):
+
+```sh
+CORRAL_DATA_DIR=/path/to/data corral backup /path/to/corral-backup.db
+```
+
+`corral backup` uses SQLite's online `VACUUM INTO` and refuses to overwrite an existing destination file. It does **not** include your master key: back up `CORRAL_MASTER_KEY` (or the file referenced by `CORRAL_MASTER_KEY_FILE`, plus `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` during key rotation) separately from database backups.
+
+Starting with v0.3.0, Corral checks `schema_migrations` before opening the database for writing and refuses to start if the database was created or migrated by a newer Corral release (earlier releases did not perform this check). Always take a backup before upgrading so you can restore cleanly if you need to roll back.
