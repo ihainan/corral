@@ -35,7 +35,7 @@ jobs:
           echo "$v" > version.txt
       - uses: actions/setup-go@v6
         with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - run: corepack enable # pnpm at the version in web/package.json
       - run: make check
