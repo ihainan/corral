@@ -684,6 +684,8 @@ func main() {
 	switch {
 	case strings.Contains(joined, "#{pane_tty}"):
 		fmt.Println(%q)
+	case strings.Contains(joined, "#{session_id}"):
+		fmt.Println("504 $0 %%1")
 	case strings.Contains(joined, "#{session_name}"):
 		fmt.Println("main")
 	case strings.Contains(joined, "capture-pane"):
@@ -721,10 +723,12 @@ func main() {
 		ps.sleepFn = func(context.Context, time.Duration) error { return nil }
 
 		res := ps.Send(context.Background(), proto.PaneSendParams{
-			OpID:    proto.NewOpID(time.Now()),
-			Mode:    "tmux",
-			Session: "main",
-			Pane:    "%1",
+			OpID:      proto.NewOpID(time.Now()),
+			Mode:      "tmux",
+			Session:   "main",
+			SessionID: "$0",
+			ServerPID: "504",
+			Pane:      "%1",
 			PID:     pid,
 			Start:   start,
 			SID:     "cuddly-dime",
@@ -869,6 +873,8 @@ func main() {
 	switch {
 	case strings.Contains(joined, "#{pane_tty}"):
 		fmt.Println(%q)
+	case strings.Contains(joined, "#{session_id}"):
+		fmt.Println("504 $0 %%1")
 	case strings.Contains(joined, "#{session_name}"):
 		fmt.Println("main")
 	case strings.Contains(joined, "capture-pane"):
@@ -898,10 +904,12 @@ func main() {
 	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
 
 	res := ps.Send(context.Background(), proto.PaneSendParams{
-		OpID:    proto.NewOpID(time.Now()),
-		Mode:    "tmux",
-		Session: "main",
-		Pane:    "%1",
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   "main",
+		SessionID: "$0",
+		ServerPID: "504",
+		Pane:      "%1",
 		PID:     pid,
 		Start:   start,
 		SID:     "cuddly-dime",
@@ -1277,6 +1285,8 @@ func main() {
 		all := strings.Join(args, " ")
 		if strings.Contains(all, "pane_tty") {
 			fmt.Println(%q)
+		} else if strings.Contains(all, "session_id") {
+			fmt.Println("504 $0 %%1")
 		} else if strings.Contains(all, "session_name") {
 			fmt.Println("s1")
 		}
@@ -1326,10 +1336,12 @@ func main() {
 			ps.sleepFn = func(ctx context.Context, d time.Duration) error { return nil }
 
 			res := ps.Send(context.Background(), proto.PaneSendParams{
-				OpID:    proto.NewOpID(time.Now()),
-				Mode:    "tmux",
-				Session: "s1",
-				Pane:    "%1",
+				OpID:      proto.NewOpID(time.Now()),
+				Mode:      "tmux",
+				Session:   "s1",
+				SessionID: "$0",
+				ServerPID: "504",
+				Pane:      "%1",
 				PID:     pid,
 				Start:   start,
 				SID:     sid,

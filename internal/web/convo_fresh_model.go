@@ -1297,19 +1297,19 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 	}
 	switch b.Agent {
 	case "agy":
-		res, err := sshx.Exec(ctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), agyScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
 		return string(res.Out), true
 	case "codex", "devin", "opencode":
-		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
 		return string(res.Out), true
 	default:
-		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}

@@ -23,6 +23,7 @@ import (
 
 const (
 	defaultPaneLockTimeout = 10 * time.Second
+	exitTmuxPaneMoved      = 22
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
@@ -339,7 +340,45 @@ type gatedRun struct {
 	b0 string
 	b1 string
 
-	typing bool
+	typing    bool
+	paneMoved bool
+}
+
+// verifyTmuxOwnership verifies that r.p.Pane currently exists on the bound
+// tmux server (matching r.p.ServerPID when supplied) and belongs to immutable
+// session r.p.SessionID. Returns (liveServerPID, true) on match, or sets
+// r.paneMoved and returns ("", false) on any mismatch or missing identity.
+func (r *gatedRun) verifyTmuxOwnership() (string, bool) {
+	if r.p.Mode != "tmux" {
+		return "", true
+	}
+	wantSID := r.p.SessionID
+	if wantSID == "" && tmuxSessionIDRe.MatchString(r.p.Session) {
+		wantSID = r.p.Session
+	}
+	if !tmuxSessionIDRe.MatchString(wantSID) {
+		r.paneMoved = true
+		return "", false
+	}
+	if r.p.ServerPID != "" && !tmuxDigitsRe.MatchString(r.p.ServerPID) {
+		r.paneMoved = true
+		return "", false
+	}
+	gotPID, gotSID, gotPane, err := r.ps.tmux.QueryPaneIdentity(r.ctx, r.p.Pane)
+	if err != nil || gotSID != wantSID || gotPane != r.p.Pane || (r.p.ServerPID != "" && gotPID != r.p.ServerPID) {
+		r.paneMoved = true
+		return "", false
+	}
+	return gotPID, true
+}
+
+func tmuxServerPIDFromEnv(val string) string {
+	// TMUX env format: "<socket_path>,<server_pid>,<session_idx>"
+	parts := strings.Split(val, ",")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(parts[1])
 }
 
 // Send executes a single gated pane send/key/answer operation.
@@ -409,12 +448,24 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 		_ = ps.locator.LocateWith(ctx, "", "", "", "", "")
 	}
 
+	if p.Mode == "tmux" {
+		if _, ok := r.verifyTmuxOwnership(); !ok {
+			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+		}
+	}
+
 	if !r.front() {
+		if r.paneMoved {
+			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+		}
 		return proto.PaneSendResult{Exit: 3}
 	}
 
 	if pg.gate != "" {
 		if code := r.checkInitialGate(); code != 0 {
+			if r.paneMoved {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			return proto.PaneSendResult{Exit: code}
 		}
 	}
@@ -431,8 +482,14 @@ func (r *gatedRun) sleep(d time.Duration) bool {
 
 func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
 	if r.p.Mode == "tmux" {
+		if _, ok := r.verifyTmuxOwnership(); !ok {
+			return nil, false
+		}
 		b, err := r.ps.tmux.CapturePane(r.ctx, r.p.Pane, false)
 		if err != nil {
+			return nil, false
+		}
+		if _, ok := r.verifyTmuxOwnership(); !ok {
 			return nil, false
 		}
 		return b, true
@@ -451,8 +508,14 @@ func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
 
 func (r *gatedRun) readANSIScreen(agyRecent bool) ([]byte, bool) {
 	if r.p.Mode == "tmux" {
+		if _, ok := r.verifyTmuxOwnership(); !ok {
+			return nil, false
+		}
 		b, err := r.ps.tmux.CapturePane(r.ctx, r.p.Pane, true)
 		if err != nil {
+			return nil, false
+		}
+		if _, ok := r.verifyTmuxOwnership(); !ok {
 			return nil, false
 		}
 		return b, true
@@ -481,6 +544,9 @@ func (r *gatedRun) readFinalScreen() (out []byte, exitCode int) {
 	}
 	raw, ok := r.readPlainScreen(r.kind == "agy")
 	if !ok {
+		if r.paneMoved {
+			return nil, exitTmuxPaneMoved
+		}
 		return nil, 8
 	}
 	return tailNonBlankLines(string(raw), r.rd), 0
@@ -513,9 +579,15 @@ func (r *gatedRun) owned(after, typed bool) int {
 		return 0
 	}
 	if typed && !r.front() {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
 		return 16
 	}
 	r.owner(after)
+	if r.paneMoved {
+		return exitTmuxPaneMoved
+	}
 	if r.oVal == "main" {
 		return 0
 	}
@@ -551,31 +623,49 @@ func (r *gatedRun) front() bool {
 	if r.p.PID <= 0 || r.p.Start <= 0 {
 		return false
 	}
+	liveSrvPID := ""
+	if r.p.Mode == "tmux" {
+		var ok bool
+		liveSrvPID, ok = r.verifyTmuxOwnership()
+		if !ok {
+			return false
+		}
+	}
 	loc := r.ps.locator
 	st, ok := loc.readProcStat(r.pidStr)
 	if !ok || st.start != r.startStr || st.fg != "1" {
 		return false
 	}
 	pidDir := filepath.Join(loc.procRoot, r.pidStr)
-	paneEnvCap := proto.ReadEnvHerdrPaneID
+	var kvs []envKV
+	var err error
 	paneEnvKey := "HERDR_PANE_ID"
 	if r.p.Mode == "tmux" {
-		paneEnvCap = proto.ReadEnvTmuxPane
 		paneEnvKey = "TMUX_PANE"
+		kvs, err = loc.rd.readProcEnv(pidDir, proto.ReadEnvTmuxPane, proto.ReadEnvTmux, proto.ReadEnvClaudeConfigDir)
+	} else {
+		kvs, err = loc.rd.readProcEnv(pidDir, proto.ReadEnvHerdrPaneID, proto.ReadEnvClaudeConfigDir)
 	}
-	kvs, err := loc.rd.readProcEnv(pidDir, paneEnvCap, proto.ReadEnvClaudeConfigDir)
 	if err != nil {
 		return false
 	}
 	paneMatch := false
+	tmuxEnvVal := ""
 	for _, kv := range kvs {
 		if kv.key == paneEnvKey && kv.val == r.p.Pane {
 			paneMatch = true
-			break
+		}
+		if kv.key == "TMUX" {
+			tmuxEnvVal = kv.val
 		}
 	}
 	if !paneMatch {
 		return false
+	}
+	if r.p.Mode == "tmux" && tmuxEnvVal != "" {
+		if envSrv := tmuxServerPIDFromEnv(tmuxEnvVal); envSrv != "" && envSrv != liveSrvPID {
+			return false
+		}
 	}
 	if r.clcfg == "" {
 		r.clcfg = loc.claudeConfigDir(pidDir)
@@ -829,6 +919,9 @@ func (r *gatedRun) waiting() {
 		r.st, r.wf = "title-unread", ""
 		var title string
 		if r.p.Mode == "tmux" {
+			if _, ok := r.verifyTmuxOwnership(); !ok {
+				return
+			}
 			raw, err := r.ps.tmux.QueryPaneTitle(r.ctx, r.p.Pane)
 			if err != nil {
 				return
@@ -1033,17 +1126,29 @@ func (r *gatedRun) pasted() {
 func (r *gatedRun) gateEnter() int {
 	if r.kind == "claude" && !r.pg.cx && r.pg.gate == "free" && r.cmd1 == '/' {
 		if !r.front() {
+			if r.paneMoved {
+				return exitTmuxPaneMoved
+			}
 			return 16
 		}
 		r.waiting()
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
 		if r.st == "title-unread" || r.st == "waiting" {
 			if !(r.st == "waiting" && r.wf == "dialog open") {
 				return 5
 			}
 		}
 		r.owner(true)
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
 		if r.oVal == "none" && r.osStr != "" && claudePalette(r.osStr) {
 			if r.p.Mode == "tmux" {
+				if _, ok := r.verifyTmuxOwnership(); !ok {
+					return exitTmuxPaneMoved
+				}
 				if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {
 					return 6
 				}
@@ -1061,6 +1166,9 @@ func (r *gatedRun) gateEnter() int {
 		return 0
 	}
 	r.waiting()
+	if r.paneMoved {
+		return exitTmuxPaneMoved
+	}
 	switch {
 	case r.pg.gate == "free" || r.pg.gate == "enter" || strings.HasPrefix(r.pg.gate, "screen:"):
 		if r.st == "waiting" || r.st == "title-unread" {
@@ -1121,6 +1229,9 @@ func (r *gatedRun) taken() int {
 			return code
 		}
 		if r.p.Mode == "tmux" {
+			if _, ok := r.verifyTmuxOwnership(); !ok {
+				return exitTmuxPaneMoved
+			}
 			if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Enter"); err != nil {
 				return 18
 			}
@@ -1137,7 +1248,10 @@ func (r *gatedRun) nextBufName() string {
 	return fmt.Sprintf("corral-send-%d-%d", os.Getpid(), r.ps.bufSeq.Add(1))
 }
 
-var errMenuNotInFront = errors.New("pane agent not in front")
+var (
+	errMenuNotInFront = errors.New("pane agent not in front")
+	errMenuPaneMoved  = errors.New("tmux pane moved")
+)
 
 // sendReplyMenuEnter routes every approval/choice-menu Enter through the single
 // unified convo.PressMenuEnterFor verifier: re-checks front process, re-reads
@@ -1161,10 +1275,16 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 		moved,
 		func(ctx context.Context) (string, error) {
 			if !r.front() {
+				if r.paneMoved {
+					return "", errMenuPaneMoved
+				}
 				return "", errMenuNotInFront
 			}
 			raw, ok := r.readPlainScreen(false)
 			if !ok {
+				if r.paneMoved {
+					return "", errMenuPaneMoved
+				}
 				return "", convo.ErrMenuUnreadable
 			}
 			return string(raw), nil
@@ -1174,6 +1294,8 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 	switch {
 	case err == nil:
 		return 0
+	case errors.Is(err, errMenuPaneMoved):
+		return exitTmuxPaneMoved
 	case errors.Is(err, errMenuNotInFront):
 		return 3
 	case errors.Is(err, convo.ErrMenuUnreadable):
@@ -1186,13 +1308,15 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 }
 
 func (r *gatedRun) runTmux() proto.PaneSendResult {
-	rawSess, err := r.ps.tmux.QueryPaneSessionName(r.ctx, r.p.Pane)
-	if err != nil || strings.TrimRight(string(rawSess), "\n") != r.p.Session {
-		return proto.PaneSendResult{Exit: 3}
+	if _, ok := r.verifyTmuxOwnership(); !ok {
+		return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 	}
 
 	if r.ls.isKeys {
 		if !r.front() {
+			if r.paneMoved {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			return proto.PaneSendResult{Exit: 3}
 		}
 		if len(r.p.Keys) > 0 {
@@ -1206,8 +1330,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				}
 				continue
 			}
+			if _, ok := r.verifyTmuxOwnership(); !ok {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") {
 				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
+					if _, ok := r.verifyTmuxOwnership(); !ok {
+						return errMenuPaneMoved
+					}
 					return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
 				}); code != 0 {
 					return proto.PaneSendResult{Exit: code}
@@ -1236,14 +1366,23 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 
 	if len(r.partBytes) > 0 {
 		if !r.front() {
+			if r.paneMoved {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			return proto.PaneSendResult{Exit: 3}
 		}
 		r.typing = true
 		for _, part := range r.partBytes {
+			if _, ok := r.verifyTmuxOwnership(); !ok {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			if err := r.ps.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, part); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
 			bufLoaded = true
+			if _, ok := r.verifyTmuxOwnership(); !ok {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			if err := r.ps.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
@@ -1258,9 +1397,18 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		}
 		bufLoaded = true
 		if !r.front() {
+			if r.paneMoved {
+				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+			}
 			return proto.PaneSendResult{Exit: 3}
 		}
 		r.boxBefore()
+		if r.paneMoved {
+			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+		}
+		if _, ok := r.verifyTmuxOwnership(); !ok {
+			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+		}
 		r.typing = true
 		if err := r.ps.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
 			return proto.PaneSendResult{Exit: 6}
@@ -1277,10 +1425,16 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 
 	r.pasted()
+	if r.paneMoved {
+		return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+	}
 	if code := r.gateEnter(); code != 0 {
 		return proto.PaneSendResult{Exit: code}
 	}
 
+	if _, ok := r.verifyTmuxOwnership(); !ok {
+		return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
+	}
 	submitKey := "Enter"
 	if r.ls.tabsend {
 		submitKey = "Tab"

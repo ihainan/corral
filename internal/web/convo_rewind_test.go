@@ -651,14 +651,16 @@ func TestClaudeRewindRefillNotCleared(t *testing.T) {
 
 func TestClaudeRewindTmuxPanePIDCheck(t *testing.T) {
 	const sid = "11111111-2222-3333-4444-555555555555"
-	// Script must query #{pane_pid}, never tmux server #{pid}.
-	paneSh := claudeRewindTmuxPaneSh("%7")
-	if !strings.Contains(paneSh, "#{pane_pid}") || strings.Contains(paneSh, "#{pid}") {
-		t.Fatalf("tmux pane query must use #{pane_pid}, got: %s", paneSh)
+	tid := tmuxTargetID{SessionID: "$0", ServerPID: "504"}
+	// Script must query BOTH tmux server #{pid}+#{session_id}+#{pane_id} (for
+	// pane/session ownership) AND #{pane_pid}+#{pane_dead} (for terminal identity).
+	paneSh := claudeRewindTmuxPaneShWithIdentity("%7", tid)
+	if !strings.Contains(paneSh, "#{pane_pid}") || !strings.Contains(paneSh, "#{pid} #{session_id} #{pane_id}") {
+		t.Fatalf("tmux pane query must check server+session+pane and pane_pid, got: %s", paneSh)
 	}
-	checkSh := claudeRewindCheckSh("tmux", "%7", "", "999", 123, 456, sid)
-	if !strings.Contains(checkSh, "#{pane_pid}") || strings.Contains(checkSh, "#{pid}") {
-		t.Fatalf("tmux check script must use #{pane_pid}, got: %s", checkSh)
+	checkSh := claudeRewindCheckShWithTmux("tmux", "%7", "", "999", 123, 456, sid, tid)
+	if !strings.Contains(checkSh, "#{pane_pid}") || !strings.Contains(checkSh, "#{pid} #{session_id} #{pane_id}") {
+		t.Fatalf("tmux check script must check server+session+pane and pane_pid, got: %s", checkSh)
 	}
 
 	// Execute claudeRewindCheckSh with a stubbed `tmux` binary in PATH to prove
@@ -679,11 +681,11 @@ func TestClaudeRewindTmuxPanePIDCheck(t *testing.T) {
 	start, _ := strconv.ParseInt(fields[19], 10, 64)
 	tty, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/fd/0")
 
-	writeTmuxStub := func(panePID, dead string) {
+	writeTmuxStub := func(srvPID, sessID, paneID, panePID, dead string) {
 		script := "#!/bin/sh\n" +
 			"for a in \"$@\"; do last=$a; done\n" +
 			"case \"$last\" in\n" +
-			"  *pane_pid*) echo '" + panePID + " " + dead + "' ;;\n" +
+			"  *pane_pid*) echo '" + srvPID + " " + sessID + " " + paneID + " " + panePID + " " + dead + " " + tty + "' ;;\n" +
 			"  *pane_tty*) echo '" + tty + "' ;;\n" +
 			"esac\n"
 		if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(script), 0o755); err != nil {
@@ -699,8 +701,8 @@ func TestClaudeRewindTmuxPanePIDCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runCheck := func(expectPanePID, expectSID string) int {
-		sh := claudeRewindCheckSh("tmux", "%7", "", expectPanePID, int64(pid), start, expectSID)
+	runCheck := func(expectPanePID, expectSID string, target tmuxTargetID) int {
+		sh := claudeRewindCheckShWithTmux("tmux", "%7", "", expectPanePID, int64(pid), start, expectSID, target)
 		// Prepend bin ahead of PATH set by script so stub tmux wins.
 		cmd := exec.Command("sh", "-c", `PATH=`+bin+`:"$PATH"; `+strings.Replace(sh, `PATH="`, `PATH="`+bin+`:`, 1))
 		cmd.Env = append(os.Environ(), "HOME="+home)
@@ -716,13 +718,31 @@ func TestClaudeRewindTmuxPanePIDCheck(t *testing.T) {
 		return -1
 	}
 
-	writeTmuxStub("4242", "0")
-	if code := runCheck("9999", sid); code != 34 {
+	writeTmuxStub("504", "$0", "%7", "4242", "0")
+	if code := runCheck("9999", sid, tid); code != 34 {
 		t.Fatalf("pane_pid mismatch exited %d, want 34 (terminal_changed)", code)
 	}
-	writeTmuxStub("4242", "1")
-	if code := runCheck("4242", sid); code != 34 {
+	writeTmuxStub("504", "$0", "%7", "4242", "1")
+	if code := runCheck("4242", sid, tid); code != 34 {
 		t.Fatalf("dead pane exited %d, want 34 (terminal_changed)", code)
+	}
+	// Moved to another tmux session -> exit 38 (pane_moved).
+	writeTmuxStub("504", "$9", "%7", "4242", "0")
+	if code := runCheck("4242", sid, tid); code != 38 {
+		t.Fatalf("moved pane exited %d, want 38 (pane_moved)", code)
+	}
+	// tmux server restarted (server pid changed) -> exit 38 (pane_moved).
+	writeTmuxStub("9999", "$0", "%7", "4242", "0")
+	if code := runCheck("4242", sid, tid); code != 38 {
+		t.Fatalf("restarted tmux server exited %d, want 38 (pane_moved)", code)
+	}
+	// Missing session_id must fail closed -> exit 38.
+	writeTmuxStub("504", "$0", "%7", "4242", "0")
+	if code := runCheck("4242", sid, tmuxTargetID{}); code != 38 {
+		t.Fatalf("missing session_id exited %d, want 38 (pane_moved)", code)
+	}
+	if re := mapRewindExitErr(&sshxExitStub{38}); !isIdentityErr(re) || asRewindErr(re).code != "pane_moved" {
+		t.Fatalf("exit 38 mapped to %v, want pane_moved", re)
 	}
 	if re := mapRewindExitErr(&sshxExitStub{34}); !isIdentityErr(re) || asRewindErr(re).code != "terminal_changed" {
 		t.Fatalf("exit 34 mapped to %v, want terminal_changed", re)
@@ -1081,7 +1101,7 @@ func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 					"  display-message)\n" +
 					"    for a in \"$@\"; do last=$a; done\n" +
 					"    case \"$last\" in\n" +
-					"      *pane_pid*) echo '9001 0' ;;\n" +
+					"      *pane_pid*) echo '504 $0 " + pane + " 9001 0 /dev/pts/9' ;;\n" +
 					"      *pane_tty*) echo '/dev/pts/9' ;;\n" +
 					"    esac ;;\n" +
 					"  capture-pane) cat " + sshx.QuoteShell(scrFile) + " ;;\n" +
@@ -1107,7 +1127,7 @@ func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 				if err := os.WriteFile(scrFile, []byte(screen), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				sh, err := claudeRewindCommitSh(mode, pane, sock, "9001", pid, start, sid, target)
+				sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, false, nil, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1226,7 +1246,7 @@ func TestClaudeRewindPressChecksIdentityBetweenEscs(t *testing.T) {
 					"  display-message)\n" +
 					"    for a in \"$@\"; do last=$a; done\n" +
 					"    case \"$last\" in\n" +
-					"      *pane_pid*) echo '9001 0' ;;\n" +
+					"      *pane_pid*) echo '504 $0 " + pane + " 9001 0 /dev/pts/9' ;;\n" +
 					"      *pane_tty*) echo '/dev/pts/9' ;;\n" +
 					"    esac ;;\n" +
 					"  send-keys)\n" +
@@ -1247,7 +1267,7 @@ func TestClaudeRewindPressChecksIdentityBetweenEscs(t *testing.T) {
 				}
 			}
 
-			sh, err := claudeRewindPressSh(mode, pane, sock, "9001", pid, start, sid, []string{"esc", "esc"})
+			sh, err := claudeRewindPressShWithTmux(mode, pane, sock, "9001", pid, start, sid, []string{"esc", "esc"}, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1479,7 +1499,7 @@ func setupFakeCommitEnv(t *testing.T, mode string) (run func(screen, target stri
 			"  display-message)\n" +
 			"    for a in \"$@\"; do last=$a; done\n" +
 			"    case \"$last\" in\n" +
-			"      *pane_pid*) echo '9001 0' ;;\n" +
+			"      *pane_pid*) echo '504 $0 " + pane + " 9001 0 /dev/pts/9' ;;\n" +
 			"      *pane_tty*) echo '/dev/pts/9' ;;\n" +
 			"    esac ;;\n" +
 			"  capture-pane) cat " + sshx.QuoteShell(scrFile) + " ;;\n" +
@@ -1501,7 +1521,7 @@ func setupFakeCommitEnv(t *testing.T, mode string) (run func(screen, target stri
 	}
 
 	fullCmdLen = func(target string) int {
-		sh, err := claudeRewindCommitSh(mode, pane, sock, "9001", pid, start, sid, target)
+		sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, false, nil, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1513,7 +1533,7 @@ func setupFakeCommitEnv(t *testing.T, mode string) (run func(screen, target stri
 		if err := os.WriteFile(scrFile, []byte(screen), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		sh, err := claudeRewindCommitSh(mode, pane, sock, "9001", pid, start, sid, target)
+		sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, false, nil, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2133,7 +2153,7 @@ func setupFakePickerEnv(t *testing.T, mode string) (run func(screen, target stri
 			"  display-message)\n" +
 			"    for a in \"$@\"; do last=$a; done\n" +
 			"    case \"$last\" in\n" +
-			"      *pane_pid*) echo '9001 0' ;;\n" +
+			"      *pane_pid*) echo '504 $0 " + pane + " 9001 0 /dev/pts/9' ;;\n" +
 			"      *pane_tty*) echo '/dev/pts/9' ;;\n" +
 			"    esac ;;\n" +
 			"  capture-pane) cat " + sshx.QuoteShell(scrFile) + " ;;\n" +
@@ -2155,7 +2175,7 @@ func setupFakePickerEnv(t *testing.T, mode string) (run func(screen, target stri
 	}
 
 	fullCmdLen = func(target string) int {
-		sh, err := claudeRewindPickerEnterSh(mode, pane, sock, "9001", pid, start, sid, target)
+		sh, err := claudeRewindPickerEnterShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2167,7 +2187,7 @@ func setupFakePickerEnv(t *testing.T, mode string) (run func(screen, target stri
 		if err := os.WriteFile(scrFile, []byte(screen), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		sh, err := claudeRewindPickerEnterSh(mode, pane, sock, "9001", pid, start, sid, target)
+		sh, err := claudeRewindPickerEnterShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3228,7 +3248,7 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 					"  display-message)\n" +
 					"    for a in \"$@\"; do last=$a; done\n" +
 					"    case \"$last\" in\n" +
-					"      *pane_pid*) echo '9001 0' ;;\n" +
+					"      *pane_pid*) echo '504 $0 " + pane + " 9001 0 /dev/pts/9' ;;\n" +
 					"      *pane_tty*) echo '/dev/pts/9' ;;\n" +
 					"    esac ;;\n" +
 					"  capture-pane) cat " + sshx.QuoteShell(scrFile) + " ;;\n" +
@@ -3254,7 +3274,7 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 				if err := os.WriteFile(scrFile, []byte(screen), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				sh, err := claudeRewindCommitOptSh(mode, pane, sock, "9001", pid, start, sid, target, restoreCode, files)
+				sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, restoreCode, files, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 				if err != nil {
 					t.Fatal(err)
 				}

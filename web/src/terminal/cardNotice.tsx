@@ -4,6 +4,8 @@ import { ChevronDown, ChevronRight } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { cardLooker } from './cardLooker'
+import { readSessionsNow } from './agents'
+import { isPaneOwnershipErrorCode } from './busyCode'
 import {
   activeBusyKey,
   expireCardSettle,
@@ -129,6 +131,7 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
         const code = e instanceof ApiError ? e.code : ''
         const msg = e instanceof ApiError && REFUSED[e.code] ? t(REFUSED[e.code]) : errorText(e)
         update((s) => failCardPress(s, started.pressId, code, msg))
+        if (isPaneOwnershipErrorCode(code)) readSessionsNow()
         if (code === 'card_changed' || code === 'screen_changed') looker.look()
       }
     },

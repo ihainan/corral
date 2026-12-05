@@ -34,8 +34,13 @@ func (s *Server) apiConversationSuggestion(w http.ResponseWriter, r *http.Reques
 func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: release})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
+		if isPaneMovedExit(err) {
+			*outcome, *reason = "refused", "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
 			writeSSHChannelsBusy(w)
@@ -114,12 +119,32 @@ func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *te
 
 // convoColorScreenCommand prints a pane's screen as convoScreenCommand does,
 // with its colours (SGR sequences) kept. Fixed script; the mode, the
-// validated pane id and the socket from discovery are its arguments.
+// validated pane id, the socket from discovery, and (for tmux) the bound
+// immutable server/session identity are its arguments.
 func convoColorScreenCommand(mode, pane, socket string) string {
+	return convoColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func convoColorScreenForSession(sess *term.Session, pane, socket string) string {
+	return convoColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func convoColorScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -e -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible --format ansi 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible --format ansi 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // greyedSuggestion: the suggestion Claude Code greys into its input box now,
@@ -129,7 +154,7 @@ else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible --format ansi 2>
 // suggestion as words. Read only when that screen shows words in the box.
 func (s *Server) greyedSuggestion(ctx context.Context, sess *term.Session, pane, socket string, running *sync.WaitGroup) string {
 	running.Add(1)
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil || claudeOwner(sgr.ReplaceAllString(string(res.Out), ""), false) != "main" {
 		return ""
 	}
