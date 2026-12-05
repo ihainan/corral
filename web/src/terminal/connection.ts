@@ -62,7 +62,6 @@ export class TermConnection {
   private queue: { at: number; data: Uint8Array; offset: number | null }[] = []
   private size: { cols: number; rows: number } | null = null
   private backlog = false
-  private everOpen = false
   private full = false
   private sizeSeq = 0 // this socket's size requests so far
   // Takeovers not known to have reached the gateway: one asked for but not
@@ -257,17 +256,15 @@ export class TermConnection {
           }
           this.offset = m.offset
           this.setStatus('open')
-          // This window's size: opening the session takes it over; a
-          // reconnect only keeps it if this window was in charge (a phone in
-          // a pocket must not take the terminal back from the desk).
-          const first = !this.everOpen
-          this.everOpen = true
-          // Numbered per socket; a takeover the old socket may have lost is
-          // sent again.
+          // Report this window's size without claiming control on open or
+          // reconnect: if no viewer is currently in charge, the gateway
+          // grants control automatically; otherwise this window follows until
+          // the user produces input or explicitly takes over. A takeover the
+          // old socket may have lost (takeSeq > 0) is still resent.
           const resend = this.takeSeq > 0
           this.sizeSeq = 0
           this.takeSeq = 0
-          if (this.size) this.sendSize(ws, first || resend)
+          if (this.size) this.sendSize(ws, resend)
           this.h.onHello?.(typeof m.version === 'string' ? m.version : '', typeof m.instance === 'string' ? m.instance : '')
           if (!this.watch) ws.send(JSON.stringify({ t: 'visible', v: this.looking() }))
           this.startPing(ws, gen)

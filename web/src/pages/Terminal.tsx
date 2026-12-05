@@ -29,6 +29,7 @@ import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
+import { handleTerminalCopyShortcut } from '../terminal/copyShortcut'
 import { layoutIn } from '../terminal/layout'
 import { atCursor, inPromptBox } from '../terminal/prompt'
 import { ReplyDialog } from '../terminal/ReplyDialog'
@@ -1468,6 +1469,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       F7: 'F7', F8: 'F8', F9: 'F9', F10: 'F10', F11: 'F11', F12: 'F12',
     }
     term.attachCustomKeyEventHandler((e) => {
+      if (
+        handleTerminalCopyShortcut(e, {
+          isMac,
+          term,
+          copy: copyToClipboard,
+          onResult: (ok) => toast(ok ? t('common.copied') : t('term.remoteCopyFailed'), !ok),
+        })
+      ) {
+        return false
+      }
       // Watching: no shortcut acts (composer, Ctrl+V upload, takeover);
       // keys reach nothing, as the terminal takes no input.
       if (watch) return true
@@ -3367,6 +3378,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                     {...panelPages(info?.persistence, herdr?.focused_agent, lastPanelPage())}
                     herdrKeys={herdr?.keys}
                     keysUnknown={!herdr || herdr.keys_unknown} // (no summary yet: not known either)
+                    tmuxPrefix={info?.tmux_prefix}
                     onPick={(s) => void pickShortcut(s)}
                     onClose={closeShortcuts}
                   />

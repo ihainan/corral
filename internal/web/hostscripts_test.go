@@ -19,6 +19,8 @@ func TestHostScriptsParse(t *testing.T) {
 		"locate pids":               convoLocatePidsCommand(50, []int{100, 200}),
 		"locate tmux":               convoLocateCommand("tmux", "main", "%1"),
 		"resolve tmux id":           tmuxResolveSessionIDCommand("main"),
+		"tmux prefix":               tmuxPrefixCommand("main"),
+		"tmux prefix global":        tmuxPrefixCommand(""),
 		"rename tmux":               tmuxRenameCommand("main", "work-2", "$0"),
 		"rename tmux missing id":    tmuxRenameCommand("main", "work-2", ""),
 		"tmux pane env":             tmuxPaneEnvironCommand("main", "$0", "%1"),

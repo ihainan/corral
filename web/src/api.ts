@@ -143,6 +143,7 @@ export interface SessionInfo {
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
+  tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
 }
 

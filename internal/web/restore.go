@@ -479,6 +479,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(parent, sess)
+		s.readTmuxPrefixOnAttach(parent, sess)
 	}
 	{
 		fp := ""

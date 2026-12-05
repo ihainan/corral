@@ -16,6 +16,97 @@ export type Shortcut = { id?: string; label: string; desc: I18nKey; again?: bool
 const ctrl = (c: string, desc: I18nKey): Shortcut => ({ label: '^' + c.toUpperCase(), desc, keys: 'C-' + c })
 const slash = (cmd: string, desc: I18nKey): Shortcut => ({ label: '/' + cmd, desc, keys: `/${cmd} Enter` })
 
+// Strict tmux prefix validation and formatting (mirrors Go parseTmuxPrefix).
+// Only C-x, M-x, and C-M-x / M-C-x chords that map unambiguously to terminal
+// key bytes are accepted; anything else falls back to C-b.
+export const DEFAULT_TMUX_PREFIX = { keys: 'C-b', label: '^B' } as const
+
+const TMUX_CTRL_CHARS = new Set(['@', '[', ']', '^', '_', '-', '?', '2', '3', '4', '5', '6', '7', '8'])
+
+export function parseTmuxPrefix(raw?: string): { keys: string; label: string } | null {
+  if (!raw) return null
+  const s = raw.trim()
+  if (!s || s.length > 16 || /[\s]/.test(s)) return null
+  let ctrl = false
+  let meta = false
+  let rest = s
+  for (;;) {
+    if (rest.startsWith('C-') && !ctrl) {
+      ctrl = true
+      rest = rest.slice(2)
+    } else if (rest.startsWith('M-') && !meta) {
+      meta = true
+      rest = rest.slice(2)
+    } else {
+      break
+    }
+  }
+  if (!ctrl && !meta) return null
+  const keyMods = (ctrl ? 'C-' : '') + (meta ? 'M-' : '')
+  const labelMods = (ctrl ? '^' : '') + (meta ? '⌥' : '')
+  if (rest.toLowerCase() === 'space') {
+    return { keys: keyMods + 'Space', label: labelMods + '␣' }
+  }
+  if (rest.length !== 1) return null
+  const ch = rest
+  if (ctrl) {
+    const low = ch.toLowerCase()
+    if (low >= 'a' && low <= 'z') {
+      return { keys: keyMods + low, label: labelMods + low.toUpperCase() }
+    }
+    if (TMUX_CTRL_CHARS.has(ch)) {
+      return { keys: keyMods + ch, label: labelMods + ch }
+    }
+    return null
+  }
+  // Meta-only: printable ASCII except quotes, backslash, comma.
+  const code = ch.charCodeAt(0)
+  if (code < 0x21 || code > 0x7e || ch === '"' || ch === "'" || ch === '\\' || ch === ',') return null
+  if (ch >= 'a' && ch <= 'z') {
+    return { keys: keyMods + ch, label: labelMods + ch.toUpperCase() }
+  }
+  if (ch >= 'A' && ch <= 'Z') {
+    return { keys: keyMods + ch, label: labelMods + '⇧' + ch }
+  }
+  return { keys: keyMods + ch, label: labelMods + ch }
+}
+
+export function normalizeTmuxPrefix(raw?: string): { keys: string; label: string } {
+  return parseTmuxPrefix(raw) ?? { ...DEFAULT_TMUX_PREFIX }
+}
+
+export function tmuxGroups(prefix?: string): ShortcutGroup[] {
+  const p = normalizeTmuxPrefix(prefix)
+  const item = (id: string, keyLabel: string, desc: I18nKey, keyToken = keyLabel): Shortcut => ({
+    id,
+    label: `${p.label} ${keyLabel}`,
+    desc,
+    keys: `${p.keys} ${keyToken}`,
+  })
+  return [
+    {
+      title: 'sc.gWindows',
+      items: [
+        item('c', 'c', 'sc.newWindow'),
+        item('n', 'n', 'sc.nextWindow'),
+        item('p', 'p', 'sc.prevWindow'),
+        item('w', 'w', 'sc.windows'),
+      ],
+    },
+    {
+      title: 'sc.gPanes',
+      items: [
+        item('%', '%', 'sc.splitRight'),
+        item('"', '"', 'sc.splitDown', `'"'`),
+        item('o', 'o', 'sc.nextPane'),
+        item('z', 'z', 'sc.zoom'),
+        item('[', '[', 'sc.tmuxCopyMode'),
+        item('x', 'x', 'sc.closePane'),
+      ],
+    },
+  ]
+}
+
 // Each page in groups, with a heading (an i18n key).
 export type ShortcutGroup = { title: I18nKey; items: Shortcut[] }
 export const shortcuts: Record<PanelPage, ShortcutGroup[]> = {
@@ -24,28 +115,7 @@ export const shortcuts: Record<PanelPage, ShortcutGroup[]> = {
     { title: 'sc.gLine', items: [ctrl('a', 'sc.lineStart'), ctrl('e', 'sc.lineEnd'), ctrl('u', 'sc.killStart'), ctrl('k', 'sc.killEnd'), ctrl('w', 'sc.killWord'), ctrl('y', 'sc.yank')] },
   ],
   herdr: [], // (by the host's bindings: herdrGroups)
-  tmux: [
-    {
-      title: 'sc.gWindows',
-      items: [
-        { label: '^B c', desc: 'sc.newWindow', keys: 'C-b c' },
-        { label: '^B n', desc: 'sc.nextWindow', keys: 'C-b n' },
-        { label: '^B p', desc: 'sc.prevWindow', keys: 'C-b p' },
-        { label: '^B w', desc: 'sc.windows', keys: 'C-b w' },
-      ],
-    },
-    {
-      title: 'sc.gPanes',
-      items: [
-        { label: '^B %', desc: 'sc.splitRight', keys: 'C-b %' },
-        { label: '^B "', desc: 'sc.splitDown', keys: `C-b '"'` },
-        { label: '^B o', desc: 'sc.nextPane', keys: 'C-b o' },
-        { label: '^B z', desc: 'sc.zoom', keys: 'C-b z' },
-        { label: '^B [', desc: 'sc.tmuxCopyMode', keys: 'C-b [' },
-        { label: '^B x', desc: 'sc.closePane', keys: 'C-b x' },
-      ],
-    },
-  ],
+  tmux: tmuxGroups(),
   claude: [
     {
       title: 'sc.gKeys',
@@ -150,7 +220,7 @@ export const shortcuts: Record<PanelPage, ShortcutGroup[]> = {
 const common: Record<PanelPage, string[]> = {
   ctrl: ['^C', '^D', '^L', '^R', '^U', '^W'],
   herdr: ['workspace_picker', 'new_tab', 'next_tab', 'zoom_toggle', 'cycle_pane_next', 'goto'],
-  tmux: ['^B c', '^B n', '^B w', '^B %', '^B z', '^B ['],
+  tmux: ['c', 'n', 'w', '%', 'z', '['],
   claude: ['⇧Tab', 'Esc', '^O', '^T', '/compact', '/clear'],
   codex: ['⇧Tab', 'Esc', '^T', '/new', '/compact', '/diff'],
   opencode: ['Tab', 'Esc Esc', '^P', '/new', '/undo', '/compact'],
@@ -274,8 +344,10 @@ export function herdrGroups(set?: Record<string, string>, unknown?: boolean): Sh
 }
 
 // A page's groups, and its foot row.
-export function pageGroups(page: PanelPage, herdrKeys?: Record<string, string>, keysUnknown?: boolean): ShortcutGroup[] {
-  return page === 'herdr' ? herdrGroups(herdrKeys, keysUnknown) : shortcuts[page]
+export function pageGroups(page: PanelPage, herdrKeys?: Record<string, string>, keysUnknown?: boolean, tmuxPrefix?: string): ShortcutGroup[] {
+  if (page === 'herdr') return herdrGroups(herdrKeys, keysUnknown)
+  if (page === 'tmux') return tmuxGroups(tmuxPrefix)
+  return shortcuts[page]
 }
 export function pageCommon(groups: ShortcutGroup[], page: PanelPage): Shortcut[] {
   const all = groups.flatMap((g) => g.items)

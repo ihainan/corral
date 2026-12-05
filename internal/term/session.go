@@ -140,7 +140,9 @@ type Info struct {
 	// Optional Corral display name (used when the remote multiplexer does not
 	// support renaming sessions, e.g. herdr, or for plain shells).
 	DisplayName string `json:"display_name,omitempty"`
-	Watching    int    `json:"watching"` // windows of other users watching, read-only
+	// Effective tmux prefix key (e.g. "C-a", "M-a"), when detected for a tmux session.
+	TmuxPrefix string `json:"tmux_prefix,omitempty"`
+	Watching   int    `json:"watching"` // windows of other users watching, read-only
 	// Side information such as the herdr summary, as last published.
 	Meta json.RawMessage `json:"meta,omitempty"`
 	// Counts the previews sent (see Preview); 0 if none yet.
@@ -170,6 +172,7 @@ type Session struct {
 	Persistence   string
 	TmuxSession   string
 	TmuxSessionID string
+	TmuxPrefix    string
 	HerdrSession  string
 	DisplayName   string
 	NoMux         bool
@@ -196,8 +199,10 @@ type Session struct {
 	reason    string
 	cols      int
 	rows      int
-	sizeBy    string    // the viewer (window) in charge of the size; "" if none, or it left
-	subSeq    int       // numbers viewers that did not name themselves
+	sizeBy    string                 // the viewer (window) in charge of the size; "" if none, or it left
+	viewers   map[string]*viewerSize // per-viewer reported size and handover priority (owner viewers only)
+	sizeRank  uint64                 // monotonic order for viewer attach, input and size control
+	subSeq    int                    // numbers viewers that did not name themselves
 	idleSince time.Time // when the last viewer left; zero while viewed
 	endedAt   time.Time
 	title     string
@@ -391,14 +396,20 @@ func (s *Session) writeOutputLocked(p []byte) {
 		s.alerts.feed(p, s.noteAlert)
 		s.queueAlert()
 	}
+	lostController := false
 	for sub := range s.subs {
 		chunk := Chunk{Offset: off, Data: append([]byte(nil), p...)}
 		select {
 		case sub.C <- chunk:
 		default:
 			// Too slow to keep up: drop it; the browser reconnects from its offset.
-			s.removeSub(sub)
+			if s.removeSub(sub) {
+				lostController = true
+			}
 		}
+	}
+	if lostController {
+		go s.handoverSize()
 	}
 }
 
@@ -479,7 +490,7 @@ func (s *Session) Info() Info {
 	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
 		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
-		Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
+		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
 }
 
 type winSeq struct {
@@ -576,6 +587,7 @@ func (s *Session) pump(r io.Reader) {
 					s.Persistence = "none"
 					s.TmuxSession = ""
 					s.TmuxSessionID = ""
+					s.TmuxPrefix = ""
 					s.HerdrSession = ""
 					s.NoMux = true
 					if first && s.published && s.onFallback != nil {
@@ -687,6 +699,9 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 	}
 	s.subs[sub] = struct{}{}
 	if watcher == 0 {
+		v := s.viewerInfo(viewer)
+		s.sizeRank++
+		v.attachSeq = s.sizeRank
 		s.idleSince = time.Time{}
 		s.touchActivity()
 	}
@@ -744,20 +759,67 @@ func (s *Session) Watchers() map[int64]int {
 	return out
 }
 
-func (s *Session) Detach(sub *Sub) {
-	if sub == nil {
+type viewerSize struct {
+	cols, rows     int
+	lastControlSeq uint64
+	lastInputSeq   uint64
+	attachSeq      uint64
+}
+
+func (s *Session) viewerInfo(viewer string) *viewerSize {
+	if s.viewers == nil {
+		s.viewers = map[string]*viewerSize{}
+	}
+	v := s.viewers[viewer]
+	if v == nil {
+		v = &viewerSize{}
+		s.viewers[viewer] = v
+	}
+	return v
+}
+
+// NoteInput records that viewer sub produced user input, used to pick the next
+// size controller when the current controller disconnects.
+func (s *Session) NoteInput(sub *Sub) {
+	if sub == nil || sub.watcher != 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.subs[sub]; ok {
-		s.removeSub(sub)
+	if _, ok := s.subs[sub]; !ok {
+		return
+	}
+	v := s.viewerInfo(sub.viewer)
+	s.sizeRank++
+	v.lastInputSeq = s.sizeRank
+}
+
+func (s *Session) Detach(sub *Sub) {
+	if sub == nil {
+		return
+	}
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.mu.Lock()
+	if _, ok := s.subs[sub]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	lostController := s.removeSub(sub)
+	var cols, rows int
+	var shouldSend bool
+	if lostController {
+		cols, rows, shouldSend = s.handoverSizeLocked()
+	}
+	s.mu.Unlock()
+	if shouldSend && s.roomy == ([2]int{}) && s.ptySize != [2]int{cols, rows} {
+		_ = s.sendSize(cols, rows)
 	}
 }
 
-// removeSub ends a viewer's subscription; called with mu held. A window
-// whose last connection this was is no longer in charge of the size.
-func (s *Session) removeSub(sub *Sub) {
+// removeSub ends a viewer's subscription; called with mu held. Returns true if
+// sub was the last connection of the active size controller.
+func (s *Session) removeSub(sub *Sub) bool {
 	delete(s.subs, sub)
 	sub.close()
 	// Detached once none of the owner's viewers is left (watchers do not count).
@@ -770,15 +832,115 @@ func (s *Session) removeSub(sub *Sub) {
 			s.idleSince = time.Now()
 		}
 	}
-	if s.sizeBy != sub.viewer {
-		return
-	}
+	stillConnected := false
 	for other := range s.subs {
-		if other.viewer == sub.viewer {
-			return
+		if other.viewer == sub.viewer && other.watcher == 0 {
+			stillConnected = true
+			break
 		}
 	}
+	if !stillConnected && sub.watcher == 0 {
+		delete(s.viewers, sub.viewer)
+	}
+	if s.sizeBy != sub.viewer {
+		return false
+	}
+	if stillConnected {
+		return false
+	}
 	s.sizeBy = ""
+	return true
+}
+
+// handoverSize hands size control to the most recently active remaining owner
+// viewer when no controller is active (used after slow-viewer drop under mu).
+func (s *Session) handoverSize() {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.mu.Lock()
+	cols, rows, shouldSend := s.handoverSizeLocked()
+	s.mu.Unlock()
+	if shouldSend && s.roomy == ([2]int{}) && s.ptySize != [2]int{cols, rows} {
+		_ = s.sendSize(cols, rows)
+	}
+}
+
+// handoverSizeLocked transfers size control to the remaining owner viewer that
+// most recently controlled the size or produced input (falling back to a
+// remaining viewer with a known size, then most recently attached) and updates
+// s.cols/s.rows/s.sizeBy and notifies all remaining viewers. Called with sizeMu
+// and mu held.
+func (s *Session) handoverSizeLocked() (cols, rows int, shouldSend bool) {
+	if s.sizeBy != "" {
+		return 0, 0, false
+	}
+	bestViewer := ""
+	var bestActive uint64
+	var bestHasSize bool
+	var bestAttach uint64
+	seen := map[string]struct{}{}
+	for sub := range s.subs {
+		if sub.watcher != 0 {
+			continue
+		}
+		if _, dup := seen[sub.viewer]; dup {
+			continue
+		}
+		seen[sub.viewer] = struct{}{}
+		var active, attach uint64
+		var hasSize bool
+		if v := s.viewers[sub.viewer]; v != nil {
+			active = max(v.lastControlSeq, v.lastInputSeq)
+			attach = v.attachSeq
+			hasSize = v.cols >= 2 && v.rows >= 1 && v.cols <= maxCols && v.rows <= maxRows
+		}
+		better := false
+		switch {
+		case bestViewer == "":
+			better = true
+		case active != bestActive:
+			better = active > bestActive
+		case hasSize != bestHasSize:
+			better = hasSize
+		case attach != bestAttach:
+			better = attach > bestAttach
+		default:
+			better = sub.viewer < bestViewer
+		}
+		if better {
+			bestViewer, bestActive, bestHasSize, bestAttach = sub.viewer, active, hasSize, attach
+		}
+	}
+	if bestViewer == "" {
+		return 0, 0, false
+	}
+	nextCols, nextRows := s.cols, s.rows
+	if v := s.viewers[bestViewer]; v != nil && v.cols >= 2 && v.rows >= 1 && v.cols <= maxCols && v.rows <= maxRows {
+		nextCols, nextRows = v.cols, v.rows
+	}
+	s.cols, s.rows, s.sizeBy = nextCols, nextRows, bestViewer
+	v := s.viewerInfo(bestViewer)
+	s.sizeRank++
+	v.lastControlSeq = s.sizeRank
+	s.broadcastSizeLocked(nil, true)
+	return nextCols, nextRows, s.state == StateRunning && s.winch != nil
+}
+
+func (s *Session) broadcastSizeLocked(from *Sub, changed bool) {
+	for sub := range s.subs {
+		if !changed && sub != from {
+			continue
+		}
+		note := SizeNote{Cols: s.cols, Rows: s.rows, Own: s.sizeBy != "" && sub.viewer == s.sizeBy, Ack: sub.ack}
+		select {
+		case <-sub.Size:
+		default:
+		}
+		select {
+		case sub.Size <- note:
+		default:
+		}
+	}
 }
 
 // Write queues input. When the host is slow to read, it waits (which pauses
@@ -834,28 +996,23 @@ func (s *Session) ResizeFrom(from *Sub, seq int64, take bool, cols, rows int) er
 			from.ack = seq
 		}
 		by = from.viewer
+		if valid && from.watcher == 0 {
+			v := s.viewerInfo(by)
+			v.cols, v.rows = cols, rows
+		}
 	}
 	setter := by
-	if !valid || (!take && s.sizeBy != "" && s.sizeBy != by) {
+	if !valid || (from != nil && from.watcher != 0) || (!take && s.sizeBy != "" && s.sizeBy != by) {
 		cols, rows, setter = s.cols, s.rows, s.sizeBy // the size stays as it is
+	} else if from != nil && from.watcher == 0 && (s.sizeBy != by || take) {
+		v := s.viewerInfo(by)
+		s.sizeRank++
+		v.lastControlSeq = s.sizeRank
 	}
 	changed := s.cols != cols || s.rows != rows || s.sizeBy != setter
 	s.cols, s.rows, s.sizeBy = cols, rows, setter
-	running := s.state == StateRunning
-	for sub := range s.subs {
-		if !changed && sub != from {
-			continue
-		}
-		note := SizeNote{Cols: cols, Rows: rows, Own: setter != "" && sub.viewer == setter, Ack: sub.ack}
-		select {
-		case <-sub.Size:
-		default:
-		}
-		select {
-		case sub.Size <- note:
-		default:
-		}
-	}
+	running := s.state == StateRunning && s.winch != nil
+	s.broadcastSizeLocked(from, changed)
 	s.mu.Unlock()
 	if !valid {
 		return errors.New("invalid size")
@@ -1123,6 +1280,20 @@ func (s *Session) SetTmuxSessionID(id string) bool {
 	}
 	s.TmuxSessionID = id
 	return true
+}
+
+// CurrentTmuxPrefix returns the detected tmux prefix key (e.g. "C-a"), or "".
+func (s *Session) CurrentTmuxPrefix() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TmuxPrefix
+}
+
+// SetTmuxPrefix records the validated tmux prefix key for this session.
+func (s *Session) SetTmuxPrefix(prefix string) {
+	s.mu.Lock()
+	s.TmuxPrefix = prefix
+	s.mu.Unlock()
 }
 
 // CurrentDisplayName returns the session's Corral display name override, if any.

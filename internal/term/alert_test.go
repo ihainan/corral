@@ -202,14 +202,24 @@ func TestResizeTellsEveryViewer(t *testing.T) {
 	if s.cols != 95 || s.sizeBy != "b" {
 		t.Fatalf("a request after leaving changed the size: %dx%d by %q", s.cols, s.rows, s.sizeBy)
 	}
-	// Once all of window b's connections left, nobody is in charge and a
-	// resize without take applies again.
+	// Once all of window b's connections left, size control immediately hands
+	// back to the remaining viewer a with a's last reported size (100x30).
 	s.Detach(b2)
-	if s.sizeBy != "" {
-		t.Fatalf("still in charge after leaving: %q", s.sizeBy)
+	if s.sizeBy != "a" || s.cols != 100 || s.rows != 30 {
+		t.Fatalf("after b left, want handover to a (100x30), got %dx%d by %q", s.cols, s.rows, s.sizeBy)
 	}
-	_ = s.ResizeFrom(a, 5, false, 100, 30)
-	if got := <-a.Size; got != (SizeNote{Cols: 100, Rows: 30, Own: true, Ack: 5}) {
-		t.Fatalf("after the viewer in charge left: %+v", got)
+	if got := <-a.Size; got != (SizeNote{Cols: 100, Rows: 30, Own: true, Ack: 4}) {
+		t.Fatalf("a after handover: %+v", got)
+	}
+	// Once a also leaves (no owner viewers left), nobody is in charge.
+	s.Detach(a)
+	if s.sizeBy != "" {
+		t.Fatalf("still in charge after all viewers left: %q", s.sizeBy)
+	}
+	c := &Sub{Size: make(chan SizeNote, 1), viewer: "c", done: make(chan struct{})}
+	s.subs[c] = struct{}{}
+	_ = s.ResizeFrom(c, 1, false, 105, 32)
+	if got := <-c.Size; got != (SizeNote{Cols: 105, Rows: 32, Own: true, Ack: 1}) {
+		t.Fatalf("new viewer after nobody in charge: %+v", got)
 	}
 }

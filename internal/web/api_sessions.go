@@ -423,6 +423,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(ctx, sess)
+		s.readTmuxPrefixOnAttach(ctx, sess)
 	}
 	{
 		fp := ""
@@ -668,6 +669,32 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			sess.SetTmuxSessionID(resolved)
 		}
 		return
+	}
+}
+
+var tmuxPrefixTimeout = 3 * time.Second
+
+// readTmuxPrefixOnAttach reads the effective tmux prefix for sess (session
+// option first, then global prefix) and stores it if it passes strict
+// validation. Failures, timeouts, and unsupported prefixes leave TmuxPrefix
+// empty so the shortcut panel falls back to C-b.
+func (s *Server) readTmuxPrefixOnAttach(ctx context.Context, sess *term.Session) {
+	if sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
+		return
+	}
+	name := sess.CurrentTmuxSession()
+	if !tmuxNameRE.MatchString(name) {
+		name = ""
+	}
+	rctx, rcancel := context.WithTimeout(ctx, tmuxPrefixTimeout)
+	res, err := sshx.Exec(rctx, sess.Client(), tmuxPrefixCommand(name), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	rcancel()
+	if err != nil {
+		s.log.Debug("tmux attach: could not read prefix", "session", sess.ID, "name", name, "err", err)
+		return
+	}
+	if prefix, ok := parseTmuxPrefix(string(res.Out)); ok {
+		sess.SetTmuxPrefix(prefix)
 	}
 }
 
@@ -1675,6 +1702,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 					}
 					return
 				}
+				if len(data) > 0 && !isWheelInput(data) {
+					sess.NoteInput(sub)
+				}
 				continue
 			}
 			var m struct {
@@ -1774,6 +1804,22 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			}
 		}
 	}
+}
+
+var sgrMouseWheelRE = regexp.MustCompile(`^\x1b\[<(\d+);\d+;\d+[Mm]$`)
+
+// isWheelInput reports whether data is an SGR or X10 mouse wheel report
+// (buttons 64–67, with any modifier bits), which scrolls without claiming
+// terminal size ownership.
+func isWheelInput(data []byte) bool {
+	if len(data) == 6 && data[0] == 0x1b && data[1] == '[' && data[2] == 'M' {
+		return ((int(data[3]) - 32) & 0xc0) == 0x40
+	}
+	if m := sgrMouseWheelRE.FindSubmatch(data); m != nil {
+		btn, err := strconv.Atoi(string(m[1]))
+		return err == nil && (btn&0xc0) == 0x40
+	}
+	return false
 }
 
 // Upload -------------------------------------------------------------------

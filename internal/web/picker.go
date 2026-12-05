@@ -100,6 +100,99 @@ func tmuxResolveSessionIDCommand(name string) string {
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
+// tmuxPrefixCommand reads the effective tmux prefix key for the named session
+// (checking the session option first, then falling back to the global prefix).
+// Output is a single line containing the raw tmux key name (e.g. "C-b", "C-a",
+// "M-a"), or empty if unavailable. Exit code 13 indicates tmux is not found.
+func tmuxPrefixCommand(name string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`command -v tmux >/dev/null 2>&1 || exit 13; ` +
+		`p=""; ` +
+		`if [ -n "$1" ]; then p=$(tmux -u show-options -v -t "=$1:" prefix 2>/dev/null || true); fi; ` +
+		`if [ -z "$p" ]; then p=$(tmux -u show-options -gv prefix 2>/dev/null || true); fi; ` +
+		`printf '%s\n' "$p"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+const defaultTmuxPrefix = "C-b"
+
+// isTmuxCtrlChar reports whether b is a single ASCII punctuation/digit symbol
+// accepted with Ctrl (matching web/src/terminal/keys.ts ctrlChar, excluding
+// backslash which conflicts with macro token escaping).
+func isTmuxCtrlChar(b byte) bool {
+	switch b {
+	case '@', '[', ']', '^', '_', '-', '?', '2', '3', '4', '5', '6', '7', '8':
+		return true
+	}
+	return false
+}
+
+// isTmuxMetaSafeChar reports whether b is a single printable ASCII character
+// accepted with Meta/Alt (excluding quotes, backslash, comma, whitespace).
+func isTmuxMetaSafeChar(b byte) bool {
+	if b < 0x21 || b > 0x7e {
+		return false
+	}
+	switch b {
+	case '"', '\'', '\\', ',':
+		return false
+	}
+	return true
+}
+
+// parseTmuxPrefix strictly validates a tmux prefix key name returned by
+// `tmux show-options` (only accepting C-x, M-x, or C-M-x / M-C-x forms that
+// map unambiguously to terminal key bytes) and returns its normalized form.
+func parseTmuxPrefix(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 16 || strings.ContainsAny(s, " \t\r\n") {
+		return "", false
+	}
+	var ctrl, meta bool
+	rest := s
+	for {
+		if strings.HasPrefix(rest, "C-") && !ctrl {
+			ctrl = true
+			rest = rest[2:]
+		} else if strings.HasPrefix(rest, "M-") && !meta {
+			meta = true
+			rest = rest[2:]
+		} else {
+			break
+		}
+	}
+	if !ctrl && !meta {
+		return "", false
+	}
+	prefix := ""
+	if ctrl {
+		prefix += "C-"
+	}
+	if meta {
+		prefix += "M-"
+	}
+	if strings.EqualFold(rest, "Space") {
+		return prefix + "Space", true
+	}
+	if len(rest) != 1 {
+		return "", false
+	}
+	b := rest[0]
+	if ctrl {
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if (b >= 'a' && b <= 'z') || isTmuxCtrlChar(b) {
+			return prefix + string(b), true
+		}
+		return "", false
+	}
+	if isTmuxMetaSafeChar(b) {
+		return prefix + string(b), true
+	}
+	return "", false
+}
+
 // tmuxRenameCommand renames an existing tmux session identified by boundID
 // (must match tmuxSessionIDRE) from oldName to newName after verifying
 // oldName still resolves to boundID and newName does not already exist.

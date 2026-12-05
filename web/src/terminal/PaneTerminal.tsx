@@ -7,17 +7,19 @@ import { openTerminalLink } from '../components/AppLink'
 import { t } from '../i18n'
 import { isActiveTerminalStatus, setLeaveGuardTerminal } from '../leaveGuard'
 import { termScheme, usePrefs } from '../prefs'
-import { isCoarse } from '../components/ui'
+import { copyText as copyToClipboard, isCoarse, useToast } from '../components/ui'
 import { modalShown } from '../shown'
 import { chromeVars, darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
 import { PanelTouchKeys } from './panelTouchKeys'
 import { classifyPaneWsMessage } from './paneWsMsg'
+import { handleTerminalCopyShortcut } from './copyShortcut'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { remeasureTerminalOnFontLoad } from './termFont'
 import { createTerminalKeyGate, isTerminalBeforeInput, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 
 // Keep each binary WS input frame well under the backend's 1 MiB read limit.
 const MAX_INPUT_CHUNK = 256 * 1024
@@ -59,6 +61,7 @@ export function PaneTerminal({
   onInput?: () => void
 }) {
   const prefs = usePrefs()
+  const toast = useToast()
   // (The main view's colours: the person's terminal scheme, which follows the page's light or dark — read anew on each.)
   const mainScheme = live?.main ? termScheme() : null
   const schemeId = mainScheme ? mainScheme.id : ''
@@ -77,6 +80,8 @@ export function PaneTerminal({
   onFallbackRef.current = onFallback
   const onInputRef = useRef(onInput)
   onInputRef.current = onInput
+  const toastRef = useRef(toast)
+  toastRef.current = toast
   const liveRef = useRef(live)
   liveRef.current = live
   const agentRef = useRef(agent)
@@ -169,6 +174,17 @@ export function PaneTerminal({
 
     const keyGate = createTerminalKeyGate()
     term.attachCustomKeyEventHandler((e) => {
+      if (
+        handleTerminalCopyShortcut(e, {
+          isMac,
+          term,
+          copy: copyToClipboard,
+          onResult: (ok) => toastRef.current(ok ? t('common.copied') : t('term.remoteCopyFailed'), !ok),
+          stopPropagation: true,
+        })
+      ) {
+        return false
+      }
       if (e.type === 'keydown' && !e.isComposing) {
         const sendNowBytes = terminalCtrlEnterBytes({
           key: e.key,
