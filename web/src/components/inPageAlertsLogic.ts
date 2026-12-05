@@ -116,13 +116,13 @@ export function createDismissedAlertMemory(opts?: { max?: number; ttlMs?: number
   }
 }
 
-const DONE_TITLE_RE = /^(?:Done|Sub-agent done|已完成|子智能体已完成)(?:[:：\s]|$)/i
+const DONE_TITLE_RE = /^(?:Done|Sub-?agent done|已完成|子智能体已完成)(?:[:：\s]|$)/i
 
 const SILENT_DISMISS_TITLE_RE =
-  /^(?:Handled|Sub-agent handled|Session ended|已处理|子智能体已处理|会话已结束)(?:[:：\s]|$)/i
+  /^(?:Handled|Sub-?agent handled|Session ended|已处理|子智能体已处理|会话已结束)(?:[:：\s]|$)/i
 
 const FAILED_TITLE_RE =
-  /^(?:Stopped with an error|Sub-agent stopped with an error|\d+\s+agents?\s+stopped with an error|出错停止|子智能体出错停止|\d+\s*个智能体出错停止)(?:[:：\s]|$)/i
+  /^(?:Stopped with an error|Sub-?agent stopped with an error|\d+\s+agents?\s+stopped with an error|出错停止|子智能体出错停止|\d+\s*个智能体出错停止)(?:[:：\s]|$)/i
 
 const TEST_TITLE_RE = /^Corral\s*(?:测试通知|test notification)$/i
 

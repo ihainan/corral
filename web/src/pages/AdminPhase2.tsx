@@ -9,7 +9,7 @@ import {
   type AdminUserDetail,
   type SavedPasswordImpact,
 } from '../api'
-import { t } from '../i18n'
+import { formatDateTime, formatList, t } from '../i18n'
 import { useSession } from '../app'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
@@ -216,7 +216,7 @@ export function ForbidPasswordConfirmDialog({
                       owner: j.owner_display_name || j.owner_username,
                       host: j.host_name,
                       n: j.dependent_count,
-                      deps: j.dependent_names.join('、'),
+                      deps: formatList(j.dependent_names),
                     })}
                   </li>
                 ))}
@@ -676,7 +676,7 @@ export function UserDetailAside({
               <dd>
                 {d.last_login_at ? (
                   <>
-                    <span className="tnum">{new Date(d.last_login_at * 1000).toLocaleString()}</span>
+                    <span className="tnum">{formatDateTime(d.last_login_at * 1000)}</span>
                     {d.last_login_ip ? <span className="admin-aside-ip mono">{d.last_login_ip}</span> : null}
                   </>
                 ) : (
@@ -690,7 +690,7 @@ export function UserDetailAside({
             </div>
             <div>
               <dt>{t('admin.col.created')}</dt>
-              <dd className="tnum">{new Date(d.created_at * 1000).toLocaleString()}</dd>
+              <dd className="tnum">{formatDateTime(d.created_at * 1000)}</dd>
             </div>
           </dl>
 
@@ -748,7 +748,7 @@ export function UserDetailAside({
                     <li key={e.id} className="admin-aside-audit-item">
                       <div className="admin-aside-audit-top">
                         <span className="admin-aside-audit-act">{auditAction(e.action)}</span>
-                        <span className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>
+                        <span className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>
                           {whenText(e.ts)}
                         </span>
                       </div>
@@ -906,7 +906,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
               <div>
                 <dt>{t('admin.detail.lastLogin')}</dt>
                 <dd className="tnum">
-                  {detail.last_login_at ? new Date(detail.last_login_at * 1000).toLocaleString() : t('admin.detail.lastLoginNever')}
+                  {detail.last_login_at ? formatDateTime(detail.last_login_at * 1000) : t('admin.detail.lastLoginNever')}
                 </dd>
               </div>
               <div>
@@ -915,7 +915,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
               </div>
               <div>
                 <dt>{t('admin.col.created')}</dt>
-                <dd className="tnum">{new Date(detail.created_at * 1000).toLocaleString()}</dd>
+                <dd className="tnum">{formatDateTime(detail.created_at * 1000)}</dd>
               </div>
               {!!detail.sso?.length && (
                 <div>
@@ -950,8 +950,8 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       <tr key={s.id}>
                         <td title={s.host_name}>{s.host_name}</td>
                         <td className="desk-dim" title={adminSessionModeText(s)}>{adminSessionModeText(s)}</td>
-                        <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
-                        <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                        <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
+                        <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                         <td className="admin-col-action">
                           <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => confirmEndSession(s)}>
                             {t('admin.sessions.end')}
@@ -1017,7 +1017,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       const det = auditDetail(e.detail)
                       return (
                         <tr key={e.id}>
-                          <td className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>{shortDateTime(e.ts)}</td>
+                          <td className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>{shortDateTime(e.ts)}</td>
                           <td title={e.action}>{auditAction(e.action)}</td>
                           <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
                             {[target, det.join(' · ')].filter(Boolean).join(' · ') || '—'}

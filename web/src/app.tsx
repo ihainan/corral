@@ -6,7 +6,7 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
-import { applyDefaultLanguage, getLang, subscribeLang, t } from './i18n'
+import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { match, navigate, usePath } from './router'
@@ -29,7 +29,7 @@ import { RequireTwoStepPage } from './pages/TwoStep'
 import { preloadTerminal, RecordingPlayerPage, RecordingsPage, TerminalPage } from './pages/lazyPages'
 import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
-import { Rail, StatusBar, useWorkbench } from './workbench'
+import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
 
 interface Session {
@@ -411,7 +411,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       </span>
     ) : null
   const named = (i: (typeof main)[number]) =>
-    i.key === 'agents' && waiting.n ? `${i.label}，${t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n: waiting.n })}` : undefined
+    i.key === 'agents' && waiting.n ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n: waiting.n })) : undefined
   const item = (i: (typeof main)[number]) => (
     <AppLink
       key={i.key}
@@ -438,13 +438,15 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   if (wb)
     return (
       <div className="shell wb-shell">
+        <SkipToMain targetId="main-content" />
         <Rail active={active} />
-        <div className="content">{children}</div>
+        <div className="content" id="main-content" tabIndex={-1}>{children}</div>
         <StatusBar />
       </div>
     )
   return (
     <div className="shell">
+      <SkipToMain targetId="main-content" />
       <nav className="sidebar" aria-label={t('nav.main')}>
         <AppLink className="brand" href="/" aria-label={t('app.name')}>
           <BrandMark />
@@ -461,7 +463,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
           </button>
         </div>
       </nav>
-      <div className="content">{children}</div>
+      <div className="content" id="main-content" tabIndex={-1}>{children}</div>
       <nav className="tabbar" aria-label={t('nav.main')}>
         {side.map((i) => (
           <AppLink key={i.key} className="tab" href={i.href} aria-current={i.key === tabActive ? 'page' : undefined} aria-label={named(i)}>
@@ -493,7 +495,7 @@ export function PhoneTabBar({ active }: { active: NavKey }) {
       {items.map((i) => {
         const label =
           i.key === 'agents' && waiting.n
-            ? `${i.label}，${t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n: waiting.n })}`
+            ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n: waiting.n }))
             : undefined
         return (
           <AppLink key={i.key} className="tab" href={i.href} aria-current={i.key === tabActive ? 'page' : undefined} aria-label={label}>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
-import { relTime, t } from '../i18n'
+import { formatDateTime, joinLabel, relTime, t } from '../i18n'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { buildDeleteKeyConfirm } from './pageText'
@@ -158,7 +158,7 @@ export function KeysPage() {
                           <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
                         </span>
                         <span className="hosts-row-trail keys-row-trail">
-                          <span className="hosts-row-meta" title={new Date(k.created_at * 1000).toLocaleString()}>
+                          <span className="hosts-row-meta" title={formatDateTime(k.created_at * 1000)}>
                             {relTime(k.created_at)}
                           </span>
                           <CopyKey text={k.public_key} name={k.name} />
@@ -169,7 +169,7 @@ export function KeysPage() {
                               <button
                                 type="button"
                                 className="icon-btn hosts-row-more"
-                                aria-label={`${t('common.more')}：${k.name}`}
+                                aria-label={joinLabel(t('common.more'), k.name)}
                                 aria-expanded={o}
                                 onClick={(e) => {
                                   e.stopPropagation()

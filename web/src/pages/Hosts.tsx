@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, authGen, type Host, type SessionInfo, type SharedSession } from '../api'
-import { relTime, t } from '../i18n'
+import { joinClause, joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -235,7 +235,8 @@ export function HostsPage() {
   useEffect(() => {
     if (highlightedHostId === null || !hosts?.some((h) => h.id === highlightedHostId)) return
     const el = pageEl.current?.querySelector<HTMLElement>(`li[data-host="${highlightedHostId}"]`)
-    el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el?.scrollIntoView?.({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' })
   }, [highlightedHostId, hosts])
   const { boot } = useSession()
   const code = useCode()
@@ -391,7 +392,7 @@ export function HostsPage() {
                 <AppLink
                   className="hosts-row-hit"
                   href={'/w/' + s.id}
-                  aria-label={`${s.host_name}${s.title ? ' · ' + s.title : ''}，${t('watch.sharedBy', { owner: s.owner_name })}`}
+                  aria-label={joinClause(`${s.host_name}${s.title ? ' · ' + s.title : ''}`, t('watch.sharedBy', { owner: s.owner_name }))}
                   aria-describedby={'sh-' + s.id}
                 />
                 <span className="hosts-row-icon" aria-hidden="true">
@@ -849,7 +850,7 @@ function SessionRow(props: {
           className={closePol.disconnectOnly ? 'hosts-swipe-end hosts-swipe-disconnect' : 'hosts-swipe-end'}
           tabIndex={swipeOpen ? 0 : -1}
           aria-label={t(closePol.disconnectOnly ? 'hosts.disconnectNamed' : 'hosts.closeNamed', {
-            name: `${s.host_name}：${model.confirmLabel}`,
+            name: joinLabel(s.host_name, model.confirmLabel),
           })}
           onClick={() => {
             onSwipeOpen(null)
@@ -885,7 +886,7 @@ function SessionRow(props: {
         <AppLink
           className="hosts-row-hit"
           href={'/t/' + s.id}
-          aria-label={`${s.host_name}：${model.confirmLabel}`}
+          aria-label={joinLabel(s.host_name, model.confirmLabel)}
           aria-describedby={'sd-' + s.id}
           title={s.title || undefined}
           onClick={(e) => {
@@ -919,7 +920,7 @@ function SessionRow(props: {
             type="button"
             ref={moreBtnRef}
             className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
-            aria-label={`${t('common.more')}：${model.menuLabel}`}
+            aria-label={joinLabel(t('common.more'), model.menuLabel)}
             aria-haspopup="menu"
             aria-expanded={!!menuState}
             onClick={(e) => {
@@ -1162,7 +1163,7 @@ function HostRow(props: {
             type="button"
             ref={moreBtnRef}
             className="icon-btn hosts-row-more"
-            aria-label={`${t('common.more')}：${h.name}`}
+            aria-label={joinLabel(t('common.more'), h.name)}
             aria-haspopup="menu"
             aria-expanded={!!menuState}
             onClick={(e) => {

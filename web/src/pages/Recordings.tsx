@@ -3,7 +3,7 @@ import { Terminal } from '@xterm/xterm'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { ChevronLeft, Download, Film, Maximize2, MoreHorizontal, Pause, Play, RotateCw, Trash2 } from 'lucide-react'
 import { api, authGen, errorText, type Recording } from '../api'
-import { t } from '../i18n'
+import { formatDateTime, formatParen, formatTimeOfDay, joinLabel, t } from '../i18n'
 import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
 import { AppLink } from '../components/AppLink'
@@ -203,10 +203,10 @@ export function RecordingsPage() {
     // (Two of one name told apart: by whose, else by number — review cd07bb9.)
     const named = new Map<string, number>()
     for (const c of all) named.set(c.name, (named.get(c.name) ?? 0) + 1)
-    const first = all.map((c) => ((named.get(c.name) ?? 0) > 1 && c.owner && admin ? { ...c, name: `${c.name}（${c.owner}）` } : c))
+    const first = all.map((c) => ((named.get(c.name) ?? 0) > 1 && c.owner && admin ? { ...c, name: formatParen(c.name, c.owner) } : c))
     const again = new Map<string, number>()
     for (const c of first) again.set(c.name, (again.get(c.name) ?? 0) + 1)
-    return first.map((c) => ((again.get(c.name) ?? 0) > 1 || ((named.get(c.name) ?? 0) > 1 && !(c.owner && admin)) ? { ...c, name: `${c.name}（#${c.id}）` } : c))
+    return first.map((c) => ((again.get(c.name) ?? 0) > 1 || ((named.get(c.name) ?? 0) > 1 && !(c.owner && admin)) ? { ...c, name: formatParen(c.name, `#${c.id}`) } : c))
   }
   const recMenu = (r: Recording) => [
     { label: t('rec.download'), icon: <Download size={16} />, href: `/api/recordings/${r.id}/cast?download=1` },
@@ -402,7 +402,7 @@ export function RecordingsPage() {
                             )
                           })()}
                         </td>
-                        <td className="tnum desk-dim" title={new Date(r.started_at * 1000).toLocaleString()}>{clockText(r.started_at)}</td>
+                        <td className="tnum desk-dim" title={formatDateTime(r.started_at * 1000)}>{clockText(r.started_at)}</td>
                         <td className={'tnum' + (live ? ' rec-len is-live' : ' desk-dim')}>
                           {live ? <><span className="rec-live-dot" aria-hidden="true" />{t('rec.live')}</> : durationText(dur)}
                         </td>
@@ -412,7 +412,7 @@ export function RecordingsPage() {
                             <Menu
                               label={r.host_name}
                               button={(o, toggle) => (
-                                <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${r.host_name}`} aria-expanded={o} onClick={toggle}>
+                                <button className="icon-btn" tabIndex={-1} aria-label={joinLabel(t('common.more'), r.host_name)} aria-expanded={o} onClick={toggle}>
                                   <MoreHorizontal size={16} />
                                 </button>
                               )}
@@ -491,7 +491,7 @@ export function RecordingsPage() {
                   <span className="row-title">{recordingSessionLabel(r).combined}</span>
                   {/* (A length, in words: "13:10:24" reads as a time of day — ux1101 PG-44.) */}
                   <span className={'rec-len tnum' + (live ? ' is-live' : '')}>{live ? <><span className="rec-live-dot" aria-hidden="true" />{t('rec.live')}</> : durationText(dur)}</span>
-                  <span className="row-meta tnum" title={new Date(r.started_at * 1000).toLocaleString()}>{clockText(r.started_at)}</span>
+                  <span className="row-meta tnum" title={formatDateTime(r.started_at * 1000)}>{clockText(r.started_at)}</span>
                   <span className="row-sub">
                     {[admin ? r.owner_name : '', !live && r.bytes >= 0 ? formatSize(r.bytes) : ''].filter(Boolean).join(' · ')}
                     <span className="rec-time-inline">{(admin || (!live && r.bytes >= 0) ? ' · ' : '') + clockText(r.started_at)}</span>
@@ -504,7 +504,7 @@ export function RecordingsPage() {
                     <Menu
                       label={r.host_name}
                       button={(open, toggle) => (
-                        <button className="icon-btn" aria-label={`${t('common.more')}：${r.host_name}`} aria-expanded={open} onClick={toggle}>
+                        <button className="icon-btn" aria-label={joinLabel(t('common.more'), r.host_name)} aria-expanded={open} onClick={toggle}>
                           <MoreHorizontal size={18} />
                         </button>
                       )}
@@ -928,8 +928,8 @@ export function RecordingPlayerPage({ id }: { id: string }) {
           <span className="term-host-name">{meta ? recordingSessionLabel(meta).combined : ''}</span>
           {meta && (
             <span className="term-status">
-              {meta.owner_name} · {new Date(meta.started_at * 1000).toLocaleString()}
-              {live && readUntil ? ' · ' + t('rec.liveUntil', { time: readUntil.toLocaleTimeString() }) : marker === 'truncated' ? ' · ' + t('rec.truncated') : meta.ended_at === 0 ? ' · ' + t('rec.live') : ''}
+              {meta.owner_name} · {formatDateTime(meta.started_at * 1000)}
+              {live && readUntil ? ' · ' + t('rec.liveUntil', { time: formatTimeOfDay(readUntil) }) : marker === 'truncated' ? ' · ' + t('rec.truncated') : meta.ended_at === 0 ? ' · ' + t('rec.live') : ''}
             </span>
           )}
         </div>

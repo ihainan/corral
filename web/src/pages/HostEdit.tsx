@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { useSession } from '../app'
-import { hasKey, relTime, t } from '../i18n'
+import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -799,7 +799,7 @@ export function HostEditPage({ id }: { id?: number }) {
           icon={<KeyRound size={18} />}
         >
           <p className="lead">
-            {t('host.unusedKeyBody', { names: unusedGeneratedKeys.map((k) => k.name).join('、') })}
+            {t('host.unusedKeyBody', { names: formatList(unusedGeneratedKeys.map((k) => k.name)) })}
           </p>
           <div className="dialog-actions">
             <button type="button" className="btn" onClick={() => setLeavePrompt(false)} disabled={leavingBusy}>

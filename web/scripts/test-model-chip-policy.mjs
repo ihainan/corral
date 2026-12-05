@@ -145,7 +145,7 @@ const convoTsx = readFileSync(fileURLToPath(new URL('../src/terminal/Conversatio
 const i18nTs = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 
-assert.match(i18nTs, /'convo\.defaultModelExplain':\s*'由账号或配置决定，发第一条消息后显示实际模型'/)
+assert.match(i18nTs, /'convo\.defaultModelExplain':\s*'由账户或配置决定，发第一条消息后显示实际模型'/)
 assert.doesNotMatch(i18nTs, /convo\.modelDefaultSuffix/)
 assert.doesNotMatch(convoTsx, /convo\.modelDefaultSuffix/)
 assert.match(convoTsx, /canMarkModelAsCurrent\(shownModel,\s*shownModelSource\)/)

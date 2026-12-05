@@ -1,7 +1,7 @@
 // Small pure helpers for the account, admin and recordings pages (ux1101 B4):
 // what a host form lacks, how an audit entry and a time read. No React here,
 // so they can be tested on their own.
-import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
+import { formatList, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import type { HostCapabilities, HostDiagnostics } from '../api'
 
 // The host form, as the server checks it (internal/web/api_hosts.go
@@ -20,7 +20,8 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) out.push(['port', 'host.portInvalid'])
   // (As the server's: Go's \s is ASCII white space only; 255 characters, not UTF-16 units.)
   const user = v.username.trim()
-  if (!user || [...user].length > 255 || /[ \t\n\v\f\r\x00-\x1f\x7f]/.test(user)) out.push(['username', 'hostField.username'])
+  if (!user) out.push(['username', 'hostField.usernameEmpty'])
+  else if ([...user].length > 255 || /[ \t\n\v\f\r\x00-\x1f\x7f]/.test(user)) out.push(['username', 'hostField.username'])
   if (v.auth === 'key' && v.credentialId === null) out.push(['credential_id', 'hostField.credential_id'])
   // (A password to save, none kept before: one must be given — review.)
   if (v.auth === 'password' && v.password !== undefined && !v.password && !v.hadPassword) out.push(['password', 'hostField.password'])
@@ -62,11 +63,11 @@ export function buildDeleteKeyConfirm(opts: {
     return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0 }
   }
   const preview = used.slice(0, 3).map((h) => h.name)
-  const sep = getLang().startsWith('zh') ? '、' : ', '
+  const previewText = formatList(preview)
   const hostList =
     used.length > 3
-      ? tr('keys.deleteHostListMore', { hosts: preview.join(sep), n: used.length })
-      : preview.join(sep)
+      ? tr('keys.deleteHostListMore', { hosts: previewText, n: used.length })
+      : previewText
   return {
     title,
     body: tr(used.length === 1 ? 'keys.deleteBodyUsedOne' : 'keys.deleteBodyUsed', {

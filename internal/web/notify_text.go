@@ -44,9 +44,9 @@ type alertActionLabel struct {
 // loaded in init() from web/src/terminal/askTextData.json so push alerts and
 // in-page waiting-subagent banners share one bilingual table.
 var alertActions = map[alertKind]alertActionLabel{
-	alertFailed:       {en: "Stopped with an error", zh: "出错停止", subEn: "Sub-agent stopped with an error", subZh: "子智能体出错停止"},
-	alertDone:         {en: "Done", zh: "已完成", subEn: "Sub-agent done", subZh: "子智能体已完成"},
-	alertHandled:      {en: "Handled", zh: "已处理", subEn: "Sub-agent handled", subZh: "子智能体已处理"},
+	alertFailed:       {en: "Stopped with an error", zh: "出错停止", subEn: "Subagent stopped with an error", subZh: "子智能体出错停止"},
+	alertDone:         {en: "Done", zh: "已完成", subEn: "Subagent done", subZh: "子智能体已完成"},
+	alertHandled:      {en: "Handled", zh: "已处理", subEn: "Subagent handled", subZh: "子智能体已处理"},
 	alertSessionEnded: {en: "Session ended", zh: "会话已结束", subEn: "Session ended", subZh: "会话已结束"},
 	alertTerminal:     {en: "Terminal alert", zh: "终端提醒", subEn: "Terminal alert", subZh: "终端提醒"},
 }

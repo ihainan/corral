@@ -1,4 +1,4 @@
-import { hasKey, t } from './i18n'
+import { formatList, hasKey, t } from './i18n'
 
 export interface Me {
   id: number
@@ -423,8 +423,8 @@ export class ApiError extends Error {
   // A sentence for the user, from the error code when we have a translation.
   get human(): string {
     if (this.code === 'locked') return t('error.locked', { s: Number(this.extra.retry_after ?? 60) })
-    if (this.code === 'in_use') return t('error.in_use', { hosts: ((this.extra.hosts as string[]) ?? []).join('、') })
-    if (this.code === 'jump_in_use') return t('error.jump_in_use', { hosts: ((this.extra.hosts as string[]) ?? []).join('、') })
+    if (this.code === 'in_use') return t('error.in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
+    if (this.code === 'jump_in_use') return t('error.jump_in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_failed') {
       const why = 'reason.' + String(this.extra.reason ?? '')
       return t('error.jump_failed') + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')

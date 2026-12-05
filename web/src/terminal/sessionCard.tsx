@@ -663,7 +663,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
                   <span className="scard-strong">{Math.round((data.ctx.used / data.ctx.window) * 100)}%</span> <span className="scard-dim">{tokens(data.ctx.used)} / {tokens(data.ctx.window)}</span>
                 </>
               ) : (
-                <span className="scard-strong">{tokens(data.ctx.used)} tokens</span>
+                <span className="scard-strong">{t('convo.live.tokens', { n: tokens(data.ctx.used) })}</span>
               )
             ) : (
               <span className="scard-dim">{t('card.ctxUnknown')}</span>

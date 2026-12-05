@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { History } from 'lucide-react'
 import { hhmm } from './convoTime'
 import { api, ApiError, errorText } from '../api'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import { Dialog } from '../components/ui'
 
 // What the person sent before, as the host keeps it (Claude Code's
@@ -19,7 +19,7 @@ const when = (ms?: number) => {
   const d = new Date(ms)
   const now = new Date()
   const hm = hhmm(d)
-  return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString([], { month: 'numeric', day: 'numeric' }) + ' ' + hm
+  return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' }) + ' ' + hm
 }
 const base = (p?: string) => (p ? p.replace(/\/+$/, '').split('/').pop() || p : '')
 

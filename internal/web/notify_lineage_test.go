@@ -274,7 +274,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 		t.Fatalf("expected 1 subagent alert, got %d", len(got))
 	}
 	n := got[0]
-	if n.TitleZh != "子智能体需要批准：WP2 下载按钮" || n.Title != "Sub-agent approval needed: WP2 下载按钮" {
+	if n.TitleZh != "子智能体需要批准：WP2 下载按钮" || n.Title != "Subagent approval needed: WP2 下载按钮" {
 		t.Fatalf("subagent titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
 	if n.BodyZh != "Codex 要运行命令：npm test\n由「博客改版」派出 · Codex · 101" {
@@ -289,7 +289,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 }
 
 // 4. Confirmation wait: no question on screen -> recovers at 2s -> not sent;
-// stays waiting through 6s -> sent as "等你回复" with fixed fallback text.
+// stays waiting through 6s -> sent as "等你处理" with fixed fallback text.
 func TestConfirmWaitUnknownScreen(t *testing.T) {
 	statusOnly := strings.Join([]string{
 		"────────────────────────────────────────",
@@ -327,7 +327,7 @@ func TestConfirmWaitUnknownScreen(t *testing.T) {
 		t.Fatalf("expected 1 confirm-wait alert, got %d", len(got))
 	}
 	n := got[0]
-	if n.TitleZh != "等你回复：ZGCAI - Blog" || n.Title != "Waiting for you: ZGCAI - Blog" {
+	if n.TitleZh != "等你处理：ZGCAI - Blog" || n.Title != "Needs you: ZGCAI - Blog" {
 		t.Fatalf("confirm-wait titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
 	if strings.Contains(n.BodyZh, "Gemini 4 Neon") || n.BodyZh != "Antigravity CLI 停下来等你输入（没有读到具体问题）\nAntigravity CLI · 101" {

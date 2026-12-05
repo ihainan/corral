@@ -1592,7 +1592,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	env.h.srv.endSessionAlerts(sessA)
 
 	wh2 := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh2.Title != "Waiting for you: two-sess" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
+	if wh2.Title != "Needs you: two-sess" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
 		t.Fatalf("expected live session B to deliver alert, got %+v", wh2)
 	}
 
@@ -1691,7 +1691,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	sess6B := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock6)
 	env.h.srv.onHerdrTransition(sess6B, hostRec, tr6)
 	wh6B := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh6B.Title != "Waiting for you: old-herdr" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
+	if wh6B.Title != "Needs you: old-herdr" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
 		t.Fatalf("fresh session 6B working->blocked must not be swallowed, got %+v", wh6B)
 	}
 

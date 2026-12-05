@@ -48,9 +48,12 @@ import {
   dispatchPaletteAction,
   highlightMatches,
   initialPaletteSelection,
+  isPaletteShortcut,
   moreItemKey,
   noteRecentAgent,
   PALETTE_CAPS,
+  paletteAriaKeyshortcuts,
+  paletteShortcutLabel,
   parsePaletteQuery,
   readRecentAgents,
   resolveActiveAgentTab,
@@ -64,12 +67,13 @@ import {
 
 // The command palette (workbench 11-23): one box to go anywhere — an agent
 // by what it is doing, a host to connect to, a page, a command, a new agent.
-// ⌘K on a Mac with the workbench on (elsewhere the browser keeps Ctrl+K, as
-// the agents' own search does: the rail's search button opens it there).
+// ⌘K on Mac, Ctrl+Shift+K on Windows/Linux (avoids browser/terminal Ctrl+K).
 export const OPEN_PALETTE = 'corral:open-palette'
 export const openPalette = () => window.dispatchEvent(new Event(OPEN_PALETTE))
-const mac = /Mac|iPhone|iPad/.test(navigator.platform)
-export const PALETTE_KEY = mac ? '⌘K' : ''
+export const PALETTE_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
+const mac = PALETTE_IS_MAC
+export const PALETTE_KEY = paletteShortcutLabel(PALETTE_IS_MAC)
+export const PALETTE_ARIA_KEY = paletteAriaKeyshortcuts(PALETTE_IS_MAC)
 
 type Group = PaletteGroup
 
@@ -117,7 +121,7 @@ export function PaletteHost() {
   useEffect(() => {
     const onOpen = () => setOpen(true)
     const onKey = (e: KeyboardEvent) => {
-      if (!mac || !wbRef.current || e.key.toLowerCase() !== 'k' || !e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || composing(e)) return
+      if (!wbRef.current || !isPaletteShortcut(e, PALETTE_IS_MAC) || composing(e)) return
       // (Not over another dialog — settings, a form half filled: going somewhere from
       // here would leave it over the page, or drop what was typed. Itself open: closed.)
       if (!openRef.current && document.documentElement.classList.contains('modal-open')) return

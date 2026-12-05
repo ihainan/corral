@@ -3,7 +3,7 @@ import { useEffectOnChange } from '../shown'
 import { hhmm } from './convoTime'
 import { X } from 'lucide-react'
 import { api } from '../api'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import type { Item } from './convoItems'
 import { itemOf, type Turn } from './convoTurns'
 
@@ -163,7 +163,7 @@ export function ConvoTurnsPanel({
     const d = new Date(ts)
     if (isNaN(d.getTime())) return ''
     const today = new Date().toDateString() === d.toDateString()
-    return today ? hhmm(d) : d.toLocaleDateString([], { month: 'numeric', day: 'numeric' }) + ' ' + hhmm(d)
+    return today ? hhmm(d) : d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' }) + ' ' + hhmm(d)
   }
   return (
     <div className="convo-search convo-turns" role="navigation" aria-label={t('turns.title')} ref={panel}>

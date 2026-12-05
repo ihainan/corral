@@ -302,7 +302,8 @@ function useSearchItemFocus(
     const find = () => root.querySelector<HTMLElement>(`[data-setting-item="${targetItemId}"]`)
     const el = find()
     if (!el) return
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
     el.classList.remove('is-search-hit')
     void el.offsetWidth
     el.classList.add('is-search-hit')
@@ -768,6 +769,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       })
       setConfig((c) => (c ? { ...c, language: res.language } : c))
       void refreshSpeechConfig({ broadcast: true })
+      toast(t('settings.speech.langSaved'))
     } catch (err) {
       setLanguage(prev)
       toast(errorText(err), true)
@@ -2188,11 +2190,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 <Setting label={t('settings.general.scSettingsSearch')} hint={t('settings.general.scSettingsSearchHint')}>
                   <span className="sm-kbd">{isMac ? '⌘F' : 'Ctrl+F'}</span>
                 </Setting>
-                {isMac && (
-                  <Setting label={t('settings.general.scPalette')}>
-                    <span className="sm-kbd">⌘K</span>
-                  </Setting>
-                )}
+                <Setting label={t('settings.general.scPalette')}>
+                  <span className="sm-kbd">{isMac ? '⌘K' : 'Ctrl+Shift+K'}</span>
+                </Setting>
                 <Setting label={t('settings.general.scSearch')}>
                   <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
                 </Setting>
@@ -2430,7 +2430,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'advanced') {
         return (
           <section className="section">
-            <h2>{t('settings.terminal.behavior')}</h2>
+            <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
               {isSettingItemVisible('optionIsMeta', visibility) && (
                 <Switch
@@ -3102,7 +3102,7 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 
   return {
     general: `${themeText} · ${langText}`,
-    chat: `${groupText} · ${translateText}`,
+    chat: `${t('settings.status.groupBy', { by: groupText })} · ${translateText}`,
     notifications: notifyParts.join(' · '),
     terminal: `${schemeName} · ${prefs.fontSize}`,
     touch: touchParts.join(' · '),

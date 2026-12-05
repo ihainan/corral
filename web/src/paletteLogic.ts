@@ -322,3 +322,29 @@ export function dispatchPaletteAction(action: PaletteAction): void {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent<PaletteAction>(PALETTE_ACTION_EVENT, { detail: action }))
 }
+
+export interface PaletteShortcutEventLike {
+  key: string
+  metaKey: boolean
+  ctrlKey: boolean
+  shiftKey: boolean
+  altKey: boolean
+  isComposing?: boolean
+  keyCode?: number
+}
+
+// ⌘K on Mac; Ctrl+Shift+K on Windows/Linux (avoids browser Ctrl+K and terminal kill-to-end-of-line Ctrl+K).
+export function isPaletteShortcut(e: PaletteShortcutEventLike, isMac: boolean): boolean {
+  if (e.isComposing || e.keyCode === 229) return false
+  if (e.key.toLowerCase() !== 'k' || e.altKey) return false
+  if (isMac) return e.metaKey && !e.ctrlKey && !e.shiftKey
+  return e.ctrlKey && e.shiftKey && !e.metaKey
+}
+
+export function paletteShortcutLabel(isMac: boolean): string {
+  return isMac ? '⌘K' : 'Ctrl+Shift+K'
+}
+
+export function paletteAriaKeyshortcuts(isMac: boolean): string {
+  return isMac ? 'Meta+K' : 'Control+Shift+K'
+}

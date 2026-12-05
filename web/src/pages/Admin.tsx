@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry } from '../api'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
-import { t } from '../i18n'
+import { formatDateTime, formatParen, joinLabel, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
@@ -623,13 +623,13 @@ export function AdminUsersPage() {
                           </span>
                         </td>
                         <td className="tnum desk-dim">{u.open_sessions > 0 ? u.open_sessions : '—'}</td>
-                        <td className="desk-dim" title={u.last_seen_at ? new Date(u.last_seen_at * 1000).toLocaleString() : undefined}>{u.last_seen_at ? whenText(u.last_seen_at) : '—'}</td>
-                        <td className="desk-dim" title={new Date(u.created_at * 1000).toLocaleString()}>{whenText(u.created_at)}</td>
+                        <td className="desk-dim" title={u.last_seen_at ? formatDateTime(u.last_seen_at * 1000) : undefined}>{u.last_seen_at ? whenText(u.last_seen_at) : '—'}</td>
+                        <td className="desk-dim" title={formatDateTime(u.created_at * 1000)}>{whenText(u.created_at)}</td>
                         <td className="desk-col-menu">
                           <Menu
                             label={u.display_name || u.username}
                             button={(open, toggle) => (
-                              <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
+                              <button className="icon-btn" tabIndex={-1} aria-label={joinLabel(t('common.more'), u.username)} aria-expanded={open} onClick={toggle}>
                                 <MoreHorizontal size={16} />
                               </button>
                             )}
@@ -780,7 +780,7 @@ export function AdminUsersPage() {
                     <Menu
                       label={u.display_name || u.username}
                       button={(open, toggle) => (
-                        <button className="icon-btn" aria-label={`${t('common.more')}：${u.username}`} aria-expanded={open} onClick={toggle}>
+                        <button className="icon-btn" aria-label={joinLabel(t('common.more'), u.username)} aria-expanded={open} onClick={toggle}>
                           <MoreHorizontal size={18} />
                         </button>
                       )}
@@ -900,8 +900,8 @@ function OnlineSessionsPanel({
                   </td>
                   <td><span className="desk-ellipsis" title={s.host_name}>{s.host_name}</span></td>
                   <td className="desk-dim"><span className="desk-ellipsis" title={modeLabel(s)}>{modeLabel(s)}</span></td>
-                  <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
-                  <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
                     <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onEnd(s)}>
                       {t('admin.sessions.end')}
@@ -931,8 +931,8 @@ function OnlineSessionsPanel({
                   <td title={s.username}>{s.user_display_name || s.username}</td>
                   <td title={s.host_name}>{s.host_name}</td>
                   <td className="desk-dim" title={modeLabel(s)}>{modeLabel(s)}</td>
-                  <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
-                  <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
                     <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onEnd(s)}>
                       {t('admin.sessions.end')}
@@ -1064,8 +1064,8 @@ function InvitesPanel({
                     {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
                   </td>
                   <td><span className="desk-ellipsis" title={inv.created_by_username}>{creatorOf(inv)}</span></td>
-                  <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
-                  <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(inv.created_at * 1000)}>{whenText(inv.created_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(inv.expires_at * 1000)}>{shortDateTime(inv.expires_at)}</td>
                   <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
                   <td className="admin-col-action">
                     {inv.status === 'unused' ? (
@@ -1112,8 +1112,8 @@ function InvitesPanel({
                     {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
                   </td>
                   <td title={inv.created_by_username}>{creatorOf(inv)}</td>
-                  <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
-                  <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(inv.created_at * 1000)}>{whenText(inv.created_at)}</td>
+                  <td className="tnum desk-dim" title={formatDateTime(inv.expires_at * 1000)}>{shortDateTime(inv.expires_at)}</td>
                   <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
                   <td className="admin-col-action">
                     {inv.status === 'unused' ? (
@@ -1201,7 +1201,7 @@ function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?:
     <Dialog title={t('admin.invite')} onClose={onClose} busy={busy} guard={!!note.trim() || !!link} icon={<Send size={18} />}>
       {link ? (
         <>
-          <p className="lead">{t('admin.inviteLink', { when: new Date(link.expires_at * 1000).toLocaleString() })}</p>
+          <p className="lead">{t('admin.inviteLink', { when: formatDateTime(link.expires_at * 1000) })}</p>
           <div className="pubkey"><code>{link.url}</code><CopyButton text={link.url} /></div>
           <div className="dialog-actions"><button className="btn btn-primary" onClick={onClose}>{t('common.close')}</button></div>
         </>
@@ -1481,7 +1481,7 @@ export function AdminAuditPage() {
     <>
         <select className="select" value={filter.user} onChange={(e) => narrow({ ...filter, user: Number(e.target.value) })} aria-label={t('audit.byUser')}>
           <option value={0}>{t('audit.allUsers')}</option>
-          {users.map((u) => <option key={u.id} value={u.id}>{u.display_name && u.display_name !== u.username ? `${u.display_name}（${u.username}）` : u.username}</option>)}
+          {users.map((u) => <option key={u.id} value={u.id}>{u.display_name && u.display_name !== u.username ? formatParen(u.display_name, u.username) : u.username}</option>)}
         </select>
         <select className="select" value={filter.kind} onChange={(e) => narrow({ ...filter, kind: e.target.value as AuditKind })} aria-label={t('audit.byKind')}>
           {AUDIT_KINDS.map((k) => <option key={k} value={k}>{t(`audit.kind.${k || 'all'}` as const)}</option>)}
@@ -1522,7 +1522,7 @@ export function AdminAuditPage() {
     const full = (e: AuditEntry): [label: string, value: string, title?: string][] => {
       const target = auditTarget(e.target, hosts)
       return [
-        [t('audit.time'), new Date(e.ts * 1000).toLocaleString()],
+        [t('audit.time'), formatDateTime(e.ts * 1000)],
         [t('audit.user'), auditUserLabel(e)],
         [t('audit.action'), auditAction(e.action), e.action],
         [t('audit.target'), target || '—', target && target !== e.target ? e.target : undefined],
@@ -1594,7 +1594,7 @@ export function AdminAuditPage() {
                       const on = e.id === sel
                       return (
                         <tr key={e.id} data-entry={e.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={on || (at < 0 && e.id === flat[0].id) ? 0 : -1} onClick={() => setSel(e.id)} onFocus={() => setSel(e.id)}>
-                          <td className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>{clockText(e.ts)}</td>
+                          <td className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>{clockText(e.ts)}</td>
                           <td><span className="desk-ellipsis" title={auditUserLabel(e)}>{auditUserLabel(e)}</span></td>
                           <td><span className="desk-ellipsis" title={e.action}>{auditAction(e.action)}</span></td>
                           <td><span className="desk-ellipsis" title={e.target}>{target || '—'}</span></td>
@@ -1694,7 +1694,7 @@ export function AdminAuditPage() {
                 const target = auditTarget(e.target, hosts)
                 return (
                   <tr key={e.id}>
-                    <td className="tnum" title={new Date(e.ts * 1000).toLocaleString()}>{clockText(e.ts)}</td>
+                    <td className="tnum" title={formatDateTime(e.ts * 1000)}>{clockText(e.ts)}</td>
                     <td title={auditUserLabel(e)}>{auditUserLabel(e)}</td>
                     <td title={e.action}>{auditAction(e.action)}</td>
                     <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
@@ -1732,7 +1732,7 @@ export function AdminAuditPage() {
                     <dl className="audit-mobile-dl">
                       <div>
                         <dt>{t('audit.time')}</dt>
-                        <dd className="tnum">{new Date(e.ts * 1000).toLocaleString()}</dd>
+                        <dd className="tnum">{formatDateTime(e.ts * 1000)}</dd>
                       </div>
                       {target && (
                         <div>

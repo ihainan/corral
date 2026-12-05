@@ -351,23 +351,27 @@ export function HeadTool(props: { label: string; onClick: () => void; children: 
   )
 }
 
-export function Confirm(props: { title: string; sub?: string; body: string; confirm: string; danger?: boolean; returnFocus?: () => HTMLElement | null; onConfirm: () => Promise<void> | void; onClose: () => void }) {
+export function Confirm(props: { title: string; sub?: string; body: string; confirm: string; busyLabel?: string; danger?: boolean; returnFocus?: () => HTMLElement | null; onConfirm: () => Promise<void> | void; onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const busyText = props.busyLabel ?? t('common.processing')
   // Once confirmed, the request cannot be called back: the dialog stays
   // until it is answered (closing it would look like cancelling).
   const close = () => !busy && props.onClose()
   return (
     <Dialog title={props.title} sub={props.sub} onClose={close} busy={busy} returnFocus={props.returnFocus} icon={props.danger ? <TriangleAlert size={18} /> : <CircleHelp size={18} />} tone={props.danger ? 'danger' : undefined}>
       <p className="lead">{props.body}</p>
+      <span className="sr-only" role="status" aria-live="polite">{busy ? busyText : ''}</span>
       {error && <p className="err" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button className="btn" onClick={close} disabled={busy}>{t('common.cancel')}</button>
         <button
           className={'btn ' + (props.danger ? 'btn-danger' : 'btn-primary')}
           disabled={busy}
+          aria-busy={busy || undefined}
           onClick={async () => {
             setBusy(true)
+            setError('')
             try {
               await props.onConfirm()
               props.onClose()
@@ -377,7 +381,7 @@ export function Confirm(props: { title: string; sub?: string; body: string; conf
             }
           }}
         >
-          {props.confirm}
+          {busy ? busyText : props.confirm}
         </button>
       </div>
     </Dialog>

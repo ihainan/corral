@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Bot, Check, ChevronDown, Download, Folder, GitFork, History, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
-import { t } from '../i18n'
+import { formatShortDate, t } from '../i18n'
 import { Dialog, Menu, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
@@ -133,8 +133,7 @@ function relativeTime(ms: number): string {
   if (hrs < 24) return t('newAgent.hoursAgo', { n: hrs })
   const days = Math.floor(hrs / 24)
   if (days < 7) return t('newAgent.daysAgo', { n: days })
-  const d = new Date(ms)
-  return `${d.getMonth() + 1}/${d.getDate()}`
+  return formatShortDate(ms)
 }
 
 function matchSessionTokens(s: OldSession, q: string): boolean {

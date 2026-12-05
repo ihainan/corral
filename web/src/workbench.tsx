@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
-import { openPalette, PALETTE_KEY } from './palette'
+import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareSlash, SquareTerminal, Users } from 'lucide-react'
+import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
-import { t } from './i18n'
+import { joinClause, t } from './i18n'
 import { navigate, usePath } from './router'
 import { AppLink } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
@@ -54,6 +54,28 @@ export const PHONE_QUERY = '(pointer: coarse) and (max-width: 599px)'
 export const usePhoneScreen = (): boolean => useMedia(PHONE_QUERY)
 
 export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
+
+// Focus-visible skip link placed before the sidebar/rail so keyboard and screen
+// reader users can jump past navigation straight into the main content area.
+export function SkipToMain({ targetId = 'main-content' }: { targetId?: string }) {
+  return (
+    <a
+      href={`#${targetId}`}
+      className="skip-link"
+      onClick={(e) => {
+        e.preventDefault()
+        const host = document.getElementById(targetId)
+        if (!host) return
+        const main = host.querySelector<HTMLElement>('main')
+        const target = main ?? host
+        if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1')
+        target.focus()
+      }}
+    >
+      {t('nav.skipToMain')}
+    </a>
+  )
+}
 
 export function Rail({ active, shown = true }: { active?: RailKey; shown?: boolean }) {
   const { me, setMe, boot } = useSession()
@@ -182,8 +204,15 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
   const name = me?.display_name || me?.username || ''
   return (
     <nav className={'wb-rail' + (held ? ' is-keys' : '')} ref={navRef} aria-label={t('nav.main')}>
-      <button type="button" className="wb-rail-item" onClick={openPalette} aria-label={t('palette.title')} title={t('palette.title') + (PALETTE_KEY ? ` (${PALETTE_KEY})` : '')} aria-keyshortcuts={PALETTE_KEY ? 'Meta+K' : undefined}>
-        <Command size={19} strokeWidth={1.75} />
+      <button
+        type="button"
+        className="wb-rail-item"
+        onClick={openPalette}
+        aria-label={t('palette.title')}
+        title={`${t('palette.title')} (${PALETTE_KEY})`}
+        aria-keyshortcuts={PALETTE_ARIA_KEY}
+      >
+        {PALETTE_IS_MAC ? <Command size={19} strokeWidth={1.75} aria-hidden="true" /> : <SquareSlash size={19} strokeWidth={1.75} aria-hidden="true" />}
       </button>
       <span className="wb-rail-sep" aria-hidden="true" />
       {items.map((i, at) => (
@@ -195,7 +224,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
           data-rail-key
           title={at < 9 ? `${i.label} (${railKeyName(at + 1)})` : i.label}
           aria-keyshortcuts={at < 9 ? `Alt+${at + 1}` : undefined}
-          aria-label={i.key === 'agents' && n ? `${i.label}，${t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n })}` : i.label}
+          aria-label={i.key === 'agents' && n ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n })) : i.label}
         >
           {i.icon}
           {held && at < 9 && (

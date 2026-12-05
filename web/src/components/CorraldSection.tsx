@@ -23,7 +23,7 @@ import {
   shouldPollCorrald,
   type CorraldRemoveOutcome,
 } from '../corraldLogic'
-import { hasKey, relTime, t, type I18nKey } from '../i18n'
+import { formatList, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { isCorraldEffectivelyRunning } from '../terminal/accessHint'
 import { navigate } from '../router'
 import { copyText, useToast } from './ui'
@@ -437,7 +437,7 @@ export function CorraldSection({
                 <small>
                   {model.scopeChange.summary ||
                     t('corrald.scopeInlineSummary', {
-                      items: model.scopeChange.added.map(formatScopeItem).join('、'),
+                      items: formatList(model.scopeChange.added.map(formatScopeItem)),
                     })}
                 </small>
               </div>
@@ -513,7 +513,7 @@ export function CorraldSection({
                 <div className="corrald-k">
                   <small>
                     {t('corrald.degradedDetail', {
-                      caps: model.degraded.map(formatCapName).join('、'),
+                      caps: formatList(model.degraded.map(formatCapName)),
                     })}
                   </small>
                 </div>

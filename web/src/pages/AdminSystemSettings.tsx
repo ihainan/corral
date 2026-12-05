@@ -954,7 +954,8 @@ export function AdminSystemSettingsPage() {
       document.getElementById(`sys-group-${hash}`) ??
       document.getElementById(hash)
     if (target) {
-      requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+      const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      requestAnimationFrame(() => target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' }))
     }
   }, [data])
 
@@ -1339,7 +1340,8 @@ export function AdminSystemSettingsPage() {
                         className="admin-sys-savebar-item"
                         onClick={() => {
                           const el = document.querySelector<HTMLElement>(`[data-setting-item="${chg.key}"]`)
-                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                          const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                          el?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
                         }}
                       >
                         <span className="admin-sys-savebar-item-name">{chg.label}</span>

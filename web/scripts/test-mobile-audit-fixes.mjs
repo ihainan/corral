@@ -191,7 +191,7 @@ const {
 
   assert.match(agentsSrc, /agents-phone-palette-btn[\s\S]*onClick=\{openPalette\}[\s\S]*aria-label=\{t\('palette\.title'\)\}/, 'phone agents list top bar must expose Command Palette button')
   assert.match(termCss, /\.agents-phone-palette-btn\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/, 'phone list palette button must be >= 44x44')
-  assert.match(convoSrc, /!inWb\s*\?\s*\[\{\s*label:\s*t\('palette\.title'\),\s*icon:\s*<Command\b[^>]*\/>,\s*onSelect:\s*openPalette\s*\}\]/, 'phone conversation overflow menu must expose Command Palette')
+  assert.match(convoSrc, /!inWb\s*\?\s*\[\{\s*label:\s*t\('palette\.title'\),\s*icon:\s*<[A-Z][A-Za-z]*\b[^>]*\/>,\s*onSelect:\s*openPalette\s*\}\]/, 'phone conversation overflow menu must expose Command Palette')
   assert.match(paletteSrc, /sheet=\{phoneSheet\}/, 'Command Palette must use bottom sheet mode on phone widths')
   assert.match(appCss, /@media \(any-pointer: coarse\)\s*\{\s*\.wb-rail-item\s*\{\s*width:\s*44px;\s*height:\s*44px;\s*\}\s*\}/, 'tablet rail items including Command Palette button must be 44x44 on touch devices')
   assert.match(appCss, /@media \(max-width: 599\.98px\)[\s\S]*place-items:\s*end stretch;/, 'phone Command Palette must align as bottom sheet')

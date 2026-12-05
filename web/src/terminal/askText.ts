@@ -65,8 +65,20 @@ export function lasting(label: string): 'rule' | 'mode' | 'danger' | 'install' |
   return undefined
 }
 
-export function choiceText(label: string): { text: string; original?: string } {
-  if (getLang() !== 'zh-CN') return { text: label }
+const TOUCH_KEY_HINT_RE = /\s*\((?:esc|y|p|a)\)\s*$/i
+
+function isTouchDevice(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
+}
+
+export function choiceText(label: string, opts?: { touch?: boolean }): { text: string; original?: string } {
+  if (getLang() !== 'zh-CN') {
+    const touch = opts?.touch ?? isTouchDevice()
+    if (touch && TOUCH_KEY_HINT_RE.test(label)) {
+      return { text: label.replace(TOUCH_KEY_HINT_RE, '').trim(), original: label }
+    }
+    return { text: label }
+  }
   const trimmed = label.trim()
   for (const r of zhChoices) {
     const m = r.re.exec(trimmed)

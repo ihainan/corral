@@ -89,7 +89,7 @@ html.term-mode body { position: fixed; inset: 0; }
   --term-key: #ffffff; --term-key-active: #e7eaef; --term-fg: #16181d; --term-fg-2: #545c68; --term-fg-3: #646a76; --term-fg-way: #707683;
   --term-hover: #f0f2f5;
   --term-accent-soft: #edf2fc; --term-accent-text: #2c5fcc; --term-danger-text: #c2352f;
-  --term-warn-text: #9a5f00; --term-ok-text: #1d7a45;
+  --term-warn-text: #885200; --term-ok-text: #1d7a45;
   --term-syn-keyword: #cf222e; --term-syn-string: #116329; --term-syn-number: #0550ae; --term-syn-title: #8250df;
   --term-syn-type: #953800; --term-syn-attr: #0550ae; --term-syn-comment: #6e7781;
   --term-line-strong: #c7ced8; --term-pop: #ffffff; --term-row-hover: #f1f3f6; --term-row-current: #edf0f4; --term-add-bg: #e6f4ea; --term-del-bg: #fdecea; --term-user: #f1f3f6;
@@ -4939,8 +4939,19 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   to { transform: rotate(360deg); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .speech-dot { animation: none; }
-  .speech-spin { animation: none; }
+  .spin,
+  .convo-spin,
+  .convo-running-spin,
+  .convo-ask-act.reading svg,
+  .convo-list-sdot.is-working,
+  .agent-icon-dot.is-working,
+  .convo-subbatch-dot.is-running,
+  .term-status.s-connecting .dot,
+  .term-status.s-reconnecting .dot,
+  .speech-dot,
+  .speech-spin {
+    animation: reduced-pulse 2.4s ease-in-out infinite !important;
+  }
   .speech-meter-col { transition: none; }
 }
 

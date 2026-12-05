@@ -8,8 +8,8 @@ import ts from 'typescript'
 // Lightweight TS/TSX loader so we can test askScreen.ts, steadyReply.ts, and
 // askCard.tsx directly under Node without a bundler.
 const stubModules = new Map([
-  ['../i18n', 'export const t = (k) => k; export const hasKey = () => false;'],
-  ['./i18n', 'export const t = (k) => k; export const hasKey = () => false;'],
+  ['../i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
+  ['./i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
   ['./markdown', 'export const Markdown = () => null;'],
   ['./showTerminal', 'export const ShowTerminal = {};'],
   ['./askText', 'export const choiceText = (s) => ({ text: s }); export const lasting = () => undefined;'],

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, MoreHorizontal, Plus, SquareTerminal, X } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
-import { relTime, t } from '../i18n'
+import { joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { local } from '../storage'
@@ -245,7 +245,7 @@ export function OpenPicker(props: {
                   </button>
                   {anotherChoice && (
                     <Menu
-                      label={`${t('common.more')}：${r.title || what}`}
+                      label={joinLabel(t('common.more'), r.title || what)}
                       items={() => [
                         {
                           label: t('picker.openAnotherTab'),
@@ -260,7 +260,7 @@ export function OpenPicker(props: {
                           className="icon-btn pick-row-menu"
                           disabled={props.busy}
                           aria-expanded={open}
-                          aria-label={`${t('common.more')}：${r.title || what}`}
+                          aria-label={joinLabel(t('common.more'), r.title || what)}
                           title={t('common.more')}
                           onClick={toggle}
                         >
@@ -279,15 +279,18 @@ export function OpenPicker(props: {
         <section className="pick-group" aria-labelledby="pick-herdr">
           <h3 id="pick-herdr">{t('picker.herdr')}</h3>
           <ul className="pick-list">
-            {unopened.herdr.map((s) =>
-              item(
+            {unopened.herdr.map((s) => {
+              const isNamedDefault = s.default && !s.display_name && s.name.toLowerCase() === 'default'
+              const title = isNamedDefault ? t('picker.herdrDefault') : s.display_name || s.name
+              const sub = [s.default && !isNamedDefault ? t('picker.herdrDefault') : '', s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined
+              return item(
                 { kind: 'herdr', name: s.name },
                 <LayoutGrid size={16} />,
-                s.display_name || s.name,
-                [s.default ? t('picker.herdrDefault') : '', s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined,
+                title,
+                sub,
                 s.display_name && s.display_name !== s.name ? s.name : undefined,
-              ),
-            )}
+              )
+            })}
           </ul>
         </section>
       )}
