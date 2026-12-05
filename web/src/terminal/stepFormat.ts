@@ -47,3 +47,53 @@ export function toolObjectIsCode(name: string, verb: Verb | null, hasTitle: bool
   if (verb === 'cmd' || verb === 'read' || verb === 'edit' || verb === 'write') return true
   return name === 'Grep' || name === 'Glob'
 }
+
+export interface FoldStepPart {
+  cat: string
+  text: string
+  failed: number
+  failedText?: string
+}
+
+export interface FoldStepSummary {
+  parts: FoldStepPart[]
+  failedTotal: number
+}
+
+const FOLD_CATEGORY_ORDER = ['cmd', 'edit', 'read', 'search', 'web', 'agent', 'other'] as const
+
+/**
+ * Summarizes tools hidden behind an outer turn fold, surfacing per-category
+ * failure counts so errors are never hidden two fold layers deep.
+ */
+export function summarizeFoldSteps(
+  tools: readonly { name: string; error?: boolean }[],
+  categoryOf: (name: string) => string,
+  countText: (cat: string, n: number) => string,
+  failedPartText: (cat: string, failed: number) => string,
+): FoldStepSummary {
+  const counts = new Map<string, number>()
+  const errs = new Map<string, number>()
+  let failedTotal = 0
+  for (const tl of tools) {
+    const c = categoryOf(tl.name)
+    counts.set(c, (counts.get(c) ?? 0) + 1)
+    if (tl.error) {
+      errs.set(c, (errs.get(c) ?? 0) + 1)
+      failedTotal++
+    }
+  }
+  const parts: FoldStepPart[] = []
+  for (const c of FOLD_CATEGORY_ORDER) {
+    const n = counts.get(c)
+    if (!n) continue
+    const f = errs.get(c) ?? 0
+    parts.push({
+      cat: c,
+      text: countText(c, n),
+      failed: f,
+      failedText: f > 0 ? failedPartText(c, f) : undefined,
+    })
+  }
+  return { parts, failedTotal }
+}

@@ -113,10 +113,66 @@ export function tmuxSessionGroupKey(
   return `${s.host_id}|${m?.socket_path ?? ''}|${m?.server_pid ?? ''}|${m?.session_id || m?.session || s.mux_session || s.id}`
 }
 
+// Human-friendly display name for a known agent CLI program.
+export function agentDisplayName(agent?: string): string {
+  const s = (agent ?? '').trim()
+  if (!s) return ''
+  const low = s.toLowerCase()
+  if (/^claude(?:[-_]|$)/.test(low)) return 'Claude Code'
+  if (/^codex(?:[-_]|$)/.test(low)) return 'Codex'
+  if (/^opencode(?:[-_]|$)/.test(low)) return 'OpenCode'
+  if (/^(?:agy|antigravity)(?:[-_]|$)/.test(low)) return 'Antigravity'
+  if (/^devin(?:[-_]|$)/.test(low)) return 'Devin'
+  if (/^pi(?:[-_]|$)/.test(low)) return 'pi'
+  return s
+}
+
+// Non-home directory basename: returns '' for empty, "~", or user home dirs
+// ("/home/alice", "/Users/bob", "/root") so account names never masquerade as
+// work titles.
+export function nonHomeDirName(cwd?: string): string {
+  const raw = (cwd ?? '').trim()
+  if (!raw || raw === '~') return ''
+  const p = raw.replace(/\/+$/, '')
+  if (!p || HOME_DIR_RE.test(p)) return ''
+  return p.slice(p.lastIndexOf('/') + 1)
+}
+
+// Unified fallback agent title before a conversation title is known:
+// "<folder> · <Agent Type>" (e.g. "acme-api · Claude Code"), or "<Agent Type>"
+// when running in the home directory (never bare "~", "alice", or raw "claude").
+export function fallbackAgentTitle(cwd?: string, agent?: string): string {
+  const dir = nonHomeDirName(cwd)
+  const prog = agentDisplayName(agent)
+  if (dir && prog) return `${dir} · ${prog}`
+  return dir || prog
+}
+
+// Unified herdr agent title precedence (matching sidebarHerdrTitle in peerSender.ts):
+// custom pane label -> same-workspace child's own title -> workspace name -> said fallback.
+export function herdrRowTitle(p: {
+  ws?: string
+  label?: string
+  agentName?: string
+  agent?: string
+  said: string
+  named?: boolean
+  sameWsParent?: boolean
+}): string {
+  const ws = p.ws && p.ws !== '~' ? p.ws : ''
+  const own = p.label ?? ''
+  const agentName = p.agentName ?? ''
+  const named = p.named ?? true
+  if (p.sameWsParent && !own) {
+    return (named && p.said) || agentName || p.agent || p.said
+  }
+  if (!ws && !own) return p.said
+  return own || ws
+}
+
 // Title priority for a tmux agent row:
 //   1. Agent's own session title (thread_title / log title / non-default pane title)
-//   2. Last directory component of cwd ("~" for home directory)
-//   3. Agent program name
+//   2. Fallback "<folder> · <Agent Type>" (or "<Agent Type>" for home directory)
 export function tmuxRowTitle(input: {
   sessionTitle?: string
   cwd?: string
@@ -124,7 +180,7 @@ export function tmuxRowTitle(input: {
 }): string {
   const st = (input.sessionTitle ?? '').trim()
   if (st) return st
-  return tmuxCwdName(input.cwd) || input.agent
+  return fallbackAgentTitle(input.cwd, input.agent) || tmuxCwdName(input.cwd) || input.agent
 }
 
 export interface TmuxLabelInput {

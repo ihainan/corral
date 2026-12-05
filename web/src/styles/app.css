@@ -3231,7 +3231,7 @@ details.adv > .form { margin-top: 16px; }
   display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px;
 }
 .pick-herdr-suggest-acts { display: flex; justify-content: flex-end; }
-@media (pointer: coarse) {
+@media (pointer: coarse), (any-pointer: coarse) {
   .access-tier-badge { min-height: 28px; padding: 4px 10px; }
   .access-tier-badge::after {
     content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);

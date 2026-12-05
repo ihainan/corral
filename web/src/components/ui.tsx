@@ -1,6 +1,6 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert, X } from 'lucide-react'
 import { errorText } from '../api'
 import { t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
@@ -563,6 +563,8 @@ export interface MenuItem {
   // (text: a word instead of an icon, as a segmented control's; on: the one chosen now, of a choice of several — a
   // menuitemradio, checked or not.)
   actions?: { label: string; icon?: ReactNode; text?: string; on?: boolean; disabled?: boolean; onSelect: () => void }[]
+  // Drill-down submenu items: keeps infrequent actions tucked behind a single row on desktop and touch.
+  submenu?: (MenuItem | null)[]
 }
 
 // Sent on the window to close every open menu (a terminal tab sent to the back).
@@ -598,6 +600,7 @@ export function Menu(props: { label: string; heading?: string; button: (open: bo
 // sheet, what they are of (a file's name, "switch session"): a popover shows
 // beside what opened it, a sheet does not (ux1101 T22).
 export function MenuLayer(props: { label: string; heading?: string; anchor: DOMRect; at?: 'below' | 'point'; sheet: boolean; trigger: () => HTMLElement | null; items: MenuItem[]; note?: string; onClose: () => void }) {
+  const [sub, setSub] = useState<{ label: string; items: MenuItem[] } | null>(null)
   const onCloseRef = useRef(props.onClose)
   onCloseRef.current = props.onClose
   useEffect(() => {
@@ -605,26 +608,50 @@ export function MenuLayer(props: { label: string; heading?: string; anchor: DOMR
     window.addEventListener(CLOSE_MENUS, close)
     return () => window.removeEventListener(CLOSE_MENUS, close)
   }, [])
+  const openSub = (label: string, items: MenuItem[]) => setSub({ label, items })
+  const backItem: MenuItem | null = sub
+    ? {
+        label: sub.label,
+        icon: <ChevronLeft size={16} aria-hidden="true" />,
+        keepOpen: true,
+        onSelect: () => setSub(null),
+      }
+    : null
+  const shownItems = sub ? sub.items : props.items
+  const renderItems = (list: MenuItem[]) => (
+    <>
+      {backItem && (
+        <>
+          <MenuEntry item={backItem} close={props.onClose} onSub={openSub} />
+          <hr />
+        </>
+      )}
+      {list.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} onSub={openSub} />)}
+    </>
+  )
   return props.sheet ? (
-    <Dialog title={props.label} onClose={props.onClose} hideTitle returnFocus={props.trigger}>
+    <Dialog title={sub ? sub.label : props.label} onClose={props.onClose} hideTitle returnFocus={props.trigger}>
       <div className="handle" aria-hidden="true" />
-      {props.heading && <div className="sheet-heading">{props.heading}</div>}
-      {props.note && <div className="menu-note">{props.note}</div>}
+      {props.heading && !sub && <div className="sheet-heading">{props.heading}</div>}
+      {props.note && !sub && <div className="menu-note">{props.note}</div>}
       <div className="sheet-list" role="menu" onKeyDown={menuKeys}>
-        {props.items.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} />)}
+        {renderItems(shownItems)}
       </div>
       <button className="btn btn-block" onClick={props.onClose}>{t('common.cancel')}</button>
     </Dialog>
   ) : (
-    <Popover anchor={props.anchor} at={props.at ?? 'below'} trigger={props.trigger} onClose={props.onClose} label={props.label}>
-      {props.note && <div className="menu-note">{props.note}</div>}
-      {props.items.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} />)}
+    <Popover anchor={props.anchor} at={props.at ?? 'below'} trigger={props.trigger} onClose={props.onClose} label={sub ? sub.label : props.label}>
+      {props.note && !sub && <div className="menu-note">{props.note}</div>}
+      {renderItems(shownItems)}
     </Popover>
   )
 }
 
-function MenuEntry({ item, close }: { item: MenuItem; close: () => void }) {
+function MenuEntry({ item, close, onSub }: { item: MenuItem; close: () => void; onSub?: (label: string, items: MenuItem[]) => void }) {
+  const subItems = item.submenu ? (item.submenu.filter(Boolean) as MenuItem[]) : []
+  const hasSub = subItems.length > 0
   const cls = 'menu-item' + (item.danger ? ' danger' : '')
+  const trail = item.trail ?? (hasSub ? <ChevronRight size={15} /> : undefined)
   const body = (
     <>
       {item.icon}
@@ -643,9 +670,9 @@ function MenuEntry({ item, close }: { item: MenuItem; close: () => void }) {
           ))}
         </span>
       ) : null}
-      {item.trail ? (
+      {trail ? (
         <span className="menu-trail" aria-hidden="true">
-          {item.trail}
+          {trail}
         </span>
       ) : null}
     </>
@@ -695,7 +722,24 @@ function MenuEntry({ item, close }: { item: MenuItem; close: () => void }) {
           {body}
         </AppLink>
       ) : (
-        <button className={cls} role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'} aria-checked={item.checked} disabled={item.disabled} title={item.title} onClick={() => { if (!item.keepOpen) close(); item.onSelect?.() }}>{body}</button>
+        <button
+          className={cls}
+          role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+          aria-checked={item.checked}
+          aria-haspopup={hasSub ? 'menu' : undefined}
+          disabled={item.disabled}
+          title={item.title}
+          onClick={() => {
+            if (hasSub && onSub) {
+              onSub(item.label, subItems)
+              return
+            }
+            if (!item.keepOpen) close()
+            item.onSelect?.()
+          }}
+        >
+          {body}
+        </button>
       )}
     </>
   )

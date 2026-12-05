@@ -130,3 +130,84 @@ export function formatBgTaskTipTime(
   }
   return parts.join(' · ')
 }
+
+export interface RunningWorkLike {
+  kind: string
+}
+
+/**
+ * Formats the composer-above running background work header so subagents and
+ * background commands are counted separately and never contradict the expanded list.
+ */
+export function formatRunningWorkSummary(
+  items: readonly RunningWorkLike[],
+  waiting: number | undefined,
+  nestedCount: number,
+  tr: BgTaskTranslator,
+): string {
+  const agentCount = items.filter((r) => r.kind === 'agent').length
+  const cmdCount = items.filter((r) => r.kind === 'cmd').length
+  let base: string
+  if (waiting && waiting > 0) {
+    if (cmdCount > 0) {
+      base = tr('convo.bgWaitingWithCmds', { n: waiting, c: cmdCount })
+    } else {
+      base = tr(waiting === 1 ? 'convo.bgWaiting1' : 'convo.bgWaiting', { n: waiting })
+    }
+  } else if (agentCount > 0 && cmdCount > 0) {
+    base = tr('convo.bgRunningMixed', { a: agentCount, c: cmdCount })
+  } else if (agentCount > 0) {
+    base = tr(agentCount === 1 ? 'convo.bgRunningAgents1' : 'convo.bgRunningAgents', { n: agentCount })
+  } else if (cmdCount > 0) {
+    base = tr(cmdCount === 1 ? 'convo.bgRunningCmds1' : 'convo.bgRunningCmds', { n: cmdCount })
+  } else {
+    base = tr(items.length === 1 ? 'convo.bg1' : 'convo.bg', { n: items.length })
+  }
+  return nestedCount > 0 ? base + tr('convo.bgNested', { n: nestedCount }) : base
+}
+
+/**
+ * Formats the background panel header eyebrow with position counter.
+ * When `mixed` is true (both subagents and background commands exist in the nav list),
+ * labels the counter as total background items rather than implying N subagents.
+ */
+export function formatWorkPanelKindLabel(
+  what: string,
+  nav: { i: number; n: number; mixed?: boolean } | undefined,
+  tr: BgTaskTranslator,
+): string {
+  if (!nav) return what
+  return tr(nav.mixed ? 'convo.workOfMixed' : 'convo.workOf', {
+    what,
+    i: nav.i + 1,
+    n: nav.n,
+  })
+}
+
+export interface TaskLike {
+  subject: string
+  status: string
+}
+
+/**
+ * Formats the collapsed/expanded task progress header so "1/3" is unmistakably
+ * "1/3 done" and identifies the 1-based index of the current/next task item.
+ */
+export function formatTasksSummary(
+  tasks: readonly TaskLike[],
+  open: boolean,
+  tr: BgTaskTranslator,
+): { head: string; detail: string } {
+  const done = tasks.filter((x) => x.status === 'completed').length
+  const head = tr('convo.tasks', { done, n: tasks.length })
+  if (open) return { head, detail: '' }
+  const nowIdx = tasks.findIndex((x) => x.status === 'in_progress')
+  if (nowIdx >= 0) {
+    return { head, detail: tr('convo.taskNowAt', { i: nowIdx + 1, s: tasks[nowIdx].subject }) }
+  }
+  const nextIdx = tasks.findIndex((x) => x.status !== 'completed')
+  if (nextIdx >= 0) {
+    return { head, detail: tr('convo.taskNextAt', { i: nextIdx + 1, s: tasks[nextIdx].subject }) }
+  }
+  return { head, detail: '' }
+}

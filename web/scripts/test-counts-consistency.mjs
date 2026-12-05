@@ -74,7 +74,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
     `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
   ],
-  ["import { isDefaultShellTitle, tmuxCwdName } from './tmuxRow'", `import { isDefaultShellTitle, tmuxCwdName } from '${tmuxRowUrl}'`],
+  ["from './tmuxRow'", `from '${tmuxRowUrl}'`],
 ])
 const hostsLogicUrl = transpileToDataURL('../src/pages/hostsLogic.ts', [
   ["import { usefulSessionTitle } from '../terminal/tmuxRow'", `import { usefulSessionTitle } from '${tmuxRowUrl}'`],

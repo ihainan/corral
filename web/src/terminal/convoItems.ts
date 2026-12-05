@@ -255,8 +255,11 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): 
     }
     const endsInRun = run.length > 0
     flush(true)
+    const lastStep = steps[steps.length - 1]
+    const endedWithExit = !!lastStep && isNote(lastStep) && lastStep.parts.some((p) => p.kind === 'event' && p.event?.kind === 'said' && p.event.ic === 'exit')
     // Working on after what it wrote last (thinking, say): a line says so.
-    if (goesOn && moving && !endsInRun && !live1) {
+    // Never append a synthetic "Working" line right after an explicit exit event.
+    if (goesOn && moving && !endsInRun && !live1 && !endedWithExit) {
       let k = steps.length
       while (k > 0 && !isText(steps[k - 1]) && !isNote(steps[k - 1])) k--
       out.push({ kind: 'work', key: 'g' + key + '.on', steps: [], live: true, moving, busy: underWay(steps.slice(k)) })

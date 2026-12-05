@@ -19,6 +19,8 @@ export interface ReconcileStatusInput {
   convoStatus?: 'busy' | 'idle' | 'waiting'
   convoWaitingFor?: string
   convoWorkingSince?: number // latest non-mid user turn ts or convo.changedAt
+  convoExited?: boolean // trailing entry in live conversation is an explicit exit (/exit, /quit, Goodbye!)
+  convoExitedAt?: number
 }
 
 export interface ReconcileStatusResult {
@@ -27,6 +29,7 @@ export interface ReconcileStatusResult {
   bg?: 'running' | 'stale'
   since?: number
   dialog: boolean
+  exited?: boolean
 }
 
 export interface RunningTaskLike {
@@ -132,6 +135,17 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
 
   if (!input.convoLive) {
     return { sideStatus: herdrSide, viewStatus: herdrView, bg: input.bg, since: defaultSince, dialog: false }
+  }
+
+  if (input.convoExited) {
+    return {
+      sideStatus: 'idle',
+      viewStatus: 'idle',
+      bg: undefined,
+      since: input.convoExitedAt ?? input.herdrSince,
+      dialog: false,
+      exited: true,
+    }
   }
 
   const ownCC = (input.convoAgent ?? 'claude') === 'claude'
@@ -2049,6 +2063,8 @@ export interface KeptConvoOverlayLike {
   endedCmds?: EndedCmdLike[]
   workingSince?: number
   interrupted?: boolean
+  exited?: boolean
+  exitedAt?: number
 }
 
 export interface HerdrKeptOverlayInput {
@@ -2069,6 +2085,8 @@ export interface HerdrKeptOverlayResult {
   convoWaitingFor?: string
   convoWorkingSince?: number
   interrupted: boolean
+  exited: boolean
+  exitedAt?: number
   convoRunning?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
   cachedTitle?: string
@@ -2095,6 +2113,7 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
       usable: false,
       convoLive: false,
       interrupted: false,
+      exited: false,
     }
   }
   return {
@@ -2105,6 +2124,8 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     convoWaitingFor: kept.waitingFor,
     convoWorkingSince: kept.workingSince,
     interrupted: !!kept.interrupted,
+    exited: !!kept.exited,
+    exitedAt: kept.exitedAt,
     convoRunning: kept.available ? kept.running : undefined,
     endedCmds: kept.endedCmds,
     cachedTitle: kept.title || undefined,

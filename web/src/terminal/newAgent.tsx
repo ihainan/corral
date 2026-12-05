@@ -80,6 +80,21 @@ export function canResumeOldSession(kind: string, isRunning: boolean): boolean {
 }
 
 const RECENT = 'corral.newAgentDirs'
+const LAST_SESSION = 'corral.newAgentLastSession'
+const readLastSession = (): string | undefined => {
+  try {
+    return local.get(LAST_SESSION) || undefined
+  } catch {
+    return undefined
+  }
+}
+const keepLastSession = (id: string) => {
+  try {
+    if (id) local.set(LAST_SESSION, id)
+  } catch {
+    /* not kept */
+  }
+}
 const recentDirs = (): string[] => {
   try {
     const v = JSON.parse(local.get(RECENT) ?? '[]')
@@ -139,6 +154,7 @@ function sessionOptionLabel(s: SessionInfo): string {
 export function NewAgentDialog({
   sessions,
   parent,
+  currentSessionId,
   initialHostId,
   initialHostName,
   onDone,
@@ -148,6 +164,7 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
+  currentSessionId?: string
   initialHostId?: number
   initialHostName?: string
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
@@ -187,6 +204,8 @@ export function NewAgentDialog({
         herdrs,
         parentSessionId: parent?.sessionId,
         initialHostId,
+        currentSessionId,
+        lastUsedSessionId: readLastSession(),
       }).sid,
   )
   const sess = herdrs.find((s) => s.id === sid)
@@ -431,13 +450,12 @@ export function NewAgentDialog({
     })
   }, [pool, kindFilter, closedOnly, running, searchQ])
 
-  // Keep `picked` pointing at a visible row or clear it if filtered out.
+  // Clear `picked` if filtered out, but never auto-select a historical
+  // conversation before the user explicitly chooses one.
   useEffect(() => {
     if (tab !== 'resume') return
     if (picked && !visibleOlds.some((o) => o.id === picked.id && o.kind === picked.kind)) {
-      setPicked(visibleOlds[0] ?? null)
-    } else if (!picked && visibleOlds.length > 0) {
-      setPicked(visibleOlds[0])
+      setPicked(null)
     }
   }, [tab, visibleOlds, picked])
 
@@ -590,6 +608,7 @@ export function NewAgentDialog({
       }
       const r = await api<{ pane?: string; tmux?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
       keepDir(useDir)
+      keepLastSession(sess.id)
       writeLastKindForHost(local, sess.host_id, useKind)
       if (parent) local.set(SUB_PLACEMENT, placement)
       // (Devin receives its initial prompt via startup args `devin -- <prompt>`,
@@ -1204,7 +1223,7 @@ export function NewAgentDialog({
                     ? 'newAgent.openRunning'
                     : copying
                       ? 'newAgent.forkGo'
-                      : activeResume
+                      : tab === 'resume' || activeResume
                         ? 'newAgent.resume'
                         : 'newAgent.start',
               )}

@@ -52,7 +52,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
     `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
   ],
-  ["import { isDefaultShellTitle, tmuxCwdName } from './tmuxRow'", `import { isDefaultShellTitle, tmuxCwdName } from '${tmuxRowUrl}'`],
+  ["from './tmuxRow'", `from '${tmuxRowUrl}'`],
 ])
 
 const askTextData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))
@@ -388,9 +388,9 @@ function makeSession(overrides) {
   assert.equal(tmuxCwdName(''), '')
 
   assert.equal(tmuxRowTitle({ sessionTitle: 'Approve DB migration', cwd: '/home/alice/proj-api', agent: 'claude' }), 'Approve DB migration')
-  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice/proj-web', agent: 'claude' }), 'proj-web')
-  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice', agent: 'claude' }), '~')
-  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '', agent: 'codex' }), 'codex')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice/proj-web', agent: 'claude' }), 'proj-web · Claude Code')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '/home/alice', agent: 'claude' }), 'Claude Code')
+  assert.equal(tmuxRowTitle({ sessionTitle: '', cwd: '', agent: 'codex' }), 'Codex')
 
   // Automatic-rename vs explicit window detection.
   assert.equal(isExplicitTmuxWindow({ windowName: 'backend', autoRename: false, currentCmd: 'python3' }), true)
@@ -535,10 +535,10 @@ function makeSession(overrides) {
   assert.deepEqual(byPane('%9'), { title: 'Refactor nav bar', where: 'tmux-box · dev · frontend' })
   assert.deepEqual(byPane('%10'), { title: 'Fix auth', where: 'tmux-box · dev · frontend' })
   // Auto-named window "sleep" and default hostname title "dc200318ea8f" are both omitted.
-  assert.deepEqual(byPane('%11'), { title: 'ops-tool', where: 'tmux-box · corral-admin' })
+  assert.deepEqual(byPane('%11'), { title: 'ops-tool · Claude Code', where: 'tmux-box · corral-admin' })
 
-  // rowTitle (palette / status bar) also omits host_short and falls back to cwd basename.
-  assert.equal(rowTitle(rows.find((r) => r.a.pane_id === '%11')), 'ops-tool')
+  // rowTitle (palette / status bar) also omits host_short and uses the unified fallback.
+  assert.equal(rowTitle(rows.find((r) => r.a.pane_id === '%11')), 'ops-tool · Claude Code')
   assert.equal(
     tmuxSingleSubtitle({ hostName: 'tmux-box', sessionName: 'corral-admin', windowName: 'sleep', autoRename: true, currentCmd: 'sleep', title: 'ops-tool' }),
     'tmux-box · corral-admin',
@@ -605,7 +605,7 @@ function makeSession(overrides) {
     { hosts: 2, hasAgentIcon: () => true },
   )
   assert.deepEqual(labels.get('a'), { title: 'Renamed task', where: 'tmux-box · dev · Approve DB migration' })
-  assert.deepEqual(labels.get('b'), { title: '~', where: 'tmux-box · ops' })
+  assert.deepEqual(labels.get('b'), { title: 'Claude Code', where: 'tmux-box · ops' })
 }
 
 // 6. Duplicate titles within the same tmux session put the distinguishing token FIRST.
@@ -732,13 +732,13 @@ function makeSession(overrides) {
     { hosts: 2, hasAgentIcon: () => true },
   )
 
-  assert.deepEqual(labels.get('same-win-0'), { title: 'proj-web', where: 'frontend.0 · tmux-box · dev' })
-  assert.deepEqual(labels.get('same-win-1'), { title: 'proj-web', where: 'frontend.1 · tmux-box · dev' })
-  assert.deepEqual(labels.get('auto-0'), { title: '~', where: '2.0 · tmux-box · dev' })
-  assert.deepEqual(labels.get('auto-1'), { title: '~', where: '2.1 · tmux-box · dev' })
+  assert.deepEqual(labels.get('same-win-0'), { title: 'proj-web · Claude Code', where: 'tmux-box · dev · frontend' })
+  assert.deepEqual(labels.get('same-win-1'), { title: 'proj-web · Codex', where: 'tmux-box · dev · frontend' })
+  assert.deepEqual(labels.get('auto-0'), { title: 'Claude Code', where: '2.0 · tmux-box · dev' })
+  assert.deepEqual(labels.get('auto-1'), { title: 'Claude Code', where: '2.1 · tmux-box · dev' })
   assert.deepEqual(labels.get('pt-0'), { title: 'Fix bug', where: 'API · tmux-box · dev · backend' })
   assert.deepEqual(labels.get('pt-1'), { title: 'Fix bug', where: 'UI · tmux-box · dev · frontend' })
-  assert.deepEqual(labels.get('other-sess'), { title: 'proj-web', where: 'tmux-box · other · main' })
+  assert.deepEqual(labels.get('other-sess'), { title: 'proj-web · Claude Code', where: 'tmux-box · other · main' })
 }
 
 // 7. Waiting second line for tmux rows (screen read + waitingFor / wait_kind, zh & en).

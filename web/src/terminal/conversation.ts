@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { currentHerdrSnapshot, knownSession, readSessionsNow, registerKeptConvoReader } from './agents'
+import { currentHerdrSnapshot, knownSession, persistAgentTitle, readSessionsNow, registerKeptConvoReader } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
-import { isInterruptedTurn } from './interruptDraft'
+import { convoExitedAt, isExitedTurn, isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
@@ -412,6 +412,8 @@ export interface KeptConvoState {
   bgAgents?: { id: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
   workingSince?: number
   interrupted?: boolean
+  exited?: boolean
+  exitedAt?: number
 }
 
 interface Kept {
@@ -462,6 +464,8 @@ function keptSig(summary: KeptConvoState): string {
     bgAgents: summary.bgAgents,
     workingSince: summary.workingSince,
     interrupted: summary.interrupted,
+    exited: summary.exited,
+    exitedAt: summary.exitedAt,
   })
 }
 
@@ -481,6 +485,8 @@ function buildKeptSummary(
   const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
   const workingSince = resolveWorkingSince(allEntries, prev?.summary, facts.bind)
   const interrupted = isInterruptedTurn(tail)
+  const exited = isExitedTurn(tail)
+  const exitedAt = exited ? convoExitedAt(tail) : undefined
   const ask = asking(tail)
   const rawTitle = facts.title || undefined
   const titleRes = resolveKeptLogTitle({
@@ -506,6 +512,8 @@ function buildKeptSummary(
     bgAgents,
     workingSince,
     interrupted: interrupted || undefined,
+    exited: exited || undefined,
+    exitedAt,
   }
   return {
     summary,
@@ -533,6 +541,9 @@ function remember(
   const tail = allEntries.slice(-TAIL)
   const at = Date.now()
   const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, allEntries, tail, facts, prev, pendingRenames.get(key))
+  if (built.summary.title && built.summary.bind?.session) {
+    persistAgentTitle(built.summary.bind.session, built.summary.title)
+  }
   if (built.pendingRename) pendingRenames.set(key, built.pendingRename)
   else pendingRenames.delete(key)
   kept.set(key, {
