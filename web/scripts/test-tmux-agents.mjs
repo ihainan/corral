@@ -52,7 +52,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
     `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
   ],
-  ["import { isTmuxHostTitle, tmuxCwdName } from './tmuxRow'", `import { isTmuxHostTitle, tmuxCwdName } from '${tmuxRowUrl}'`],
+  ["import { isDefaultShellTitle, tmuxCwdName } from './tmuxRow'", `import { isDefaultShellTitle, tmuxCwdName } from '${tmuxRowUrl}'`],
 ])
 
 const askTextData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))

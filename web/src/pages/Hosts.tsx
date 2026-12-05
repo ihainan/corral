@@ -34,6 +34,7 @@ import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionWhich } from '../terminal/sessionName'
 import { local } from '../storage'
+import { usePrefs } from '../prefs'
 import { useCoarse } from '../workbench'
 import {
   buildCloseSessionConfirmTitle,
@@ -63,6 +64,7 @@ type RowMenuState = {
 }
 
 export function HostsPage() {
+  usePrefs()
   const [hosts, setHosts] = useState<Host[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [sessions, setSessions] = useState<SessionInfo[]>([])

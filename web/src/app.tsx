@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, forgetSessions, useWaitingCount } from './terminal/agents'
+import { appBadge, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
@@ -197,12 +197,18 @@ export function App() {
         <CorraldUpdateNotices userId={activeUserId} />
         <InPageAlerts userId={activeUserId} />
         <UpdateNotice loaded={loadedVersion.current} />
+        {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
         {route(path, boot, me, tabs)}
       </ToastProvider>
     </SessionCtx.Provider>
   )
+}
+
+function WaitingTitleSync() {
+  useWaitingTitle()
+  return null
 }
 
 function SettingsModalHost() {

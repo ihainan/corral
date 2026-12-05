@@ -404,22 +404,22 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
     { id: 'done-2', what: 'Old test', cmd: 'make test', status: 'failed', code: 1, ended_at: '2026-12-03T09:05:00.000Z' },
   ]
 
-  // 5a. 9 host-truncated commands + 2 ended across idle / working / blocked
+  // 5a. 9 host-truncated commands (only 8 visible in list) + 2 ended across idle / working / blocked -> count matches 8 visible
   for (const state of ['idle', 'working', 'blocked']) {
     const { counts, headerBg } = buildParity(
       { herdrTasks: herdrTasks8, rawCmds: rawCmds9, endedCmds },
       state,
       [],
     )
-    assert.equal(headerBg.count, 9, `${state}: header must show 9`)
-    assert.equal(counts.count, 9, `${state}: parent chip must show 9`)
+    assert.equal(headerBg.count, 8, `${state}: header must show 8 visible items`)
+    assert.equal(counts.count, 8, `${state}: parent chip must show 8 visible items`)
     assert.equal(counts.count, headerBg.count, `${state}: parent chip must equal header "后台 N"`)
-    assert.equal(counts.runningCmdCount, 9)
+    assert.equal(counts.runningCmdCount, 8)
     assert.equal(counts.endedCmdCount, 2)
     assert.equal(counts.hasToggle, true)
   }
 
-  // 5b. Cross-source IDs: 9 host commands + 9 log commands with DIFFERENT IDs -> both equal 9
+  // 5b. Cross-source IDs: 9 host commands + 9 log commands with DIFFERENT IDs -> all 9 visible, both equal 9
   const log9DiffIds = Array.from({ length: 9 }, (_, i) => ({
     id: `call_log_${i + 1}`,
     kind: 'cmd',
@@ -438,7 +438,7 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
     assert.equal(counts.count, headerBg.count)
   }
 
-  // 5c. Native background subagent + 9 host-truncated commands + 2 ended commands -> both equal 10
+  // 5c. Native background subagent + 8 visible host commands + 2 ended commands -> both equal 9
   const herdrWithNative = rowTasks(
     [{ id: 'native-sub-1', what: 'Explore codebase', since: 1700000900000 }],
     rawCmds9,
@@ -449,23 +449,23 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
       state,
       [],
     )
-    assert.equal(headerBg.count, 10)
-    assert.equal(counts.count, 10)
+    assert.equal(headerBg.count, 9)
+    assert.equal(counts.count, 9)
     assert.equal(counts.count, headerBg.count)
     assert.equal(counts.runningNativeAgentCount, 1)
-    assert.equal(counts.runningCmdCount, 9)
+    assert.equal(counts.runningCmdCount, 8)
     assert.equal(counts.endedCmdCount, 2)
     assert.equal(counts.hasToggle, true)
   }
 
-  // 5d. Native background subagent + 1 working + 1 blocked + 1 idle nested subagent + 9 host cmds -> 2 + 10 = 12
+  // 5d. Native background subagent + 1 working + 1 blocked + 1 idle nested subagent + 8 visible host cmds -> 2 + 9 = 11
   const { counts: withNested, headerBg: nestedHeader } = buildParity(
     { herdrTasks: herdrWithNative, rawCmds: rawCmds9, endedCmds },
     'idle',
     [{ status: 'working' }, { status: 'blocked' }, { status: 'idle' }],
   )
   assert.equal(withNested.count, 2 + nestedHeader.count)
-  assert.equal(withNested.count, 12)
+  assert.equal(withNested.count, 11)
 
   // 5e. Native background subagent alone: count matches header (1), hasToggle is false
   const { counts: nativeOnly, headerBg: nativeOnlyHeader } = buildParity(
@@ -542,9 +542,9 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
 
   assert.ok(!orderSrc.includes('runningBgCmdCount'), 'duplicate runningBgCmdCount must be removed from agentOrder.ts')
   assert.ok(!convoSrc.includes('hostCmdCount'), 'old hostCmdCount header path must not coexist with main bgSummary badge')
-  assert.ok(convoSrc.includes('const subCounts = parentChildCounts(r, kidsInList)'), 'AgentList must pass nested child rows to shared parentChildCounts')
+  assert.ok(convoSrc.includes('const subCounts = parentChildCounts('), 'AgentList must pass nested child rows to shared parentChildCounts')
   assert.ok(convoSrc.includes('const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null'), 'AgentList must use shared parentToggleLabels')
-  assert.ok(convoSrc.includes('const tipBg = summarizeBgTasks(tipRow.tasks, { rawCmds: tipRow.tasks ? undefined : tipRow.cmds, lost: tipRow.lost, bgOverflow: tipRow.bgOverflow })'), 'hover tooltip must use shared summarizeBgTasks')
+  assert.ok(convoSrc.includes('const tipBg = summarizeBgTasks(tipRow.tasks, { lost: tipRow.lost })'), 'hover tooltip must use shared summarizeBgTasks')
   assert.ok(convoSrc.includes('|| (r.bgOverflow ?? 0) > 0'), 'hasBgWork must preserve main bgOverflow check')
   assert.ok(convoSrc.includes('{sub.count > 0 && sub.count}'), 'flat fold pill must omit number when count is 0')
   assert.ok(convoSrc.includes('{sub.count > 0 && <span>{sub.count}</span>}'), 'accessible fold pill must omit number when count is 0')

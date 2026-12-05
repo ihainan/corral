@@ -1,4 +1,5 @@
 import type { Host, OpenChoice, SessionInfo, SharedSession } from '../api'
+import { usefulSessionTitle } from '../terminal/tmuxRow'
 
 export const HOSTS_SEARCH_THRESHOLD = 6
 export const SWIPE_EDGE_GUARD_PX = 20
@@ -94,13 +95,14 @@ export function buildSessionRowModel(opts: {
           ? tr('hosts.herdrWorking', { n: working })
           : ''
 
-  const extraTitle = s.title && s.title !== which ? s.title : ''
+  const hostShort = s.meta?.t === 'tmux' ? s.meta.host_short : undefined
+  const extraTitle = usefulSessionTitle(s.title, { which, hostName: s.host_name, hostShort })
   // Status leads so truncation on narrow screens never hides it; keep any
   // distinct session title visible right after status (or after host when idle).
   const subtitle = statusText
     ? [statusText, extraTitle, s.host_name, relCreated].filter(Boolean).join(' · ')
     : [s.host_name, extraTitle, relCreated].filter(Boolean).join(' · ')
-  const confirmLabel = `${which}${s.title ? ' · ' + s.title : ''}`
+  const confirmLabel = `${which}${extraTitle ? ' · ' + extraTitle : ''}`
   const menuLabel = `${s.host_name} · ${which}`
 
   return {

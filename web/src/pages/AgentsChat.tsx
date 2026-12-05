@@ -48,10 +48,10 @@ import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
-import { resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
+import { dedupeRowSubtitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
-import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
@@ -300,11 +300,13 @@ type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow }
 // Where an entry is, as its row says it: its host only where the list has
 // more than one; its workspace (herdr's "~" at home says nothing), or tmux.
 // Which program runs in it, its icon says (one without an icon of its own: its name).
-const whereOf = (e: Entry, hosts: number) => {
+const whereOf = (e: Entry, hosts: number, title = '') => {
   const host = hosts > 1 ? e.s.host_name : ''
   const r = e.row
-  if (!r) return [host, 'tmux'].filter(Boolean).join(' · ')
-  return [host, r.ws && r.ws !== '~' ? r.ws : '', tabOf(r), agentMark(r.a.agent) ? '' : r.a.agent].filter(Boolean).join(' · ')
+  // For non-agent tmux rows, the inline "tmux" badge already marks the mux type,
+  // and the fallback title ("host · session") already includes the host name.
+  if (!r) return dedupeRowSubtitle(title, [host])
+  return dedupeRowSubtitle(title, [host, r.ws && r.ws !== '~' ? r.ws : '', tabOf(r), agentMark(r.a.agent) ? '' : r.a.agent])
 }
 // Its tab's name, where its workspace has more than one (one alone says nothing).
 const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : '')
@@ -334,24 +336,24 @@ const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsPare
   // (A name given its pane, the most of the person's own: before its workspace's.)
   const own = r?.a.label ?? ''
   const agentName = r?.a.name ?? ''
-  if (!r) return { title: said, where: whereOf(e, hosts) }
+  if (!r) return { title: said, where: whereOf(e, hosts, said) }
   const title = sidebarHerdrTitle({ ws: r.ws, label: own, agentName, agent: r.a.agent, said, named, sameWsParent })
   // A subagent split inside its parent's workspace should not duplicate the
   // parent's workspace name as its own title: prefer its pane label, its
   // conversation title, or its herdr agent name (e.g. "antigravity").
   if (sameWsParent && !own) {
     const host = hosts > 1 ? e.s.host_name : ''
-    const where = [host, named && said && agentName && agentName !== title ? agentName : '', agentMark(r.a.agent) ? '' : r.a.agent].filter(Boolean)
-    return { title, where: where.join(' · ') }
+    const where = dedupeRowSubtitle(title, [host, named && said && agentName && agentName !== title ? agentName : '', agentMark(r.a.agent) ? '' : r.a.agent])
+    return { title, where }
   }
-  if (!ws && !own) return { title, where: whereOf(e, hosts) }
+  if (!ws && !own) return { title, where: whereOf(e, hosts, title) }
   const host = hosts > 1 ? e.s.host_name : ''
   const tmuxSess = e.s.persistence === 'tmux' && e.s.mux_session && e.s.mux_session !== title && e.s.mux_session !== ws ? e.s.mux_session : ''
-  const where = [host, tmuxSess, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent].filter(Boolean)
+  const where = dedupeRowSubtitle(title, [host, tmuxSess, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent])
   // (Nothing else to say under it — a Codex not named, say, its first message
   // not used for a name — the folder it runs in, rather than an empty line.)
-  if (!where.length && !sameWsParent && said && said !== title) where.push(said)
-  return { title, where: where.join(' · ') }
+  if (!where && !sameWsParent && said && said !== title) return { title, where: said }
+  return { title, where }
 }
 
 // Raw host-scanned background commands regardless of agent status (omitted only
@@ -414,14 +416,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     chimeCounts.current.keep(new Set(now.keys()))
   }, [sessions])
-  // (On its own, not a tab: the title tells how many wait for an answer.)
-  const waitingN = useMemo(() => (sessions ? listAgents(sessions).rows.filter((r) => r.status === 'blocked').length : null), [sessions])
-  // (Said again at each reading, not only when it changes: an alert come
-  // late may have set the icon to an older count meanwhile.)
-  useEffect(() => {
-    if (!bar) waitingTitle(waitingN, sessions)
-  }, [bar, waitingN, sessions])
-  useEffect(() => () => void (!bar && waitingTitle(null)), [bar])
+  // (Page title and app icon badge are owned globally by App's WaitingTitleSync.)
   // The tabs workspace (agentTabs.tsx + agentTabPolicy.ts): 1 or 2 editor groups,
   // each with its own tab bar and active tab. Kept per signed-in account; none ever
   // kept, the page opens as it did before tabs (last shown, else first).
@@ -2796,7 +2791,7 @@ function buildAgentListRows(opts: {
     return {
       key: e.key,
       title,
-      where: whereOf(e, hosts),
+      where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
       mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
@@ -6229,7 +6224,7 @@ function PhoneList({
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const mineRows = useMemo(
-    () => rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))),
+    () => rows.filter((r) => isTodoRow(r, liveKeys)),
     [rows, liveKeys],
   )
   const shown = mine ? mineRows : rows

@@ -415,16 +415,10 @@ export interface AgentBgTasks {
 }
 
 // summarizeBgTasks partitions a merged RowTask list into live background items
-// (running commands and kind==='agent' background tasks) and ended items, and
-// derives total command count and overflow count without cross-source ID addition:
-//   cmdCount = max(liveCmdCount, rawCmds.n)
-//   overflowCount = max(0, cmdCount - liveCmdCount)
-//   count = cmdCount + liveAgentCount
-// Intentional trade-off: when commands have already ended in the conversation
-// log while the periodic host-scan snapshot (rawCmds.n) has not refreshed yet,
-// count/overflowCount may briefly show the stale host total and self-correct on
-// the next host scan. This prevents double-counting when host-scan and log IDs
-// differ across backend truncation (maxCmdsShown=8).
+// (running commands and kind==='agent' background tasks) and ended items.
+// Only items actually present in `live` are counted so parent row capsules and
+// the conversation header "后台 N" badge always equal the visible items that
+// appear when expanded (never phantom host-scan overflow or stale rawCmds.n).
 export function summarizeBgTasks(
   tasks: readonly RowTask[] | undefined,
   opts?: { rawCmds?: RowCmds; lost?: boolean; bgOverflow?: number },
@@ -434,29 +428,19 @@ export function summarizeBgTasks(
   }
   const live: RowTask[] = []
   const ended: RowTask[] = []
-  let liveCmdCount = 0
-  let liveAgentCount = 0
   for (const x of tasks ?? []) {
     if (x.live === false) {
       ended.push(x)
-    } else if (x.kind === 'cmd') {
+    } else if (x.kind === 'cmd' || x.kind === 'agent') {
       live.push(x)
-      liveCmdCount++
-    } else if (x.kind === 'agent') {
-      live.push(x)
-      liveAgentCount++
     }
   }
-  const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
-  const knownCmdCount = liveCmdCount + Math.max(0, opts?.bgOverflow ?? 0)
-  const cmdCount = Math.max(knownCmdCount, hostCmdCount)
-  const overflowCount = Math.max(0, cmdCount - liveCmdCount)
   return {
     tasks: tasks?.length ? [...tasks] : undefined,
     live,
     ended,
-    overflowCount,
-    count: cmdCount + liveAgentCount,
+    overflowCount: 0,
+    count: live.length,
   }
 }
 
@@ -712,28 +696,28 @@ export function createOpenTaskRegistry(): OpenTaskRegistry {
 
 // Reports whether a nested subagent row is actively working or waiting for confirmation
 // (idle, done, failed, and lost subagents are excluded from the parent chip number).
+// Matches hasRunningBgWork so active-child counting stays aligned with idle folding.
 export function isActiveSubagentRow(r: SubagentRowLike): boolean {
   if (r.lost) return false
   const st = r.liveStatus ?? r.status
   if (st === 'blocked' || st === 'working') return true
   if (r.bg === 'running') return true
-  return (
-    summarizeBgTasks(r.tasks, {
-      rawCmds: r.tasks ? undefined : r.cmds,
-      lost: r.lost,
-      bgOverflow: r.bgOverflow,
-    }).count > 0
-  )
+  if (r.tasks?.some((x) => x.live !== false)) return true
+  if ((r.bgOverflow ?? 0) > 0) return true
+  if (!r.tasks && (r.cmds?.n ?? 0) > 0) return true
+  return false
 }
 
 // Single source of truth for a parent row's fold-button count and toggle visibility
 // across desktop sidebar, phone list, and tablet picker. Counts only active
-// (working/blocked) nested subagents plus running background tasks directly via
-// summarizeBgTasks (including r.bgOverflow), staying strictly aligned with the
-// conversation header's "后台 N" badge.
+// (working/blocked) nested subagents plus visible running background tasks via
+// summarizeBgTasks (excluding host-truncated overflow that never becomes a child row),
+// staying strictly aligned with the conversation header's "后台 N" badge and
+// honoring search-filtered task subsets when `opts.tasks` is provided.
 export function parentChildCounts(
   row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
   nestedChildren: readonly SubagentRowLike[] = [],
+  opts?: { tasks?: readonly RowTask[] },
 ): ParentChildCounts {
   const subagentCount = nestedChildren.length
   let activeSubagentCount = 0
@@ -744,11 +728,8 @@ export function parentChildCounts(
   }
   const inactiveSubagentCount = subagentCount - activeSubagentCount
   const idleSubagentCount = inactiveSubagentCount - failedSubagentCount
-  const bg = summarizeBgTasks(row.tasks, {
-    rawCmds: row.tasks ? undefined : row.cmds,
-    lost: row.lost,
-    bgOverflow: row.bgOverflow,
-  })
+  const tasks = opts && 'tasks' in opts ? opts.tasks : row.tasks
+  const bg = summarizeBgTasks(tasks, { lost: row.lost })
   let runningCliCount = 0
   let runningNativeAgentCount = 0
   let liveCmdCount = 0
@@ -763,7 +744,7 @@ export function parentChildCounts(
     if (x.kind === 'cmd') endedCmdCount++
     else if (x.kind === 'agent' && x.agent) endedCliCount++
   }
-  const runningCmdCount = liveCmdCount + bg.overflowCount
+  const runningCmdCount = liveCmdCount
   const runningBgCount = bg.count
   const endedBgCount = endedCmdCount + endedCliCount
   const count = activeSubagentCount + runningBgCount

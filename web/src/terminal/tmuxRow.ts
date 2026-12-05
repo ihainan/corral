@@ -10,6 +10,9 @@ const HOME_DIR_RE = /^(?:\/home\/[^/]+|\/Users\/[^/]+|\/root)$/
 const CD_PREFIX_RE = /^cd\s+(?:"[^"]*"|'[^']*'|[^\s&;|]+)\s*&&\s*/
 const GUTTER_RE = /^(\s*)│ ?/
 const GENERIC_PROCEED_RE = /^(?:Do|Would) you (?:want|like) to proceed\?$/i
+const USER_HOST_PATH_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:\s*(?:~(?:\/.*)?|\/(?!\/).*)$/
+const HOST_PATH_TITLE_RE = /^([a-zA-Z0-9][a-zA-Z0-9._-]*):\s*(~(?:\/.*)?|\/(?!\/).*)$/
+const COMMIT_PREFIX_RE = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|wip)$/i
 const MAX_WAIT_DETAIL = 120
 
 // Directory label for tmux row fallback: last path component, or "~" for a
@@ -29,6 +32,61 @@ export function isTmuxHostTitle(title?: string, hostShort?: string): boolean {
   const t = (title ?? '').trim()
   const hs = (hostShort ?? '').trim()
   return !!t && !!hs && t.toLowerCase() === hs.toLowerCase()
+}
+
+// Whether a pane/session title is an uninformative shell default title such as
+// tmux's #{host_short}, bare "~", "user@host: ~/dir", or "host: ~" / "host: /dir".
+// Preserves URLs ("https://...") and conventional commit prefixes ("fix: /api/auth").
+export function isDefaultShellTitle(title?: string, hostShort?: string): boolean {
+  const t = (title ?? '').trim()
+  if (!t) return false
+  if (isTmuxHostTitle(t, hostShort)) return true
+  if (t === '~') return true
+  if (USER_HOST_PATH_TITLE_RE.test(t)) return true
+  const m = HOST_PATH_TITLE_RE.exec(t)
+  if (m) {
+    const [, host, path] = m
+    if (path.startsWith('~')) return true
+    if (isTmuxHostTitle(host, hostShort)) return true
+    if (!COMMIT_PREFIX_RE.test(host)) return true
+  }
+  return false
+}
+
+// Return a session title only when it adds real information beyond `which`,
+// `hostName`, and default shell/tmux titles.
+export function usefulSessionTitle(
+  title: string | undefined,
+  opts?: { which?: string; hostName?: string; hostShort?: string },
+): string {
+  const t = (title ?? '').trim()
+  if (!t) return ''
+  if (opts?.which && t === opts.which.trim()) return ''
+  if (opts?.hostName && t === opts.hostName.trim()) return ''
+  if (isDefaultShellTitle(t, opts?.hostShort)) return ''
+  return t
+}
+
+// Join subtitle parts with " · ", omitting empty strings, internal duplicates,
+// and any part already present as the row title or one of its " · "-separated segments.
+export function dedupeRowSubtitle(title: string, parts: ReadonlyArray<string | undefined>): string {
+  const seen = new Set<string>()
+  const trimmedTitle = title.trim()
+  if (trimmedTitle) {
+    seen.add(trimmedTitle)
+    for (const seg of trimmedTitle.split(' · ')) {
+      const s = seg.trim()
+      if (s) seen.add(s)
+    }
+  }
+  const out: string[] = []
+  for (const raw of parts) {
+    const p = (raw ?? '').trim()
+    if (!p || seen.has(p)) continue
+    seen.add(p)
+    out.push(p)
+  }
+  return out.join(' · ')
 }
 
 // Whether a tmux window was explicitly named by the user rather than
@@ -90,18 +148,6 @@ export interface TmuxLabelInput {
   sessionTitle: string
 }
 
-function dedupeParts(parts: string[]): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const raw of parts) {
-    const p = raw.trim()
-    if (!p || seen.has(p)) continue
-    seen.add(p)
-    out.push(p)
-  }
-  return out
-}
-
 // Resolve { title, where } for all tmux AgentRow entries at once so duplicate
 // titles within the same tmux session get distinguishing info placed FIRST in
 // `where` (preventing narrow sidebars from truncating it away).
@@ -135,7 +181,7 @@ export function resolveTmuxRowLabels(
       : ''
     const rawPaneTitle = (item.paneTitle ?? '').trim()
     const pTitle =
-      rawPaneTitle && rawPaneTitle !== title && !isTmuxHostTitle(rawPaneTitle, item.hostShort)
+      rawPaneTitle && rawPaneTitle !== title && !isDefaultShellTitle(rawPaneTitle, item.hostShort)
         ? rawPaneTitle
         : ''
     const dupKey = `${item.sessionKey}\x00${title}`
@@ -156,8 +202,7 @@ export function resolveTmuxRowLabels(
     const group = groups.get(dupKey)!
 
     if (group.length <= 1) {
-      const parts = dedupeParts([host, tmuxSess, winRef, pTitle, unknownAgent])
-      out.set(item.key, { title, where: parts.join(' · ') })
+      out.set(item.key, { title, where: dedupeRowSubtitle(title, [host, tmuxSess, winRef, pTitle, unknownAgent]) })
       continue
     }
 
@@ -188,15 +233,17 @@ export function resolveTmuxRowLabels(
       }
     }
 
-    const parts = dedupeParts([
-      distinguisher,
-      host,
-      tmuxSess,
-      winIncluded ? '' : winRef,
-      pTitleIncluded ? '' : pTitle,
-      unknownAgent,
-    ])
-    out.set(item.key, { title, where: parts.join(' · ') })
+    out.set(item.key, {
+      title,
+      where: dedupeRowSubtitle(title, [
+        distinguisher,
+        host,
+        tmuxSess,
+        winIncluded ? '' : winRef,
+        pTitleIncluded ? '' : pTitle,
+        unknownAgent,
+      ]),
+    })
   }
 
   return out
@@ -220,11 +267,11 @@ export function tmuxSingleSubtitle(opts: {
   })
     ? (opts.windowName ?? '').trim()
     : ''
-  return dedupeParts([
+  return dedupeRowSubtitle(title, [
     opts.hostName ?? '',
     sess && sess !== title ? sess : '',
     explicitWin && explicitWin !== title && explicitWin !== sess ? explicitWin : '',
-  ]).join(' · ')
+  ])
 }
 
 // Waiting-explanation line helpers -----------------------------------------

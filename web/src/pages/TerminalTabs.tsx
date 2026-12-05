@@ -8,7 +8,8 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { sessionWhich } from '../terminal/sessionName'
 import { renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { HIDDEN_EVERY, markRead, noteSessions, readAt, waitingAgents, waitingTitle } from '../terminal/agents'
+import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
+import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { t } from '../i18n'
 import { local } from '../storage'
 import { navigate } from '../router'
@@ -327,9 +328,7 @@ export function TerminalTabs({ current }: { current: string }) {
     }, POLL_MS)
     return () => clearInterval(timer)
   }, [load])
-  const waiting = sessions ? waitingAgents(sessions) : null // (null: not read yet)
-  useEffect(() => waitingTitle(waiting, sessions), [waiting, sessions]) // (again at each reading: see AgentsChat)
-  useEffect(() => () => waitingTitle(null), [])
+  // (Page title and app icon badge are owned globally by App's WaitingTitleSync.)
   // A session just opened shows its tab with its name. (Not when mounted:
   // the effect above has asked already, and a second ask would be queued.)
   const currentSeen = useRef(false)
@@ -373,7 +372,7 @@ export function TerminalTabs({ current }: { current: string }) {
   const onInfo = useCallback((id: string, i: TabInfo) => {
     setInfos((all) => {
       const old = all[id]
-      return old && old.status === i.status && old.statusText === i.statusText && old.waiting === i.waiting && old.done === i.done && old.working === i.working && old.reopening === i.reopening ? all : { ...all, [id]: i }
+      return old && old.status === i.status && old.statusText === i.statusText && old.waiting === i.waiting && old.done === i.done && old.working === i.working && old.hasAgents === i.hasAgents && old.reopening === i.reopening ? all : { ...all, [id]: i }
     })
   }, [])
 
@@ -561,7 +560,7 @@ export function TerminalTabs({ current }: { current: string }) {
   }, [])
 
   // (The agents' page draws its own tabs, its conversations': from here only the way to the terminals' page.)
-  const bar = agents ? <PageSwitch agentsPage waiting={waitingAgents(tabs)} /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
+  const bar = agents ? <PageSwitch agentsPage /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
   // (The tab shown is drawn in the same frame as the one left goes: not a
   // frame later, once the effect above has mounted it — a frame of neither,
   // the page's own background, flashed between them.)
@@ -632,6 +631,7 @@ export function TerminalTabs({ current }: { current: string }) {
 
 function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string, TabInfo>; onNew: () => void; onMove: (id: string, to: number) => void; onRename: (s: SessionInfo) => void; onClose: (s: SessionInfo) => void; onCloseMany: (keep: SessionInfo, list: SessionInfo[]) => void; onEnd: (s: SessionInfo) => void }) {
   const toast = useToast()
+  const { notifySubagents } = usePrefs()
   // A tab's own menu, at a right click (or the menu key) — as a browser's
   // tabs have one (11-15): open it in a window of its own, copy its link, a
   // new session, rename, move it to either end, close it or the others. Closing
@@ -697,12 +697,9 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
       ro.disconnect()
     }
   }, [order])
-  // Agents waiting in all tabs' sessions: the way to the agents page says so.
-  // (Each agent once: two tabs of one herdr session list its agents twice.)
-  const waitingAll = waitingAgents(p.tabs)
   return (
     <>
-    <PageSwitch waiting={waitingAll} />
+    <PageSwitch />
     <nav className={'term-tabs' + (drag ? ' dragging' : '') + fade} aria-label={t('tabs.label')} ref={ref}>
       {shown.map((s) => {
         const info = p.infos[s.id]
@@ -716,13 +713,15 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
           t('term.connecting')
         )
         const quiet = !info || info.status === 's-open'
-        // Agents: as the tab's page tells (mounted), else as the session list last said.
-        const count = (st: string) => (s.meta?.t === 'herdr' && !s.meta.lost ? s.meta.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
-        const waiting = info ? info.waiting : count('blocked')
-        const done = info ? info.done : count('done')
-        const working = info ? info.working : count('working')
+        // Agents: as the tab's mounted herdr page tells, else via the shared sessionAgents helper (respecting notifySubagents).
+        const ag = info?.hasAgents ? null : sessionAgents(s, { notifySubagents })
+        const waiting = info?.hasAgents ? info.waiting : ag && !ag.lost ? ag.waiting : 0
+        const done = info?.hasAgents ? info.done : ag && !ag.lost ? ag.done : 0
+        const working = info?.hasAgents ? info.working : ag && !ag.lost ? ag.working : 0
+        const hostShort = s.meta?.t === 'tmux' ? s.meta.host_short : undefined
+        const extraTitle = usefulSessionTitle(s.title, { which: which(s), hostName: s.host_name, hostShort })
         const agents = [waiting && t('herdr.waiting', { n: waiting }), working && t('herdr.working', { n: working }), !waiting && done && t('herdr.done', { n: done })].filter(Boolean).join(' · ')
-        const tip = [s.host_name, s.host_name && which(s), s.title, info?.statusText, agents].filter(Boolean).join(' · ')
+        const tip = [s.host_name, s.host_name && which(s), extraTitle, info?.statusText, agents].filter(Boolean).join(' · ')
         const j = movable.indexOf(s.id)
         const dx = j < 0 ? 0 : offset(j)
         return (
@@ -830,14 +829,16 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
 
 // The way between the agents' page and the terminals' where no rail is (700
 // to 760 wide): what the rail does wider. Agents waiting, on its agents' half.
-export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; waiting: number }) {
+export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; waiting?: number }) {
   const wb = useWorkbench()
+  const globalWaiting = useWaitingCount(false)
+  const count = waiting ?? (globalWaiting.n ?? 0)
   if (wb) return null
   return (
     <div className="term-pages" role="group" aria-label={t('tabs.pages')}>
-      <button type="button" className="term-page" aria-current={agentsPage ? 'page' : undefined} onClick={() => !agentsPage && navigate('/agents')} title={t('nav.agents')} aria-label={waiting > 0 ? `${t('nav.agents')}，${t('nav.waitingN', { n: waiting })}` : t('nav.agents')}>
+      <button type="button" className="term-page" aria-current={agentsPage ? 'page' : undefined} onClick={() => !agentsPage && navigate('/agents')} title={t('nav.agents')} aria-label={count > 0 ? `${t('nav.agents')}，${t('nav.waitingN', { n: count })}` : t('nav.agents')}>
         <Bot size={15} aria-hidden="true" />
-        {waiting > 0 && <span className="term-page-badge" aria-hidden="true">{waiting > 99 ? '99+' : waiting}</span>}
+        {count > 0 && <span className="term-page-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span>}
       </button>
       <button type="button" className="term-page" aria-current={agentsPage ? undefined : 'page'} onClick={() => agentsPage && navigate('/t')} title={t('nav.terminals')} aria-label={t('nav.terminals')}>
         <SquareTerminal size={15} aria-hidden="true" />

@@ -10,7 +10,7 @@ import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { asHeld, buildAgentGroups, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
@@ -6302,35 +6302,14 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         // and the rest wait behind a tap. The one being read stays shown
         // wherever in the group it is, so going to it never hides it, and
         // the group can still be shut around it.
-        const long = !g.tree && g.labelKey !== undefined && FOLDED.includes(g.labelKey) && all.length > foldAt && !query.trim()
-        const shut = long && !open.includes(g.id)
-        let of: ConvoListRow[]
-        if (isCollapsed) {
-          // Never hide live-blocked rows even when a collapsible group (e.g. Pinned) is folded.
-          of = all.filter(isLiveBlocked)
-        } else if (shut) {
-          const kept = new Set<string>()
-          let topCount = 0
-          for (const r of all) {
-            if (r.nestDepth !== 1) {
-              if (topCount < foldAt) {
-                kept.add(r.key)
-                topCount++
-              }
-            } else if (r.nestedParentKey && kept.has(r.nestedParentKey)) {
-              kept.add(r.key)
-            }
-            if (r.current || isLiveBlocked(r)) {
-              kept.add(r.key)
-              if (r.nestedParentKey) kept.add(r.nestedParentKey)
-            }
-          }
-          of = all.filter((r) => kept.has(r.key))
-        } else {
-          of = all
-        }
-        const rest = all.length - of.length
-        const folds = !isCollapsed && shut && rest > 0
+        const sliced = sliceFoldedGroup(all, {
+          tree: g.tree,
+          labelKey: g.labelKey,
+          collapsed: isCollapsed,
+          opened: open.includes(g.id),
+          searching: !!query.trim(),
+        })
+        const { visible: of, long, shut, restTopCount: rest, folds } = sliced
         const collapsedDot = isCollapsed
           ? g.blockedCount
             ? 'blocked'
@@ -6648,7 +6627,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 </span>
                 {!oneLine && (
                   <span className="convo-list-meta">
-                    <span className="convo-list-where">{isChild ? childSub : r.where || '\u00a0'}</span>
+                    <span className="convo-list-where">{whereText || '\u00a0'}</span>
                     {whenEl}
                   </span>
                 )}
@@ -6836,10 +6815,21 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             }
             const allKids = childMap.get(r.key) ?? kidsInList
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
-            const subCounts = parentChildCounts(r, kidsInList)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
-            const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
+            const expandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
+            const subCounts = parentChildCounts(
+              r,
+              kidsInList,
+              query.trim()
+                ? {
+                    tasks: matchQuery(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)
+                      ? r.tasks
+                      : expandedVisibleTasks,
+                  }
+                : undefined,
+            )
+            const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks
             const rawVisibleKids = isParentCollapsed
               ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
               : kidsInList
@@ -6851,7 +6841,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
                 ? 'blocked'
-                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasRunningBgWork(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
+                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasRunningBgWork(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false)
                   ? 'working'
                   : ''
               : ''
@@ -6892,7 +6882,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
                 <span className="convo-list-gname">{label}</span>
-                <span className="convo-list-gcount">{all.length}</span>
+                <span className="convo-list-gcount">{g.headerCount}</span>
                 <span className="convo-list-gend">
                   {collapsedDot && <span className={'convo-list-gdot is-' + collapsedDot} aria-hidden="true" />}
                   {isCollapsed ? <ChevronRight size={14} className="convo-list-chev" aria-hidden="true" /> : <ChevronDown size={14} className="convo-list-chev" aria-hidden="true" />}
@@ -6908,7 +6898,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 onClick={() => toggleFolded(g.id)}
               >
                 <span className="convo-list-slabel">{label}</span>
-                <span className="convo-list-gcount">{all.length}</span>
+                <span className="convo-list-gcount">{g.headerCount}</span>
                 <span className="convo-list-gend">
                   {collapsedDot && <span className={'convo-list-gdot is-' + collapsedDot} aria-hidden="true" />}
                   {isCollapsed ? <ChevronRight size={13} className="convo-list-chev" aria-hidden="true" /> : <ChevronDown size={13} className="convo-list-chev" aria-hidden="true" />}
@@ -6917,7 +6907,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             ) : (
               <div className="convo-list-head" data-flip={'g:' + g.id} data-flip-fade="">
                 {label}
-                <span>{all.length}</span>
+                <span>{g.headerCount}</span>
               </div>
             )}
             {g.tree ? (of.length > 0 && <div className="convo-list-tree">{renderEntries(of)}</div>) : renderEntries(of)}
@@ -7023,8 +7013,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []
-        const tipBg = summarizeBgTasks(tipRow.tasks, { rawCmds: tipRow.tasks ? undefined : tipRow.cmds, lost: tipRow.lost, bgOverflow: tipRow.bgOverflow })
-        const tipLiveCmdCount = tipBg.live.filter((x) => x.kind === 'cmd').length + tipBg.overflowCount
+        const tipBg = summarizeBgTasks(tipRow.tasks, { lost: tipRow.lost })
+        const tipLiveCmdCount = tipBg.live.filter((x) => x.kind === 'cmd').length
         // (More of it, doc UI item 9, 11-24: what it is at — the step under way, or how its answer begins —, the
         // model that answered, why its turn failed. What waits on the person is said above already.)
         const tipGlance = tipRow.status !== 'blocked' ? (tipRow.glance?.() ?? '') : ''

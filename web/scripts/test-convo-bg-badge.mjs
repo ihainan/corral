@@ -180,8 +180,8 @@ for (const state of ['working', 'blocked', 'idle']) {
 }
 
 // 4. Truncated host-scan overflow (maxCmdsShown=8, bg_cmds=9, bg_cmd_list=8, bg_cmd_tasks=all 9):
-//    Uses max(liveCmdCount, bg_cmds) + liveAgentCount (no cross-source ID addition) so
-//    idle, working, and blocked states agree between list row and conversation header.
+//    Counts only visible live items in `tasks` (overflowCount=0, never phantom host overflow)
+//    so parent capsules and the conversation header "后台 N" always equal the visible items.
 {
   const hostList8 = Array.from({ length: 8 }, (_, i) => ({
     task: `codex-${1000 + i}`,
@@ -194,25 +194,25 @@ for (const state of ['working', 'blocked', 'idle']) {
   const rawCmds9 = { n: 9, list: hostList8, tasks: all9Ids }
   const herdrTasks8 = rowTasks([], rawCmds9)
 
-  // (a) 9 host-only commands: idle / working / blocked all show count=9, 8 live + 1 overflow ("还有 1 条").
+  // (a) 9 host-only commands (only 8 in list): idle / working / blocked all show count=8 (matching the 8 visible items), overflow=0.
   for (const state of ['idle', 'working', 'blocked']) {
     const listBg = resolveAgentBgTasks({ herdrTasks: herdrTasks8, rawCmds: rawCmds9, lost: false })
     const convoBg = resolveAgentBgTasks({ herdrTasks: herdrTasks8, rawCmds: rawCmds9, lost: false })
     const summarized = summarizeBgTasks(listBg.tasks, { rawCmds: rawCmds9, lost: false })
 
-    assert.equal(convoBg.count, 9, `${state}: conversation badge count must be 9`)
+    assert.equal(convoBg.count, 8, `${state}: conversation badge count must match the 8 visible live items`)
     assert.equal(convoBg.live.length, 8, `${state}: visible live list must have 8 items`)
-    assert.equal(convoBg.overflowCount, 1, `${state}: overflowCount must be 1 ("还有 1 条")`)
+    assert.equal(convoBg.overflowCount, 0, `${state}: overflowCount must be 0`)
 
-    assert.equal(listBg.count, 9, `${state}: list bg count must be 9`)
-    assert.equal(summarized.count, 9, `${state}: summarizeBgTasks must also report count 9`)
-    assert.equal(summarized.overflowCount, 1, `${state}: summarizeBgTasks must report overflowCount 1`)
+    assert.equal(listBg.count, 8, `${state}: list bg count must be 8`)
+    assert.equal(summarized.count, 8, `${state}: summarizeBgTasks must also report count 8`)
+    assert.equal(summarized.overflowCount, 0, `${state}: summarizeBgTasks must report overflowCount 0`)
 
-    // Sidebar/mobile list parent chip count via shared parentChildCounts (summarizeBgTasks + bgOverflow) === 9
+    // Sidebar/mobile list parent chip count via shared parentChildCounts === 8 (excludes phantom overflow)
     assert.equal(
-      parentChildCounts({ tasks: listBg.tasks, bgOverflow: listBg.overflowCount }, []).count,
-      9,
-      `${state}: list parent chip count must equal 9`,
+      parentChildCounts({ tasks: listBg.tasks, bgOverflow: 1 }, []).count,
+      8,
+      `${state}: list parent chip count must equal visible live items (8)`,
     )
 
     // liveRowCmds preserves turnOver/blocked gating.
@@ -229,7 +229,7 @@ for (const state of ['working', 'blocked', 'idle']) {
     }
   }
 
-  // (b) 9 host commands + 8 log commands with DIFFERENT IDs -> count must stay 9 (8 live + 1 overflow).
+  // (b) 9 host commands + 8 log commands with DIFFERENT IDs -> count equals the 8 visible live items, overflow 0.
   const log8DiffIds = Array.from({ length: 8 }, (_, i) => ({
     id: `call_log_${i + 1}`,
     kind: 'cmd',
@@ -245,11 +245,11 @@ for (const state of ['working', 'blocked', 'idle']) {
       lost: false,
     })
     assert.equal(res.live.length, 8, `${state}: 8 log cmds merge cleanly with 8 host cmds`)
-    assert.equal(res.overflowCount, 1, `${state}: 1 overflow command remaining`)
-    assert.equal(res.count, 9, `${state}: 9 host + 8 log (different IDs) must equal 9`)
+    assert.equal(res.overflowCount, 0, `${state}: no phantom overflow`)
+    assert.equal(res.count, 8, `${state}: count matches 8 visible live items`)
   }
 
-  // (c) 9 host commands + 9 log commands with DIFFERENT IDs (convobg-b regression) -> count is 9 (NOT 10), overflow 0.
+  // (c) 9 host commands + 9 log commands with DIFFERENT IDs -> all 9 visible via log, count is 9 (NOT 10), overflow 0.
   const log9DiffIds = [
     ...log8DiffIds,
     {
@@ -270,7 +270,7 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.equal(res9Diff.overflowCount, 0, 'no false overflow when all 9 cmds are already visible')
   assert.equal(res9Diff.count, 9, '9 host + 9 log (different IDs) must NOT double-count to 10')
 
-  // (d) 9 host commands + 1 native background agent -> count is 10 (9 cmds + 1 agent), 9 visible + 1 overflow.
+  // (d) 8 visible host commands + 1 native background agent -> count is 9 (8 cmds + 1 agent), overflow 0.
   for (const state of ['idle', 'working', 'blocked']) {
     const withNativeAgent = resolveAgentBgTasks({
       herdrTasks: rowTasks([{ id: 'native-a', what: 'Subagent', since: 1700000900000 }], rawCmds9),
@@ -278,12 +278,12 @@ for (const state of ['working', 'blocked', 'idle']) {
       lost: false,
     })
     assert.equal(withNativeAgent.live.length, 9, `${state}: 8 host cmds + 1 native agent live`)
-    assert.equal(withNativeAgent.overflowCount, 1, `${state}: 1 truncated cmd still counted`)
-    assert.equal(withNativeAgent.count, 10, `${state}: 9 host cmds + 1 native agent = 10`)
+    assert.equal(withNativeAgent.overflowCount, 0, `${state}: overflow excluded`)
+    assert.equal(withNativeAgent.count, 9, `${state}: 8 visible host cmds + 1 native agent = 9`)
   }
 
   // (e) All 9 commands ended per log while stale host snapshot still reports bg_cmds=9 ->
-  //     count is 9 (known intentional trade-off: stale host total self-corrects on next host scan).
+  //     count immediately drops to 0 (no phantom "后台 9" when 0 items are live).
   const all9Ended = Array.from({ length: 9 }, (_, i) => ({
     id: `call_log_${i + 1}`,
     what: `Host bg cmd ${i + 1}`,
@@ -301,16 +301,16 @@ for (const state of ['working', 'blocked', 'idle']) {
   })
   assert.equal(staleHostAfterAllEnded.live.length, 0, 'all 8 visible host cmds superseded by ended log records')
   assert.equal(staleHostAfterAllEnded.ended.length, 9, 'all 9 ended cmds preserved')
-  assert.equal(staleHostAfterAllEnded.count, 9, 'known stale-host lag: reflects bg_cmds=9 until next host scan')
-  assert.equal(staleHostAfterAllEnded.overflowCount, 9, 'overflow = max(0, 9 - 0) until next host scan')
+  assert.equal(staleHostAfterAllEnded.count, 0, 'stale host bg_cmds=9 must not produce phantom count when 0 live')
+  assert.equal(staleHostAfterAllEnded.overflowCount, 0, 'overflow is 0 when 0 live')
 
-  // (f) Legacy fallback without rawCmds.tasks still computes count=9, overflow=1.
+  // (f) Legacy fallback without rawCmds.tasks still counts only the 8 visible items.
   const legacyNoTasks = resolveAgentBgTasks({
     herdrTasks: herdrTasks8,
     rawCmds: { n: 9, list: hostList8 },
   })
-  assert.equal(legacyNoTasks.overflowCount, 1)
-  assert.equal(legacyNoTasks.count, 9)
+  assert.equal(legacyNoTasks.overflowCount, 0)
+  assert.equal(legacyNoTasks.count, 8)
 }
 
 // 5. Phone bgSheet state resets when the background task list becomes empty so a
@@ -356,7 +356,7 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.ok(convoTsx.includes('const bgOverflowCount = bgSummary.overflowCount'), 'overflow count must come from bgSummary, not turnOver-gated hostCmds')
   assert.ok(convoTsx.includes('shouldKeepBgSheetOpen('), 'Conversation.tsx must guard bgSheet via shouldKeepBgSheetOpen')
   assert.ok(convoTsx.includes('if (bgSheet && !bgSheetOpen) setBgSheet(false)'), 'Conversation.tsx must clear bgSheet when list empties')
-  assert.ok(convoTsx.includes('const subCounts = parentChildCounts(r, kidsInList)'), 'AgentList row count must use shared parentChildCounts (including bgOverflow)')
+  assert.ok(convoTsx.includes('const subCounts = parentChildCounts('), 'AgentList row count must use shared parentChildCounts')
   assert.ok(agentsChatTsx.includes('rawCmds: rawCmdsOf('), 'AgentsChat must pass status-independent rawCmdsOf to resolveAgentBgTasks')
   assert.ok(convoTsx.includes('bgSummary.live.length === 1 && bgSummary.ended.length === 0'), 'single-item direct-open preserved')
   assert.ok(cardTsx.includes('export function BgTasksList'), 'shared BgTasksList exported from sessionCard.tsx')

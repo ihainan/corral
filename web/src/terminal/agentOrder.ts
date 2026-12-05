@@ -224,6 +224,8 @@ export interface AgentGroup {
   sub?: string
   kind: 'pinned' | 'todo' | 'working' | 'idle' | 'other' | 'project' | 'session'
   rows: ConvoListRow[]
+  /** Count shown in the group header: own-status members for todo/working, top-level rows for other groups. */
+  headerCount: number
   collapsible?: boolean
   tree?: boolean
   blockedCount?: number
@@ -266,7 +268,73 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
 // server — counts as at work, as the person asked (11-04): even a server
 // that runs on keeps it there, and not "done, not looked at".)
 const working = (r: ConvoListRow) => !isLiveBlocked(r) && (groupStatus(r) === 'working' || !!r.cmds || hasBgCli(r))
+export const isWorkingRow = working
+export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
+  isLiveBlocked(r) || ((isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveKeys))) && !working(r))
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || ((isStaleBlocked(r) || isDone(r)) && !working(r))
+
+// Group header count: for status buckets where a parent tree may pull idle/other
+// members into the group ("todo", "working"), count only rows whose own status
+// belongs to that bucket; for other groups ("pinned", "idle", "other", "project",
+// "session"), count visible top-level rows (nestDepth !== 1) so folded children
+// never inflate the header or disagree with foldAt / "N more".
+export function groupHeaderCount(
+  group: Pick<AgentGroup, 'kind' | 'rows'>,
+  liveKeys: { has(key: string): boolean },
+): number {
+  if (group.kind === 'todo') return group.rows.filter((r) => isTodoRow(r, liveKeys)).length
+  if (group.kind === 'working') return group.rows.filter(isWorkingRow).length
+  return group.rows.filter((r) => r.nestDepth !== 1).length
+}
+
+// Slice a long collapsible status group (e.g. Idle / Other / Earlier) to at most
+// `limit` top-level rows while keeping current/live-blocked rows visible. Both
+// `long` and `restTopCount` ("N more") count top-level rows only so expanding
+// reveals exactly `restTopCount` new top-level rows.
+export function sliceFoldedGroup(
+  all: ConvoListRow[],
+  opts: {
+    tree?: boolean
+    labelKey?: I18nKey
+    collapsed: boolean
+    opened: boolean
+    searching: boolean
+    limit?: number
+  },
+): { visible: ConvoListRow[]; long: boolean; shut: boolean; restTopCount: number; folds: boolean } {
+  const limit = opts.limit ?? foldAt
+  const topAll = all.filter((r) => r.nestDepth !== 1).length
+  const long = !opts.tree && opts.labelKey !== undefined && FOLDED.includes(opts.labelKey) && topAll > limit && !opts.searching
+  const shut = long && !opts.opened
+  let visible: ConvoListRow[]
+  if (opts.collapsed) {
+    visible = all.filter(isLiveBlocked)
+  } else if (shut) {
+    const kept = new Set<string>()
+    let topCount = 0
+    for (const r of all) {
+      if (r.nestDepth !== 1) {
+        if (topCount < limit) {
+          kept.add(r.key)
+          topCount++
+        }
+      } else if (r.nestedParentKey && kept.has(r.nestedParentKey)) {
+        kept.add(r.key)
+      }
+      if (r.current || isLiveBlocked(r)) {
+        kept.add(r.key)
+        if (r.nestedParentKey) kept.add(r.nestedParentKey)
+      }
+    }
+    visible = all.filter((r) => kept.has(r.key))
+  } else {
+    visible = all
+  }
+  const topVisible = visible.filter((r) => r.nestDepth !== 1).length
+  const restTopCount = Math.max(0, topAll - topVisible)
+  const folds = !opts.collapsed && shut && restTopCount > 0
+  return { visible, long, shut, restTopCount, folds }
+}
 // (Those pinned first, whatever their status; in no other group.)
 export const pinned = (r: ConvoListRow) => r.pinned !== undefined
 export const GROUPS: { name: I18nKey; of: (r: ConvoListRow) => boolean }[] = [
@@ -973,6 +1041,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       labelKey: 'convo.group.pinned',
       kind: 'pinned',
       rows: pProjected,
+      headerCount: groupHeaderCount({ kind: 'pinned', rows: pProjected }, liveParentKeys),
       collapsible: true,
       ...groupCounts(pProjected, liveParentKeys),
     })
@@ -989,17 +1058,17 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       const doneRows = sortRows(nonBlocked.filter(doneForYou), sort).map((r) => stripNestMeta(r, allByKey, false))
       const todoRows = [...blockedRows, ...doneRows]
       if (todoRows.length) {
-        out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows, liveParentKeys) })
+        out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, headerCount: groupHeaderCount({ kind: 'todo', rows: todoRows }, liveParentKeys), collapsible: false, ...groupCounts(todoRows, liveParentKeys) })
       }
       const workRows = sortRows(nonBlocked.filter(working), sort).map((r) => stripNestMeta(r, allByKey, false))
       if (workRows.length) {
-        out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workRows, collapsible: true, ...groupCounts(workRows, liveParentKeys) })
+        out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workRows, headerCount: groupHeaderCount({ kind: 'working', rows: workRows }, liveParentKeys), collapsible: true, ...groupCounts(workRows, liveParentKeys) })
       }
       const recentRows = sortRows(nonBlocked.filter((r) => !doneForYou(r) && !working(r)), sort).map((r) => stripNestMeta(r, allByKey, false))
       const idle = recentRows.filter(isIdleMember)
       const other = recentRows.filter((p) => !isIdleMember(p))
-      if (idle.length) out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idle, collapsible: true, ...groupCounts(idle, liveParentKeys) })
-      if (other.length) out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: other, collapsible: true, ...groupCounts(other, liveParentKeys) })
+      if (idle.length) out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idle, headerCount: groupHeaderCount({ kind: 'idle', rows: idle }, liveParentKeys), collapsible: true, ...groupCounts(idle, liveParentKeys) })
+      if (other.length) out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: other, headerCount: groupHeaderCount({ kind: 'other', rows: other }, liveParentKeys), collapsible: true, ...groupCounts(other, liveParentKeys) })
       return out
     }
 
@@ -1030,16 +1099,16 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
     const todoRows = [...blockedTrees, ...doneTrees]
     if (todoRows.length) {
-      out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows, liveParentKeys) })
+      out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, headerCount: groupHeaderCount({ kind: 'todo', rows: todoRows }, liveParentKeys), collapsible: false, ...groupCounts(todoRows, liveParentKeys) })
     }
     if (workTrees.length) {
-      out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workTrees, collapsible: true, ...groupCounts(workTrees, liveParentKeys) })
+      out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workTrees, headerCount: groupHeaderCount({ kind: 'working', rows: workTrees }, liveParentKeys), collapsible: true, ...groupCounts(workTrees, liveParentKeys) })
     }
     if (idleTrees.length) {
-      out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idleTrees, collapsible: true, ...groupCounts(idleTrees, liveParentKeys) })
+      out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idleTrees, headerCount: groupHeaderCount({ kind: 'idle', rows: idleTrees }, liveParentKeys), collapsible: true, ...groupCounts(idleTrees, liveParentKeys) })
     }
     if (otherTrees.length) {
-      out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: otherTrees, collapsible: true, ...groupCounts(otherTrees, liveParentKeys) })
+      out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: otherTrees, headerCount: groupHeaderCount({ kind: 'other', rows: otherTrees }, liveParentKeys), collapsible: true, ...groupCounts(otherTrees, liveParentKeys) })
     }
     return out
   }
@@ -1085,6 +1154,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       labelKey: 'convo.group.todo',
       kind: 'todo',
       rows: blockedRows,
+      headerCount: groupHeaderCount({ kind: 'todo', rows: blockedRows }, liveParentKeys),
       collapsible: false,
       ...groupCounts(blockedRows, liveParentKeys),
     })
@@ -1122,6 +1192,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       const rank = smartRank(r)
       if (rank < bestRank) bestRank = rank
     }
+    const kind = (b.isFallback ? 'other' : isProject ? 'project' : 'session') as AgentGroup['kind']
     const counts = groupCounts(sorted, liveParentKeys)
     return {
       k,
@@ -1133,8 +1204,9 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         label: b.label,
         labelKey: b.labelKey,
         sub: b.sub,
-        kind: (b.isFallback ? 'other' : isProject ? 'project' : 'session') as AgentGroup['kind'],
+        kind,
         rows: sorted,
+        headerCount: groupHeaderCount({ kind, rows: sorted }, liveParentKeys),
         collapsible: true,
         tree: !b.isFallback,
         ...counts,

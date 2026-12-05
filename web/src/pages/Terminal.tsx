@@ -47,7 +47,8 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { paneName, sessionAgents, waitingAgents } from '../terminal/agents'
+import { countSummaryAgents, noteSessions, paneName, sessionAgents, waitingAgents } from '../terminal/agents'
+import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
 import { knownSession } from '../terminal/agents'
@@ -233,6 +234,7 @@ export interface TabInfo {
   waiting: number // herdr agents waiting for an answer
   done: number // herdr agents that finished and were not looked at since (herdr's "done")
   working: number // herdr agents at work
+  hasAgents?: boolean // true when this tab owns a live herdr summary (tmux tabs fall back to sessionAgents)
   reopening?: boolean // being opened again by itself (see autoAgain): kept mounted meanwhile
 }
 
@@ -2538,9 +2540,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const tabRec = status === 'open' && !ended && !!info?.recording
   const paused = !ended && (status === 'reconnecting' || status === 'offline')
   const herdrStale = paused || !herdrFresh
-  // Agents waiting for an answer, while what herdr reported is current.
+  // Agents waiting for an answer, while what herdr reported is current (obeys notifySubagents).
+  const skipSub = prefs.notifySubagents === 'off'
   const waiting = herdr && !herdrStale && !ended && !watch
-    ? herdr.workspaces.flatMap((w) => w.agents.filter((a) => a.status === 'blocked').map((a) => ({ a, ws: w.label })))
+    ? herdr.workspaces.flatMap((w) =>
+        w.agents
+          .filter((a) => a.status === 'blocked' && !(skipSub && a.parent_pane && a.parent_pane !== a.pane_id))
+          .map((a) => ({ a, ws: w.label })),
+      )
     : []
   const waitingShown = useRef(waiting) // the list the waiting menu opened with
   // Two fingers moved together (touch screens): sideways the next or previous
@@ -2570,12 +2577,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => toast(t('term.sessionsFailed'), true))
   }
   const [waitingOpen, setWaitingOpen] = useState(false) // (it stays while open, even with none left)
-  const countOf = (st: string) => (herdr && !herdrStale && !ended && !watch ? herdr.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
-  const doneCount = countOf('done')
-  const workingCount = countOf('working')
+  const hasLiveHerdr = !!herdr
+  const herdrCounts =
+    herdr && !herdrStale && !ended && !watch
+      ? countSummaryAgents(herdr, { notifySubagents: prefs.notifySubagents })
+      : { waiting: 0, working: 0, done: 0, lost: false }
   useEffect(() => {
-    onInfo?.(id, { status: statusClass, statusText, waiting: waiting.length, done: doneCount, working: workingCount, reopening: probing || autoIn !== null || autoWaiting || connecting })
-  }, [onInfo, id, statusClass, statusText, waiting.length, doneCount, workingCount, probing, autoIn, autoWaiting, connecting])
+    onInfo?.(id, {
+      status: statusClass,
+      statusText,
+      waiting: herdrCounts.waiting,
+      done: herdrCounts.done,
+      working: herdrCounts.working,
+      hasAgents: hasLiveHerdr,
+      reopening: probing || autoIn !== null || autoWaiting || connecting,
+    })
+  }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting])
 
   const endText = status === 'revoked' ? t('watch.revoked') : status === 'gone' ? (watch ? t('watch.gone') : t('term.ended.gone')) :
     end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : adminEnded ? t('term.ended.admin') : t('term.ended.closed')) :
@@ -2585,7 +2602,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setSessionsFailed(false)
     setSessions(null)
     api<SessionInfo[]>('GET', '/api/sessions')
-      .then((l) => setSessions(l.filter((x) => x.state === 'running').sort((a, b) => a.created_at - b.created_at)))
+      .then((l) => {
+        noteSessions(l)
+        setSessions(l.filter((x) => x.state === 'running').sort((a, b) => a.created_at - b.created_at))
+      })
       .catch(() => setSessionsFailed(true))
   }
   // A phone's way between sessions (no tab bar there): each with what its
@@ -2602,12 +2622,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const waitingAll = sessions ? waitingAgents(list) : 0
     return [
       sessionsFailed ? { label: t('common.retry'), icon: <RotateCw size={16} />, keepOpen: true, onSelect: loadSessions } : null,
-      ...list.map((x) => ({
-        label: `${x.host_name} · ${sessionWhich(x, list)}${x.title ? ' · ' + x.title : ''}`,
-        icon: x.id === id ? <Check size={16} /> : <span className="menu-icon-space" />,
-        hint: agentsLine(x),
-        onSelect: () => x.id !== id && navigate('/t/' + x.id),
-      })),
+      ...list.map((x) => {
+        const w = sessionWhich(x, list)
+        const hostShort = x.meta?.t === 'tmux' ? x.meta.host_short : undefined
+        const extra = usefulSessionTitle(x.title, { which: w, hostName: x.host_name, hostShort })
+        return {
+          label: `${x.host_name} · ${w}${extra ? ' · ' + extra : ''}`,
+          icon: x.id === id ? <Check size={16} /> : <span className="menu-icon-space" />,
+          hint: agentsLine(x),
+          onSelect: () => x.id !== id && navigate('/t/' + x.id),
+        }
+      }),
       { label: t('nav.agents'), icon: <Bot size={16} />, separator: list.length > 0 || sessionsFailed, hint: waitingAll ? t('nav.waitingN', { n: waitingAll }) : undefined, onSelect: () => navigate('/agents') },
       // (Opening another: this one's reconnecting, by itself or asked, stops —
       // its success would take the page from the new one — review b006ffd.)

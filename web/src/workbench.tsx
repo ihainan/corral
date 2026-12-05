@@ -7,6 +7,7 @@ import { navigate, usePath } from './router'
 import { AppLink } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { countedAgents, rowTitle, useWaitingCount } from './terminal/agents'
+import { dedupeRowSubtitle } from './terminal/tmuxRow'
 import { AgentIcon } from './terminal/agentIcons'
 import { MenuLayer, useToast, type MenuItem } from './components/ui'
 import { Avatar } from './components/Avatar'
@@ -276,12 +277,16 @@ export function StatusBar({ children }: { children?: ReactNode }) {
   const close = useCallback(() => setList(null), [])
   const items = (): MenuItem[] => {
     const { waiting, working } = countedAgents()
-    const item = (r: (typeof waiting)[number], i: number, first: boolean): MenuItem => ({
-      label: rowTitle(r) + (r.s.host_name ? ' · ' + r.s.host_name : ''),
-      icon: <AgentIcon program={r.a.agent} size={16} bare />,
-      separator: first && i === 0,
-      onSelect: () => navigate('/agents?' + new URLSearchParams({ s: r.s.id, pane: r.a.pane_id })),
-    })
+    const item = (r: (typeof waiting)[number], i: number, first: boolean): MenuItem => {
+      const title = rowTitle(r)
+      const host = dedupeRowSubtitle(title, [r.s.host_name])
+      return {
+        label: host ? `${title} · ${host}` : title,
+        icon: <AgentIcon program={r.a.agent} size={16} bare />,
+        separator: first && i === 0,
+        onSelect: () => navigate('/agents?' + new URLSearchParams({ s: r.s.id, pane: r.a.pane_id })),
+      }
+    }
     return [...waiting.map((r, i) => item(r, i, false)), ...working.map((r, i) => item(r, i, waiting.length > 0))]
   }
   return (

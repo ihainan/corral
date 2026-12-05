@@ -5,7 +5,7 @@ import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, wa
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
 import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
-import { isTmuxHostTitle, tmuxCwdName } from './tmuxRow'
+import { isDefaultShellTitle, tmuxCwdName } from './tmuxRow'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -96,7 +96,7 @@ export const paneName = (a: HerdrAgent, hostShort?: string) => {
   if (a.thread_title) return a.thread_title
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)
   let t = a.bare_title ? '' : paneTitle(a.title)
-  if (isTmuxHostTitle(t, hostShort)) return ''
+  if (isDefaultShellTitle(t, hostShort)) return ''
   if (isDevin(a.agent)) {
     t = t.replace(/^devin:\s*/i, '')
     if (t === a.cwd.split('/').filter(Boolean).pop()) t = ''
@@ -108,8 +108,7 @@ function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
   return !!m && (m.t === 'herdr' || m.t === 'tmux')
 }
 
-export function listAgents(sessions: SessionInfo[]): { rows: AgentRow[]; others: SessionInfo[] } {
-  const now = Date.now()
+export function listAgents(sessions: SessionInfo[], now = Date.now()): { rows: AgentRow[]; others: SessionInfo[] } {
   const byKey = new Map<string, AgentRow>()
   const others: SessionInfo[] = []
   for (const s of sessions) {
@@ -283,28 +282,75 @@ export function renamedHerdr(s: SessionInfo, ws?: { id: string; label: string },
   }
 }
 
+export type SubagentNotifyMode = 'needs' | 'all' | 'off'
+
+export interface CountAgentsOpts {
+  notifySubagents?: SubagentNotifyMode
+  now?: number
+}
+
+// Single classification rule for whether an agent counts as waiting (needs user),
+// working (actively running or left background subagents/commands running), or
+// finished-unseen ("done"), respecting notifySubagents across all badges, status
+// bars, tabs, and host session summaries.
+export function classifyAgentState(
+  a: HerdrAgent,
+  opts: { key: string; lost?: boolean; notifySubagents: SubagentNotifyMode; now: number },
+): { waiting: boolean; working: boolean; done: boolean } {
+  if (opts.lost) return { waiting: false, working: false, done: false }
+  const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
+  const eff = withBg(opts.key, a, known, opts.now)
+  const isSub = !!a.parent_pane && a.parent_pane !== a.pane_id
+  if (eff.status === 'blocked') {
+    return { waiting: !(opts.notifySubagents === 'off' && isSub), working: false, done: false }
+  }
+  const isWorking =
+    eff.status === 'working' ||
+    ((known === 'done' || known === 'idle') && (a.bg_cmds ?? 0) > 0) ||
+    !!a.bg_agent_list?.some((x) => !!x.agent)
+  if (isWorking) {
+    return { waiting: false, working: true, done: false }
+  }
+  if (eff.status === 'done') {
+    return { waiting: false, working: false, done: !isSub || opts.notifySubagents === 'all' }
+  }
+  return { waiting: false, working: false, done: false }
+}
+
+// Single source of truth for global waiting / working agent rows and counts:
+// deduplicates across tabs via listAgents, ignores lost summaries, obeys
+// notifySubagents, and treats done/idle agents with running background work as
+// working (matching agentOrder.ts).
+export function selectCountedAgents(
+  list: SessionInfo[],
+  opts?: CountAgentsOpts,
+): { waiting: AgentRow[]; working: AgentRow[] } {
+  const subMode = opts?.notifySubagents ?? getPrefs().notifySubagents
+  const now = opts?.now ?? Date.now()
+  const rows = listAgents(list, now).rows
+  const waiting: AgentRow[] = []
+  const working: AgentRow[] = []
+  for (const r of rows) {
+    if (r.lost) continue
+    const c = classifyAgentState(r.a, { key: r.key, lost: r.lost, notifySubagents: subMode, now })
+    if (c.waiting) waiting.push(r)
+    else if (c.working) working.push(r)
+  }
+  return { waiting, working }
+}
+
 // The agents waiting for an answer in these sessions, each counted once
 // (several tabs may show one herdr session), as herdr's summaries say; a
 // summary herdr lost since counts for nothing (it was so then, not now).
-export function waitingAgents(list: SessionInfo[]): number {
-  const skipSub = getPrefs().notifySubagents === 'off'
-  const seen = new Set<string>()
-  for (const s of list) {
-    if (!isMuxSummary(s.meta) || s.meta.lost) continue
-    for (const w of s.meta.workspaces)
-      for (const a of w.agents) {
-        if (a.status === 'blocked' && !(skipSub && a.parent_pane)) seen.add(agentKey(s, a.pane_id))
-      }
-  }
-  return seen.size
+export function waitingAgents(list: SessionInfo[], opts?: CountAgentsOpts): number {
+  return selectCountedAgents(list, opts).waiting.length
 }
 
 // Those the status bar counts, as rows, for its list: waiting on the person
-// first, then at work (11-23: its "3 working" beside the list's "Working 1" —
-// pinned ones are not in that group — said nothing of which).
-export function countedAgents(): { waiting: AgentRow[]; working: AgentRow[] } {
-  const rows = lastList ? listAgents(lastList).rows.filter((r) => !r.lost) : []
-  return { waiting: rows.filter((r) => r.status === 'blocked'), working: rows.filter((r) => r.status === 'working') }
+// first, then at work — derived from the exact same selectCountedAgents helper
+// as the status bar numbers and navigation badges.
+export function countedAgents(opts?: CountAgentsOpts): { waiting: AgentRow[]; working: AgentRow[] } {
+  return lastList ? selectCountedAgents(lastList, opts) : { waiting: [], working: [] }
 }
 
 // What an agent is called where it is listed alone (the palette, the status
@@ -319,46 +365,63 @@ export const rowTitle = (r: AgentRow) => {
 }
 
 // Agents at work across the sessions, each once (the status bar's count).
-export function workingAgents(list: SessionInfo[]): number {
-  const seen = new Set<string>()
-  const now = Date.now()
-  for (const s of list) {
-    if (!isMuxSummary(s.meta) || s.meta.lost) continue
-    for (const w of s.meta.workspaces)
-      for (const a of w.agents) {
-        // (As the list has it: one done or idle whose background work still runs works.)
-        const key = agentKey(s, a.pane_id)
-        const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
-        if (withBg(key, a, known, now).status === 'working') seen.add(key)
-      }
+export function workingAgents(list: SessionInfo[], opts?: CountAgentsOpts): number {
+  return selectCountedAgents(list, opts).working.length
+}
+
+// Counts waiting / working / done agents inside a single herdr or tmux summary
+// using the exact same classifyAgentState rules as global badges and status bar.
+export function countSummaryAgents(
+  meta: HerdrSummary | TmuxSummary,
+  opts?: CountAgentsOpts & { session?: SessionInfo },
+): { waiting: number; working: number; done: number; lost: boolean } {
+  if (meta.lost) return { waiting: 0, working: 0, done: 0, lost: true }
+  const subMode = opts?.notifySubagents ?? getPrefs().notifySubagents
+  const now = opts?.now ?? Date.now()
+  let waiting = 0
+  let working = 0
+  let done = 0
+  for (const w of meta.workspaces) {
+    for (const a of w.agents) {
+      const key = opts?.session ? agentKey(opts.session, a.pane_id) : a.pane_id
+      const c = classifyAgentState(a, { key, lost: false, notifySubagents: subMode, now })
+      if (c.waiting) waiting++
+      else if (c.working) working++
+      else if (c.done) done++
+    }
   }
-  return seen.size
+  return { waiting, working, done, lost: false }
 }
 
 // One session's agents, as its summary says: how many wait, work, are done
 // and not looked at. lost: the summary is old (herdr lost since), or there is
 // none yet — none of it is to be told as now. null: no agents' summary (a plain shell, tmux).
-export function sessionAgents(s: SessionInfo): { waiting: number; working: number; done: number; lost: boolean } | null {
+export function sessionAgents(
+  s: SessionInfo,
+  opts?: CountAgentsOpts,
+): { waiting: number; working: number; done: number; lost: boolean } | null {
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (!isMuxSummary(s.meta)) return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
-  // Subagent completion is excluded from done badge counts unless notifySubagents === 'all';
-  // subagent waiting is excluded when notifySubagents === 'off'.
-  const subMode = getPrefs().notifySubagents
-  const m = s.meta
-  const n = (st: string) =>
-    m.workspaces.reduce(
-      (k, w) =>
-        k +
-        w.agents.filter((a) => {
-          if (a.status !== st) return false
-          if (st === 'done' && a.parent_pane && subMode !== 'all') return false
-          if (st === 'blocked' && a.parent_pane && subMode === 'off') return false
-          return true
-        }).length,
-      0,
-    )
-  return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!m.lost }
+  return countSummaryAgents(s.meta, { ...opts, session: s })
+}
+
+// Keeps document.title ("(N) Corral") and the app icon badge synchronized with
+// the global navigation waiting count across every signed-in page.
+export function useWaitingTitle() {
+  const { notifySubagents } = usePrefs()
+  useEffect(() => {
+    const sync = () => {
+      const n = lastList ? waitingAgents(lastList, { notifySubagents }) : null
+      waitingTitle(n, lastList)
+    }
+    listeners.add(sync)
+    sync()
+    return () => {
+      listeners.delete(sync)
+    }
+  }, [notifySubagents])
+  useEffect(() => () => waitingTitle(null), [])
 }
 
 // How many agents wait for the user, for the navigation: null until known;
@@ -376,7 +439,11 @@ const sessionHostIds = (list: SessionInfo[] | null): number[] => {
 
 export function useWaitingCount(poll: boolean): { n: number | null; working: number | null; stale: boolean } {
   const { notifySubagents } = usePrefs()
-  const read = () => ({ n: lastList ? waitingAgents(lastList) : null, working: lastList ? workingAgents(lastList) : null, stale: listFailed })
+  const read = () => {
+    if (!lastList) return { n: null, working: null, stale: listFailed }
+    const { waiting, working } = selectCountedAgents(lastList, { notifySubagents })
+    return { n: waiting.length, working: working.length, stale: listFailed }
+  }
   const [v, setV] = useState(read)
   useEffect(() => {
     const f = () => setV((cur) => {

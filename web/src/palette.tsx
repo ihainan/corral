@@ -31,7 +31,7 @@ import { navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
-import { tmuxSingleSubtitle } from './terminal/tmuxRow'
+import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
@@ -264,7 +264,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                     currentCmd: r.a.current_cmd,
                     title,
                   })
-                : [r.s.host_name, r.ws && r.ws !== '~' ? r.ws : ''].filter(Boolean).join(' · ')
+                : dedupeRowSubtitle(title, [r.s.host_name, r.ws && r.ws !== '~' ? r.ws : ''])
             return {
               key: 'a ' + r.key,
               group: 'agents',

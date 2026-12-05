@@ -5,12 +5,28 @@ import ts from 'typescript'
 
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
-function loadTs(rel) {
-  const { outputText } = ts.transpileModule(readSrc(rel), {
+function transpileToDataURL(rel, transforms = []) {
+  let src = readSrc(rel)
+  for (const [from, to] of transforms) src = src.replace(from, to)
+  const { outputText } = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   })
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
+
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts')
+const menuUrl = transpileToDataURL('../src/terminal/menu.ts')
+const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
+  ["import type { HerdrAgent, SessionInfo } from '../api'", ''],
+  ["import { readAskScreen } from './askScreen'", `import { readAskScreen } from '${askScreenUrl}'`],
+  [
+    "import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from './menu'",
+    `import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from '${menuUrl}'`,
+  ],
+])
+const hostsLogicUrl = transpileToDataURL('../src/pages/hostsLogic.ts', [
+  ["import { usefulSessionTitle } from '../terminal/tmuxRow'", `import { usefulSessionTitle } from '${tmuxRowUrl}'`],
+])
 
 const {
   HOSTS_SEARCH_THRESHOLD,
@@ -28,7 +44,7 @@ const {
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
-} = await loadTs('../src/pages/hostsLogic.ts')
+} = await import(hostsLogicUrl)
 
 const tr = (key, params = {}) => {
   const map = {
