@@ -19,19 +19,57 @@ import (
 // In herdr, --source recent --lines 60 reads the live tail even when scrolled up,
 // falling back to --source visible.
 func devinScreenCommand(mode, pane, socket string) string {
+	return devinScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func devinScreenForSession(sess *term.Session, pane, socket string) string {
+	return devinScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func devinScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // devinColorScreenCommand is devinScreenCommand with ANSI SGR colours preserved,
 // used to distinguish grey placeholders from user drafts before sending.
 func devinColorScreenCommand(mode, pane, socket string) string {
+	return devinColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func devinColorScreenForSession(sess *term.Session, pane, socket string) string {
+	return devinColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func devinColorScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -e -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source recent --lines 60 --format ansi 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible --format ansi 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 --format ansi 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible --format ansi 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 var (
@@ -443,7 +481,7 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 		}
 	} else {
 		var res sshx.ExecResult
-		res, err = sshx.Exec(rctx, sess.Client(), devinScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err = sshx.Exec(rctx, sess.Client(), devinScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
 			screen = string(res.Out)
 		}

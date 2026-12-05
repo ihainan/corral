@@ -15,6 +15,8 @@ import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, 
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
+import { readSessionsNow } from './agents'
+import { isPaneOwnershipErrorCode } from './busyCode'
 import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
@@ -214,8 +216,14 @@ export function useReply(
       setChanged('')
       setNotWaitingState('')
       setError('')
-    } catch {
-      if (n === seq.current) setFailed(true)
+    } catch (e) {
+      if (n === seq.current) {
+        if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
+          setError(errorText(e))
+          readSessionsNow()
+        }
+        setFailed(true)
+      }
     } finally {
       if (n === seq.current && live.current) setReading(false)
     }
@@ -300,6 +308,9 @@ export function useReply(
         if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
         else void load().then(() => live.current && setChanged(e.code === 'already_answered' ? 'answered' : 'changed'))
         setChanged(e.code === 'already_answered' ? 'answered' : 'changed')
+      } else if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
+        readSessionsNow()
+        setError(errorText(e))
       } else if (e instanceof ApiError && e.code === 'not_waiting') {
         void handleNotWaiting()
       } else if (e instanceof ApiError && e.code === 'cannot_verify') setError(t('reply.cannotVerify'))
@@ -396,6 +407,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
         }
         if (isCorraldUnknownResult(e)) {
           setOwn({ busy: false, error: t('corrald.unknownResult'), stuck: q })
+        } else if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
+          readSessionsNow()
+          setOwn({ busy: false, error: errorText(e), stuck: '' })
         } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
           setOwn({ busy: false, error: errorText(e), stuck: '' })
         } else {

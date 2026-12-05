@@ -1524,7 +1524,7 @@ func TestTmuxOpenNPanesRemoteExecCount(t *testing.T) {
 			return sshExecReply(tmuxAllOut, 0)
 		case cmd == tmuxResolveSessionIDCommand("dev"):
 			return sshExecReply("$0 900 /tmp/tmux-1000/default\n", 0)
-		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_tty} #{pane_title}"):
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
 			lightCheckExecs.Add(1)
 			return sshExecReply("panemissing=1\x00", 0)
 		case strings.Contains(cmd, "sessions/"):

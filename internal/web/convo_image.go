@@ -63,6 +63,29 @@ type imageRead struct {
 
 var images = &imageStore{kept: map[imageKey]*imagePics{}, going: map[imageKey]*imageRead{}}
 
+func (st *imageStore) forget(sessID, log string) {
+	if st == nil || sessID == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	keptOrder := st.order[:0]
+	for _, k := range st.order {
+		if k.sess == sessID && (log == "" || k.log == log) {
+			if p := st.kept[k]; p != nil {
+				st.size -= p.size + imageRowCost
+				delete(st.kept, k)
+			}
+			continue
+		}
+		keptOrder = append(keptOrder, k)
+	}
+	st.order = keptOrder
+	if st.size < 0 {
+		st.size = 0
+	}
+}
+
 // of gives the pictures of the row of k, read by read where not kept (one
 // read for those asking at once).
 func (st *imageStore) of(ctx context.Context, k imageKey, read func(context.Context) (*imagePics, error)) (*imagePics, error) {
@@ -166,8 +189,38 @@ func (s *Server) apiConversationImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := convoStateKey(sess, pane)
+	if sess.CurrentPersistence() == "tmux" {
+		checkPane := pane
+		if checkPane == "" {
+			if st := s.convos.peek(key); st != nil {
+				st.mu.Lock()
+				if st.bind != nil {
+					checkPane = st.bind.Pane
+				}
+				st.mu.Unlock()
+			}
+		}
+		if checkPane != "" {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, checkPane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return
+				}
+				if errors.Is(err, errPaneMissing) {
+					writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
+					return
+				}
+				if errors.Is(err, sshx.ErrBusy) {
+					writeSSHChannelsBusy(w)
+					return
+				}
+				writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+				return
+			}
+		}
+	}
 	main := s.convos.peek(key)
-	if main == nil {
+	if main == nil || main.relocAfter.Load() != 0 {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
 		return
 	}

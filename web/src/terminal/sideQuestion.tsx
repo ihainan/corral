@@ -7,6 +7,8 @@ import { isDark, usePrefs } from '../prefs'
 import { Markdown } from './markdown'
 import { onMac } from './pageKeys'
 import { normalizeSendText } from './sendText'
+import { readSessionsNow } from './agents'
+import { isPaneOwnershipErrorCode } from './busyCode'
 
 // A side question (Claude Code's /btw, from here): a question of the
 // conversation as it stands, answered beside it by a copy of the session
@@ -62,6 +64,8 @@ const whyOf: Record<string, I18nKey> = {
   timeout: 'side.err.timeout',
   busy: 'side.err.busy',
   agent_changed: 'side.err.gone',
+  pane_moved: 'error.pane_moved',
+  pane_not_in_session: 'error.pane_not_in_session',
   gone: 'side.err.gone',
   noclaude: 'side.err.noclaude',
 }
@@ -80,7 +84,10 @@ function ask(sid: string, b: SideBind, model: string | undefined, q: string, aga
       if (r.ok) put(key, { ...a, state: 'ok', answer: r.answer ?? '', ms: r.duration_ms, cost: r.cost_usd })
       else put(key, { ...a, state: 'failed', why: (r.reason && whyOf[r.reason]) || (r.answer ? 'side.err.said' : 'side.err.failed'), said: r.answer, ms: r.duration_ms, cost: r.cost_usd })
     },
-    (e) => put(key, { ...a, state: 'failed', why: (e instanceof ApiError && whyOf[e.code]) || 'side.err.failed' }),
+    (e) => {
+      if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) readSessionsNow()
+      put(key, { ...a, state: 'failed', why: (e instanceof ApiError && whyOf[e.code]) || 'side.err.failed' })
+    },
   )
 }
 

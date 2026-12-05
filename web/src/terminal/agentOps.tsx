@@ -3,7 +3,8 @@ import { CornerDownRight, GitBranch, RotateCcw, TextCursorInput, TriangleAlert }
 import { api, ApiError, errorText, type SessionInfo } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { Dialog } from '../components/ui'
-import { expectSession, renamedHerdr } from './agents'
+import { expectSession, readSessionsNow, renamedHerdr } from './agents'
+import { isPaneOwnershipErrorCode } from './busyCode'
 import { formatRewindFiles, rewindDialogState, type RewindEditedFile, type RewindMode } from './rewindFiles'
 
 // What the conversation page does to an agent's place rather than to its
@@ -302,6 +303,8 @@ export interface RewindTarget {
 
 const REWIND_ERR_KEYS: Record<string, I18nKey> = {
   terminal_changed: 'rewind.err.terminal_changed',
+  pane_moved: 'rewind.err.pane_moved',
+  pane_not_in_session: 'rewind.err.pane_not_in_session',
   process_changed: 'rewind.err.process_changed',
   session_changed: 'rewind.err.session_changed',
   not_in_front: 'rewind.err.not_in_front',
@@ -371,7 +374,10 @@ export function RewindDialog({
       onDone(r.text ?? target.text, r.warning, restoreCode ? files.length : 0)
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.code === 'terminal_changed' || err.code === 'process_changed' || err.code === 'session_changed') {
+        if (isPaneOwnershipErrorCode(err.code)) {
+          onRefresh()
+          readSessionsNow()
+        } else if (err.code === 'terminal_changed' || err.code === 'process_changed' || err.code === 'session_changed') {
           onRefresh()
         }
         const key = REWIND_ERR_KEYS[err.code]

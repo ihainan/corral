@@ -1,7 +1,7 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Command, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
-import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
+import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
 import { resolveComposerSendTips, resolveComposerStopPlacement } from '../terminal/composerSendTip'
@@ -3160,12 +3160,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // and the person gone on meanwhile: it stayed "done" however often it was
   // opened.)
   const shownNone = convo.status === 'none' && Date.now() - freshSince >= NONE_SEEN_AFTER_MS
-  const doneHere = herdr && active && !document.hidden && someoneHere() && (convo.status === 'ready' || convo.status === 'none') && !convo.failing && (convo.readAt() >= freshSince || shownNone) && row && !row.lost && row.status === 'done' && row.a.status === 'done' && agent?.status === 'done' && !row.bg && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const canSeen = (herdr || cur.s.persistence === 'tmux') && !!row
+  const doneStatus = herdr ? agent?.status === 'done' : !agent || agent.status === 'idle' || agent.status === 'unknown'
+  const doneHere = canSeen && active && !document.hidden && someoneHere() && (convo.status === 'ready' || convo.status === 'none') && !convo.failing && (convo.readAt() >= freshSince || shownNone) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && !row.bg && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
   const [, recheck] = useReducer((n: number) => n + 1, 0)
-  const awaitingRead = herdr && active && !doneHere && row?.status === 'done' && row.a.status === 'done' && !row.bg
+  const awaitingRead = canSeen && active && !doneHere && row.status === 'done' && row.a.status === 'done' && !row.bg
   useEffect(() => {
     if (!awaitingRead) return
     const timer = setInterval(recheck, 2000)
@@ -3183,7 +3185,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // conversation to read — all its view would have shown — the round it was
   // in front for is marked seen. One with a conversation is not: that is to
   // be seen. (The gateway marks nothing of a round over meanwhile.)
-  const doneVisit = herdr && active && !document.hidden && row && !row.lost && row.status === 'done' && row.a.status === 'done' && agent?.status === 'done' && !row.bg ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
+  const doneVisit = canSeen && active && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && !row.bg ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status
@@ -3398,8 +3400,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     // (Claude Code's input box not this conversation's: said what to do in the terminal.)
     const v = viewRefusal(e.code)
     if (v) return v
+    if (isPaneOwnershipErrorCode(e.code)) {
+      convo.refresh()
+      readSessionsNow()
+      return errorText(e)
+    }
     if (e.code === 'agent_changed') {
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
+      readSessionsNow()
       return t(forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
     }
     if (e.code === 'not_in_front') return t('convo.notFront')

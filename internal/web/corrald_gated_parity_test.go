@@ -246,6 +246,8 @@ type isolatedTmuxHarness struct {
 	tmuxBin    string
 	wrapperDir string
 	session    string
+	sessionID  string
+	serverPID  string
 	paneID     string
 	stateDir   string
 	agentPID   int64
@@ -292,7 +294,10 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 	t.Cleanup(restoreTmuxRoot)
 	tmuxTmpDir, err := os.MkdirTemp("/tmp", "ctm-*")
 	if err != nil {
-		t.Fatal(err)
+		tmuxTmpDir, err = os.MkdirTemp("", "ctm-*")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Chmod(tmuxTmpDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -392,14 +397,18 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 		t.Fatalf("parse agent start: %v", err)
 	}
 
-	// Query pane ID from isolated tmux server.
-	qCmd := exec.Command(tmuxBin, "-L", socketName, "display-message", "-p", "-t", "="+sessionName+":", "#{pane_id}")
+	// Query immutable session_id, server PID, and pane ID from isolated tmux server.
+	qCmd := exec.Command(tmuxBin, "-L", socketName, "display-message", "-p", "-t", "="+sessionName+":", "#{session_id} #{pid} #{pane_id}")
 	qCmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmuxTmpDir)
-	paneOut, err := qCmd.Output()
+	metaOut, err := qCmd.Output()
 	if err != nil {
-		t.Fatalf("query pane_id: %v", err)
+		t.Fatalf("query tmux identity: %v", err)
 	}
-	paneID := strings.TrimSpace(string(paneOut))
+	metaFields := strings.Fields(strings.TrimSpace(string(metaOut)))
+	if len(metaFields) != 3 {
+		t.Fatalf("unexpected tmux identity output %q", string(metaOut))
+	}
+	sessionID, serverPID, paneID := metaFields[0], metaFields[1], metaFields[2]
 
 	sessFile := filepath.Join(clcfg, "sessions", fmt.Sprintf("%d.json", agentPID))
 
@@ -436,6 +445,8 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 		tmuxBin:    tmuxBin,
 		wrapperDir: wrapperDir,
 		session:    sessionName,
+		sessionID:  sessionID,
+		serverPID:  serverPID,
 		paneID:     paneID,
 		stateDir:   stateDir,
 		agentPID:   agentPID,
@@ -495,9 +506,20 @@ func (h *isolatedTmuxHarness) readInputLog() []byte {
 	return b
 }
 
+func (h *isolatedTmuxHarness) targetIdentity(session string) (sessionID, serverPID string) {
+	if session == h.session {
+		return h.sessionID, h.serverPID
+	}
+	return session, h.serverPID
+}
+
 func (h *isolatedTmuxHarness) runShell(gate, session, pane string, pid, start int64, sid, lenSpec string, keys []string, read int, text string) (int, []byte) {
 	h.t.Helper()
-	cmdStr := convoGated(gate, "tmux", session, pane, "", pid, start, sid, lenSpec, keys, read)
+	sessionID, serverPID := h.targetIdentity(session)
+	cmdStr := convoGatedWithTmux(gate, "tmux", session, pane, "", pid, start, sid, lenSpec, keys, read, tmuxTargetID{
+		SessionID: sessionID,
+		ServerPID: serverPID,
+	})
 	c := exec.Command("sh", "-c", cmdStr)
 	c.Env = append(os.Environ(),
 		"HOME="+h.home,
@@ -521,18 +543,21 @@ func (h *isolatedTmuxHarness) runShell(gate, session, pane string, pid, start in
 
 func (h *isolatedTmuxHarness) runGo(gate, session, pane string, pid, start int64, sid, lenSpec string, keys []string, read int, text string) (int, []byte) {
 	h.t.Helper()
+	sessionID, serverPID := h.targetIdentity(session)
 	p := proto.PaneSendParams{
-		OpID:    proto.NewOpID(time.Now()),
-		Mode:    "tmux",
-		Session: session,
-		Pane:    pane,
-		PID:     pid,
-		Start:   start,
-		SID:     sid,
-		LenSpec: lenSpec,
-		Keys:    keys,
-		Read:    read,
-		Gate:    gate,
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   session,
+		SessionID: sessionID,
+		ServerPID: serverPID,
+		Pane:      pane,
+		PID:       pid,
+		Start:     start,
+		SID:       sid,
+		LenSpec:   lenSpec,
+		Keys:      keys,
+		Read:      read,
+		Gate:      gate,
 	}
 	if lenSpec != "keys" {
 		p.Text = []byte(text)
@@ -824,10 +849,15 @@ func TestConvoGatedTmuxParityClaude(t *testing.T) {
 		h.setScreen(claudeMainIdleScreen, "")
 	}, "free", h.session, h.paneID, h.agentPID, h.agentStart, "22222222-2222-4222-8222-222222222222", "2", nil, 0, "hi", 3)
 
-	h.assertParity("tmux_session_mismatch_3", func() {
+	h.assertParity("tmux_session_mismatch_22", func() {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleScreen, "")
-	}, "", "other_sess", h.paneID, h.agentPID, h.agentStart, sid, "2", nil, 0, "hi", 3)
+	}, "", "$999999", h.paneID, h.agentPID, h.agentStart, sid, "2", nil, 0, "hi", exitTmuxPaneMoved)
+
+	h.assertParity("tmux_session_missing_id_22", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleScreen, "")
+	}, "", "other_sess", h.paneID, h.agentPID, h.agentStart, sid, "2", nil, 0, "hi", exitTmuxPaneMoved)
 
 	h.assertParity("length_mismatch_4", func() {
 		h.setClaudeSession(sid, "idle", "")
@@ -1414,7 +1444,10 @@ func TestCorraldGatedLatencyComparison(t *testing.T) {
 	// Start a real corrald daemon + agent Service bound to the same isolated tmux server.
 	sockDir, err := os.MkdirTemp("/tmp", "corrald-bench-")
 	if err != nil {
-		t.Fatal(err)
+		sockDir, err = os.MkdirTemp("", "cb-")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	uid := uint32(os.Geteuid())
@@ -1594,7 +1627,9 @@ func TestCorraldGatedLatencyComparison(t *testing.T) {
 	mgr.OnHostConnected(ctx, u.ID, hostRec.ID, "alice", "fp-b", "alice", sshClient)
 
 	sess := newTestTermSession(t, u.ID, hostRec.ID, "tmux", sshClient)
+	sess.Persistence = "tmux"
 	sess.TmuxSession = h.session
+	sess.SetTmuxIdentity(h.sessionID, h.serverPID, "")
 
 	srvCorrald := &Server{store: st, corrald: mgr, perf: perf.New(perf.Options{})}
 	srvSSH := &Server{store: st, corrald: nil, perf: perf.New(perf.Options{})}
