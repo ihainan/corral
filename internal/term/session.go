@@ -169,11 +169,13 @@ type Session struct {
 	HostConfig string
 	// What the shell runs in, as in StartOptions; TmuxSession, TmuxSessionID,
 	// and DisplayName may be updated under mu when the session binds or renames.
-	Persistence   string
-	TmuxSession   string
-	TmuxSessionID string
-	TmuxPrefix    string
-	HerdrSession  string
+	Persistence    string
+	TmuxSession    string
+	TmuxSessionID  string
+	TmuxServerPID  string
+	TmuxSocketPath string
+	TmuxPrefix     string
+	HerdrSession   string
 	DisplayName   string
 	NoMux         bool
 
@@ -587,6 +589,8 @@ func (s *Session) pump(r io.Reader) {
 					s.Persistence = "none"
 					s.TmuxSession = ""
 					s.TmuxSessionID = ""
+					s.TmuxServerPID = ""
+					s.TmuxSocketPath = ""
 					s.TmuxPrefix = ""
 					s.HerdrSession = ""
 					s.NoMux = true
@@ -1280,6 +1284,53 @@ func (s *Session) SetTmuxSessionID(id string) bool {
 	}
 	s.TmuxSessionID = id
 	return true
+}
+
+// CurrentTmuxServerIdentity returns the bound tmux server PID and socket path,
+// if known.
+func (s *Session) CurrentTmuxServerIdentity() (serverPID, socketPath string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TmuxServerPID, s.TmuxSocketPath
+}
+
+// SetTmuxIdentity CAS-binds the tmux session ID and server identity (server PID
+// and socket path) atomically. Already-bound non-empty fields are never silently
+// overwritten with a different value; returns true if the session matches id
+// (and serverPID when both are non-empty).
+func (s *Session) SetTmuxIdentity(id, serverPID, socketPath string) bool {
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TmuxSessionID != "" && s.TmuxSessionID != id {
+		return false
+	}
+	if s.TmuxServerPID != "" && serverPID != "" && s.TmuxServerPID != serverPID {
+		return false
+	}
+	if s.TmuxSocketPath != "" && socketPath != "" && s.TmuxSocketPath != socketPath {
+		return false
+	}
+	s.TmuxSessionID = id
+	if serverPID != "" {
+		s.TmuxServerPID = serverPID
+	}
+	if socketPath != "" {
+		s.TmuxSocketPath = socketPath
+	}
+	return true
+}
+
+// ClearTmuxIdentity resets the bound tmux session ID and server identity after
+// a tmux server restart so stale $N bindings cannot be reused on a new server.
+func (s *Session) ClearTmuxIdentity() {
+	s.mu.Lock()
+	s.TmuxSessionID = ""
+	s.TmuxServerPID = ""
+	s.TmuxSocketPath = ""
+	s.mu.Unlock()
 }
 
 // CurrentTmuxPrefix returns the detected tmux prefix key (e.g. "C-a"), or "".

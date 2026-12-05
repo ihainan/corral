@@ -624,6 +624,7 @@ export interface TmuxSummary {
   session: string
   session_id?: string
   server_pid?: string
+  socket_path?: string
   workspaces: HerdrWorkspace[]
   waiting: number
   focused_window?: string

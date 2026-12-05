@@ -45,12 +45,13 @@ func (s *Server) paneRound(sessionID, paneID string) int64 {
 	if s == nil || sessionID == "" || paneID == "" {
 		return 0
 	}
-	rs := s.herdrSocks.roundsOf(sessionID)
-	if rs == nil {
-		return 0
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		if cur, ok := rs.current(paneID); ok {
+			return cur.n
+		}
 	}
-	if cur, ok := rs.current(paneID); ok {
-		return cur.n
+	if rn, _, _, ok := s.tmuxWatch.currentRound(sessionID, paneID); ok {
+		return rn
 	}
 	return 0
 }
@@ -60,33 +61,31 @@ func (s *Server) paneRound(sessionID, paneID string) int64 {
 // or arming the immediate next transition out of an active working/blocked
 // round on an explicit live user Stop/Esc (ev.ArmNext). It rejects any
 // non-live, incomplete, non-positive, unknown-round (round <= 0), or
-// stale-round evidence, and verifies under seenRounds.mu that pane is still at
-// that exact round.
+// stale-round evidence, and verifies under seenRounds.mu (or tmuxWatch) that
+// pane is still at that exact round.
 func (s *Server) mayMarkRoundInterrupted(sessionID, paneID string, round int64, ev doneDecisionEvidence) bool {
 	if s == nil || sessionID == "" || paneID == "" || !ev.allowedFor(round) {
 		return false
 	}
-	rs := s.herdrSocks.roundsOf(sessionID)
-	if rs == nil {
-		return false
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		return rs.markInterruptedRound(paneID, round, ev.ArmNext)
 	}
-	return rs.markInterruptedRound(paneID, round, ev.ArmNext)
+	return s.tmuxWatch.markInterruptedRound(sessionID, paneID, round, ev.ArmNext)
 }
 
 // maySuppressDone is the SINGLE whitelist entrypoint for suppressing a pane's
 // "done" round (keeping it idle without firing a completion notification).
 // It rejects any non-live, incomplete, non-positive, unknown-round (round <= 0),
-// or stale-round evidence, and verifies under seenRounds.mu that pane is still
-// in StatusDone at that exact round.
+// or stale-round evidence, and verifies under seenRounds.mu (or tmuxWatch) that
+// pane is still in StatusDone at that exact round.
 func (s *Server) maySuppressDone(sessionID, paneID string, round int64, ev doneDecisionEvidence) bool {
 	if s == nil || sessionID == "" || paneID == "" || !ev.allowedFor(round) {
 		return false
 	}
-	rs := s.herdrSocks.roundsOf(sessionID)
-	if rs == nil {
-		return false
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		return rs.suppressDoneRound(paneID, round)
 	}
-	return rs.suppressDoneRound(paneID, round)
+	return s.tmuxWatch.suppressDoneRound(sessionID, paneID, round)
 }
 
 // startupSuppressEvidence evaluates at notification time whether there is

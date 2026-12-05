@@ -543,7 +543,7 @@ func (s *Server) devinConvoLastCanceled(sessID, paneID, wantUserID string) bool 
 // without holding st.mu, preventing self-deadlocks when onHerdrTransition calls
 // pendingLogAsk / existingConvoTitle on the same pane's convoState.
 func (s *Server) prepareDevinWaitNotify(sess *term.Session, st *convoState, app *convo.DevinApproval, wasWaiting, waits bool) func() {
-	if s.notifier == nil || sess == nil || st == nil || st.bind == nil {
+	if (s.notifier == nil && getSendAlertHook() == nil) || sess == nil || st == nil || st.bind == nil {
 		return nil
 	}
 	paneID := st.bind.Pane
@@ -574,9 +574,16 @@ func (s *Server) prepareDevinWaitNotify(sess *term.Session, st *convoState, app 
 			}
 		}
 	} else {
-		// In tmux mode, convo looks are recorded with empty pane ("") and
-		// agentAddress opens /agents?s=<id>&pane=.
-		paneID = ""
+		// Unify tmux Devin screen-detected wait notifications with the watcher's
+		// %pane path so alert tag, viewing suppression, and deduplication match.
+		if paneID != "" {
+			if stWatcher, winLabel, ok := s.tmuxWatch.paneInfo(sess.ID, paneID); ok {
+				if waits && stWatcher == herdr.StatusBlocked {
+					return nil
+				}
+				wsLabel = winLabel
+			}
+		}
 		if st.parser != nil {
 			paneLabel = st.parser.Title()
 		}

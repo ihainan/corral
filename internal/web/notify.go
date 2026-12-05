@@ -164,6 +164,19 @@ func (s *Server) paneWatched(session, pane string) bool {
 	if s.looks.recent(session, pane) {
 		return true
 	}
+	// For tmux sessions, merge viewing state across ALL Corral sessions attached
+	// to the same physical tmux session so viewing in tab A suppresses tab B too.
+	if peers := s.tmuxWatch.peerSessionIDs(session); len(peers) > 0 {
+		for _, sid := range peers {
+			if s.looks.recent(sid, pane) {
+				return true
+			}
+			if s.vis.watched(sid) && s.tmuxWatch.shows(sid, pane) {
+				return true
+			}
+		}
+		return false
+	}
 	if !s.vis.watched(session) {
 		return false
 	}
@@ -613,13 +626,38 @@ func sessionCtx(sess *term.Session) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+func (s *Server) paneAlertTag(sess *term.Session, paneID string) string {
+	if sess != nil && sess.CurrentPersistence() == store.PersistTmux && paneID != "" {
+		srvPID, _ := sess.CurrentTmuxServerIdentity()
+		ownerID, hostID := sess.OwnerID, sess.HostID
+		if srvPID == "" {
+			if o, h, sp, ok := s.tmuxWatch.serverIdentityOf(sess.ID); ok {
+				ownerID, hostID, srvPID = o, h, sp
+			}
+		}
+		if srvPID != "" {
+			return fmt.Sprintf("tmux-%d-%d-%s-%s", ownerID, hostID, srvPID, strings.ReplaceAll(paneID, ":", "-"))
+		}
+	}
+	return waitTagPrefix(sess.ID) + strings.ReplaceAll(paneID, ":", "-")
+}
+
+func (s *Server) paneAlertTagByID(sessionID, paneID string) string {
+	if s != nil && paneID != "" {
+		if ownerID, hostID, srvPID, ok := s.tmuxWatch.serverIdentityOf(sessionID); ok && srvPID != "" {
+			return fmt.Sprintf("tmux-%d-%d-%s-%s", ownerID, hostID, srvPID, strings.ReplaceAll(paneID, ":", "-"))
+		}
+	}
+	return waitTagPrefix(sessionID) + strings.ReplaceAll(paneID, ":", "-")
+}
+
 // notePaneInput records that real input was sent to pane (herdr pane_input
 // event or Corral sending keys to the pane).
 func (s *Server) notePaneInput(sessionID, paneID string) {
 	if s == nil || len(sessionID) < 8 || paneID == "" {
 		return
 	}
-	s.waitAlerts.noteInput(waitTagPrefix(sessionID)+strings.ReplaceAll(paneID, ":", "-"), time.Now())
+	s.waitAlerts.noteInput(s.paneAlertTagByID(sessionID, paneID), time.Now())
 }
 
 // forgetPaneWait stops any pending wait timer and deletes per-pane input state
@@ -628,7 +666,7 @@ func (s *Server) forgetPaneWait(sessionID, paneID string) {
 	if s == nil || len(sessionID) < 8 || paneID == "" {
 		return
 	}
-	tag := waitTagPrefix(sessionID) + strings.ReplaceAll(paneID, ":", "-")
+	tag := s.paneAlertTagByID(sessionID, paneID)
 	// (Only the timer and input state: a sent alert stays so the blocked→gone
 	// transition that follows can replace it on the devices; endSession clears
 	// whatever is left.)
@@ -1002,6 +1040,7 @@ func (s *Server) clearPaneDoneSuppress(sessionID, paneID string) {
 	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
 		rs.clearSuppress(paneID)
 	}
+	s.tmuxWatch.clearSuppress(sessionID, paneID)
 }
 
 func (s *Server) isPaneDoneSuppressed(sessionID, paneID string, round int64) bool {
@@ -1011,7 +1050,7 @@ func (s *Server) isPaneDoneSuppressed(sessionID, paneID string, round int64) boo
 	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
 		return rs.isSuppressed(paneID, round)
 	}
-	return false
+	return s.tmuxWatch.isSuppressed(sessionID, paneID, round)
 }
 
 func (s *Server) clearPaneWaitKind(sessionID, paneID string) {
@@ -1064,7 +1103,7 @@ func (s *Server) paneFailed(sessionID, pane string, round int64) string {
 // onHerdrTransition alerts on "needs you", error stops, and finishing work,
 // and replaces a "needs you" alert once the agent no longer waits.
 func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
-	tag := waitTagPrefix(sess.ID) + strings.ReplaceAll(tr.Pane.ID, ":", "-")
+	tag := s.paneAlertTag(sess, tr.Pane.ID)
 	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
 		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
 	}
@@ -1293,6 +1332,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		}
 		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
 		if _, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, s.paneWatched(sess.ID, tr.Pane.ID)); ok {
+			if isTmux {
+				srvPID, _ := sess.CurrentTmuxServerIdentity()
+				if srvPID == "" {
+					_, _, srvPID, _ = s.tmuxWatch.serverIdentityOf(sess.ID)
+				}
+				if !s.tmuxWatch.claimNotify(sess.OwnerID, sess.HostID, srvPID, tr.Pane.ID, round, "blocked") {
+					return
+				}
+			}
 			s.notifyWg.Add(1)
 			go func() {
 				defer s.notifyWg.Done()
@@ -1316,6 +1364,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		}
 		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
 			return
+		}
+		if isTmux {
+			srvPID, _ := sess.CurrentTmuxServerIdentity()
+			if srvPID == "" {
+				_, _, srvPID, _ = s.tmuxWatch.serverIdentityOf(sess.ID)
+			}
+			if !s.tmuxWatch.claimNotify(sess.OwnerID, sess.HostID, srvPID, tr.Pane.ID, round, "done") {
+				return
+			}
 		}
 		doneAt := time.Now().UnixMilli()
 		// Not while subagents it sent off are out (it works on once they
@@ -2015,20 +2072,32 @@ func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, stri
 	return waitAsk{kind: waitKindUnknown}, ""
 }
 
-// tmuxReadPaneScreenCommand verifies pane belongs to sessionID and captures
-// its visible screen (read-only). Fixed script; validated sessionID and pane
-// are passed as shell-quoted positional arguments.
-func tmuxReadPaneScreenCommand(sessionID, pane string) string {
+// tmuxReadPaneScreenCommand verifies pane belongs to sessionID (and bound
+// serverPID/socketPath when known) and captures its visible screen (read-only).
+// Fixed script; validated arguments are passed as shell-quoted positional arguments.
+func tmuxReadPaneScreenCommand(sessionID, serverPID, socketPath, pane string) string {
 	if !tmuxSessionIDRE.MatchString(sessionID) {
 		sessionID = ""
 	}
+	if !isDigits(serverPID) {
+		serverPID = ""
+	}
+	if !isValidTmuxSocketPath(socketPath) {
+		socketPath = ""
+	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
-[ -n "$1" ] || exit 1
-got=$(tmux -u display-message -p -t "$2" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
-[ "$got" = "$1" ] || exit 1
-tmux -u capture-pane -p -t "$2" 2>/dev/null 9>&-`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(pane)
+sidwant=$1 pidwant=$2 sock=$3 pane=$4
+[ -n "$sidwant" ] || exit 1
+tcmd() { if [ -n "$sock" ]; then tmux -u -S "$sock" "$@"; else tmux -u "$@"; fi; }
+info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id}' 2>/dev/null | head -c 96 | tr -d '\n')
+gpid=${info%% *}
+gsid=${info#* }
+[ "$info" != "$gsid" ] || exit 1
+[ -z "$pidwant" ] || [ "$gpid" = "$pidwant" ] || exit 1
+[ "$gsid" = "$sidwant" ] || exit 1
+tcmd capture-pane -p -t "$pane" 2>/dev/null 9>&-`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(serverPID) + " " + sshx.QuoteShell(socketPath) + " " + sshx.QuoteShell(pane)
 }
 
 // readPaneScreen reads a waiting pane's screen via herdr or read-only tmux
@@ -2043,12 +2112,13 @@ func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest s
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		sid := sess.CurrentTmuxSessionID()
+		srvPID, sock := sess.CurrentTmuxServerIdentity()
 		if sid == "" || !tmuxPane.MatchString(pane) {
 			return "", "", false
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), waitScreenTimeout)
 		defer cancel()
-		res, err := sshx.Exec(ctx, sess.Client(), tmuxReadPaneScreenCommand(sid, pane), 256<<10, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
+		res, err := sshx.Exec(ctx, sess.Client(), tmuxReadPaneScreenCommand(sid, srvPID, sock, pane), 256<<10, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
 		if err != nil {
 			return "", "", false
 		}

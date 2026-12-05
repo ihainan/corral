@@ -2,10 +2,13 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,15 +16,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	"golang.org/x/crypto/ssh"
 )
 
-func tmuxPaneLine(
+func tmuxPaneLineZoomed(
 	sock, srvPID, sessID, sessName string, attached int,
-	winID string, winIdx int, winName string, winActive int,
+	winID string, winIdx int, winName string, winActive, winZoomed int,
 	paneID string, paneIdx int, panePID int64, tty, cmd, cwd string,
 	paneActive, paneDead, ephemeral int, title string,
 ) string {
@@ -35,6 +39,7 @@ func tmuxPaneLine(
 		fmt.Sprintf("%d", winIdx),
 		winName,
 		fmt.Sprintf("%d", winActive),
+		fmt.Sprintf("%d", winZoomed),
 		paneID,
 		fmt.Sprintf("%d", paneIdx),
 		fmt.Sprintf("%d", panePID),
@@ -46,7 +51,21 @@ func tmuxPaneLine(
 		fmt.Sprintf("%d", ephemeral),
 		title,
 	}
-	return strings.Join(cols, "\x1f")
+	return strings.Join(cols, `\037`)
+}
+
+func tmuxPaneLine(
+	sock, srvPID, sessID, sessName string, attached int,
+	winID string, winIdx int, winName string, winActive int,
+	paneID string, paneIdx int, panePID int64, tty, cmd, cwd string,
+	paneActive, paneDead, ephemeral int, title string,
+) string {
+	return tmuxPaneLineZoomed(
+		sock, srvPID, sessID, sessName, attached,
+		winID, winIdx, winName, winActive, 0,
+		paneID, paneIdx, panePID, tty, cmd, cwd,
+		paneActive, paneDead, ephemeral, title,
+	)
 }
 
 func TestTmuxListPanesParsing(t *testing.T) {
@@ -153,7 +172,7 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 	// 1. Initial scan (not primed yet): must NOT fire transitions, sets boundID and since from log mtime.
 	pClaude := convoProc{pid: 500, start: 10, agent: "claude", sid: sidA, cwd: "/home/alice/api", tmuxServerPID: "1000", tmuxPane: "%0", tty: "/dev/pts/1", procStatus: "busy", wrote: hostNow - 2000}
 	pCodex := convoProc{pid: 600, start: 20, agent: "codex", sid: sidB, cwd: "/home/alice/cli", tmuxServerPID: "1000", tmuxPane: "%2", tty: "/dev/pts/3", wrote: hostNow - 20000}
-	res1 := tr.applyScan("dev", "", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, hostNow, t0)
+	res1 := tr.applyScan("dev", "", "", "", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, hostNow, t0, nil)
 	if res1.boundID != "$0" {
 		t.Fatalf("initial scan boundID = %q, want $0", res1.boundID)
 	}
@@ -171,8 +190,8 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 	t1 := t0.Add(5 * time.Second)
 	pClaude.procStatus = "waiting"
 	pClaude.waitingFor = "permission prompt"
-	res2 := tr.applyScan("dev", "$0", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t1.UnixMilli(), t1)
-	if len(res2.transitions) != 1 || res2.transitions[0].Pane.ID != "%0" || res2.transitions[0].To != herdr.StatusBlocked {
+	res2 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t1.UnixMilli(), t1, nil)
+	if len(res2.transitions) != 1 || res2.transitions[0].tr.Pane.ID != "%0" || res2.transitions[0].tr.To != herdr.StatusBlocked {
 		t.Fatalf("expected working->blocked on %%0, got %+v", res2.transitions)
 	}
 	if res2.summary.Waiting != 2 {
@@ -183,14 +202,14 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 	t2 := t1.Add(5 * time.Second)
 	pClaude.procStatus = "busy"
 	pClaude.waitingFor = ""
-	res3 := tr.applyScan("dev", "$0", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t2.UnixMilli(), t2)
-	if len(res3.transitions) != 1 || res3.transitions[0].From != herdr.StatusBlocked || res3.transitions[0].To != herdr.StatusWorking {
+	res3 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t2.UnixMilli(), t2, nil)
+	if len(res3.transitions) != 1 || res3.transitions[0].tr.From != herdr.StatusBlocked || res3.transitions[0].tr.To != herdr.StatusWorking {
 		t.Fatalf("expected blocked->working on %%0, got %+v", res3.transitions)
 	}
 	t3 := t2.Add(5 * time.Second)
 	pClaude.procStatus = "idle"
-	res4 := tr.applyScan("dev", "$0", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t3.UnixMilli(), t3)
-	if len(res4.transitions) != 1 || res4.transitions[0].From != herdr.StatusWorking || res4.transitions[0].To != herdr.StatusDone {
+	res4 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2}, []convoProc{pClaude, pCodex}), nil, t3.UnixMilli(), t3, nil)
+	if len(res4.transitions) != 1 || res4.transitions[0].tr.From != herdr.StatusWorking || res4.transitions[0].tr.To != herdr.StatusDone {
 		t.Fatalf("expected working->done on %%0, got %+v", res4.transitions)
 	}
 	if res4.summary.Workspaces[0].Agents[0].Status != herdr.StatusDone {
@@ -210,11 +229,11 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 	pane2Restarted := pane2
 	pane2Restarted.PaneTitle = "Fresh Claude"
 	pNewClaude := convoProc{pid: 777, start: 99, agent: "claude", sid: sidC, cwd: "/home/alice/cli", tmuxServerPID: "1000", tmuxPane: "%2", tty: "/dev/pts/3", procStatus: "idle"}
-	res5 := tr.applyScan("dev", "$0", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pClaude, pNewClaude}), nil, t4.UnixMilli(), t4)
+	res5 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pClaude, pNewClaude}), nil, t4.UnixMilli(), t4, nil)
 	if len(res5.relocPanes) != 1 || res5.relocPanes[0] != "%2" {
 		t.Fatalf("expected relocPanes=[%%2], got %+v", res5.relocPanes)
 	}
-	if len(res5.transitions) != 1 || res5.transitions[0].Pane.ID != "%2" || res5.transitions[0].From != herdr.StatusBlocked || res5.transitions[0].To != herdr.StatusGone {
+	if len(res5.transitions) != 1 || res5.transitions[0].tr.Pane.ID != "%2" || res5.transitions[0].tr.From != herdr.StatusBlocked || res5.transitions[0].tr.To != herdr.StatusGone {
 		t.Fatalf("expected blocked->gone for restarted %%2, got %+v", res5.transitions)
 	}
 	if tr.panes["%2"].agent != "claude" || tr.panes["%2"].pid != 777 {
@@ -223,11 +242,11 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 
 	// 5. Pane %0 agent exits back to plain shell -> removed from summary and emits gone transition + reloc.
 	t5 := t4.Add(5 * time.Second)
-	res6 := tr.applyScan("dev", "$0", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pNewClaude}), nil, t5.UnixMilli(), t5)
+	res6 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pNewClaude}), nil, t5.UnixMilli(), t5, nil)
 	if len(res6.summary.Workspaces) != 1 || res6.summary.Workspaces[0].ID != "@1" {
 		t.Fatalf("expected only @1 after %%0 exited, got %+v", res6.summary.Workspaces)
 	}
-	if len(res6.transitions) != 1 || res6.transitions[0].Pane.ID != "%0" || res6.transitions[0].To != herdr.StatusGone {
+	if len(res6.transitions) != 1 || res6.transitions[0].tr.Pane.ID != "%0" || res6.transitions[0].tr.To != herdr.StatusGone {
 		t.Fatalf("expected gone transition for %%0, got %+v", res6.transitions)
 	}
 
@@ -419,10 +438,10 @@ func TestTmuxConvoPerPaneKeyAndCrossSessionOwnership(t *testing.T) {
 	srv := h.sshServer(sftpRoot)
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		switch {
-		case cmd == convoLocateTmuxAllCommand():
+		case strings.Contains(cmd, ` corral 'tmux_all' `):
 			return sshExecReply(tmuxAllOut, 0)
 		case cmd == tmuxResolveSessionIDCommand("dev"):
-			return sshExecReply("$0\n", 0)
+			return sshExecReply("$0 900 /tmp/tmux/default\n", 0)
 		case strings.Contains(cmd, ` corral 'tmux' 'dev' '%9'`):
 			return sshExecReply("tmux=%0 900 /dev/pts/1 Pane Zero\x00paneother=1\x00hostnow="+fmt.Sprintf("%d", nowSec)+"\x00", 0)
 		case strings.Contains(cmd, ` corral 'tmux' 'dev' ''`):
@@ -685,4 +704,917 @@ func TestTmuxNotificationsAndViewingSuppression(t *testing.T) {
 		t.Fatalf("expected only background window pane %%2 to notify while viewing terminal tab, got %+v", *notes)
 	}
 	mu.Unlock()
+}
+
+func TestTmuxListPanesEscaped35aSampleAndMaliciousFields(t *testing.T) {
+	// Exact tmux 3.5a sample line reported from e2e-scene.sh实测 (19-col format with \037 delimiters).
+	sample35a := `/tmp/tmux-1000/default\037504\037$6\037dev\0371\037@7\0370\037backend\0371\037%8\0370\037244005\037/dev/pts/5\037python3\037/home/alice/proj-api\0370\0370\0370\037Approve DB migration`
+	// 20-col escaped line with \\ -> \, \007 control char (stripped), \037 inside title (kept in title and stripped), zoomed=1.
+	escaped20 := strings.Join([]string{
+		`/tmp/tmux-1000/default`,
+		`504`,
+		`$6`,
+		`dev\\prod`,
+		`1`,
+		`@8`,
+		`1`,
+		`win\\name`,
+		`1`,
+		`1`, // window_zoomed_flag=1
+		`%9`,
+		`2`,
+		`244006`,
+		`/dev/tty1`,
+		`claude`,
+		`/home/alice/dir\\sub`,
+		`1`,
+		`0`,
+		`0`,
+		`Title\\ok\037injected\007end`,
+	}, `\037`)
+
+	// Malicious / malformed rows that MUST be discarded completely (zero misalignment):
+	// 1. \037 inside cwd shifting pane_active into "sub" (fails 0/1 check).
+	shiftedCwd := strings.Join([]string{
+		`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, `1`, `@7`, `0`, `backend`, `1`, `0`,
+		`%10`, `0`, `244007`, `/dev/pts/6`, `bash`, `/home/alice/a\037sub`, `1`, `0`, `0`, `ok`,
+	}, `\037`)
+	// 2. Bad TTY (not /dev/pts/N or /dev/ttyN).
+	badTTY := tmuxPaneLine(`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, 1, `@7`, 0, `w`, 1, `%11`, 0, 244008, `/etc/passwd`, `bash`, `/home/alice`, 1, 0, 0, `bad`)
+	// 3. Invalid 0/1 flag (window_active="2").
+	badFlag := tmuxPaneLine(`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, 1, `@7`, 0, `w`, 2, `%12`, 0, 244009, `/dev/pts/7`, `bash`, `/home/alice`, 1, 0, 0, `bad`)
+	// 4. Invalid session_id / window_id / pane_pid=0.
+	badSess := tmuxPaneLine(`/tmp/tmux-1000/default`, `504`, `6`, `dev`, 1, `@7`, 0, `w`, 1, `%13`, 0, 244010, `/dev/pts/8`, `bash`, `/home/alice`, 1, 0, 0, `bad`)
+	badPID := tmuxPaneLine(`/tmp/tmux-1000/default`, `504`, `$6`, `dev`, 1, `@7`, 0, `w`, 1, `%14`, 0, 0, `/dev/pts/9`, `bash`, `/home/alice`, 1, 0, 0, `bad`)
+	// 5. Relative socket path.
+	badSock := tmuxPaneLine(`relative/sock`, `504`, `$6`, `dev`, 1, `@7`, 0, `w`, 1, `%15`, 0, 244011, `/dev/pts/10`, `bash`, `/home/alice`, 1, 0, 0, `bad`)
+
+	raw := strings.Join([]string{sample35a, escaped20, shiftedCwd, badTTY, badFlag, badSess, badPID, badSock}, "\n")
+	got := parseTmuxListPanes(raw)
+	if len(got) != 2 {
+		t.Fatalf("parseTmuxListPanes got %d records, want 2: %+v", len(got), got)
+	}
+
+	p0 := got[0]
+	if p0.SocketPath != "/tmp/tmux-1000/default" || p0.ServerPID != "504" || p0.SessionID != "$6" || p0.SessionName != "dev" ||
+		p0.WindowID != "@7" || p0.WindowName != "backend" || !p0.WindowActive || p0.WindowZoomed ||
+		p0.PaneID != "%8" || p0.PanePID != 244005 || p0.PaneTTY != "/dev/pts/5" || p0.CurrentCmd != "python3" ||
+		p0.CurrentPath != "/home/alice/proj-api" || p0.PaneActive || p0.PaneTitle != "Approve DB migration" {
+		t.Fatalf("unexpected sample35a parsed record: %+v", p0)
+	}
+
+	p1 := got[1]
+	if p1.SessionName != `dev\prod` || p1.WindowName != `win\name` || !p1.WindowZoomed ||
+		p1.PaneTTY != "/dev/tty1" || p1.CurrentPath != `/home/alice/dir\sub` || p1.PaneTitle != `Title\okinjectedend` {
+		t.Fatalf("unexpected escaped20 parsed record: %+v", p1)
+	}
+}
+
+func TestTmuxListPanesRealTmuxFixture(t *testing.T) {
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed on this host")
+	}
+	// Use a short temp dir so Unix socket sun_path (<108 bytes) never overflows
+	// even when GOTMPDIR is a long path.
+	tmpDir, err := os.MkdirTemp("", "ct-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	sockLabel := "corral-test-" + hex.EncodeToString(rnd[:])
+
+	workDir := filepath.Join(tmpDir, "proj alpha")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runTmux := func(args ...string) (string, error) {
+		full := append([]string{"-u", "-L", sockLabel, "-f", "/dev/null"}, args...)
+		cmd := exec.Command(tmuxBin, full...)
+		// Isolate TMUX_TMPDIR and clear TMUX/TMUX_PANE so the user's default
+		// tmux server is never touched.
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") || strings.HasPrefix(kv, "TMUX_TMPDIR=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env, "TMUX_TMPDIR="+tmpDir)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	t.Cleanup(func() {
+		_, _ = runTmux("kill-server")
+	})
+
+	sessName := `dev\pipe|中文`
+	winName := `win\name 中文`
+	if out, err := runTmux("new-session", "-d", "-s", sessName, "-n", winName, "-c", workDir, "sleep 30"); err != nil {
+		t.Fatalf("tmux new-session failed: %v (%s)", err, out)
+	}
+	if out, err := runTmux("split-window", "-t", "$0", "-c", workDir, "sleep 30"); err != nil {
+		t.Fatalf("tmux split-window failed: %v (%s)", err, out)
+	}
+	if out, err := runTmux("select-pane", "-T", `Approve\x | 中文`); err != nil {
+		t.Fatalf("tmux select-pane -T failed: %v (%s)", err, out)
+	}
+	if out, err := runTmux("resize-pane", "-Z"); err != nil {
+		t.Fatalf("tmux resize-pane -Z failed: %v (%s)", err, out)
+	}
+
+	us := "\x1f"
+	formatStr := strings.Join([]string{
+		"#{socket_path}", "#{pid}", "#{session_id}", "#{session_name}", "#{session_attached}",
+		"#{window_id}", "#{window_index}", "#{window_name}", "#{window_active}", "#{window_zoomed_flag}",
+		"#{pane_id}", "#{pane_index}", "#{pane_pid}", "#{pane_tty}", "#{pane_current_command}",
+		"#{pane_current_path}", "#{pane_active}", "#{pane_dead}", "#{?@corral_ephemeral,1,0}", "#{pane_title}",
+	}, us)
+	raw, err := runTmux("list-panes", "-a", "-F", formatStr)
+	if err != nil {
+		t.Fatalf("tmux list-panes failed: %v (%s)", err, raw)
+	}
+
+	panes := parseTmuxListPanes(raw)
+	if len(panes) != 2 {
+		t.Fatalf("parseTmuxListPanes(real tmux) got %d panes, want 2 (raw=%q)", len(panes), raw)
+	}
+	foundZoomedActive := false
+	for _, p := range panes {
+		if !strings.HasPrefix(p.SocketPath, tmpDir) {
+			t.Fatalf("unexpected socket_path %q (want under %q)", p.SocketPath, tmpDir)
+		}
+		if !isDigits(p.ServerPID) || !tmuxSessionIDRE.MatchString(p.SessionID) || !tmuxWindowIDRE.MatchString(p.WindowID) || !tmuxPane.MatchString(p.PaneID) {
+			t.Fatalf("invalid IDs in real tmux pane: %+v", p)
+		}
+		if p.SessionName != sessName {
+			t.Fatalf("SessionName = %q, want %q (raw=%q)", p.SessionName, sessName, raw)
+		}
+		if p.WindowName != winName {
+			t.Fatalf("WindowName = %q, want %q (raw=%q)", p.WindowName, winName, raw)
+		}
+		if p.CurrentPath != workDir {
+			t.Fatalf("CurrentPath = %q, want %q", p.CurrentPath, workDir)
+		}
+		if !p.WindowZoomed {
+			t.Fatalf("expected WindowZoomed=true after resize-pane -Z: %+v", p)
+		}
+		if p.PaneActive && p.PaneTitle == `Approve\x | 中文` {
+			foundZoomedActive = true
+		}
+	}
+	if !foundZoomedActive {
+		t.Fatalf("expected active zoomed pane with special-char title, got %+v (raw=%q)", panes, raw)
+	}
+}
+
+func TestTmuxScanFailureAndTruncationPreserveSnapshot(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "", true
+	})
+	h := newHarness(t)
+	uid := int64(h.admin().do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sess := &term.Session{
+		ID: "tmux-fail-sess", OwnerID: uid, HostID: 1, HostName: "devbox", HostConfig: "cfg1",
+		Persistence: store.PersistTmux, TmuxSession: "dev",
+	}
+	sess.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	host := &store.Host{ID: 1, Name: "devbox"}
+	sidA := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	var scanMu sync.Mutex
+	var currentScan string
+	var currentErr error
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		scanMu.Lock()
+		s, e := currentScan, currentErr
+		scanMu.Unlock()
+		return []byte(s), e
+	}
+
+	nowSec := time.Now().Unix()
+	goodScan := func(pStatus, pWait string) string {
+		return strings.Join([]string{
+			"tmuxpanes=" + tmuxPaneLine("/tmp/tmux/default", "900", "$0", "dev", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", "claude", "/home/alice/api", 1, 0, 0, "API Task"),
+			fmt.Sprintf("hostnow=%d", nowSec),
+			fmt.Sprintf("pid=501\nstart=10\nbtime=1700000000\nhz=100\nfg=1\nprocstart=10\nsid=%s\nlog=/home/alice/.claude/projects/a/%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/home/alice/api\nanc=100:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=%s\nTMUX=/tmp/tmux/default,900,0\nTMUX_PANE=%%0", sidA, sidA, nowSec, pStatus, pWait),
+		}, "\x00")
+	}
+
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 1, hostConfig: "cfg1"},
+		sessions: map[string]*tmuxWatchedSession{sess.ID: {sess: sess, host: host, tracker: newTmuxSessionTracker()}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{sess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.tmuxWatch.remove(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// Prime working, then enter blocked (sends 1 alert).
+	currentScan = goodScan("busy", "")
+	w.scanOnce(context.Background())
+	currentScan = goodScan("waiting", "permission prompt")
+	w.scanOnce(context.Background())
+	waitForNotes(t, notes, mu, 1, time.Second)
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	baseInterval := w.nextInterval()
+
+	// 1. list-panes failure -> must keep last snapshot, NOT retract alert, increase failCount & backoff.
+	scanMu.Lock()
+	currentScan = "tmuxpanes_err=failed\x00hostnow=" + fmt.Sprintf("%d", nowSec)
+	scanMu.Unlock()
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+
+	// 2. list-panes truncated -> must keep last snapshot, NOT retract alert.
+	scanMu.Lock()
+	currentScan = "tmuxpanes_err=truncated\x00hostnow=" + fmt.Sprintf("%d", nowSec)
+	scanMu.Unlock()
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+
+	// Verify alert was NOT retracted and panes were NOT dropped.
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("failed/truncated scans must not retract alerts, got %+v", *notes)
+	}
+	mu.Unlock()
+	if len(w.lastPanes) != 1 || w.failCount != 2 {
+		t.Fatalf("expected preserved snapshot (1 pane) and failCount=2, got panes=%d failCount=%d", len(w.lastPanes), w.failCount)
+	}
+	if backed := w.nextInterval(); backed <= baseInterval {
+		t.Fatalf("expected failure backoff > %v, got %v", baseInterval, backed)
+	}
+
+	// 3. Zero valid rows after validation (corrupt lines) with non-empty prior snapshot -> 3rd failure marks Lost=true while preserving panes!
+	scanMu.Lock()
+	currentScan = "tmuxpanes=corrupt\\037line\x00hostnow=" + fmt.Sprintf("%d", nowSec)
+	scanMu.Unlock()
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+
+	var sum tmuxSummary
+	if err := json.Unmarshal(sess.Info().Meta, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if !sum.Lost || len(sum.Workspaces) != 1 || len(sum.Workspaces[0].Agents) != 1 {
+		t.Fatalf("after 3 failures expected Lost=true with preserved panes, got %+v", sum)
+	}
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("corrupt zero-row scan must not retract alerts, got %+v", *notes)
+	}
+	mu.Unlock()
+}
+
+func TestTmuxServerIdentityAndRestart(t *testing.T) {
+	// 1. parseTmuxSessionIdentity handles full identity and legacy session-id-only output.
+	if sid, spid, sock := parseTmuxSessionIdentity("$6 504 /tmp/tmux-1000/default\n"); sid != "$6" || spid != "504" || sock != "/tmp/tmux-1000/default" {
+		t.Fatalf("parseTmuxSessionIdentity full = (%q, %q, %q)", sid, spid, sock)
+	}
+	if sid, spid, sock := parseTmuxSessionIdentity("$7\n"); sid != "$7" || spid != "" || sock != "" {
+		t.Fatalf("parseTmuxSessionIdentity legacy = (%q, %q, %q)", sid, spid, sock)
+	}
+
+	// 2. Server PID changes (tmux server restarted and reused $0 for another session "other"):
+	//    watcher must NOT accept $0 from server 999 under old binding (504, $0),
+	//    must emit StatusGone for old panes, clear old binding, and mark Lost=true.
+	h := newHarness(t)
+	uid := int64(h.admin().do("GET", "/api/me", nil).json()["id"].(float64))
+	sess := &term.Session{
+		ID: "tmux-srv-restart", OwnerID: uid, HostID: 1, HostName: "devbox", HostConfig: "cfg1",
+		Persistence: store.PersistTmux, TmuxSession: "dev",
+	}
+	sess.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
+	host := &store.Host{ID: 1, Name: "devbox"}
+	sidA := "11111111-1111-1111-1111-111111111111"
+	sidB := "22222222-2222-2222-2222-222222222222"
+	nowSec := time.Now().Unix()
+
+	var scanOut string
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		return []byte(scanOut), nil
+	}
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 1, hostConfig: "cfg1"},
+		sessions: map[string]*tmuxWatchedSession{sess.ID: {sess: sess, host: host, tracker: newTmuxSessionTracker()}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{sess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() { h.srv.tmuxWatch.remove(sess) })
+
+	// Initial scan on server 504: binds and discovers %0.
+	scanOut = strings.Join([]string{
+		"tmuxpanes=" + tmuxPaneLine("/tmp/tmux-1000/default", "504", "$0", "dev", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", "claude", "/home/alice/dev", 1, 0, 0, "Dev Task"),
+		fmt.Sprintf("hostnow=%d", nowSec),
+		fmt.Sprintf("pid=501\nstart=10\nbtime=1700000000\nhz=100\nfg=1\nprocstart=10\nsid=%s\nlog=/home/alice/.claude/projects/a/%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/home/alice/dev\nanc=100:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%0", sidA, sidA, nowSec),
+	}, "\x00")
+	w.scanOnce(context.Background())
+
+	var sum1 tmuxSummary
+	if err := json.Unmarshal(sess.Info().Meta, &sum1); err != nil {
+		t.Fatal(err)
+	}
+	if sum1.ServerPID != "504" || sum1.SocketPath != "/tmp/tmux-1000/default" || len(sum1.Workspaces) != 1 {
+		t.Fatalf("unexpected initial server-bound summary: %+v", sum1)
+	}
+
+	// Server restarts with PID 999 and reuses $0 for a completely different session "secret"!
+	scanOut = strings.Join([]string{
+		"tmuxpanes=" + tmuxPaneLine("/tmp/tmux-1000/default", "999", "$0", "secret", 1, "@0", 0, "priv", 1, "%0", 0, 200, "/dev/pts/2", "claude", "/home/alice/secret", 1, 0, 0, "Secret Task"),
+		fmt.Sprintf("hostnow=%d", nowSec+5),
+		fmt.Sprintf("pid=601\nstart=20\nbtime=1700000000\nhz=100\nfg=1\nprocstart=20\nsid=%s\nlog=/home/alice/.claude/projects/b/%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/2\ncwd=/home/alice/secret\nanc=200:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,999,0\nTMUX_PANE=%%0", sidB, sidB, nowSec+5),
+	}, "\x00")
+	w.scanOnce(context.Background())
+
+	var sum2 tmuxSummary
+	if err := json.Unmarshal(sess.Info().Meta, &sum2); err != nil {
+		t.Fatal(err)
+	}
+	if !sum2.Lost || len(sum2.Workspaces) != 0 {
+		t.Fatalf("server PID change must mark session Lost with 0 workspaces (never adopt reused $0), got %+v", sum2)
+	}
+	if sess.CurrentTmuxSessionID() != "" {
+		t.Fatalf("stale session_id binding must be cleared on server change, got %q", sess.CurrentTmuxSessionID())
+	}
+	if srvPID, _ := sess.CurrentTmuxServerIdentity(); srvPID != "" {
+		t.Fatalf("stale server_pid binding must be cleared on server change, got %q", srvPID)
+	}
+	if _, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%0", time.Minute); state == tmuxCacheHit {
+		t.Fatal("recentPane must not hit after server PID changed")
+	}
+}
+
+func TestTmuxWatcherSnapshotImmutableConcurrentRace(t *testing.T) {
+	h := newHarness(t)
+	uid := int64(h.admin().do("GET", "/api/me", nil).json()["id"].(float64))
+	sess1 := &term.Session{ID: "tmux-race-1", OwnerID: uid, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sess2 := &term.Session{ID: "tmux-race-2", OwnerID: uid, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sess1.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	sess2.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+
+	codexSID := "aaaaaaaa-1111-4222-8333-444444444444"
+	codexLog := "/home/alice/.codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-" + codexSID + ".jsonl"
+	nowMs := time.Now().UnixMilli()
+
+	w := &tmuxHostWatcher{
+		mgr: &h.srv.tmuxWatch,
+		key: tmuxHostKey{ownerID: uid, hostID: 1, hostConfig: "cfg1"},
+		sessions: map[string]*tmuxWatchedSession{
+			sess1.ID: {sess: sess1, tracker: newTmuxSessionTracker()},
+			sess2.ID: {sess: sess2, tracker: newTmuxSessionTracker()},
+		},
+		lastSnapAt: time.Now(),
+		lastPanes: []tmuxPaneRecord{
+			{SocketPath: "/tmp/tmux/default", ServerPID: "900", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%0", PaneTTY: "/dev/pts/1"},
+		},
+		lastLocated: convoLocated{
+			procs: []convoProc{
+				{pid: 700, start: 100, started: nowMs - 60000, agent: "codex", sid: convoNoSession, log: "", cwd: "/home/alice/work", tmuxServerPID: "900", tmuxPane: "%0", tty: "/dev/pts/1"},
+			},
+			cands: []convoCand{
+				{log: codexLog, cwd: "/home/alice/work", began: nowMs - 50000, wrote: nowMs - 1000},
+			},
+			hostNow: nowMs,
+		},
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{sess1.ID: w, sess2.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.tmuxWatch.remove(sess1)
+		h.srv.tmuxWatch.remove(sess2)
+	})
+
+	// Concurrently read the same physical pane from two goroutines and perform
+	// request-level mutations (daemonLogFor + OpenCode-style sid/log writes).
+	var wg sync.WaitGroup
+	for i, s := range []*term.Session{sess1, sess2} {
+		wg.Add(1)
+		go func(idx int, sess *term.Session) {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				rp, rl, _, state := h.srv.tmuxWatch.recentPane(sess, "%0", time.Minute)
+				if state != tmuxCacheHit {
+					t.Errorf("goroutine %d: expected tmuxCacheHit, got %v", idx, state)
+					return
+				}
+				p := pickConvoProc(rl.procs, "tmux", rp.PaneID, "", rp.ServerPID, rp.PaneTTY, "")
+				if p == nil {
+					t.Errorf("goroutine %d: pickConvoProc returned nil", idx)
+					return
+				}
+				h.srv.daemonLogFor("host:1", p, rl)
+				p.sid = fmt.Sprintf("req-%d-%d", idx, iter)
+				p.log = fmt.Sprintf("/tmp/req-%d-%d.jsonl", idx, iter)
+			}
+		}(i, s)
+	}
+	wg.Wait()
+
+	// Shared watcher snapshot must remain completely untouched.
+	if w.lastLocated.procs[0].sid != convoNoSession || w.lastLocated.procs[0].log != "" {
+		t.Fatalf("watcher snapshot was mutated in place: %+v", w.lastLocated.procs[0])
+	}
+}
+
+func TestTmuxNotifyDedupMergedViewingZoomAndDevin(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "", true
+	})
+
+	h := newHarness(t)
+	uid := int64(h.admin().do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Two Corral sessions attached to the SAME tmux session ($0 on server 900).
+	sessA := &term.Session{ID: "tmux-dup-aaaa", OwnerID: uid, HostID: 1, HostName: "devbox", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sessB := &term.Session{ID: "tmux-dup-bbbb", OwnerID: uid, HostID: 1, HostName: "devbox", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sessA.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	sessB.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	host := &store.Host{ID: 1, Name: "devbox"}
+
+	sidA := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	sidB := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	var scanMu sync.Mutex
+	var currentScan string
+	setScan := func(zoomed int, p0Status, p0Wait, p1Status, p1Wait string) {
+		nowSec := time.Now().Unix()
+		s := strings.Join([]string{
+			"tmuxpanes=" + strings.Join([]string{
+				// Both %0 (active) and %1 (inactive) live in active window @0.
+				tmuxPaneLineZoomed("/tmp/tmux/default", "900", "$0", "dev", 2, "@0", 0, "main", 1, zoomed, "%0", 0, 100, "/dev/pts/1", "claude", "/home/alice/a", 1, 0, 0, "Pane 0"),
+				tmuxPaneLineZoomed("/tmp/tmux/default", "900", "$0", "dev", 2, "@0", 0, "main", 1, zoomed, "%1", 1, 200, "/dev/pts/2", "claude", "/home/alice/b", 0, 0, 0, "Pane 1"),
+			}, "\n"),
+			fmt.Sprintf("hostnow=%d", nowSec),
+			fmt.Sprintf("pid=501\nstart=10\nbtime=1700000000\nhz=100\nfg=1\nprocstart=10\nsid=%s\nlog=/home/alice/.claude/projects/a/%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/home/alice/a\nanc=100:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=%s\nTMUX=/tmp/tmux/default,900,0\nTMUX_PANE=%%0", sidA, sidA, nowSec, p0Status, p0Wait),
+			fmt.Sprintf("pid=502\nstart=20\nbtime=1700000000\nhz=100\nfg=1\nprocstart=20\nsid=%s\nlog=/home/alice/.claude/projects/b/%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/2\ncwd=/home/alice/b\nanc=200:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=%s\nTMUX=/tmp/tmux/default,900,0\nTMUX_PANE=%%1", sidB, sidB, nowSec, p1Status, p1Wait),
+		}, "\x00")
+		scanMu.Lock()
+		currentScan = s
+		scanMu.Unlock()
+	}
+
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		scanMu.Lock()
+		s := currentScan
+		scanMu.Unlock()
+		return []byte(s), nil
+	}
+	w := &tmuxHostWatcher{
+		mgr: &h.srv.tmuxWatch,
+		key: tmuxHostKey{ownerID: uid, hostID: 1, hostConfig: "cfg1"},
+		sessions: map[string]*tmuxWatchedSession{
+			sessA.ID: {sess: sessA, host: host, tracker: newTmuxSessionTracker()},
+			sessB.ID: {sess: sessB, host: host, tracker: newTmuxSessionTracker()},
+		},
+		nudgeCh: make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{sessA.ID: w, sessB.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.tmuxWatch.remove(sessA)
+		h.srv.tmuxWatch.remove(sessB)
+		h.srv.notifyWg.Wait()
+	})
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	// Prime both working.
+	setScan(0, "busy", "", "busy", "")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	resetNotes()
+
+	// 1. Two Corral sessions watch the same tmux session -> %0 going blocked MUST push ONLY ONCE!
+	setScan(0, "waiting", "permission prompt", "busy", "")
+	w.scanOnce(context.Background())
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated alert across 2 sessions, got %d: %+v", len(*notes), *notes)
+	}
+	mu.Unlock()
+	if got[0].Kind != "needs" {
+		t.Fatalf("unexpected note kind: %+v", got[0])
+	}
+
+	// 2. Devin probe on the same already-blocked pane %0 must use paneID="%0" and NOT duplicate!
+	stDevin := &convoState{bind: &convoBind{Pane: "%0", PID: 501, Start: 10, Session: "cuddly-dime", Agent: "devin"}}
+	if fn := h.srv.prepareDevinWaitNotify(sessB, stDevin, &convo.DevinApproval{Kind: "exec", Title: "npm test"}, false, true); fn != nil {
+		t.Fatal("prepareDevinWaitNotify must suppress duplicate wait when tmux watcher already tracks pane as blocked")
+	}
+
+	// Reset %0 back to working.
+	resetNotes()
+	setScan(0, "busy", "", "busy", "")
+	w.scanOnce(context.Background())
+	waitForNotes(t, notes, mu, 1, time.Second) // handled replacement
+	h.srv.notifyWg.Wait()
+	resetNotes()
+
+	// 3. Merged viewing suppression: user views %0 via sessB -> sessA's notification MUST be suppressed!
+	h.srv.looks.note(sessB.ID, "%0", "lookid-bbbbbbbb")
+	if !h.srv.paneWatched(sessA.ID, "%0") {
+		t.Fatal("paneWatched(sessA, %0) must be true when peer sessB is viewing %0")
+	}
+	setScan(0, "waiting", "permission prompt", "busy", "")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("viewing via peer sessB must suppress alert on sessA too, got %+v", *notes)
+	}
+	mu.Unlock()
+	h.srv.looks.end(sessB.ID, "%0", "lookid-bbbbbbbb")
+
+	// Reset both to working.
+	setScan(0, "busy", "", "busy", "")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	resetNotes()
+
+	// 4. Zoom visibility: sessA is open in a Terminal tab (vis.watched), and window @0 is ZOOMED on %0!
+	//    %0 (active, zoomed) is visible -> suppressed; %1 (inactive, hidden by zoom) -> MUST STILL PUSH!
+	ls := &liveSocket{}
+	h.srv.vis.set(sessA.ID, ls, true)
+	defer h.srv.vis.drop(sessA.ID, ls)
+
+	setScan(1, "waiting", "permission prompt", "waiting", "permission prompt")
+	w.scanOnce(context.Background())
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 1 || !strings.Contains((*notes)[0].URL, "pane=%251") {
+		t.Fatalf("expected only zoom-hidden pane %%1 to notify, got %+v", *notes)
+	}
+	mu.Unlock()
+}
+
+func TestTmuxCodexCompletionAndInterruptSuppression(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return "", "", false
+	})
+
+	h := newHarness(t)
+	uid := int64(h.admin().do("GET", "/api/me", nil).json()["id"].(float64))
+	sess := &term.Session{ID: "tmux-codex-sess", OwnerID: uid, HostID: 1, HostName: "devbox", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sess.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	host := &store.Host{ID: 1, Name: "devbox"}
+	sidC := "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+	var scanMu sync.Mutex
+	var currentScan string
+	setCodexScan := func(hostNowSec, logMtimeSec int64, logState string) {
+		s := strings.Join([]string{
+			"tmuxpanes=" + tmuxPaneLine("/tmp/tmux/default", "900", "$0", "dev", 1, "@0", 0, "cli", 1, "%0", 0, 100, "/dev/pts/1", "codex", "/home/alice/cli", 1, 0, 0, "Refactor"),
+			fmt.Sprintf("hostnow=%d", hostNowSec),
+			fmt.Sprintf("pid=601\nstart=10\nbtime=1700000000\nhz=100\nfg=1\nprocstart=10\nsid=%s\nlog=/home/alice/.codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-%s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/home/alice/cli\nanc=100:bash,\nagent=codex\nvia=\nep=\nauth=\nac=\nprocstatus=\nwaitingfor=\nlogstate=%s\nTMUX=/tmp/tmux/default,900,0\nTMUX_PANE=%%0", sidC, sidC, logMtimeSec, logState),
+		}, "\x00")
+		scanMu.Lock()
+		currentScan = s
+		scanMu.Unlock()
+	}
+
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		scanMu.Lock()
+		s := currentScan
+		scanMu.Unlock()
+		return []byte(s), nil
+	}
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 1, hostConfig: "cfg1"},
+		sessions: map[string]*tmuxWatchedSession{sess.ID: {sess: sess, host: host, tracker: newTmuxSessionTracker()}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{sess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.tmuxWatch.remove(sess)
+		h.srv.notifyWg.Wait()
+	})
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	baseSec := time.Now().Unix()
+
+	// 1. Prime Codex working (task_started).
+	setCodexScan(baseSec, baseSec, "working:turn-1")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+
+	// 2. 30 seconds pass with NO writes (well past 8s window) and even unknown tail "":
+	//    must stay working, NEVER falsely report done!
+	setCodexScan(baseSec+30, baseSec, "")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	if st, _, ok := h.srv.tmuxWatch.paneInfo(sess.ID, "%0"); !ok || st != herdr.StatusWorking {
+		t.Fatalf("Codex without explicit end event must stay working, got %q (ok=%v)", st, ok)
+	}
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("Codex pause must not push done alert, got %+v", *notes)
+	}
+	mu.Unlock()
+
+	// 3. Explicit task_complete arrives -> transitions working -> done and pushes 1 done alert!
+	setCodexScan(baseSec+35, baseSec+35, "complete:turn-1")
+	w.scanOnce(context.Background())
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if got[0].Kind != "done" {
+		t.Fatalf("expected done alert on task_complete, got %+v", got[0])
+	}
+	h.srv.tmuxWatch.markSeen(sess, "%0")
+	resetNotes()
+
+	// 4. Fast turn starts AND finishes between two polls (idle with turn-1 -> complete:turn-2):
+	//    detects new completion mark and pushes done alert!
+	setCodexScan(baseSec+50, baseSec+49, "complete:turn-2")
+	w.scanOnce(context.Background())
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if got[0].Kind != "done" {
+		t.Fatalf("expected done alert on fast turn between polls, got %+v", got[0])
+	}
+	h.srv.tmuxWatch.markSeen(sess, "%0")
+	resetNotes()
+
+	// 5. User clicks Stop (interrupt) in Corral while turn-3 is working:
+	//    armed via notify_gate.go mayMarkRoundInterrupted -> when turn ends, NO done alert and Interrupted=true!
+	setCodexScan(baseSec+60, baseSec+60, "working:turn-3")
+	w.scanOnce(context.Background())
+	rWorking := h.srv.paneRound(sess.ID, "%0")
+	if rWorking <= 0 {
+		t.Fatalf("paneRound must return positive round for tmux pane, got %d", rWorking)
+	}
+	if !h.srv.mayMarkRoundInterrupted(sess.ID, "%0", rWorking, doneDecisionEvidence{
+		LiveRead: true, Complete: true, Positive: true, Round: rWorking, ArmNext: true, Source: "user_stop",
+	}) {
+		t.Fatal("mayMarkRoundInterrupted must accept live user_stop evidence for tmux pane")
+	}
+	setCodexScan(baseSec+62, baseSec+62, "complete:turn-3")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("interrupted tmux turn must NOT push done alert, got %+v", *notes)
+	}
+	mu.Unlock()
+	var sum tmuxSummary
+	if err := json.Unmarshal(sess.Info().Meta, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Workspaces) != 1 || sum.Workspaces[0].Agents[0].Status != herdr.StatusIdle || !sum.Workspaces[0].Agents[0].Interrupted {
+		t.Fatalf("expected idle+interrupted after user stop, got %+v", sum.Workspaces)
+	}
+
+	// 6. Codex turn_aborted(reason=interrupted) directly from log also suppresses done!
+	h.srv.clearPaneDoneSuppress(sess.ID, "%0")
+	setCodexScan(baseSec+70, baseSec+70, "working:turn-4")
+	w.scanOnce(context.Background())
+	setCodexScan(baseSec+72, baseSec+72, "aborted_interrupted:turn-4")
+	w.scanOnce(context.Background())
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("turn_aborted(interrupted) must NOT push done alert, got %+v", *notes)
+	}
+	mu.Unlock()
+}
+
+func TestTmuxLegacyEmptyPaneConvoBoundAndReloc(t *testing.T) {
+	h := newHarness(t)
+	sess := &term.Session{ID: "tmux-legacy-sess", OwnerID: 1, HostID: 1, Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sid := "11111111-2222-4333-8444-555555555555"
+	logPath := "/home/alice/.codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-" + sid + ".jsonl"
+
+	// Legacy client reads without ?pane=, creating state under sess.ID + "\x00".
+	legacySt := h.srv.convos.get(convoStateKey(sess, ""))
+	defer legacySt.done()
+	legacySt.mu.Lock()
+	legacySt.bind = &convoBind{PID: 501, Start: 10, Session: sid, Agent: "codex", Pane: "%0"}
+	legacySt.log = logPath
+	legacySt.sid = sid
+	legacySt.mu.Unlock()
+
+	// Matching pane/PID/start falls back to legacy key cleanly.
+	gotLog, gotSID, why := h.srv.convoBound(context.Background(), sess, "%0", 501, 10)
+	if gotLog != logPath || gotSID != sid || why != "" {
+		t.Fatalf("convoBound legacy fallback = (%q, %q, %q), want (%q, %q, \"\")", gotLog, gotSID, why, logPath, sid)
+	}
+	// Mismatched pane or PID must NOT match legacy key.
+	if l, s, _ := h.srv.convoBound(context.Background(), sess, "%2", 501, 10); l != "" || s != "" {
+		t.Fatalf("convoBound must reject wrong pane on legacy fallback, got (%q, %q)", l, s)
+	}
+	if l, s, _ := h.srv.convoBound(context.Background(), sess, "%0", 999, 10); l != "" || s != "" {
+		t.Fatalf("convoBound must reject wrong PID on legacy fallback, got (%q, %q)", l, s)
+	}
+
+	// convoRelocNow on "%0" must invalidate BOTH per-pane state AND legacy empty-pane state.
+	paneSt := h.srv.convos.get(convoStateKey(sess, "%0"))
+	defer paneSt.done()
+	h.srv.convoRelocNow(sess, "%0")
+	if paneSt.relocAfter.Load() == 0 {
+		t.Fatal("convoRelocNow did not invalidate per-pane state")
+	}
+	if legacySt.relocAfter.Load() == 0 {
+		t.Fatal("convoRelocNow did not invalidate legacy empty-pane state")
+	}
+}
+
+func TestTmuxOpenNPanesRemoteExecCount(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	sftpRoot := t.TempDir()
+	const numPanes = 8
+
+	nowSec := time.Now().Unix()
+	var paneLines []string
+	var procRecs []string
+	for i := 0; i < numPanes; i++ {
+		sid := fmt.Sprintf("11111111-1111-4111-8111-%012d", i+1)
+		logPath := filepath.Join(sftpRoot, sid+".jsonl")
+		body := fmt.Sprintf(`{"type":"user","uuid":"u%d","message":{"role":"user","content":"hi %d"}}`+"\n"+
+			`{"type":"assistant","uuid":"a%d","message":{"role":"assistant","content":[{"type":"text","text":"reply %d"}]}}`+"\n", i, i, i, i)
+		if err := os.WriteFile(logPath, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paneLines = append(paneLines, tmuxPaneLine(
+			"/tmp/tmux-1000/default", "900", "$0", "dev", 1,
+			"@0", 0, "work", 1,
+			fmt.Sprintf("%%%d", i), i, int64(100+i), fmt.Sprintf("/dev/pts/%d", i+1),
+			"claude", "/home/alice/p", 0, 0, 0, fmt.Sprintf("Pane %d", i),
+		))
+		procRecs = append(procRecs, fmt.Sprintf(
+			"pid=%d\nstart=%d\nbtime=1700000000\nhz=100\nfg=1\nprocstart=%d\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/%d\ncwd=/home/alice/p\nanc=%d:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,900,0\nTMUX_PANE=%%%d",
+			500+i, 10+i, 10+i, sid, logPath, nowSec, i+1, 100+i, i,
+		))
+	}
+	tmuxAllOut := strings.Join(append([]string{
+		"tmuxpanes=" + strings.Join(paneLines, "\n"),
+		fmt.Sprintf("hostnow=%d", nowSec),
+	}, procRecs...), "\x00")
+
+	var locateExecs atomic.Int32
+	var lightCheckExecs atomic.Int32
+	srv := h.sshServer(sftpRoot)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case strings.Contains(cmd, ` corral 'tmux_all' `):
+			locateExecs.Add(1)
+			return sshExecReply(tmuxAllOut, 0)
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 900 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_tty} #{pane_title}"):
+			lightCheckExecs.Add(1)
+			return sshExecReply("panemissing=1\x00", 0)
+		case strings.Contains(cmd, "sessions/"):
+			return sshExecReply("", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(hr.json()["id"].(float64))})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+
+	// Wait until the initial watcher scan has fully completed and published meta
+	// (ensuring lastSnapAt and convoScans.seed have already finished).
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	eventually(t, "initial watcher scan", func() bool {
+		s, err := h.terms.Get(uid, sessID)
+		return err == nil && s.CurrentTmuxSessionID() == "$0" && len(s.Info().Meta) > 0 && locateExecs.Load() >= 1
+	})
+
+	// Phase 1: With watcher cache fresh, opening panes reuses it with 0 extra scans.
+	locateExecs.Store(0)
+	rCached := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%250", sessID), nil)
+	mustStatus(t, rCached, http.StatusOK, "cached pane %0")
+	if got := locateExecs.Load(); got != 0 {
+		t.Fatalf("fresh watcher cache should serve pane %%0 with 0 extra scans, got %d", got)
+	}
+
+	// Phase 2: Clear watcher cache, convoScans, and convo states so all N=8 panes
+	// must locate cold simultaneously.
+	h.srv.tmuxWatch.mu.Lock()
+	if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+		w.mu.Lock()
+		w.lastSnapAt = time.Time{}
+		w.mu.Unlock()
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+	h.srv.convoScans.mu.Lock()
+	h.srv.convoScans.m = nil
+	h.srv.convoScans.last = nil
+	h.srv.convoScans.mu.Unlock()
+	h.srv.convos.mu.Lock()
+	h.srv.convos.m = nil
+	h.srv.convos.mu.Unlock()
+	locateExecs.Store(0)
+
+	// Open all N=8 panes concurrently.
+	var wg sync.WaitGroup
+	errs := make(chan string, numPanes)
+	for i := 0; i < numPanes; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%25%d", sessID, idx), nil)
+			if r.Status != http.StatusOK || !strings.Contains(string(r.Body), fmt.Sprintf("reply %d", idx)) {
+				errs <- fmt.Sprintf("pane %%%d: status=%d body=%s", idx, r.Status, string(r.Body))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+
+	// Opening N=8 panes must coalesce onto 1 shared full-host scan (O(1), NOT linear in N)!
+	if got := locateExecs.Load(); got != 1 {
+		t.Fatalf("opening %d tmux panes executed %d full /proc scans, want 1 (O(1) shared scan)", numPanes, got)
+	}
+	if got := lightCheckExecs.Load(); got != 0 {
+		t.Fatalf("expected 0 lightweight fallback checks when all panes were in shared list-panes, got %d", got)
+	}
+
+	// Querying a pane (%99) absent from the cached list-panes runs only the lightweight
+	// display-message check without triggering a new /proc scan!
+	rMissing := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%2599", sessID), nil)
+	mustStatus(t, rMissing, http.StatusOK, "missing pane check")
+	if got := locateExecs.Load(); got != 1 {
+		t.Fatalf("missing pane must reuse shared /proc scan (got %d full scans, want 1)", got)
+	}
+	if got := lightCheckExecs.Load(); got != 1 {
+		t.Fatalf("missing pane must run 1 lightweight display-message check, got %d", got)
+	}
+}
+
+func TestTmuxWatchLifecycleFallbackAndMonotonicPublish(t *testing.T) {
+	h := newHarness(t)
+
+	// 1. Session that already fell back to plain shell ("none") must not be registered.
+	plainSess := &term.Session{ID: "plain-fallback-sess", OwnerID: 1, HostID: 1, Persistence: store.PersistNone}
+	h.srv.tmuxWatch.add(plainSess, &store.Host{ID: 1, Name: "box"})
+	h.srv.tmuxWatch.mu.Lock()
+	_, registered := h.srv.tmuxWatch.sessToHost[plainSess.ID]
+	h.srv.tmuxWatch.mu.Unlock()
+	if registered {
+		t.Fatal("tmuxWatch.add must reject sessions whose persistence is no longer tmux")
+	}
+
+	// 2. Monotonic publishMeta: newer seq=2 (idle) published before stale seq=1 (done)
+	//    must NOT be overwritten by stale seq=1!
+	tmuxSess := &term.Session{ID: "tmux-mono-sess", OwnerID: 1, HostID: 1, Persistence: store.PersistTmux, TmuxSession: "dev"}
+	ws := &tmuxWatchedSession{sess: tmuxSess, tracker: newTmuxSessionTracker()}
+	doneJSON := []byte(`{"t":"tmux","session":"dev","workspaces":[{"id":"@0","label":"w0","number":0,"status":"done","focused":true,"agents":[{"pane_id":"%0","agent":"claude","status":"done","title":"t","cwd":"/"}]}],"waiting":0}`)
+	idleJSON := []byte(`{"t":"tmux","session":"dev","workspaces":[{"id":"@0","label":"w0","number":0,"status":"idle","focused":true,"agents":[{"pane_id":"%0","agent":"claude","status":"idle","title":"t","cwd":"/"}]}],"waiting":0}`)
+
+	ws.publishMeta(2, idleJSON, nil)
+	ws.publishMeta(1, doneJSON, nil)
+
+	if string(tmuxSess.Info().Meta) != string(idleJSON) {
+		t.Fatalf("stale seq=1 overwrote newer seq=2: got %s, want %s", string(tmuxSess.Info().Meta), string(idleJSON))
+	}
 }

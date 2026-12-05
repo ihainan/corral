@@ -254,24 +254,67 @@ function makeSession(overrides) {
   )
 }
 
-// 2. agentKey for tmux uses immutable session_id so external rename-session preserves key,
-//    and never collides with herdr keys.
+// 2. agentKey for tmux includes server identity (socket_path + server_pid) and
+//    immutable session_id so external rename-session preserves key, server
+//    restarts reusing $N/%N produce a new key, and herdr keys never collide.
 {
   const before = makeSession({
     mux_session: 'old-name',
-    meta: { t: 'tmux', session: 'old-name', session_id: '$4', waiting: 0, workspaces: [] },
+    meta: {
+      t: 'tmux',
+      session: 'old-name',
+      session_id: '$4',
+      server_pid: '504',
+      socket_path: '/tmp/tmux-1000/default',
+      waiting: 0,
+      workspaces: [],
+    },
   })
   const after = makeSession({
     mux_session: 'renamed-session',
-    meta: { t: 'tmux', session: 'renamed-session', session_id: '$4', waiting: 0, workspaces: [] },
+    meta: {
+      t: 'tmux',
+      session: 'renamed-session',
+      session_id: '$4',
+      server_pid: '504',
+      socket_path: '/tmp/tmux-1000/default',
+      waiting: 0,
+      workspaces: [],
+    },
+  })
+  const restarted = makeSession({
+    mux_session: 'old-name',
+    meta: {
+      t: 'tmux',
+      session: 'old-name',
+      session_id: '$4',
+      server_pid: '999',
+      socket_path: '/tmp/tmux-1000/default',
+      waiting: 0,
+      workspaces: [],
+    },
+  })
+  const otherSock = makeSession({
+    mux_session: 'old-name',
+    meta: {
+      t: 'tmux',
+      session: 'old-name',
+      session_id: '$4',
+      server_pid: '504',
+      socket_path: '/tmp/tmux-1000/alt',
+      waiting: 0,
+      workspaces: [],
+    },
   })
   const herdr = makeSession({
     persistence: 'herdr',
     mux_session: 'default',
   })
 
-  assert.equal(agentKey(before, '%3'), '7|tmux||$4|%3')
-  assert.equal(agentKey(after, '%3'), '7|tmux||$4|%3')
+  assert.equal(agentKey(before, '%3'), '7|tmux|/tmp/tmux-1000/default#504|$4|%3')
+  assert.equal(agentKey(after, '%3'), '7|tmux|/tmp/tmux-1000/default#504|$4|%3')
+  assert.notEqual(agentKey(before, '%3'), agentKey(restarted, '%3'))
+  assert.notEqual(agentKey(before, '%3'), agentKey(otherSock, '%3'))
   assert.notEqual(agentKey(before, '%3'), agentKey(herdr, '%3'))
 }
 

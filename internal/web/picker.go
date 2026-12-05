@@ -87,17 +87,49 @@ func herdrDisplayKey(name string) string {
 var tmuxSessionIDRE = regexp.MustCompile(`^\$[0-9]+$`)
 
 // tmuxResolveSessionIDCommand resolves oldName (validated against tmuxNameRE)
-// to its immutable tmux #{session_id} (e.g. "$0") without mutating anything.
+// to its immutable tmux #{session_id} along with server #{pid} and #{socket_path}
+// without mutating anything.
 // Exit code 13 ("no_tmux") indicates tmux is not installed; exit code 11
 // ("missing") indicates the session was not found.
 func tmuxResolveSessionIDCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
 		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
 		`cur_id=$(tmux -u display-message -p -t "=$1:" '#{session_id}' 2>/dev/null); ` +
 		`case "$cur_id" in '$'[0-9]*) case "${cur_id#\$}" in ''|*[!0-9]*) cur_id="" ;; esac;; *) cur_id="" ;; esac; ` +
 		`[ -n "$cur_id" ] || { echo missing; exit 11; }; ` +
-		`printf '%s\n' "$cur_id"`
+		`srv=$(tmux -u display-message -p -t "$cur_id:" '#{pid} #{socket_path}' 2>/dev/null || true); ` +
+		`if [ -n "$srv" ]; then printf '%s %s\n' "$cur_id" "$srv"; else printf '%s\n' "$cur_id"; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// parseTmuxSessionIdentity parses the output of tmuxResolveSessionIDCommand:
+// either "<session_id> <server_pid> <socket_path>" or legacy "<session_id>".
+func parseTmuxSessionIdentity(raw string) (sessionID, serverPID, socketPath string) {
+	line := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if line == "" {
+		return "", "", ""
+	}
+	parts := strings.SplitN(line, " ", 3)
+	if !tmuxSessionIDRE.MatchString(parts[0]) {
+		return "", "", ""
+	}
+	sessionID = parts[0]
+	if len(parts) >= 2 && isDigits(parts[1]) {
+		if n, err := strconv.ParseInt(parts[1], 10, 64); err == nil && n > 0 {
+			serverPID = parts[1]
+		}
+	}
+	if len(parts) == 3 {
+		sock := unescapeTmuxField(parts[2])
+		if isValidTmuxSocketPath(sock) {
+			socketPath = sock
+		}
+	}
+	return sessionID, serverPID, socketPath
 }
 
 // tmuxPrefixCommand reads the effective tmux prefix key for the named session

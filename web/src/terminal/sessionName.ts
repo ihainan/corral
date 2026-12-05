@@ -15,13 +15,19 @@ export function sessionWhich(s: SessionInfo, all: SessionInfo[]): string {
 }
 
 // One agent of one herdr or tmux session on a host, whichever of the gateway's
-// sessions (tabs) shows it. For tmux, keyed by immutable session_id + pane_id
-// so external session/window renames keep tabs, pins and drafts stable.
+// sessions (tabs) shows it. For tmux, keyed by server identity (socket_path +
+// server_pid) + immutable session_id + pane_id so external session/window
+// renames keep tabs, pins and drafts stable while tmux server restarts that
+// reuse $N/%N never collide with stale UI state.
 export function agentKey(s: SessionInfo, pane: string): string {
   if (s.persistence === 'tmux') {
-    const sid = s.meta?.t === 'tmux' && s.meta.session_id ? s.meta.session_id : ''
-    if (sid) return `${s.host_id}|tmux||${sid}|${pane}`
-    return `${s.host_id}|tmux||name:${s.mux_session ?? ''}|${pane}`
+    const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+    const sid = meta?.session_id ?? ''
+    const spid = meta?.server_pid ?? ''
+    const sock = meta?.socket_path ?? ''
+    const srv = sock && spid ? `${sock}#${spid}` : spid || sock
+    if (sid) return `${s.host_id}|tmux|${srv}|${sid}|${pane}`
+    return `${s.host_id}|tmux|${srv}|name:${s.mux_session ?? ''}|${pane}`
   }
   const name = !s.mux_session || s.mux_session === 'default' ? '' : s.mux_session
   return `${s.host_id}|${name}|${pane}`

@@ -665,9 +665,9 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			s.log.Debug("tmux attach: could not resolve session_id", "session", sess.ID, "name", name, "err", err)
 			return
 		}
-		resolved := strings.TrimSpace(string(res.Out))
-		if tmuxSessionIDRE.MatchString(resolved) {
-			sess.SetTmuxSessionID(resolved)
+		resolvedID, serverPID, socketPath := parseTmuxSessionIdentity(string(res.Out))
+		if resolvedID != "" {
+			sess.SetTmuxIdentity(resolvedID, serverPID, socketPath)
 		}
 		return
 	}
@@ -883,7 +883,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 					writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 					return
 				}
-				resolvedID := strings.TrimSpace(string(idRes.Out))
+				resolvedID, _, _ := parseTmuxSessionIdentity(string(idRes.Out))
 				if !tmuxSessionIDRE.MatchString(resolvedID) {
 					opts.closeLocal()
 					auditEnd(muxName, "gone", "")
@@ -1188,12 +1188,12 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusBadGateway, "rename_failed", "could not rename the tmux session on the host")
 					return
 				}
-				resolvedID := strings.TrimSpace(string(idRes.Out))
+				resolvedID, resolvedServerPID, resolvedSocket := parseTmuxSessionIdentity(string(idRes.Out))
 				if !tmuxSessionIDRE.MatchString(resolvedID) {
 					writeError(w, http.StatusConflict, "session_not_found", "the tmux session was not found on the host")
 					return
 				}
-				if !sess.SetTmuxSessionID(resolvedID) {
+				if !sess.SetTmuxIdentity(resolvedID, resolvedServerPID, resolvedSocket) {
 					writeError(w, http.StatusConflict, "session_mismatch", "the tmux session was renamed or replaced outside Corral")
 					return
 				}
