@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -79,7 +81,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	if agent == "claude" {
 		if sem, ok := convo.ParseClaudePromptSemantic(string(shown)); ok {
 			match := s.resolveClaudePromptInstance(ctx, sess, logPath, sem)
-			s.semScreens.remember(digest, semScreenEntry{
+			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
 				sem:            sem,
 				instanceID:     match.ID,
 				instanceStatus: match.Status,
@@ -107,16 +109,14 @@ func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Ses
 	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	raw, err := s.convoTailsOutput(tctx, sess, []string{logPath}, 128<<10)
-	if err != nil {
+	// (The same window corrald checks the instance in before each key: a
+	// question with previews can be one log line far longer than the 16 KiB
+	// the conversation's tails read.)
+	raw, err := sshx.Output(tctx, sess.Client(), claudeInstanceTailCommand(logPath), claudeInstanceTailBytes+64)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
 	}
-	tails := splitTails(string(raw), []string{logPath})
-	tail, ok := tails[logPath]
-	if !ok || strings.TrimSpace(tail) == "" {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
-	}
-	return convo.FindPendingClaudeToolUse([]byte(tail), sem.Kind, sem.ToolName)
+	return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName)
 }
 
 // screenOf: a screen as read (convoScreenCommand's output) as it is shown
@@ -362,4 +362,20 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
 	}
 	return target, "", "", true
+}
+
+// claudeInstanceTailBytes matches corrald's window for the same check
+// (semLogTailBytes): a pending call found here is one it can verify.
+const claudeInstanceTailBytes = 512 << 10
+
+// claudeInstanceTailCommand reads the end of one Claude Code session log,
+// given as an argument (never in the script).
+func claudeInstanceTailCommand(logPath string) string {
+	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && tail -c `+strconv.Itoa(claudeInstanceTailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
+}
+
+// semScreenKey: what a screen read is cached under. Two panes can show the
+// same bytes for different prompts; only the pane that showed it may use it.
+func semScreenKey(sessionID, pane, digest string) string {
+	return sessionID + "\x00" + pane + "\x00" + digest
 }

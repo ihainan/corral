@@ -508,10 +508,29 @@ func TestPaneReplyRepeatsOnlySameInstanceAndState(t *testing.T) {
 		{"same prompt, next step (Enter after the move)", "d3", "toolu_1", "s-cursor-moved", false},
 		{"same prompt, state unknown", "d4", "toolu_1", "", false},
 		{"another prompt", "d5", "toolu_2", "s-cursor-on-2", false},
+		{"another prompt with a byte-identical screen", "d1", "toolu_2", "s-cursor-on-2", false},
 	}
 	for _, c := range cases {
 		if got := last.repeats(c.digest, c.inst, c.state); got != c.want {
 			t.Errorf("%s: repeats=%v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestReplyRefusalBoundsPromptStruct(t *testing.T) {
+	var st replyRefusalStore
+	long := strings.Repeat("x", 5000)
+	opts := make([]convo.PromptOption, 40)
+	for i := range opts {
+		opts[i] = convo.PromptOption{Number: i + 1, Label: long, Description: long}
+	}
+	st.record(ReplyRefusalRecord{Reason: "state_changed", PromptStruct: &convo.PromptSemantic{Question: long, Options: opts}})
+	recs, _ := st.list()
+	if len(recs) != 1 || recs[0].PromptStruct == nil {
+		t.Fatalf("record not kept: %+v", recs)
+	}
+	p := recs[0].PromptStruct
+	if len(p.Question) != replyRefusalMaxField || len(p.Options) != 16 || len(p.Options[0].Description) != replyRefusalMaxField {
+		t.Fatalf("not bounded: q=%d opts=%d desc=%d", len(p.Question), len(p.Options), len(p.Options[0].Description))
 	}
 }

@@ -93,6 +93,7 @@ func (st *replyRefusalStore) record(rec ReplyRefusalRecord) {
 	if len(rec.PromptRegion) > replyRefusalMaxRegionByte {
 		rec.PromptRegion = rec.PromptRegion[:replyRefusalMaxRegionByte]
 	}
+	rec.PromptStruct = boundedPromptStruct(rec.PromptStruct)
 	st.entries = append(st.entries, rec)
 	if len(st.entries) > replyRefusalMaxEntries {
 		drop := len(st.entries) - replyRefusalMaxEntries
@@ -292,4 +293,40 @@ func refusalMetaFromPaneSend(res *proto.PaneSendResult) *gatedRefusalMeta {
 		PromptSummary: res.PromptSummary,
 		Retried:       res.Retried,
 	}
+}
+
+// replyRefusalMaxField caps each text of a recorded prompt (a long command,
+// an option's description), so a record stays near the region's own cap.
+const replyRefusalMaxField = 512
+
+// boundedPromptStruct is a copy of p with every text cut to
+// replyRefusalMaxField bytes and at most 16 options, tabs and review lines.
+func boundedPromptStruct(p *convo.PromptSemantic) *convo.PromptSemantic {
+	if p == nil {
+		return nil
+	}
+	cut := func(v string) string {
+		if len(v) > replyRefusalMaxField {
+			return v[:replyRefusalMaxField]
+		}
+		return v
+	}
+	const maxItems = 16
+	c := *p
+	c.ToolName, c.Subject, c.Question = cut(c.ToolName), cut(c.Subject), cut(c.Question)
+	c.Tabs = append([]convo.PromptTab(nil), c.Tabs[:min(len(c.Tabs), maxItems)]...)
+	for i := range c.Tabs {
+		c.Tabs[i].Label = cut(c.Tabs[i].Label)
+	}
+	c.ReviewSummary = append([]string(nil), c.ReviewSummary[:min(len(c.ReviewSummary), maxItems)]...)
+	for i := range c.ReviewSummary {
+		c.ReviewSummary[i] = cut(c.ReviewSummary[i])
+	}
+	c.Options = append([]convo.PromptOption(nil), c.Options[:min(len(c.Options), maxItems)]...)
+	for i := range c.Options {
+		o := &c.Options[i]
+		o.Label, o.Description, o.Scope, o.Target = cut(o.Label), cut(o.Description), cut(o.Scope), cut(o.Target)
+	}
+	c.CheckedSet = append([]int(nil), c.CheckedSet...)
+	return &c
 }

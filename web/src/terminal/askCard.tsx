@@ -175,9 +175,13 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // Keys, then the screen read again (now and then, for some three seconds
 // in all) until it shows what they were to do; the screen it then shows.
 // Not shown by then, or not read: not known what they did.
-async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean): Promise<Screen> {
+// pin: the prompt instance this answer began on. Every key of one answer is
+// sent for it, so if another prompt (even one that reads the same) has taken
+// its place between two keys, the gateway refuses instead of pressing on.
+async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string): Promise<Screen> {
+  const inst = pin || from.instance_id
   try {
-    await target.reply({ digest: from.digest, ...(from.instance_id ? { instance_id: from.instance_id } : {}), keys })
+    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys })
   } catch (e) {
     if (isCorraldUnknownResult(e) || refused(e)) throw e
     throw new Unsure()
@@ -380,6 +384,7 @@ const MAX_REFLOW_RETRIES = 3
 // same question, re-locates the cursor on the reflowed layout, and continues;
 // if the question actually changed or cannot be identified, refuses immediately.
 export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog, directDigit = false): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   let moves = 0
@@ -402,7 +407,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (!sameQ(q, q0, log)) throw new Unsure()
     if (directDigit && !q.partial && q.tabs.length === 0 && !q.beside) {
       try {
-        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log))
+        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -412,7 +417,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -423,7 +428,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want)
+      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want, pin)
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -436,6 +441,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
 // first when partial) and waits until the terminal screen reflects the flipped
 // tick while all other choices remain unchanged.
 export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   let moves = 0
@@ -467,7 +473,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
       const targetN = cur + (d > 0 ? keys.length : -keys.length)
       try {
-        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
+        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
@@ -489,6 +495,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
           (q.partial || x.partial
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
             : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
+        pin,
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -499,6 +506,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
 
 // Navigates to the Submit row of a multi-select question and presses Enter.
 export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?: AskLog): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -523,7 +531,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     if (!sameQ(q, q0, log)) throw new Unsure()
     if (q.submit?.cursor) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -538,7 +546,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     const stepN = Math.min(4, left)
     const last = stepN === left
     try {
-      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor))
+      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor), pin)
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -807,6 +815,7 @@ const sameReview = (x: AskScreen, r0: R): x is R =>
 // digit shortcuts do not auto-submit on tabbed AskUserQuestion dialogs.
 // Re-verifies that answers and option labels stay unchanged before every step.
 export async function pickReview(target: ReplyTarget, now: Screen, n: number, expected?: R): Promise<Screen> {
+  const pin = now.instance_id
   const initial = at(now)
   const r0 = expected ?? (initial.kind === 'review' ? initial : null)
   if (!r0 || !sameReview(initial, r0)) throw new Unsure()
@@ -834,7 +843,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameReview(x, r0))
+        return await step(target, s, ['enter'], (x) => !sameReview(x, r0), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -845,7 +854,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want)
+      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want, pin)
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue

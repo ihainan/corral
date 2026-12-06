@@ -498,3 +498,37 @@ func TestFindPendingClaudeToolUseIgnoresCallsBeforeTheLastHumanMessage(t *testin
 		t.Fatalf("want ambiguous, got %+v", m)
 	}
 }
+
+func TestStepSemanticKeyRechecksLiveScreenBeforeACommittingKey(t *testing.T) {
+	was, ok := ParseClaudePromptSemantic(mustReadPromptFixture(t, "synthetic-ask-footer-a.txt"))
+	if !ok {
+		t.Fatal("fixture a does not parse")
+	}
+	for _, tc := range []struct {
+		name, live string
+		want       error
+	}{
+		{"cursor moved in the terminal meanwhile", "synthetic-ask-cursor-2.txt", ErrPromptStateChanged},
+		{"another tab shown meanwhile", "synthetic-ask-other-tab.txt", ErrPromptChanged},
+	} {
+		live := mustReadPromptFixture(t, tc.live)
+		sent := false
+		_, err := StepSemanticKey(context.Background(), was, "1",
+			nil,
+			func(context.Context) (string, error) { return live, nil },
+			func(context.Context) error { sent = true; return nil })
+		if !errors.Is(err, tc.want) || sent {
+			t.Errorf("%s: err=%v sent=%v, want %v and no key", tc.name, err, sent, tc.want)
+		}
+	}
+	// Unchanged (a status line ticked): the digit goes.
+	sent := false
+	_, err := StepSemanticKey(context.Background(), was, "1", nil,
+		func(context.Context) (string, error) {
+			return mustReadPromptFixture(t, "synthetic-ask-with-statusbar-a.txt"), nil
+		},
+		func(context.Context) error { sent = true; return nil })
+	if err != nil || !sent {
+		t.Fatalf("unchanged prompt: err=%v sent=%v", err, sent)
+	}
+}

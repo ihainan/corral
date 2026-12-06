@@ -6935,12 +6935,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			// same instance.
 			wantInst := strings.TrimSpace(b.InstanceID)
 			wantState := ""
-			if se, ok := s.semScreens.get(b.Digest); ok {
+			if se, ok := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); ok {
 				if wantInst == "" {
 					wantInst = se.instanceID
 				}
 				if se.sem != nil {
-					wantState = se.sem.StateHash
+					wantState = se.sem.FullHash
 				}
 			}
 			dupAnswered := time.Since(lock.at) < answeredFor && lock.repeats(b.Digest, wantInst, wantState)
@@ -7498,7 +7498,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	case what == "reply":
 		useSem := false
 		if front.agent == "claude" && !b.Fill && text == "" && len(b.Keys) > 0 && s.corraldSupportsSemanticGate(sess) {
-			if semEntry, hasSem := s.semScreens.get(b.Digest); hasSem && semEntry.sem != nil {
+			if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 				useSem = true
 				semExpected = semEntry.sem
 				replyGateForLog = "sem"
@@ -8222,7 +8222,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		answer.digest, answer.instanceID, answer.at = b.Digest, semInstanceID, time.Now()
 		answer.stateHash = ""
 		if semExpected != nil && semInstanceID != "" {
-			answer.stateHash = semExpected.StateHash
+			answer.stateHash = semExpected.FullHash
 		}
 	}
 	switch {

@@ -1213,6 +1213,30 @@ func StepSemanticKey(
 		}
 	}
 
+	// A key that commits by itself (a direct digit, Esc) is checked against
+	// the screen as it is right now, not as the last step left it: nothing
+	// after it would catch a prompt or state that changed in between.
+	if mode == stepModeTerminal {
+		if verifyInstance != nil {
+			if err := verifyInstance(ctx); err != nil {
+				return curSem, err
+			}
+		}
+		live, err := readScreen(ctx)
+		if err != nil {
+			return curSem, err
+		}
+		nowSem, ok := ParseClaudePromptSemantic(live)
+		if !ok {
+			return curSem, ErrMenuUnreadable
+		}
+		if nowSem.Kind != curSem.Kind || nowSem.ContentHash != curSem.ContentHash {
+			return nowSem, ErrPromptChanged
+		}
+		if nowSem.StateHash != curSem.StateHash {
+			return nowSem, ErrPromptStateChanged
+		}
+	}
 	if err := sendKey(ctx); err != nil {
 		return curSem, err
 	}
