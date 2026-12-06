@@ -18,6 +18,10 @@ import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
 
+function isPendingSSO(u: Pick<AdminUser, 'disabled' | 'has_password' | 'last_seen_at' | 'sso'>): boolean {
+  return u.disabled && !u.has_password && !u.last_seen_at && !!u.sso?.length && u.sso.every((i) => !i.last_login_at)
+}
+
 type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
 const USER_SEARCH_FROM = 8 // (users: more than this, and the search shows)
@@ -612,7 +616,24 @@ export function AdminUsersPage() {
                         <td className={u.role === 'admin' ? undefined : 'desk-dim'}>{u.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</td>
                         <td>
                           {u.disabled ? (
-                            <span className="state-danger">{t('admin.detail.statusDisabled')}</span>
+                            isPendingSSO(u) ? (
+                              <span>
+                                <span className="state-danger">{t('admin.detail.statusPending')}</span>
+                                {' · '}
+                                <button
+                                  type="button"
+                                  className="link-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void update(u, { disabled: false })
+                                  }}
+                                >
+                                  {t('admin.enable')}
+                                </button>
+                              </span>
+                            ) : (
+                              <span className="state-danger">{t('admin.detail.statusDisabled')}</span>
+                            )
                           ) : (
                             <span className="desk-dim">{t('admin.detail.statusEnabled')}</span>
                           )}
@@ -764,7 +785,7 @@ export function AdminUsersPage() {
                       // every row with a second line, so rows are one height (ux1101 PG-38).
                       const parts: React.ReactNode[] = []
                       if (u.display_name && u.display_name !== u.username) parts.push(u.username)
-                      if (u.disabled) parts.push(<span key="d" className="state-danger">{t('admin.detail.statusDisabled')}</span>)
+                      if (u.disabled) parts.push(<span key="d" className="state-danger">{t(isPendingSSO(u) ? 'admin.detail.statusPending' : 'admin.detail.statusDisabled')}</span>)
                       if (u.open_sessions > 0) parts.push(t('admin.openSessions', { n: u.open_sessions }))
                       if (u.totp) parts.push(t('admin.twoStep'))
                       // (Single sign-on: as whom at the provider; with no password, its only way in.)
@@ -777,6 +798,11 @@ export function AdminUsersPage() {
                     })()}
                   </AppLink>
                   <div className="row-actions">
+                    {isPendingSSO(u) && (
+                      <button type="button" className="btn" onClick={() => void update(u, { disabled: false })}>
+                        {t('admin.enable')}
+                      </button>
+                    )}
                     <Menu
                       label={u.display_name || u.username}
                       button={(open, toggle) => (

@@ -895,6 +895,13 @@ func (s *Server) apiAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if b.Role != nil {
 		s.audit(r, "user.role", target.Username, map[string]any{"role": *b.Role})
+		if (b.Disabled == nil || !*b.Disabled) && !s.auth.RoleMayUsePassword(*b.Role) {
+			if ended, derr := s.store.DeleteUserPasswordLogins(context.WithoutCancel(r.Context()), id); derr == nil {
+				for _, h := range ended {
+					s.closeSockets(id, h)
+				}
+			}
+		}
 	}
 	if b.Disabled != nil {
 		if *b.Disabled {

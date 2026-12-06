@@ -580,6 +580,15 @@ export function SecurityPolicyPanel({
 
 // E. User detail drawer (desktop / tablet landscape right-side aside).
 
+function isPendingSSOUser(u: Pick<AdminUser, 'disabled' | 'has_password' | 'last_seen_at' | 'sso'>): boolean {
+  return u.disabled && !u.has_password && !u.last_seen_at && !!u.sso?.length && u.sso.every((i) => !i.last_login_at)
+}
+
+function userStatusText(u: Pick<AdminUser, 'disabled' | 'has_password' | 'last_seen_at' | 'sso'>): string {
+  if (!u.disabled) return t('admin.detail.statusEnabled')
+  return t(isPendingSSOUser(u) ? 'admin.detail.statusPending' : 'admin.detail.statusDisabled')
+}
+
 export function UserDetailAside({
   user,
   onClose,
@@ -637,7 +646,7 @@ export function UserDetailAside({
           <span className="desk-dim">
             {user.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
             {' · '}
-            {user.disabled ? <span className="state-danger">{t('admin.detail.statusDisabled')}</span> : t('admin.detail.statusEnabled')}
+            {user.disabled ? <span className="state-danger">{userStatusText(user)}</span> : t('admin.detail.statusEnabled')}
           </span>
         </div>
       </div>
@@ -878,7 +887,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                   <span>{detail.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</span>
                   {' · '}
                   <span className={detail.disabled ? 'state-danger' : undefined}>
-                    {detail.disabled ? t('admin.detail.statusDisabled') : t('admin.detail.statusEnabled')}
+                    {userStatusText(detail)}
                   </span>
                 </div>
               </div>
@@ -888,7 +897,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
               <div>
                 <dt>{t('admin.detail.status')}</dt>
                 <dd className={detail.disabled ? 'state-danger' : undefined}>
-                  {detail.disabled ? t('admin.detail.statusDisabled') : t('admin.detail.statusEnabled')}
+                  {userStatusText(detail)}
                 </dd>
               </div>
               <div>

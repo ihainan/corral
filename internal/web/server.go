@@ -210,9 +210,17 @@ func New(d Deps) *Server {
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
 	if s.cfg.OIDC != nil {
 		s.oidc = auth.NewOIDC(s.cfg.OIDC, s.auth, d.OIDCClient)
+		if s.cfg.OIDC.NeedsApproval() && s.log != nil {
+			s.log.Warn("OIDC is enabled without CORRAL_OIDC_ALLOWED_GROUPS or CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS (and CORRAL_OIDC_OPEN_SIGNUP is off): new SSO accounts will be created disabled until an administrator enables them; set an allowlist or CORRAL_OIDC_OPEN_SIGNUP=true")
+		}
 	}
 	if s.cfg.LocalLogin == config.LocalLoginOff && s.log != nil {
 		s.log.Warn("CORRAL_LOCAL_LOGIN=off: no one can sign in with a password, administrators neither — single sign-on is the only way in")
+	}
+	if s.log != nil {
+		for _, p := range config.BroadTrustedProxies(s.cfg.TrustedProxies) {
+			s.log.Warn("CORRAL_TRUSTED_PROXIES includes a broad subnet; clients inside that range can spoof X-Forwarded-For to bypass IP rate limits and forge audit log addresses — restrict it to the reverse proxy's exact IP or a small dedicated proxy subnet", "prefix", p.String())
+		}
 	}
 	if s.notifier != nil {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)

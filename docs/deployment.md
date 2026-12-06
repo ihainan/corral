@@ -50,9 +50,18 @@ services:
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      CORRAL_TRUSTED_PROXIES: 172.16.0.0/12  # reverse proxy network as the container sees it
+      # Trust only the reverse proxy's exact IP (e.g. 127.0.0.1/32 for a proxy on the host)
+      # or this small dedicated subnet shared exclusively by Corral and the reverse proxy.
+      CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
+    networks: [proxy]
     volumes:
       - corral-data:/data
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/29
 
 volumes:
   corral-data:
@@ -100,7 +109,10 @@ Serve Corral over HTTPS behind a reverse proxy. The proxy must:
 
 See [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) for a working nginx configuration.
 
-Set `CORRAL_TRUSTED_PROXIES` to the reverse proxy's IP address or CIDR so sign-in rate limiting and the audit log record real client addresses. When left unset, Corral ignores `X-Forwarded-For`.
+Set `CORRAL_TRUSTED_PROXIES` to the reverse proxy's exact IP address (for example `127.0.0.1/32` when the proxy runs on the same host, or the reverse proxy container's static IP) or to a small dedicated subnet shared only by Corral and the reverse proxy (such as `172.30.0.0/29`).
+
+- **Never trust a broad network** such as `172.16.0.0/12` or an entire corporate LAN: any client whose own IP falls inside a trusted proxy range can spoof `X-Forwarded-For` headers to bypass per-IP login rate limits and forge client addresses in the audit log. Corral logs a startup warning whenever `CORRAL_TRUSTED_PROXIES` contains a prefix broader than `/24` (IPv4) or `/64` (IPv6).
+- **Do not leave `CORRAL_TRUSTED_PROXIES` unset behind a reverse proxy**: when unset, Corral ignores `X-Forwarded-For` and attributes every request to the proxy's address, causing audit logs to show only the proxy IP and all users to share one per-IP sign-in rate-limit bucket (allowing a single client to trigger rate limiting for everyone).
 
 ## Multiple domains
 

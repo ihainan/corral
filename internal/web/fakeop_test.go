@@ -61,6 +61,7 @@ type fakeCode struct {
 // fakeWho: who the provider signs in next.
 type fakeWho struct {
 	Sub, Username, Email, Name string
+	EmailVerified              *bool // nil defaults to true in token()
 	Groups                     []string
 	Sid                        string
 }
@@ -95,8 +96,11 @@ func (op *fakeOP) rotate() {
 }
 
 // config is the gateway's OIDC configuration for this provider.
+// OpenSignup defaults to true here so existing OIDC flow tests that do not
+// configure allowlists continue exercising sign-in; tests for default pending
+// approval override OpenSignup to false.
 func (op *fakeOP) config() *config.OIDCConfig {
-	return &config.OIDCConfig{Issuer: op.issuer(), ClientID: op.clientID, ClientSecret: op.secret, Scopes: []string{"openid", "profile", "email"}, GroupsClaim: "groups"}
+	return &config.OIDCConfig{Issuer: op.issuer(), ClientID: op.clientID, ClientSecret: op.secret, Scopes: []string{"openid", "profile", "email"}, GroupsClaim: "groups", OpenSignup: true}
 }
 
 func (op *fakeOP) discovery(w http.ResponseWriter, r *http.Request) {
@@ -155,8 +159,12 @@ func (op *fakeOP) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	emailVerified := true
+	if c.who.EmailVerified != nil {
+		emailVerified = *c.who.EmailVerified
+	}
 	claims := map[string]any{"iss": op.issuer(), "sub": c.who.Sub, "aud": op.clientID, "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
-		"nonce": c.nonce, "preferred_username": c.who.Username, "email": c.who.Email, "name": c.who.Name, "sid": c.who.Sid}
+		"nonce": c.nonce, "preferred_username": c.who.Username, "email": c.who.Email, "email_verified": emailVerified, "name": c.who.Name, "sid": c.who.Sid}
 	op.mu.Lock()
 	byUI := op.groupsByUserinfo
 	op.mu.Unlock()

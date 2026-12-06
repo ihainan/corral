@@ -256,6 +256,11 @@ func (s *Store) SetDisplayName(ctx context.Context, id int64, name string) error
 
 // Login sessions -----------------------------------------------------------
 
+const (
+	LoginMethodPassword = "password"
+	LoginMethodOIDC     = "oidc"
+)
+
 type LoginSession struct {
 	TokenHash       string
 	UserID          int64
@@ -264,13 +269,14 @@ type LoginSession struct {
 	CookieExpiresAt int64
 	IP              string
 	UserAgent       string
+	AuthMethod      string
 }
 
 func (s *Store) CreateLoginSession(ctx context.Context, tokenHash string, userID int64, ip, ua string) error {
 	now := s.unix()
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`,
-		tokenHash, userID, now, now, ip, ua)
+		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent, auth_method) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		tokenHash, userID, now, now, ip, ua, LoginMethodPassword)
 	return err
 }
 
@@ -291,16 +297,16 @@ func (s *Store) CreateLoginSessionIfCurrent(ctx context.Context, tokenHash strin
 		cond += " AND role = '" + RoleAdmin + "'"
 	}
 	return affectedOrNotFound(s.db.ExecContext(ctx,
-		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent)
-		 SELECT ?, id, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ? AND disabled = 0`+cond,
-		tokenHash, now, now, ip, ua, userID, verifiedHash))
+		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent, auth_method)
+		 SELECT ?, id, ?, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ? AND disabled = 0`+cond,
+		tokenHash, now, now, ip, ua, LoginMethodPassword, userID, verifiedHash))
 }
 
 func (s *Store) LoginSessionByHash(ctx context.Context, tokenHash string) (*LoginSession, error) {
 	ls := &LoginSession{}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT token_hash, user_id, created_at, last_seen_at, cookie_expires_at, ip, user_agent FROM login_sessions WHERE token_hash = ?`, tokenHash).
-		Scan(&ls.TokenHash, &ls.UserID, &ls.CreatedAt, &ls.LastSeenAt, &ls.CookieExpiresAt, &ls.IP, &ls.UserAgent)
+		`SELECT token_hash, user_id, created_at, last_seen_at, cookie_expires_at, ip, user_agent, auth_method FROM login_sessions WHERE token_hash = ?`, tokenHash).
+		Scan(&ls.TokenHash, &ls.UserID, &ls.CreatedAt, &ls.LastSeenAt, &ls.CookieExpiresAt, &ls.IP, &ls.UserAgent, &ls.AuthMethod)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -354,6 +360,40 @@ func (s *Store) DeleteLoginSession(ctx context.Context, tokenHash string) error 
 func (s *Store) DeleteUserLoginSessions(ctx context.Context, userID int64, keepHash string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ? AND token_hash != ?`, userID, keepHash)
 	return err
+}
+
+// DeleteUserPasswordLogins removes all non-OIDC login sessions for userID and
+// returns their token hashes so open connections bound to them can be closed.
+func (s *Store) DeleteUserPasswordLogins(ctx context.Context, userID int64) ([]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT token_hash FROM login_sessions WHERE user_id = ? AND auth_method != ?`, userID, LoginMethodOIDC)
+	if err != nil {
+		return nil, err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ? AND auth_method != ?`, userID, LoginMethodOIDC); err != nil {
+		return nil, err
+	}
+	return hashes, tx.Commit()
 }
 
 func (s *Store) PruneLoginSessions(ctx context.Context, idleBefore, createdBefore int64) error {

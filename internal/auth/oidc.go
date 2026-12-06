@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
@@ -77,8 +78,9 @@ const (
 	ReasonFlow          = "flow_expired"         // no such sign-in under way here (expired, used, another browser)
 	ReasonDenied        = "provider_denied"      // the provider sent the person back without signing them in
 	ReasonInvalidToken  = "invalid_token"        // what came back was not right
-	ReasonNotAllowed    = "not_allowed"          // not in a group allowed in
-	ReasonDisabled      = "disabled"             // the account is disabled
+	ReasonNotAllowed      = "not_allowed"      // not in an allowed group or verified email domain
+	ReasonDisabled        = "disabled"         // the account is disabled
+	ReasonPendingApproval = "pending_approval" // newly created SSO account awaiting administrator enablement
 	ReasonIdentityTaken = "identity_taken"       // (linking) that identity is another account's
 	ReasonLinked        = "already_linked"       // (linking) this account has an identity of the provider already
 	ReasonLinkLogin     = "link_signed_out"      // (linking) not signed in as the account that asked any more
@@ -243,6 +245,7 @@ type Claimed struct {
 	IssuedAt              time.Time // the ID token's
 	Groups                []string
 	Username, Email, Name string
+	EmailVerified         bool
 	Next                  string
 	LinkUser              int64
 	LinkLogin             string
@@ -308,8 +311,9 @@ func (o *OIDC) finish(ctx context.Context, origin, state, code, cookie string) (
 	}
 	// (The configured issuer, not the token's spelling of it: go-oidc takes Google's
 	// "accounts.google.com" for "https://accounts.google.com" — one person, one identity.)
+	emailVerified, _ := claims["email_verified"].(bool)
 	c := &Claimed{Issuer: o.cfg.Issuer, Subject: idt.Subject, Sid: str(claims["sid"]), IssuedAt: idt.IssuedAt, Username: str(claims["preferred_username"]),
-		Email: str(claims["email"]), Name: str(claims["name"]), Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin}
+		Email: str(claims["email"]), Name: str(claims["name"]), EmailVerified: emailVerified, Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin}
 	groups, found := claimAt(claims, o.cfg.GroupsClaim)
 	if !found && (len(o.cfg.Allowed) > 0 || len(o.cfg.Admins) > 0) && o.userinfo {
 		// (Not in the ID token: the provider asked, by the access token this once.
@@ -400,22 +404,57 @@ func inAny(groups, of []string) bool {
 	return false
 }
 
+// emailDomainAllowed reports whether email has been verified by the identity
+// provider and its domain matches at least one entry in allowed. Exact entries
+// ("example.com") match only that domain; leading-dot entries (".example.com")
+// match that domain and any of its subdomains. Comparison is case-insensitive.
+func emailDomainAllowed(email string, emailVerified bool, allowed []string) bool {
+	if !emailVerified {
+		return false
+	}
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
+		return false
+	}
+	local, domain, ok := strings.Cut(trimmed, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	domain = strings.ToLower(domain)
+	for _, rule := range allowed {
+		rule = strings.ToLower(strings.TrimSpace(rule))
+		if rule == "" {
+			continue
+		}
+		if strings.HasPrefix(rule, ".") {
+			base := rule[1:]
+			if base != "" && (domain == base || strings.HasSuffix(domain, rule)) {
+				return true
+			}
+		} else if domain == rule {
+			return true
+		}
+	}
+	return false
+}
+
 // SignedIn is what SignIn made of a sign-in: the account, whether it was
 // made now, and its role as it was before (to say a change).
 type SignedIn struct {
-	User     *store.User
-	Created  bool
-	RoleWas  string
-	RoleKept bool // the provider's groups would have made it no administrator, but it is the last one
+	User            *store.User
+	Created         bool
+	PendingApproval bool // newly created disabled account awaiting administrator enablement
+	RoleWas         string
+	RoleKept        bool // the provider's groups would have made it no administrator, but it is the last one
 	// WantRole: the role the groups give it (CORRAL_OIDC_ADMIN_GROUPS; "": roles kept in
 	// Corral), set by SyncRole once its login is made — not before, nor for a sign-in refused.
 	WantRole string
 }
 
 // SignIn lets c's person in: its account (made now, the first time — no
-// existing one taken, whoever's its name), refused where they are not in a
-// group allowed in or the account is disabled; its role by the
-// administrators' groups where they are configured (never the last
+// existing one taken, whoever's its name), refused where they are not in an
+// allowed group or verified email domain, or the account is disabled; its role
+// by the administrators' groups where they are configured (never the last
 // administrator made none).
 func (o *OIDC) SignIn(ctx context.Context, c *Claimed) (*SignedIn, error) {
 	// (Not before the first administrator is made by the setup link: an account
@@ -426,6 +465,9 @@ func (o *OIDC) SignIn(ctx context.Context, c *Claimed) (*SignedIn, error) {
 		return nil, ssoErr(ReasonSetup, nil)
 	}
 	if len(o.cfg.Allowed) > 0 && !inAny(c.Groups, o.cfg.Allowed) {
+		return nil, ssoErr(ReasonNotAllowed, nil)
+	}
+	if len(o.cfg.AllowedEmailDomains) > 0 && !emailDomainAllowed(c.Email, c.EmailVerified, o.cfg.AllowedEmailDomains) {
 		return nil, ssoErr(ReasonNotAllowed, nil)
 	}
 	id := &store.OIDCIdentity{Issuer: c.Issuer, Subject: c.Subject, UsernameHint: limit(c.Username, 128), Email: limit(c.Email, 254), Name: limit(c.Name, 128)}
@@ -445,14 +487,15 @@ func (o *OIDC) SignIn(ctx context.Context, c *Claimed) (*SignedIn, error) {
 		if display == "" {
 			display = c.Username
 		}
-		u, err := o.st.CreateSSOUser(ctx, id, SuggestUsername(c.Username, c.Email, c.Subject), limit(display, 64), role)
+		pending := o.cfg.NeedsApproval()
+		u, err := o.st.CreateSSOUserWith(ctx, id, SuggestUsername(c.Username, c.Email, c.Subject), limit(display, 64), role, pending)
 		if errors.Is(err, store.ErrIdentityTaken) {
 			return o.SignIn(ctx, c) // (made meanwhile, by another sign-in of the same: that one)
 		}
 		if err != nil {
 			return nil, err
 		}
-		out.User, out.Created, out.RoleWas = u, true, role
+		out.User, out.Created, out.PendingApproval, out.RoleWas = u, true, pending, role
 		return out, nil
 	case err != nil:
 		return nil, err
@@ -462,6 +505,9 @@ func (o *OIDC) SignIn(ctx context.Context, c *Claimed) (*SignedIn, error) {
 		return nil, err
 	}
 	if u.Disabled {
+		if b.LastLoginAt == 0 {
+			return nil, ssoErr(ReasonPendingApproval, nil)
+		}
 		return nil, ssoErr(ReasonDisabled, nil)
 	}
 	_ = o.st.TouchIdentity(ctx, id)

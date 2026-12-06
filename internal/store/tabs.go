@@ -33,10 +33,22 @@ type OpenTab struct {
 // than the user's password.
 type LoginRule struct {
 	SeenSince, CreatedSince int64
+	LocalLogin              string // "", "all", "admins", "off"
 }
 
 const validLogins = `FROM login_sessions ls JOIN users u ON u.id = ls.user_id
 	WHERE ls.last_seen_at >= ? AND ls.created_at >= ? AND u.disabled = 0 AND u.must_change_password = 0 AND ls.created_at >= u.password_changed_at`
+
+func (r LoginRule) methodCond() string {
+	switch r.LocalLogin {
+	case "off":
+		return ` AND ls.auth_method = '` + LoginMethodOIDC + `'`
+	case "admins":
+		return ` AND (ls.auth_method = '` + LoginMethodOIDC + `' OR u.role = '` + RoleAdmin + `')`
+	default:
+		return ""
+	}
+}
 
 var (
 	// ErrNoLogin: the login asked for (or, for a session opened again, every
@@ -77,7 +89,7 @@ func (s *Store) RegisterTab(ctx context.Context, t *OpenTab, loginHash string, r
 	}
 	defer tx.Rollback()
 	var uid int64
-	err = tx.QueryRowContext(ctx, `SELECT ls.user_id `+validLogins+` AND ls.token_hash = ?`, r.SeenSince, r.CreatedSince, loginHash).Scan(&uid)
+	err = tx.QueryRowContext(ctx, `SELECT ls.user_id `+validLogins+r.methodCond()+` AND ls.token_hash = ?`, r.SeenSince, r.CreatedSince, loginHash).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && uid != t.OwnerID {
 		return ErrNoLogin
 	}
@@ -112,7 +124,7 @@ func (s *Store) ReplaceTab(ctx context.Context, oldID string, t *OpenTab, r Logi
 		return err
 	}
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, t.OwnerID).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+r.methodCond()+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, t.OwnerID).Scan(&n); err != nil {
 		return err
 	}
 	if n == 0 {
@@ -146,7 +158,7 @@ func hostAsWanted(ctx context.Context, tx *sql.Tx, t *OpenTab, hostOK func(*Host
 // HasLogin: the user has a valid login now (by r), as RegisterTab tells it.
 func (s *Store) HasLogin(ctx context.Context, userID int64, r LoginRule) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, userID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+r.methodCond()+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, userID).Scan(&n)
 	return n > 0, err
 }
 
@@ -335,7 +347,7 @@ func (s *Store) LogoutTx(ctx context.Context, tokenHash string, r LoginRule) err
 		return err
 	}
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, uid).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+validLogins+r.methodCond()+` AND ls.user_id = ?`, r.SeenSince, r.CreatedSince, uid).Scan(&n); err != nil {
 		return err
 	}
 	if n == 0 {

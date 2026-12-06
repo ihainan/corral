@@ -151,6 +151,11 @@ func (s *Server) apiOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		s.ssoFailed(w, r, c, err, false)
 		return
 	}
+	if in.PendingApproval {
+		s.auditAs(r, in.User, "auth.sso.pending", in.User.Username, map[string]any{"issuer": c.Issuer, "created": in.Created})
+		s.ssoBack(w, r, false, auth.ReasonPendingApproval)
+		return
+	}
 	tok, hash, err := s.oidc.StartSession(r.Context(), in.User, c, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		s.ssoFailed(w, r, c, err, false)
@@ -168,6 +173,13 @@ func (s *Server) apiOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	d := map[string]any{"issuer": c.Issuer, "created": in.Created}
 	if in.User.Role != in.RoleWas {
 		d["role"], d["role_was"] = in.User.Role, in.RoleWas
+		if !s.auth.RoleMayUsePassword(in.User.Role) {
+			if ended, derr := s.store.DeleteUserPasswordLogins(context.WithoutCancel(r.Context()), in.User.ID); derr == nil {
+				for _, h := range ended {
+					s.closeSockets(in.User.ID, h)
+				}
+			}
+		}
 	}
 	if in.RoleKept {
 		d["role_kept"] = "last administrator" // (the groups would have made it none)

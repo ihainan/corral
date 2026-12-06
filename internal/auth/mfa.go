@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -230,9 +231,15 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		release(true)
 		return nil, "", ErrChallengeGone
 	}
-	if until := time.Unix(u.LockedUntil(), 0); until.After(now) {
+	normUser := normalizeUsername(u.Username)
+	normIP := strings.TrimSpace(ip)
+	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
 		release(false)
-		return u, "", &LockedError{RetryAfter: until.Sub(now).Round(time.Second)}
+		retry := until.Sub(now).Round(time.Second)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return u, "", &LockedError{RetryAfter: retry}
 	}
 	if u.Disabled || u.PasswordHash() != c.pwHash {
 		release(true)
@@ -250,16 +257,12 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		}
 		release(false)
 		if errors.Is(err, ErrBadCode) {
-			if ferr := s.recordFailure(ctx, u, now); ferr != nil {
-				return u, "", ferr
-			}
+			s.failures().recordFailure(normUser, normIP, s.Now())
 		}
 		return u, "", err
 	}
 	release(true)
-	if err := s.store.ResetLoginFailures(ctx, u.ID); err != nil {
-		return nil, "", err
-	}
+	s.failures().resetPair(normUser, normIP)
 	tok, thash, err := NewToken()
 	if err != nil {
 		return nil, "", err
@@ -267,7 +270,7 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 	if len(ua) > 300 {
 		ua = ua[:300]
 	}
-	if err := s.store.CreateLoginSessionIfCurrent(ctx, thash, u.ID, c.pwHash, ip, ua, false, s.localLogin == "admins"); err != nil {
+	if err := s.store.CreateLoginSessionIfCurrent(ctx, thash, u.ID, c.pwHash, ip, ua, false, s.localLoginMode() == "admins"); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, "", ErrChallengeGone
 		}

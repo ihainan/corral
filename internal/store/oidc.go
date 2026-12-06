@@ -75,12 +75,19 @@ func (s *Store) identities(ctx context.Context, q string, args ...any) ([]*OIDCI
 	return out, rows.Err()
 }
 
-// CreateSSOUser makes an account for an identity signing in the first time
-// (no password: single sign-on its way in) and binds it, in one
+// CreateSSOUser makes an enabled account for an identity signing in the first
+// time (no password: single sign-on its way in) and binds it, in one
 // transaction. Its user name is base, or base-2, base-3 … — the first no
 // account has: never one taken, an existing account's whoever it is.
 // ErrIdentityTaken where the identity was bound meanwhile.
 func (s *Store) CreateSSOUser(ctx context.Context, id *OIDCIdentity, base, displayName, role string) (*User, error) {
+	return s.CreateSSOUserWith(ctx, id, base, displayName, role, false)
+}
+
+// CreateSSOUserWith is CreateSSOUser with an explicit disabled flag. When
+// disabled is true (pending administrator approval), last_login_at is left at 0
+// until the account is enabled and signs in.
+func (s *Store) CreateSSOUserWith(ctx context.Context, id *OIDCIdentity, base, displayName, role string, disabled bool) (*User, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -95,8 +102,8 @@ func (s *Store) CreateSSOUser(ctx context.Context, id *OIDCIdentity, base, displ
 			name = trimTo(base, 32-len(suffix)) + suffix
 		}
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO users (username, display_name, password_hash, role, created_at, password_changed_at, must_change_password) VALUES (?, ?, '', ?, ?, ?, 0)`,
-			name, displayName, role, now, now)
+			`INSERT INTO users (username, display_name, password_hash, role, disabled, created_at, password_changed_at, must_change_password) VALUES (?, ?, '', ?, ?, ?, ?, 0)`,
+			name, displayName, role, boolInt(disabled), now, now)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				continue
@@ -108,8 +115,12 @@ func (s *Store) CreateSSOUser(ctx context.Context, id *OIDCIdentity, base, displ
 	if uid == 0 {
 		return nil, ErrUsernameTaken
 	}
+	lastLoginAt := now
+	if disabled {
+		lastLoginAt = 0
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_identities (`+identityCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id.Issuer, id.Subject, uid, id.UsernameHint, id.Email, id.Name, now, now); err != nil {
+		id.Issuer, id.Subject, uid, id.UsernameHint, id.Email, id.Name, now, lastLoginAt); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrIdentityTaken
 		}
@@ -248,10 +259,10 @@ func (s *Store) CreateSSOLogin(ctx context.Context, tokenHash string, userID int
 	defer tx.Rollback()
 	now := s.unix()
 	if err := affectedOrNotFound(tx.ExecContext(ctx,
-		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent)
-		 SELECT ?, id, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ? AND disabled = 0
+		`INSERT INTO login_sessions (token_hash, user_id, created_at, last_seen_at, ip, user_agent, auth_method)
+		 SELECT ?, id, ?, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ? AND disabled = 0
 		   AND EXISTS (SELECT 1 FROM oidc_identities WHERE issuer = ? AND subject = ? AND user_id = users.id)`,
-		tokenHash, now, now, ip, ua, userID, verifiedHash, issuer, subject)); err != nil {
+		tokenHash, now, now, ip, ua, LoginMethodOIDC, userID, verifiedHash, issuer, subject)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_logins (token_hash, issuer, subject, sid) VALUES (?, ?, ?, ?)`, tokenHash, issuer, subject, sid); err != nil {
@@ -263,8 +274,18 @@ func (s *Store) CreateSSOLogin(ctx context.Context, tokenHash string, userID int
 // RecordOIDCLogin notes that a login was made by single sign-on as the
 // identity, in the provider's session sid ("" where it gave none).
 func (s *Store) RecordOIDCLogin(ctx context.Context, tokenHash, issuer, subject, sid string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO oidc_logins (token_hash, issuer, subject, sid) VALUES (?, ?, ?, ?)`, tokenHash, issuer, subject, sid)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_logins (token_hash, issuer, subject, sid) VALUES (?, ?, ?, ?)`, tokenHash, issuer, subject, sid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE login_sessions SET auth_method = ? WHERE token_hash = ?`, LoginMethodOIDC, tokenHash); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // OIDCLoginOf: the identity a login was made by single sign-on as (ok false:

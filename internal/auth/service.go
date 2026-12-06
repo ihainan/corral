@@ -31,14 +31,6 @@ var (
 	ErrNoPassword = errors.New("this account has no password")
 )
 
-// Failed logins before the account starts backing off, and the cap on the wait.
-// Backoff is per account (not per address) so one attacker cannot lock users out
-// from everywhere for long, while password guessing still slows to a crawl.
-const (
-	freeAttempts = 5
-	maxLockout   = 15 * time.Minute
-)
-
 var usernameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$`)
 
 func CheckUsername(u string) error {
@@ -54,7 +46,10 @@ type Service struct {
 	idle           time.Duration
 	maxAge         time.Duration
 	now            func() time.Time
+	sleep          func(context.Context, time.Duration) error
 	limiter        *ipLimiter
+	trackerOnce    sync.Once
+	tracker        *loginTracker
 	setupMu        sync.Mutex
 	setupHash      string
 	OnUserGone     func(userID int64) // called when a user's access must end now (disable, password change)
@@ -112,6 +107,42 @@ func (s *Service) Now() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// SetClock overrides the auth service clock (used in tests).
+func (s *Service) SetClock(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	s.now = fn
+}
+
+// SetSleep overrides the delay function used for global login throttling (used in tests).
+func (s *Service) SetSleep(fn func(context.Context, time.Duration) error) {
+	s.sleep = fn
+}
+
+func (s *Service) failures() *loginTracker {
+	s.trackerOnce.Do(func() {
+		s.tracker = newLoginTracker()
+	})
+	return s.tracker
+}
+
+func (s *Service) waitDelay(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if s.sleep != nil {
+		return s.sleep(ctx, d)
+	}
+	return sleepContext(ctx, d)
+}
+
+// ResetLoginFailures clears in-memory per-IP lockouts and global failure
+// counters for username.
+func (s *Service) ResetLoginFailures(username string) {
+	s.failures().resetUser(normalizeUsername(username))
 }
 
 // SetupNeeded reports whether no account exists yet.
@@ -181,7 +212,18 @@ func (s *Service) AllowAttempt(ip string) bool { return s.limiter.allow(ip, s.no
 func (s *Service) Exhausted(key string) bool { return s.limiter.over(key, s.now()) }
 
 // SetLocalLogin sets who may sign in with a password: "all", "admins" or "off".
-func (s *Service) SetLocalLogin(mode string) { s.localLogin = mode }
+func (s *Service) SetLocalLogin(mode string) {
+	s.timeoutMu.Lock()
+	s.localLogin = mode
+	s.timeoutMu.Unlock()
+}
+
+func (s *Service) localLoginMode() string {
+	s.timeoutMu.RLock()
+	mode := s.localLogin
+	s.timeoutMu.RUnlock()
+	return mode
+}
 
 // PasswordAllowed: the account may sign in with its password (has one, and CORRAL_LOCAL_LOGIN lets it).
 func (s *Service) PasswordAllowed(u *store.User) bool { return u.HasPassword() && s.passwordAllowed(u) }
@@ -193,7 +235,7 @@ func (s *Service) RoleMayUsePassword(role string) bool {
 
 // passwordAllowed: the account may sign in with a password (CORRAL_LOCAL_LOGIN).
 func (s *Service) passwordAllowed(u *store.User) bool {
-	switch s.localLogin {
+	switch s.localLoginMode() {
 	case "off":
 		return false
 	case "admins":
@@ -220,19 +262,37 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	if !s.AllowAttempt(ip) {
 		return nil, "", ErrRateLimited
 	}
+	now := s.Now()
+	normUser := normalizeUsername(username)
+	normIP := strings.TrimSpace(ip)
+	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
+		// Spend the same Argon2id cost as an unlocked attempt so locked
+		// responses match unlocked timing and never distinguish existing vs
+		// nonexistent usernames.
+		if _, err := CheckPassword(password, dummyHash); errors.Is(err, ErrBusy) {
+			return nil, "", ErrBusy
+		}
+		retry := until.Sub(now).Round(time.Second)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return nil, "", &LockedError{RetryAfter: retry}
+	}
+	if delay := s.failures().globalDelay(normUser, now); delay > 0 {
+		if err := s.waitDelay(ctx, delay); err != nil {
+			return nil, "", err
+		}
+	}
 	u, err := s.store.UserByName(ctx, strings.TrimSpace(username))
 	if errors.Is(err, store.ErrNotFound) {
 		if _, err := CheckPassword(password, dummyHash); errors.Is(err, ErrBusy) {
 			return nil, "", ErrBusy
 		}
+		s.failures().recordFailure(normUser, normIP, s.Now())
 		return nil, "", ErrInvalidLogin
 	}
 	if err != nil {
 		return nil, "", err
-	}
-	now := s.now()
-	if until := time.Unix(u.LockedUntil(), 0); until.After(now) {
-		return nil, "", &LockedError{RetryAfter: until.Sub(now).Round(time.Second)}
 	}
 	ok, err := verifyPassword(password, u)
 	if err != nil {
@@ -241,9 +301,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	if !ok {
 		// (Counted for an account with no password too: it backs off as any
 		// account does, not telling whether it has one.)
-		if err := s.recordFailure(ctx, u, now); err != nil {
-			return nil, "", err
-		}
+		s.failures().recordFailure(normUser, normIP, s.Now())
 		return nil, "", ErrInvalidLogin
 	}
 	if u.Disabled {
@@ -254,16 +312,14 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 		return u, "", ErrLocalLoginOff
 	}
 	if u.TOTP {
-		// The failure count is reset once the code is right too.
+		// The failure count for this IP is reset once the code is right too.
 		tok, err := s.newChallenge(u)
 		if err != nil {
 			return nil, "", err
 		}
 		return u, "", &MFARequiredError{Token: tok}
 	}
-	if err := s.store.ResetLoginFailures(ctx, u.ID); err != nil {
-		return nil, "", err
-	}
+	s.failures().resetPair(normUser, normIP)
 	tok, hash, err := NewToken()
 	if err != nil {
 		return nil, "", err
@@ -273,27 +329,13 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	}
 	// Created only if the password we just verified is still the current one.
 	// Not if two-step sign-in was turned on since u was read: then a code is due.
-	if err := s.store.CreateLoginSessionIfCurrent(ctx, hash, u.ID, u.PasswordHash(), ip, ua, true, s.localLogin == "admins"); err != nil {
+	if err := s.store.CreateLoginSessionIfCurrent(ctx, hash, u.ID, u.PasswordHash(), ip, ua, true, s.localLoginMode() == "admins"); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, "", ErrInvalidLogin
 		}
 		return nil, "", err
 	}
 	return u, tok, nil
-}
-
-// recordFailure counts a failed sign-in (password or code) and makes the
-// account wait once there were too many.
-func (s *Service) recordFailure(ctx context.Context, u *store.User, now time.Time) error {
-	failures, err := s.store.RecordLoginFailure(ctx, u.ID)
-	if err != nil {
-		return err
-	}
-	if failures >= freeAttempts {
-		wait := min(time.Minute<<min(failures-freeAttempts, 4), maxLockout)
-		return s.store.ExtendLockout(ctx, u.ID, now.Add(wait).Unix())
-	}
-	return nil
 }
 
 func (s *Service) startSession(ctx context.Context, userID int64, ip, ua string) (string, error) {
@@ -378,8 +420,10 @@ func (s *Service) validLogin(ctx context.Context, hash string) (*store.User, err
 		return nil, err
 	}
 	// A login older than the current password is void, even if deleting it
-	// after a password change or reset did not happen.
-	if u.Disabled || ls.CreatedAt < u.PasswordChangedAt {
+	// after a password change or reset did not happen. A password-created login
+	// is also void if CORRAL_LOCAL_LOGIN no longer permits password login for
+	// the account's current role (e.g. policy tightened or admin demoted).
+	if u.Disabled || ls.CreatedAt < u.PasswordChangedAt || (ls.AuthMethod != store.LoginMethodOIDC && !s.passwordAllowed(u)) {
 		_ = s.store.DeleteLoginSession(ctx, hash)
 		return nil, ErrUnauthorized
 	}
@@ -428,7 +472,7 @@ func (s *Service) LoginRule() store.LoginRule {
 	// it is at most the limit, as validLogin tells. review523-3)
 	now := s.now()
 	idle, maxAge := s.Timeouts()
-	return store.LoginRule{SeenSince: ceilUnix(now.Add(-idle)), CreatedSince: ceilUnix(now.Add(-maxAge))}
+	return store.LoginRule{SeenSince: ceilUnix(now.Add(-idle)), CreatedSince: ceilUnix(now.Add(-maxAge)), LocalLogin: s.localLoginMode()}
 }
 
 func ceilUnix(t time.Time) int64 {
@@ -474,6 +518,7 @@ func (s *Service) ChangePassword(ctx context.Context, u *store.User, current, ne
 		}
 		return err
 	}
+	s.ResetLoginFailures(u.Username)
 	return nil
 }
 
@@ -487,8 +532,12 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, next string, 
 	if err != nil {
 		return err
 	}
+	u, _ := s.store.UserByID(ctx, userID)
 	if err := s.store.ResetPasswordTx(ctx, userID, hash, mustChange); err != nil {
 		return err
+	}
+	if u != nil {
+		s.ResetLoginFailures(u.Username)
 	}
 	s.CloseConnections(userID)
 	return nil

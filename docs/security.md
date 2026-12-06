@@ -43,7 +43,12 @@ Web Push notifications and webhook alerts include the agent status, host or task
 
 ## Authentication and sessions
 
-- Passwords are hashed with Argon2id. Failed sign-in attempts throttle the target account and are rate-limited per client IP address (configure `CORRAL_TRUSTED_PROXIES` behind a reverse proxy so real client addresses are seen).
+- Passwords are hashed with Argon2id. Failed sign-in attempts are rate-limited per client IP (`30` attempts per `5` minutes; configure `CORRAL_TRUSTED_PROXIES` to the proxy's exact IP or a small dedicated proxy subnet so real client addresses are seen) and throttled per `(username, source IP)`:
+  - After `5` failed attempts from the same IP for the same username (`FreeAttempts = 5`), that IP is exponentially backed off for that username (`1m`, `2m`, `4m`, `8m`, capped at `MaxLockout = 15m`), while other source IPs can still sign in with the correct password.
+  - A successful sign-in resets the failure counter for that source IP, and any idle `(username, source IP)` failure counter resets automatically `15` minutes after its last failure (`FailureDecayWindow = 15m`).
+  - For distributed attempts targeting one username across multiple IPs, reaching `10` total failures within a `15`-minute sliding window (`GlobalDelayThreshold = 10`, `GlobalFailureWindow = 15m`) adds progressive delay (`500ms` per failure above threshold, capped at `3s`, `GlobalDelayStep` / `GlobalDelayMax`) without rejecting a valid password from a non-locked IP.
+  - Nonexistent usernames follow the same per-`(username, source IP)` lockout rules and Argon2id dummy-hash timing path so locked responses cannot be used to enumerate valid usernames.
+- Sessions record how they were established (`password` or `oidc`). Tightening `CORRAL_LOCAL_LOGIN` (`admins` or `off`) or demoting an administrator invalidates previously issued password-created sessions on validation while keeping SSO-created sessions intact.
 - Two-step sign-in (TOTP with recovery codes) can be enabled per user, and administrators can reset it if a device is lost.
 - Passwords set by an administrator (when creating an account directly or resetting a password) must be changed at the user's next sign-in before accessing the application, unless the administrator unticks that option.
 - Disabling an account or resetting its password as an administrator immediately terminates all of its browser logins, open terminals, port forwards, and VS Code instances, revokes its push subscriptions, and cleans up its `corrald` host helper state.

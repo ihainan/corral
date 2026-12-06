@@ -588,3 +588,68 @@ func TestResolveBundledDir(t *testing.T) {
 		t.Fatalf("env override: got %q, want %q", got, customDir)
 	}
 }
+
+func TestOIDCAllowedEmailDomainsAndOpenSignup(t *testing.T) {
+	t.Setenv("CORRAL_OIDC_ISSUER", "https://id.example.com")
+	t.Setenv("CORRAL_OIDC_CLIENT_ID", "corral")
+	t.Setenv("CORRAL_OIDC_CLIENT_SECRET", "secret")
+	t.Setenv("CORRAL_OIDC_CLIENT_SECRET_FILE", "")
+	t.Setenv("CORRAL_OIDC_ALLOWED_GROUPS", "")
+	t.Setenv("CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS", "")
+	t.Setenv("CORRAL_OIDC_OPEN_SIGNUP", "")
+
+	c, err := loadOIDC()
+	if err != nil {
+		t.Fatalf("default OIDC load failed: %v", err)
+	}
+	if c.OpenSignup || c.HasAccessRestriction() || !c.NeedsApproval() {
+		t.Fatalf("default OIDC should need approval: %+v", c)
+	}
+
+	t.Setenv("CORRAL_OIDC_OPEN_SIGNUP", "true")
+	c, err = loadOIDC()
+	if err != nil || !c.OpenSignup || c.NeedsApproval() {
+		t.Fatalf("OPEN_SIGNUP=true: %+v err=%v", c, err)
+	}
+
+	t.Setenv("CORRAL_OIDC_OPEN_SIGNUP", "maybe")
+	if _, err := loadOIDC(); err == nil {
+		t.Fatalf("invalid CORRAL_OIDC_OPEN_SIGNUP accepted")
+	}
+
+	t.Setenv("CORRAL_OIDC_OPEN_SIGNUP", "false")
+	t.Setenv("CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS", " Example.COM , .Sub.Example.org, example.com ")
+	c, err = loadOIDC()
+	if err != nil {
+		t.Fatalf("valid email domains failed: %v", err)
+	}
+	if strings.Join(c.AllowedEmailDomains, ",") != "example.com,.sub.example.org" {
+		t.Fatalf("AllowedEmailDomains = %v", c.AllowedEmailDomains)
+	}
+	if !c.HasAccessRestriction() || c.NeedsApproval() {
+		t.Fatalf("email domain allowlist should satisfy access restriction: %+v", c)
+	}
+
+	for _, bad := range []string{"@example.com", "com", ".com", "https://example.com", "a b.com", "*.example.com", "..example.com"} {
+		t.Setenv("CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS", bad)
+		if _, err := loadOIDC(); err == nil {
+			t.Errorf("invalid email domain %q was accepted", bad)
+		}
+	}
+}
+
+func TestBroadTrustedProxies(t *testing.T) {
+	prefixes, err := parsePrefixes("127.0.0.1/32,172.30.0.0/29,10.0.0.0/24,172.16.0.0/12,10.0.0.0/23,::1/128,2001:db8::/64,2001:db8::/48,::ffff:172.16.0.0/108,::ffff:192.0.2.0/120")
+	if err != nil {
+		t.Fatalf("parsePrefixes: %v", err)
+	}
+	broad := BroadTrustedProxies(prefixes)
+	var got []string
+	for _, p := range broad {
+		got = append(got, p.String())
+	}
+	want := "172.16.0.0/12,10.0.0.0/23,2001:db8::/48,::ffff:172.16.0.0/108"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("BroadTrustedProxies = %q, want %q", strings.Join(got, ","), want)
+	}
+}

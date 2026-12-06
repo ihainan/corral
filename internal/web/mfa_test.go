@@ -129,7 +129,7 @@ func TestTwoStepLimitsAndReset(t *testing.T) {
 	if r := (&client{h: h}).do("POST", "/api/login", map[string]string{"username": "bob", "password": "bob-password-1"}); r.Status != http.StatusTooManyRequests || r.code() != "locked" {
 		t.Fatalf("after five wrong codes: %d %s", r.Status, r.Body)
 	}
-	h.store.ResetLoginFailures(t.Context(), h.userID(bob)) // also ends the wait
+	h.auth.ResetLoginFailures("bob") // also ends the wait
 
 	// A password change in between ends the challenge.
 	h2 := newHarness(t)
@@ -204,7 +204,7 @@ func TestTwoStepRaces(t *testing.T) {
 	// Many wrong codes at once stay within the account's limit. (The
 	// challenges come first: a wrong code still being checked would count
 	// towards the account's backoff and lock out a later password step.)
-	h.store.ResetLoginFailures(ctx, h.userID(bob)) // the account backoff is tested elsewhere
+	h.auth.ResetLoginFailures("bob") // the account backoff is tested elsewhere
 	var tokens []string
 	for i := 0; i < 4; i++ {
 		_, tk := loginStep(t, h, "bob", "bob-password-1")

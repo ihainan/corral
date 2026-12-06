@@ -103,9 +103,18 @@ services:
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      CORRAL_TRUSTED_PROXIES: 172.16.0.0/12
+      # Trust only the reverse proxy's exact IP (e.g. 127.0.0.1/32 for a host proxy)
+      # or a small dedicated proxy subnet shared only with the reverse proxy container.
+      # Never trust broad ranges like 172.16.0.0/12, which let clients in that range spoof X-Forwarded-For.
+      CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
+    networks: [proxy]
     volumes:
       - corral-data:/data
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/29
 volumes:
   corral-data:
 ```

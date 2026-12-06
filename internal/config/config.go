@@ -544,15 +544,29 @@ func Load() (*Config, error) {
 // issuer (discovered from it), the client Corral is registered as, what to
 // ask for, and how groups decide who gets in and who is an administrator.
 type OIDCConfig struct {
-	Issuer       string
-	ClientID     string
-	ClientSecret string
-	Scopes       []string
-	GroupsClaim  string   // a claim's name, or a dotted path to one (realm_access.roles)
-	Allowed      []string // groups one must be in to sign in; none: anyone the provider lets in
-	Admins       []string // groups whose members are administrators, decided at each sign-in; none: roles kept in Corral
-	Button       string   // the sign-in button's words ("": the page's own)
-	EndSession   bool     // signing out also signs out at the provider (where it has an end_session_endpoint)
+	Issuer              string
+	ClientID            string
+	ClientSecret        string
+	Scopes              []string
+	GroupsClaim         string   // a claim's name, or a dotted path to one (realm_access.roles)
+	Allowed             []string // groups one must be in to sign in
+	AllowedEmailDomains []string // verified email domains allowed to sign in (exact "example.com" or ".example.com" for domain + subdomains)
+	OpenSignup          bool     // allow immediate SSO signup without CORRAL_OIDC_ALLOWED_GROUPS or CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS
+	Admins              []string // groups whose members are administrators, decided at each sign-in; none: roles kept in Corral
+	Button              string   // the sign-in button's words ("": the page's own)
+	EndSession          bool     // signing out also signs out at the provider (where it has an end_session_endpoint)
+}
+
+// HasAccessRestriction reports whether at least one OIDC allowlist (groups or
+// verified email domains) is configured.
+func (c *OIDCConfig) HasAccessRestriction() bool {
+	return c != nil && (len(c.Allowed) > 0 || len(c.AllowedEmailDomains) > 0)
+}
+
+// NeedsApproval reports whether first-time SSO sign-ins should create disabled
+// accounts awaiting administrator approval (no allowlist and OPEN_SIGNUP off).
+func (c *OIDCConfig) NeedsApproval() bool {
+	return c != nil && !c.HasAccessRestriction() && !c.OpenSignup
 }
 
 // LocalLogin values.
@@ -603,6 +617,17 @@ func loadOIDC() (*OIDCConfig, error) {
 	}
 	c.GroupsClaim = strings.TrimSpace(env("CORRAL_OIDC_GROUPS_CLAIM", "groups"))
 	c.Allowed = listOf(os.Getenv("CORRAL_OIDC_ALLOWED_GROUPS"))
+	var err error
+	if c.AllowedEmailDomains, err = parseEmailDomains(os.Getenv("CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS")); err != nil {
+		return nil, err
+	}
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("CORRAL_OIDC_OPEN_SIGNUP"))); v {
+	case "", "false", "0", "no":
+	case "true", "1", "yes":
+		c.OpenSignup = true
+	default:
+		return nil, fmt.Errorf("CORRAL_OIDC_OPEN_SIGNUP: true or false, got %q", v)
+	}
 	c.Admins = listOf(os.Getenv("CORRAL_OIDC_ADMIN_GROUPS"))
 	c.Button = strings.TrimSpace(os.Getenv("CORRAL_OIDC_BUTTON"))
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("CORRAL_OIDC_END_SESSION"))); v {
@@ -645,6 +670,28 @@ func listOf(s string) []string {
 		}
 	}
 	return out
+}
+
+// parseEmailDomains reads CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS: comma-separated
+// domain names, lowercased. A plain domain ("example.com") matches only that
+// exact domain; a leading dot (".example.com") matches that domain and any of
+// its subdomains.
+func parseEmailDomains(raw string) ([]string, error) {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		host := strings.TrimPrefix(p, ".")
+		if host == "" || !strings.Contains(host, ".") || !dnsName.MatchString(host) {
+			return nil, fmt.Errorf("CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS: invalid domain %q (expected e.g. example.com or .example.com)", part)
+		}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }
 
 func loadMasterKey() ([]byte, error) {
@@ -745,6 +792,30 @@ func parsePrefixes(s string) ([]netip.Prefix, error) {
 		out = append(out, p.Masked())
 	}
 	return out, nil
+}
+
+// BroadTrustedProxies returns any prefix in prefixes whose mask is shorter than
+// /24 for IPv4 (or IPv4-mapped IPv6) or shorter than /64 for IPv6.
+func BroadTrustedProxies(prefixes []netip.Prefix) []netip.Prefix {
+	var broad []netip.Prefix
+	for _, p := range prefixes {
+		a := p.Addr()
+		switch {
+		case a.Is4():
+			if p.Bits() < 24 {
+				broad = append(broad, p)
+			}
+		case a.Is4In6():
+			if p.Bits() < 120 {
+				broad = append(broad, p)
+			}
+		case a.Is6():
+			if p.Bits() < 64 {
+				broad = append(broad, p)
+			}
+		}
+	}
+	return broad
 }
 
 func env(key, def string) string {
