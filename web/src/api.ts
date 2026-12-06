@@ -509,6 +509,18 @@ export function mfaRequired(sentAt: number) {
   if (sentAt === authGeneration && onMFARequired) onMFARequired()
 }
 
+export const VERSION_EVENT = 'corral.gatewayVersion'
+
+let lastDispatchedVersion = ''
+function noteGatewayVersion(raw: string | null | undefined) {
+  const v = raw?.trim() ?? ''
+  if (!v || v === lastDispatchedVersion) return
+  lastDispatchedVersion = v
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(VERSION_EVENT, { detail: v }))
+  }
+}
+
 export interface ApiOptions {
   signal?: AbortSignal
   timeoutMs?: number
@@ -541,6 +553,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
       // (One answered with a refusal is asked again: it may be of a moment
       // before — a password changed since, say.)
       res = asked ? await asked.res.then((r) => (r.ok ? r : fresh()), fresh) : await fresh()
+      noteGatewayVersion(res.headers?.get('X-Corral-Version'))
       opts.onResponse?.(res)
       // The timeout and cancellation cover reading the body too.
       const text = await res.text()
@@ -583,6 +596,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
     }
     xhr.onload = () => {
+      noteGatewayVersion(xhr.getResponseHeader?.('X-Corral-Version'))
       let data: any = null
       try {
         data = JSON.parse(xhr.responseText)
@@ -770,6 +784,7 @@ export async function probeBootstrap(): Promise<{ instance?: string; user?: { id
   const tm = setTimeout(() => ctl.abort(), 5000)
   try {
     const r = await fetch('/api/bootstrap', { credentials: 'same-origin', cache: 'no-store', signal: ctl.signal })
+    noteGatewayVersion(r.headers?.get('X-Corral-Version'))
     return r.ok ? await r.json() : null
   } catch {
     return null

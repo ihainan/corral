@@ -1,0 +1,107 @@
+<!-- i18n-source: docs/hosts.md sha256:0c30802c3975 -->
+[English](../hosts.md) | **简体中文**
+
+# 主机要求与能力
+
+本文档说明各项 Corral 功能对目标主机的依赖要求，对比 `herdr`、`tmux` 与普通 shell 之间的能力差异，并列出当前 `tmux` 及运行环境的限制。
+
+## 主机要求
+
+使用基础 SSH 终端访问时，目标主机无需预先安装任何软件。其他功能依赖以下主机组件：
+
+### SSH 与 SFTP
+
+- **OpenSSH（`sshd`）**：网关可直接访问（或经由单跳跳板机访问）的标准 SSH 服务。
+- **SFTP 子系统**：用于文件浏览器、拖拽与粘贴上传文件、未启用 `corrald` 时读取智能体 JSONL 日志、一键安装 `herdr` 以及安装 `corrald`。标准 OpenSSH 安装默认启用该子系统。
+- **通道上限（`MaxSessions`）**：Corral 将每条 SSH 连接的并发 `"session"` 通道数限制为 `CORRAL_SSH_MAX_SESSIONS`（默认 `9`，比 OpenSSH 默认的 `MaxSessions 10` 预留 1 个余量）。转发通道（`direct-tcpip` 与 `direct-streamlocal@openssh.com`）不计入此上限。
+- **跳板机**：用作跳板机的主机必须使用已保存的凭据（不能设为*每次输入密码*），自身不能再配置跳板机，且其 `sshd_config` 必须允许 TCP 转发（`AllowTcpForwarding yes`）。
+
+### 操作系统与 `/proc`
+
+- **带可读 `/proc` 的 Linux**：智能体发现、前台进程校验、工作目录识别、后台命令/子智能体追踪以及对话日志关联需要读取 `/proc/<pid>/stat`、`/proc/<pid>/cmdline`、`/proc/<pid>/environ`、`/proc/<pid>/cwd`、`/proc/<pid>/fd` 与 `/proc/stat`。
+- **非 Linux 主机（macOS、BSD）**：支持 SSH 终端、`tmux` 与 `herdr` 会话接入、SFTP 文件浏览与端口转发。由于不存在 `/proc/self/stat`（`noproc`），不支持智能体发现与结构化对话。
+
+### 终端复用器
+
+- **`herdr`（智能体工作台推荐）**：要求 **`herdr >= 0.9.5`**。Corral 通过 SSH `direct-streamlocal@openssh.com` 连接 `herdr` 的 Unix 控制套接字（需要 `AllowStreamLocalForwarding`，OpenSSH 默认启用）。Corral 内置经校验的 `linux-amd64`、`linux-arm64`、`darwin-amd64` 与 `darwin-arm64` 平台 `herdr 0.9.5` 二进制，无需 root 权限或主机联网即可一键安装；详见[一键安装 `herdr`](herdr-install.md)。
+- **`tmux`**：`PATH` 中任意现代版本 `tmux` 二进制（调用时使用 `tmux -u`）。会话发现阶段，Corral 会依次搜索 `$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH`（能力探测阶段还会检查登录 shell 的 `PATH` 及常见用户 bin 目录）。
+
+### 远端 `python3` 与 `sqlite3`
+
+Corral 在 Linux 目标主机上以隔离模式（`python3 -I`）调用 Python 标准库 `sqlite3` 模块的只读模式（`?mode=ro`），支撑多项智能体工作台能力：
+
+- **OpenCode 与 Devin CLI 对话**：用于查询其 SQLite 会话数据库。若主机缺少 `python3`，Corral 会报告 `no_reader`，无法渲染 OpenCode 或 Devin 对话。
+- **会话列表、元数据与搜索**：用于列出和搜索 Codex、Antigravity CLI、OpenCode 与 Devin 的历史对话；读取 Antigravity 窗格标题与数据库报错；读取 Devin 模型与额度缓存；读取 OpenCode 默认模型配置；以及检查 Codex 窗格元数据。
+- **Claude Code、Codex、Antigravity CLI 与 Pi 日志**：主对话日志为 JSONL 文件，通过 SFTP/exec（或 `corrald`）读取。建议在所有运行编程智能体的 Linux 主机上安装 `python3`（在单独拆包的发行版上还需安装 `python3-sqlite3`）。
+
+### 可选主机辅助进程（`corrald`）
+
+- **支持平台**：仅限 Linux `amd64` 与 `arm64`。
+- **前提条件**：已保存主机凭据、按主机明确获得用户授权，以及 OpenSSH Unix 套接字转发（`direct-streamlocal@openssh.com`）。
+- **运行行为**：以用户自身账户非特权运行（安装于 `~/.local/lib/corral/`，套接字位于 `~/.local/state/corral/corrald/<machine-id>/corrald.sock`），提供即时的 `herdr` 与智能体状态更新，并降低 SSH `"session"` 通道压力。在无网关连接满 10 分钟后自动退出。
+
+### 主机可用功能级别
+
+Corral 将每台主机的能力汇总为三个可用功能级别：
+
+| 可用功能 | 判定条件 |
+|---|---|
+| **完整** | 已保存凭据 + 已安装 `herdr` + `corrald` 运行中 |
+| **标准** | 已保存凭据 + 已安装 `tmux` 或 `herdr`（未运行 `corrald`） |
+| **基础** | 仅普通 shell、*每次输入密码*认证，或已保存的凭据无法解密 |
+
+## 会话能力对比
+
+Linux 主机上支持的编程智能体包括：**Claude Code**（`claude`）、**Codex**（`codex`）、**OpenCode**（`opencode`）、**Antigravity CLI**（`agy`）、**Devin CLI**（`devin`）与 **Pi**（`pi`；对话视图为只读，回复需在终端中输入）。
+
+| 能力 | `herdr` 会话 | `tmux` 会话 | 普通 shell |
+|---|---|---|---|
+| 浏览器断开后继续存活（最长 `CORRAL_DETACH_TIMEOUT`） | 支持 | 支持 | 支持 |
+| 网关重启后存活并自动重连（需已保存凭据） | 支持（打开已停止会话时自动重启） | 支持 | 不支持（网关停止即结束） |
+| 显示在智能体列表中并具备逐窗格实时状态（**等你处理**、**工作中**、**空闲**、**已完成**） | 支持（跨工作区与标签页的全部智能体窗格） | 支持（Linux 上已打开 `tmux` 会话各窗口与窗格中的全部智能体；未检测到智能体的会话显示在**其他**分组下） | 不支持 |
+| 父子子智能体嵌套与后台任务计数 | 支持 | 在对话视图打开期间显示后台任务（无跨窗格子智能体树） | 不支持 |
+| 结构化对话视图（轮次、工具调用、差异、搜索、导出） | 支持（Linux 上任意智能体窗格） | 支持（Linux 上已打开 `tmux` 会话中的任意智能体窗格） | 不支持 |
+| 不抢占终端焦点的输入框直接发送 | 支持（校验目标窗格前台进程） | 支持（已打开 `tmux` 会话中的任意窗格；校验目标窗格前台进程） | 不支持 |
+| 对话视图中的权限审批与提问卡片 | 支持（在卡片内直接渲染并作答；请求在途时禁用按键控件，多选勾选状态与实时终端画面保持同步） | 支持（已打开 `tmux` 会话任意窗格均可在卡片内直接渲染并作答，按键发送前校验服务器/会话/窗格身份） | 不支持 |
+| 后台 Web Push 与 Webhook 提醒（等你处理/出错停下） | 支持（在支持的平台上带快捷回复按钮） | 支持（Linux 上已打开的 `tmux` 会话；不含推送快捷回复按钮） | 不支持（仅终端响铃 / OSC 提醒） |
+| 多窗格 / 工作区 / 标签页操作（聚焦、放大、重命名窗格、关闭窗格、在窗格内新建智能体） | 支持 | 有限支持（会话重命名/结束；新建智能体会创建独立的 `tmux` 会话） | 不支持 |
+| 会话侧栏中的实时窗格终端 | 支持（通过 `/api/sessions/{id}/pane-ws` 直连 WebSocket PTY，不可用时自动回退为轮询快照） | 轮询屏幕快照加逐键发送（通过 `tmux capture-pane` / `tmux send-keys`，并提供**打开完整终端**按钮；`/api/sessions/{id}/pane-ws` 仅限 `herdr`） | 不支持 |
+| `@` 文件补全基准目录 | 窗格当前工作目录 | 窗格当前工作目录 | 用户主目录（`$HOME`） |
+| 完整终端、SFTP 文件浏览器、拖拽/粘贴上传、端口转发、VS Code、录像、实时旁观 | 支持 | 支持 | 支持 |
+
+## `tmux` 限制
+
+`tmux` 会话是持久化终端访问的一等公民，但在智能体工作台中相比 `herdr` 存在以下限制：
+
+- **仅扫描已打开的会话**：逐窗格智能体发现与后台状态轮询仅针对当前已在 Corral 中打开的 `tmux` 会话（且须位于带可读 `/proc` 的 Linux 主机上）。主机上未在 Corral 中打开的 `tmux` 会话不会在后台轮询；已打开但未检测到智能体的 `tmux` 会话显示在**其他**分组下。
+- **无单窗格直连 WebSocket PTY**：在对话侧栏与内嵌终端面板中，`tmux` 窗格使用轮询 ANSI 屏幕快照（`tmux capture-pane`）与逐键发送（`tmux send-keys`），而非实时流式 PTY（`/api/sessions/{id}/pane-ws` 对非 `herdr` 会话返回 HTTP `409`）。需要完整交互式终端时请点击**打开完整终端**。
+- **无跨窗格子智能体树与推送快捷回复按钮**：跨窗格父子子智能体嵌套以及 Web Push 快捷回复按钮仅支持 `herdr`；`tmux` 会话仍支持逐窗格状态、结构化对话、审批卡片与 Web Push/Webhook 提醒。
+- **仅支持默认服务器套接字**：不支持自定义 `tmux` 套接字（`-L <socket-name>` 与 `-S <socket-path>`）。Corral 始终针对当前用户的默认 `tmux` 服务器套接字运行 `tmux -u`。
+- **会话名称限制**：仅列出或允许接入名称匹配 `^[A-Za-z0-9_-]{1,64}$` 的 `tmux` 会话。名称包含空格、`.`、`:`、非 ASCII 字符或超过 64 个字符的会话会被跳过，因为 `tmux` 在目标语法中会转义或改写 `.` 与 `:`。
+- **会话列表数量上限**：主机打开选择器中最多展示 **100** 个 `tmux` 会话（`herdr` 会话上限同样为 **100** 个）。
+
+## 不支持的场景
+
+- **二跳 SSH 会话中的编程智能体**：若你在 `herdr` 或 `tmux` 窗格内手动执行 `ssh other-host` 并在 `other-host` 上启动编程智能体，该智能体进程与会话日志位于 `other-host`，而非已连接主机的 `/proc` 中，Corral 无法发现该智能体或读取其对话。如需在 `other-host` 上使用智能体工作台，请在 Corral 中添加 `other-host` 并使用单跳跳板机设置。
+- **`docker exec` 或容器内的编程智能体**：通过 `docker exec`、`podman exec` 或 `kubectl exec` 在容器内启动的智能体运行在隔离的 PID 与文件系统命名空间中，其 `/proc` 条目、窗格 TTY 与日志路径无法与宿主机的复用器窗格关联。
+- **非 Linux 主机上的智能体工作台**：macOS 与 BSD 主机缺少 Linux `/proc`（`/proc/self/stat`），仅支持终端、复用器接入、SFTP 文件浏览器与端口转发功能。
+
+## 主机能力诊断
+
+Corral 会执行一次只读 SSH 能力探测（在测试主机连接、点击 `/hosts/<id>/diagnostics` 页面上的**重新检查**，或打开尚未探测过/仅含旧版缓存的主机诊断页时自动触发），并在网关侧评估每项功能。若自动探测无法执行（例如主机不可达，或采用每次输入密码认证且当前无已打开会话），Corral 会保留此前缓存的字段（操作系统、架构、`tmux`、`herdr`、智能体命令行工具与检查时间）并显示失败原因。当智能体工作台未检测到任何智能体，或对话视图提示不支持时，Corral 会直接提供指向该主机能力诊断页的链接并标明最可能的原因。
+
+### 功能依赖与常见修复方法
+
+| 功能 | 依赖要求 | 常见问题与修复方法 |
+|---|---|---|
+| **智能体列表与对话视图** | Linux 主机、可读 `/proc/self/stat`、SSH 账户可读取同账户进程的 `/proc/<pid>/environ`，以及 `herdr` 或 `tmux` 会话 | - **非 Linux 主机（macOS / BSD）**：智能体发现与结构化对话依赖 Linux `/proc`；终端、SFTP 与端口转发仍可正常使用。<br>- **`/proc/self/stat` 不可读**：检查 procfs 是否挂载于 `/proc`，以及容器/沙箱策略是否允许读取 `/proc/self/stat`。<br>- **`/proc/<pid>/environ` 不可读（`hidepid` / LSM）**：检查 `/proc` 挂载选项（`hidepid`）或 Yama/LSM 策略，确保 SSH 账户能读取自身进程的 `/proc/<pid>/environ`。<br>- **仅普通 shell**：安装 `herdr`（可在主机设置中一键安装）或 `tmux`，并使用复用器会话重新打开主机。 |
+| **`tmux` 逐窗格检测** | Linux 主机（可读 `/proc/self/stat` 与 `/proc/<pid>/environ`），`PATH` 中包含 `tmux`（推荐 **`tmux >= 3.0`**） | - **缺少 `tmux`**：通过包管理器安装（`sudo apt install tmux`、`sudo dnf install tmux`、`apk add tmux`、`sudo pacman -S tmux`、`sudo zypper install tmux` 或 `brew install tmux`）。如安装在自定义路径，请软链接至 `~/.local/bin` 或 `/usr/local/bin`。<br>- **`tmux` 低于 3.0**：将 `tmux` 升级至 `3.0` 及以上，以确保格式变量（`#{session_id}`、`#{pid}`、`#{socket_path}`、选项条件表达式）与窗格抓屏行为一致。<br>- **无运行中会话 / 自定义套接字 / 嵌套**：请在同一 SSH 账户的默认套接字上启动 `tmux`（`tmux -u ls`），并避免在 `tmux` 内嵌套 `tmux`。 |
+| **`herdr` 工作台** | `PATH` 中包含 `herdr >= 0.9.5`（窗格内智能体检测需 Linux 主机） | - **缺少 `herdr` 或版本低于 `0.9.5`**：在主机设置中使用**安装 herdr** / **升级 herdr** 将其部署至 `~/.local/bin/herdr`，无需 root 权限或主机联网。 |
+| **OpenCode / Devin 对话** | Linux 主机（可读 `/proc`）、`PATH` 中包含 `python3` 及 Python 标准库 `sqlite3` 模块（`python3 -I -c "import sqlite3"`） | - **缺少 `python3`**：安装 `python3`（Debian/Ubuntu 执行 `sudo apt install python3`，Alpine 执行 `apk add python3 py3-sqlite3`，RHEL/Fedora 执行 `sudo dnf install python3`，Arch 执行 `sudo pacman -S python`）。<br>- **缺少 `sqlite3` 模块**：Debian/Ubuntu 安装 `python3` 时默认包含 `sqlite3`；Alpine 执行 `apk add py3-sqlite3`；源码编译的 Python 需安装 `libsqlite3-dev` / `sqlite-devel` 后重新编译。 |
+| **实时推送与降低 SSH 通道占用（`corrald`）** *（可选）* | Linux `amd64` 或 `arm64`、已保存且可读的凭据、网关已启用 `corrald`，且 `corrald` 已安装并运行 | - **未启用 / 未安装**：该组件为可选增强项，未启用时标准 SSH 轮询仍可正常工作。可在主机设置的**辅助进程**区块授权并安装 `corrald`（无需 root 权限）。<br>- **已暂停 / 已停止 / 出错**：在主机设置中恢复、重连或重试；`corrald` 未激活时 Corral 会自动回退为标准 SSH。<br>- **每次输入密码**：改用密钥认证（或已保存密码）即可启用 `corrald`。 |
+| **一键安装 `herdr`** *（可选）* | 网关已配置 `CORRAL_HERDR_DIR`，且目标主机平台为 `linux-amd64`、`linux-arm64`、`darwin-amd64` 或 `darwin-arm64` | - **已安装**：主机已安装受支持的 `herdr` 版本时显示**无需安装**。<br>- **不支持的平台/架构**：请在主机上手动安装 `herdr` 或改用 `tmux`。<br>- **网关缺少安装包**：请在网关配置 `CORRAL_HERDR_DIR`；详见[一键安装 `herdr`](herdr-install.md)。 |
+
+### 运行环境说明
+
+- **容器（`/.dockerenv`、`/run/.containerenv`、cgroup）与 WSL（`/proc/version`）**：作为信息提示展示。Corral 只能看到已连接 SSH 账户在该容器或 WSL 发行版内部启动的智能体，无法看到宿主机系统、Windows 侧或其他同级容器中的进程。
+- **进程边界限制**：运行在二跳 `ssh` 命令之后、`docker exec` / `podman exec` / `kubectl exec` 容器内部或嵌套 `tmux` 会话中的智能体，均无法与已连接主机的 `/proc` 进程树建立关联。

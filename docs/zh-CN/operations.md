@@ -1,0 +1,245 @@
+<!-- i18n-source: docs/operations.md sha256:e45314b90c4c -->
+[English](../operations.md) | **简体中文**
+
+# 运维指南
+
+本文档介绍 Corral 部署的备份与恢复、安全升级、常见故障排查，以及不使用 Docker 时通过 `systemd` 运行的方法。
+
+## 备份与恢复
+
+### 数据目录结构
+
+Corral 将全部持久化状态保存在 `CORRAL_DATA_DIR` 下（默认 `./data`，容器镜像内为 `/data`，创建权限 `0700`）：
+
+- `corral.db`、`corral.db-wal`、`corral.db-shm`——以 WAL 模式打开的 SQLite 数据库（`journal_mode=WAL`、`foreign_keys=1`、`busy_timeout=5000`、`synchronous=NORMAL`）。
+- `corral.lock`——独占 `flock` 锁文件，防止两个网关进程同时打开同一个数据目录。
+- `recordings/`——开启会话录像时存放 gzip 压缩的 asciicast v2 录像文件（`<session-id>.cast.gz`）。
+
+### 主密钥保管
+
+Corral 在 SQLite 中对所有敏感数据实施信封加密：
+
+- SSH 私钥、私钥口令与密码（`credentials`）
+- 两步验证器密钥（`totp`）
+- 个人辅助模型 API 密钥（`translate`）与语音识别 API 密钥（`speech`）
+- 通过**管理 → 系统设置**保存的组织级辅助模型与语音识别 API 密钥（`system_secrets`）
+
+每条密文均使用随机生成的 32 字节 AES-256-GCM 数据加密密钥（DEK）加密，而 DEK 则由 `CORRAL_MASTER_KEY`（32 字节，Base64 编码）连同行级关联数据及 `key_id`（`SHA-256("corral-master-key-id:" || key)[:6]`）共同封装。
+
+**请务必同时备份 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE` 所指向的文件），并与数据库备份分开存放。**
+
+- 若攻击者同时获取 `corral.db` 与 `CORRAL_MASTER_KEY`，即可解密全部已保存的凭据。
+- 若丢失 `CORRAL_MASTER_KEY`，**数据库中的每一条加密密文都将永久无法解密**（`vault: cannot decrypt secret`）。网关仍可启动并对每条不可读记录输出一次警告，但用户必须重新录入所有已保存的主机凭据与 API 密钥，管理员也需为受影响账户重置两步验证。
+- 若正处于密钥轮换过程中，请在 `corral rekey` 输出 `failed=0 remaining=0` 前同时备份 `CORRAL_MASTER_KEY` 与 `CORRAL_MASTER_KEY_PREVIOUS`。
+
+### 在线备份（SQLite WAL 模式）
+
+**切勿**在 Corral 运行期间直接用 `cp` 或 `tar` 复制 `corral.db`：在 WAL 模式下，尚未检查点刷盘的页面位于 `corral.db-wal`，未经协调的文件拷贝可能产出损坏的快照。
+
+在网关保持在线的同时，可使用 SQLite 在线备份命令生成一致的单文件副本：
+
+```sh
+sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"
+```
+
+Docker 环境（在宿主机或辅助容器中对数据卷运行 `sqlite3`）：
+
+```sh
+sqlite3 /path/to/corral-data/corral.db ".backup '/backups/corral.db'"
+```
+
+若启用了会话录像并需要保留录像文件，请另行拷贝 `CORRAL_DATA_DIR/recordings/`（进行中的录像每 2 秒刷盘一次）。
+
+### 冷备份（停机状态）
+
+也可以优雅停止 Corral 使 SQLite 完成检查点刷盘，再归档数据目录：
+
+```sh
+docker stop --time 30 corral
+tar -czf /backups/corral-data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz -C /path/to/corral-data corral.db recordings
+docker start corral
+```
+
+若停机后仍存在 `corral.db-wal` 或 `corral.db-shm`（例如非正常关机后），请务必将三个文件（`corral.db`、`corral.db-wal`、`corral.db-shm`）一并归档。
+
+### 恢复步骤
+
+1. 停止运行中的 Corral 实例（`docker stop --time 30 corral` 或 `systemctl stop corral`）。
+2. 备份或移走现有的 `CORRAL_DATA_DIR/corral.db*` 文件。
+3. 将待恢复的 `corral.db` 放入 `CORRAL_DATA_DIR`。若是从 `sqlite3 .backup` 快照恢复，请删除残留的 `corral.db-wal` 与 `corral.db-shm` 文件，避免 SQLite 将旧 WAL 帧重放到恢复后的数据库上。
+4. 如有需要，将 `recordings/` 恢复至 `CORRAL_DATA_DIR/recordings/`。
+5. 核对属主与权限：`CORRAL_DATA_DIR` 必须对 Corral 运行用户（容器镜像中为 uid `10001`，或系统用户 `corral`）可读可写，权限为 `0700`。
+6. 确认 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）与创建备份时使用的主密钥一致。
+7. 启动 Corral 并检查启动日志，确认未出现 `"stored secret cannot be decrypted"` 警告。
+
+## 升级
+
+### 单向数据库迁移
+
+启动时，Corral 会自动在逐文件事务中执行内置的待应用 SQL 迁移脚本（`internal/store/migrations/*.sql`），并将已执行文件名记入 `schema_migrations`。
+
+**迁移严格单向向前。** 不支持将已被新版本迁移过的数据库回退到旧版本二进制或容器镜像运行。每次升级前请务必先创建并核验 `corral.db` 备份。
+
+### 容器升级步骤
+
+建议固定具体版本标签（例如 `ghcr.io/ihainan/corral:0.3.0`）而非使用 `:latest`，以确保升级过程可控、可复现。
+
+1. 备份 `corral.db`（详见[备份与恢复](#备份与恢复)）。
+2. 拉取目标镜像：
+   ```sh
+   docker pull ghcr.io/ihainan/corral:<version>
+   ```
+3. 更新 `compose.yaml`（或 `docker run` 命令）中的镜像标签。确保已配置 `stop_grace_period: 30s`（或 `--stop-timeout 30`），让 Corral 能在其 20 秒退出预算内排空请求、关闭连接并保存已打开的 `tmux`/`herdr` 标签以供重启后自动恢复。
+4. 重建容器：
+   ```sh
+   docker compose up -d
+   ```
+5. 查看启动日志：
+   ```sh
+   docker compose logs -f corral
+   ```
+   确认 `"corral listening"` 日志行显示目标版本号，且无迁移或密钥库报错。
+
+### 独立二进制升级步骤
+
+1. 备份 `corral.db`。
+2. 下载新版发布归档并对照发布校验和文件验证其 SHA-256。
+3. 停止服务：
+   ```sh
+   sudo systemctl stop corral
+   ```
+4. 替换 `/usr/local/bin/corral`；如使用内置组件，同时替换 `corrald/` 与 `herdr/` 目录（参见 `CORRAL_CORRALD_DIR` 与 `CORRAL_HERDR_DIR`）。
+5. 启动服务并查看日志：
+   ```sh
+   sudo systemctl start corral
+   sudo journalctl -u corral -n 100 --no-pager
+   ```
+
+## 故障排查
+
+### 主机连接失败
+
+| 错误 / 错误码 | 原因 | 处理方法 |
+|---|---|---|
+| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | 目标主机名解析出的 IP 地址被 `CORRAL_ALLOWED_NETWORKS`、`CORRAL_DENIED_NETWORKS`、默认回环拦截或始终拒绝网段（链路本地、云元数据、组播、保留地址）拦截。若一个主机名解析出多个 IP 且任一 IP 被禁，整个连接均会被拒绝。 | 在网关主机上检查 DNS 解析结果。显式设置 `CORRAL_ALLOWED_NETWORKS` 覆盖目标主机子网（仅在确需连接回环 SSH 目标时加入 `127.0.0.1/32` 或 `::1/128`）。始终拒绝网段不可覆盖。 |
+| `auth_failed`: `the host rejected the user name or credential` | 用户名、密码或 SSH 私钥被远端 `sshd` 拒绝，或服务器未开放所尝试的认证方式（`the host does not offer this way of signing in`）。 | 核对用户名与密码或密钥，检查目标主机的 `/var/log/auth.log` 或 `journalctl -u sshd`，确认 `sshd_config` 中的 `PubkeyAuthentication` / `PasswordAuthentication` 配置。 |
+| `connect_failed`（`reason: bad_key`） | 已保存的私钥无法解析，或私钥口令无法解密该私钥（`cannot use private key`）。 | 重新上传 PEM/OpenSSH 格式私钥并核对口令。 |
+| `connect_failed`（`reason: timeout`、`refused`、`dns`、`unreachable`、`handshake`） | TCP 拨号超时（15 秒拨号超时）、端口未开放、DNS 解析失败、路由不可达或 SSH 握手失败。 | 从网关容器/宿主机测试连通性（`nc -vz <host> <port>`），检查防火墙与安全组，确认 `sshd` 监听在配置端口。 |
+| `jump host: it could not connect to the host` / `jump host: its address is not allowed` / `jump host: it rejected the user name or credential` | 连接在跳板机阶段失败，或经跳板机建立 `direct-tcpip` 通道时失败。 | 确认跳板机自身可直接连通，检查跳板机地址是否在 `CORRAL_ALLOWED_NETWORKS` 允许范围内，并确认跳板机 `sshd_config` 已启用 `AllowTcpForwarding yes`。 |
+| `another corral server is already running for data directory` | 另有进程持有 `CORRAL_DATA_DIR/corral.lock` 独占 `flock` 锁。 | 先停止已有的 Corral 进程再启动新实例。切勿让多个 Corral 实例共用同一个 `CORRAL_DATA_DIR`。 |
+
+### 主机密钥变更
+
+当目标主机（或跳板机）出示的 SSH 主机密钥与首次连接时固定的记录不一致时，Corral 会在发送任何凭据前中止连接并返回 HTTP `409 Conflict`（`host_key_changed`：`the host key has changed` 或 `jump host: its host key changed`），同时在审计日志中记录 `hostkey.mismatch` 及 `expected`、`got` 两个 SHA-256 指纹。
+
+1. 通过带外方式在目标主机上核实变更原因（例如重装系统或轮换主机密钥）：
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+2. 将输出的 `SHA256:...` 指纹与 Corral 显示的 `got` 指纹逐字比对。
+3. 若一致，在 Corral 连接弹窗中确认接受新指纹。接受轮换后的密钥会断开原有连接、关闭该主机现有的端口转发与 VS Code 实例，并断开 `corrald`（除非取消勾选，否则可将 `corrald` 授权延续至新指纹）。
+4. 若指纹**不一致**，切勿接受，请立即排查是否存在 IP 复用或中间人攻击。
+
+### 未识别到 `herdr` 或 `tmux`
+
+- **非交互式 `PATH`**：列出宿主机复用器会话时，Corral 会搜索 `$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH`（查找 `herdr` 时还会检查 `$HOME/.cargo/bin`）。若 `tmux` 或 `herdr` 安装在其他路径，请软链接至 `~/.local/bin` 或 `/usr/local/bin`。
+- **`herdr` 最低版本**：Corral 要求 `herdr >= 0.9.5`，且 `herdr session list --json` 须输出合法 JSON。可在目标主机执行 `herdr --version` 与 `herdr session list --json` 验证。
+- **`tmux` 命名与套接字限制**：Corral 仅对默认 `tmux` 服务器套接字执行 `tmux -u list-sessions`（不发现 `-L` 或 `-S` 自定义套接字）。名称不匹配 `^[A-Za-z0-9_-]{1,64}$`（例如含空格、`.` 或 `:`）的会话会被跳过，且最多列出 100 个会话。
+- **OpenSSH `MaxSessions` 耗尽**：Corral 默认将每条 SSH 连接的并发 `"session"` 通道上限设为 `CORRAL_SSH_MAX_SESSIONS=9`（比 OpenSSH 默认 `MaxSessions 10` 留 1 个余量）。若目标主机在 `sshd_config` 中调低了 `MaxSessions`，探测或命令执行可能失败；请调低 `CORRAL_SSH_MAX_SESSIONS`（最小值 `4`）或调高目标主机的 `MaxSessions`。
+
+### 未检测到编程智能体或无法读取对话
+
+- **非 Linux 主机或 `/proc` 受限（`noproc`）**：智能体发现需要读取 `/proc/<pid>/stat`、`/proc/<pid>/cmdline`、`/proc/<pid>/environ`、`/proc/<pid>/cwd` 与 `/proc/<pid>/fd`。在 macOS、BSD 或挂载了严格 `hidepid` 规则而阻止读取自身 `/proc` 条目的 Linux 主机上，Corral 会收到 `noproc` 并仅提供终端访问。
+- **缺少 `python3` 或 `sqlite3`（`no_reader`）**：读取 OpenCode 与 Devin 对话（以及 Antigravity 与 Codex 的 SQLite 元数据/历史会话列表）会在目标主机上调用 `python3 -I` 及其标准库 `sqlite3` 模块。请在目标主机安装 `python3`（若发行版单独拆包，还需安装 `python3-sqlite3`）。
+- **会话类型与嵌套限制**：在 Linux 主机上，`herdr` 与已打开的 `tmux` 会话都会在智能体列表中生成逐窗格条目（对于 `tmux`，仅扫描当前已在 Corral 中打开的会话；未检测到智能体的已打开 `tmux` 会话显示在**其他**分组下）。在二跳 SSH 会话、`docker exec` 容器内部或嵌套 `tmux` 会话中启动的智能体无法通过宿主机的 `/proc` 进程树建立关联。详见[主机要求与能力](hosts.md)。
+- **主机辅助进程（`corrald`）**：若目标主机已启用 `corrald` 但状态更新停滞，可查看目标主机上的 `~/.local/state/corral/corrald/<machine-id>/corrald.log`，或检查网关是否设置了 `CORRAL_CORRALD_DISABLED=on`。
+
+### 未收到推送通知或 Webhook
+
+- **HTTPS 与 PWA 要求**：Web Push 要求 `CORRAL_PUBLIC_URL` 使用 `https://`。在 iOS 与 iPadOS 上，必须先将 Corral 添加到主屏幕并从已安装的 PWA 打开，浏览器才会开放 Web Push 接口。
+- **推送端点被拒绝（`push endpoint is not a known push service`）**：Corral 默认允许 `.push.apple.com`、`fcm.googleapis.com`、`.push.services.mozilla.com` 与 `.notify.windows.com` 的浏览器推送端点。若浏览器使用其他推送中继（如 UnifiedPush），请将其主机名或 `.domain` 后缀加入 `CORRAL_PUSH_HOSTS`。
+- **网关出站连通性**：网关必须能通过 HTTPS 访问浏览器的推送服务（15 秒超时）。请检查防火墙出站规则与网关日志中的推送投递报错。
+- **抑制与限流**：提醒按用户限制为每分钟 10 条（超出的等你处理/出错停下提醒会合并为窗口结束汇总提醒）；当某个对话正在活跃浏览器标签页中查看时，系统推送会被抑制以优先展示页内提示。
+- **Webhook 被拒绝（`webhook URL is not allowed by the administrator`）**：用户仅可配置匹配 `CORRAL_WEBHOOK_PREFIXES` 中所列前缀的 Webhook URL。留空 `CORRAL_WEBHOOK_PREFIXES` 会彻底禁用 Webhook。
+
+### 反向代理与 WebSocket 问题
+
+- **HTTP `403` `bad_origin`（`request did not come from this site`）**：所有修改状态的 API 请求与 WebSocket 升级都会对照 `CORRAL_PUBLIC_URL` 与 `CORRAL_EXTRA_URLS` 校验浏览器的 `Origin` 头。请确认代理转发了准确的外部 `Host` 头，且 `CORRAL_PUBLIC_URL` 与浏览器访问的协议、主机名及非默认端口完全一致。
+- **终端无法连接或在约 60 秒后断开**：反向代理必须使用 HTTP/1.1（`proxy_http_version 1.1`）、透传 `Upgrade` 与 `Connection: upgrade`、关闭响应缓冲（`proxy_buffering off`），并调大读写超时（例如 `86400s`）。示例见 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example)。
+- **语音输入失败或在磁盘缓冲音频**：请参照 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) 为 `/api/speech/` 单独配置 `proxy_request_buffering off` 与 `proxy_buffering off`。
+- **大文件上传返回 HTTP `413`**：请调高代理的请求体上限（例如 Nginx 中的 `client_max_body_size 100m`），使其不小于 `CORRAL_UPLOAD_MAX_MB`。
+- **审计日志与登录限流均显示 `127.0.0.1` 或代理 IP（或所有用户共同触发登录限流）**：请将 `CORRAL_TRUSTED_PROXIES` 设为反向代理的精确 IP（如本地代理为 `127.0.0.1/32`）或仅与代理容器共用的小型专用子网（如 `/29`），并确保代理设置 `X-Forwarded-For`。在反向代理后留空 `CORRAL_TRUSTED_PROXIES` 会使所有用户共用代理 IP 的登录限流额度（单个客户端即可耗尽全站额度）；反之切勿信任 `172.16.0.0/12` 等宽网段，否则该范围内任意客户端均可伪造 `X-Forwarded-For` 绕过限流并伪造审计日志地址。若任一受信任代理 CIDR 宽于 `/24`（IPv4）或 `/64`（IPv6），Corral 会在启动时记录警告。
+
+## 非 Docker 运行
+
+Corral 以内置 Web 界面的静态 Linux 二进制（`amd64` 与 `arm64`）形式分发。
+
+### 目录准备
+
+1. 创建专用系统用户与目录：
+   ```sh
+   sudo useradd --system --home-dir /var/lib/corral --shell /usr/sbin/nologin corral
+   sudo install -d -o corral -g corral -m 0700 /var/lib/corral
+   sudo install -d -o root -g corral -m 0750 /etc/corral
+   ```
+2. 将 `corral` 二进制安装至 `/usr/local/bin/corral`（`chmod 0755`）。如需可选的 `corrald` 辅助进程或一键安装 `herdr`，请将对应目录置于二进制同级目录或 `/usr/local/share/corral/corrald` 与 `/usr/local/share/corral/herdr`，并设置 `CORRAL_CORRALD_DIR` / `CORRAL_HERDR_DIR`。
+3. 将主密钥生成至 `/var/lib/corral` 之外、仅 root 与 corral 可读的文件：
+   ```sh
+   (umask 077; /usr/local/bin/corral genkey | sudo tee /etc/corral/master.key >/dev/null)
+   sudo chown root:corral /etc/corral/master.key
+   sudo chmod 0640 /etc/corral/master.key
+   ```
+4. 创建 `/etc/corral/corral.env`（`chmod 0640`、`chown root:corral`）：
+   ```ini
+   CORRAL_PUBLIC_URL=https://ssh.example.com
+   CORRAL_LISTEN=127.0.0.1:8080
+   CORRAL_DATA_DIR=/var/lib/corral
+   CORRAL_MASTER_KEY_FILE=/etc/corral/master.key
+   CORRAL_TRUSTED_PROXIES=127.0.0.1/32
+   # 可选：在共享网关上限制可访问的 SSH 目标网段
+   # CORRAL_ALLOWED_NETWORKS=10.0.0.0/8,100.64.0.0/10
+   ```
+
+### Systemd 单元示例
+
+将以下单元文件保存为 `/etc/systemd/system/corral.service`：
+
+```ini
+[Unit]
+Description=Corral Web SSH Gateway and Agent Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=corral
+Group=corral
+EnvironmentFile=/etc/corral/corral.env
+ExecStart=/usr/local/bin/corral serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Filesystem and privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/corral
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启用并启动服务，随后从日志中获取一次性初始化链接：
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now corral
+sudo journalctl -u corral -n 50 --no-pager
+```

@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/configuration.md)
+
 # Configuration
 
 This document lists every runtime environment variable read by Corral, including default values, validation rules, and whether setting a variable locks the corresponding entry under **Admin → System Settings**.
@@ -145,7 +147,7 @@ Example enabling Bark, DingTalk, WeCom, Feishu, and Telegram together:
 CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/send,https://qyapi.weixin.qq.com/cgi-bin/webhook/send,https://open.feishu.cn/open-apis/bot/v2/hook/,https://api.telegram.org/"
 ```
 
-Users can also enable **Title only** under **Settings → Notifications & Sound** to rebuild alerts with fixed status copy and the recognized agent program type (or `Corral`), omitting pane labels, session titles, workspace names, commands, code snippets, raw prompts, and file paths across both Web Push and webhook channels. Users can inspect the last 50 delivery attempts (`sent`, `suppressed`, or `failed`) under **Settings → Notifications & Sound → Delivery log**.
+Users can also enable **Hide details in notifications** under **Settings → Notifications & Sound** to rebuild alerts with fixed status copy and the recognized agent program type (or `Corral`), omitting pane labels, session titles, workspace names, commands, code snippets, raw prompts, and file paths across both Web Push and webhook channels. Users can inspect the last 50 delivery attempts (`sent`, `suppressed`, or `failed`) under **Settings → Notifications & Sound → Delivery log**.
 
 ### Webhook Allowlist Scope and Limitations
 

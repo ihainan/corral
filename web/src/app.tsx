@@ -7,7 +7,7 @@ import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
-import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
+import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
@@ -580,9 +580,8 @@ export function PhoneBack() {
 
 // A home-screen app comes back from the background without reloading, so
 // after a deploy it keeps running the old code. A newer gateway, seen when
-// the page becomes visible again or a terminal reconnects (VERSION_EVENT),
-// offers a reload, once.
-export const VERSION_EVENT = 'corral.gatewayVersion'
+// the page becomes visible again, an authenticated API response arrives, or
+// a terminal reconnects (VERSION_EVENT), offers a reload, once.
 function UpdateNotice({ loaded }: { loaded: string }) {
   const toast = useToast()
   useEffect(() => {
@@ -592,7 +591,7 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       if (told) return
       if (document.visibilityState !== 'visible') return void (pending = true)
       told = true
-      toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloadPage() })
+      toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloadPage() }, { sticky: true })
     }
     const seen = (v: string) => {
       if (loaded && v && v !== loaded) tell()

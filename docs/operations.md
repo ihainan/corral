@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/operations.md)
+
 # Operations
 
 This document covers backing up and restoring a Corral deployment, upgrading safely, troubleshooting common failures, and running Corral outside Docker with `systemd`.
@@ -148,7 +150,7 @@ When a target host (or jump host) presents a different SSH host key than the pin
 
 - **Non-Linux host or restricted `/proc` (`noproc`)**: Agent discovery reads `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, `/proc/<pid>/cwd`, and `/proc/<pid>/fd`. On macOS, BSD, or Linux systems mounted with restrictive `hidepid` rules that block reading the user's own `/proc` entries, Corral receives `noproc` and provides terminal access only.
 - **Missing `python3` or `sqlite3` (`no_reader`)**: Reading OpenCode and Devin conversations (as well as Antigravity and Codex SQLite metadata/session lists) invokes `python3 -I` with Python's standard-library `sqlite3` module on the target host. Install `python3` (and `python3-sqlite3` if packaged separately) on the host.
-- **Session type and nesting limits**: Only `herdr` panes populate the live per-agent list; `tmux` sessions appear under **Others** and only their active pane is inspected. Agents started inside a second-hop SSH session or inside a `docker exec` container cannot be correlated via the host's `/proc` tree. See [Host Requirements and Capabilities](hosts.md).
+- **Session type and nesting limits**: Both `herdr` and open `tmux` sessions populate per-pane entries in the live Agents list on Linux hosts (only `tmux` sessions currently open in Corral are scanned; open `tmux` sessions with no detected agents appear under **Others**). Agents started inside a second-hop SSH session, inside a `docker exec` container, or inside nested `tmux` sessions cannot be correlated via the host's `/proc` tree. See [Host Requirements and Capabilities](hosts.md).
 - **Host helper daemon (`corrald`)**: If `corrald` is enabled on the host and status updates stall, inspect `~/.local/state/corral/corrald/<machine-id>/corrald.log` on the target host, or check whether `CORRAL_CORRALD_DISABLED=on` is set on the gateway.
 
 ### Push Notifications or Webhooks Not Received

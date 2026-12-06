@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
 
 const srcPath = fileURLToPath(new URL('../src/terminal/subscriptions.ts', import.meta.url))
@@ -31,6 +33,7 @@ const {
   providerIconProgram,
   subscriptionHostsSummary,
   subscriptionPrimaryHost,
+  subscriptionRefreshButtonState,
   subscriptionSourceCopy,
   subscriptionRefreshResultToastKey,
   subscriptionRefreshErrorKey,
@@ -412,9 +415,446 @@ assert.equal(subscriptionBackgroundErrorKey('account_changed'), 'subs.accountCha
 assert.equal(subscriptionBackgroundErrorKey('refresh_failed'), 'subs.refreshFailed')
 assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed')
 
-// 10. Subscriptions.tsx UI wiring: polling, stale deduplication, offline open-host flow, Devin refresh toast.
+// 10. Refresh button lock state helper: disables other cards with reason while one refreshes,
+//     preserves per-card cooldown and updating states, and restores immediately when cleared.
+{
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'claude',
+      refreshing: false,
+      otherRefreshing: false,
+      isUpdating: false,
+      cooldownLeft: 0,
+    }),
+    {
+      disabled: false,
+      showCooldown: false,
+      blockedByOther: false,
+      labelKind: 'refresh',
+      tipKey: 'subs.refreshTip',
+    },
+  )
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'agy',
+      refreshing: false,
+      otherRefreshing: false,
+      isUpdating: false,
+      cooldownLeft: 0,
+    }).tipKey,
+    'subs.refreshTipAgy',
+  )
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'devin',
+      refreshing: false,
+      otherRefreshing: false,
+      isUpdating: false,
+      cooldownLeft: 0,
+    }).tipKey,
+    'subs.refreshTipDevin',
+  )
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'claude',
+      refreshing: true,
+      otherRefreshing: false,
+      isUpdating: false,
+      cooldownLeft: 0,
+    }),
+    {
+      disabled: true,
+      showCooldown: false,
+      blockedByOther: false,
+      labelKind: 'refreshing',
+      tipKey: 'subs.refreshTip',
+    },
+  )
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'opencode',
+      refreshing: false,
+      otherRefreshing: true,
+      isUpdating: false,
+      cooldownLeft: 0,
+    }),
+    {
+      disabled: true,
+      showCooldown: false,
+      blockedByOther: true,
+      labelKind: 'refresh',
+      tipKey: 'subs.refreshBusyOther',
+    },
+  )
+  // Per-card updating and cooldown messaging must not be overwritten by another card's refresh lock.
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'devin',
+      refreshing: false,
+      otherRefreshing: true,
+      isUpdating: true,
+      cooldownLeft: 120,
+    }),
+    {
+      disabled: true,
+      showCooldown: false,
+      blockedByOther: false,
+      labelKind: 'refresh',
+      tipKey: 'subs.updating',
+    },
+  )
+  assert.deepEqual(
+    subscriptionRefreshButtonState({
+      provider: 'agy',
+      refreshing: false,
+      otherRefreshing: true,
+      isUpdating: false,
+      cooldownLeft: 120,
+    }),
+    {
+      disabled: true,
+      showCooldown: true,
+      blockedByOther: false,
+      labelKind: 'cooldown',
+      tipKey: 'subs.cooldownWait',
+    },
+  )
+}
+
+// 11. SubscriptionsSection & SubscriptionCard UI regression test:
+//     disables other cards' Refresh buttons with title + sr-only aria-describedby reason
+//     while one card refreshes, keeps per-card cooldown/updating intact, and restores
+//     immediately after refresh succeeds or fails.
+{
+  const readRel = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+  const toModUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
+
+  const loadTsMod = (rel, replacements = {}, jsx = false) => {
+    let code = readRel(rel)
+    for (const [from, to] of Object.entries(replacements)) {
+      code = code.replaceAll(from, to)
+    }
+    const { outputText: out } = ts.transpileModule(code, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        ...(jsx ? { jsx: ts.JsxEmit.React } : {}),
+      },
+    })
+    const preamble = jsx ? 'const React = globalThis.__SUBS_TEST_REACT__\n' : ''
+    return toModUrl(preamble + out)
+  }
+
+  let testLang = 'zh-CN'
+  globalThis.__SUBS_TEST_REACT__ = React
+  globalThis.localStorage = {
+    getItem: (k) => (k === 'corral.lang' ? testLang : null),
+    setItem: (k, v) => {
+      if (k === 'corral.lang') testLang = v
+    },
+    removeItem: () => {},
+  }
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+  globalThis.document = { documentElement: { lang: 'zh-CN' }, hidden: false, addEventListener: () => {}, removeEventListener: () => {} }
+  globalThis.window = { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} }
+
+  const i18nUrl = loadTsMod('../src/i18n.ts')
+  const i18nMod = await import(i18nUrl)
+  const subsHelperUrl = toModUrl(outputText)
+  const quotaPlanUrl = loadTsMod('../src/terminal/quotaPlan.ts')
+  const pageTextUrl = loadTsMod('../src/pages/pageText.ts', { "'../i18n'": `'${i18nUrl}'` })
+
+  let apiHandler = async () => {
+    throw new Error('unexpected api call')
+  }
+  const toasts = []
+  globalThis.__SUBS_TEST_API__ = (...args) => apiHandler(...args)
+  globalThis.__SUBS_TEST_TOAST__ = (msg, err) => toasts.push({ msg, err: !!err })
+
+  const apiStubUrl = toModUrl(`
+    export class ApiError extends Error {
+      constructor(status, code, message, extra = {}) {
+        super(message || code)
+        this.status = status
+        this.code = code
+        this.extra = extra
+      }
+    }
+    export const api = (...args) => globalThis.__SUBS_TEST_API__(...args)
+    export const errorText = (e) => e?.message || String(e)
+  `)
+  const connectStubUrl = toModUrl(`export const useConnect = () => ({ connect: () => {}, busyHost: null, dialogs: null })`)
+  const routerStubUrl = toModUrl(`export const navigate = () => {}`)
+  const uiStubUrl = toModUrl(`
+    const React = globalThis.__SUBS_TEST_REACT__
+    export const LoadError = ({ text }) => React.createElement('div', { className: 'load-error' }, text)
+    export const useToast = () => globalThis.__SUBS_TEST_TOAST__
+  `)
+  const iconsStubUrl = toModUrl(`
+    const React = globalThis.__SUBS_TEST_REACT__
+    const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
+    export const AlertTriangle = icon('AlertTriangle')
+    export const ChevronLeft = icon('ChevronLeft')
+    export const RefreshCw = icon('RefreshCw')
+    export const Server = icon('Server')
+  `)
+  const agentIconStubUrl = toModUrl(`
+    const React = globalThis.__SUBS_TEST_REACT__
+    export const AgentIcon = ({ program }) => React.createElement('span', { 'data-agent-icon': program })
+  `)
+
+  // Lightweight stateful hook driver for SubscriptionsSection interaction tests.
+  const hookStates = []
+  const hookEffects = []
+  let sIdx = 0
+  let idCounter = 0
+  globalThis.__SUBS_HOOKS__ = {
+    useState(init) {
+      const i = sIdx++
+      if (i >= hookStates.length) {
+        hookStates.push(typeof init === 'function' ? init() : init)
+      }
+      return [
+        hookStates[i],
+        (next) => {
+          hookStates[i] = typeof next === 'function' ? next(hookStates[i]) : next
+        },
+      ]
+    },
+    useCallback(fn) {
+      return fn
+    },
+    useMemo(fn) {
+      return fn()
+    },
+    useEffect(fn, deps) {
+      hookEffects.push({ fn, deps })
+    },
+    useId() {
+      return `subs-hint-${++idCounter}`
+    },
+  }
+
+  const pageUrl = loadTsMod(
+    '../src/pages/Subscriptions.tsx',
+    {
+      "import { useCallback, useEffect, useId, useMemo, useState } from 'react'":
+        'const { useCallback, useEffect, useId, useMemo, useState } = globalThis.__SUBS_HOOKS__',
+      "'lucide-react'": `'${iconsStubUrl}'`,
+      "'../api'": `'${apiStubUrl}'`,
+      "'../connect'": `'${connectStubUrl}'`,
+      "'../i18n'": `'${i18nUrl}'`,
+      "'../router'": `'${routerStubUrl}'`,
+      "'../components/ui'": `'${uiStubUrl}'`,
+      "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+      "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
+      "'./pageText'": `'${pageTextUrl}'`,
+      "'../terminal/subscriptions'": `'${subsHelperUrl}'`,
+    },
+    true,
+  )
+  const { SubscriptionsSection, SubscriptionCard } = await import(pageUrl)
+
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const child of node) findAll(child, pred, out)
+      return out
+    }
+    if (React.isValidElement(node)) {
+      if (pred(node)) out.push(node)
+      if (node.props && 'children' in node.props) findAll(node.props.children, pred, out)
+    }
+    return out
+  }
+  const textOf = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (React.isValidElement(node)) return textOf(node.props?.children)
+    return ''
+  }
+
+  const curNowSec = Math.floor(Date.now() / 1000)
+  const makeItem = (provider, accountKey, extra = {}) => ({
+    provider,
+    account_key: accountKey,
+    account_label: `${accountKey}@example.com`,
+    plan: 'pro',
+    host_id: 1,
+    host_name: 'dev-box',
+    hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: curNowSec }],
+    quota: { known: true, five_hour: { used: 25, resets_at: curNowSec + 3600 } },
+    updated_at: curNowSec - 60,
+    seen_at: curNowSec,
+    can_refresh: true,
+    ...extra,
+  })
+
+  const initialItems = [
+    makeItem('claude', 'acct-a', { updated_at: curNowSec - 10 }),
+    makeItem('opencode', 'acct-b', { updated_at: curNowSec - 20 }),
+    makeItem('agy', 'acct-c', { updated_at: curNowSec - 30, next_refresh_at: curNowSec + 300 }),
+    makeItem('devin', 'acct-d', { updated_at: curNowSec - 40, refreshing: true }),
+  ]
+
+  let resolveRefresh = null
+  let rejectRefresh = null
+  const refreshCalls = []
+  apiHandler = (method, path, body) => {
+    if (method === 'GET' && path === '/api/subscriptions') {
+      return Promise.resolve({ items: initialItems, server_time: curNowSec, cooldown_seconds: 300 })
+    }
+    if (method === 'POST' && path === '/api/subscriptions/refresh') {
+      refreshCalls.push(body)
+      return new Promise((resolve, reject) => {
+        resolveRefresh = resolve
+        rejectRefresh = reject
+      })
+    }
+    throw new Error(`unexpected api call: ${method} ${path}`)
+  }
+
+  const renderCards = () => {
+    sIdx = 0
+    hookEffects.length = 0
+    const sectionTree = SubscriptionsSection({ heading: false })
+    const cardEls = findAll(sectionTree, (el) => el.type === SubscriptionCard)
+    const cards = new Map()
+    for (const cardEl of cardEls) {
+      const rendered = SubscriptionCard(cardEl.props)
+      const btn = findAll(rendered, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-btn'))[0]
+      const srHints = findAll(rendered, (el) => el.type === 'span' && el.props.className === 'sr-only')
+      cards.set(cardEl.props.item.account_key, { props: cardEl.props, btn, srHints })
+    }
+    return cards
+  }
+
+  // Mount and trigger initial load effect (index 1 in SubscriptionsSection: 0 is interval, 1 is load).
+  renderCards()
+  for (const eff of hookEffects) {
+    // Only invoke the load effect (the one calling GET /api/subscriptions).
+    eff.fn()
+  }
+  await Promise.resolve()
+  await Promise.resolve()
+
+  // Before any manual refresh: acct-a and acct-b are enabled, acct-c is on cooldown, acct-d is updating.
+  let cards = renderCards()
+  assert.equal(cards.get('acct-a').btn.props.disabled, false)
+  assert.equal(cards.get('acct-b').btn.props.disabled, false)
+  assert.equal(cards.get('acct-b').btn.props['aria-describedby'], undefined)
+  assert.equal(cards.get('acct-b').srHints.length, 0)
+  assert.equal(cards.get('acct-c').btn.props.disabled, true)
+  assert.equal(cards.get('acct-d').btn.props.disabled, true)
+
+  // Start refreshing acct-a (request stays pending).
+  const pA = cards.get('acct-a').btn.props.onClick()
+  cards = renderCards()
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0].account_key, 'acct-a')
+
+  // Active card (acct-a): disabled, aria-busy, shows refreshing label.
+  assert.equal(cards.get('acct-a').btn.props.disabled, true)
+  assert.equal(cards.get('acct-a').btn.props['aria-busy'], true)
+  assert.equal(textOf(cards.get('acct-a').btn), '刷新中…')
+  assert.equal(cards.get('acct-a').btn.props['aria-describedby'], undefined)
+
+  // Other idle card (acct-b): disabled with explicit title and accessible sr-only description.
+  const bBtn = cards.get('acct-b').btn
+  assert.equal(bBtn.props.disabled, true, 'other card refresh button must be disabled while one refreshes')
+  assert.equal(bBtn.props['aria-busy'], undefined)
+  assert.equal(bBtn.props.title, '正在刷新另一个账户，完成后可再刷新')
+  assert.ok(bBtn.props['aria-describedby'], 'other card refresh button must expose aria-describedby reason')
+  assert.equal(cards.get('acct-b').srHints.length, 1)
+  assert.equal(cards.get('acct-b').srHints[0].props.id, bBtn.props['aria-describedby'])
+  assert.equal(textOf(cards.get('acct-b').srHints[0]), '正在刷新另一个账户，完成后可再刷新')
+  assert.equal(textOf(bBtn), '刷新')
+
+  // Cooldown card (acct-c) and updating card (acct-d) preserve their own status copy.
+  assert.equal(cards.get('acct-c').btn.props.disabled, true)
+  assert.match(cards.get('acct-c').btn.props.title, /^请等待 .+ 后再刷新该账户$/)
+  assert.equal(cards.get('acct-c').btn.props['aria-describedby'], undefined)
+  assert.equal(cards.get('acct-d').btn.props.disabled, true)
+  assert.equal(cards.get('acct-d').btn.props.title, '正在更新…')
+  assert.equal(cards.get('acct-d').btn.props['aria-describedby'], undefined)
+
+  // Clicking acct-b while locked is ignored as a double guard.
+  await cards.get('acct-b').btn.props.onClick()
+  assert.equal(refreshCalls.length, 1)
+
+  // Resolve acct-a refresh (success, without cooldown so acct-a also recovers to test failure path next).
+  resolveRefresh({
+    item: { ...initialItems[0], updated_at: curNowSec },
+    server_time: curNowSec,
+  })
+  await pA
+  cards = renderCards()
+  assert.equal(cards.get('acct-a').btn.props.disabled, false, 'refreshed card recovers when no cooldown')
+  assert.equal(cards.get('acct-b').btn.props.disabled, false, 'other card immediately re-enables after success')
+  assert.equal(cards.get('acct-b').btn.props.title, '手动刷新该账户额度（每个账户至少间隔 5 分钟）')
+  assert.equal(cards.get('acct-b').btn.props['aria-describedby'], undefined)
+  assert.equal(cards.get('acct-b').srHints.length, 0)
+  // Cooldown & updating cards stay unchanged.
+  assert.equal(cards.get('acct-c').btn.props.disabled, true)
+  assert.equal(cards.get('acct-d').btn.props.disabled, true)
+
+  // Start refreshing acct-b, then fail (reject) -> acct-a must disable during flight and recover on failure.
+  const pB = cards.get('acct-b').btn.props.onClick()
+  cards = renderCards()
+  assert.equal(refreshCalls.length, 2)
+  assert.equal(cards.get('acct-b').btn.props.disabled, true)
+  assert.equal(cards.get('acct-a').btn.props.disabled, true)
+  assert.equal(cards.get('acct-a').btn.props.title, '正在刷新另一个账户，完成后可再刷新')
+  assert.ok(cards.get('acct-a').btn.props['aria-describedby'])
+
+  rejectRefresh(new Error('network error'))
+  await pB
+  cards = renderCards()
+  assert.equal(cards.get('acct-b').btn.props.disabled, false, 'failed card re-enables after error')
+  assert.equal(cards.get('acct-a').btn.props.disabled, false, 'other card immediately re-enables after failure')
+  assert.equal(cards.get('acct-a').btn.props.title, '手动刷新该账户额度（每个账户至少间隔 5 分钟）')
+  assert.equal(cards.get('acct-a').btn.props['aria-describedby'], undefined)
+  assert.equal(cards.get('acct-a').srHints.length, 0)
+
+  // English SSR check of SubscriptionCard: busy-other renders disabled + title + aria-describedby + sr-only, and clears when false.
+  i18nMod.setLang('en')
+  const enLockedHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: initialItems[1],
+      nowSec: curNowSec,
+      refreshing: false,
+      otherRefreshing: true,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.match(enLockedHtml, /<button[^>]*disabled=""[^>]*aria-describedby="subs-hint-\d+"[^>]*title="Refreshing another account; wait until it finishes"/)
+  assert.match(enLockedHtml, /<span id="subs-hint-\d+" class="sr-only">Refreshing another account; wait until it finishes<\/span>/)
+
+  const enFreeHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: initialItems[1],
+      nowSec: curNowSec,
+      refreshing: false,
+      otherRefreshing: false,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.doesNotMatch(enFreeHtml, /disabled=""/)
+  assert.doesNotMatch(enFreeHtml, /aria-describedby=/)
+  assert.doesNotMatch(enFreeHtml, /class="sr-only"/)
+  assert.match(enFreeHtml, /title="Manually refresh this account \(at least 5 minutes between refreshes\)"/)
+}
+
+// 12. Subscriptions.tsx UI wiring: polling, stale deduplication, offline open-host flow, Devin refresh toast, refresh lock.
 const pageSrc = readFileSync(fileURLToPath(new URL('../src/pages/Subscriptions.tsx', import.meta.url)), 'utf8')
 assert.match(pageSrc, /startSubscriptionRefreshPoll\(/, 'Subscriptions.tsx must use startSubscriptionRefreshPoll')
+assert.match(pageSrc, /subscriptionRefreshButtonState\(/, 'Subscriptions.tsx must use subscriptionRefreshButtonState')
+assert.match(pageSrc, /otherRefreshing=\{refreshingKey !== '' && refreshingKey !== itemKey\}/, 'Subscriptions.tsx must pass otherRefreshing to sibling cards')
 assert.match(pageSrc, /t\('subs\.updating'\)/, 'Subscriptions.tsx must display subs.updating indicator')
 assert.doesNotMatch(pageSrc, /subs-stale-note/, 'Subscriptions.tsx must not render duplicate stale banner')
 assert.doesNotMatch(pageSrc, /subs-passive-note/, 'Subscriptions.tsx must not render duplicate top-right passive source label')
@@ -426,7 +866,7 @@ assert.match(pageSrc, /\{item\.can_refresh && \(/, 'Subscriptions.tsx must hide 
 assert.match(pageSrc, /subscriptionRefreshResultToastKey\(/, 'Subscriptions.tsx must handle Devin unchanged toast')
 assert.match(pageSrc, /subscriptionBackgroundErrorKey\(/, 'Subscriptions.tsx must show background refresh error inline')
 
-// 11. CSS & i18n checks: neutral/soft stale badge (no pink danger-soft), bilingual copy without emojis.
+// 13. CSS & i18n checks: neutral/soft stale badge (no pink danger-soft), bilingual copy without emojis.
 const cssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 assert.doesNotMatch(cssSrc, /\.subs-badge\.is-stale\s*\{[^}]*--danger-soft/, 'stale badge must not use pink --danger-soft')
 assert.doesNotMatch(cssSrc, /\.subs-stale-note\b/, 'duplicate .subs-stale-note banner CSS must be removed')
@@ -440,6 +880,7 @@ for (const key of [
   'subs.fromCodexLogs',
   'subs.devinUnchanged',
   'subs.refreshTipDevin',
+  'subs.refreshBusyOther',
   'subs.offlineAutoUpdate',
   'subs.openHost',
   'subs.refreshFailed',
