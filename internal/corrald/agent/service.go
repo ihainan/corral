@@ -20,14 +20,15 @@ type connWatchState struct {
 	stopCh chan struct{}
 }
 
-// Service wires Locator, PathValidator, Tails, MessageTails, Watcher, and
-// PaneSender into a corrald daemon.Server.
+// Service wires Locator, PathValidator, Tails, MessageTails, Watcher,
+// PaneSender, and PermissionRegistry into a corrald daemon.Server.
 type Service struct {
 	srv     *daemon.Server
 	locator *Locator
 	val     *PathValidator
 	watcher *Watcher
 	sender  *PaneSender
+	perms   *PermissionRegistry
 
 	watchMu    sync.Mutex
 	watchConns map[*daemon.Conn]*connWatchState
@@ -36,11 +37,14 @@ type Service struct {
 // ServiceOptions overrides default host paths or watcher parameters (mainly for
 // tests).
 type ServiceOptions struct {
-	LocatorOpts     LocatorOptions
-	MaxWatches      int
-	PollInterval    time.Duration
-	HerdrKickSettle time.Duration
-	HerdrRetryBase  time.Duration
+	LocatorOpts            LocatorOptions
+	MaxWatches             int
+	PollInterval           time.Duration
+	HerdrKickSettle        time.Duration
+	HerdrRetryBase         time.Duration
+	PermissionMaxPending   int
+	PermissionHoldTimeout  time.Duration
+	PermissionPollInterval time.Duration
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -117,12 +121,23 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		HerdrRetryBase:  opts.HerdrRetryBase,
 	})
 
+	perms := NewPermissionRegistry(PermissionRegistryOptions{
+		Validator:    val,
+		Reader:       loc.rd,
+		Emit:         srv.EmitToGateways,
+		Logger:       srv.Logger(),
+		MaxPending:   opts.PermissionMaxPending,
+		HoldTimeout:  opts.PermissionHoldTimeout,
+		PollInterval: opts.PermissionPollInterval,
+	})
+
 	svc = &Service{
 		srv:        srv,
 		locator:    loc,
 		val:        val,
 		watcher:    watcher,
 		sender:     sender,
+		perms:      perms,
 		watchConns: make(map[*daemon.Conn]*connWatchState),
 	}
 
@@ -132,6 +147,9 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodAgentWatch, daemon.MethodOptions{}, svc.handleWatch)
 	srv.Register(proto.MethodAgentUnwatch, daemon.MethodOptions{}, svc.handleUnwatch)
 	srv.Register(proto.MethodPaneSend, daemon.MethodOptions{Mutating: true, Idempotent: true}, svc.handlePaneSend)
+	srv.Register(proto.MethodPermissionRegister, daemon.MethodOptions{}, svc.handlePermissionRegister)
+	srv.Register(proto.MethodPermissionList, daemon.MethodOptions{}, svc.handlePermissionList)
+	srv.Register(proto.MethodPermissionDecide, daemon.MethodOptions{}, svc.handlePermissionDecide)
 
 	srv.RegisterHealthCheck("locate", svc.healthLocate)
 	srv.RegisterHealthCheck("tails", svc.healthTails)
@@ -155,6 +173,9 @@ func (s *Service) close() {
 		s.detachWatchConn(c)
 	}
 	s.watcher.Stop()
+	if s.perms != nil {
+		s.perms.Close()
+	}
 }
 
 // Locator returns the service's underlying Locator.
@@ -168,6 +189,35 @@ func (s *Service) Watcher() *Watcher { return s.watcher }
 
 // Sender returns the service's underlying PaneSender.
 func (s *Service) Sender() *PaneSender { return s.sender }
+
+// Permissions returns the service's underlying PermissionRegistry.
+func (s *Service) Permissions() *PermissionRegistry { return s.perms }
+
+func (s *Service) handlePermissionRegister(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	var p proto.PermissionRegisterParams
+	if len(raw) == 0 {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.perms.Register(ctx, c, p)
+}
+
+func (s *Service) handlePermissionList(_ context.Context, _ *daemon.Conn, _ json.RawMessage) (any, *proto.RPCError) {
+	return proto.PermissionListResult{Requests: s.perms.List()}, nil
+}
+
+func (s *Service) handlePermissionDecide(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	var p proto.PermissionDecideParams
+	if len(raw) == 0 {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.perms.Decide(p)
+}
 
 func (s *Service) handlePaneSend(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	var p proto.PaneSendParams

@@ -245,6 +245,8 @@ type agentStart struct {
 	model          string // (optional validated startup model, passed via modelFlag[kind])
 	key            string // (idempotency key, reused as spawn evidence_key)
 	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
+	permHookBin    string // absolute host corrald binary path when host advertises permission_hook
+	permHookSocket string // host corrald unix socket path when host advertises permission_hook
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart) {
@@ -331,6 +333,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	}
 	if kind == "claude" {
 		how.claudeVersion = s.claudeVersionForStart(ctx, sess)
+		if s.corrald != nil {
+			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
+				how.permHookBin = tgt.BinPath
+				how.permHookSocket = tgt.SocketPath
+			}
+		}
 	}
 	// From a tmux session (no herdr): the agent in a tmux session of its own,
 	// named after it, in the folder; the page opens a terminal on it.
@@ -558,14 +566,35 @@ func agentStartCmd(socket, pane, name, kind string, how agentStart) string {
 	return cmd + ` 2>&1`
 }
 
+// permissionHookTimeoutSec is the Claude Code hook timeout in seconds passed
+// inline with the PermissionRequest hook (660 s > corrald's 10-minute hold).
+const permissionHookTimeoutSec = 660
+
+// permissionHookCommand builds the shell-quoted corrald hook invocation passed
+// as the inline PermissionRequest hook command when starting Claude Code.
+func permissionHookCommand(binPath, socketPath string) string {
+	binPath = strings.TrimSpace(binPath)
+	socketPath = strings.TrimSpace(socketPath)
+	if binPath == "" || socketPath == "" {
+		return ""
+	}
+	return sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath)
+}
+
 // agentArgs: what an agent of kind is started with, after its program's
-// name: Claude Code the question hook inline (only when its version is below
-// askhook.NoHookMinVersion or unknown); a session taken up or copied;
-// a worktree of its own (worktreeFlag).
+// name: Claude Code gets inline --settings merging the question hook (only
+// when its version is below askhook.NoHookMinVersion or unknown) and the
+// PermissionRequest hook (only when the host's corrald advertises
+// permission_hook); a session taken up or copied; a worktree of its own
+// (worktreeFlag).
 func agentArgs(kind string, how agentStart) []string {
 	var args []string
-	if kind == "claude" && askhook.NeedsHook(how.claudeVersion) {
-		args = append(args, "--settings", askhook.Inline())
+	if kind == "claude" {
+		includeAsk := askhook.NeedsHook(how.claudeVersion)
+		permCmd := permissionHookCommand(how.permHookBin, how.permHookSocket)
+		if settings := askhook.InlineSettings(includeAsk, permCmd, permissionHookTimeoutSec); settings != "" {
+			args = append(args, "--settings", settings)
+		}
 	}
 	switch {
 	case how.resume != "" && how.fork && kind == "codex":

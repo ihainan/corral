@@ -36,7 +36,7 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 		build.Version = "dev"
 	}
 	if len(args) == 0 {
-		writeErr(stdout, "usage", "subcommand required: version|manifest|changelog|selftest|install|clean-stage|serve|status|stop|uninstall")
+		writeErr(stdout, "usage", "subcommand required: version|manifest|changelog|selftest|install|clean-stage|serve|status|stop|uninstall|hook")
 		return 2
 	}
 
@@ -64,6 +64,8 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 		return cmdStop(stdout)
 	case "uninstall":
 		return cmdUninstall(rest, stdout)
+	case "hook":
+		return cmdHook(rest, os.Stdin, stdout)
 	default:
 		writeErr(stdout, "unknown_command", fmt.Sprintf("unknown subcommand %q", sub))
 		return 2

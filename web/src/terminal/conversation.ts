@@ -313,6 +313,23 @@ export interface ConvoBind {
   auth?: string
 }
 
+export interface ConvoPermissionRequest {
+  id: string
+  tool_name: string
+  tool_input?: unknown
+  permission_mode?: string
+  created_at_ms: number
+  expires_at_ms: number
+}
+
+export interface ConvoPermissionOutcome {
+  id: string
+  tool_name: string
+  reason: string
+  behavior?: string
+  at_ms: number
+}
+
 interface Answer {
   available: boolean
   reason?: string
@@ -332,6 +349,8 @@ interface Answer {
   ended_cmds?: ConvoEndedCmd[]
   default_changed?: boolean // (a model switch here left the default of new sessions changed)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
+  permission_request?: ConvoPermissionRequest
+  permission_outcome?: ConvoPermissionOutcome
   gen: number
   rev: number
   reset?: boolean
@@ -379,6 +398,8 @@ export interface Convo {
   endedCmds?: ConvoEndedCmd[] // finished background commands from the conversation log
   defaultChanged?: boolean // (a model switch here left the default of new sessions changed, lately)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
+  permissionRequest?: ConvoPermissionRequest
+  permissionOutcome?: ConvoPermissionOutcome
   // Reading has failed since okAt (ms): what shows may be out of date.
   failing: boolean
   okAt: number
@@ -721,7 +742,7 @@ function convoFromKept(key: string, was: Kept): Convo {
   const now = Date.now()
   const k = was.a
   if (!k.available) {
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, okAt: now, changedAt: now }
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: k.permission_request, permissionOutcome: k.permission_outcome, okAt: now, changedAt: now }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
@@ -745,6 +766,8 @@ function convoFromKept(key: string, was: Kept): Convo {
     running: k.running?.length ? k.running : undefined,
     endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined,
     peers: freshPeers,
+    permissionRequest: k.permission_request,
+    permissionOutcome: k.permission_outcome,
     failing: false,
     okAt: now,
     changedAt: now,
@@ -873,10 +896,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           next = convoNonePollDelay(a.reason, covered, POLL, CONVO_POLL_COVERED)
           setConvo((c) => {
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
+            const permReq = a.permission_request ? (c.permissionRequest?.id === a.permission_request.id ? c.permissionRequest : a.permission_request) : undefined
+            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
-            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for
+            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionOutcome === permOut
               ? c
-              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed }
+              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionOutcome: permOut, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
           if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
         } else {
@@ -912,9 +937,11 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const bgCmds = fresh && JSON.stringify(fresh) === JSON.stringify(c.bgCmds) ? c.bgCmds : fresh
             const bgAgents = a.bg_agent_list?.length ? (JSON.stringify(a.bg_agent_list) === JSON.stringify(c.bgAgents) ? c.bgAgents : a.bg_agent_list) : undefined
             const peers = nextConvoPeers(c.peers, a.peers)
+            const permReq = a.permission_request ? (c.permissionRequest?.id === a.permission_request.id ? c.permissionRequest : a.permission_request) : undefined
+            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
-            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
-            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
+            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
+            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
           if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
           lastActive = a.entries.length > 0 && !fresh

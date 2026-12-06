@@ -87,9 +87,12 @@ type ManagerConfig struct {
 	// Callbacks (optional; can also be set via SetWatchCallbacks / SetAgentStatusCallbacks).
 	OnAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
 	OnCoverageChanged  func(hostIDs []int64)
-	OnAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	OnHostDisconnected func(refs []HostUserRef)
-	HasNotifyDemand    func(userID, hostID int64) bool
+	OnAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	OnHostDisconnected   func(refs []HostUserRef)
+	OnPermissionRequest  func(refs []HostUserRef, req proto.PermissionRequestInfo)
+	OnPermissionResolved func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
+	OnPermissionSync     func(refs []HostUserRef, reqs []proto.PermissionRequestInfo)
+	HasNotifyDemand      func(userID, hostID int64) bool
 	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
 	// Test hooks (nil in production).
@@ -422,12 +425,15 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu          sync.RWMutex
-	onAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged  func(hostIDs []int64)
-	onAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected func(refs []HostUserRef)
-	hasNotifyDemand    func(userID, hostID int64) bool
+	watchCbMu            sync.RWMutex
+	onAgentChanged       func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged    func(hostIDs []int64)
+	onAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected   func(refs []HostUserRef)
+	onPermissionRequest  func(refs []HostUserRef, req proto.PermissionRequestInfo)
+	onPermissionResolved func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
+	onPermissionSync     func(refs []HostUserRef, reqs []proto.PermissionRequestInfo)
+	hasNotifyDemand      func(userID, hostID int64) bool
 
 	mu             sync.Mutex
 	nextSharedID   uint64
@@ -525,6 +531,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 		onCoverageChanged:      cfg.OnCoverageChanged,
 		onAgentStatus:          cfg.OnAgentStatus,
 		onHostDisconnected:     cfg.OnHostDisconnected,
+		onPermissionRequest:    cfg.OnPermissionRequest,
+		onPermissionResolved:   cfg.OnPermissionResolved,
+		onPermissionSync:       cfg.OnPermissionSync,
 		hasNotifyDemand:        cfg.HasNotifyDemand,
 		conns:                  make(map[connKey]*sharedConn),
 		hostConn:               make(map[int64]connKey),
@@ -4136,6 +4145,7 @@ func (m *Manager) attachAndHelloOpt(
 
 	m.scheduleWatchReconcile(sc)
 	m.notifyCoverageForConn(sc)
+	m.syncPermissionsAsync(sc, client, hello)
 
 	return nil
 }
@@ -4205,6 +4215,10 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event)
 		m.handleAgentChangedEvent(sc, ev)
 	case proto.EventAgentStatus:
 		m.handleAgentStatusEvent(sc, ev)
+	case proto.EventPermissionRequest:
+		m.handlePermissionRequestEvent(sc, ev)
+	case proto.EventPermissionResolved:
+		m.handlePermissionResolvedEvent(sc, ev)
 	}
 }
 
@@ -4482,6 +4496,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	}()
 	m.scheduleWatchReconcile(sc)
 	m.notifyCoverageForConn(sc)
+	m.syncPermissionsAsync(sc, newClient, hello)
 	return nil
 }
 

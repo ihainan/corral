@@ -1858,3 +1858,52 @@ func convoReadTrigger(raw string) string {
 		return "other"
 	}
 }
+
+// WakeConvoForPermission immediately pushes a "convo" hint to active browser
+// subscribers whose bound conversation on (ownerID, hostID) matches the
+// PermissionRequest's transcript_path or session_id (or has no log bound yet).
+func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, transcriptPath string) {
+	if h == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	wantPath := cleanPosixPath(transcriptPath)
+	wantSID := strings.TrimSpace(sessionID)
+	wantSuffix := ""
+	if wantSID != "" {
+		wantSuffix = "/" + wantSID + ".jsonl"
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	var keys []coalesceKey
+	for _, b := range h.bindings {
+		if b.ownerID != ownerID || b.hostID != hostID {
+			continue
+		}
+		bLog := cleanPosixPath(b.log)
+		matched := bLog == ""
+		if !matched && wantPath != "" && bLog == wantPath {
+			matched = true
+		}
+		if !matched && wantSuffix != "" && strings.HasSuffix(bLog, wantSuffix) {
+			matched = true
+		}
+		if matched {
+			keys = append(keys, coalesceKey{
+				kind:      "convo",
+				userID:    b.ownerID,
+				hostID:    b.hostID,
+				sessionID: b.sessionID,
+				pane:      b.bindPane,
+			})
+		}
+	}
+	h.mu.Unlock()
+
+	for _, k := range keys {
+		h.deliverHint(k)
+	}
+}

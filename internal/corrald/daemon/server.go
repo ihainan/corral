@@ -336,6 +336,35 @@ func (s *Server) TmuxPath() string { return s.cfg.TmuxPath }
 // Bus returns the server's EventBus for emitting events.
 func (s *Server) Bus() *EventBus { return s.bus }
 
+// Logger returns the server's structured logger.
+func (s *Server) Logger() *slog.Logger { return s.log }
+
+// EmitToGateways emits an event on the EventBus (assigning epoch/seq and
+// storing it in the replay ring) and also delivers it to any connected
+// non-hook gateway connection that is not currently subscribed to the bus
+// (for example after agent.unwatch), delivering at most once per connection.
+func (s *Server) EmitToGateways(eventName string, data any) (proto.Event, error) {
+	ev, delivered, err := s.bus.EmitWithDelivered(eventName, data)
+	if err != nil {
+		return proto.Event{}, err
+	}
+	s.connMu.Lock()
+	extras := make([]*Conn, 0, len(s.conns))
+	for c := range s.conns {
+		if _, already := delivered[c]; already {
+			continue
+		}
+		if c.HasHello() && !c.IsHook() {
+			extras = append(extras, c)
+		}
+	}
+	s.connMu.Unlock()
+	for _, c := range extras {
+		c.DeliverEvent(ev)
+	}
+	return ev, nil
+}
+
 // Ops returns the server's OpTable for idempotent write execution.
 func (s *Server) Ops() *OpTable { return s.ops }
 
@@ -787,7 +816,13 @@ func (s *Server) removeConn(c *Conn) {
 func (s *Server) connectedCount() int {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	return len(s.conns)
+	n := 0
+	for c := range s.conns {
+		if !c.IsHook() {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) closeAllConns() {
@@ -826,21 +861,58 @@ type Conn struct {
 	raw     *net.UnixConn
 	peerPID int
 
-	mu      sync.Mutex
-	closed  bool
-	outCh   chan []byte
-	doneCh  chan struct{}
-	gateway string
-	user    string
+	mu           sync.Mutex
+	closed       bool
+	outCh        chan []byte
+	doneCh       chan struct{}
+	readClosedCh chan struct{}
+	gateway      string
+	user         string
+	hasHello     bool
+	isHook       bool
+}
+
+// MarkHook marks this connection as a local hook invocation rather than a
+// gateway client so conditional shutdown and gateway counts ignore it.
+func (c *Conn) MarkHook() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.isHook = true
+	c.mu.Unlock()
+}
+
+// IsHook reports whether this connection is a local hook process.
+func (c *Conn) IsHook() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	v := c.isHook
+	c.mu.Unlock()
+	return v
+}
+
+// HasHello reports whether this connection has completed daemon.hello.
+func (c *Conn) HasHello() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	v := c.hasHello
+	c.mu.Unlock()
+	return v
 }
 
 func (s *Server) newConn(raw *net.UnixConn, peerPID int) *Conn {
 	return &Conn{
-		server:  s,
-		raw:     raw,
-		peerPID: peerPID,
-		outCh:   make(chan []byte, connOutboundQueueSize),
-		doneCh:  make(chan struct{}),
+		server:       s,
+		raw:          raw,
+		peerPID:      peerPID,
+		outCh:        make(chan []byte, connOutboundQueueSize),
+		doneCh:       make(chan struct{}),
+		readClosedCh: make(chan struct{}),
 	}
 }
 
@@ -877,6 +949,12 @@ func (c *Conn) enqueueResponse(id uint64, result any, rpcErr *proto.RPCError) bo
 // Done returns a channel that is closed when the connection terminates.
 func (c *Conn) Done() <-chan struct{} {
 	return c.doneCh
+}
+
+// ReadClosed returns a channel that is closed as soon as the peer closes its
+// write side (EOF or read error) before waiting for in-flight RPC handlers.
+func (c *Conn) ReadClosed() <-chan struct{} {
+	return c.readClosedCh
 }
 
 // Close terminates the connection and stops its writer goroutine.
@@ -949,6 +1027,7 @@ func (s *Server) serveConn(ctx context.Context, c *Conn) {
 		}(req)
 	}
 
+	close(c.readClosedCh)
 	reqWG.Wait()
 	c.Close()
 	<-writerDone
@@ -1139,6 +1218,7 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 	c.mu.Lock()
 	c.gateway = p.Gateway
 	c.user = p.Client.CorralUser
+	c.hasHello = true
 	c.mu.Unlock()
 
 	clients, err := s.clients.Touch(p.Gateway, p.Client.CorralUser, p.Client.HostID)
@@ -1246,7 +1326,7 @@ func (s *Server) handleShutdown(_ context.Context, caller *Conn, raw json.RawMes
 		// registered in clients.json.
 		s.connMu.Lock()
 		for other := range s.conns {
-			if other == caller {
+			if other == caller || other.IsHook() {
 				continue
 			}
 			other.mu.Lock()
