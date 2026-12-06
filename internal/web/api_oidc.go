@@ -348,8 +348,15 @@ func (s *Server) apiOIDCBackchannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "the logout token was not accepted")
 		return
 	}
+	seenUsers := make(map[int64]struct{}, len(ended))
 	for h, uid := range ended {
 		s.closeSockets(uid, h)
+		seenUsers[uid] = struct{}{}
+	}
+	for uid := range seenUsers {
+		if ok, lerr := s.auth.HasLogin(r.Context(), uid); lerr == nil && !ok {
+			s.cancelReconnectsNoLogin(uid)
+		}
 	}
 	s.audit(r, "auth.sso.logout", "", map[string]any{"issuer": s.oidc.Issuer(), "logins_ended": len(ended)})
 	w.WriteHeader(http.StatusOK)

@@ -240,6 +240,9 @@ func busyKindForClass(class SessionClass) string {
 }
 
 func AcquireSession(ctx context.Context, c *ssh.Client, class SessionClass, interactive bool, await time.Duration) (func(), error) {
+	if c == nil {
+		return nil, ErrNilClient
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -279,11 +282,17 @@ func AcquireSession(ctx context.Context, c *ssh.Client, class SessionClass, inte
 
 // SessionInUse reports the total unfinished session channels accounted on c.
 func SessionInUse(c *ssh.Client) int {
+	if c == nil {
+		return 0
+	}
 	return defaultSessionLedger.inUse(c)
 }
 
 // SessionClassInUse reports the unfinished session channels of class accounted on c.
 func SessionClassInUse(c *ssh.Client, class SessionClass) int {
+	if c == nil {
+		return 0
+	}
 	return defaultSessionLedger.classInUse(c, class)
 }
 

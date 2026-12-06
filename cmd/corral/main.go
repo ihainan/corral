@@ -229,6 +229,7 @@ func run(log *slog.Logger) error {
 	go func() {
 		defer drain.Done()
 		srv.WaitRestores(stopCtx)
+		srv.WaitReconnects(stopCtx)
 		terms.WaitStarts(stopCtx)
 	}()
 	drain.Wait()

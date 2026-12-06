@@ -109,8 +109,21 @@ export function endRemoteSessionKeys(
   }
 }
 
-export function adminEndSessionToastKey(status?: string): 'admin.sessions.endDone' | 'admin.sessions.endDispatched' {
-  return status === 'dispatched' ? 'admin.sessions.endDispatched' : 'admin.sessions.endDone'
+export type AdminEndToastKey =
+  | 'admin.sessions.endDone'
+  | 'admin.sessions.endDispatched'
+  | 'admin.sessions.endLocalClosed'
+  | 'admin.sessions.endLocalClosedTmux'
+  | 'admin.sessions.endLocalClosedHerdr'
+
+export function adminEndSessionToastKey(status?: string, persistence?: string): AdminEndToastKey {
+  if (status === 'dispatched') return 'admin.sessions.endDispatched'
+  if (status === 'local_closed') {
+    if (persistence === 'tmux') return 'admin.sessions.endLocalClosedTmux'
+    if (persistence === 'herdr') return 'admin.sessions.endLocalClosedHerdr'
+    return 'admin.sessions.endLocalClosed'
+  }
+  return 'admin.sessions.endDone'
 }
 
 export function endSessionEndpoint(id: string): { method: 'POST'; path: string } {

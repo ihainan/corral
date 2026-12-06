@@ -235,7 +235,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	// re-attaches without a password, like opening the terminal from the
 	// list: no new connection is made and nothing is sent to the host.)
 	if choice != nil && (choice.Kind == openTmux || choice.Kind == openHerdr) {
-		for _, rs := range s.terms.Running(u.ID, h.ID) {
+		for _, rs := range s.terms.Active(u.ID, h.ID) {
 			matched := false
 			if rs.HostConfig == sessionCfg && sessionKind(rs.CurrentPersistence()) == choice.Kind {
 				if choice.Kind == openTmux && choice.SessionID != "" && rs.CurrentTmuxSessionID() != "" {
@@ -245,7 +245,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				}
 			}
 			if matched {
-				if s.corrald != nil && rs.Client() != nil {
+				if rs.State() == term.StateReconnecting {
+					s.retryReconnectNow(u.ID, h.ID)
+				} else if s.corrald != nil && rs.Client() != nil {
 					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
 				// Marked as reused: a client that gave up on this open must
@@ -2091,9 +2093,38 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		}
 		return nil
 	}
-	sendState := func(e term.Event) {
-		_ = writeText(map[string]any{"t": "state", "state": e.State, "code": e.ExitCode, "reason": e.Reason, "offset": e.Offset})
-		c.Close(websocket.StatusNormalClosure, "session ended")
+	sendState := func(e term.Event) bool {
+		msg := map[string]any{"t": "state", "state": e.State, "code": e.ExitCode, "reason": e.Reason, "offset": e.Offset}
+		if e.ConnGen > 0 {
+			msg["conn_gen"] = e.ConnGen
+		}
+		if e.ReasonCode != "" {
+			msg["reason_code"] = e.ReasonCode
+		}
+		if e.State == term.StateReconnecting {
+			msg["attempt"] = e.Attempt
+			msg["next_retry_at"] = e.NextRetryAt
+		}
+		_ = writeText(msg)
+		if !term.IsActiveState(e.State) {
+			c.Close(websocket.StatusNormalClosure, "session ended")
+			return true
+		}
+		return false
+	}
+	sendInputRejected := func(rej term.InputRejection) error {
+		reason := rej.Reason
+		if reason == "" {
+			reason = "reconnecting"
+		}
+		msg := map[string]any{"t": "input_rejected", "reason": reason}
+		if rej.Bytes > 0 {
+			msg["unsent_bytes"] = rej.Bytes
+		}
+		if len(rej.Unsent) > 0 {
+			msg["unsent"] = strings.ToValidUTF8(string(rej.Unsent), "")
+		}
+		return writeText(msg)
 	}
 	// drain forwards output already queued for this viewer, keeping order.
 	drain := func() error {
@@ -2108,8 +2139,28 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			}
 		}
 	}
+	drainRejected := func() error {
+		for {
+			select {
+			case rej := <-sub.InputRejected:
+				if err := sendInputRejected(rej); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
+	}
 
-	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": sess.State(), "version": Version, "instance": instance}
+	ev0 := sub.InitEvent
+	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "conn_gen": ev0.ConnGen, "version": Version, "instance": instance}
+	if ev0.State == term.StateReconnecting {
+		hello["attempt"] = ev0.Attempt
+		hello["next_retry_at"] = ev0.NextRetryAt
+		if ev0.Reason != "" {
+			hello["reason"] = ev0.Reason
+		}
+	}
 	if len(sub.Prelude) > 0 {
 		hello["modes"] = string(sub.Prelude)
 	}
@@ -2134,8 +2185,11 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	}
 
 	pongs := make(chan int64, 4)
+	inputNotSent := make(chan term.InputRejection, 16)
+	initialGen := ev0.ConnGen
 	go func() {
 		defer cancel()
+		clientGen := initialGen
 		for {
 			typ, data, err := c.Read(ctx)
 			if err != nil {
@@ -2145,8 +2199,30 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				if watcher != 0 {
 					continue // read-only
 				}
-				if err := sess.Write(ctx, data); err != nil {
-					if errors.Is(err, term.ErrInputBusy) {
+				sent, werr := sess.WriteFrom(ctx, sub, clientGen, data)
+				if werr != nil {
+					if errors.Is(werr, term.ErrReconnecting) || errors.Is(werr, term.ErrStaleGeneration) {
+						reason := "reconnecting"
+						if errors.Is(werr, term.ErrStaleGeneration) {
+							reason = "stale_generation"
+						}
+						rem := data
+						if sent > 0 && sent <= len(data) {
+							rem = data[sent:]
+						}
+						previewLen := min(len(rem), 512)
+						rej := term.InputRejection{
+							Reason: reason,
+							Unsent: append([]byte(nil), rem[:previewLen]...),
+							Bytes:  len(rem),
+						}
+						select {
+						case inputNotSent <- rej:
+						default:
+						}
+						continue
+					}
+					if errors.Is(werr, term.ErrInputBusy) {
 						c.Close(websocket.StatusTryAgainLater, "the host is not reading input")
 					}
 					return
@@ -2164,6 +2240,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				Take    bool   `json:"take"`
 				TS      int64  `json:"ts"`
 				Visible bool   `json:"v"`
+				Gen     uint64 `json:"gen"`
 			}
 			if json.Unmarshal(data, &m) != nil {
 				continue
@@ -2181,6 +2258,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				}
 			case "visible":
 				s.vis.set(sess.ID, me, m.Visible)
+			case "gen":
+				if m.Gen > clientGen {
+					clientGen = m.Gen
+				}
 			}
 		}
 	}()
@@ -2210,16 +2291,24 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				return
 			}
 		case e := <-sub.Events:
-			if drain() == nil {
-				sendState(e)
+			if drain() != nil {
+				return
 			}
-			return
+			if drainRejected() != nil {
+				return
+			}
+			if sendState(e) {
+				return
+			}
 		case <-sub.Done():
 			if revoked() {
 				c.Close(statusRevoked, "revoked")
 				return
 			}
 			if drain() != nil {
+				return
+			}
+			if drainRejected() != nil {
 				return
 			}
 			select {
@@ -2235,6 +2324,14 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			return
 		case ts := <-pongs:
 			if err := writeText(map[string]any{"t": "pong", "ts": ts}); err != nil {
+				return
+			}
+		case rej := <-inputNotSent:
+			if err := sendInputRejected(rej); err != nil {
+				return
+			}
+		case rej := <-sub.InputRejected:
+			if err := sendInputRejected(rej); err != nil {
 				return
 			}
 		case m := <-sub.Meta:

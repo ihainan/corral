@@ -416,8 +416,8 @@ export function AdminUsersPage() {
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
-          const res = await api<{ ok?: boolean; status?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
-          toast(t(adminEndSessionToastKey(res?.status)))
+          const res = await api<{ ok?: boolean; status?: string; persistence?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t(adminEndSessionToastKey(res?.status, res?.persistence ?? s.persistence)))
           loadSessions()
           load()
         }}
@@ -920,7 +920,15 @@ function OnlineSessionsPanel({
                     </span>
                   </td>
                   <td><span className="desk-ellipsis" title={s.host_name}>{s.host_name}</span></td>
-                  <td className="desk-dim"><span className="desk-ellipsis" title={modeLabel(s)}>{modeLabel(s)}</span></td>
+                  <td className="desk-dim">
+                    <span className="desk-ellipsis" title={modeLabel(s)}>{modeLabel(s)}</span>
+                    {s.state === 'reconnecting' && (
+                      <>
+                        {' '}
+                        <span className="admin-badge">{t('admin.sessions.state.reconnecting')}</span>
+                      </>
+                    )}
+                  </td>
                   <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
                   <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
@@ -951,7 +959,15 @@ function OnlineSessionsPanel({
                 <tr key={s.id}>
                   <td title={s.username}>{s.user_display_name || s.username}</td>
                   <td title={s.host_name}>{s.host_name}</td>
-                  <td className="desk-dim" title={modeLabel(s)}>{modeLabel(s)}</td>
+                  <td className="desk-dim" title={modeLabel(s)}>
+                    {modeLabel(s)}
+                    {s.state === 'reconnecting' && (
+                      <>
+                        {' '}
+                        <span className="admin-badge">{t('admin.sessions.state.reconnecting')}</span>
+                      </>
+                    )}
+                  </td>
                   <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
                   <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                   <td className="admin-col-action">
@@ -968,7 +984,9 @@ function OnlineSessionsPanel({
               <li className="admin-card" key={s.id}>
                 <div className="admin-card-top">
                   <span className="admin-card-title">{s.host_name}</span>
-                  <span className="admin-badge">{modeLabel(s)}</span>
+                  <span className="admin-badge">
+                    {s.state === 'reconnecting' ? `${modeLabel(s)} · ${t('admin.sessions.state.reconnecting')}` : modeLabel(s)}
+                  </span>
                 </div>
                 <dl className="admin-card-meta">
                   <div>

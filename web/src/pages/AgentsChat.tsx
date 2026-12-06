@@ -2781,7 +2781,8 @@ function buildAgentListRows(opts: {
         status: st,
         liveStatus: st,
         lost: r.lost,
-        lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined,
+        reconnecting: r.reconnecting,
+        lastStatus: (r.lost || r.reconnecting) && r.last && r.last !== 'unknown' ? r.last : undefined,
         lostAt: r.lost ? r.lostAt : undefined,
         bg,
         failed: failedOf(r, st),
@@ -2844,8 +2845,10 @@ function buildAgentListRows(opts: {
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
       mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
-      status: tmuxStatus,
-      liveStatus: tmuxStatus,
+      status: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
+      liveStatus: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
+      reconnecting: e.s.state === 'reconnecting' || undefined,
+      lastStatus: e.s.state === 'reconnecting' && tmuxStatus !== 'unknown' ? tmuxStatus : undefined,
       interrupted: keptFresh && tmuxStatus === 'idle' ? kept.interrupted : undefined,
       cmds: tmuxCmds,
       tasks: tmuxTasks,
@@ -2925,6 +2928,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const sid = cur.s.id
   const herdr = cur.s.persistence === 'herdr'
   const convo = useConversation(sid, active, cur.pane, cur.s.host_id)
+  const prevSessionState = useRef(cur.s.state)
+  useEffect(() => {
+    const was = prevSessionState.current
+    prevSessionState.current = cur.s.state
+    if (was === 'reconnecting' && cur.s.state === 'running') {
+      convo.refresh()
+    }
+  }, [cur.s.state, convo])
   const [diagHost, setDiagHost] = useState<Host | null>(null)
   const wantConvoDiag = active && convo.status === 'none' && (convo.reason === 'unsupported' || convo.reason === 'no_reader') && cur.s.host_id > 0
   useEffect(() => {
@@ -5945,6 +5956,29 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       onHostHistory={() => setHostHistory(true)}
       convo={shownConvo}
       diagHint={convoDiagHint}
+      hostReconnect={
+        cur.s.state === 'reconnecting'
+          ? {
+              attempt: cur.s.reconnect_attempt ?? 1,
+              nextRetryAt: cur.s.next_retry_at ?? 0,
+              onRetryNow: async () => {
+                try {
+                  await api('POST', `/api/sessions/${sid}/reconnect`)
+                } catch (e) {
+                  toast(errorText(e), true)
+                }
+              },
+              onEndSession: async () => {
+                try {
+                  await api('DELETE', `/api/sessions/${sid}`)
+                  readSessionsNow()
+                } catch (e) {
+                  toast(errorText(e), true)
+                }
+              },
+            }
+          : null
+      }
       agent={agent}
       taskAsked={taskAsked}
       compacting={compacting}

@@ -29,12 +29,24 @@ export interface PushInPageAlertMsg {
 
 export type PushInPageAlert = Omit<PushInPageAlertMsg, 't'>
 
+export interface PushSessionStateMsg {
+  t: 'session_state'
+  session: string
+  host: number
+  state: 'running' | 'reconnecting' | 'exited' | 'lost' | 'closed'
+  attempt?: number
+  next_retry_at?: number
+  reason?: string
+  reason_code?: string
+}
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
   | { t: 'cover'; hosts: number[] }
   | { t: 'alert_dismiss'; tag: string; seq?: number }
   | PushInPageAlertMsg
+  | PushSessionStateMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -121,6 +133,24 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
         if (kind) msg.kind = kind
         if (typeof v.replace === 'boolean') msg.replace = v.replace
         return msg
+      }
+      case 'session_state': {
+        const st = v.state
+        if (
+          typeof v.session === 'string' &&
+          v.session &&
+          typeof v.host === 'number' &&
+          Number.isFinite(v.host) &&
+          (st === 'running' || st === 'reconnecting' || st === 'exited' || st === 'lost' || st === 'closed')
+        ) {
+          const msg: PushSessionStateMsg = { t: 'session_state', session: v.session, host: v.host, state: st }
+          if (typeof v.attempt === 'number' && Number.isFinite(v.attempt)) msg.attempt = v.attempt
+          if (typeof v.next_retry_at === 'number' && Number.isFinite(v.next_retry_at)) msg.next_retry_at = v.next_retry_at
+          if (typeof v.reason === 'string' && v.reason) msg.reason = v.reason
+          if (typeof v.reason_code === 'string' && v.reason_code) msg.reason_code = v.reason_code
+          return msg
+        }
+        return null
       }
       case 'pong':
         return { t: 'pong' }
@@ -300,6 +330,7 @@ export class PushEventClient {
   private agentsListeners = new Set<(host: number) => void>()
   private alertDismissListeners = new Set<(tag: string, seq?: number) => void>()
   private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
+  private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -396,6 +427,11 @@ export class PushEventClient {
   onInPageAlert(fn: (alert: PushInPageAlert) => void): () => void {
     this.inPageAlertListeners.add(fn)
     return () => void this.inPageAlertListeners.delete(fn)
+  }
+
+  onSessionState(fn: (msg: PushSessionStateMsg) => void): () => void {
+    this.sessionStateListeners.add(fn)
+    return () => void this.sessionStateListeners.delete(fn)
   }
 
   onStateChange(fn: () => void): () => void {
@@ -557,6 +593,10 @@ export class PushEventClient {
         case 'inpage_alert': {
           const { t: _t, ...alert } = msg
           this.inPageAlertListeners.forEach((fn) => fn(alert))
+          break
+        }
+        case 'session_state': {
+          this.sessionStateListeners.forEach((fn) => fn(msg))
           break
         }
         case 'pong':

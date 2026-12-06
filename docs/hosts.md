@@ -57,6 +57,7 @@ Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`
 |---|---|---|---|
 | Survives browser disconnect (up to `CORRAL_DETACH_TIMEOUT`) | Yes | Yes | Yes |
 | Survives gateway restart with auto-reattach (saved credential) | Yes (restarts stopped sessions on open) | Yes | No (ends when gateway stops) |
+| Survives host sleep or network drop with gateway auto-reconnect (saved credential, pinned host key, `CORRAL_RECONNECT_WINDOW`) | Yes (reattaches in place; Agents list shows **Reconnecting**) | Yes (reattaches in place) | No (ends immediately as disconnected) |
 | Appears in Agents list with live per-pane status (`Waiting`, `Working`, `Idle`, `Done`) | Yes (all agent panes across workspaces and tabs) | Yes (all agent panes across windows and panes of open `tmux` sessions on Linux; sessions with no detected agents appear under **Others**) | No |
 | Parent–child subagent nesting and background task counts | Yes | Background tasks while open in conversation view (no cross-pane subagent tree) | No |
 | Structured conversation view (turns, tool calls, diffs, search, export) | Yes (any agent pane on Linux) | Yes (any agent pane in open `tmux` sessions on Linux) | No |

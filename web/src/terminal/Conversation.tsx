@@ -10,6 +10,7 @@ import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
+import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
@@ -423,6 +424,7 @@ export function ConversationView({
   sendErrorAction,
   onClearSendError,
   diagHint,
+  hostReconnect,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -484,6 +486,12 @@ export function ConversationView({
   reviewing?: string // (a Codex's approvals reviewer looks at this command now: its screen's word)
   onHostHistory?: () => void // (what was sent anywhere on the host: in the header's menu — the composer's history button is a touch screen's only)
   starting?: boolean // (just launched from NewAgentDialog, waiting for herdr / conversation bind)
+  hostReconnect?: {
+    attempt: number
+    nextRetryAt: number
+    onRetryNow: () => void | Promise<void>
+    onEndSession: () => void | Promise<void>
+  } | null
 }) {
   const kActive = keysActive ?? active
   const working = agent?.status === 'working'
@@ -2931,9 +2939,17 @@ export function ConversationView({
           <ChevronRight size={15} aria-hidden="true" />
         </button>
       )}
+      {hostReconnect && (
+        <ReconnectBanner
+          attempt={hostReconnect.attempt}
+          nextRetryAt={hostReconnect.nextRetryAt}
+          onRetryNow={hostReconnect.onRetryNow}
+          onEndSession={hostReconnect.onEndSession}
+        />
+      )}
       {/* (A phone: its header has no room to say it — what is shown is of then, not now. The
           desktop's header says "not updating · last …" already: workbench 11-23.) */}
-      {convo.failing && convo.status === 'ready' && (
+      {!hostReconnect && convo.failing && convo.status === 'ready' && (
         <p className="convo-offline" role="status">
           <TriangleAlert size={14} aria-hidden="true" />
           {t('convo.offline', { time: clockMs(convo.okAt) })}
@@ -6707,7 +6723,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
             >
             <button
               type="button"
-              className={'convo-list-row is-' + r.status + (r.lost ? ' is-lost' : '') + (failed ? ' is-failed' : '') + (isNestedVisual ? ' is-nested' : '') + (isChild ? ' is-child' : '') + (hi === r.key ? ' is-hi' : '')}
+              className={'convo-list-row is-' + r.status + (r.lost ? ' is-lost' : '') + (r.reconnecting ? ' is-reconnecting' : '') + (failed ? ' is-failed' : '') + (isNestedVisual ? ' is-nested' : '') + (isChild ? ' is-child' : '') + (hi === r.key ? ' is-hi' : '')}
               data-row={r.key}
               aria-current={r.current || undefined}
               onClick={(e) => {
@@ -6753,7 +6769,12 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 <span className="convo-list-line">
                   <span className="convo-list-title mux-name">{r.title}</span>
                   {r.mux === 'tmux' && <span className="convo-list-mux">tmux</span>}
-                  {r.lost && (
+                  {r.reconnecting && (
+                    <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
+                      {t('agents.reconnecting')}
+                    </span>
+                  )}
+                  {r.lost && !r.reconnecting && (
                     <span className="convo-list-lost" title={lostHint}>
                       <WifiOff size={12} aria-hidden="true" />
                       <span className="sr-only">{lostHint}</span>
@@ -7209,7 +7230,12 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                     <span>{t(tipStatusKey)}</span>
                   </div>
                 )}
-                {tipRow.lost && (
+                {tipRow.reconnecting && (
+                  <div className="convo-row-tip-state is-reconnecting">
+                    <span>{t('convo.list.reconnecting')}</span>
+                  </div>
+                )}
+                {tipRow.lost && !tipRow.reconnecting && (
                   <div className="convo-row-tip-state is-lost">
                     <WifiOff size={12} aria-hidden="true" />
                     <span>{tipRow.lostAt ? t('convo.list.lostSince', { time: hhmm(new Date(tipRow.lostAt)) }) : t('convo.list.lost')}</span>

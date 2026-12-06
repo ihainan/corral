@@ -694,8 +694,10 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		s.forgetHostHerdrInstall(u.ID, h.ID)
 		s.forgetThrough(bg, u.ID, h.ID)
 		s.picks.dropHost(u.ID, h.ID)
+		s.retryReconnectNow(u.ID, h.ID)
 	} else if tmuxSocketChanged {
 		s.picks.dropHost(u.ID, h.ID)
+		s.retryReconnectNow(u.ID, h.ID)
 	}
 	s.audit(r, "host.update", hostTarget(h), map[string]any{"endpoint_changed": endpointChanged, "connection_changed": connChanged})
 	updated, _ := s.store.Host(bg, u.ID, h.ID)
@@ -826,6 +828,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 	s.onCorraldHostRemoved(r.Context(), u.ID, acct)
 	s.cancelPendingForHost(u.ID, h.ID)
 	s.cancelRestores(u.ID, h.ID)
+	s.cancelReconnects(u.ID, h.ID)
 	s.picks.dropHost(u.ID, h.ID)
 	s.closeHostForwards(u.ID, h.ID)
 	s.forgetHostCode(u.ID, h.ID)

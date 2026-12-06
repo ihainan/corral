@@ -183,7 +183,7 @@ export interface SessionInfo {
   id: string
   host_id: number
   host_name: string
-  state: 'running' | 'exited' | 'lost' | 'closed'
+  state: 'running' | 'reconnecting' | 'exited' | 'lost' | 'closed'
   created_at: number
   viewers: number
   cols: number
@@ -200,6 +200,14 @@ export interface SessionInfo {
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
+  reconnect_attempt?: number // 1-based attempt number while state === 'reconnecting'
+  next_retry_at?: number // unix ms of next scheduled reconnect attempt
+  reason?: string // disconnect / stop reason
+  reason_code?: string // machine-readable stop reason code
+}
+
+export function isActiveSessionState(state: SessionInfo['state']): boolean {
+  return state === 'running' || state === 'reconnecting'
 }
 
 // What one of the owner's windows last showed of a session's screen, as text.
@@ -276,6 +284,8 @@ export interface AdminSession {
   host_name: string
   persistence: 'none' | 'tmux' | 'herdr'
   mux_session?: string
+  state?: 'running' | 'reconnecting'
+  reconnect_attempt?: number
   created_at: number
   last_activity_at: number
 }

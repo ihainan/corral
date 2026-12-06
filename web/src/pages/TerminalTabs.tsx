@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
 import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
-import { api, authGen, choiceOf, errorText, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
+import { api, authGen, choiceOf, errorText, isActiveSessionState, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
@@ -240,7 +240,7 @@ export function TerminalTabs({ current }: { current: string }) {
       .then((l) => {
         // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
         if (authGen() === signedIn) noteSessions(l, readAtGw)
-        const running = l.filter((x) => x.state === 'running' && !((endedAt.current.get(x.id) ?? -1) >= at))
+        const running = l.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
         const next = inPlace(running)
         markRead(next, readAtGw)
         setSessions(next)

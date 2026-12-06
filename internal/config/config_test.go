@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestForwardDomainRequiresHTTPS(t *testing.T) {
@@ -651,5 +652,40 @@ func TestBroadTrustedProxies(t *testing.T) {
 	want := "172.16.0.0/12,10.0.0.0/23,2001:db8::/48,::ffff:172.16.0.0/108"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("BroadTrustedProxies = %q, want %q", strings.Join(got, ","), want)
+	}
+}
+
+func TestReconnectWindowConfig(t *testing.T) {
+	t.Setenv("CORRAL_RECONNECT_WINDOW", "")
+	d, disabled, err := envReconnectWindow("CORRAL_RECONNECT_WINDOW", DefaultReconnectWindow)
+	if err != nil || disabled || d != 12*time.Hour {
+		t.Fatalf("default: d=%v disabled=%v err=%v", d, disabled, err)
+	}
+	if got := (&Config{ReconnectWindow: d, ReconnectDisabled: disabled}).EffectiveReconnectWindow(); got != 12*time.Hour {
+		t.Fatalf("EffectiveReconnectWindow default = %v, want 12h", got)
+	}
+
+	t.Setenv("CORRAL_RECONNECT_WINDOW", "30m")
+	d, disabled, err = envReconnectWindow("CORRAL_RECONNECT_WINDOW", DefaultReconnectWindow)
+	if err != nil || disabled || d != 30*time.Minute {
+		t.Fatalf("custom: d=%v disabled=%v err=%v", d, disabled, err)
+	}
+
+	for _, zero := range []string{"0", "0s", "0h"} {
+		t.Setenv("CORRAL_RECONNECT_WINDOW", zero)
+		d, disabled, err = envReconnectWindow("CORRAL_RECONNECT_WINDOW", DefaultReconnectWindow)
+		if err != nil || !disabled || d != 0 {
+			t.Fatalf("zero %q: d=%v disabled=%v err=%v", zero, d, disabled, err)
+		}
+		if got := (&Config{ReconnectWindow: d, ReconnectDisabled: disabled}).EffectiveReconnectWindow(); got != 0 {
+			t.Fatalf("EffectiveReconnectWindow(%q) = %v, want 0", zero, got)
+		}
+	}
+
+	for _, bad := range []string{"-1h", "notaduration"} {
+		t.Setenv("CORRAL_RECONNECT_WINDOW", bad)
+		if _, _, err := envReconnectWindow("CORRAL_RECONNECT_WINDOW", DefaultReconnectWindow); err == nil {
+			t.Fatalf("invalid %q accepted", bad)
+		}
 	}
 }

@@ -30,7 +30,46 @@ func pickerHost(t *testing.T, h *harness, admin *client, withTmux bool, auth str
 	if withTmux {
 		bin := filepath.Join(home, ".local", "bin")
 		os.MkdirAll(bin, 0o755)
-		os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf 'work|2|1\\nother|1|0\\n'\n"), 0o755)
+		os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*)
+          printf '$0\0372\0371\0371001\037/tmp/tmux-picker/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-picker/default\037other\n' ;;
+        *)
+          printf '$0\037work\n$1\037other\n' ;;
+      esac
+      exit 0
+      ;;
+    display-message)
+      tgt=""
+      prev=""
+      for b in "$@"; do
+        if [ "$prev" = "-t" ]; then tgt="$b"; fi
+        prev="$b"
+      done
+      id='$0'
+      nm='work'
+      case "$tgt" in '$1'*) id='$1'; nm='other' ;; esac
+      for b in "$@"; do
+        case "$b" in
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '%s\0371001\037/tmp/tmux-picker/default\n' "$id"; exit 0 ;;
+          *'#{session_id}'*) printf '%s\n' "$id"; exit 0 ;;
+          *'#{pid}'*) printf '1001 /tmp/tmux-picker/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf '%s\n' "$nm"; exit 0 ;;
+        esac
+      done
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
+      exit 0
+      ;;
+  esac
+done
+printf '$0\0372\0371\0371001\037/tmp/tmux-picker/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-picker/default\037other\n'
+`), 0o755)
 	}
 	if len(herdrList) > 0 {
 		bin := filepath.Join(home, ".local", "bin")
@@ -44,7 +83,7 @@ func pickerHost(t *testing.T, h *harness, admin *client, withTmux bool, auth str
 		os.Symlink(sh, filepath.Join(sys, "sh"))
 	}
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "herdr")
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
 	}, "PATH="+sys))
 	body := map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": auth}
 	if auth == "password" {

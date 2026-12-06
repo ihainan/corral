@@ -17,7 +17,10 @@ import (
 // print a few kilobytes; a host printing more is broken or hostile.
 var MaxOutput = 1 << 20
 
-var ErrOutputTooLarge = errors.New("remote command printed too much output")
+var (
+	ErrOutputTooLarge = errors.New("remote command printed too much output")
+	ErrNilClient      = errors.New("sshx: nil SSH client")
+)
 
 // Output runs a fixed command over c as a side operation (see MaxAuxPerConn)
 // and returns its stdout; stderr is discarded. Past limit bytes it stops
@@ -74,6 +77,10 @@ func (e *ExitError) Error() string {
 // Exec is Output with options; see there.
 func Exec(ctx context.Context, c *ssh.Client, cmd string, limit int, opt ExecOptions) (ExecResult, error) {
 	extra := oneShot(opt.Release)
+	if c == nil {
+		extra()
+		return ExecResult{}, ErrNilClient
+	}
 	aux, err := AcquireSession(ctx, c, SessionAux, opt.Interactive, opt.AwaitSlot)
 	if err != nil {
 		extra()
@@ -122,6 +129,9 @@ func Exec(ctx context.Context, c *ssh.Client, cmd string, limit int, opt ExecOpt
 // ended) and the goroutines reading it have returned. It opens the channel
 // itself rather than through ssh.Session, which hides that stream.
 func runCommand(ctx context.Context, c *ssh.Client, cmd string, limit int, opt ExecOptions, beforeExec func() bool) (ExecResult, error) {
+	if c == nil {
+		return ExecResult{}, ErrNilClient
+	}
 	ch, reqs, err := c.OpenChannel("session", nil) // waits for the host to answer, or for the connection to end
 	if err != nil {
 		return ExecResult{}, err

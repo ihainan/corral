@@ -38,6 +38,9 @@ export interface ConvoListRow {
   // Herdr status stream lost: keep status='unknown' so live alerts/counts do
   // not treat stale state as current, while grouping falls back to lastStatus.
   lost?: boolean
+  // Gateway lost SSH to this host and is actively reconnecting: kept in the
+  // list with a "Reconnecting" badge instead of disappearing.
+  reconnecting?: boolean
   lastStatus?: 'working' | 'blocked' | 'done' | 'idle'
   lostAt?: number // (unix ms) when the status connection was lost
   bg?: 'running' | 'stale' // (its turn over, subagents still out)
@@ -174,9 +177,9 @@ export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.
 // from any source (bg === 'running', live native/CLI/command tasks, host-truncated
 // overflow, or raw cmds when tasks are absent), ignoring stale data when lost.
 export function hasRunningBgWork(
-  r: Pick<ConvoListRow, 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
+  r: Pick<ConvoListRow, 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'reconnecting'>,
 ): boolean {
-  if (r.lost) return false
+  if (r.lost || r.reconnecting) return false
   if (r.bg === 'running') return true
   if (r.tasks?.some((x) => x.live !== false)) return true
   if ((r.bgOverflow ?? 0) > 0) return true
@@ -239,10 +242,10 @@ export const isLiveBlocked = (r: ConvoListRow) => (r.liveStatus ?? r.status) ===
 // Grouping status: when herdr is lost (status === 'unknown'), group by the
 // last known status before disconnect instead of dumping every row into Other.
 const groupStatus = (r: ConvoListRow): ConvoListRow['status'] =>
-  r.lost && r.status === 'unknown' && r.lastStatus ? r.lastStatus : r.status
-const isStaleBlocked = (r: ConvoListRow) => !!r.lost && r.status === 'unknown' && r.lastStatus === 'blocked'
+  (r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus ? r.lastStatus : r.status
+const isStaleBlocked = (r: ConvoListRow) => !!(r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus === 'blocked'
 const isDone = (r: ConvoListRow) => groupStatus(r) === 'done'
-const isIdleMember = (r: ConvoListRow) => (r.lost && r.status === 'unknown' ? r.lastStatus === 'idle' : (r.since ?? 0) > 0)
+const isIdleMember = (r: ConvoListRow) => ((r.lost || r.reconnecting) && r.status === 'unknown' ? r.lastStatus === 'idle' : (r.since ?? 0) > 0)
 
 // A confirmed subagent whose parent is present in the full live agent list.
 export const isLiveSubagent = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
@@ -253,7 +256,7 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
   let workingCount = 0
   let doneCount = 0
   for (const r of rows) {
-    if (r.lost) continue
+    if (r.lost || r.reconnecting) continue
     if (isLiveBlocked(r)) blockedCount++
     else if (working(r)) workingCount++
     else if (r.status === 'done' && !isLiveSubagent(r, liveKeys)) doneCount++
@@ -404,10 +407,10 @@ export function sortChildren(kids: ConvoListRow[]): ConvoListRow[] {
 // as failed when folded. (Unread red-dot styling in agentStatusMark checks
 // `done` separately.)
 export function rowFailedOf(
-  r: { lost?: boolean; bg?: string; a: { failed?: string } },
+  r: { lost?: boolean; reconnecting?: boolean; bg?: string; a: { failed?: string } },
   st: string,
 ): string | undefined {
-  return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
+  return (!r.lost && !r.reconnecting && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
 // Idle/ended child row folding under an expanded parent: ALL idle/done/failed
@@ -514,7 +517,7 @@ export function isFailedTask(x: RowTask): boolean {
 }
 
 export function isFailedChildEntry(e: ChildRowEntry): boolean {
-  return e.kind === 'task' ? isFailedTask(e.task) : !e.row.lost && !!e.row.failed
+  return e.kind === 'task' ? isFailedTask(e.task) : !e.row.lost && !e.row.reconnecting && !!e.row.failed
 }
 
 const childEntryFoldRecency = (e: ChildRowEntry): number =>

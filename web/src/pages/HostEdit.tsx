@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { api, ApiError, errorText, isActiveSessionState, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate } from '../router'
@@ -130,7 +130,7 @@ export function HostEditPage({ id }: { id?: number }) {
       })
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
-        const running = list.filter((s) => s.host_id === id && s.state === 'running')
+        const running = list.filter((s) => s.host_id === id && isActiveSessionState(s.state))
         setHasRunningAgents(running.some((s) => sessionHasAgents(s, sessionAgents(s))))
       })
       .catch(() => {})

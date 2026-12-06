@@ -21,6 +21,7 @@ import (
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
 )
 
 var Version = "dev"
@@ -208,12 +209,24 @@ func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// (Asked before it ends: a login single sign-on made signs out at the provider too, where so set.)
 	next := s.ssoLogoutURL(ctx, r, hash)
+	uid := currentUser(r).ID
+	s.loginRevokeMu.Lock()
 	err := s.auth.Logout(ctx, hash)
-	s.closeSockets(currentUser(r).ID, hash) // what is open ends either way
+	var pendingReconnects []*reconnectEntry
+	if err == nil {
+		if ok, lerr := s.auth.HasLogin(ctx, uid); lerr == nil && !ok {
+			pendingReconnects = s.detachReconnectsNoLogin(uid)
+		}
+	}
+	s.loginRevokeMu.Unlock()
+	s.closeSockets(uid, hash) // what is open ends either way
 	if err != nil {
 		s.log.Error("sign-out failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "logout_failed", "could not sign out; try again")
 		return
+	}
+	for _, e := range pendingReconnects {
+		s.failReconnectEntry(e, nil, nil, "signed out", ReconnectReasonNoLogin)
 	}
 	s.audit(r, "logout", "", nil)
 	s.clearSessionCookie(w)
@@ -868,7 +881,7 @@ func (s *Server) apiAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	for _, u := range users {
 		n := 0
 		for _, info := range s.terms.List(u.ID) {
-			if info.State == "running" {
+			if term.IsActiveState(info.State) {
 				n++
 			}
 		}

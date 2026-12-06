@@ -154,7 +154,9 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores            restorer // sessions open before the restart, being opened again (restore.go)
+	restores            restorer         // sessions open before the restart, being opened again (restore.go)
+	reconnects          reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
+	loginRevokeMu       sync.RWMutex     // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
 	corrald             *gw.Manager
@@ -208,6 +210,7 @@ func New(d Deps) *Server {
 		s.diskUsage = newDiskUsageCache(s.cfg.DataDir, s.recordingsDir(), diskUsageDefaultTTL)
 	}
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
+	s.initReconnects()
 	s.events = newEventHub(s)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
 	if s.cfg.OIDC != nil {
@@ -235,10 +238,21 @@ func New(d Deps) *Server {
 	s.fwd.wg.Add(1)
 	go s.fwd.reap()
 	s.terms.OnAlert = s.onTerminalAlert
+	s.terms.OnLost = s.onSessionLost
+	s.terms.SetReconnectWindow(s.cfg.EffectiveReconnectWindow())
+	s.terms.OnReconnectExpired = func(sess *term.Session, disconnectedAt time.Time, attempts int) {
+		s.auditReconnectFailed(&reconnectEntry{
+			sess:           sess,
+			disconnectedAt: disconnectedAt,
+			attempts:       attempts,
+		}, nil, nil, "reconnect window exceeded", ReconnectReasonWindowExceeded)
+	}
 	prevEnd := s.terms.OnEnd
 	s.terms.OnEnd = func(sess *term.Session, state string, d time.Duration) {
+		s.removeReconnectingSession(sess)
 		sshx.SetBusyObserver(sess.Client(), nil)
 		s.onSessionEndedForCorrald(sess)
+		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
 		if prevEnd != nil {
@@ -255,6 +269,7 @@ func New(d Deps) *Server {
 		// stop immediately; closing terminals can take a moment per host.
 		s.closeSockets(userID, "")
 		s.cancelRestores(userID, 0)
+		s.cancelReconnects(userID, 0)
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.forgetUserHerdrInstall(userID)
@@ -376,6 +391,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
+	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)
 	s.handle("POST /api/sessions/{id}/end", SignedIn, s.apiEndSession)
 	s.handle("DELETE /api/sessions/{id}", SignedIn, s.apiCloseSession)
 	s.handle("GET /api/sessions/{id}/ws", SignedIn, s.apiSessionSocket)

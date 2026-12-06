@@ -34,8 +34,52 @@ type SSHServer struct {
 	onChannel    func(nc ssh.NewChannel) bool
 	beforeAuth   func()
 	signer       ssh.Signer
-	keysFile     string // AcceptKeysFrom: an authorized_keys file read at each key offered
-	noPassword   bool   // PasswordOff: password sign-in not offered at all
+	keysFile       string // AcceptKeysFrom: an authorized_keys file read at each key offered
+	noPassword     bool   // PasswordOff: password sign-in not offered at all
+	rejectDials    bool   // SetRejectDials: close accepted connections before SSH handshake (simulates host offline/asleep)
+	dropKeepalives bool   // SetDropKeepalives: ignore keepalive@openssh.com requests (simulates silent hang)
+	accepts        int
+}
+
+// DropConnections closes all currently active TCP connections while keeping the
+// listener alive (simulates a network drop or host sleep).
+func (s *SSHServer) DropConnections() {
+	s.mu.Lock()
+	conns := s.conns
+	s.conns = nil
+	s.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}
+
+// SetRejectDials toggles immediate closure of newly accepted connections before
+// the SSH handshake, simulating an unreachable or sleeping host.
+func (s *SSHServer) SetRejectDials(v bool) {
+	s.mu.Lock()
+	s.rejectDials = v
+	s.mu.Unlock()
+}
+
+// SetDropKeepalives toggles silently ignoring keepalive@openssh.com requests.
+func (s *SSHServer) SetDropKeepalives(v bool) {
+	s.mu.Lock()
+	s.dropKeepalives = v
+	s.mu.Unlock()
+}
+
+// SetPassword updates the password accepted by subsequent authentications.
+func (s *SSHServer) SetPassword(password string) {
+	s.mu.Lock()
+	s.pass = password
+	s.mu.Unlock()
+}
+
+// AcceptCount returns how many TCP connections the server has accepted.
+func (s *SSHServer) AcceptCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accepts
 }
 
 // AcceptKeysFrom makes later connections take a key listed in the
@@ -103,11 +147,17 @@ func StartSSHServer(t *testing.T, user, password, sftpRoot string) *SSHServer {
 				return
 			}
 			s.mu.Lock()
-			s.conns = append(s.conns, c)
-			s.mu.Unlock()
-			s.mu.Lock()
+			s.accepts++
+			reject := s.rejectDials
 			cfg := s.cfg
+			if !reject {
+				s.conns = append(s.conns, c)
+			}
 			s.mu.Unlock()
+			if reject {
+				c.Close()
+				continue
+			}
 			go s.serve(c, cfg, sftpRoot)
 		}
 	}()
@@ -141,11 +191,12 @@ func (s *SSHServer) build() {
 			s.mu.Lock()
 			s.AuthAttempts++
 			beforeAuth := s.beforeAuth
+			wantUser, wantPass := s.user, s.pass
 			s.mu.Unlock()
 			if beforeAuth != nil {
 				beforeAuth()
 			}
-			if c.User() == s.user && string(pw) == s.pass {
+			if c.User() == wantUser && string(pw) == wantPass {
 				return nil, nil
 			}
 			return nil, errAuth
@@ -216,7 +267,17 @@ func (s *SSHServer) serve(c net.Conn, cfg *ssh.ServerConfig, root string) {
 	go func() {
 		for r := range reqs {
 			if r.WantReply {
-				r.Reply(r.Type == "keepalive@openssh.com", nil)
+				if r.Type == "keepalive@openssh.com" {
+					s.mu.Lock()
+					drop := s.dropKeepalives
+					s.mu.Unlock()
+					if drop {
+						continue
+					}
+					r.Reply(true, nil)
+				} else {
+					r.Reply(false, nil)
+				}
 			}
 		}
 	}()

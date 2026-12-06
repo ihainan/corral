@@ -229,7 +229,7 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 	}
 	online := 0
 	if s.terms != nil {
-		online = len(s.terms.RunningAll())
+		online = len(s.terms.ActiveAll())
 	}
 	webhookPrefixes := []string{}
 	if s.notifier != nil {

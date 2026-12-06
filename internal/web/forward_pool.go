@@ -311,6 +311,9 @@ func (f *forwarder) endStream(st *fwdStream) {
 
 // borrow takes a reference on a terminal session's connection.
 func (f *forwarder) borrow(c *ssh.Client) (*fwdConn, error) {
+	if c == nil {
+		return nil, sshx.ErrNilClient
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -572,6 +575,10 @@ func (s *Server) revokeForwardGrants(id string, keepUser int64) {
 // once the HTTP server has stopped taking requests.
 func (s *Server) Close() {
 	s.closed.Store(true)
+	s.stopReconnects()
+	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	s.WaitReconnects(wctx)
+	wcancel()
 	if s.events != nil {
 		s.events.Close()
 	}

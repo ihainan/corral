@@ -1594,9 +1594,17 @@ type tmuxWatchedSession struct {
 	sess         *term.Session
 	host         *store.Host
 	tracker      *tmuxSessionTracker
+	removed      chan struct{} // closed when this registration is removed/replaced
+	removeOnce   sync.Once
 	metaSeq      uint64     // guarded by tmuxHostWatcher.mu
 	pubMu        sync.Mutex // serializes PublishMeta so older seq never overwrites newer
 	publishedSeq uint64     // guarded by pubMu
+}
+
+func (ws *tmuxWatchedSession) markRemoved() {
+	if ws != nil && ws.removed != nil {
+		ws.removeOnce.Do(func() { close(ws.removed) })
+	}
 }
 
 func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub) {
@@ -1746,11 +1754,16 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 		startLoop = true
 	}
 	w.mu.Lock()
-	w.sessions[sess.ID] = &tmuxWatchedSession{
+	if prev := w.sessions[sess.ID]; prev != nil {
+		prev.markRemoved()
+	}
+	ws := &tmuxWatchedSession{
 		sess:    sess,
 		host:    h,
 		tracker: newTmuxSessionTracker(),
+		removed: make(chan struct{}),
 	}
+	w.sessions[sess.ID] = ws
 	w.mu.Unlock()
 	m.sessToHost[sess.ID] = w
 	m.mu.Unlock()
@@ -1763,8 +1776,11 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 
 	if fin := sess.Finished(); fin != nil {
 		go func() {
-			<-fin
-			m.remove(sess)
+			select {
+			case <-fin:
+				m.remove(sess)
+			case <-ws.removed:
+			}
 		}()
 	}
 }
@@ -1783,6 +1799,7 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	w.mu.Lock()
 	removed := w.sessions[sess.ID]
 	delete(w.sessions, sess.ID)
+	removed.markRemoved()
 	stillWatched := false
 	if removed != nil && removed.tracker != nil && removed.tracker.sessionID != "" {
 		for _, other := range w.sessions {

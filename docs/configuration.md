@@ -69,6 +69,7 @@ If any stored secret cannot be decrypted by either key, the gateway still starts
 | `CORRAL_LOGIN_IDLE_TIMEOUT` | `168h` (7 days) | Positive Go duration before an idle browser sign-in expires. Admin UI range: `5m`–`8760h` (`365d`). | Yes (`login_idle_timeout`) |
 | `CORRAL_LOGIN_MAX_AGE` | `720h` (30 days) | Positive Go duration for maximum browser sign-in lifetime regardless of activity. Admin UI range: `5m`–`8760h` (`365d`). | Yes (`login_max_age`) |
 | `CORRAL_RESTORE_SESSIONS` | `on` | Set to `off` to disable automatically reattaching open `tmux` and `herdr` sessions when the gateway starts (and to clear previously recorded open tabs on startup). Any value other than `off` leaves restoration enabled. See [Deployment](deployment.md#restarts-and-session-restoration). | No |
+| `CORRAL_RECONNECT_WINDOW` | `12h` | Go duration during which the gateway keeps retrying to reconnect dropped `tmux` and `herdr` sessions after a host sleep, network outage, or SSH keepalive timeout. Set to `0` to disable automatic host reconnection (dropped sessions immediately enter the `lost` state). See [Operations](operations.md#host-disconnects-and-automatic-reconnection). | No |
 
 ## Auxiliary Model
 

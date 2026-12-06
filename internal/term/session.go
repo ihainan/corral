@@ -3,6 +3,14 @@
 // The gateway, not the browser, holds the SSH connection. Browsers come and go
 // (phones suspend tabs within seconds of locking); a session keeps running and
 // keeps a window of recent output so a returning browser can catch up exactly.
+//
+// Lock order within package term (strictly acyclic; never invert):
+//
+//	Manager.mu -> Session.sizeMu -> Session.mu -> Manager.spillMu
+//
+// No path acquires Manager.mu while holding Session.sizeMu or Session.mu, and
+// external callbacks (OnEnd, OnLost, OnAlert, OnFallback, OnReconnectExpired)
+// are never invoked while holding any of these locks.
 package term
 
 import (
@@ -18,6 +26,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/sshx"
 )
 
 const (
@@ -29,10 +39,11 @@ const (
 	inputWait    = 10 * time.Second
 	maxViewers   = 8 // open sockets per session, of its owner
 	maxWatchers  = 4 // and of others watching
-	StateRunning = "running"
-	StateExited  = "exited" // the remote program ended normally
-	StateLost    = "lost"   // the SSH connection dropped
-	StateClosed  = "closed" // closed by the user or an administrator
+	StateRunning      = "running"
+	StateReconnecting = "reconnecting"
+	StateExited       = "exited" // the remote program ended normally
+	StateLost         = "lost"   // the SSH connection dropped
+	StateClosed       = "closed" // closed by the user or an administrator
 	// The reason of sessions closed because the gateway is stopping (an
 	// update): the browser opens tmux and herdr sessions again by itself.
 	ReasonShutdown = "server shutting down"
@@ -44,10 +55,41 @@ const (
 
 var (
 	ErrClosed              = errors.New("session closed")
+	ErrReconnecting        = errors.New("session reconnecting")
+	ErrStaleGeneration     = errors.New("input belongs to a previous connection generation")
 	ErrInputBusy           = errors.New("the host is not reading input")
 	ErrTooManyViewers      = errors.New("too many open windows for this session")
 	ErrTmuxSessionMismatch = errors.New("tmux session changed before attach")
 )
+
+const maxInputRejectPreview = 512
+
+// InputRejection reports that previously accepted or in-flight terminal input
+// was not delivered to the remote host (e.g. due to disconnect, generation
+// switch, or stdin.Write failure).
+type InputRejection struct {
+	Reason string
+	Unsent []byte
+	Bytes  int
+}
+
+type inputItem struct {
+	data     []byte
+	from     *Sub
+	written  atomic.Bool
+	reported atomic.Bool
+}
+
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// IsActiveState reports whether state is a live (non-final) session state.
+func IsActiveState(state string) bool {
+	return state == StateRunning || state == StateReconnecting
+}
 
 // Chunk is a piece of output and the absolute offset where it starts.
 type Chunk struct {
@@ -56,18 +98,25 @@ type Chunk struct {
 }
 
 // Event is a state change pushed to viewers after all output before it.
+// Non-final events (StateReconnecting, StateRunning) leave subscriptions open;
+// final events (StateExited, StateLost, StateClosed) close them.
 type Event struct {
-	State    string
-	ExitCode int
-	Reason   string
-	Offset   uint64 // total output; a viewer has everything once it reached this
+	State       string
+	ExitCode    int
+	Reason      string
+	ReasonCode  string
+	Offset      uint64 // total output; a viewer has everything once it reached this
+	ConnGen     uint64 // SSH transport generation associated with this event
+	Attempt     int    // 1-based reconnect attempt while StateReconnecting
+	NextRetryAt int64  // unix ms of next scheduled reconnect attempt (0 while attempting)
 }
 
 // Sub is one attached viewer.
 type Sub struct {
-	C      chan Chunk
-	Events chan Event
-	Meta   chan []byte // side information (e.g. herdr state); only the latest matters
+	C             chan Chunk
+	Events        chan Event
+	InputRejected chan InputRejection
+	Meta          chan []byte // side information (e.g. herdr state); only the latest matters
 	// The terminal size whenever it or the viewer that set it changes (and
 	// once on subscribing); only the latest matters. Viewers of another size
 	// follow it until they take the terminal over by sending their own size.
@@ -84,6 +133,10 @@ type Sub struct {
 	watcher int64
 	leave   *grant // the watcher's leave this Sub was opened under
 	first   bool   // the first Sub opened under it
+
+	// InitEvent is the session's state snapshot captured atomically when this
+	// Sub registered under Session.mu.
+	InitEvent Event
 
 	// Prelude goes before a full replay that does not start with the
 	// session's first output: the terminal modes set before it.
@@ -154,6 +207,12 @@ type Info struct {
 	Meta json.RawMessage `json:"meta,omitempty"`
 	// Counts the previews sent (see Preview); 0 if none yet.
 	PreviewRev int64 `json:"preview_rev,omitempty"`
+	// Reconnect state, populated while State == StateReconnecting (and final
+	// failure reason/code when ended due to reconnect failure or disconnect).
+	ReconnectAttempt int    `json:"reconnect_attempt,omitempty"`
+	NextRetryAt      int64  `json:"next_retry_at,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	ReasonCode       string `json:"reason_code,omitempty"`
 }
 
 // Preview is the screen as one of the owner's windows last showed it, as
@@ -176,22 +235,24 @@ type Session struct {
 	HostConfig string
 	// What the shell runs in, as in StartOptions; TmuxSession, TmuxSessionID,
 	// and DisplayName may be updated under mu when the session binds or renames.
-	Persistence    string
-	TmuxSession    string
-	TmuxSessionID  string
-	TmuxServerPID  string
-	TmuxSocketPath string
-	TmuxSocket     string // configured host tmux socket (-L name or -S /abs/path; "" = default)
-	TmuxPrefix     string
-	HerdrSession   string
-	DisplayName    string
-	NoMux          bool
+	Persistence     string
+	TmuxSession     string
+	TmuxSessionID   string
+	TmuxServerPID   string
+	TmuxSocketPath  string
+	TmuxSocket      string // configured host tmux socket (-L name or -S /abs/path; "" = default)
+	TmuxPrefix      string
+	HerdrSession    string
+	HerdrSocketPath string
+	HerdrSessionDir string
+	DisplayName     string
+	NoMux           bool
 
 	client *ssh.Client
 	ssh    *ssh.Session
 	stdin  io.WriteCloser
-	input  chan []byte
-	pumps  sync.WaitGroup
+	input  chan *inputItem // replaced on each connection generation; guarded by mu
+	pumps  sync.WaitGroup  // kept for unit tests calling pump directly; Start/Reattach use per-generation WaitGroups
 
 	// sizeMu puts changes of the remote terminal size in one order: it is
 	// held from recording a size until it was sent, so the host always ends
@@ -199,7 +260,7 @@ type Session struct {
 	sizeMu  sync.Mutex
 	ptySize [2]int                     // cols, rows the host was last sent; under sizeMu
 	roomy   [2]int                     // the size held by Roomy, or zero; under sizeMu
-	winch   func(rows, cols int) error // sends a size to the host (ssh.Session.WindowChange)
+	winch   func(rows, cols int) error // sends a size to the host (ssh.Session.WindowChange); under mu
 
 	mu                 sync.Mutex
 	buf                *ring
@@ -207,7 +268,15 @@ type Session struct {
 	state              string
 	exitCode           int
 	reason             string
+	reasonCode         string
 	pendingCloseReason string // if non-empty, remote exit/drop ends as StateClosed with this reason
+	connGen            uint64        // increments on Start and each Reattach
+	connStop           chan struct{} // closed when current transport drops or session ends
+	lostHandling       bool          // guards OnLost so Wait() goroutines handle a drop once
+	reconnectAttempt   int           // 1-based attempt number while StateReconnecting
+	nextRetryAt        int64         // unix ms of next scheduled reconnect attempt
+	disconnectedAt     time.Time     // when current reconnect cycle began
+	reconnectDeadline  time.Time     // deadline after which the reaper ends a stuck reconnecting session
 	cols               int
 	rows               int
 	sizeBy             string                 // the viewer (window) in charge of the size; "" if none, or it left
@@ -517,7 +586,8 @@ func (s *Session) Info() Info {
 	info := Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
 		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
-		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
+		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
+		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
 	if s.Persistence == "tmux" {
 		info.TmuxSessionID = s.TmuxSessionID
 		sock := s.TmuxSocket
@@ -573,7 +643,31 @@ func (s *Session) Preview() *Preview {
 }
 
 // Client exposes the SSH connection for side channels (file upload, herdr).
-func (s *Session) Client() *ssh.Client { return s.client }
+func (s *Session) Client() *ssh.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client
+}
+
+// StateEvent returns a snapshot of the session's current state and reconnect metadata.
+func (s *Session) StateEvent() Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stateEventLocked()
+}
+
+func (s *Session) stateEventLocked() Event {
+	return Event{
+		State:       s.state,
+		ExitCode:    s.exitCode,
+		Reason:      s.reason,
+		ReasonCode:  s.reasonCode,
+		Offset:      s.buf.end(),
+		ConnGen:     s.connGen,
+		Attempt:     s.reconnectAttempt,
+		NextRetryAt: s.nextRetryAt,
+	}
+}
 
 // Finished is closed when the session ends.
 func (s *Session) Finished() <-chan struct{} { return s.finished }
@@ -602,15 +696,50 @@ func (s *Session) State() string {
 	return s.state
 }
 
+// ConnGen returns the current SSH transport generation counter of the session.
+func (s *Session) ConnGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connGen
+}
+
+// ConnStop returns a channel that closes when generation gen stops (drops or
+// ends). If the session is no longer on gen or has no active stop channel, an
+// already-closed channel is returned.
+func (s *Session) ConnStop(gen uint64) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.connGen != gen || s.connStop == nil {
+		return closedChan
+	}
+	return s.connStop
+}
+
+// SetReconnectDeadline records the latest time a StateReconnecting session may
+// keep waiting before the manager's reaper terminates it with window_exceeded.
+func (s *Session) SetReconnectDeadline(deadline time.Time) {
+	s.mu.Lock()
+	if s.state == StateReconnecting {
+		s.reconnectDeadline = deadline
+	}
+	s.mu.Unlock()
+}
+
 // pump copies remote output into the ring and fans it out to viewers.
-func (s *Session) pump(r io.Reader) {
-	defer s.pumps.Done()
+func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps, 0) }
+
+func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
+	defer wg.Done()
 	buf := make([]byte, readChunk)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
 			var notifyFallback func(*Session)
 			s.mu.Lock()
+			if gen != 0 && (s.connGen != gen || s.state != StateRunning) {
+				s.mu.Unlock()
+				return
+			}
 			data := buf[:n]
 			if s.mux != nil && !s.mux.done {
 				var fellBack bool
@@ -625,6 +754,8 @@ func (s *Session) pump(r io.Reader) {
 					s.TmuxSocket = ""
 					s.TmuxPrefix = ""
 					s.HerdrSession = ""
+					s.HerdrSocketPath = ""
+					s.HerdrSessionDir = ""
 					s.NoMux = true
 					if first && s.published && s.onFallback != nil {
 						notifyFallback = s.onFallback
@@ -639,24 +770,203 @@ func (s *Session) pump(r io.Reader) {
 		}
 		if err != nil {
 			s.mu.Lock()
-			s.finishMuxProbeLocked()
+			if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
+				s.finishMuxProbeLocked()
+			}
 			s.mu.Unlock()
 			return
 		}
 	}
 }
 
-// writer is the only goroutine that writes to the remote stdin, so a host that
-// stops reading input blocks this goroutine instead of request handlers.
-func (s *Session) writer() {
+// writer is the only goroutine that writes to the remote stdin for one
+// connection generation, so a host that stops reading input blocks this
+// goroutine instead of request handlers. Each connection generation owns its
+// own input channel and stop channel, so an older writer can never consume
+// input queued for a newer connection. Any queued or failed input that was
+// previously accepted by Write/WriteFrom is reported back to viewers via
+// Sub.InputRejected.
+func (s *Session) writer(stdin io.WriteCloser, input <-chan *inputItem, stop <-chan struct{}) {
+	rejectReason := func() string {
+		if s.State() == StateReconnecting {
+			return "reconnecting"
+		}
+		return "write_failed"
+	}
+	drain := func(first *inputItem, reason string) {
+		var batch []*inputItem
+		if first != nil && !first.reported.Swap(true) {
+			batch = append(batch, first)
+		}
+		for {
+			select {
+			case rem := <-input:
+				if rem != nil && !rem.reported.Swap(true) {
+					batch = append(batch, rem)
+				}
+			default:
+				goto send
+			}
+		}
+	send:
+		if len(batch) > 0 {
+			s.mu.Lock()
+			s.notifyRejectedItemsLocked(batch, reason)
+			s.mu.Unlock()
+		}
+	}
 	for {
 		select {
 		case <-s.finished:
+			drain(nil, rejectReason())
 			return
-		case p := <-s.input:
-			if _, err := s.stdin.Write(p); err != nil {
+		case <-stop:
+			drain(nil, rejectReason())
+			return
+		default:
+		}
+		select {
+		case <-s.finished:
+			drain(nil, rejectReason())
+			return
+		case <-stop:
+			drain(nil, rejectReason())
+			return
+		case item := <-input:
+			if item == nil {
+				continue
+			}
+			select {
+			case <-s.finished:
+				drain(item, rejectReason())
+				return
+			case <-stop:
+				drain(item, rejectReason())
+				return
+			default:
+			}
+			item.written.Store(true)
+			n, err := stdin.Write(item.data)
+			if err != nil {
+				reason := rejectReason()
+				if !item.reported.Swap(true) {
+					rem := item.data
+					if n > 0 && n < len(item.data) {
+						rem = item.data[n:]
+					} else if n >= len(item.data) {
+						rem = nil
+					}
+					if len(rem) > 0 {
+						s.mu.Lock()
+						s.notifyInputRejectedLocked(item.from, reason, rem)
+						s.mu.Unlock()
+					}
+				}
+				drain(nil, reason)
 				return
 			}
+		}
+	}
+}
+
+func pushInputRejectedLocked(sub *Sub, rej InputRejection) {
+	if sub == nil || sub.InputRejected == nil {
+		return
+	}
+	select {
+	case sub.InputRejected <- rej:
+		return
+	default:
+	}
+	select {
+	case <-sub.InputRejected:
+	default:
+	}
+	select {
+	case sub.InputRejected <- rej:
+	default:
+	}
+}
+
+// notifyInputRejectedLocked pushes an InputRejection to the sending viewer (or
+// all owner viewers when from is nil). Called with s.mu held.
+func (s *Session) notifyInputRejectedLocked(from *Sub, reason string, unsent []byte) {
+	if len(unsent) == 0 {
+		return
+	}
+	preview := unsent
+	if len(preview) > maxInputRejectPreview {
+		preview = preview[:maxInputRejectPreview]
+	}
+	rej := InputRejection{
+		Reason: reason,
+		Unsent: append([]byte(nil), preview...),
+		Bytes:  len(unsent),
+	}
+	if from != nil {
+		delivered := false
+		for sub := range s.subs {
+			if sub == from || (sub.watcher == 0 && sub.viewer == from.viewer) {
+				pushInputRejectedLocked(sub, rej)
+				delivered = true
+			}
+		}
+		if delivered {
+			return
+		}
+	}
+	for sub := range s.subs {
+		if sub.watcher == 0 {
+			pushInputRejectedLocked(sub, rej)
+		}
+	}
+}
+
+// notifyRejectedItemsLocked coalesces consecutive rejected items from the same
+// sender into one InputRejection per sender run. Called with s.mu held.
+func (s *Session) notifyRejectedItemsLocked(items []*inputItem, reason string) {
+	if len(items) == 0 {
+		return
+	}
+	var curFrom *Sub
+	var curBytes []byte
+	flush := func() {
+		if len(curBytes) > 0 {
+			s.notifyInputRejectedLocked(curFrom, reason, curBytes)
+			curBytes = nil
+		}
+	}
+	for i, it := range items {
+		if it == nil || len(it.data) == 0 {
+			continue
+		}
+		if i > 0 && len(curBytes) > 0 && it.from != curFrom {
+			flush()
+		}
+		curFrom = it.from
+		curBytes = append(curBytes, it.data...)
+	}
+	flush()
+}
+
+// drainInputQueueLocked drains any queued items from in and notifies viewers
+// that they were not sent. Called with s.mu held.
+func (s *Session) drainInputQueueLocked(in <-chan *inputItem, reason string) {
+	if in == nil {
+		return
+	}
+	var batch []*inputItem
+	for {
+		select {
+		case item := <-in:
+			if item != nil && !item.reported.Swap(true) {
+				batch = append(batch, item)
+			}
+		default:
+			if len(batch) > 0 {
+				s.notifyRejectedItemsLocked(batch, reason)
+			}
+			return
 		}
 	}
 }
@@ -690,7 +1000,7 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 		}
 	}
 	// Watchers have room of their own: they never crowd out the owner.
-	if s.state == StateRunning {
+	if IsActiveState(s.state) {
 		n := 0
 		for x := range s.subs {
 			if (x.watcher != 0) == (watcher != 0) {
@@ -718,7 +1028,7 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 		s.subSeq++
 		viewer = "#" + strconv.Itoa(s.subSeq) // cannot clash with a named one (see the web layer)
 	}
-	sub = &Sub{C: make(chan Chunk, subBuffer), Events: make(chan Event, 4), Meta: make(chan []byte, 1), Size: make(chan SizeNote, 1), done: make(chan struct{}), viewer: viewer, watcher: watcher, leave: g, Prelude: prelude}
+	sub = &Sub{C: make(chan Chunk, subBuffer), Events: make(chan Event, 4), InputRejected: make(chan InputRejection, 16), Meta: make(chan []byte, 1), Size: make(chan SizeNote, 1), done: make(chan struct{}), viewer: viewer, watcher: watcher, leave: g, InitEvent: s.stateEventLocked(), Prelude: prelude}
 	if g != nil {
 		sub.first = !g.watched
 		g.watched = true
@@ -727,8 +1037,8 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 	if s.meta != nil {
 		sub.Meta <- s.meta
 	}
-	if s.state != StateRunning {
-		e := Event{State: s.state, ExitCode: s.exitCode, Reason: s.reason, Offset: s.buf.end()}
+	if !IsActiveState(s.state) {
+		e := s.stateEventLocked()
 		ev = &e
 		sub.close()
 		return
@@ -979,30 +1289,123 @@ func (s *Session) broadcastSizeLocked(from *Sub, changed bool) {
 	}
 }
 
-// Write queues input. When the host is slow to read, it waits (which pauses
-// reading from the browser, i.e. back-pressure) for up to inputWait, then
-// fails loudly: silently dropping keystrokes could turn a command into another.
+// Write queues input for the currently active connection generation. When the
+// host is slow to read, it waits (which pauses reading from the browser, i.e.
+// back-pressure) for up to inputWait, then fails loudly: silently dropping
+// keystrokes could turn a command into another.
+//
+// An entire Write call belongs to a single connection generation pinned at the
+// start of the call; if the generation changes mid-message, the remaining bytes
+// are not written to the new generation.
 func (s *Session) Write(ctx context.Context, p []byte) error {
-	for len(p) > 0 {
-		n := min(len(p), inputChunk)
-		chunk := append([]byte(nil), p[:n]...)
+	_, err := s.WriteFrom(ctx, nil, 0, p)
+	return err
+}
+
+// WriteFrom queues p as a single message bound to one SSH connection
+// generation. When expectedGen > 0 and s.connGen != expectedGen, p is rejected
+// immediately with ErrStaleGeneration. Otherwise the generation active at the
+// start of WriteFrom is pinned for every 32 KiB chunk; if the generation
+// changes or the transport drops before all chunks are queued, WriteFrom stops
+// and returns (sent, err) so the caller knows the exact unsent suffix p[sent:].
+func (s *Session) WriteFrom(ctx context.Context, from *Sub, expectedGen uint64, p []byte) (int, error) {
+	s.mu.Lock()
+	if s.state == StateReconnecting {
+		s.mu.Unlock()
+		return 0, ErrReconnecting
+	}
+	if s.state != StateRunning || s.input == nil {
+		s.mu.Unlock()
+		return 0, ErrClosed
+	}
+	if expectedGen != 0 && s.connGen != expectedGen {
+		s.mu.Unlock()
+		return 0, ErrStaleGeneration
+	}
+	pinnedGen := s.connGen
+	in, stop := s.input, s.connStop
+	s.mu.Unlock()
+
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	classifyStop := func() error {
+		s.mu.Lock()
+		st, gen := s.state, s.connGen
+		s.mu.Unlock()
+		if st == StateReconnecting {
+			return ErrReconnecting
+		}
+		if st == StateRunning && gen != pinnedGen {
+			return ErrStaleGeneration
+		}
+		return ErrClosed
+	}
+
+	sent := 0
+	for sent < len(p) {
+		n := min(len(p)-sent, inputChunk)
+		item := &inputItem{
+			data: append([]byte(nil), p[sent:sent+n]...),
+			from: from,
+		}
+
+		s.mu.Lock()
+		if s.connGen != pinnedGen || s.state != StateRunning || s.input != in {
+			st, gen := s.state, s.connGen
+			s.mu.Unlock()
+			if st == StateReconnecting {
+				return sent, ErrReconnecting
+			}
+			if st == StateRunning && gen != pinnedGen {
+				return sent, ErrStaleGeneration
+			}
+			return sent, ErrClosed
+		}
+		select {
+		case in <- item:
+			s.mu.Unlock()
+			s.touchActivity()
+			sent += n
+			continue
+		default:
+		}
+		s.mu.Unlock()
+
 		t := time.NewTimer(inputWait)
 		select {
-		case s.input <- chunk:
+		case in <- item:
 			t.Stop()
+			// If this generation stopped concurrently before the writer began
+			// writing item, mark it reported and fail so the caller gets the
+			// exact unsent remainder without double notification.
+			if stop != nil {
+				select {
+				case <-stop:
+					if !item.written.Load() {
+						item.reported.Store(true)
+						return sent, classifyStop()
+					}
+				default:
+				}
+			}
 			s.touchActivity()
+		case <-stop:
+			t.Stop()
+			return sent, classifyStop()
 		case <-s.finished:
 			t.Stop()
-			return ErrClosed
+			return sent, ErrClosed
 		case <-ctx.Done():
 			t.Stop()
-			return ctx.Err()
+			return sent, ctx.Err()
 		case <-t.C:
-			return ErrInputBusy
+			return sent, ErrInputBusy
 		}
-		p = p[n:]
+		sent += n
 	}
-	return nil
+	return sent, nil
 }
 
 // Resize records a size set by no particular viewer (see ResizeFrom).
@@ -1108,10 +1511,17 @@ func (s *Session) Size() (cols, rows int) {
 
 // sendSize sends a size to the host; called with sizeMu held.
 func (s *Session) sendSize(cols, rows int) error {
+	s.mu.Lock()
+	winch := s.winch
+	running := s.state == StateRunning
+	s.mu.Unlock()
+	if !running || winch == nil {
+		return nil
+	}
 	// Recorded before the host hears of it, so output drawn at the new size
 	// comes after the size in the recording; put back if it was not sent.
 	s.recordSize(cols, rows)
-	if err := s.winch(rows, cols); err != nil {
+	if err := winch(rows, cols); err != nil {
 		s.recordSize(s.ptySize[0], s.ptySize[1])
 		return err
 	}
@@ -1148,34 +1558,213 @@ func (s *Session) Redraw() {
 	_ = s.sendSize(cols, rows)
 }
 
+// pushEventLocked delivers ev to sub.Events without blocking. Final events
+// displace queued non-final events so terminal closure is never dropped behind
+// reconnect progress ticks. Called with s.mu held.
+func pushEventLocked(sub *Sub, ev Event, final bool) {
+	if final {
+		for {
+			select {
+			case <-sub.Events:
+			default:
+				goto send
+			}
+		}
+	}
+send:
+	select {
+	case sub.Events <- ev:
+		return
+	default:
+	}
+	select {
+	case <-sub.Events:
+	default:
+	}
+	select {
+	case sub.Events <- ev:
+	default:
+	}
+}
+
+func (s *Session) broadcastEventLocked(ev Event, final bool) {
+	for sub := range s.subs {
+		pushEventLocked(sub, ev, final)
+		if final {
+			sub.close()
+		}
+	}
+}
+
+// beginLost claims drop handling for connGen once. If pendingCloseReason was
+// already set, it ends the session in StateClosed and returns false.
+func (s *Session) beginLost(gen uint64) bool {
+	s.mu.Lock()
+	if s.state != StateRunning || (gen != 0 && s.connGen != gen) || s.lostHandling {
+		s.mu.Unlock()
+		return false
+	}
+	if s.pendingCloseReason != "" {
+		reason := s.pendingCloseReason
+		s.mu.Unlock()
+		s.endForGen(gen, StateClosed, 0, reason, "")
+		return false
+	}
+	s.lostHandling = true
+	s.mu.Unlock()
+	return true
+}
+
+// EnterReconnecting moves a running session whose transport dropped into
+// StateReconnecting, keeping viewers subscribed, the ring buffer intact, and
+// the old (closed) SSH client pointer in place until Reattach swaps in a new
+// one so concurrent side-channel callers receive clean transport errors instead
+// of a nil pointer.
+//
+// Returns false without invoking callbacks if the session was already closed,
+// transitioned, or has a pendingCloseReason (the caller or Manager.handleLost
+// finishes ending it outside any caller-held locks).
+func (s *Session) EnterReconnecting(disconnectedAt time.Time, attempt int, nextRetryAt int64) bool {
+	s.mu.Lock()
+	if s.state != StateRunning || s.pendingCloseReason != "" {
+		s.mu.Unlock()
+		return false
+	}
+	s.state = StateReconnecting
+	s.disconnectedAt = disconnectedAt
+	s.reconnectDeadline = time.Time{}
+	s.reconnectAttempt = attempt
+	s.nextRetryAt = nextRetryAt
+	s.reason = "connection lost"
+	s.reasonCode = ""
+	s.finishMuxProbeLocked()
+	// Retain s.client pointing at the closed transport until Reattach replaces
+	// it atomically so side-channel callers never observe a nil *ssh.Client.
+	oldClient, oldSSH, oldInput := s.client, s.ssh, s.input
+	s.ssh, s.stdin, s.input, s.winch = nil, nil, nil, nil
+	if s.connStop != nil {
+		close(s.connStop)
+		s.connStop = nil
+	}
+	s.drainInputQueueLocked(oldInput, "reconnecting")
+	ev := Event{
+		State:       StateReconnecting,
+		Reason:      s.reason,
+		Offset:      s.buf.end(),
+		ConnGen:     s.connGen,
+		Attempt:     attempt,
+		NextRetryAt: nextRetryAt,
+	}
+	s.broadcastEventLocked(ev, false)
+	s.mu.Unlock()
+	if oldClient != nil {
+		sshx.SetBusyObserver(oldClient, nil)
+		oldClient.Close()
+	}
+	if oldSSH != nil {
+		oldSSH.Close()
+	}
+	return true
+}
+
+// UpdateReconnect updates the attempt number and next retry timestamp while in
+// StateReconnecting and notifies subscribed viewers.
+func (s *Session) UpdateReconnect(attempt int, nextRetryAt int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateReconnecting {
+		return false
+	}
+	s.reconnectAttempt = attempt
+	s.nextRetryAt = nextRetryAt
+	ev := Event{
+		State:       StateReconnecting,
+		Reason:      s.reason,
+		Offset:      s.buf.end(),
+		ConnGen:     s.connGen,
+		Attempt:     attempt,
+		NextRetryAt: nextRetryAt,
+	}
+	s.broadcastEventLocked(ev, false)
+	return true
+}
+
+// FailLost terminates a live session in StateLost with an explicit reason and
+// machine-readable reason code (used e.g. when a tmux session cannot enter
+// automatic reconnect because its remote identity was never bound).
+func (s *Session) FailLost(reason, reasonCode string) bool {
+	return s.endForGen(s.ConnGen(), StateLost, -1, reason, reasonCode)
+}
+
+// FailReconnect terminates a reconnecting session in StateLost with an explicit
+// reason and machine-readable reason code. Returns true only if this call
+// transitioned the session from StateReconnecting to StateLost.
+func (s *Session) FailReconnect(reason, reasonCode string) bool {
+	return s.FailReconnectForGen(0, reason, reasonCode)
+}
+
+// FailReconnectForGen is FailReconnect scoped to connection generation gen (0
+// matches any generation). Returns true only if this call transitioned the
+// session from StateReconnecting to StateLost (false if already closed, running,
+// on a newer generation, or superseded by pendingCloseReason).
+func (s *Session) FailReconnectForGen(gen uint64, reason, reasonCode string) bool {
+	return s.endWithOptions(gen, true, StateLost, -1, reason, reasonCode)
+}
+
 // end moves the session to a final state once and tells every viewer. When the
 // remote side ended on its own, the caller waits for the output pumps first so
 // the final event follows the last byte.
 func (s *Session) end(state string, code int, reason string) {
+	s.endForGen(0, state, code, reason, "")
+}
+
+func (s *Session) endForGen(gen uint64, state string, code int, reason, reasonCode string) bool {
+	return s.endWithOptions(gen, false, state, code, reason, reasonCode)
+}
+
+func (s *Session) endWithOptions(gen uint64, onlyReconnecting bool, state string, code int, reason, reasonCode string) bool {
 	s.mu.Lock()
-	if s.state != StateRunning {
+	if !IsActiveState(s.state) {
 		s.mu.Unlock()
-		return
+		return false
 	}
+	if onlyReconnecting && s.state != StateReconnecting {
+		s.mu.Unlock()
+		return false
+	}
+	if gen != 0 && s.connGen != gen {
+		s.mu.Unlock()
+		return false
+	}
+	superseded := false
 	if state != StateClosed && s.pendingCloseReason != "" {
-		state, code, reason = StateClosed, 0, s.pendingCloseReason
+		state, code, reason, reasonCode = StateClosed, 0, s.pendingCloseReason, ""
+		superseded = true
 	}
-	s.state, s.exitCode, s.reason, s.endedAt = state, code, reason, time.Now()
+	s.state, s.exitCode, s.reason, s.reasonCode, s.endedAt = state, code, reason, reasonCode, time.Now()
+	s.reconnectAttempt = 0
+	s.nextRetryAt = 0
+	s.reconnectDeadline = time.Time{}
 	s.finishMuxProbeLocked()
+	// Keep s.client non-nil (closed below) so concurrent side-channel callers
+	// never observe a nil *ssh.Client while the session is tearing down.
+	oldClient, oldSSH, oldInput := s.client, s.ssh, s.input
+	s.ssh, s.stdin, s.input, s.winch = nil, nil, nil, nil
+	if s.connStop != nil {
+		close(s.connStop)
+		s.connStop = nil
+	}
+	if state == StateLost {
+		s.drainInputQueueLocked(oldInput, "write_failed")
+	}
 	// (Counted where the final state is set: one who sees it ended knows its
 	// onEnd is counted, done or under way.)
 	ends := s.onEnd != nil && s.ends != nil
 	if ends {
 		s.ends.Add(1)
 	}
-	ev := Event{State: state, ExitCode: code, Reason: reason, Offset: s.buf.end()}
-	for sub := range s.subs {
-		select {
-		case sub.Events <- ev:
-		default:
-		}
-		sub.close()
-	}
+	ev := Event{State: state, ExitCode: code, Reason: reason, ReasonCode: reasonCode, Offset: s.buf.end(), ConnGen: s.connGen}
+	s.broadcastEventLocked(ev, true)
 	s.subs = map[*Sub]struct{}{}
 	close(s.finished)
 	if s.rec != nil {
@@ -1184,11 +1773,12 @@ func (s *Session) end(state string, code int, reason string) {
 	s.mu.Unlock()
 	// The connection first: closing it cannot block, and it makes the channel
 	// close below fail fast instead of waiting on a stalled transport.
-	if s.client != nil {
-		s.client.Close()
+	if oldClient != nil {
+		sshx.SetBusyObserver(oldClient, nil)
+		oldClient.Close()
 	}
-	if s.ssh != nil {
-		s.ssh.Close()
+	if oldSSH != nil {
+		oldSSH.Close()
 	}
 	if s.onEnd != nil {
 		s.onEnd(s)
@@ -1196,6 +1786,7 @@ func (s *Session) end(state string, code int, reason string) {
 	if ends {
 		s.ends.Done()
 	}
+	return !superseded
 }
 
 func (s *Session) Close(reason string) { s.end(StateClosed, 0, reason) }
@@ -1210,7 +1801,7 @@ func (s *Session) SetPendingCloseReason(reason string) {
 		return
 	}
 	s.mu.Lock()
-	if s.state == StateRunning && s.pendingCloseReason == "" {
+	if IsActiveState(s.state) && s.pendingCloseReason == "" {
 		s.pendingCloseReason = reason
 	}
 	s.mu.Unlock()
@@ -1218,10 +1809,13 @@ func (s *Session) SetPendingCloseReason(reason string) {
 
 // waitPumps waits (briefly) for remaining output to be read after the remote
 // program exited.
-func (s *Session) waitPumps(limit time.Duration) {
+func waitPumps(wg *sync.WaitGroup, limit time.Duration) {
+	if wg == nil {
+		return
+	}
 	done := make(chan struct{})
 	go func() {
-		s.pumps.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	select {
@@ -1269,6 +1863,37 @@ func (s *Session) CurrentHerdrSession() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.HerdrSession
+}
+
+// CurrentHerdrIdentity returns the bound herdr socket path and session directory, if known.
+func (s *Session) CurrentHerdrIdentity() (socketPath, sessionDir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.HerdrSocketPath, s.HerdrSessionDir
+}
+
+// SetHerdrIdentity CAS-binds the herdr session's socket path and session
+// directory. Already-bound non-empty fields are never overwritten with a
+// different value; returns true if the identity matches.
+func (s *Session) SetHerdrIdentity(socketPath, sessionDir string) bool {
+	if socketPath == "" && sessionDir == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.HerdrSocketPath != "" && socketPath != "" && s.HerdrSocketPath != socketPath {
+		return false
+	}
+	if s.HerdrSessionDir != "" && sessionDir != "" && s.HerdrSessionDir != sessionDir {
+		return false
+	}
+	if socketPath != "" {
+		s.HerdrSocketPath = socketPath
+	}
+	if sessionDir != "" {
+		s.HerdrSessionDir = sessionDir
+	}
+	return true
 }
 
 // MuxSnapshot returns the persistence mode and the mux session it is attached
@@ -1325,16 +1950,7 @@ func (s *Session) CurrentTmuxSessionID() string {
 // session only if no ID is bound yet. It never replaces an already-bound ID
 // and reports whether the session is now bound to id.
 func (s *Session) SetTmuxSessionID(id string) bool {
-	if id == "" {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.TmuxSessionID != "" {
-		return s.TmuxSessionID == id
-	}
-	s.TmuxSessionID = id
-	return true
+	return s.SetTmuxIdentity(id, "", "")
 }
 
 // CurrentTmuxSocket returns the configured host tmux socket (-L name or -S path), or "".

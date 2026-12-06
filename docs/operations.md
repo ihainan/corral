@@ -249,3 +249,36 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now corral
 sudo journalctl -u corral -n 50 --no-pager
 ```
+
+## Host Disconnects and Automatic Reconnection
+
+When a target host loses network connectivity or goes to sleep, the gateway detects the dead SSH transport via `keepalive@openssh.com` probes (sent every 15 seconds with a 10-second reply timeout; 3 consecutive misses close the transport, detecting a silent drop in at most 55 seconds).
+
+### Recoverable Sessions (`tmux` and `herdr`)
+
+If a `tmux` or `herdr` session drops due to a transport failure (not a normal remote exit and not user-initiated closure) and meets the same prerequisites as gateway restart restoration—signed-in active user, saved host credential, pinned host key (including any jump host), and `CORRAL_RECONNECT_WINDOW` greater than `0`—the gateway transitions the session into the `reconnecting` state instead of marking it `lost`:
+
+- **One loop per `(user, host)`**: All dropped recoverable sessions belonging to the same user on the same host share a single reconnect loop so a sleeping host is never hammered by per-session dials.
+- **Backoff with jitter**: Retries back off through `2s`, `5s`, `10s`, `30s`, and then every `60s` with ±20% random jitter. Users can trigger an immediate attempt from the terminal or conversation banner (**Retry now**, `POST /api/sessions/{id}/reconnect`) or stop retrying (**End session**, `DELETE /api/sessions/{id}`).
+- **Input while reconnecting**: Each WebSocket input message is pinned to a single SSH connection generation; terminal input typed while the host is reconnecting, belonging to a previous generation, or dropped when the old transport closes or fails to write is rejected and never replayed onto the next connection. A standalone dismissible notice (visible on desktop and mobile even after the reconnect banner disappears) tells the user which input was not sent.
+- **In-place reattachment with identity verification**: `tmux` sessions that never completed identity binding do not auto-reconnect and transition directly to `lost` (`identity_unbound`). Once the host responds, the gateway verifies each remote session still matches its pre-disconnect identity (`tmux` immutable `#{session_id}` and bound server PID/socket; `herdr` bound socket path and session directory, treating missing fields in the new probe as a mismatch), attaches using the verified identity (without starting a new `herdr` session if the original instance exited between probe and attach), re-applies any terminal size confirmed during reconnection, and verifies the remote attach process stays running before publishing `running`. Both terminal and conversation views keep the same session ID, terminal WebSocket, and Agents list entries (shown as **Reconnecting** while disconnected).
+- **Administrator visibility**: Sessions in `reconnecting` continue to count toward per-user session quotas, appear in the administrator online sessions list and user detail views with a **Reconnecting** status, and can be closed by an administrator (`POST /api/admin/sessions/{id}/end`). Because the host is unreachable while `reconnecting`, ending a `reconnecting` `tmux` or `herdr` session only closes the Corral session and stops reconnection (`status: local_closed`, `remote_stopped: false`); the remote `tmux`/`herdr` session and its programs continue running on the host, and the UI and `session.admin_end` audit entry state this explicitly.
+- **Gateway restart handoff**: Open-tab heartbeats continue for `reconnecting` sessions; if the gateway restarts while a host is still offline, startup restoration (`CORRAL_RESTORE_SESSIONS`) takes over once the gateway comes back.
+
+### Stop Conditions and Audit Trail
+
+Reconnection stops immediately with an explicit reason when any of the following occurs:
+
+- SSH authentication fails (`auth_failed`)
+- The target (or jump) host key no longer matches the pinned key (`host_key_mismatch`)
+- The target (or jump) host configuration—address, port, username, credentials, or jump host—was modified after disconnect (`host_changed`, re-checked via `ConnVersion` after dialing and before attaching)
+- The remote `tmux` or `herdr` session no longer exists on the host or was replaced by a different session of the same name (`session_not_found`)
+- A `tmux` session never bound its immutable remote `#{session_id}` before disconnect (`identity_unbound`, goes directly to `lost` without entering `reconnecting`)
+- The user closes/ends the session, deletes the host, or signs out of their last active device (including administrator sign-out-all, `no_login`, re-checked atomically against login revocation before installing the new connection)
+- The session exceeds `CORRAL_RECONNECT_WINDOW` (default `12h`; set to `0` to disable automatic host reconnection; enforced by the reconnect loop, pre-install check on in-flight attempts, and a session-reaper safety net as `window_exceeded`)
+
+Plain shell sessions and hosts without saved credentials (`ask` auth) or pinned host keys are not auto-reconnected and keep their immediate `lost` behavior. Successful reattachments are audited as `session.reconnect` (recording attempt count and disconnect duration) only after the attached process runs stably (2 seconds without exiting); if the attached process exits shortly after reattach, it is audited as `session.reconnect_failed` instead. Abandoned loops are audited as `session.reconnect_failed` (recording the stop reason) only when the session was not already closed by the user or an administrator.
+
+### Known Limitations
+
+- If the remote `tmux` server restarts between the identity-check command and the attach-by-ID command and assigns the exact same `$N` session ID on the same socket, Corral may attach to the newly created session.

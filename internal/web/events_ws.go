@@ -484,6 +484,53 @@ func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) map[stri
 	return delivered
 }
 
+// BroadcastSessionState pushes a session's state transition (e.g. reconnecting
+// progress, reattach back to running, or final ended state) to every connected
+// /api/events/ws tab for userID, independent of corrald host coverage.
+func (h *eventHub) BroadcastSessionState(userID, hostID int64, sessionID string, ev term.Event) {
+	if h == nil || userID <= 0 || sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T           string `json:"t"`
+		Session     string `json:"session"`
+		Host        int64  `json:"host"`
+		State       string `json:"state"`
+		Attempt     int    `json:"attempt,omitempty"`
+		NextRetryAt int64  `json:"next_retry_at,omitempty"`
+		Reason      string `json:"reason,omitempty"`
+		ReasonCode  string `json:"reason_code,omitempty"`
+	}{
+		T:           "session_state",
+		Session:     sessionID,
+		Host:        hostID,
+		State:       ev.State,
+		Attempt:     ev.Attempt,
+		NextRetryAt: ev.NextRetryAt,
+		Reason:      ev.Reason,
+		ReasonCode:  ev.ReasonCode,
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		sub.trySendHint(payload)
+	}
+}
+
 func (h *eventHub) Close() {
 	if h == nil {
 		return
@@ -1589,6 +1636,7 @@ func (h *eventHub) deliverHint(key coalesceKey) {
 //   - {"t":"convo","session":"<id>","pane":"<pane>"}
 //   - {"t":"agents","host":<id>}
 //   - {"t":"cover","hosts":[<id>,...]}
+//   - {"t":"session_state","session":"<id>","host":<id>,"state":"...","attempt":<n>,"next_retry_at":<ms>}
 //
 // Browser -> gateway:
 //   - {"t":"watch","hosts":[<id>,...]}

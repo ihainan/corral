@@ -8,14 +8,15 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
-import { api, ApiError, choiceOf, errorText, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
+import { api, ApiError, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
-import { clampSize, TermConnection, type EndInfo, type Status } from '../terminal/connection'
+import { clampSize, TermConnection, type EndInfo, type HostReconnectState, type Status } from '../terminal/connection'
+import { appendUnsent, InputRejectedNotice, ReconnectBanner } from '../terminal/ReconnectBanner'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
 import { KeyBar, type ModState } from '../terminal/KeyBar'
 import { macroBytes, parseMacro, type Step } from '../terminal/macro'
@@ -272,6 +273,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [status, setStatus] = useState<Status>('connecting')
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
+  const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
+  const [inputRejectedNotice, setInputRejectedNotice] = useState<{ unsent: string; unsentBytes: number } | null>(null)
   const [ctrl, setCtrl] = useState<ModState>('off')
   const [alt, setAlt] = useState<ModState>('off')
   const [fn, setFn] = useState(false)
@@ -1111,6 +1114,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       },
       onStatus: setStatus,
       onEnd: setEnd,
+      onHostReconnect: (hr) => {
+        setHostReconnect(hr)
+      },
+      onInputRejected: (_reason, detail) => {
+        setInputRejectedNotice((prev) => {
+          const nextText = detail?.unsent ?? ''
+          const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
+          if (!prev) {
+            return { unsent: appendUnsent('', nextText), unsentBytes: nextBytes }
+          }
+          return {
+            unsent: appendUnsent(prev.unsent, nextText),
+            unsentBytes: prev.unsentBytes + nextBytes,
+          }
+        })
+      },
       onLatency: setLatency,
       onSize: (cols, rows, own) => {
         // (Only a change: claims of the same size do not redraw anything.)
@@ -2360,7 +2379,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return
     }
     if (!conn.sendNow(payload)) {
-      toast(t('term.notConnected'), true)
+      toast(t(conn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
       return
     }
     remember(historyKey, draft)
@@ -2598,7 +2617,11 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       live = false
     }
   }, [status, watch])
-  const autoAgain = ended && !watch && hostIdForReconnect > 0 && (goneByRestart || end?.state === 'lost' || gatewayStopped) && (againKind === 'tmux' || againKind === 'herdr')
+  // Follow server state: host disconnects on recoverable mux sessions are
+  // retried continuously by the gateway (hostReconnect) instead of a one-shot
+  // browser timer. autoAgain only handles gateway restarts (goneByRestart or
+  // gatewayStopped), where the browser waits for the gateway to return.
+  const autoAgain = ended && !watch && hostIdForReconnect > 0 && (goneByRestart || gatewayStopped) && (againKind === 'tmux' || againKind === 'herdr')
   const [autoIn, setAutoIn] = useState<number | null>(null)
   const autoTried = useRef(false)
   // In front, after a countdown; a tab in the back (with tabs) at once, so
@@ -2646,25 +2669,27 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setAutoWaiting(false)
   }
 
-  const slow = status === 'open' && latency !== null && latency > HIGH_LATENCY
+  const hostReconnecting = !ended && hostReconnect !== null
+  const slow = status === 'open' && !hostReconnecting && latency !== null && latency > HIGH_LATENCY
   const statusText =
     ended ? t('term.endedShort') :
+    hostReconnecting ? t('term.reconnecting') :
     status === 'open' ? (slow ? t('term.latency', { ms: latency }) : t('term.connected')) + (info?.recording ? ' · ' + t('term.recording') : '') +
       (!watch && info?.watching ? ' · ' + t('term.watchedBy', { n: info.watching }) : '') :
     status === 'connecting' ? t('term.connecting') :
     status === 'reconnecting' ? t('term.reconnecting') :
     status === 'offline' ? t('term.offline') :
     status === 'full' ? t('term.fullShort') : ''
-  const statusClass = ended ? 's-ended' : slow ? 's-slow' : 's-' + status
+  const statusClass = ended ? 's-ended' : hostReconnecting ? 's-reconnecting' : slow ? 's-slow' : 's-' + status
   // With tabs, the open session's state beyond "connected": slow, recorded, watched.
   const tabNote =
-    status === 'open' && !ended
+    status === 'open' && !ended && !hostReconnecting
       ? [slow && t('term.latency', { ms: latency }), !watch && info?.watching && t('term.watchedBy', { n: info.watching })].filter(Boolean).join(' · ')
       : ''
   // (Recorded: said apart, in red words — not one more grey note, 11-05.)
   const tabRec = status === 'open' && !ended && !!info?.recording
   const paused = !ended && (status === 'reconnecting' || status === 'offline')
-  const herdrStale = paused || !herdrFresh
+  const herdrStale = paused || hostReconnecting || !herdrFresh
   // Agents waiting for an answer, while what herdr reported is current (obeys notifySubagents).
   const skipSub = prefs.notifySubagents === 'off'
   const waiting = herdr && !herdrStale && !ended && !watch
@@ -2692,7 +2717,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((all) => {
-        const list = all.filter((x) => x.state === 'running').sort((a, b) => a.created_at - b.created_at)
+        const list = all.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at)
         const i = list.findIndex((x) => x.id === id)
         if (list.length < 2 || i < 0) return toast(t('swipe.only'))
         const next = list[(i + dir + list.length) % list.length]
@@ -2715,9 +2740,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       done: herdrCounts.done,
       working: herdrCounts.working,
       hasAgents: hasLiveHerdr,
-      reopening: probing || autoIn !== null || autoWaiting || connecting,
+      reopening: probing || autoIn !== null || autoWaiting || connecting || hostReconnecting,
     })
-  }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting])
+  }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting, hostReconnecting])
 
   const endBanner = useMemo(() => {
     if (!ended) return null
@@ -2752,7 +2777,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((l) => {
         noteSessions(l)
-        setSessions(l.filter((x) => x.state === 'running').sort((a, b) => a.created_at - b.created_at))
+        setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at))
       })
       .catch(() => setSessionsFailed(true))
   }
@@ -3557,6 +3582,34 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         </div>
       )}
 
+      {hostReconnecting && hostReconnect && (
+        <ReconnectBanner
+          attempt={hostReconnect.attempt}
+          nextRetryAt={hostReconnect.nextRetryAt}
+          watch={watch}
+          onRetryNow={async () => {
+            try {
+              await api('POST', `/api/sessions/${id}/reconnect`)
+            } catch (e) {
+              toast(errorText(e), true)
+            }
+          }}
+          onEndSession={async () => {
+            try {
+              await api('DELETE', `/api/sessions/${id}`)
+            } catch (e) {
+              toast(errorText(e), true)
+            }
+          }}
+        />
+      )}
+      {inputRejectedNotice && !watch && (
+        <InputRejectedNotice
+          unsent={inputRejectedNotice.unsent}
+          unsentBytes={inputRejectedNotice.unsentBytes}
+          onDismiss={() => setInputRejectedNotice(null)}
+        />
+      )}
       {status === 'full' && (
         <div className="term-paused term-following term-full" role="alert">
           <span>{t('term.full')}</span>

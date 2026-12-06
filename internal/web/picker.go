@@ -427,10 +427,12 @@ EOF
 
 // What a host has to choose from.
 type tmuxSession struct {
-	ID       string `json:"id,omitempty"`
-	Name     string `json:"name"`
-	Windows  int    `json:"windows"`
-	Attached bool   `json:"attached"` // a client is attached (elsewhere, or a Corral terminal)
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Windows    int    `json:"windows"`
+	Attached   bool   `json:"attached"` // a client is attached (elsewhere, or a Corral terminal)
+	ServerPID  string `json:"-"`        // tmux server #{pid}, when available
+	SocketPath string `json:"-"`        // tmux server #{socket_path}, when available
 }
 
 type herdrChoice struct {
@@ -457,9 +459,10 @@ type hostChoices struct {
 const probeTimeout = 6 * time.Second
 
 // tmuxListCommandForSocket lists the tmux sessions on sock
-// ("session_id\x1fwindows\x1fattached\x1fsession_name"), after a line "tmux"
-// if tmux is installed. No tmux server running is no sessions; any other
-// failure fails the command. Fixed script; sock is validated and shell-quoted.
+// ("session_id\x1fwindows\x1fattached\x1fpid\x1fsocket_path\x1fsession_name"),
+// after a line "tmux" if tmux is installed. No tmux server running is no
+// sessions; any other failure fails the command. Fixed script; sock is
+// validated and shell-quoted.
 func tmuxListCommandForSocket(sock string) string {
 	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
@@ -468,7 +471,7 @@ func tmuxListCommandForSocket(sock string) string {
 		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 0; echo tmux; ` +
 		`us=$(printf '\037'); ` +
-		`out=$(tcmd list-sessions -F "#{session_id}${us}#{session_windows}${us}#{session_attached}${us}#{session_name}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
+		`out=$(tcmd list-sessions -F "#{session_id}${us}#{session_windows}${us}#{session_attached}${us}#{pid}${us}#{socket_path}${us}#{session_name}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
 		`case "$out" in *"no server running"*|*"(No such file or directory)"*) exit 0;; esac; ` +
 		`printf "%s\n" "$out" >&2; exit 1`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sock)
@@ -534,6 +537,21 @@ func parseTmuxListOutput(raw string) (state tmuxProbeState, list []tmuxSession) 
 	for _, rawLine := range lines[1:] {
 		l := strings.TrimSuffix(rawLine, "\r")
 		if l == "" {
+			continue
+		}
+		if f := splitUnescapeTmuxN(l, 6); len(f) == 6 && tmuxSessionIDRE.MatchString(f[0]) && validTmuxSessionName(f[5]) {
+			n, _ := strconv.Atoi(f[1])
+			a, _ := strconv.Atoi(f[2])
+			ts := tmuxSession{ID: f[0], Name: f[5], Windows: n, Attached: a > 0}
+			if isDigits(f[3]) {
+				if pid, perr := strconv.ParseInt(f[3], 10, 64); perr == nil && pid > 0 {
+					ts.ServerPID = f[3]
+				}
+			}
+			if isValidReportedTmuxSocketPath(f[4]) {
+				ts.SocketPath = f[4]
+			}
+			list = append(list, ts)
 			continue
 		}
 		if f := splitUnescapeTmuxN(l, 4); len(f) == 4 && tmuxSessionIDRE.MatchString(f[0]) && validTmuxSessionName(f[3]) {

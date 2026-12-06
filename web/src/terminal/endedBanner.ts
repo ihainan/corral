@@ -8,7 +8,7 @@ import type { SessionPersistence } from './wheelPolicy'
 
 export interface EndedBannerInput {
   status: string
-  end: { state: 'exited' | 'lost' | 'closed'; code: number; reason: string } | null
+  end: { state: 'exited' | 'lost' | 'closed'; code: number; reason: string; reasonCode?: string } | null
   watch: boolean
   gatewayStopped: boolean
   adminEnded: boolean
@@ -27,6 +27,13 @@ export type EndedTextKey =
   | 'term.ended.closed'
   | 'term.ended.lost'
   | 'term.ended.lostMux'
+  | 'term.ended.reconnectAuthFailed'
+  | 'term.ended.reconnectHostKey'
+  | 'term.ended.reconnectSessionGone'
+  | 'term.ended.reconnectIdentityUnbound'
+  | 'term.ended.reconnectWindowExceeded'
+  | 'term.ended.reconnectHostChanged'
+  | 'term.ended.reconnectStopped'
   | 'term.ended.plainExited'
   | 'term.ended.tmuxExited'
   | 'term.ended.tmuxExitedNamed'
@@ -114,6 +121,25 @@ export function endedBannerModel(input: EndedBannerInput): EndedBannerModel {
     }
 
     if (end.state === 'lost') {
+      switch (end.reasonCode) {
+        case 'auth_failed':
+          return { textKey: 'term.ended.reconnectAuthFailed', actionKey: 'term.reopen' }
+        case 'host_key_mismatch':
+          return { textKey: 'term.ended.reconnectHostKey', actionKey: 'term.reopen' }
+        case 'session_not_found':
+          return { textKey: 'term.ended.reconnectSessionGone', actionKey: newSessionActionFor(persistence, muxName) }
+        case 'identity_unbound':
+          return { textKey: 'term.ended.reconnectIdentityUnbound', actionKey: 'term.reopen' }
+        case 'window_exceeded':
+          return { textKey: 'term.ended.reconnectWindowExceeded', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
+        case 'host_changed':
+          return { textKey: 'term.ended.reconnectHostChanged', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
+        case 'no_credential':
+        case 'no_host_key':
+        case 'jump_failed':
+        case 'network_forbidden':
+          return { textKey: 'term.ended.reconnectStopped', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
+      }
       return {
         textKey: isMux ? 'term.ended.lostMux' : 'term.ended.lost',
         actionKey: isMux ? 'term.reopen' : 'term.newTerminal',
