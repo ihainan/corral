@@ -56,6 +56,11 @@ Web Push notifications and webhook alerts include the agent status, host or task
 - Changing your own password signs out your other browsers. Signing out ends only the current browser's login.
 - Terminals otherwise keep running until closed or detached longer than `CORRAL_DETACH_TIMEOUT` (default `24h`).
 
+## Browser-side protections
+
+- **Remote clipboard (OSC 52).** Host programs writing to the browser clipboard via OSC 52 are governed by a three-tier preference under **Settings → Terminal → Advanced** (`Off`, `Ask each time`, `Allow`), defaulting to **Ask each time**. In **Ask each time** mode, a non-blocking banner above the terminal previews the incoming text, displays line counts and an explicit execution warning whenever the text contains line breaks (`\r` or `\n`), and writes nothing unless you click **Allow** or **Allow for this session**. OSC 52 clipboard read queries (`?`) are unconditionally rejected, and embedded preview terminals drop all OSC 52 sequences.
+- **Per-user browser storage and sign-out cleanup.** Browser storage entries that hold user-specific state (cached agent conversation titles, custom key macros and pinned agents, recent directories, open tab records, session choices, drafts, and push alert caches) are isolated per user ID and cleared on explicit sign-out, passive session expiry, or account disablement/revocation. Pure device-level UI preferences (theme, language, screen reader mode, and panel sizes) remain across sign-outs. The service worker never caches `/api/` responses and clears cached push alerts (`corral-alerts`) on sign-out.
+
 ## Network controls and jump hosts
 
 - Hostnames are resolved once, every returned IP address is checked against `CORRAL_ALLOWED_NETWORKS` and `CORRAL_DENIED_NETWORKS`, and Corral dials the verified IP directly so DNS rebinding cannot swap the target. If a name resolves to any forbidden address, the entire lookup is rejected.

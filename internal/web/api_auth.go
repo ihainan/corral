@@ -323,7 +323,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"keybarTablet":        isBool,
 	"optionIsMeta":        isBool,
 	"webgl":               isBool,
-	"remoteClipboard":     isBool,
+	"remoteClipboard":     oneOf("off", "ask", "allow"),
 	"tapKeyboard":         isBool,
 	"composerEnter":       oneOf("send", "newline"),
 	"customKeys":          customKeys,
@@ -546,6 +546,30 @@ type settingWriter struct {
 
 var writerIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
+// normalizeStoredSetting validates a stored setting value from user_settings.data
+// and migrates legacy formats on read. For remoteClipboard, older versions stored a
+// boolean only when the user explicitly changed it (the server only persists changed
+// fields), so stored true maps to "allow" and stored false maps to "off".
+func normalizeStoredSetting(k string, v json.RawMessage) (json.RawMessage, bool) {
+	if k == "remoteClipboard" {
+		if validSetting(k, v) {
+			return v, true
+		}
+		var legacy bool
+		if json.Unmarshal(v, &legacy) == nil {
+			if legacy {
+				return json.RawMessage(`"allow"`), true
+			}
+			return json.RawMessage(`"off"`), true
+		}
+		return nil, false
+	}
+	if validSetting(k, v) {
+		return v, true
+	}
+	return nil, false
+}
+
 func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	data, err := s.store.UserSettings(r.Context(), currentUser(r).ID)
 	if err != nil {
@@ -562,8 +586,8 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		if k == "webhook" {
 			continue // never echo plaintext webhook URLs; handled masked below
 		}
-		if validSetting(k, v) { // stored before validation existed: skip what no longer passes
-			out[k] = v
+		if normalized, ok := normalizeStoredSetting(k, v); ok { // stored before validation existed: skip what no longer passes
+			out[k] = normalized
 		}
 	}
 	if webhooksOn {

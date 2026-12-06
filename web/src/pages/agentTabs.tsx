@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, ListPlus, Rows2, X } from 'lucide-react'
 import { t, type I18nKey } from '../i18n'
-import { local, session } from '../storage'
+import { local, session, userStorageKey } from '../storage'
 import { AgentIcon } from '../terminal/agentIcons'
 import type { AgentStatusMark } from '../terminal/sideState'
 import {
@@ -47,7 +47,7 @@ export const newTabId = () => Math.random().toString(36).slice(2, 10)
 export const newGroupId = () => 'g-' + Math.random().toString(36).slice(2, 8)
 export const readFront = (): string | null => session.get(FRONT_KEY)
 export const writeFront = (id: string | null) => (id ? session.set(FRONT_KEY, id) : session.remove(FRONT_KEY))
-export const isTabsKey = (k: string | null) => k === TABS_KEY
+export const isTabsKey = (k: string | null) => k === userStorageKey(TABS_KEY)
 
 type WindowViewState = {
   focusedGroupId?: string

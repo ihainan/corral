@@ -17,19 +17,25 @@ export function wanted(kind: ChimeKind, p: Pick<Prefs, 'chime' | 'chimeBells'>):
 // taken: whether a sound of key was taken already, by this page or another
 // of this browser, in the last few seconds; if not, it is taken now.
 const TAKEN = 'corral.chime.'
+function takenPrefix(): string {
+  const uid = (globalThis as { __corralStorageUid?: number | null }).__corralStorageUid
+  if (typeof uid !== 'number' || !Number.isFinite(uid)) return TAKEN
+  return `corral.u.${uid}.chime.`
+}
 // (Short: two finishes of one agent are seldom closer; one finish read by
 // two of the gateway's sessions comes within it.)
 const TAKEN_FOR = 3000
 export function taken(key: string, now = Date.now(), store: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'> | null = safeStorage()): boolean {
   if (!store) return false
   try {
-    const at = Number(store.getItem(TAKEN + key) ?? 0)
+    const prefix = takenPrefix()
+    const at = Number(store.getItem(prefix + key) ?? 0)
     if (at && now - at < TAKEN_FOR) return true
-    store.setItem(TAKEN + key, String(now))
+    store.setItem(prefix + key, String(now))
     // (Old ones let go of.)
     for (let i = store.length - 1; i >= 0; i--) {
       const k = store.key(i)
-      if (k && k.startsWith(TAKEN) && now - Number(store.getItem(k) ?? 0) > TAKEN_FOR * 4) store.removeItem(k)
+      if (k && k.startsWith(prefix) && now - Number(store.getItem(k) ?? 0) > TAKEN_FOR * 4) store.removeItem(k)
     }
   } catch {
     /* not kept: this page sounds */

@@ -1,24 +1,134 @@
 // Browser storage that never throws: private modes and blocked site data make
 // localStorage accessors fail, and the app must keep working without them.
+//
+// Keys containing user data (agent titles, custom macros, session/host/directory
+// history, open tabs, etc.) are automatically isolated per signed-in user ID
+// under `corral.u.<uid>.*` and purged on sign-out, session expiry, or account
+// switch. Device-level UI preferences (theme, language, layout sizes, etc.) stay
+// unscoped and persist across sign-outs.
+
+export const USER_STORAGE_PREFIX = 'corral.u.'
+export const ALERTS_CACHE_NAME = 'corral-alerts'
+const PREFS_LAST_KEY = 'corral.prefs.last'
+const PREFS_USER_PREFIX = 'corral.prefs.'
+const SPEECH_NOTICE_PREFIX = 'corral.speech.orgNotice.'
+
+export const USER_DATA_LOCAL_KEYS: readonly string[] = [
+  'corral.agentReadTitles.v1',
+  'corral.bgAck',
+  'corral.recentAgents',
+  'corral.agentTabs',
+  'corral.agentsPick',
+  'corral.tabsKept2',
+  'corral.tabOrder2',
+  'corral.newAgentDirs',
+  'corral.newAgentLastSession',
+  'corral.newAgentKindByHost',
+  'corral.composerOpen',
+  'corral.termViews',
+  'corral.convo.sideOpen',
+  'corral.convo.sideFold',
+  'corral.convo.parentFold',
+  'corral.convo.tasksOpen',
+  'corral.convo.idleOpen',
+  'corral.plainHintDismissed',
+  'corral.admin.dismissCorraldNotice',
+  'corral.admin.dismissSecurityNotice',
+]
+
+export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
+  'corral.sessOpen.',
+  'corral.sessHost.',
+  'corral.lastOpen.',
+  'corral.chime.',
+]
+
+export const USER_DATA_SESSION_SCOPED_KEYS: readonly string[] = [
+  'corral.agentFront',
+  'corral.agentViewState',
+]
+
+export const USER_DATA_SESSION_CLEAR_KEYS: readonly string[] = [
+  'corral.drafts',
+  'corral.agentFront',
+  'corral.agentViewState',
+]
+
+export const USER_DATA_SESSION_PREFIXES: readonly string[] = [
+  'corral.draft.',
+]
+
+const userLocalKeySet = new Set<string>(USER_DATA_LOCAL_KEYS)
+const userSessionScopedKeySet = new Set<string>(USER_DATA_SESSION_SCOPED_KEYS)
+
+interface GlobalStorageScope {
+  __corralStorageUid?: number | null
+}
+
+export function storageUser(): number | null {
+  const uid = (globalThis as GlobalStorageScope).__corralStorageUid
+  return typeof uid === 'number' && Number.isFinite(uid) ? uid : null
+}
+
+export function setStorageUser(uid: number | null): void {
+  const normalized = typeof uid === 'number' && Number.isFinite(uid) ? uid : null
+  const prev = storageUser()
+  ;(globalThis as GlobalStorageScope).__corralStorageUid = normalized
+  if (prev !== normalized) keptMem.clear()
+}
+
+export function isUserDataLocalKey(key: string): boolean {
+  if (userLocalKeySet.has(key)) return true
+  for (const prefix of USER_DATA_LOCAL_PREFIXES) {
+    if (key.startsWith(prefix)) return true
+  }
+  return false
+}
+
+export function isUserDataSessionKey(key: string): boolean {
+  return userSessionScopedKeySet.has(key)
+}
+
+export function userStoragePrefix(uid: number): string {
+  return `${USER_STORAGE_PREFIX}${uid}.`
+}
+
+// Builds a per-user storage key when a user is signed in:
+//   userStorageKey('corral.agentReadTitles.v1', 42) -> 'corral.u.42.agentReadTitles.v1'
+// When no user is active (e.g. standalone unit tests without login), returns
+// the base key unchanged.
+export function userStorageKey(base: string, uid: number | null = storageUser()): string {
+  if (uid === null) return base
+  const suffix = base.startsWith('corral.') ? base.slice('corral.'.length) : base
+  return `${USER_STORAGE_PREFIX}${uid}.${suffix}`
+}
+
+function resolveLocalKey(key: string): string {
+  return isUserDataLocalKey(key) ? userStorageKey(key) : key
+}
+
+function resolveSessionKey(key: string): string {
+  return isUserDataSessionKey(key) ? userStorageKey(key) : key
+}
 
 export const local = {
   get(key: string): string | null {
     try {
-      return window.localStorage.getItem(key)
+      return window.localStorage.getItem(resolveLocalKey(key))
     } catch {
       return null
     }
   },
   set(key: string, value: string) {
     try {
-      window.localStorage.setItem(key, value)
+      window.localStorage.setItem(resolveLocalKey(key), value)
     } catch {
       /* unavailable or full */
     }
   },
   remove(key: string) {
     try {
-      window.localStorage.removeItem(key)
+      window.localStorage.removeItem(resolveLocalKey(key))
     } catch {
       /* unavailable */
     }
@@ -29,25 +139,182 @@ export const local = {
 export const session = {
   get(key: string): string | null {
     try {
-      return window.sessionStorage.getItem(key)
+      return window.sessionStorage.getItem(resolveSessionKey(key))
     } catch {
       return null
     }
   },
   set(key: string, value: string) {
     try {
-      window.sessionStorage.setItem(key, value)
+      window.sessionStorage.setItem(resolveSessionKey(key), value)
     } catch {
       /* unavailable or full */
     }
   },
   remove(key: string) {
     try {
-      window.sessionStorage.removeItem(key)
+      window.sessionStorage.removeItem(resolveSessionKey(key))
     } catch {
       /* unavailable */
     }
   },
+}
+
+const clearListeners = new Set<() => void>()
+
+export function onClearUserStorage(fn: () => void): () => void {
+  clearListeners.add(fn)
+  return () => {
+    clearListeners.delete(fn)
+  }
+}
+
+export function readLastStoredUserId(st?: Pick<Storage, 'getItem'> | null): number | null {
+  try {
+    const target = st === undefined ? (typeof window !== 'undefined' ? window.localStorage : null) : st
+    const raw = target?.getItem(PREFS_LAST_KEY)
+    if (!raw) return null
+    const n = Number(raw)
+    return Number.isInteger(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
+function collectStorageKeys(st: Pick<Storage, 'length' | 'key'>): string[] {
+  const keys: string[] = []
+  try {
+    for (let i = 0; i < st.length; i++) {
+      const k = st.key(i)
+      if (typeof k === 'string') keys.push(k)
+    }
+  } catch {
+    /* ignore */
+  }
+  return keys
+}
+
+export interface ClearUserStorageOptions {
+  localStorage?: Pick<Storage, 'getItem' | 'removeItem' | 'length' | 'key'> | null
+  sessionStorage?: Pick<Storage, 'removeItem' | 'length' | 'key'> | null
+  caches?: Pick<CacheStorage, 'delete'> | null
+}
+
+// Removes all browser-stored user data for the given (or active/last) account,
+// plus any legacy unscoped user-data keys, while preserving device-level UI
+// preferences (theme, language, layout sizes, screen reader, etc.).
+export async function clearUserStorage(
+  uid?: number | null,
+  opts?: ClearUserStorageOptions,
+): Promise<void> {
+  const ls = opts && 'localStorage' in opts ? opts.localStorage : (typeof window !== 'undefined' ? safeLocalStorage() : null)
+  const ss = opts && 'sessionStorage' in opts ? opts.sessionStorage : (typeof window !== 'undefined' ? safeSessionStorage() : null)
+  const cacheApi = opts && 'caches' in opts ? opts.caches : (typeof caches !== 'undefined' ? caches : null)
+
+  const uids = new Set<number>()
+  if (typeof uid === 'number' && Number.isFinite(uid)) uids.add(uid)
+  const cur = storageUser()
+  if (cur !== null && (uid === undefined || uid === null || uid === cur)) uids.add(cur)
+  const last = ls ? readLastStoredUserId(ls) : null
+  if (last !== null && (uid === undefined || uid === null || uid === last)) uids.add(last)
+
+  if (ls) {
+    try {
+      for (const id of uids) {
+        ls.removeItem(PREFS_USER_PREFIX + id)
+        ls.removeItem(SPEECH_NOTICE_PREFIX + id)
+      }
+      if (uid === undefined || uid === null || last === null || uids.has(last)) {
+        ls.removeItem(PREFS_LAST_KEY)
+      }
+      for (const k of USER_DATA_LOCAL_KEYS) {
+        ls.removeItem(k)
+      }
+      const allLocalKeys = collectStorageKeys(ls)
+      for (const k of allLocalKeys) {
+        let remove = false
+        for (const id of uids) {
+          if (k.startsWith(userStoragePrefix(id))) {
+            remove = true
+            break
+          }
+        }
+        if (!remove) {
+          for (const prefix of USER_DATA_LOCAL_PREFIXES) {
+            if (k.startsWith(prefix)) {
+              remove = true
+              break
+            }
+          }
+        }
+        if (remove) ls.removeItem(k)
+      }
+    } catch {
+      /* ignore unavailable storage */
+    }
+  }
+
+  if (ss) {
+    try {
+      for (const k of USER_DATA_SESSION_CLEAR_KEYS) {
+        ss.removeItem(k)
+      }
+      const allSessionKeys = collectStorageKeys(ss)
+      for (const k of allSessionKeys) {
+        let remove = false
+        for (const id of uids) {
+          if (k.startsWith(userStoragePrefix(id))) {
+            remove = true
+            break
+          }
+        }
+        if (!remove) {
+          for (const prefix of USER_DATA_SESSION_PREFIXES) {
+            if (k.startsWith(prefix)) {
+              remove = true
+              break
+            }
+          }
+        }
+        if (remove) ss.removeItem(k)
+      }
+    } catch {
+      /* ignore unavailable storage */
+    }
+  }
+
+  keptMem.clear()
+  for (const fn of clearListeners) {
+    try {
+      fn()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (cacheApi && typeof cacheApi.delete === 'function') {
+    try {
+      await cacheApi.delete(ALERTS_CACHE_NAME)
+    } catch {
+      /* ignore unavailable CacheStorage */
+    }
+  }
+}
+
+function safeLocalStorage(): Storage | null {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+function safeSessionStorage(): Storage | null {
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
 }
 
 // A list of names kept on this device (as JSON): none when unset, unreadable,
@@ -90,19 +357,21 @@ function parseKeptRaw(raw: string | null): string[] {
 
 export function keptNames(key: string): string[] {
   syncKeptMemHost()
+  const resolved = resolveLocalKey(key)
   const raw = local.get(key)
-  const mem = keptMem.get(key)
+  const mem = keptMem.get(resolved)
   if (mem && mem.raw === raw) return [...mem.names]
   const parsed = parseKeptRaw(raw)
-  keptMem.set(key, { names: parsed, raw })
+  keptMem.set(resolved, { names: parsed, raw })
   return [...parsed]
 }
 
 export function keepNames(key: string, names: string[]): void {
   syncKeptMemHost()
+  const resolved = resolveLocalKey(key)
   const copy = [...names]
   local.set(key, JSON.stringify(copy))
-  keptMem.set(key, { names: copy, raw: local.get(key) })
+  keptMem.set(resolved, { names: copy, raw: local.get(key) })
 }
 
 const KEPT_NAMES_EVENT = 'corral:kept-names'
@@ -115,7 +384,7 @@ export function toggleKeptName(key: string, name: string): string[] {
   const next = cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name]
   keepNames(key, next)
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(KEPT_NAMES_EVENT, { detail: { key, names: next } }))
+    window.dispatchEvent(new CustomEvent(KEPT_NAMES_EVENT, { detail: { key: resolveLocalKey(key), names: next } }))
   }
   return next
 }
@@ -125,15 +394,17 @@ export function toggleKeptName(key: string, name: string): string[] {
 export function subscribeKeptNames(key: string, onChange: (names: string[]) => void): () => void {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
   const onLocal = (e: Event) => {
+    const resolved = resolveLocalKey(key)
     const detail = (e as CustomEvent<{ key?: string; names?: string[] }>).detail
-    if (detail?.key === key) onChange(detail.names ? [...detail.names] : keptNames(key))
+    if (detail?.key === resolved || detail?.key === key) onChange(detail.names ? [...detail.names] : keptNames(key))
   }
   const onStorage = (e: StorageEvent) => {
-    if (e.key === null || e.key === key) {
+    const resolved = resolveLocalKey(key)
+    if (e.key === null || e.key === resolved) {
       syncKeptMemHost()
       const raw = local.get(key)
       const fresh = parseKeptRaw(raw)
-      keptMem.set(key, { names: fresh, raw })
+      keptMem.set(resolved, { names: fresh, raw })
       onChange([...fresh])
     }
   }

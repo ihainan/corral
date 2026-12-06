@@ -6,6 +6,7 @@
 // within seconds, so reconnecting is the normal path, not an edge case.
 
 import { allowLeave, isActiveTerminalStatus, setLeaveGuardTerminal } from '../leaveGuard'
+import { clearUserStorage, setStorageUser } from '../storage'
 
 export type Status = 'connecting' | 'open' | 'reconnecting' | 'offline' | 'ended' | 'gone' | 'full' | 'revoked'
 
@@ -361,6 +362,8 @@ export class TermConnection {
       if (r.status === 401) {
         this.ended = true
         clearTimeout(this.timer)
+        await clearUserStorage(null)
+        setStorageUser(null)
         allowLeave()
         location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search)
         return

@@ -7,6 +7,7 @@ import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
+import { clearUserStorage, local, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
@@ -31,19 +32,11 @@ const DISMISS_CORRALD_NOTICE_KEY = 'corral.admin.dismissCorraldNotice'
 const DISMISS_SECURITY_NOTICE_KEY = 'corral.admin.dismissSecurityNotice'
 
 function readNoticeDismissed(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === '1'
-  } catch {
-    return false
-  }
+  return local.get(key) === '1'
 }
 
 function writeNoticeDismissed(key: string): void {
-  try {
-    localStorage.setItem(key, '1')
-  } catch {
-    // ignore storage failures
-  }
+  local.set(key, '1')
 }
 
 function initialAdminUsersTab(): AdminUsersTab {
@@ -365,6 +358,8 @@ export function AdminUsersPage() {
               await api('POST', '/api/admin/users/' + u.id + '/logout')
               if (u.id === me?.id) {
                 resetPrefsSession()
+                void clearUserStorage(u.id)
+                setStorageUser(null)
                 setMe(null)
                 navigate('/login', true)
                 return

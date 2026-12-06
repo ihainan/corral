@@ -9,6 +9,7 @@ import { sanitizeLayout, type KeyLayout } from './terminal/layout'
 // server so a phone and a laptop share them.
 
 export type Theme = 'system' | 'light' | 'dark'
+export type RemoteClipboardMode = 'off' | 'ask' | 'allow'
 
 export interface Prefs {
   // Stored per device in localStorage (corral.theme), never synced to the server.
@@ -23,7 +24,7 @@ export interface Prefs {
   keybar: boolean
   optionIsMeta: boolean
   webgl: boolean
-  remoteClipboard: boolean // programs on the host may write this device's clipboard (OSC 52)
+  remoteClipboard: RemoteClipboardMode // programs on the host may write this device's clipboard (OSC 52): off, ask each time, or allow
   tapKeyboard: boolean // on touch screens, a tap on the terminal brings up the keyboard
   composerEnter: 'send' | 'newline' // what Enter does in the composer, on a computer (Shift+Enter, ⌘/Ctrl+Enter the other)
   customKeys: CustomKey[] // the user's own keys on the key bar, from before layouts (see keyLayout)
@@ -87,7 +88,7 @@ function serializeForStorage(s: Prefs): Record<string, unknown> {
   return out
 }
 
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -421,7 +422,8 @@ window.addEventListener('storage', (e) => {
   }
 })
 
-// Forget the signed-in account's pending work (sign-out).
+// Forget the signed-in account's pending work and in-memory preferences (sign-out).
+// Device theme is preserved.
 export function resetPrefsSession() {
   synced = null
   generation++
@@ -432,11 +434,13 @@ export function resetPrefsSession() {
   clearTimeout(retryTimer)
   saveTimer = undefined
   owner = null
+  state = { ...defaults, theme: state.theme }
+  emit(false)
 }
 
 // Values from the server or the local cache are checked, not trusted.
 // theme is intentionally omitted: it lives per device in corral.theme.
-function sanitize(raw: unknown): Partial<Prefs> {
+function sanitize(raw: unknown, opts?: { fromServer?: boolean }): Partial<Prefs> {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out: Partial<Prefs> = {}
   for (const k of ['termTheme', 'termThemeDark', 'termThemeLight'] as const) if (typeof o[k] === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(o[k] as string)) out[k] = o[k] as string
@@ -444,6 +448,15 @@ function sanitize(raw: unknown): Partial<Prefs> {
   if (Number.isInteger(rawFont) && (rawFont as number) >= 9 && (rawFont as number) <= 28) out.fontSize = rawFont as number
   const rawKeybar = o[KEYBAR_PREF_KEY]
   if (typeof rawKeybar === 'boolean') out.keybar = rawKeybar
+  if (o.remoteClipboard === 'off' || o.remoteClipboard === 'ask' || o.remoteClipboard === 'allow') {
+    out.remoteClipboard = o.remoteClipboard
+  } else if (typeof o.remoteClipboard === 'boolean') {
+    // Legacy boolean migration:
+    // - false was always an explicit opt-out (old default was true) -> 'off'.
+    // - true from the server means the user explicitly patched it (server only persists changed fields) -> 'allow'.
+    // - true from local cache is ambiguous (cache serialized all defaults) -> safe default 'ask'.
+    out.remoteClipboard = o.remoteClipboard ? (opts?.fromServer ? 'allow' : 'ask') : 'off'
+  }
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter
   if (o.keysFirst === 'terminal' || o.keysFirst === 'corral') out.keysFirst = o.keysFirst
   if (o.installHints === 'ask' || o.installHints === 'never') out.installHints = o.installHints
@@ -453,7 +466,7 @@ function sanitize(raw: unknown): Partial<Prefs> {
   if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
-  for (const k of ['optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
+  for (const k of ['optionIsMeta', 'webgl', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
   if (Array.isArray(o.customKeys) && o.customKeys.length <= maxCustomKeys) {
     const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() !== '' && [...v].length <= max && !controlChars.test(v)
     const keys = o.customKeys.filter((k): k is CustomKey => !!k && typeof k === 'object' && text(k.label, 12) && text(k.keys, 200))
@@ -496,7 +509,7 @@ export async function syncPrefsFromServer(userId: number, currentLang?: 'zh-CN' 
   lastSync = Date.now()
   try {
     const rawRemote = await api<Record<string, unknown>>('GET', '/api/me/settings')
-    const remote = sanitize(rawRemote)
+    const remote = sanitize(rawRemote, { fromServer: true })
     if (gen !== generation || owner !== userId) return // signed out or switched meanwhile
     // Fields changed on this page after the request went out keep their
     // local value, saved or not: the response may predate them.

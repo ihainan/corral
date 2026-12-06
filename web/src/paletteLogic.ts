@@ -277,10 +277,16 @@ export function agentPaletteStatus(r: {
 const RECENT_KEY = 'corral.recentAgents'
 const RECENT_MAX = 80
 
+function recentAgentsStorageKey(): string {
+  const uid = (globalThis as { __corralStorageUid?: number | null }).__corralStorageUid
+  if (typeof uid !== 'number' || !Number.isFinite(uid)) return RECENT_KEY
+  return `corral.u.${uid}.recentAgents`
+}
+
 export function readRecentAgents(storage?: Pick<Storage, 'getItem'>): Record<string, number> {
   try {
     const st = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
-    const parsed = JSON.parse(st?.getItem(RECENT_KEY) ?? '{}')
+    const parsed = JSON.parse(st?.getItem(recentAgentsStorageKey()) ?? '{}')
     if (!parsed || typeof parsed !== 'object') return {}
     const out: Record<string, number> = {}
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -304,7 +310,7 @@ export function noteRecentAgent(
     const map = readRecentAgents(st)
     map[key] = at
     const entries = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, RECENT_MAX)
-    st.setItem(RECENT_KEY, JSON.stringify(Object.fromEntries(entries)))
+    st.setItem(recentAgentsStorageKey(), JSON.stringify(Object.fromEntries(entries)))
   } catch {
     /* ignore storage quota / private mode */
   }

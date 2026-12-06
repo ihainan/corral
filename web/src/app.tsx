@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
 import { appBadge, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { clearPlainHintMemory } from './terminal/accessHint'
+import { clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
@@ -69,10 +71,17 @@ export function App() {
   const booted = useRef(false)
   const loadedVersion = useRef('') // the gateway's version when this page loaded
   const setMe = useCallback((m: Me | null) => {
-    if ((m?.id ?? null) !== (meRef.current?.id ?? null)) {
+    const prevId = meRef.current?.id ?? null
+    const nextId = m?.id ?? null
+    if (nextId !== prevId) {
       bumpAuthGen(!booted.current)
-      draftsFor(m?.id ?? null) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
-      alertsFor(m?.id ?? null)
+      if (prevId !== null) {
+        void clearUserStorage(prevId)
+        clearPlainHintMemory()
+      }
+      setStorageUser(nextId)
+      draftsFor(nextId) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
+      alertsFor(nextId)
       try {
         if (booted.current) localStorage.setItem(AUTH_EVENT, String(Date.now()))
       } catch {
@@ -107,7 +116,11 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      const prevUid = meRef.current?.id ?? storageUser()
       resetPrefsSession()
+      void clearUserStorage(prevUid)
+      clearPlainHintMemory()
+      setStorageUser(null)
       setMe(null)
       if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search), true)
     })
@@ -118,6 +131,20 @@ export function App() {
       .then((b) => {
         applyDefaultLanguage(b.default_language)
         loadedVersion.current = b.version
+        if (b.user) {
+          const lastUid = readLastStoredUserId()
+          if (lastUid !== null && lastUid !== b.user.id) {
+            void clearUserStorage(lastUid)
+          }
+          setStorageUser(b.user.id)
+        } else {
+          // Signed out, session expired, or account disabled while tab was closed:
+          // purge any lingering user data left in browser storage.
+          resetPrefsSession()
+          void clearUserStorage(null)
+          clearPlainHintMemory()
+          setStorageUser(null)
+        }
         setBoot(b)
         setMe(b.user)
         alertsFor(b.user?.id ?? null) // (also signed out while no page was open)
@@ -364,11 +391,16 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
       return
     }
   }
+  const prevUid = storageUser() ?? readLastStoredUserId()
   resetPrefsSession()
   freezePrefs(false)
+  clearPlainHintMemory()
+  const storageCleared = clearUserStorage(prevUid)
+  setStorageUser(null)
   setMe(null)
   // (A login single sign-on made: signed out at the provider too, where so set; back to /login after.)
   if (next) {
+    await storageCleared
     location.assign(next)
     return
   }

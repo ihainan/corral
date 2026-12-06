@@ -892,6 +892,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
       this.rows = 24
     }
     loadAddon() {}
+    parser = { registerOscHandler: () => ({ dispose() {} }) }
     open() {}
     focus() {}
     blur() {}
