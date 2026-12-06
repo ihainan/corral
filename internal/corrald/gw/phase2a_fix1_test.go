@@ -112,7 +112,7 @@ func TestEnforceAdminDisableHealthFailureNeverUsesCache(t *testing.T) {
 	})
 	defer m.Close()
 
-	key := accountKey{Fingerprint: fp, Username: sshUser}
+	key := connKey{Fingerprint: fp, Username: sshUser}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.hello = &proto.HelloResult{
@@ -264,7 +264,7 @@ func TestSetAdminDisabledAsyncBoundedConcurrency(t *testing.T) {
 		}(serverConn)
 
 		cl := NewClient(clientConn, nil)
-		key := accountKey{Fingerprint: "SHA256:fp-" + string(rune('a'+i)), Username: "dev"}
+		key := connKey{Fingerprint: "SHA256:fp-" + string(rune('a'+i)), Username: "dev"}
 		sc := newSharedConn(key)
 		sc.client = cl
 		sc.hostRefs[hid] = &hostRef{HostID: hid, OwnerID: u.ID, CorralUser: "admin"}

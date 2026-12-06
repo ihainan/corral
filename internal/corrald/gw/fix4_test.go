@@ -108,7 +108,7 @@ func TestRebindCASDoesNotClobberNewBindingBWhenCallbackObservedStaleA(t *testing
 		defer mgr.Close()
 
 		// Prepare a live sharedConn for the NEW identity B (fp-B).
-		keyB := accountKey{Fingerprint: "fp-B", Username: "alice"}
+		keyB := connKey{Fingerprint: "fp-B", Username: "alice"}
 		scB := newSharedConn(keyB)
 		c1, c2 := net.Pipe()
 		defer c1.Close()
@@ -127,7 +127,7 @@ func TestRebindCASDoesNotClobberNewBindingBWhenCallbackObservedStaleA(t *testing
 			case "on_host_connected":
 				mgr.OnHostConnected(ctx, u.ID, h.ID, "alice", "fp-A", "alice", sshClient)
 			case "acquire_matching_ssh":
-				_, _, _ = mgr.acquireMatchingSSH(ctx, accountKey{Fingerprint: "fp-0", Username: "alice"}, []*hostRef{{HostID: h.ID, OwnerID: u.ID, CorralUser: "alice"}})
+				_, _, _ = mgr.acquireMatchingSSH(ctx, connKey{Fingerprint: "fp-0", Username: "alice"}, []*hostRef{{HostID: h.ID, OwnerID: u.ID, CorralUser: "alice"}})
 			}
 		}()
 
@@ -625,7 +625,7 @@ func TestPostHandoffVerifyReconnectHigherReleaseSetsDistAsRollbackTarget(t *test
 			after.UpdatedFromVer, after.UpdatedFromRel, after.UpdatedFromTarget)
 	}
 
-	sc := mgr.getSharedConn(accountKey{Fingerprint: "fp-1", Username: "alice"})
+	sc := mgr.sharedConnForHost(h.ID, "", "")
 	if sc == nil {
 		t.Fatal("expected sharedConn")
 	}

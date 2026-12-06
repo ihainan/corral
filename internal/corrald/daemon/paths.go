@@ -4,7 +4,9 @@
 package daemon
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -20,6 +22,14 @@ import (
 // MaxSocketPath is the maximum Unix domain socket path length allowed before
 // falling back to a private per-user directory under /tmp.
 const MaxSocketPath = 99
+
+// InstanceTokenFileName is the fixed filename under StateDir where corrald
+// atomically writes a fresh per-serve random token (mode 0600).
+const (
+	InstanceTokenFileName     = "instance-token"
+	InstanceTokenBytes        = 32  // 256 bits of cryptographic entropy
+	MaxInstanceTokenFileBytes = 256 // small upper bound when reading over SFTP
+)
 
 var (
 	hex12RE       = regexp.MustCompile(`^[0-9a-f]{12}$`)
@@ -37,10 +47,11 @@ const (
 
 // Layout holds all host-side paths for a given (home, uid, machineID) tuple.
 type Layout struct {
-	Home            string
-	UID             uint32
-	MachineID       string
-	MachineIDSource string
+	Home              string
+	UID               uint32
+	MachineID         string
+	MachineIDSource   string
+	VerifiedMachineID string
 
 	LibDir         string // ~/.local/lib/corral
 	CurrentSymlink string // ~/.local/lib/corral/corrald
@@ -53,8 +64,9 @@ type Layout struct {
 	InstallJSON   string // .../<mid>/install.json
 	LockPath      string // .../<mid>/corrald.lock
 	OpLockPath    string // .../<mid>/op.lock
-	MetaJSON      string // .../<mid>/meta.json
-	ClientsJSON   string // .../<mid>/clients.json
+	MetaJSON          string // .../<mid>/meta.json
+	InstanceTokenPath string // .../<mid>/instance-token
+	ClientsJSON       string // .../<mid>/clients.json
 	LogPath       string // .../<mid>/corrald.log
 	OpsDir        string // .../<mid>/ops
 	TombstonePath string // .../<mid>/removing
@@ -67,19 +79,84 @@ type Layout struct {
 
 // PathOptions configures Layout resolution (primarily for unit tests).
 type PathOptions struct {
-	Home            string
-	UID             *uint32
-	MachineID       string
-	MachineIDSource string
-	TmpBase         string // defaults to "/tmp"
-	MachineIDPaths  []string
-	HostnameFn      func() (string, error)
+	Home              string
+	UID               *uint32
+	MachineID         string
+	MachineIDSource   string
+	VerifiedMachineID string
+	TmpBase           string // defaults to "/tmp"
+	MachineIDPaths    []string
+	HostnameFn        func() (string, error)
+}
+
+// NormalizeInstanceToken validates and normalizes a corrald runtime instance
+// token. It trims whitespace, lowercases hex digits, and requires 32..128 hex
+// characters (128..512 bits). Returns ("", false) when empty or invalid.
+func NormalizeInstanceToken(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) < 32 || len(s) > 128 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+// GenerateInstanceToken generates a fresh cryptographically random 256-bit
+// runtime instance token encoded as 64 lowercase hex characters.
+func GenerateInstanceToken() (string, error) {
+	b := make([]byte, InstanceTokenBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate instance token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// InstanceTokensEqual reports whether a and b are both valid, non-empty
+// runtime instance tokens and equal in constant time.
+func InstanceTokensEqual(a, b string) bool {
+	na, okA := NormalizeInstanceToken(a)
+	nb, okB := NormalizeInstanceToken(b)
+	if !okA || !okB {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(na), []byte(nb)) == 1
+}
+
+// NormalizeVerifiedMachineID validates and normalizes a machine identifier
+// obtained from /etc/machine-id or /var/lib/dbus/machine-id. It trims
+// whitespace, removes hyphens, lowercases hex digits, and requires 12..64 hex
+// characters. Returns ("", false) when the input is empty or invalid.
+func NormalizeVerifiedMachineID(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "-", "")
+	if len(s) < 12 || len(s) > 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return s, true
 }
 
 // ResolveMachineID determines the 12-hex-character machine identifier <mid> and
 // its source according to spec section 3: /etc/machine-id, then
 // /var/lib/dbus/machine-id, then sha256(hostname)[:12].
 func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string, string, error) {
+	id, _, src, err := resolveMachineIDFull(paths, hostnameFn)
+	return id, src, err
+}
+
+// resolveMachineIDFull returns the 12-hex layout MachineID, the full verified
+// machine ID (empty when falling back to hostname), and the source.
+func resolveMachineIDFull(paths []string, hostnameFn func() (string, error)) (string, string, string, error) {
 	if len(paths) == 0 {
 		paths = []string{MachineIDSourceEtc, MachineIDSourceDbus}
 	}
@@ -88,8 +165,8 @@ func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string
 		if err != nil {
 			continue
 		}
-		if id, ok := extractHex12(string(b)); ok {
-			return id, p, nil
+		if full, ok := NormalizeVerifiedMachineID(string(b)); ok {
+			return full[:12], full, p, nil
 		}
 	}
 	if hostnameFn == nil {
@@ -100,23 +177,10 @@ func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string
 		if err == nil {
 			err = errors.New("empty hostname")
 		}
-		return "", "", fmt.Errorf("resolve machine id from hostname: %w", err)
+		return "", "", "", fmt.Errorf("resolve machine id from hostname: %w", err)
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(host)))
-	return hex.EncodeToString(sum[:6]), MachineIDSourceHostname, nil
-}
-
-func extractHex12(raw string) (string, bool) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.ReplaceAll(s, "-", "")
-	if len(s) < 12 {
-		return "", false
-	}
-	cand := s[:12]
-	if !hex12RE.MatchString(cand) {
-		return "", false
-	}
-	return cand, true
+	return hex.EncodeToString(sum[:6]), "", MachineIDSourceHostname, nil
 }
 
 // ResolveLayout computes all corrald paths for the current or configured user.
@@ -141,9 +205,10 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 
 	mid := opts.MachineID
 	midSrc := opts.MachineIDSource
+	verifiedMID := ""
 	if mid == "" {
 		var err error
-		mid, midSrc, err = ResolveMachineID(opts.MachineIDPaths, opts.HostnameFn)
+		mid, verifiedMID, midSrc, err = resolveMachineIDFull(opts.MachineIDPaths, opts.HostnameFn)
 		if err != nil {
 			return nil, err
 		}
@@ -155,6 +220,16 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		if midSrc == "" {
 			midSrc = MachineIDSourceOverride
 		}
+		if midSrc == MachineIDSourceEtc || midSrc == MachineIDSourceDbus {
+			verifiedMID = mid
+		}
+	}
+	if opts.VerifiedMachineID != "" {
+		v, ok := NormalizeVerifiedMachineID(opts.VerifiedMachineID)
+		if !ok {
+			return nil, fmt.Errorf("invalid verified machine id %q", opts.VerifiedMachineID)
+		}
+		verifiedMID = v
 	}
 
 	tmpBase := opts.TmpBase
@@ -179,10 +254,11 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 	}
 
 	return &Layout{
-		Home:             home,
-		UID:              uid,
-		MachineID:        mid,
-		MachineIDSource:  midSrc,
+		Home:              home,
+		UID:               uid,
+		MachineID:         mid,
+		MachineIDSource:   midSrc,
+		VerifiedMachineID: verifiedMID,
 		LibDir:           libDir,
 		CurrentSymlink:   filepath.Join(libDir, "corrald"),
 		ReadmePath:       filepath.Join(libDir, "README.txt"),
@@ -193,8 +269,9 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		InstallJSON:      filepath.Join(stateDir, "install.json"),
 		LockPath:         filepath.Join(stateDir, "corrald.lock"),
 		OpLockPath:       filepath.Join(stateDir, "op.lock"),
-		MetaJSON:         filepath.Join(stateDir, "meta.json"),
-		ClientsJSON:      filepath.Join(stateDir, "clients.json"),
+		MetaJSON:          filepath.Join(stateDir, "meta.json"),
+		InstanceTokenPath: filepath.Join(stateDir, InstanceTokenFileName),
+		ClientsJSON:       filepath.Join(stateDir, "clients.json"),
 		LogPath:          filepath.Join(stateDir, "corrald.log"),
 		OpsDir:           filepath.Join(stateDir, "ops"),
 		TombstonePath:    filepath.Join(stateDir, "removing"),

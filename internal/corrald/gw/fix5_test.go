@@ -654,7 +654,7 @@ func TestDynamicCrashRollbackSelectsHighestNonFailedBelowActualRelease(t *testin
 		})
 		defer mgr.Close()
 
-		key := accountKey{Fingerprint: "fp-4", Username: sshUser}
+		key := connKey{Fingerprint: "fp-4", Username: sshUser}
 		sc := newSharedConn(key)
 		sc.libDir = hLibDir
 		sc.stateDir = stateDir

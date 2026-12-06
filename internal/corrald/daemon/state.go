@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"time"
@@ -110,6 +111,30 @@ func WriteMetaRecord(path string, rec *MetaRecord) error {
 	}
 	b = append(b, '\n')
 	return WriteFileAtomic(path, b, 0o600)
+}
+
+// WriteInstanceToken atomically writes a validated runtime instance token to
+// path with mode 0600 (temp file + fsync + chmod + rename), always overwriting
+// any previous value.
+func WriteInstanceToken(path, token string) error {
+	norm, ok := NormalizeInstanceToken(token)
+	if !ok {
+		return fmt.Errorf("invalid instance token")
+	}
+	return WriteFileAtomic(path, []byte(norm+"\n"), 0o600)
+}
+
+// ReadInstanceToken loads and validates the runtime instance token from path.
+func ReadInstanceToken(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	norm, ok := NormalizeInstanceToken(string(b))
+	if !ok {
+		return "", errors.New("invalid instance token file")
+	}
+	return norm, nil
 }
 
 // WriteOpRecord atomically writes ops/<op>.json (mode 0600).

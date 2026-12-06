@@ -49,7 +49,7 @@ func TestStartUpdateRefusesFailedRelease(t *testing.T) {
 			})
 			t.Cleanup(mgr.Close)
 			if tc.connFailed != nil {
-				key := accountKey{Fingerprint: "fp-1", Username: "alice"}
+				key := connKey{Fingerprint: "fp-1", Username: "alice"}
 				sc := newSharedConn(key)
 				sc.failedReleases = tc.connFailed
 				sc.hello = &proto.HelloResult{Version: "0.3.1", Release: 1000, Manifest: m}

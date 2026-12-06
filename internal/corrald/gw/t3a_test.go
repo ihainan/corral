@@ -280,7 +280,7 @@ func TestReportCapFailureConsecutiveDegradation(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	key := accountKey{Fingerprint: "fp-1", Username: "alice"}
+	key := connKey{Fingerprint: "fp-1", Username: "alice"}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.health = &proto.HealthResult{Caps: map[string]string{"locate": "ok", "tails": "ok"}}

@@ -162,34 +162,39 @@ func (m *Manager) IsAgentStatusEligible(userID, hostID int64) bool {
 }
 
 // HasEligibleAgentStatusForAccount reports whether userID currently has any
-// live, eligible corrald host attachment on the shared connection for
+// live, eligible corrald host attachment on any connection for
 // (fingerprint, sshUser).
 func (m *Manager) HasEligibleAgentStatusForAccount(userID int64, fingerprint, sshUser string) bool {
 	if m == nil || m.AdminDisabled() || !m.Available() || userID <= 0 || fingerprint == "" || sshUser == "" {
 		return false
 	}
 	m.mu.Lock()
-	sc := m.conns[accountKey{Fingerprint: fingerprint, Username: sshUser}]
+	var conns []*sharedConn
+	for k, sc := range m.conns {
+		if k.Fingerprint == fingerprint && k.Username == sshUser && sc != nil {
+			conns = append(conns, sc)
+		}
+	}
 	m.mu.Unlock()
-	if sc == nil {
-		return false
-	}
-	sc.mu.Lock()
-	active := sc.client
-	if sc.pendingClient != nil {
-		active = sc.pendingClient
-	}
-	if active == nil || active.Closed() {
-		sc.mu.Unlock()
+	if len(conns) == 0 {
 		return false
 	}
 	var hostIDs []int64
-	for _, r := range sc.hostRefs {
-		if r.OwnerID == userID {
-			hostIDs = append(hostIDs, r.HostID)
+	for _, sc := range conns {
+		sc.mu.Lock()
+		active := sc.client
+		if sc.pendingClient != nil {
+			active = sc.pendingClient
 		}
+		if active != nil && !active.Closed() {
+			for _, r := range sc.hostRefs {
+				if r.OwnerID == userID {
+					hostIDs = append(hostIDs, r.HostID)
+				}
+			}
+		}
+		sc.mu.Unlock()
 	}
-	sc.mu.Unlock()
 	for _, hid := range hostIDs {
 		if m.IsAgentStatusEligible(userID, hid) {
 			return true

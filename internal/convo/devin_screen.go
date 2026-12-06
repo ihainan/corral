@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // DevinScreenState classifies what a Devin CLI terminal screen currently shows.
@@ -597,13 +598,7 @@ func countDevinFilledSquares(rawLine string) int {
 			line = line[loc[1]:]
 			continue
 		}
-		var r rune
-		var size int
-		for _, ch := range line {
-			r = ch
-			size = len(string(ch))
-			break
-		}
+		r, size := utf8.DecodeRuneInString(line)
 		line = line[size:]
 		if r == '◼' && !dim {
 			filled++
@@ -980,13 +975,7 @@ func devinLineAllGrey(line string, firstLine bool) bool {
 			line = line[loc[1]:]
 			continue
 		}
-		var r rune
-		var size int
-		for _, ch := range line {
-			r = ch
-			size = len(string(ch))
-			break
-		}
+		r, size := utf8.DecodeRuneInString(line)
 		line = line[size:]
 		if !pastPrompt {
 			if unicode.IsSpace(r) {

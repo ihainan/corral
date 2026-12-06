@@ -493,19 +493,12 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		return nil, cfg, false
 	}
 
-	// The trust decision runs inside the handshake, before credentials are sent,
-	// against the key on record at that moment.
-	accepted := false
+	// Verify the host key during the handshake before credentials are sent,
+	// without writing to the database yet; the key is persisted only after SSH
+	// authentication succeeds so failed logins cannot pin keys or probe
+	// shared_account status.
 	t.Verify = func(seen *sshx.Pinned) error {
-		ok, wasReplaced, err := s.trustHostKey(ctx, h, seen, b.AcceptFingerprint)
-		if err != nil {
-			return err
-		}
-		accepted = wasReplaced
-		if !ok {
-			return errHostKeyRejected
-		}
-		return nil
+		return s.verifyHostKey(ctx, h, seen, b.AcceptFingerprint)
 	}
 	dialed, err := sshx.Dial(ctx, s.guard, t)
 	if err != nil {
@@ -541,6 +534,28 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		return nil, cfg, false
 	}
+	ok, accepted, err := s.trustHostKey(ctx, h, dialed.SeenKey, b.AcceptFingerprint)
+	if err != nil || !ok {
+		dialed.Client.Close()
+		var hk *sshx.HostKeyChangedError
+		switch {
+		case errors.As(err, &hk):
+			s.audit(r, "hostkey.mismatch", hostTarget(h), map[string]any{"expected": hk.Expected, "got": hk.Got})
+			extra := map[string]any{"expected": hk.Expected, "got": hk.Got}
+			if s.hasActiveCorraldAuth(ctx, u.ID, h.ID) {
+				extra["corrald_enabled"] = true
+			}
+			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
+		case ctx.Err() != nil:
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+		default:
+			if err == nil {
+				err = errHostKeyRejected
+			}
+			s.internalError(w, r, err)
+		}
+		return nil, cfg, false
+	}
 	if accepted {
 		s.audit(r, "hostkey.accept", hostTarget(h), map[string]any{"fingerprint": dialed.SeenKey.Fingerprint})
 		// Carry over corrald authorization on confirmed key rotation unless the user opted out.
@@ -572,11 +587,33 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 
 var errHostKeyRejected = errors.New("host key rejected")
 
-// trustHostKey decides, during the handshake, whether the presented key is
-// trusted. With no key on record it is pinned (trust on first use). A different
-// key is accepted only when it is exactly the fingerprint the user confirmed,
-// and then replaces the record atomically. Concurrent requests resolve through
-// the conditional writes: whatever ends up stored must equal what we saw.
+// verifyHostKey checks, during the handshake before credentials are sent,
+// whether the presented key matches the pinned record (or the user's explicit
+// accept fingerprint). It never writes to the database; trustHostKey persists
+// the key only after SSH authentication succeeds.
+func (s *Server) verifyHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) error {
+	cur, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	}
+	if bytes.Equal(cur.KeyData, seen.KeyData) {
+		return nil
+	}
+	if accept != "" && accept == seen.Fingerprint {
+		return nil
+	}
+	return &sshx.HostKeyChangedError{Expected: cur.Fingerprint, Got: seen.Fingerprint}
+}
+
+// trustHostKey commits the verified host key after SSH authentication succeeds.
+// With no key on record it is pinned (trust on first successful login). A
+// different key is accepted only when it matches the fingerprint the user
+// confirmed, and then replaces the record atomically. Concurrent requests
+// resolve through the conditional writes: whatever ends up stored must equal
+// what we saw.
 func (s *Server) trustHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) (ok, replaced bool, err error) {
 	want := toHostKey(seen)
 	for attempt := 0; attempt < 3; attempt++ {

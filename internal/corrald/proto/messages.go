@@ -231,8 +231,10 @@ type HelloResult struct {
 	StartTime string       `json:"start_time"`
 	Manifest  Manifest     `json:"manifest"`
 	Clients   []ClientInfo `json:"clients"`
-	State     string       `json:"state"`
-	Features  []string     `json:"features,omitempty"`
+	State         string       `json:"state"`
+	Features      []string     `json:"features,omitempty"`
+	MachineID     string       `json:"machine_id,omitempty"`
+	InstanceToken string       `json:"instance_token,omitempty"`
 }
 
 // HasFeature reports whether the daemon advertised feature in HelloResult.

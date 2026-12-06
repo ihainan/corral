@@ -156,8 +156,9 @@ type Server struct {
 	build       proto.BuildInfo
 	expectedUID uint32
 	log         *slog.Logger
-	startedAt   time.Time
-	procStart   string
+	startedAt     time.Time
+	procStart     string
+	instanceToken string
 
 	bus     *EventBus
 	ops     *OpTable
@@ -431,6 +432,18 @@ func (s *Server) Serve(parentCtx context.Context) error {
 			return fmt.Errorf("write meta.json: %w", err)
 		}
 	}
+	// Generate a fresh runtime instance token on every serve startup and write
+	// it atomically (0600) before accepting connections or signaling READY.
+	instanceToken, err := GenerateInstanceToken()
+	if err != nil {
+		s.closeListenerForExit()
+		return err
+	}
+	if err := WriteInstanceToken(s.layout.InstanceTokenPath, instanceToken); err != nil {
+		s.closeListenerForExit()
+		return fmt.Errorf("write instance-token: %w", err)
+	}
+	s.instanceToken = instanceToken
 
 	s.log.Info("corrald serving",
 		"pid", meta.PID,
@@ -472,6 +485,7 @@ func (s *Server) Serve(parentCtx context.Context) error {
 			_ = os.Remove(s.layout.SocketDir)
 		}
 		_ = os.Remove(s.layout.MetaJSON)
+		_ = os.Remove(s.layout.InstanceTokenPath)
 		s.log.Info("corrald stopped", "pid", os.Getpid())
 	} else {
 		// Round-4 #4: Never cancel the post-READY hard-exit timer; it stays
@@ -1145,8 +1159,10 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 		StartTime: s.procStart,
 		Manifest:  proto.DefaultManifest(),
 		Clients:   clients,
-		State:     s.currentState(),
-		Features:  proto.DefaultFeatures(),
+		State:         s.currentState(),
+		Features:      proto.DefaultFeatures(),
+		MachineID:     s.layout.VerifiedMachineID,
+		InstanceToken: s.instanceToken,
 	}, nil
 }
 

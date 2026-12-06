@@ -379,7 +379,7 @@ func TestManagerCallMutatingRejectsRetryAfterEpochChange(t *testing.T) {
 		t.Fatalf("hello1: %v", err)
 	}
 
-	key := accountKey{Fingerprint: "fp-ep", Username: "alice"}
+	key := connKey{Fingerprint: "fp-ep", Username: "alice"}
 	sc := newSharedConn(key)
 	sc.client = c1
 	sc.hello = hello1
