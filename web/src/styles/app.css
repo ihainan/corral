@@ -1169,7 +1169,7 @@ details.adv > .form { margin-top: 16px; }
 .pick-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .pick-group-count { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
 .pick-search {
-  display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 11px;
+  display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 12px;
   border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg-1); color: var(--fg-3);
 }
 .pick-search:focus-within { border-color: var(--accent); color: var(--fg-2); }
