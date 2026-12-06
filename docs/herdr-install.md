@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/herdr-install.md)
+
 # One-click `herdr` installation
 
 Corral supports optional one-click installation of [herdr](https://github.com/herdrdev/herdr) (Apache-2.0) on target hosts directly from the Corral gateway over SSH/SFTP. Target hosts do **not** need internet access or `root` privileges.

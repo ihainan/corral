@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/development.md)
+
 # Development
 
 This document covers setting up a local development environment, building binaries and container images, and running Corral's test and validation suites.
@@ -75,7 +77,20 @@ make codex-check  # automated Codex regression checks
 make codex-bench  # synthetic Codex log-parsing benchmarks
 ```
 
-The [Codex chat validation plan](codex-chat-validation.md) describes the isolated real-CLI contract tests (`make codex-contract`), browser component regressions (`make codex-browser`), and performance measurements, and distinguishes them from physical-device and real-provider testing.
+The [Codex chat validation plan](internal/codex-chat-validation.md) describes the isolated real-CLI contract tests (`make codex-contract`), browser component regressions (`make codex-browser`), and performance measurements, and distinguishes them from physical-device and real-provider testing.
+
+## Documentation and translations
+
+User-facing documentation is maintained in English (`README.md` and `docs/*.md`, excluding `docs/internal/`) with Simplified Chinese translations (`README.zh-CN.md` and `docs/zh-CN/<name>.md`). Each Chinese document begins with an `i18n-source` comment recording the first 12 hex characters of the SHA-256 digest of its English source file.
+
+Whenever you edit an English document:
+
+1. Update the matching Simplified Chinese document to keep both versions in sync.
+2. Refresh the source fingerprint in the Chinese document:
+   ```sh
+   python3 scripts/check-docs-i18n.py --update-hash <zh-CN-file>
+   ```
+3. Run `python3 scripts/check-docs-i18n.py` (also enforced in CI) to verify bilingual file parity, fingerprint freshness, language switchers, relative links, and `CORRAL_*` environment variable coverage in `docs/configuration.md`.
 
 ## Third-party notices
 

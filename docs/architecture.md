@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/architecture.md)
+
 # Architecture
 
 This document describes Corral's runtime components, data flows, trust boundaries, and repository structure for operators and contributors.
