@@ -1088,6 +1088,7 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		if failAttachResolve.Load() &&
 			strings.Contains(cmd, "#{session_id}") &&
+			!isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
 			!strings.Contains(cmd, "/proc/") &&
 			!strings.Contains(cmd, "#{pane_id}") &&
 			!strings.Contains(cmd, "rename-session") {
@@ -1430,6 +1431,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		if failAttachResolve.Load() &&
 			strings.Contains(cmd, "#{session_id}") &&
+			!isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
 			!strings.Contains(cmd, "/proc/") &&
 			!strings.Contains(cmd, "#{pane_id}") &&
 			!strings.Contains(cmd, "rename-session") {

@@ -548,8 +548,7 @@ func TestHerdrInstallSanitizesRemoteOutputInAuditAndStatus(t *testing.T) {
 		if !strings.Contains(cmd, "uname -s") {
 			return nil
 		}
-		parts := strings.Split(cmd, " ")
-		nonce := strings.Trim(parts[len(parts)-1], "'")
+		nonce := hostCapsNonce(cmd)
 		return func(ch ssh.Channel) {
 			fmt.Fprintf(ch, "%s os=%s\n%s machine=%s\n%s home=%s\n%s uid=1000\n%s home_writable=1\n%s bin_state=missing\n",
 				nonce, hostileOS, nonce, hostileMach, nonce, home, nonce, nonce, nonce)

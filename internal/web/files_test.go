@@ -336,8 +336,8 @@ func TestFilesCwdAsksTmuxForTheActivePane(t *testing.T) {
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
 	// A stand-in tmux that answers only for the exact session target.
-	os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$5\" = \"=work:\" ] && [ \"$1\" = -u ] && echo '/srv/my project'\n"), 0o755)
-	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.Contains(cmd, "display-message") }))
+	os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$2\" = list-sessions ] && { printf '$0\\037work\\n'; exit 0; }\n[ \"$5\" = '$0:' ] && [ \"$1\" = -u ] && echo '/srv/my project'\n"), 0o755)
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return !isTmuxSessionStart(cmd) && strings.Contains(cmd, "display-message") }))
 	r := admin.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
 		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux", "tmux_session": "work"})
 	mustStatus(t, r, 201, "create host")
@@ -515,10 +515,10 @@ func TestUploadPrefixForGemini(t *testing.T) {
 		srv := h.sshServer(home)
 		bin := filepath.Join(home, ".local", "bin")
 		os.MkdirAll(bin, 0o755)
-		os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$5\" = \"=work:\" ] && [ \"$1\" = -u ] && [ \"$6\" = '#{pane_pid} #{pane_title}' ] && printf '%s\\n' '4141 "+tc.title+"'\n"), 0o755)
+		os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$2\" = list-sessions ] && { printf '$0\\037work\\n'; exit 0; }\n[ \"$5\" = '$0:' ] && [ \"$1\" = -u ] && [ \"$6\" = '#{pane_pid} #{pane_title}' ] && printf '%s\\n' '4141 "+tc.title+"'\n"), 0o755)
 		// The shell is 4141; the program in front of it is 4242.
 		os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\ncase \"$*\" in '-o tpgid= -p 4141') echo '  4242';; '-ww -o args= -p 4242') echo '"+tc.args+"';; *) exit 1;; esac\n"), 0o755)
-		srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.Contains(cmd, "display-message") }))
+		srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return !isTmuxSessionStart(cmd) && strings.Contains(cmd, "display-message") }))
 		r := admin.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
 			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux", "tmux_session": "work"})
 		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": r.json()["id"]})
@@ -599,16 +599,17 @@ func TestFilesCwdOfAPane(t *testing.T) {
 	os.MkdirAll(bin, 0o755)
 	// (%3 of work, in a window linked into "other" too, its own session that; %9 of other only.)
 	os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
-[ "$2" = list-panes ] && { [ "$5" = "=work" ] && printf '%%1\n%%3\n'; [ "$5" = "=other" ] && printf '%%3\n%%9\n'; exit 0; }
+[ "$2" = list-sessions ] && { printf '$0\037work\n$1\037other\n'; exit 0; }
+[ "$2" = list-panes ] && { [ "$5" = '$0' ] && printf '%%1\n%%3\n'; [ "$5" = '$1' ] && printf '%%3\n%%9\n'; exit 0; }
 case "$5|$6" in
-  "=work:|#{pane_current_path}") echo /srv/active ;;
+  '$0:|#{pane_current_path}') echo /srv/active ;;
   "%3|#{session_name}") echo other ;;
   "%3|#{pane_current_path}") echo /srv/pane3 ;;
   "%9|#{session_name}") echo other ;;
   "%9|#{pane_current_path}") echo /srv/elsewhere ;;
 esac
 `), 0o755)
-	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.Contains(cmd, "display-message") }))
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return !isTmuxSessionStart(cmd) && strings.Contains(cmd, "display-message") }))
 	r := admin.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
 		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux", "tmux_session": "work"})
 	mustStatus(t, r, 201, "create host")
@@ -1598,4 +1599,12 @@ func TestConvoModelLineBusyReturns429AndReleasesLocks(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"ssh_channels_busy"`) || reason != "ssh_channels_busy" {
 		t.Fatalf("convoModelLine ErrBusy: status=%d reason=%q body=%s, want 429 ssh_channels_busy", rec.Code, reason, rec.Body.String())
 	}
+}
+
+// isTmuxSessionStart: the script a tmux session's terminal starts with (it
+// checks the session by #{session_name} with display-message too). Tests
+// whose stand-in host runs only the reads they fake leave it to the
+// harness's terminal, as for any session start.
+func isTmuxSessionStart(cmd string) bool {
+	return strings.Contains(cmd, "corral-mux") || strings.Contains(cmd, "new-session")
 }

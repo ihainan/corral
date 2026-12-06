@@ -985,7 +985,9 @@ func TestClaudeConfigDirsPhysicalDedupAndFork(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		mk("tmux", `case $1 in
+		mk("tmux", `[ "$1" = -u ] && shift
+case $1 in -S|-L) shift 2 ;; esac
+case $1 in
 new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; /bin/sh -c "$prev"; echo '%9 999' ;;
 list-panes) echo 0 ;;
 esac`)
@@ -1145,7 +1147,9 @@ esac`)
 				t.Fatal(err)
 			}
 		}
-		mk("tmux", `case $1 in
+		mk("tmux", `[ "$1" = -u ] && shift
+case $1 in -S|-L) shift 2 ;; esac
+case $1 in
 new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; /bin/sh -c "$prev"; echo '%9 999' ;;
 list-panes) echo 0 ;;
 esac`)

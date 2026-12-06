@@ -609,8 +609,7 @@ func TestHostTestProbesCachesCapabilitiesAndInstallHints(t *testing.T) {
 			return nil
 		}
 		// Extract the nonce argument (last single-quoted arg in `sh -c '...' corral '<nonce>'`).
-		parts := strings.Split(cmd, " ")
-		nonce := strings.Trim(parts[len(parts)-1], "'")
+		nonce := hostCapsNonce(cmd)
 		return func(ch ssh.Channel) {
 			fmt.Fprintf(ch, "%s os=Linux\n%s machine=x86_64\n%s tmux=installed\n%s tmux_ver=tmux 3.4\n%s herdr=missing\n",
 				nonce, nonce, nonce, nonce, nonce)
@@ -850,4 +849,16 @@ func TestCapabilityCacheWriteChecksHostIdentity(t *testing.T) {
 			t.Fatalf("mismatch %d overwrote cached capabilities: %+v %v", i, got.Capabilities, err)
 		}
 	}
+}
+
+// hostCapsNonce: the gateway's nonce in a host-capability probe command
+// (`sh -c '<script>' corral '<nonce>' '<tmux socket>'`), the first argument
+// after the script's name.
+func hostCapsNonce(cmd string) string {
+	_, rest, ok := strings.Cut(cmd, " corral ")
+	if !ok {
+		return ""
+	}
+	arg, _, _ := strings.Cut(rest, " ")
+	return strings.Trim(arg, "'")
 }
