@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { AlertTriangle, ChevronLeft, RefreshCw, Server } from 'lucide-react'
 import { api, ApiError, errorText, type Host } from '../api'
 import { useConnect } from '../connect'
@@ -26,6 +26,7 @@ import {
   subscriptionCreditsState,
   subscriptionHostsSummary,
   subscriptionPrimaryHost,
+  subscriptionRefreshButtonState,
   subscriptionRefreshErrorKey,
   subscriptionRefreshResultToastKey,
   subscriptionSourceCopy,
@@ -146,10 +147,11 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
   )
 }
 
-function SubscriptionCard({
+export function SubscriptionCard({
   item,
   nowSec,
   refreshing,
+  otherRefreshing = false,
   openingHost,
   onRefresh,
   onOpenHost,
@@ -157,11 +159,13 @@ function SubscriptionCard({
   item: SubscriptionItem
   nowSec: number
   refreshing: boolean
+  otherRefreshing?: boolean
   openingHost: boolean
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
 }) {
   const lang = getLang()
+  const refreshHintId = useId()
   const unfetched = isSubscriptionUnfetched(item)
   const stale = !unfetched && isSubscriptionStale(item.updated_at, nowSec)
   const plan = quotaPlanLabel(item.plan || item.quota.plan)
@@ -170,7 +174,17 @@ function SubscriptionCard({
   const source = subscriptionSourceCopy(item.provider, hosts)
   const cooldownLeft = refreshCooldownRemaining(item.next_refresh_at, nowSec)
   const isUpdating = !!item.refreshing
-  const showCooldown = !isUpdating && cooldownLeft > 0
+  const refreshBtn = subscriptionRefreshButtonState({
+    provider: item.provider,
+    refreshing,
+    otherRefreshing,
+    isUpdating,
+    cooldownLeft,
+  })
+  const refreshTitle =
+    refreshBtn.tipKey === 'subs.cooldownWait'
+      ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
+      : t(refreshBtn.tipKey)
   const isOffline = item.refresh_reason === 'host_offline'
   const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
@@ -210,29 +224,26 @@ function SubscriptionCard({
             <button
               type="button"
               className="btn btn-sm subs-refresh-btn"
-              disabled={refreshing || isUpdating || cooldownLeft > 0}
-              title={
-                isUpdating
-                  ? t('subs.updating')
-                  : showCooldown
-                    ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
-                    : item.provider === 'agy'
-                      ? t('subs.refreshTipAgy')
-                      : item.provider === 'devin'
-                        ? t('subs.refreshTipDevin')
-                        : t('subs.refreshTip')
-              }
+              disabled={refreshBtn.disabled}
+              aria-busy={refreshing || undefined}
+              aria-describedby={refreshBtn.blockedByOther ? refreshHintId : undefined}
+              title={refreshTitle}
               onClick={() => onRefresh(item)}
             >
               <RefreshCw size={13} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
               <span>
-                {refreshing
+                {refreshBtn.labelKind === 'refreshing'
                   ? t('subs.refreshing')
-                  : showCooldown
+                  : refreshBtn.labelKind === 'cooldown'
                     ? formatRefreshWaitButton(cooldownLeft, lang)
                     : t('subs.refresh')}
               </span>
             </button>
+            {refreshBtn.blockedByOther && (
+              <span id={refreshHintId} className="sr-only">
+                {t('subs.refreshBusyOther')}
+              </span>
+            )}
           </div>
         )}
       </header>
@@ -467,13 +478,15 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
       ) : (
         <div className="subs-list">
           {sorted.map((item) => {
+            const itemKey = `${item.provider}\0${item.account_key}`
             const targetHostId = subscriptionPrimaryHost(item)?.hostId ?? 0
             return (
               <SubscriptionCard
-                key={`${item.provider}\0${item.account_key}`}
+                key={itemKey}
                 item={item}
                 nowSec={nowSec}
-                refreshing={refreshingKey === `${item.provider}\0${item.account_key}`}
+                refreshing={refreshingKey === itemKey}
+                otherRefreshing={refreshingKey !== '' && refreshingKey !== itemKey}
                 openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
                 onRefresh={onRefresh}
                 onOpenHost={onOpenHost}

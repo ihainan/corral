@@ -95,6 +95,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Fixed subagent lineage attribution, ended-child folding, parent task badge counts, and stale `herdr` status indicators when a `herdr` connection is lost.
 - Fixed conversation rewind boundary checks, composer message-length enforcement, and race conditions during concurrent session reads or renames.
 - Fixed Antigravity, Devin, and OpenCode host quota and session-list queries for missing `python3`, cache path edge cases, and per-host cooldown accounting.
+- Fixed the **Subscriptions** page silently ignoring clicks on other cards' **Refresh** buttons while one account is refreshing: sibling cards now disable their Refresh buttons with a localized tooltip and screen-reader description until the active refresh completes or fails, without altering per-card cooldown or background-updating states.
 
 #### Terminal and input
 - Fixed iOS input methods (such as WeType) auto-capitalizing subsequent characters, and fixed `Ctrl+Tab` and PWA tab shortcuts skipping multiple tabs on key repeat.
