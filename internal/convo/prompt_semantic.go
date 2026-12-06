@@ -1,0 +1,1081 @@
+package convo
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// PromptSemanticVersion identifies the semantic prompt parser and canonical
+// hash schema version stored in refusal records and negotiated in sem: gates.
+const PromptSemanticVersion = 1
+
+// PromptKind classifies a parsed Claude Code interactive prompt.
+type PromptKind string
+
+const (
+	PromptKindClaudeAsk        PromptKind = "claude_ask"
+	PromptKindClaudeReview     PromptKind = "claude_review"
+	PromptKindClaudePermission PromptKind = "claude_permission"
+)
+
+// PromptDiffKind distinguishes whether two parsed prompts are identical,
+// differ only in interactive state (cursor, checkboxes, tab answered marks),
+// or represent different prompt content/questions.
+type PromptDiffKind string
+
+const (
+	PromptDiffSame           PromptDiffKind = "same"
+	PromptDiffStateChanged   PromptDiffKind = "state_changed"
+	PromptDiffContentChanged PromptDiffKind = "content_changed"
+)
+
+// PromptTab represents one question tab in a multi-question AskUserQuestion bar.
+type PromptTab struct {
+	Label    string `json:"label"`
+	Answered bool   `json:"answered,omitempty"`
+}
+
+// PromptOption represents a single selectable option in a parsed prompt.
+type PromptOption struct {
+	Number      int    `json:"number,omitempty"` // 1..N; 0 for Submit row
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Checkbox    bool   `json:"checkbox,omitempty"`
+	Checked     bool   `json:"checked,omitempty"`
+	Selected    bool   `json:"selected,omitempty"`
+	IsSubmit    bool   `json:"is_submit,omitempty"`
+	Target      string `json:"target"` // canonical menu target matching ResolveMenuEnterTarget
+}
+
+// PromptSemantic is the structured semantic representation of an active Claude
+// Code prompt (AskUserQuestion, Review your answers, or tool permission menu).
+//
+// ContentHash captures the prompt's stable decision-relevant content (kind,
+// tab labels, tool name, command/path subject, question/review summary, option
+// order/labels/descriptions/scopes). StateHash captures interactive state
+// (tab answered flags, cursor index, checked option set). FullHash combines
+// both. Screen chrome outside the prompt's own bounds (status bars, timers,
+// background task lines, tips, Heads up notices, unknown footer lines) is
+// excluded completely.
+type PromptSemantic struct {
+	Version       int            `json:"version"`
+	Kind          PromptKind     `json:"kind"`
+	Tabs          []PromptTab    `json:"tabs,omitempty"`
+	HasSubmitTab  bool           `json:"has_submit_tab,omitempty"`
+	ToolName      string         `json:"tool_name,omitempty"`
+	Subject       string         `json:"subject,omitempty"`
+	Question      string         `json:"question,omitempty"`
+	ReviewSummary []string       `json:"review_summary,omitempty"`
+	HasCountdown  bool           `json:"has_countdown,omitempty"`
+	Options       []PromptOption `json:"options"`
+
+	SelectedIndex int   `json:"selected_index"`
+	CheckedSet    []int `json:"checked_set,omitempty"`
+
+	ContentHash string `json:"content_hash"`
+	StateHash   string `json:"state_hash"`
+	FullHash    string `json:"full_hash"`
+
+	// RegionText holds ONLY the prompt's own lines (never the full screen),
+	// excluded from JSON marshaling of PromptStruct and returned separately as
+	// refusal evidence.
+	RegionText  string `json:"-"`
+	RegionStart int    `json:"-"`
+	RegionEnd   int    `json:"-"`
+}
+
+var (
+	semSolidRuleRe    = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
+	semDashRuleRe     = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
+	semAnyRuleRe      = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
+	semBoxTopRe       = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
+	semBoxBotRe       = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
+	semInputCursorRe  = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
+	semReviewHdRe     = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
+	semMultiTabRe     = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	semArrowTabRe     = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
+	semLoneTabRe      = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
+	semTabIconTokenRe = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
+	semOptLineRe      = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	semSubmitLineRe   = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
+	semChatLineRe     = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
+	semOwnTypeRe      = regexp.MustCompile(`(?i)^Type something\.?$`)
+	semPermToolHeadRe = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|WebFetch|WebSearch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semPermOptYesRe   = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
+	semPermOptNoRe    = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
+	semTipLineRe      = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
+	semBoxSideRe      = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
+	semScopeClauseRe  = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
+	semHintLineRe     = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
+)
+
+// ParseClaudePromptSemantic parses an active Claude Code prompt
+// (AskUserQuestion, Review your answers, or tool permission approval menu)
+// from a plain or ANSI terminal screen snapshot.
+//
+// Prompt bounds are anchored on the active numbered option menu and its top
+// border/header rather than footer recognition, so arbitrary status bars,
+// timers, background task lines, tips, Heads up cards, or unknown lines below
+// the prompt never affect recognition or fingerprints.
+func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
+	plain := cleanMenuScreen(rawScreen)
+	if strings.TrimSpace(plain) == "" {
+		return nil, false
+	}
+	rawLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	// Strip trailing blank lines.
+	for len(rawLines) > 0 && strings.TrimSpace(rawLines[len(rawLines)-1]) == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+	if len(rawLines) < 2 {
+		return nil, false
+	}
+
+	// If an active Claude Code main input box (solid rule + ❯ + solid rule)
+	// is present, any prompt must appear strictly below it; never match stale
+	// scrollback above an active working/idle input box.
+	searchFloor := 0
+	if boxTop, boxBot, hasBox := findClaudeInputBox(rawLines); hasBox {
+		_ = boxTop
+		searchFloor = boxBot + 1
+		if searchFloor >= len(rawLines) {
+			return nil, false
+		}
+	}
+
+	// Strip side-by-side preview box if present (reuses menu_enter.go).
+	workLines, previewOnly, beside := StripMenuBesidePreview(rawLines)
+
+	// Locate the bottom-most valid numbered choice menu block with exactly one
+	// active cursor (❯) strictly above/at searchFloor..len(workLines)-1.
+	block, ok := findBottomPromptMenu(workLines, previewOnly, beside, searchFloor)
+	if !ok {
+		return nil, false
+	}
+
+	// Find the header block immediately above block.firstOptLine up to the top
+	// solid horizontal rule (not stopping at dashed ╌ command dividers).
+	headerStart := findPromptHeaderStart(workLines, block.firstOptLine, searchFloor)
+	headerLines := workLines[headerStart:block.firstOptLine]
+
+	// Classify prompt kind and extract structured fields.
+	sem, ok := classifyAndBuildPrompt(rawLines, workLines, headerStart, headerLines, block, beside)
+	if !ok {
+		return nil, false
+	}
+	computePromptHashes(sem)
+	return sem, true
+}
+
+// ComparePromptSemantic compares two parsed PromptSemantic snapshots and
+// reports whether they are identical, differ only in interactive state, or
+// differ in prompt content.
+func ComparePromptSemantic(a, b *PromptSemantic) PromptDiffKind {
+	if a == nil || b == nil {
+		return PromptDiffContentChanged
+	}
+	if a.FullHash == b.FullHash && a.ContentHash == b.ContentHash && a.StateHash == b.StateHash {
+		return PromptDiffSame
+	}
+	if a.ContentHash == b.ContentHash {
+		return PromptDiffStateChanged
+	}
+	return PromptDiffContentChanged
+}
+
+// SamePromptTabSet reports whether a and b share the same multi-question tab
+// labels (used to verify Tab/Arrow tab switches within the same AskUserQuestion).
+func SamePromptTabSet(a, b *PromptSemantic) bool {
+	if a == nil || b == nil || len(a.Tabs) == 0 || len(a.Tabs) != len(b.Tabs) {
+		return false
+	}
+	if a.HasSubmitTab != b.HasSubmitTab {
+		return false
+	}
+	for i := range a.Tabs {
+		if a.Tabs[i].Label != b.Tabs[i].Label {
+			return false
+		}
+	}
+	return true
+}
+
+// SelectedTarget returns the canonical menu target of the currently
+// highlighted option in sem.
+func (p *PromptSemantic) SelectedTarget() (string, bool) {
+	if p == nil || p.SelectedIndex < 0 || p.SelectedIndex >= len(p.Options) {
+		return "", false
+	}
+	t := strings.TrimSpace(p.Options[p.SelectedIndex].Target)
+	return t, t != ""
+}
+
+// SummaryJSON returns a compact JSON representation of p (without RegionText)
+// suitable for refusal evidence and RPC responses.
+func (p *PromptSemantic) SummaryJSON() string {
+	if p == nil {
+		return ""
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// findClaudeInputBox detects a fenced Claude Code input prompt box:
+// solid rule, then a ❯ line (NOT a numbered choice row like "❯ 1. Yes"),
+// followed within a few lines by another solid rule.
+func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
+	n := len(lines)
+	for i := n - 1; i >= 2; i-- {
+		if !semSolidRuleRe.MatchString(lines[i]) {
+			continue
+		}
+		// Look up to 8 lines above for the matching top solid rule containing
+		// a bare input cursor line.
+		lim := i - 8
+		if lim < 0 {
+			lim = 0
+		}
+		hasCursor := false
+		for j := i - 1; j >= lim; j-- {
+			if semSolidRuleRe.MatchString(lines[j]) {
+				if hasCursor && i-j >= 2 {
+					return j, i, true
+				}
+				break
+			}
+			l := lines[j]
+			if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) {
+				hasCursor = false
+				break
+			}
+			if semInputCursorRe.MatchString(l) {
+				hasCursor = true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+type rawPromptRow struct {
+	lineIdx  int
+	num      int
+	label    string
+	extra    []string
+	checkbox bool
+	checked  bool
+	selected bool
+	isSubmit bool
+	isChat   bool
+}
+
+type promptMenuBlock struct {
+	firstOptLine int
+	lastLine     int
+	rows         []rawPromptRow
+	selectedIdx  int
+	hasCheckbox  bool
+	hasOwnType   bool
+	hasChat      bool
+}
+
+func stripBoxBorders(l string) string {
+	if m := semBoxSideRe.FindStringSubmatch(l); m != nil {
+		return m[1]
+	}
+	return l
+}
+
+func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
+	if i <= optLine || i >= len(lines) {
+		return false
+	}
+	l := stripBoxBorders(lines[i])
+	trimmed := strings.TrimSpace(l)
+	if trimmed == "" {
+		return false
+	}
+	if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
+		return false
+	}
+	if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
+		return false
+	}
+	if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) || menuScrollNoteRe.MatchString(l) {
+		return false
+	}
+	if strings.Contains(l, "❯") {
+		return false
+	}
+	// Continuation / description lines are indented at least 3 columns (or match
+	// the option label column).
+	lead := menuLead(l)
+	if lead < 3 {
+		return false
+	}
+	// Verify it aligns reasonably with the preceding option's head or description indent.
+	head := menuChoiceHeadRe.FindString(stripBoxBorders(lines[optLine]))
+	if head != "" {
+		headLen := len([]rune(head))
+		if beside {
+			return lead >= headLen-1 && lead <= headLen+2
+		}
+		return lead >= headLen-1 && lead <= headLen+4
+	}
+	return true
+}
+
+func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
+	n := len(lines)
+	for anchor := n - 1; anchor >= floor; anchor-- {
+		if previewOnly != nil && previewOnly[anchor] {
+			continue
+		}
+		l := stripBoxBorders(lines[anchor])
+		isAnchor := semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l)
+		if !isAnchor {
+			continue
+		}
+		if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
+			return blk, true
+		}
+	}
+	return promptMenuBlock{}, false
+}
+
+func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, anchor int) (promptMenuBlock, bool) {
+	var rows []rawPromptRow
+	var pendingExtra []string
+	marked := 0
+	seenSubmit := false
+	seenChat := false
+	firstOptLine := anchor
+
+	// Collect any continuation/description lines immediately below anchor.
+	lastLine := anchor
+	if !semSubmitLineRe.MatchString(stripBoxBorders(lines[anchor])) && !semChatLineRe.MatchString(stripBoxBorders(lines[anchor])) {
+		for k := anchor + 1; k < len(lines) && k-anchor <= maxMenuContLines; k++ {
+			if previewOnly != nil && previewOnly[k] {
+				break
+			}
+			if !isOptionContLine(lines, k, anchor, beside) {
+				break
+			}
+			pendingExtra = append(pendingExtra, strings.TrimSpace(stripBoxBorders(lines[k])))
+			lastLine = k
+		}
+	}
+
+	limit := anchor - 80
+	if limit < floor {
+		limit = floor
+	}
+
+	for i := anchor; i >= limit; i-- {
+		if previewOnly != nil && previewOnly[i] {
+			continue
+		}
+		l := stripBoxBorders(lines[i])
+
+		// Check numbered option row (which also matches numbered "N. Chat about this").
+		if m := semOptLineRe.FindStringSubmatch(l); m != nil {
+			num, _ := strconv.Atoi(m[2])
+			sel := m[1] != ""
+			cb := m[3] != ""
+			chk := m[3] == "✔" || m[3] == "✓" || m[3] == "x" || m[3] == "X"
+			lbl := strings.TrimSpace(m[4])
+			isChat := strings.EqualFold(lbl, "Chat about this")
+
+			// Verify strictly descending numbering against previously collected numbered row.
+			if prevNum := firstNumberedRowNum(rows); prevNum > 0 && num != prevNum-1 {
+				return promptMenuBlock{}, false
+			}
+			if sel {
+				marked++
+			}
+			var extra []string
+			if i == anchor {
+				extra = pendingExtra
+			} else {
+				extra = pendingExtra
+			}
+			pendingExtra = nil
+			rows = append([]rawPromptRow{{
+				lineIdx:  i,
+				num:      num,
+				label:    lbl,
+				extra:    extra,
+				checkbox: cb,
+				checked:  chk,
+				selected: sel,
+				isChat:   isChat,
+			}}, rows...)
+			if isChat {
+				seenChat = true
+			}
+			firstOptLine = i
+			if num == 1 {
+				break
+			}
+			continue
+		}
+
+		// Check unnumbered "Chat about this" row at the bottom.
+		if !seenChat && len(rows) == 0 {
+			if cm := semChatLineRe.FindStringSubmatch(l); cm != nil && cm[2] == "" {
+				// Unnumbered chat footer is outside the numbered option list; skip it
+				// if cursor isn't on it.
+				if cm[1] != "" {
+					return promptMenuBlock{}, false
+				}
+				seenChat = true
+				pendingExtra = nil
+				continue
+			}
+		}
+
+		// Check multi-select "Submit" row.
+		if !seenSubmit && (len(rows) == 0 || (len(rows) == 1 && rows[0].isChat)) {
+			if sm := semSubmitLineRe.FindStringSubmatch(l); sm != nil {
+				sel := sm[1] != ""
+				if sel {
+					marked++
+				}
+				rows = append([]rawPromptRow{{
+					lineIdx:  i,
+					label:    "Submit",
+					selected: sel,
+					isSubmit: true,
+				}}, rows...)
+				seenSubmit = true
+				pendingExtra = nil
+				firstOptLine = i
+				continue
+			}
+		}
+
+		// Bridge inner divider rule between numbered options and "Chat about this"
+		// (or Submit).
+		if len(rows) > 0 && (rows[0].isChat || rows[0].isSubmit) && len(pendingExtra) == 0 && (semAnyRuleRe.MatchString(l) || strings.TrimSpace(l) == "") {
+			j := i - 1
+			for j >= limit && i-j <= 3 && (semAnyRuleRe.MatchString(stripBoxBorders(lines[j])) || strings.TrimSpace(stripBoxBorders(lines[j])) == "") {
+				j--
+			}
+			if j >= limit && (semOptLineRe.MatchString(stripBoxBorders(lines[j])) || semSubmitLineRe.MatchString(stripBoxBorders(lines[j])) || menuMoreLineRe.MatchString(stripBoxBorders(lines[j]))) {
+				i = j + 1
+				continue
+			}
+			break
+		}
+
+		// Stray cursor inside option block invalidates it.
+		if strings.Contains(l, "❯") {
+			return promptMenuBlock{}, false
+		}
+
+		// Continuation / description lines belonging to the option above this line.
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			// A blank line inside a multi-select/ask menu can separate Submit from the last option,
+			// or terminate the menu above option 1.
+			if len(rows) > 0 && rows[0].isSubmit {
+				continue
+			}
+			break
+		}
+		if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
+			break
+		}
+		if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) {
+			break
+		}
+		// Check if line is a continuation/description of an earlier numbered option.
+		if len(rows) > 0 {
+			optAbove := findNearestOptionAbove(lines, i, limit)
+			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside) {
+				pendingExtra = append([]string{trimmed}, pendingExtra...)
+				continue
+			}
+			// Handle narrow wrapped lines in permission menus (menuGoesBetween).
+			nextNum := firstNumberedRowNum(rows)
+			if nextNum > 1 && menuGoesBetween(lines, i, nextNum) {
+				pendingExtra = append([]string{trimmed}, pendingExtra...)
+				continue
+			}
+		}
+		break
+	}
+
+	// Validate collected menu rows.
+	if len(rows) < 2 || marked != 1 {
+		return promptMenuBlock{}, false
+	}
+	numCount := 0
+	selIdx := -1
+	hasCheckbox := false
+	hasOwnType := false
+	hasChat := false
+	submitIdx := -1
+	for i, r := range rows {
+		if r.selected {
+			selIdx = i
+		}
+		if r.isSubmit {
+			if submitIdx >= 0 || numCount < 2 {
+				return promptMenuBlock{}, false
+			}
+			submitIdx = i
+			continue
+		}
+		numCount++
+		if r.num != numCount {
+			return promptMenuBlock{}, false
+		}
+		if r.checkbox {
+			hasCheckbox = true
+		}
+		if semOwnTypeRe.MatchString(r.label) {
+			hasOwnType = true
+		}
+		if r.isChat {
+			hasChat = true
+		}
+	}
+	if numCount < 2 || selIdx < 0 {
+		return promptMenuBlock{}, false
+	}
+	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
+		return promptMenuBlock{}, false
+	}
+	return promptMenuBlock{
+		firstOptLine: firstOptLine,
+		lastLine:     lastLine,
+		rows:         rows,
+		selectedIdx:  selIdx,
+		hasCheckbox:  hasCheckbox,
+		hasOwnType:   hasOwnType,
+		hasChat:      hasChat,
+	}, true
+}
+
+func firstNumberedRowNum(rows []rawPromptRow) int {
+	for _, r := range rows {
+		if !r.isSubmit && r.num > 0 {
+			return r.num
+		}
+	}
+	return 0
+}
+
+func findNearestOptionAbove(lines []string, from, floor int) int {
+	lim := from - maxMenuContLines
+	if lim < floor {
+		lim = floor
+	}
+	for j := from - 1; j >= lim; j-- {
+		l := stripBoxBorders(lines[j])
+		if semOptLineRe.MatchString(l) {
+			return j
+		}
+		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+			return -1
+		}
+	}
+	return -1
+}
+
+// findPromptHeaderStart scans upward from firstOptLine-1 until the prompt's
+// top solid border rule (───, ━━━, ▔▔▔) or box top (╭──, ┌──), NOT stopping at
+// inner dashed dividers (╌╌╌) used inside permission command blocks.
+//
+// In some Claude Code versions (e.g. 2.1.31x countdown prompts), a solid rule
+// also separates the command body ("Bash command\n  <cmd>") from the countdown
+// warning and "Do you want to proceed?". When the section below a solid rule
+// contains only a permission question/countdown (no tab bar, no Review header,
+// and no tool header), peek one ruled section above for a recognized tool
+// header and include it in the prompt header.
+func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
+	lim := firstOptLine - 80
+	if lim < floor {
+		lim = floor
+	}
+	start := lim
+	ruleIdx := -1
+	for j := firstOptLine - 1; j >= lim; j-- {
+		l := lines[j]
+		if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+			start = j + 1
+			ruleIdx = j
+			break
+		}
+		// Stop if we bump into an earlier overline notification chrome or
+		// Claude's own assistant/user turn bullet outside a box.
+		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
+			start = j + 1
+			break
+		}
+	}
+	// Advance past leading blank lines in the header region.
+	for start < firstOptLine && strings.TrimSpace(stripBoxBorders(lines[start])) == "" {
+		start++
+	}
+	// Peek one solid-rule section above if the lower section is just a
+	// permission question/countdown without a tool header or Ask tab bar.
+	if ruleIdx > floor && start < firstOptLine {
+		firstLine := stripBoxBorders(lines[start])
+		if !isAskTabBarLine(firstLine) && !semReviewHdRe.MatchString(firstLine) && !semPermToolHeadRe.MatchString(strings.TrimSpace(firstLine)) {
+			upperLim := ruleIdx - 40
+			if upperLim < floor {
+				upperLim = floor
+			}
+			upperStart := upperLim
+			for j := ruleIdx - 1; j >= upperLim; j-- {
+				l := lines[j]
+				if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+					upperStart = j + 1
+					break
+				}
+				if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
+					upperStart = j + 1
+					break
+				}
+			}
+			for upperStart < ruleIdx && strings.TrimSpace(stripBoxBorders(lines[upperStart])) == "" {
+				upperStart++
+			}
+			if upperStart < ruleIdx && semPermToolHeadRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[upperStart]))) {
+				start = upperStart
+			}
+		}
+	}
+	return start
+}
+
+func isAskTabBarLine(l string) bool {
+	s := stripBoxBorders(l)
+	return semMultiTabRe.MatchString(s) || semArrowTabRe.MatchString(s) || semLoneTabRe.MatchString(s)
+}
+
+func parseAskTabBar(line string) (tabs []PromptTab, hasSubmit bool, ok bool) {
+	s := strings.TrimSpace(stripBoxBorders(line))
+	if s == "" {
+		return nil, false, false
+	}
+	s = strings.TrimPrefix(s, "←")
+	s = strings.TrimSuffix(s, "→")
+	s = strings.TrimSpace(s)
+
+	// Check and strip trailing "✔ Submit" or "✓ Submit".
+	for _, suf := range []string{"✔ Submit", "✓ Submit"} {
+		if strings.HasSuffix(s, suf) {
+			hasSubmit = true
+			s = strings.TrimSpace(strings.TrimSuffix(s, suf))
+			break
+		}
+	}
+
+	locs := semTabIconTokenRe.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return nil, false, false
+	}
+	for i, loc := range locs {
+		icon := string([]rune(s[loc[0]:loc[1]])[0])
+		end := len(s)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		label := normMenuText(s[loc[1]:end])
+		if label == "" {
+			continue
+		}
+		tabs = append(tabs, PromptTab{
+			Label:    label,
+			Answered: icon != "☐",
+		})
+	}
+	if len(tabs) == 0 {
+		return nil, false, false
+	}
+	return tabs, hasSubmit, true
+}
+
+func joinSmartWrapped(lines []string) string {
+	var out string
+	for _, raw := range lines {
+		part := normMenuText(raw)
+		if part == "" {
+			continue
+		}
+		if out == "" {
+			out = part
+			continue
+		}
+		lastRune := []rune(out)[len([]rune(out))-1]
+		firstRune := []rune(part)[0]
+		if isCJK(lastRune) || isCJK(firstRune) {
+			out += part
+		} else {
+			out = menuJoinWrapped(out, part)
+		}
+	}
+	return out
+}
+
+func isCJK(r rune) bool {
+	return (r >= 0x3000 && r <= 0x9fff) || (r >= 0xff00 && r <= 0xffef)
+}
+
+func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, headerLines []string, blk promptMenuBlock, beside bool) (*PromptSemantic, bool) {
+	// Clean header lines (strip optional box borders).
+	cleanHeader := make([]string, len(headerLines))
+	for i, l := range headerLines {
+		cleanHeader[i] = stripBoxBorders(l)
+	}
+
+	// (1) Review your answers dialog.
+	if len(blk.rows) == 2 && !blk.rows[0].isSubmit && !blk.rows[1].isSubmit &&
+		normMenuText(blk.rows[0].label) == "Submit answers" && normMenuText(blk.rows[1].label) == "Cancel" {
+		revIdx := -1
+		for i, l := range cleanHeader {
+			if semReviewHdRe.MatchString(l) {
+				revIdx = i
+			}
+		}
+		if revIdx >= 0 {
+			var tabs []PromptTab
+			var hasSubmit bool
+			regionStart := headerStart + revIdx
+			for i := revIdx - 1; i >= 0; i-- {
+				if strings.TrimSpace(cleanHeader[i]) == "" {
+					continue
+				}
+				if isAskTabBarLine(cleanHeader[i]) {
+					if t, hs, ok := parseAskTabBar(cleanHeader[i]); ok {
+						tabs, hasSubmit = t, hs
+						regionStart = headerStart + i
+					}
+				}
+				break
+			}
+			var summary []string
+			for _, l := range cleanHeader[revIdx+1:] {
+				if t := normMenuText(l); t != "" && !semAnyRuleRe.MatchString(l) {
+					summary = append(summary, t)
+				}
+			}
+			opts, checked := buildPromptOptions(blk, true, beside)
+			return &PromptSemantic{
+				Version:       PromptSemanticVersion,
+				Kind:          PromptKindClaudeReview,
+				Tabs:          tabs,
+				HasSubmitTab:  hasSubmit,
+				Question:      "Review your answers",
+				ReviewSummary: summary,
+				Options:       opts,
+				SelectedIndex: blk.selectedIdx,
+				CheckedSet:    checked,
+				RegionText:    joinRegionLines(rawLines, regionStart, blk.lastLine),
+				RegionStart:   regionStart,
+				RegionEnd:     blk.lastLine,
+			}, true
+		}
+	}
+
+	// (2) AskUserQuestion dialog: tab bar at top of header, OR checkboxes / Type something. / Chat about this.
+	tabIdx := -1
+	var tabs []PromptTab
+	var hasSubmit bool
+	if len(cleanHeader) > 0 && isAskTabBarLine(cleanHeader[0]) {
+		if t, hs, ok := parseAskTabBar(cleanHeader[0]); ok {
+			tabIdx = 0
+			tabs, hasSubmit = t, hs
+		}
+	}
+	isAsk := tabIdx >= 0 || blk.hasCheckbox || blk.hasOwnType || blk.hasChat
+	if isAsk {
+		qStart := 0
+		if tabIdx >= 0 {
+			qStart = tabIdx + 1
+		}
+		var qLines []string
+		for _, l := range cleanHeader[qStart:] {
+			if t := strings.TrimSpace(l); t != "" && !semAnyRuleRe.MatchString(l) {
+				qLines = append(qLines, t)
+			}
+		}
+		question := joinSmartWrapped(qLines)
+		// Require at least a question or a tab bar so random lists don't match.
+		if question == "" && len(tabs) == 0 {
+			return nil, false
+		}
+		opts, checked := buildPromptOptions(blk, true, beside)
+		return &PromptSemantic{
+			Version:       PromptSemanticVersion,
+			Kind:          PromptKindClaudeAsk,
+			Tabs:          tabs,
+			HasSubmitTab:  hasSubmit,
+			Question:      question,
+			Options:       opts,
+			SelectedIndex: blk.selectedIdx,
+			CheckedSet:    checked,
+			RegionText:    joinRegionLines(rawLines, headerStart, blk.lastLine),
+			RegionStart:   headerStart,
+			RegionEnd:     blk.lastLine,
+		}, true
+	}
+
+	// (3) Permission prompt (Bash / Edit / Write / Read / WebFetch / MCP / general approval).
+	if len(cleanHeader) == 0 {
+		return nil, false
+	}
+
+	// Mask any single auto-deny countdown sentence in the header so ticking
+	// seconds do not alter ContentHash.
+	hasCountdown := false
+	headerBlock := strings.Join(cleanHeader, "\n") + "\n"
+	if masked, _, _, ok := MaskSteadyCountdown([]byte(headerBlock)); ok {
+		hasCountdown = true
+		cleanHeader = strings.Split(strings.TrimSuffix(string(masked), "\n"), "\n")
+	}
+
+	// Find question line (last non-blank line ending in ? / ？).
+	qIdx := -1
+	for i := len(cleanHeader) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(cleanHeader[i])
+		if t == "" || semDashRuleRe.MatchString(cleanHeader[i]) {
+			continue
+		}
+		if strings.HasSuffix(t, "?") || strings.HasSuffix(t, "？") {
+			qIdx = i
+		}
+		break
+	}
+	firstNonBlank := -1
+	for i, l := range cleanHeader {
+		if strings.TrimSpace(l) != "" {
+			firstNonBlank = i
+			break
+		}
+	}
+	if firstNonBlank < 0 {
+		return nil, false
+	}
+
+	hasPermTool := semPermToolHeadRe.MatchString(strings.TrimSpace(cleanHeader[firstNonBlank]))
+	hasPermOpts := semPermOptYesRe.MatchString(blk.rows[0].label) || semPermOptNoRe.MatchString(blk.rows[len(blk.rows)-1].label)
+	if qIdx < 0 && !(hasPermTool && hasPermOpts) {
+		return nil, false
+	}
+	if !hasPermTool && !hasPermOpts {
+		return nil, false
+	}
+
+	toolName := ""
+	subjectStart := firstNonBlank
+	if hasPermTool || (qIdx > firstNonBlank && len(strings.TrimSpace(cleanHeader[firstNonBlank])) <= 64 && !strings.HasSuffix(strings.TrimSpace(cleanHeader[firstNonBlank]), "?")) {
+		toolName = normMenuText(cleanHeader[firstNonBlank])
+		subjectStart = firstNonBlank + 1
+	}
+
+	subjectEnd := len(cleanHeader)
+	question := ""
+	if qIdx >= 0 {
+		// Collect multi-line wrapped question immediately above options if any.
+		qTop := qIdx
+		for qTop > subjectStart {
+			prev := strings.TrimSpace(cleanHeader[qTop-1])
+			if prev == "" || semDashRuleRe.MatchString(cleanHeader[qTop-1]) || semTipLineRe.MatchString(cleanHeader[qTop-1]) {
+				break
+			}
+			// Keep single-line "Do you want to proceed?" distinct from command body above it.
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cleanHeader[qIdx])), "do you want to") {
+				break
+			}
+			qTop--
+		}
+		question = joinSmartWrapped(cleanHeader[qTop : qIdx+1])
+		subjectEnd = qTop
+	}
+
+	var subjLines []string
+	for i := subjectStart; i < subjectEnd; i++ {
+		l := cleanHeader[i]
+		if semDashRuleRe.MatchString(l) || semAnyRuleRe.MatchString(l) || semTipLineRe.MatchString(l) {
+			continue
+		}
+		if t := normMenuText(l); t != "" {
+			subjLines = append(subjLines, t)
+		}
+	}
+	subject := strings.Join(subjLines, "\n")
+
+	opts, checked := buildPromptOptions(blk, false, beside)
+	return &PromptSemantic{
+		Version:       PromptSemanticVersion,
+		Kind:          PromptKindClaudePermission,
+		ToolName:      toolName,
+		Subject:       subject,
+		Question:      question,
+		HasCountdown:  hasCountdown,
+		Options:       opts,
+		SelectedIndex: blk.selectedIdx,
+		CheckedSet:    checked,
+		RegionText:    joinRegionLines(rawLines, headerStart, blk.lastLine),
+		RegionStart:   headerStart,
+		RegionEnd:     blk.lastLine,
+	}, true
+}
+
+func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption, []int) {
+	opts := make([]PromptOption, len(blk.rows))
+	var checked []int
+	for i, r := range blk.rows {
+		if r.isSubmit {
+			opts[i] = PromptOption{
+				Label:    "Submit",
+				Selected: r.selected,
+				IsSubmit: true,
+				Target:   "Submit",
+			}
+			continue
+		}
+		var label, desc, scope, targetText string
+		if isAsk {
+			label = normMenuText(r.label)
+			if len(r.extra) > 0 {
+				if beside {
+					parts := append([]string{r.label}, r.extra...)
+					label = normMenuText(strings.Join(parts, " "))
+				} else {
+					desc = joinSmartWrapped(r.extra)
+				}
+			}
+			targetText = label
+			if r.checkbox {
+				box := "[ ] "
+				if r.checked {
+					box = "[✔] "
+				}
+				targetText = box + label
+			}
+		} else {
+			// Permission prompt: continuation lines are wrapped parts of the option
+			// label and scope clause (matches menu_enter.go).
+			joined := r.label
+			for _, ex := range r.extra {
+				joined = menuJoinWrapped(joined, ex)
+			}
+			label = normMenuText(joined)
+			if sm := semScopeClauseRe.FindString(label); sm != "" {
+				scope = normMenuText(sm)
+			}
+			targetText = label
+		}
+		if r.checkbox && r.checked {
+			checked = append(checked, r.num)
+		}
+		opts[i] = PromptOption{
+			Number:      r.num,
+			Label:       label,
+			Description: desc,
+			Scope:       scope,
+			Checkbox:    r.checkbox,
+			Checked:     r.checked,
+			Selected:    r.selected,
+			Target:      strconv.Itoa(r.num) + ". " + targetText,
+		}
+	}
+	slices.Sort(checked)
+	return opts, checked
+}
+
+func joinRegionLines(lines []string, start, end int) string {
+	if start < 0 {
+		start = 0
+	}
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	if start > end {
+		return ""
+	}
+	return strings.TrimRight(strings.Join(lines[start:end+1], "\n"), "\n")
+}
+
+func computePromptHashes(p *PromptSemantic) {
+	type contentOption struct {
+		Number      int    `json:"n,omitempty"`
+		Label       string `json:"l"`
+		Description string `json:"d,omitempty"`
+		Scope       string `json:"s,omitempty"`
+		Checkbox    bool   `json:"cb,omitempty"`
+		IsSubmit    bool   `json:"sub,omitempty"`
+	}
+	type contentPayload struct {
+		Version       int             `json:"v"`
+		Kind          PromptKind      `json:"k"`
+		TabLabels     []string        `json:"tl,omitempty"`
+		HasSubmitTab  bool            `json:"hst,omitempty"`
+		ToolName      string          `json:"tn,omitempty"`
+		Subject       string          `json:"subj,omitempty"`
+		Question      string          `json:"q,omitempty"`
+		ReviewSummary []string        `json:"rs,omitempty"`
+		HasCountdown  bool            `json:"cd,omitempty"`
+		Options       []contentOption `json:"opts"`
+	}
+	var tabLabels []string
+	var tabAnswered []bool
+	for _, t := range p.Tabs {
+		tabLabels = append(tabLabels, t.Label)
+		tabAnswered = append(tabAnswered, t.Answered)
+	}
+	cOpts := make([]contentOption, len(p.Options))
+	for i, o := range p.Options {
+		cOpts[i] = contentOption{
+			Number:      o.Number,
+			Label:       o.Label,
+			Description: o.Description,
+			Scope:       o.Scope,
+			Checkbox:    o.Checkbox,
+			IsSubmit:    o.IsSubmit,
+		}
+	}
+	cb, _ := json.Marshal(contentPayload{
+		Version:       p.Version,
+		Kind:          p.Kind,
+		TabLabels:     tabLabels,
+		HasSubmitTab:  p.HasSubmitTab,
+		ToolName:      p.ToolName,
+		Subject:       p.Subject,
+		Question:      p.Question,
+		ReviewSummary: p.ReviewSummary,
+		HasCountdown:  p.HasCountdown,
+		Options:       cOpts,
+	})
+	csum := sha256.Sum256(cb)
+	p.ContentHash = hex.EncodeToString(csum[:])
+
+	type statePayload struct {
+		TabAnswered   []bool `json:"ta,omitempty"`
+		SelectedIndex int    `json:"sel"`
+		CheckedSet    []int  `json:"chk,omitempty"`
+	}
+	sb, _ := json.Marshal(statePayload{
+		TabAnswered:   tabAnswered,
+		SelectedIndex: p.SelectedIndex,
+		CheckedSet:    p.CheckedSet,
+	})
+	ssum := sha256.Sum256(sb)
+	p.StateHash = hex.EncodeToString(ssum[:])
+
+	fsum := sha256.Sum256([]byte(p.ContentHash + ":" + p.StateHash))
+	p.FullHash = hex.EncodeToString(fsum[:])
+}

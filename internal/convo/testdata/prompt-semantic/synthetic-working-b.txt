@@ -1,0 +1,18 @@
+● 我先查几个候选项目现在的状态。
+
+  Ran 2 shell commands
+
+  Reading interface docs
+  ⎿  $ grep -nE '^#+ ' notes.md | head -70
+
+✽ Clauding… (7m 50s · ↓ 11.1k tokens · thought for 25s)
+  ⎿  Tip: Use --agent <agent_name> to start a session as one of your agents
+                                                                                                                      [-]
+  Heads up · 网页里的列表并不完整：从手机自带应用发出的消息，网页里看不到。.
+  1: Learn more   2: Knew this already   0: Dismiss
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5·H │ Ctx 148.0K (14.6% / u 18.2%) │ $3.55 (33m) │ +488 -1 │ wk 8% (4h31m)
+  ⏵⏵ auto mode on · 1 shell · esc to interrupt · ↓ to manage

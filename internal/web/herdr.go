@@ -1880,10 +1880,26 @@ type paneReplies struct {
 }
 
 type paneReply struct {
-	turn   chan struct{} // holds a token while an answer is under way
-	users  int           // holding or waiting for the turn
-	digest string
-	at     time.Time
+	turn       chan struct{} // holds a token while an answer is under way
+	users      int           // holding or waiting for the turn
+	digest     string
+	instanceID string
+	stateHash  string // the prompt (question, tab and interaction state) answered from: its FullHash (sem gate only)
+	at         time.Time
+}
+
+// repeats reports whether a reply would answer again what this pane's last
+// answer answered: the same screen, or the same prompt instance showing the
+// same question in the same interaction state. The same instance in another state is the next step of
+// one answer (Enter after a cursor move, the next tab, the review's Submit).
+func (r *paneReply) repeats(digest, instanceID, promptHash string) bool {
+	if instanceID != "" && r.instanceID != "" && instanceID != r.instanceID {
+		return false // (two prompts that read the same: the next one is not a repeat)
+	}
+	if r.digest != "" && r.digest == digest {
+		return true
+	}
+	return instanceID != "" && r.instanceID == instanceID && promptHash != "" && r.stateHash == promptHash
 }
 
 // lock takes a pane's turn, waiting for an answer under way, or gives up
@@ -2281,8 +2297,33 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	defer cancelStep()
 	untrack := s.trackPending(currentUser(r).ID, &liveSocket{loginHash: loginHash(r), hostID: sess.HostID, cancel: cancel})
 	defer untrack()
+	refAgent := ""
+	if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+		refAgent = hp.Agent
+	}
+	if s.isDevinHerdrPane(sess.ID, pane) {
+		refAgent = "devin"
+	} else if s.isAgyHerdrPane(sess.ID, pane) && refAgent == "" {
+		refAgent = "agy"
+	}
+	recordRefusal := func(stage, reason string, keysSent int, rawScreen []byte) {
+		region, pstruct := promptRegionOnlyFromScreen(rawScreen)
+		s.recordReplyRefusal(ReplyRefusalRecord{
+			HostID:       sess.HostID,
+			HostName:     sess.HostName,
+			Pane:         pane,
+			Agent:        refAgent,
+			GateType:     "herdr",
+			Stage:        stage,
+			Reason:       reason,
+			KeysSent:     keysSent,
+			PromptStruct: pstruct,
+			PromptRegion: region,
+		})
+	}
 	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, pane)) // (the pane's, whichever connection: as the conversation's answer)
 	if err != nil {
+		recordRefusal("pre_submit", "busy", 0, nil)
 		writeError(w, http.StatusTooManyRequests, "herdr_busy", "an earlier answer to this pane is still under way")
 		return
 	}
@@ -2299,6 +2340,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	// answer's Enter.)
 	turn, ok := convoSending.take(ctx, convoTurnKey(sess.ID, pane))
 	if !ok {
+		recordRefusal("pre_submit", "busy", 0, nil)
 		writeError(w, http.StatusTooManyRequests, "herdr_busy", "an earlier answer to this pane is still under way")
 		return
 	}
@@ -2327,11 +2369,13 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	if shownDigest != digest {
 		if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
+			recordRefusal("pre_submit", "screen_changed", 0, []byte(fullShown))
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 			return
 		}
 	}
 	if lock.digest == digest && time.Since(lock.at) < answeredFor {
+		recordRefusal("pre_submit", "already_answered", 0, []byte(fullShown))
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
@@ -2359,6 +2403,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		// the page, so >64 KiB truncated screens do not fail digest re-checking.
 		menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
 		if !ok {
+			recordRefusal("pre_submit", code, 0, []byte(fullShown))
 			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 			return
 		}
@@ -2429,6 +2474,11 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 				if devinPane {
 					s.devinPressed(sess, pane)
 				}
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "menu_unreadable", sentN, []byte(fullShown))
 				writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 				return
 			}
@@ -2436,6 +2486,11 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 				if devinPane {
 					s.devinPressed(sess, pane)
 				}
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "menu_changed", sentN, []byte(fullShown))
 				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 				return
 			}

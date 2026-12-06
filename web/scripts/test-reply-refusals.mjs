@@ -1,0 +1,310 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import React from 'react'
+import ts from 'typescript'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+const parseTsx = (rel) => ts.createSourceFile(rel, readSrc(rel), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+
+class ApiError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message || code)
+    this.status = status
+    this.code = code
+    this.extra = extra
+  }
+}
+
+const transpileDecl = (srcFile, name) => {
+  const node = srcFile.statements.find(
+    (s) =>
+      (ts.isFunctionDeclaration(s) && s.name?.text === name) ||
+      (ts.isVariableStatement(s) && s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === name)),
+  )
+  assert.ok(node, `expected declaration ${name} in ${srcFile.fileName}`)
+  const raw = node.getText(srcFile).replace(/^export\s+/, '')
+  return ts.transpileModule(raw, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) findAll(item, pred, out)
+    return out
+  }
+  if (React.isValidElement(node)) {
+    if (pred(node)) out.push(node)
+    if (node.props && 'children' in node.props) findAll(node.props.children, pred, out)
+  }
+  return out
+}
+
+function makeHooks(initialStates = new Map()) {
+  const states = []
+  const refs = []
+  let sIdx = 0
+  let rIdx = 0
+  return {
+    reset() {
+      sIdx = 0
+      rIdx = 0
+    },
+    useState(init) {
+      const i = sIdx++
+      if (i >= states.length) {
+        states.push(initialStates.has(i) ? initialStates.get(i) : typeof init === 'function' ? init() : init)
+      }
+      const set = (v) => {
+        states[i] = typeof v === 'function' ? v(states[i]) : v
+      }
+      return [states[i], set]
+    },
+    useRef(init) {
+      const i = rIdx++
+      if (i >= refs.length) refs.push({ current: init })
+      return refs[i]
+    },
+    useEffect() {},
+    useLayoutEffect() {},
+  }
+}
+
+const askCardFile = parseTsx('../src/terminal/askCard.tsx')
+const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
+
+const fmtT = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k)
+
+const { askRefusalText, refusalNeedsTerminal } = new Function(
+  'env',
+  `with (env) {\n${transpileDecl(askCardFile, 'refusalNeedsTerminal')}\n${transpileDecl(askCardFile, 'askRefusalText')}\nreturn { askRefusalText, refusalNeedsTerminal }\n}`,
+)({
+  t: fmtT,
+  ApiError,
+  errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : 'error.internal'),
+})
+
+// 1. Unit tests for refusal text mapping by reason.
+assert.equal(askRefusalText(new ApiError(409, 'already_answered')), 'reply.answered')
+assert.equal(askRefusalText(new ApiError(409, 'prompt_changed')), 'reply.promptChanged')
+assert.equal(askRefusalText(new ApiError(409, 'instance_changed')), 'reply.instanceChanged')
+assert.equal(askRefusalText(new ApiError(409, 'state_changed')), 'reply.stateChanged')
+assert.equal(askRefusalText(new ApiError(409, 'menu_changed')), 'reply.menuChanged')
+assert.equal(askRefusalText(new ApiError(409, 'menu_unreadable')), 'error.menu_unreadable')
+assert.equal(askRefusalText(new ApiError(409, 'not_waiting')), 'reply.notWaiting')
+assert.equal(askRefusalText(new ApiError(429, 'busy')), 'herdr.busy')
+assert.equal(askRefusalText(new ApiError(409, 'typed_not_sent')), 'reply.typedNotSent')
+assert.equal(askRefusalText(new ApiError(409, 'corrald_unknown_result')), 'corrald.unknownResult')
+assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'multiple_candidates' })), 'reply.cannotVerifyMultiple')
+assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'log_unreadable' })), 'reply.cannotVerifyLogUnreadable')
+assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'instance_not_found' })), 'reply.cannotVerifyNoInstance')
+assert.equal(askRefusalText(new ApiError(409, 'cannot_verify')), 'error.cannot_verify')
+assert.equal(
+  askRefusalText(new ApiError(409, 'partial_sent', '', { keys_sent: 2, stage: 'before_enter', key_index: 3 })),
+  'reply.partialSent:{"n":2,"stage":"reply.stage.before_enter"}',
+)
+assert.equal(
+  askRefusalText(new ApiError(409, 'partial_sent', '', { keys_sent: 1, stage: 'after_key', key_index: 1 })),
+  'reply.partialSent:{"n":1,"stage":"reply.stage.after_key:{\\"n\\":1}"}',
+)
+
+assert.equal(refusalNeedsTerminal('cannot_verify'), true)
+assert.equal(refusalNeedsTerminal('menu_unreadable'), true)
+assert.equal(refusalNeedsTerminal('partial_sent'), true)
+assert.equal(refusalNeedsTerminal('typed_not_sent'), true)
+assert.equal(refusalNeedsTerminal('corrald_unknown_result'), true)
+assert.equal(refusalNeedsTerminal('busy'), false)
+assert.equal(refusalNeedsTerminal('prompt_changed'), false)
+
+// 2. Component tests for InlineReply refusal banner & "Answer in terminal" action button.
+async function runInlineRefusalScenario(errToThrow) {
+  const permScreen = {
+    text: 'Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel',
+    digest: 'd0',
+    instance_id: 'toolu_1',
+  }
+  let screenLoads = 0
+  let terminalOpened = 0
+  let lastReplyBody = null
+  const target = {
+    key: 'sess-refusal',
+    agent: 'claude',
+    screen: async () => {
+      screenLoads++
+      return permScreen
+    },
+    reply: async (body) => {
+      lastReplyBody = body
+      throw errToThrow
+    },
+  }
+  const hooks = makeHooks(new Map([[2, permScreen]]))
+  const code = [
+    transpileDecl(replyFile, 'useReply'),
+    transpileDecl(replyFile, 'useConfirm'),
+    transpileDecl(replyFile, 'InlineReply'),
+  ].join('\n')
+  const env = {
+    React,
+    Fragment: React.Fragment,
+    ...hooks,
+    useContext: () => () => {
+      terminalOpened++
+    },
+    ShowTerminal: {},
+    useFreshAsk: () => false,
+    fromLog: () => null,
+    agentName: () => 'Claude',
+    folds: () => false,
+    RotateCw: () => null,
+    resolveAskAnswerKey: () => ({ action: 'ignore' }),
+    t: fmtT,
+    useToast: () => () => {},
+    LoadError: () => null,
+    Asked: () => null,
+    ScreenText: () => null,
+    PanelWindow: () => null,
+    AskHookHint: () => null,
+    AskPanel: () => null,
+    ReviewPanel: () => null,
+    PlanPanel: () => null,
+    AmendBox: () => null,
+    useDrive: () => ({ busy: false, error: '', refusalCode: '', unsure: false, drive: () => {}, inFlight: () => false }),
+    useAnswerKeys: () => {},
+    readSessionsNow: () => {},
+    useWhenGone: () => ({ back() {}, gone() {} }),
+    getReplyDraft: () => '',
+    keepReplyDraft: () => {},
+    choices: () => [
+      { key: '1', label: 'Yes', keys: ['enter'] },
+      { key: '2', label: 'No', keys: ['down', 'enter'] },
+    ],
+    codexAsk: () => null,
+    codexOptions: () => [],
+    codexQuestionKey: () => null,
+    devinAsk: () => null,
+    question: () => 'Do you want to proceed?',
+    questionText: (q) => q,
+    promptBlock: () => ({ head: 'Bash command', lines: ['npm test'] }),
+    choiceText: (l) => ({ text: l }),
+    lasting: () => '',
+    readAskScreen: () => ({ kind: 'unknown' }),
+    askLead: () => null,
+    reviewAsDrawn: () => null,
+    askOn: () => null,
+    planOn: () => null,
+    screenCall: () => null,
+    asksFromScreen: () => null,
+    isTouchOnly: false,
+    shownLines: 40,
+    normalizeInlineText: (s) => s,
+    askRefusalText,
+    isCorraldUnknownResult: (e) => e instanceof ApiError && e.code === 'corrald_unknown_result',
+    isPaneOwnershipErrorCode: () => false,
+    isAskCooldownActive: () => false,
+    classifyNotWaitingScreen: () => 'in_terminal',
+    ApiError,
+    errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : 'error.internal'),
+    Filled: class extends Error {},
+    MaybeSent: class extends Error {},
+    NotAsShown: class extends Error {},
+    ownWords: () => Promise.resolve(),
+    permissionAmend: () => {},
+    codexAnswerWith: () => Promise.resolve(),
+    CodexNotAsShown: class extends Error {},
+    MaybeAnswered: class extends Error {},
+    keepShown: (s) => s,
+    document: { visibilityState: 'visible', hidden: false, activeElement: null },
+    window: { setTimeout, clearTimeout },
+  }
+  const { InlineReply } = new Function('env', `with (env) {\n${code}\nreturn { InlineReply }\n}`)(env)
+
+  hooks.reset()
+  const tree0 = InlineReply({ target, onAnswered: () => {} })
+  const optBtns = findAll(tree0, (el) => el.type === 'button' && el.props.className?.includes('convo-ask-opt'))
+  assert.ok(optBtns.length >= 1, 'expected option buttons')
+  optBtns[0].props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  hooks.reset()
+  const treeAfter = InlineReply({ target, onAnswered: () => {} })
+  return { treeAfter, screenLoads, terminalOpened: () => terminalOpened, lastReplyBody }
+}
+
+// 2a. cannot_verify with multiple_candidates shows specific message + "Answer in terminal" button that opens terminal.
+{
+  const res = await runInlineRefusalScenario(new ApiError(409, 'cannot_verify', '', { detail: 'multiple_candidates' }))
+  assert.equal(res.lastReplyBody?.instance_id, 'toolu_1', 'must forward instance_id from screen')
+  const alerts = findAll(res.treeAfter, (el) => el.props?.role === 'alert')
+  assert.equal(alerts.length, 1)
+  const textEls = findAll(alerts[0], (el) => el.type === 'p' && el.props.children === 'reply.cannotVerifyMultiple')
+  assert.equal(textEls.length, 1, 'must display specific multiple_candidates refusal copy')
+  const termBtns = findAll(alerts[0], (el) => el.type === 'button' && el.props.children === 'reply.answerInTerminal')
+  assert.equal(termBtns.length, 1, 'must display Answer in terminal button')
+  termBtns[0].props.onClick()
+  assert.equal(res.terminalOpened(), 1, 'clicking Answer in terminal must invoke showTerminal')
+}
+
+// 2b. partial_sent shows step count/stage message + "Answer in terminal" button.
+{
+  const res = await runInlineRefusalScenario(new ApiError(409, 'partial_sent', '', { keys_sent: 1, stage: 'before_enter', key_index: 2 }))
+  const alerts = findAll(res.treeAfter, (el) => el.props?.role === 'alert')
+  assert.equal(alerts.length, 1)
+  const textEls = findAll(
+    alerts[0],
+    (el) => el.type === 'p' && el.props.children === 'reply.partialSent:{"n":1,"stage":"reply.stage.before_enter"}',
+  )
+  assert.equal(textEls.length, 1, 'must display partial_sent message with key count and stage')
+  const termBtns = findAll(alerts[0], (el) => el.type === 'button' && el.props.children === 'reply.answerInTerminal')
+  assert.equal(termBtns.length, 1, 'partial_sent must display Answer in terminal button')
+  termBtns[0].props.onClick()
+  assert.equal(res.terminalOpened(), 1)
+}
+
+// 2c. prompt_changed refreshes card and displays specific prompt-changed message.
+{
+  const res = await runInlineRefusalScenario(new ApiError(409, 'prompt_changed'))
+  assert.ok(res.screenLoads >= 1, 'prompt_changed must refresh screen')
+  const alerts = findAll(res.treeAfter, (el) => el.props?.role === 'alert' && el.props.children === 'reply.promptChanged')
+  assert.equal(alerts.length, 1, 'prompt_changed must render reply.promptChanged')
+}
+
+// 2d. busy shows reply.busy without sending.
+{
+  const res = await runInlineRefusalScenario(new ApiError(429, 'busy'))
+  const alerts = findAll(res.treeAfter, (el) => el.props?.role === 'alert' && el.props.children === 'reply.busy')
+  assert.equal(alerts.length, 1, 'busy must render reply.busy')
+}
+
+// 3. Bilingual i18n check: all new keys present in both ZH and EN; ZH uses no emoji.
+const i18nSrc = readSrc('../src/i18n.ts')
+const requiredKeys = [
+  'reply.promptChanged',
+  'reply.instanceChanged',
+  'reply.stateChanged',
+  'reply.cannotVerifyLogUnreadable',
+  'reply.cannotVerifyMultiple',
+  'reply.cannotVerifyNoInstance',
+  'reply.busy',
+  'reply.partialSent',
+  'reply.typedNotSent',
+  'reply.answerInTerminal',
+  'admin.auditTabRefusals',
+  'admin.refusals.empty',
+  'admin.refusals.promptRegion',
+  'admin.refusals.promptStruct',
+]
+for (const k of requiredKeys) {
+  const re = new RegExp(`'${k.replace(/\./g, '\\.')}':\\s*'([^']+)'`, 'g')
+  const matches = [...i18nSrc.matchAll(re)]
+  assert.equal(matches.length, 2, `i18n key ${k} must appear in both zh and en tables (found ${matches.length})`)
+  assert.ok(!/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/u.test(matches[0][1]), `zh key ${k} must not contain emoji`)
+}
+
+console.log('replyRefusals: all tests passed')
