@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -93,7 +94,7 @@ type ManagerConfig struct {
 
 	// Test hooks (nil in production).
 	ProbeOverride            func(ctx context.Context, c *ssh.Client) (*HostProbe, error)
-	MachineIDOverride        func(ctx context.Context, c *ssh.Client) (string, error)
+	InstanceTokenOverride    func(ctx context.Context, c *ssh.Client, tokenPath string) (string, error)
 	VerifySHA256Hook         func(actual string) string
 	OnEvent                  func(fingerprint, sshUser string, ev proto.Event)
 	OnResync                 func(fingerprint, sshUser string)
@@ -203,36 +204,28 @@ func (k accountKey) valid() bool {
 
 // connKey identifies a corrald gateway connection in Manager.conns.
 // Connections are shared across host records ONLY when both the user's own SSH
-// connection and the daemon's HelloResult report the exact same non-empty
-// verified machine ID (MachineID != "" and IsolatedHostID == 0). Whenever
-// either side's machine ID is unknown (including legacy daemons without
-// machine_id) or they disagree, the connection is isolated per host record via
-// IsolatedHostID.
+// connection (reading <stateDir>/instance-token) and the daemon's HelloResult
+// report the exact same non-empty runtime instance token (SharedID > 0 and
+// IsolatedHostID == 0). Whenever either side's token is missing/unreadable
+// (including legacy daemons without instance_token) or they disagree, the
+// connection is isolated per host record via IsolatedHostID.
 type connKey struct {
 	Fingerprint    string
 	Username       string
-	MachineID      string
+	SharedID       uint64
 	IsolatedHostID int64
 }
 
 func (k connKey) valid() bool {
-	return k.Fingerprint != "" && k.Username != "" && (k.MachineID != "" || k.IsolatedHostID > 0)
+	return k.Fingerprint != "" && k.Username != "" && (k.SharedID > 0 || k.IsolatedHostID > 0)
 }
 
 func (k connKey) shareable() bool {
-	return k.Fingerprint != "" && k.Username != "" && k.MachineID != "" && k.IsolatedHostID == 0
+	return k.Fingerprint != "" && k.Username != "" && k.SharedID > 0 && k.IsolatedHostID == 0
 }
 
 func (k connKey) account() accountKey {
 	return accountKey{Fingerprint: k.Fingerprint, Username: k.Username}
-}
-
-func sharedConnKey(fp, sshUser, verifiedMachineID string) connKey {
-	return connKey{
-		Fingerprint: fp,
-		Username:    sshUser,
-		MachineID:   verifiedMachineID,
-	}
 }
 
 func isolatedConnKey(fp, sshUser string, hostID int64) connKey {
@@ -309,6 +302,7 @@ type sharedConn struct {
 	sshRelease    func()
 	socketPath    string
 	machineID     string
+	instanceToken string
 	homeDir       string
 	uid           int64
 	libDir        string
@@ -432,6 +426,7 @@ type Manager struct {
 	hasNotifyDemand    func(userID, hostID int64) bool
 
 	mu             sync.Mutex
+	nextSharedID   uint64
 	conns          map[connKey]*sharedConn
 	hostConn       map[int64]connKey
 	watchers       map[any]*watchRegistration
@@ -1807,95 +1802,86 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 	}
 
 	// Reuse an existing shared connection ONLY after confirming via THIS user's
-	// own SSH connection that the target host's verified machine ID matches the
-	// machine ID reported by corrald in HelloResult. Unknown/legacy/mismatched
-	// machine IDs never share a connection and fall through to a dedicated
-	// connection over this user's SSH client.
-	if m.hasShareableConnForAccount(fingerprint, sshUser) {
-		if sshMID := m.readVerifiedMachineID(ctx, sshClient); sshMID != "" {
-			key := sharedConnKey(fingerprint, sshUser, sshMID)
-			if sc := m.getSharedConn(key); sc != nil {
+	// own SSH connection that <stateDir>/instance-token matches the runtime
+	// instance token reported by corrald in HelloResult (constant-time compare).
+	// Missing/unreadable/legacy/mismatched tokens never share a connection and
+	// fall through to a dedicated connection over this user's SSH client.
+	if cand, sshTok := m.matchShareableCandidate(ctx, fingerprint, sshUser, sshClient); cand != nil && !m.AdminDisabled() {
+		sc := cand.sc
+		key := cand.key
+		client := cand.client
+		stateDir := cand.stateDir
+		cachedFailed := cand.failedRels
+		hello, err := client.Hello(ctx, proto.HelloParams{
+			Gateway:        m.gatewayID,
+			GatewayVersion: m.gatewayVersion,
+			ProtoMin:       m.protoMin,
+			ProtoMax:       m.protoMax,
+			Client:         proto.ClientIdentity{CorralUser: corralUser, HostID: strconv.FormatInt(hostID, 10)},
+		})
+		if err == nil && hello != nil && daemon.InstanceTokensEqual(sshTok, hello.InstanceToken) {
+			// Refresh failed.json on shared-conn fast path too (Item 15).
+			var failedRec *HostFailedRecord
+			if stateDir != "" {
+				if b, rerr := sftpReadFile(ctx, sshClient, stateDir+"/failed.json", 256<<10); rerr == nil {
+					var fr HostFailedRecord
+					if json.Unmarshal(b, &fr) == nil {
+						failedRec = &fr
+						_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, fr.ReleaseList())
+						sc.mu.Lock()
+						sc.addFailedReleasesLocked(fr.ReleaseList())
+						cachedFailed = slices.Clone(sc.failedReleases)
+						sc.mu.Unlock()
+					}
+				}
+			}
+			m.policyMu.RLock()
+			if m.adminDisabled.Load() {
+				m.policyMu.RUnlock()
+				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+				return
+			}
+			m.mu.Lock()
+			stillActive := m.conns[key] == sc
+			if stillActive {
 				sc.mu.Lock()
-				live := sc.client != nil && !sc.client.Closed()
-				client := sc.client
-				cachedHello := sc.hello
-				stateDir := sc.stateDir
-				cachedFailed := slices.Clone(sc.failedReleases)
+				tokenStillMatches := sc.client == client && daemon.InstanceTokensEqual(sshTok, sc.instanceToken)
 				sc.mu.Unlock()
-				cachedMID, cachedOK := "", false
-				if cachedHello != nil {
-					cachedMID, cachedOK = daemon.NormalizeVerifiedMachineID(cachedHello.MachineID)
+				if !tokenStillMatches {
+					stillActive = false
 				}
-				if live && cachedOK && cachedMID == sshMID && !m.AdminDisabled() {
-					hello, err := client.Hello(ctx, proto.HelloParams{
-						Gateway:        m.gatewayID,
-						GatewayVersion: m.gatewayVersion,
-						ProtoMin:       m.protoMin,
-						ProtoMax:       m.protoMax,
-						Client:         proto.ClientIdentity{CorralUser: corralUser, HostID: strconv.FormatInt(hostID, 10)},
-					})
-					helloMID, helloOK := "", false
-					if err == nil && hello != nil {
-						helloMID, helloOK = daemon.NormalizeVerifiedMachineID(hello.MachineID)
-					}
-					if err == nil && helloOK && helloMID == sshMID {
-						// Refresh failed.json on shared-conn fast path too (Item 15).
-						var failedRec *HostFailedRecord
-						if stateDir != "" {
-							if b, rerr := sftpReadFile(ctx, sshClient, stateDir+"/failed.json", 256<<10); rerr == nil {
-								var fr HostFailedRecord
-								if json.Unmarshal(b, &fr) == nil {
-									failedRec = &fr
-									_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, fr.ReleaseList())
-									sc.mu.Lock()
-									sc.addFailedReleasesLocked(fr.ReleaseList())
-									cachedFailed = slices.Clone(sc.failedReleases)
-									sc.mu.Unlock()
-								}
-							}
-						}
-						m.policyMu.RLock()
-						if m.adminDisabled.Load() {
-							m.policyMu.RUnlock()
-							m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
-							return
-						}
-						m.mu.Lock()
-						stillActive := m.conns[key] == sc
-						var prevSC *sharedConn
-						if stillActive {
-							if prevKey, hadPrev := m.hostConn[hostID]; hadPrev && prevKey != key {
-								prevSC = m.conns[prevKey]
-							}
-							m.hostConn[hostID] = key
-						}
-						m.mu.Unlock()
-						if !stillActive {
-							m.policyMu.RUnlock()
-							if m.AdminDisabled() {
-								m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
-								return
-							}
-						} else {
-							sc.mu.Lock()
-							sc.hello = hello
-							sc.hostRefs[hostID] = &hostRef{HostID: hostID, OwnerID: userID, CorralUser: corralUser}
-							sc.mu.Unlock()
-							_, _ = m.store.UpdateCorraldRunningIfIdle(
-								ctx, hostID, fingerprint, sshUser, m.gatewayID,
-								hello.Version, hello.Release, "", "", nil, time.Now().Unix(), false, nil,
-							)
-							m.policyMu.RUnlock()
-							if prevSC != nil && prevSC != sc {
-								m.removeHostRefFromConn(hostID, prevSC)
-							}
-							m.scheduleWatchReconcile(sc)
-							m.notifyCoverageChanged([]int64{hostID})
-							m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRec.ReleaseList(), cachedFailed, ch.FailedReleases))
-							return
-						}
-					}
+			}
+			var prevSC *sharedConn
+			if stillActive {
+				if prevKey, hadPrev := m.hostConn[hostID]; hadPrev && prevKey != key {
+					prevSC = m.conns[prevKey]
 				}
+				m.hostConn[hostID] = key
+			}
+			m.mu.Unlock()
+			if !stillActive {
+				m.policyMu.RUnlock()
+				if m.AdminDisabled() {
+					m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+					return
+				}
+			} else {
+				sc.mu.Lock()
+				sc.hello = hello
+				sc.hostRefs[hostID] = &hostRef{HostID: hostID, OwnerID: userID, CorralUser: corralUser}
+				sc.mu.Unlock()
+				_, _ = m.store.UpdateCorraldRunningIfIdle(
+					ctx, hostID, fingerprint, sshUser, m.gatewayID,
+					hello.Version, hello.Release, "", "", nil, time.Now().Unix(), false, nil,
+				)
+				m.policyMu.RUnlock()
+				if prevSC != nil && prevSC != sc {
+					m.removeHostRefFromConn(hostID, prevSC)
+				}
+				m.scheduleWatchReconcile(sc)
+				m.notifyCoverageChanged([]int64{hostID})
+				m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRec.ReleaseList(), cachedFailed, ch.FailedReleases))
+				return
 			}
 		}
 	}
@@ -2419,29 +2405,20 @@ func (m *Manager) runInstallOp(ctx context.Context, rop *runningOp, op *store.Co
 }
 
 func (m *Manager) tryAttachInstallToLiveConn(ctx context.Context, rop *runningOp, op *store.CorraldOp, ch *store.CorraldHost, dist *Dist, userID, hostID int64, corralUser string, acct accountKey, sshClient *ssh.Client) bool {
-	if !m.hasShareableConnForAccount(acct.Fingerprint, acct.Username) {
+	cand, sshTok := m.matchShareableCandidate(ctx, acct.Fingerprint, acct.Username, sshClient)
+	if cand == nil {
 		return false
 	}
-	sshMID := m.readVerifiedMachineID(ctx, sshClient)
-	if sshMID == "" {
-		return false
-	}
-	key := sharedConnKey(acct.Fingerprint, acct.Username, sshMID)
-	sc := m.getSharedConn(key)
-	if sc == nil {
-		return false
-	}
-	sc.mu.Lock()
-	client := sc.client
-	hello := sc.hello
-	sock := sc.socketPath
-	mid := sc.machineID
-	sc.mu.Unlock()
+	sc := cand.sc
+	key := cand.key
+	client := cand.client
+	hello := cand.hello
+	sock := cand.sockPath
+	mid := cand.machineID
 	if client == nil || client.Closed() || hello == nil || hello.Release < dist.Release {
 		return false
 	}
-	cachedMID, cachedOK := daemon.NormalizeVerifiedMachineID(hello.MachineID)
-	if !cachedOK || cachedMID != sshMID {
+	if !daemon.InstanceTokensEqual(sshTok, hello.InstanceToken) {
 		return false
 	}
 
@@ -2458,8 +2435,7 @@ func (m *Manager) tryAttachInstallToLiveConn(ctx context.Context, rop *runningOp
 	if err != nil || freshHello == nil || freshHello.Release < dist.Release {
 		return false
 	}
-	freshMID, freshOK := daemon.NormalizeVerifiedMachineID(freshHello.MachineID)
-	if !freshOK || freshMID != sshMID {
+	if !daemon.InstanceTokensEqual(sshTok, freshHello.InstanceToken) {
 		return false
 	}
 	if m.cfg.AfterLiveAttachHello != nil {
@@ -2498,7 +2474,13 @@ func (m *Manager) tryAttachInstallToLiveConn(ctx context.Context, rop *runningOp
 		return false
 	}
 	m.mu.Lock()
-	if m.closed || m.conns[key] != sc || rop.cancelled || ctx.Err() != nil || m.acctRemovedSeq[acct] > rop.startRemoveSeq {
+	tokenStillMatches := false
+	if m.conns[key] == sc {
+		sc.mu.Lock()
+		tokenStillMatches = sc.client == client && daemon.InstanceTokensEqual(sshTok, sc.instanceToken)
+		sc.mu.Unlock()
+	}
+	if m.closed || !tokenStillMatches || rop.cancelled || ctx.Err() != nil || m.acctRemovedSeq[acct] > rop.startRemoveSeq {
 		m.mu.Unlock()
 		m.policyMu.RUnlock()
 		forgetOnAbort()
@@ -3673,15 +3655,6 @@ func (m *Manager) attachAndHello(
 	}
 	acct := accountKey{Fingerprint: fp, Username: sshUser}
 
-	// Determine the host's verified machine ID via THIS user's own SSH
-	// connection (already read in probe when available).
-	sshMID := ""
-	if m.cfg.MachineIDOverride != nil || probe == nil {
-		sshMID = m.readVerifiedMachineID(ctx, sshClient)
-	} else if probe.VerifiedMachineID != "" {
-		sshMID, _ = daemon.NormalizeVerifiedMachineID(probe.VerifiedMachineID)
-	}
-
 	client, err := Dial(ctx, sshClient, socketPath, nil)
 	if err != nil {
 		return err
@@ -3727,22 +3700,43 @@ func (m *Manager) attachAndHello(
 		return &proto.RPCError{Code: proto.ErrProtoMismatch, Message: "daemon protocol out of gateway range"}
 	}
 
-	// Share a connection ONLY when both this user's SSH connection and corrald's
-	// HelloResult report the exact same non-empty verified machine ID. Any
-	// unknown/legacy/mismatched machine ID gets an isolated per-host connection.
-	helloMID, helloOK := daemon.NormalizeVerifiedMachineID(hello.MachineID)
-	var key connKey
-	if sshMID != "" && helloOK && helloMID == sshMID {
-		key = sharedConnKey(fp, sshUser, sshMID)
-	} else {
-		key = isolatedConnKey(fp, sshUser, hostID)
+	// Share a connection ONLY when both this user's SSH connection (reading
+	// <stateDir>/instance-token) and corrald's HelloResult report the exact
+	// same non-empty runtime instance token (constant-time compare). Legacy
+	// daemons without instance_token and hosts whose token file is missing,
+	// unreadable, or mismatched always get an isolated per-host connection.
+	stateDir := ""
+	if probe != nil {
+		stateDir = probe.StateDir
+	}
+	helloTok, helloTokOK := daemon.NormalizeInstanceToken(hello.InstanceToken)
+	verifiedToken := ""
+	if helloTokOK && stateDir != "" {
+		sshTok := m.readInstanceToken(ctx, sshClient, stateDir)
+		if daemon.InstanceTokensEqual(sshTok, helloTok) {
+			verifiedToken = helloTok
+		}
 	}
 
-	m.mu.Lock()
-	sc := m.conns[key]
-	m.mu.Unlock()
-	if sc == nil {
-		sc = newSharedConn(key)
+	var key connKey
+	var sc *sharedConn
+	if verifiedToken != "" {
+		m.mu.Lock()
+		key, sc = m.findShareableConnByTokenLocked(fp, sshUser, verifiedToken)
+		if sc == nil {
+			key = m.nextSharedConnKeyLocked(fp, sshUser)
+			sc = newSharedConn(key)
+			sc.instanceToken = verifiedToken
+		}
+		m.mu.Unlock()
+	} else {
+		key = isolatedConnKey(fp, sshUser, hostID)
+		m.mu.Lock()
+		sc = m.conns[key]
+		m.mu.Unlock()
+		if sc == nil {
+			sc = newSharedConn(key)
+		}
 	}
 	cl := client
 	cl.SetEventHandler(func(ev proto.Event) {
@@ -3838,16 +3832,38 @@ func (m *Manager) attachAndHello(
 		return errors.New("manager closed")
 	}
 	var prevSC *sharedConn
+	switchedSC := false
+	if verifiedToken != "" {
+		if ek, existing := m.findShareableConnByTokenLocked(fp, sshUser, verifiedToken); existing != nil {
+			if existing != sc {
+				switchedSC = true
+			}
+			key = ek
+			sc = existing
+		} else {
+			m.conns[key] = sc
+		}
+	} else {
+		if existing := m.conns[key]; existing != nil {
+			if existing != sc {
+				switchedSC = true
+			}
+			sc = existing
+		} else {
+			m.conns[key] = sc
+		}
+	}
 	if prevKey, hadPrev := m.hostConn[hostID]; hadPrev && prevKey != key {
 		prevSC = m.conns[prevKey]
 	}
-	if existing := m.conns[key]; existing != nil {
-		sc = existing
-	} else {
-		m.conns[key] = sc
-	}
 	m.hostConn[hostID] = key
 	m.mu.Unlock()
+	if switchedSC {
+		targetSC := sc
+		cl.SetEventHandler(func(ev proto.Event) {
+			m.handleDaemonEvent(targetSC, cl, ev)
+		})
+	}
 
 	if m.cfg.AfterAttachConnsInsert != nil {
 		m.cfg.AfterAttachConnsInsert(hostID)
@@ -3879,6 +3895,7 @@ func (m *Manager) attachAndHello(
 		sc.sshRelease = newRelease
 	}
 	sc.socketPath = socketPath
+	sc.instanceToken = verifiedToken
 	if probe != nil {
 		sc.machineID = probe.MachineID
 		sc.homeDir = probe.Home
@@ -4036,6 +4053,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	}
 	sc.mu.Lock()
 	sock := sc.socketPath
+	stateDir := sc.stateDir
 	oldClient := sc.client
 	prevEpoch := sc.epoch
 	prevSeq := sc.lastSeq
@@ -4117,12 +4135,18 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 		}
 		hello = h
 	}
-	if sc.key.MachineID != "" {
-		helloMID, ok := daemon.NormalizeVerifiedMachineID(hello.MachineID)
-		if !ok || helloMID != sc.key.MachineID {
-			_ = newClient.Close()
-			return errors.New("corrald machine_id mismatch on reconnect")
+	var verifiedToken string
+	if sc.key.shareable() {
+		helloTok, helloTokOK := daemon.NormalizeInstanceToken(hello.InstanceToken)
+		sshTok := ""
+		if helloTokOK && stateDir != "" {
+			sshTok = m.readInstanceToken(ctx, sshClient, stateDir)
 		}
+		if !helloTokOK || !daemon.InstanceTokensEqual(sshTok, helloTok) {
+			_ = newClient.Close()
+			return errors.New("corrald instance token mismatch on reconnect")
+		}
+		verifiedToken = helloTok
 	}
 
 	// Register newClient as pendingClient BEFORE Resume: once pendingClient is
@@ -4257,6 +4281,9 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 		sc.sshRelease = newRelease
 	} else if newRelease != nil && oldRelease == nil {
 		sc.sshRelease = newRelease
+	}
+	if verifiedToken != "" {
+		sc.instanceToken = verifiedToken
 	}
 	sc.hello = hello
 	sc.health = health
@@ -4595,6 +4622,12 @@ func (m *Manager) attemptPostUpdateRollback(
 		}
 		if freshProbe.LibDir != "" {
 			libDir = freshProbe.LibDir
+		}
+		if freshProbe.StateDir != "" {
+			stateDir = freshProbe.StateDir
+			sc.mu.Lock()
+			sc.stateDir = freshProbe.StateDir
+			sc.mu.Unlock()
 		}
 	}
 
@@ -5136,16 +5169,6 @@ func (m *Manager) acquireMatchingSSH(ctx context.Context, wantKey connKey, refs 
 			lastErr = ErrInvalidState
 			continue
 		}
-		if wantKey.MachineID != "" {
-			if gotMID := m.readVerifiedMachineID(ctx, c); gotMID != wantKey.MachineID {
-				if rel != nil {
-					rel()
-				}
-				m.detachHostFromKey(ref.HostID, wantKey)
-				lastErr = ErrInvalidState
-				continue
-			}
-		}
 		return c, rel, nil
 	}
 	if lastErr == nil {
@@ -5154,57 +5177,137 @@ func (m *Manager) acquireMatchingSSH(ctx context.Context, wantKey connKey, refs 
 	return nil, nil, lastErr
 }
 
-// hasShareableConnForAccount reports whether at least one live shareable
-// connection (verified machine ID, non-isolated) exists for (fp, sshUser).
-func (m *Manager) hasShareableConnForAccount(fp, sshUser string) bool {
+type shareableCandidate struct {
+	key        connKey
+	sc         *sharedConn
+	client     *Client
+	hello      *proto.HelloResult
+	stateDir   string
+	sockPath   string
+	machineID  string
+	token      string
+	failedRels []int64
+}
+
+func (m *Manager) nextSharedConnKeyLocked(fp, sshUser string) connKey {
+	m.nextSharedID++
+	return connKey{
+		Fingerprint: fp,
+		Username:    sshUser,
+		SharedID:    m.nextSharedID,
+	}
+}
+
+func (m *Manager) findShareableConnByTokenLocked(fp, sshUser, token string) (connKey, *sharedConn) {
+	if fp == "" || sshUser == "" || token == "" {
+		return connKey{}, nil
+	}
+	for k, existing := range m.conns {
+		if k.Fingerprint != fp || k.Username != sshUser || !k.shareable() || existing == nil {
+			continue
+		}
+		existing.mu.Lock()
+		tok := existing.instanceToken
+		existing.mu.Unlock()
+		if daemon.InstanceTokensEqual(tok, token) {
+			return k, existing
+		}
+	}
+	return connKey{}, nil
+}
+
+func (m *Manager) shareableCandidatesForAccount(fp, sshUser string) []shareableCandidate {
 	if fp == "" || sshUser == "" {
-		return false
+		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var out []shareableCandidate
 	for k, sc := range m.conns {
-		if k.Fingerprint == fp && k.Username == sshUser && k.shareable() && sc != nil {
-			return true
+		if k.Fingerprint != fp || k.Username != sshUser || !k.shareable() || sc == nil {
+			continue
 		}
+		sc.mu.Lock()
+		live := sc.client != nil && !sc.client.Closed()
+		tok, tokOK := daemon.NormalizeInstanceToken(sc.instanceToken)
+		if !tokOK && sc.hello != nil {
+			tok, tokOK = daemon.NormalizeInstanceToken(sc.hello.InstanceToken)
+		}
+		if live && tokOK && sc.stateDir != "" {
+			out = append(out, shareableCandidate{
+				key:        k,
+				sc:         sc,
+				client:     sc.client,
+				hello:      sc.hello,
+				stateDir:   sc.stateDir,
+				sockPath:   sc.socketPath,
+				machineID:  sc.machineID,
+				token:      tok,
+				failedRels: slices.Clone(sc.failedReleases),
+			})
+		}
+		sc.mu.Unlock()
 	}
-	return false
+	return out
 }
 
-// readVerifiedMachineID reads the host's verified machine ID over the caller's
-// own SSH connection (/etc/machine-id, falling back to /var/lib/dbus/machine-id;
-// never hostname). Returns "" when unreadable or invalid.
-func (m *Manager) readVerifiedMachineID(ctx context.Context, sshClient *ssh.Client) string {
-	if m != nil && m.cfg.MachineIDOverride != nil {
-		raw, err := m.cfg.MachineIDOverride(ctx, sshClient)
+// matchShareableCandidate searches live shareable connections for (fp, sshUser)
+// and reads <stateDir>/instance-token over the caller's own sshClient,
+// comparing it in constant time against each candidate's reported runtime
+// instance token.
+func (m *Manager) matchShareableCandidate(ctx context.Context, fp, sshUser string, sshClient *ssh.Client) (*shareableCandidate, string) {
+	cands := m.shareableCandidatesForAccount(fp, sshUser)
+	if len(cands) == 0 {
+		return nil, ""
+	}
+	tokenByStateDir := make(map[string]string, len(cands))
+	for i := range cands {
+		cand := &cands[i]
+		sshTok, seen := tokenByStateDir[cand.stateDir]
+		if !seen {
+			sshTok = m.readInstanceToken(ctx, sshClient, cand.stateDir)
+			tokenByStateDir[cand.stateDir] = sshTok
+		}
+		if daemon.InstanceTokensEqual(sshTok, cand.token) {
+			return cand, sshTok
+		}
+	}
+	return nil, ""
+}
+
+// readInstanceToken reads <stateDir>/instance-token over the caller's own SSH
+// connection via SFTP (capped at daemon.MaxInstanceTokenFileBytes) and
+// validates its format. Returns "" if stateDir is empty, unreadable, or invalid.
+func (m *Manager) readInstanceToken(ctx context.Context, sshClient *ssh.Client, stateDir string) string {
+	if stateDir == "" {
+		return ""
+	}
+	tokenPath := path.Clean(stateDir) + "/" + daemon.InstanceTokenFileName
+	if m != nil && m.cfg.InstanceTokenOverride != nil {
+		raw, err := m.cfg.InstanceTokenOverride(ctx, sshClient, tokenPath)
 		if err != nil {
 			return ""
 		}
-		id, ok := daemon.NormalizeVerifiedMachineID(raw)
+		tok, ok := daemon.NormalizeInstanceToken(raw)
 		if !ok {
 			return ""
 		}
-		return id
-	}
-	if m != nil && m.cfg.ProbeOverride != nil {
-		p, err := m.cfg.ProbeOverride(ctx, sshClient)
-		if err != nil || p == nil {
-			return ""
-		}
-		if id, ok := daemon.NormalizeVerifiedMachineID(p.VerifiedMachineID); ok {
-			return id
-		}
-		return ""
+		return tok
 	}
 	if sshClient == nil {
 		return ""
 	}
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	res, err := runSSH(rctx, sshClient, ReadMachineIDCommand(), 4096, sshx.ExecOptions{})
+	b, err := sftpReadFile(rctx, sshClient, tokenPath, daemon.MaxInstanceTokenFileBytes)
 	if err != nil {
 		return ""
 	}
-	return ParseMachineID(res.Out)
+	tok, ok := daemon.NormalizeInstanceToken(string(b))
+	if !ok {
+		return ""
+	}
+	return tok
 }
 
 func (m *Manager) tryAdoptPeerVerified(ctx context.Context, userID, hostID int64, fp, sshUser string, sshClient *ssh.Client) *store.CorraldHost {
@@ -5212,10 +5315,7 @@ func (m *Manager) tryAdoptPeerVerified(ctx context.Context, userID, hostID int64
 	if err != nil || len(peers) == 0 {
 		return nil
 	}
-	sshMID := m.readVerifiedMachineID(ctx, sshClient)
-	if sshMID == "" {
-		return nil
-	}
+	tokenByStateDir := make(map[string]string)
 	for _, p := range peers {
 		if p.HostID == hostID {
 			continue
@@ -5225,7 +5325,27 @@ func (m *Manager) tryAdoptPeerVerified(ctx context.Context, userID, hostID int64
 			if err != nil || src.BoundGateway != m.gatewayID {
 				continue
 			}
-			if src.MachineID == "" || !strings.HasPrefix(sshMID, src.MachineID) {
+			// Require a live shareable peer whose runtime instance token matches
+			// <stateDir>/instance-token read over THIS user's SSH connection so
+			// cloned hosts (even with identical machine-id) never adopt each other.
+			sc := m.sharedConnForHost(p.HostID, fp, sshUser)
+			if sc == nil || !sc.key.shareable() {
+				continue
+			}
+			sc.mu.Lock()
+			live := sc.client != nil && !sc.client.Closed()
+			scTok := sc.instanceToken
+			scStateDir := sc.stateDir
+			sc.mu.Unlock()
+			if !live || scStateDir == "" {
+				continue
+			}
+			sshTok, seen := tokenByStateDir[scStateDir]
+			if !seen {
+				sshTok = m.readInstanceToken(ctx, sshClient, scStateDir)
+				tokenByStateDir[scStateDir] = sshTok
+			}
+			if !daemon.InstanceTokensEqual(sshTok, scTok) {
 				continue
 			}
 			adopted := &store.CorraldHost{

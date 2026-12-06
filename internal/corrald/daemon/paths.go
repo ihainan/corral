@@ -4,7 +4,9 @@
 package daemon
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -20,6 +22,14 @@ import (
 // MaxSocketPath is the maximum Unix domain socket path length allowed before
 // falling back to a private per-user directory under /tmp.
 const MaxSocketPath = 99
+
+// InstanceTokenFileName is the fixed filename under StateDir where corrald
+// atomically writes a fresh per-serve random token (mode 0600).
+const (
+	InstanceTokenFileName     = "instance-token"
+	InstanceTokenBytes        = 32  // 256 bits of cryptographic entropy
+	MaxInstanceTokenFileBytes = 256 // small upper bound when reading over SFTP
+)
 
 var (
 	hex12RE       = regexp.MustCompile(`^[0-9a-f]{12}$`)
@@ -54,8 +64,9 @@ type Layout struct {
 	InstallJSON   string // .../<mid>/install.json
 	LockPath      string // .../<mid>/corrald.lock
 	OpLockPath    string // .../<mid>/op.lock
-	MetaJSON      string // .../<mid>/meta.json
-	ClientsJSON   string // .../<mid>/clients.json
+	MetaJSON          string // .../<mid>/meta.json
+	InstanceTokenPath string // .../<mid>/instance-token
+	ClientsJSON       string // .../<mid>/clients.json
 	LogPath       string // .../<mid>/corrald.log
 	OpsDir        string // .../<mid>/ops
 	TombstonePath string // .../<mid>/removing
@@ -76,6 +87,44 @@ type PathOptions struct {
 	TmpBase           string // defaults to "/tmp"
 	MachineIDPaths    []string
 	HostnameFn        func() (string, error)
+}
+
+// NormalizeInstanceToken validates and normalizes a corrald runtime instance
+// token. It trims whitespace, lowercases hex digits, and requires 32..128 hex
+// characters (128..512 bits). Returns ("", false) when empty or invalid.
+func NormalizeInstanceToken(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) < 32 || len(s) > 128 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+// GenerateInstanceToken generates a fresh cryptographically random 256-bit
+// runtime instance token encoded as 64 lowercase hex characters.
+func GenerateInstanceToken() (string, error) {
+	b := make([]byte, InstanceTokenBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate instance token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// InstanceTokensEqual reports whether a and b are both valid, non-empty
+// runtime instance tokens and equal in constant time.
+func InstanceTokensEqual(a, b string) bool {
+	na, okA := NormalizeInstanceToken(a)
+	nb, okB := NormalizeInstanceToken(b)
+	if !okA || !okB {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(na), []byte(nb)) == 1
 }
 
 // NormalizeVerifiedMachineID validates and normalizes a machine identifier
@@ -220,8 +269,9 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		InstallJSON:      filepath.Join(stateDir, "install.json"),
 		LockPath:         filepath.Join(stateDir, "corrald.lock"),
 		OpLockPath:       filepath.Join(stateDir, "op.lock"),
-		MetaJSON:         filepath.Join(stateDir, "meta.json"),
-		ClientsJSON:      filepath.Join(stateDir, "clients.json"),
+		MetaJSON:          filepath.Join(stateDir, "meta.json"),
+		InstanceTokenPath: filepath.Join(stateDir, InstanceTokenFileName),
+		ClientsJSON:       filepath.Join(stateDir, "clients.json"),
 		LogPath:          filepath.Join(stateDir, "corrald.log"),
 		OpsDir:           filepath.Join(stateDir, "ops"),
 		TombstonePath:    filepath.Join(stateDir, "removing"),

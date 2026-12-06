@@ -72,12 +72,14 @@ func BuildBoundedSnapshot(snap HandoffSnapshot, maxBytes int) ([]byte, error) {
 }
 
 type cutoverBackup struct {
-	hasSymlink bool
-	symlink    string
-	hasInstall bool
-	install    []byte
-	hasReadme  bool
-	readme     []byte
+	hasSymlink       bool
+	symlink          string
+	hasInstall       bool
+	install          []byte
+	hasReadme        bool
+	readme           []byte
+	hasInstanceToken bool
+	instanceToken    []byte
 }
 
 // captureCutoverBackup captures all persistent files touched during handoff
@@ -106,6 +108,13 @@ func captureCutoverBackup(layout *Layout) (cutoverBackup, error) {
 		bk.readme = b
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return bk, fmt.Errorf("read %s: %w", layout.ReadmePath, err)
+	}
+
+	if b, err := os.ReadFile(layout.InstanceTokenPath); err == nil {
+		bk.hasInstanceToken = true
+		bk.instanceToken = b
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return bk, fmt.Errorf("read %s: %w", layout.InstanceTokenPath, err)
 	}
 
 	return bk, nil
@@ -152,6 +161,16 @@ func restoreCutoverBackup(layout *Layout, bk cutoverBackup, v1Meta *MetaRecord) 
 	if v1Meta != nil {
 		if err := WriteMetaRecord(layout.MetaJSON, v1Meta); err != nil {
 			errs = append(errs, fmt.Sprintf("restore meta.json: %v", err))
+		}
+	}
+
+	if bk.hasInstanceToken {
+		if err := WriteFileAtomic(layout.InstanceTokenPath, bk.instanceToken, 0o600); err != nil {
+			errs = append(errs, fmt.Sprintf("restore instance-token: %v", err))
+		}
+	} else {
+		if err := os.Remove(layout.InstanceTokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Sprintf("remove instance-token: %v", err))
 		}
 	}
 

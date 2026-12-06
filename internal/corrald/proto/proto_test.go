@@ -564,3 +564,55 @@ func TestHelloResultMachineIDForwardBackwardCompat(t *testing.T) {
 		t.Fatalf("expected machine_id omitted when empty, got %s", string(emptyB))
 	}
 }
+
+func TestHelloResultInstanceTokenForwardBackwardCompat(t *testing.T) {
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// 1. New daemon HelloResult includes instance_token.
+	newHello := HelloResult{
+		Version:       "0.3.2",
+		Release:       2000,
+		Protocol:      Protocol,
+		InstanceToken: tok,
+	}
+	b, err := json.Marshal(newHello)
+	if err != nil {
+		t.Fatalf("marshal HelloResult: %v", err)
+	}
+	if !strings.Contains(string(b), `"instance_token":"`+tok+`"`) {
+		t.Fatalf("expected instance_token in JSON, got %s", string(b))
+	}
+
+	// 2. Old gateway struct without InstanceToken ignores the new field cleanly.
+	var oldGatewayView struct {
+		Version   string `json:"version"`
+		Release   int64  `json:"release"`
+		Protocol  int    `json:"protocol"`
+		MachineID string `json:"machine_id,omitempty"`
+	}
+	if err := json.Unmarshal(b, &oldGatewayView); err != nil {
+		t.Fatalf("old gateway unmarshal failed: %v", err)
+	}
+	if oldGatewayView.Version != "0.3.2" || oldGatewayView.Release != 2000 || oldGatewayView.Protocol != Protocol {
+		t.Fatalf("unexpected old gateway view: %+v", oldGatewayView)
+	}
+
+	// 3. New gateway unmarshaling legacy daemon payload (no instance_token) gets empty InstanceToken.
+	legacyJSON := `{"version":"0.3.1","release":1000,"protocol":1,"pid":4242,"machine_id":"0123456789abcdef0123456789abcdef"}`
+	var decodedLegacy HelloResult
+	if err := json.Unmarshal([]byte(legacyJSON), &decodedLegacy); err != nil {
+		t.Fatalf("unmarshal legacy HelloResult: %v", err)
+	}
+	if decodedLegacy.InstanceToken != "" {
+		t.Fatalf("expected empty InstanceToken for legacy daemon, got %q", decodedLegacy.InstanceToken)
+	}
+
+	// 4. Empty InstanceToken is omitted on marshal.
+	emptyB, err := json.Marshal(HelloResult{Version: "0.3.2", Release: 2000, Protocol: Protocol})
+	if err != nil {
+		t.Fatalf("marshal empty InstanceToken: %v", err)
+	}
+	if strings.Contains(string(emptyB), "instance_token") {
+		t.Fatalf("expected instance_token omitted when empty, got %s", string(emptyB))
+	}
+}

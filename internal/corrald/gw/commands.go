@@ -114,9 +114,10 @@ type HostProbe struct {
 	CurrentBin    string
 	StateRoot     string
 	StateDir      string
-	InstallJSON   string
-	MetaJSON      string
-	ClientsJSON   string
+	InstallJSON       string
+	MetaJSON          string
+	InstanceTokenPath string
+	ClientsJSON       string
 	FailedJSON    string
 	OpsDir        string
 	TombstonePath string
@@ -201,7 +202,7 @@ func ProbeStateCommand(stateDir string) string {
 if [ -f "$ST/install.json" ] && [ ! -L "$ST/install.json" ]; then echo "has_install=1"; fi
 if [ -e "$ST/clients.json" ] || [ -L "$ST/clients.json" ]; then echo "has_clients=1"; fi
 if [ -d "$ST" ] && [ ! -L "$ST" ]; then
-  for f in meta.json failed.json corrald.lock op.lock corrald.log corrald.log.1 corrald.sock ops; do
+  for f in meta.json failed.json instance-token corrald.lock op.lock corrald.log corrald.log.1 corrald.sock ops; do
     if [ -e "$ST/$f" ] || [ -L "$ST/$f" ]; then
       echo "has_state_files=1"
       break
@@ -308,6 +309,7 @@ func ParseProbe(out []byte) (*HostProbe, error) {
 		p.StateDir = p.StateRoot + "/" + p.MachineID
 		p.InstallJSON = p.StateDir + "/install.json"
 		p.MetaJSON = p.StateDir + "/meta.json"
+		p.InstanceTokenPath = p.StateDir + "/" + daemon.InstanceTokenFileName
 		p.ClientsJSON = p.StateDir + "/clients.json"
 		p.FailedJSON = p.StateDir + "/failed.json"
 		p.OpsDir = p.StateDir + "/ops"

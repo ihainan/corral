@@ -210,6 +210,7 @@ func removeOwnedSocket(p string) error {
 var fixedStateTempBases = []string{
 	"install.json",
 	"meta.json",
+	"instance-token",
 	"clients.json",
 	"failed.json",
 	"removing",
@@ -217,7 +218,7 @@ var fixedStateTempBases = []string{
 
 func isOwnedStateFileName(name string) bool {
 	switch name {
-	case "install.json", "meta.json", "clients.json", "failed.json",
+	case "install.json", "meta.json", "instance-token", "clients.json", "failed.json",
 		"corrald.log", "corrald.log.1":
 		return true
 	}

@@ -589,6 +589,7 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 		layout.LockPath,
 		layout.OpLockPath,
 		layout.MetaJSON,
+		layout.InstanceTokenPath,
 		layout.ClientsJSON,
 		layout.LogPath,
 		layout.OpsDir,
@@ -1766,6 +1767,7 @@ func cleanupStoppedArtifacts(layout *Layout) {
 		_ = os.Remove(layout.SocketDir)
 	}
 	_ = os.Remove(layout.MetaJSON)
+	_ = os.Remove(layout.InstanceTokenPath)
 }
 
 func cmdUninstall(args []string, stdout io.Writer) int {
