@@ -823,14 +823,23 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 .dialog .dialog-head h2 { font-size: var(--fs-head); line-height: var(--lh-head); min-width: 0; overflow-wrap: anywhere; }
 .dialog-sub { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); overflow-wrap: anywhere; }
 /* Its buttons set off by a rule from edge to edge and pinned to the dialog's
-   bottom while scrolling (e.g. at 200% zoom on short viewports). */
+   bottom while scrolling (e.g. at 200% zoom on short viewports). The dialog
+   hands its own bottom padding over to the sticky footer rather than pulling
+   the footer down with a negative margin-bottom (sticky clamping would pull
+   a negatively-margined footer back up over the last field and leave a stray
+   empty band below it). */
+.dialog:not(.dlg):not(.files-dialog):has(> .dialog-actions:last-child),
+.dialog:not(.dlg):not(.files-dialog):has(> form:last-child > .dialog-actions:last-child) {
+  padding-bottom: 0;
+}
 .dialog:not(.dlg):not(.files-dialog) > .dialog-actions:last-child,
 .dialog:not(.dlg):not(.files-dialog) > form:last-child > .dialog-actions:last-child {
   position: sticky;
   bottom: 0;
   z-index: 2;
+  flex-shrink: 0;
   margin-inline: -20px;
-  margin-bottom: -20px;
+  margin-bottom: 0;
   padding: 16px 20px 20px;
   background: var(--surface);
   border-top: 1px solid var(--line);
@@ -847,17 +856,25 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 @media (max-width: 520px) {
   .overlay.sheet-mode { place-items: end stretch; padding: 0; }
   .overlay.sheet-mode > .dialog { width: 100%; max-width: none; border-radius: var(--r-xl) var(--r-xl) 0 0; padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); animation: rise 0.2s var(--ease); }
+  .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> .dialog-actions:last-child),
+  .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> form:last-child > .dialog-actions:last-child) {
+    padding-bottom: 0;
+  }
   .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog) > .dialog-actions:last-child,
   .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog) > form:last-child > .dialog-actions:last-child {
-    margin-bottom: calc(-20px - env(safe-area-inset-bottom, 0px));
+    margin-bottom: 0;
     padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
   }
   .sheet-mode .dialog-actions > .btn { flex: 1 0 auto; }
   /* (The keyboard covers the home indicator: no room kept for it.) */
   :where(html.kb-open) .overlay.sheet-mode > .dialog { padding-bottom: 20px; }
+  :where(html.kb-open) .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> .dialog-actions:last-child),
+  :where(html.kb-open) .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> form:last-child > .dialog-actions:last-child) {
+    padding-bottom: 0;
+  }
   :where(html.kb-open) .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog) > .dialog-actions:last-child,
   :where(html.kb-open) .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog) > form:last-child > .dialog-actions:last-child {
-    margin-bottom: -20px;
+    margin-bottom: 0;
     padding-bottom: 20px;
   }
 }
@@ -1324,7 +1341,7 @@ details.adv > .form { margin-top: 16px; }
   bottom: auto;
   height: calc(var(--vv-top, 0px) + var(--vv-h, 100dvh) - max(var(--vv-top, 0px), env(safe-area-inset-top, 0px)));
 }
-.dialog { max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 32px); }
+.dialog { max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 32px); }
 @media (max-width: 520px) { .sheet-mode .dialog { max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px); } }
 @media (max-width: 519.98px) {
   /* Narrow screens: a session's details may wrap; its start time gives way. */
