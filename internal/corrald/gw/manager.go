@@ -401,6 +401,10 @@ type Manager struct {
 	pendingRetryActive     map[int64]bool
 	pendingRetryAcctAt     map[accountKey]time.Time
 	pendingRetryAcctActive map[accountKey]bool
+	peerAttachMu           sync.Mutex
+	peerAttachAt           map[int64]time.Time
+	peerAttachActive       map[int64]bool
+	hostConnectInFlight    map[int64]int
 	bgCtx                  context.Context
 	bgCancel               context.CancelFunc
 	healthInterval         time.Duration
@@ -503,6 +507,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 		pendingRetryActive:     make(map[int64]bool),
 		pendingRetryAcctAt:     make(map[accountKey]time.Time),
 		pendingRetryAcctActive: make(map[accountKey]bool),
+		peerAttachAt:           make(map[int64]time.Time),
+		peerAttachActive:       make(map[int64]bool),
+		hostConnectInFlight:    make(map[int64]int),
 		healthInterval:         cfg.HealthInterval,
 		restartBackoffs:        cfg.RestartBackoffs,
 		crashWindow:            cfg.CrashWindow,
@@ -829,16 +836,17 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 	sshVerified := m.store.IsSSHVerified(ctx, hostID, fp, sshUser)
 	ch, err := m.store.CorraldHost(ctx, userID, hostID)
 	if errors.Is(err, store.ErrNotFound) {
-		// Only inherit/expose shared helper status if this host record has
-		// actually completed at least one SSH authentication to (fp, sshUser) (Item 8).
-		if sshVerified && fp != "" && sshUser != "" {
-			if adopted := m.tryAdoptPeer(ctx, userID, hostID, fp, sshUser); adopted != nil {
-				ch = adopted
-				err = nil
-			}
+		// Never adopt a peer's corrald_hosts row without verifying the remote
+		// host over this user's own SSH connection and attaching hostID to a
+		// live connection first. If this host record has completed SSH
+		// authentication and an adoptable peer exists for (fp, sshUser), kick
+		// off verified background attachment and keep reporting StateOff until
+		// attachment succeeds.
+		if sshVerified && fp != "" && sshUser != "" && !m.AdminDisabled() &&
+			!m.hasRunningOp(hostID, accountKey{Fingerprint: fp, Username: sshUser}) &&
+			m.hasAdoptablePeer(ctx, hostID, fp, sshUser) {
+			m.triggerPeerAttachAsync(userID, hostID, fp, sshUser)
 		}
-	}
-	if errors.Is(err, store.ErrNotFound) {
 		// Still attach latest op if a previous install failed/cancelled cleanly.
 		if op, oerr := m.store.LatestCorraldOp(ctx, hostID); oerr == nil {
 			res.Op = m.toOpView(op)
@@ -922,11 +930,13 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 
 	// Live connection details (running metrics, caps, scope_change, users).
 	var liveHello *proto.HelloResult
+	var liveConn bool
 	if canSeeShared && res.State != StateOff && res.State != StateRebind {
 		sc := m.sharedConnForHost(hostID, fp, sshUser)
 		if sc != nil {
 			sc.mu.Lock()
 			if sc.client != nil && !sc.client.Closed() {
+				liveConn = true
 				if sc.health != nil {
 					res.Running = &RunningInfo{
 						PID:     sc.health.PID,
@@ -964,6 +974,12 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 		} else if fp != "" && sshUser != "" {
 			res.Users = m.computeUsers(ctx, userID, fp, sshUser, nil)
 		}
+	}
+	// Never report StateRunning when this host record is not attached to any
+	// live connection (e.g. after a gateway restart before reconnect or while
+	// verification/attachment is still in flight).
+	if res.State == StateRunning && !liveConn {
+		res.State = StateStopped
 	}
 
 	// Compare running daemon's actual manifest against this user's consented manifest (Item 6).
@@ -1206,6 +1222,11 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 	}
 	sc := m.sharedConnForHost(hostID, fp, sshUser)
 	if sc != nil {
+		m.mu.Lock()
+		if curKey, ok := m.hostConn[hostID]; ok && curKey == sc.key {
+			delete(m.hostConn, hostID)
+		}
+		m.mu.Unlock()
 		var client *Client
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			client = sc.client
@@ -1687,6 +1708,20 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 	if m == nil || !m.Available() || sshClient == nil {
 		return
 	}
+	if hostID > 0 {
+		m.peerAttachMu.Lock()
+		m.hostConnectInFlight[hostID]++
+		m.peerAttachMu.Unlock()
+		defer func() {
+			m.peerAttachMu.Lock()
+			if m.hostConnectInFlight[hostID] <= 1 {
+				delete(m.hostConnectInFlight, hostID)
+			} else {
+				m.hostConnectInFlight[hostID]--
+			}
+			m.peerAttachMu.Unlock()
+		}()
+	}
 	// A1: Ignore stale asynchronous OnHostConnected callbacks whose (fingerprint,
 	// sshUser) no longer matches the host's current pinned binding (e.g. a
 	// previous session's goroutine waking up after host key rotation / rebind).
@@ -1700,13 +1735,23 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		_ = m.store.RecordSSHVerified(ctx, hostID, fingerprint, sshUser)
 	}
 	ch, err := m.store.CorraldHost(ctx, userID, hostID)
+	adopting := false
 	if errors.Is(err, store.ErrNotFound) {
-		if fingerprint != "" && sshUser != "" {
-			ch = m.tryAdoptPeerVerified(ctx, userID, hostID, fingerprint, sshUser, sshClient)
+		if fingerprint == "" || sshUser == "" || m.AdminDisabled() {
+			return
 		}
+		if m.hasRunningOp(hostID, accountKey{Fingerprint: fingerprint, Username: sshUser}) {
+			return
+		}
+		// Never persist a StateRunning row before verifying the remote host
+		// over this user's SSH connection and attaching hostID to a live
+		// connection. Keep the adopted template in memory and commit it only
+		// after m.hostConn[hostID] and sc.hostRefs[hostID] are populated.
+		ch = m.buildAdoptablePeerTemplate(ctx, hostID, fingerprint, sshUser)
 		if ch == nil {
 			return
 		}
+		adopting = true
 	} else if err != nil {
 		return
 	}
@@ -1757,28 +1802,30 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		}
 	}
 
-	// Self-heal any orphaned active_op_id pointing to a finished/missing op.
-	if ch.ActiveOpID != "" {
-		if cleared, _ := m.store.ClearStaleCorraldHostOp(ctx, hostID); cleared {
-			ch.ActiveOpID = ""
+	if !adopting {
+		// Self-heal any orphaned active_op_id pointing to a finished/missing op.
+		if ch.ActiveOpID != "" {
+			if cleared, _ := m.store.ClearStaleCorraldHostOp(ctx, hostID); cleared {
+				ch.ActiveOpID = ""
+			}
 		}
-	}
 
-	activeOp, activeErr := m.store.ActiveCorraldOp(ctx, hostID)
-	if ch.State == StateRemovePending || ch.State == StateRemoving {
-		if m.pendingRemoveMatchesBinding(ch, fingerprint, sshUser) {
-			m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
-		} else {
-			m.dropPendingRemoveOnBindingChange(ctx, hostID, ch)
-		}
-		return
-	}
-	needsReconcile := activeErr == nil || ch.ActiveOpID != "" || ch.State == StateInstalling || ch.State == StateUpdating
-	if needsReconcile {
-		m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, activeOp)
-		ch, err = m.store.CorraldHostByID(ctx, hostID)
-		if err != nil {
+		activeOp, activeErr := m.store.ActiveCorraldOp(ctx, hostID)
+		if ch.State == StateRemovePending || ch.State == StateRemoving {
+			if m.pendingRemoveMatchesBinding(ch, fingerprint, sshUser) {
+				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			} else {
+				m.dropPendingRemoveOnBindingChange(ctx, hostID, ch)
+			}
 			return
+		}
+		needsReconcile := activeErr == nil || ch.ActiveOpID != "" || ch.State == StateInstalling || ch.State == StateUpdating
+		if needsReconcile {
+			m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, activeOp)
+			ch, err = m.store.CorraldHostByID(ctx, hostID)
+			if err != nil {
+				return
+			}
 		}
 	}
 
@@ -1827,7 +1874,9 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 					var fr HostFailedRecord
 					if json.Unmarshal(b, &fr) == nil {
 						failedRec = &fr
-						_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, fr.ReleaseList())
+						if !adopting {
+							_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, fr.ReleaseList())
+						}
 						sc.mu.Lock()
 						sc.addFailedReleasesLocked(fr.ReleaseList())
 						cachedFailed = slices.Clone(sc.failedReleases)
@@ -1835,10 +1884,16 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 					}
 				}
 			}
+			adoptTemplate := ch
+			if adopting {
+				adoptTemplate = m.peerTemplateForConn(ctx, hostID, fingerprint, sshUser, sc, ch)
+			}
 			m.policyMu.RLock()
 			if m.adminDisabled.Load() {
 				m.policyMu.RUnlock()
-				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+				if !adopting {
+					m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+				}
 				return
 			}
 			m.mu.Lock()
@@ -1862,7 +1917,9 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 			if !stillActive {
 				m.policyMu.RUnlock()
 				if m.AdminDisabled() {
-					m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+					if !adopting {
+						m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+					}
 					return
 				}
 			} else {
@@ -1870,17 +1927,48 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 				sc.hello = hello
 				sc.hostRefs[hostID] = &hostRef{HostID: hostID, OwnerID: userID, CorralUser: corralUser}
 				sc.mu.Unlock()
-				_, _ = m.store.UpdateCorraldRunningIfIdle(
-					ctx, hostID, fingerprint, sshUser, m.gatewayID,
-					hello.Version, hello.Release, "", "", nil, time.Now().Unix(), false, nil,
-				)
+				now := time.Now().Unix()
+				adoptCommitted := true
+				if adopting {
+					adoptRow := *adoptTemplate
+					adoptRow.HostID = hostID
+					adoptRow.State = StateRunning
+					adoptRow.Version = hello.Version
+					adoptRow.Release = hello.Release
+					if cand.sockPath != "" {
+						adoptRow.SocketPath = cand.sockPath
+					}
+					if cand.machineID != "" {
+						adoptRow.MachineID = cand.machineID
+					}
+					adoptRow.FailedReleases = mergeReleaseLists(adoptRow.FailedReleases, failedRec.ReleaseList(), cachedFailed)
+					adoptRow.LastOKAt = now
+					adoptRow.RestartCount = 0
+					adoptRow.LastError = ""
+					adoptCommitted = m.commitAdoptedRunning(
+						context.Background(), userID, hostID, fingerprint, sshUser, &adoptRow,
+						hello.Version, hello.Release, cand.sockPath, cand.machineID, nil, now, false,
+					)
+				} else {
+					_, _ = m.store.UpdateCorraldRunningIfIdle(
+						ctx, hostID, fingerprint, sshUser, m.gatewayID,
+						hello.Version, hello.Release, "", "", nil, now, false, nil,
+					)
+				}
 				m.policyMu.RUnlock()
+				if adopting && !adoptCommitted {
+					m.detachHostFromKey(hostID, key)
+					return
+				}
+				if adopting && failedRec != nil {
+					_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, failedRec.ReleaseList())
+				}
 				if prevSC != nil && prevSC != sc {
 					m.removeHostRefFromConn(hostID, prevSC)
 				}
 				m.scheduleWatchReconcile(sc)
 				m.notifyCoverageChanged([]int64{hostID})
-				m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRec.ReleaseList(), cachedFailed, ch.FailedReleases))
+				m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRec.ReleaseList(), cachedFailed, adoptTemplate.FailedReleases))
 				return
 			}
 		}
@@ -1892,12 +1980,14 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		return
 	}
 	if probe.HasTombstone {
-		m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, nil)
+		if !adopting {
+			m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, nil)
+		}
 		return
 	}
 	// If startup sweep interrupted this host's own install/update op, clean
 	// ONLY that interrupted op's stage-<opID> directory on first reconnect.
-	if len(probe.Stages) > 0 && probe.HasSymlink {
+	if !adopting && len(probe.Stages) > 0 && probe.HasSymlink {
 		if latestOp, lerr := m.store.LatestCorraldOp(ctx, hostID); lerr == nil && latestOp != nil &&
 			latestOp.State == OpFailed && latestOp.ErrorCode == "interrupted" &&
 			(latestOp.Kind == OpInstall || latestOp.Kind == OpUpdate) {
@@ -1910,13 +2000,17 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		}
 	}
 	if !probe.HasSymlink {
-		_, _ = m.store.SetCorraldStateIfIdle(ctx, hostID, StateOff, StateRunning, StateStopped, StateLost, StateError, StateIncompatible)
+		if !adopting {
+			_, _ = m.store.SetCorraldStateIfIdle(ctx, hostID, StateOff, StateRunning, StateStopped, StateLost, StateError, StateIncompatible)
+		}
 		return
 	}
 
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
 	if files.Failed != nil {
-		_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, files.Failed.ReleaseList())
+		if !adopting {
+			_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, files.Failed.ReleaseList())
+		}
 		ch.FailedReleases = mergeReleaseLists(ch.FailedReleases, files.Failed.ReleaseList())
 	}
 	sock := probe.SocketPath
@@ -1929,7 +2023,7 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 	ch.MachineID = probe.MachineID
 
 	// Try connecting directly first; if not listening, start via `corrald serve`.
-	if err := m.attachAndHello(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, own, probe, sock, ch, ""); err != nil {
+	if err := m.attachAndHelloOpt(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, own, probe, sock, ch, "", adopting); err != nil {
 		if errors.Is(err, ErrAdminDisabled) {
 			return
 		}
@@ -1938,44 +2032,60 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 			return // already transitioned to StateIncompatible
 		}
 		if m.AdminDisabled() {
-			m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			if !adopting {
+				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			}
 			return
 		}
 		probe, cand, allFailed, selErr := m.resolveStartBinary(ctx, sshClient, probe, hostID, fingerprint, sshUser, ch, nil, StartSelectOptions{})
 		if selErr != nil {
-			_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(&OpFailure{Code: "start_failed", Detail: selErr.Error(), MachineID: probe.MachineID}))
+			if !adopting {
+				_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(&OpFailure{Code: "start_failed", Detail: selErr.Error(), MachineID: probe.MachineID}))
+			}
 			return
 		}
 		ch.FailedReleases = allFailed
 		if m.AdminDisabled() {
-			m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			if !adopting {
+				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			}
 			return
 		}
 		_, startedSock, fail := RunServeWithRetry(ctx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
 		if fail != nil {
 			if fail.Code == proto.ErrRemoving {
-				m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, nil)
+				if !adopting {
+					m.reconcileHost(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch, nil)
+				}
 				return
 			}
-			_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(fail))
+			if !adopting {
+				_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(fail))
+			}
 			return
 		}
 		if m.AdminDisabled() {
-			m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			if !adopting {
+				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
+			}
 			return
 		}
 		if startedSock != "" {
 			sock = startedSock
 		}
-		if err := m.attachAndHello(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, own, probe, sock, ch, ""); err != nil {
+		if err := m.attachAndHelloOpt(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, own, probe, sock, ch, "", adopting); err != nil {
 			if errors.Is(err, ErrAdminDisabled) {
 				return
 			}
-			if !errors.As(err, &rpcErr) || rpcErr.Code != proto.ErrProtoMismatch {
+			if !adopting && (!errors.As(err, &rpcErr) || rpcErr.Code != proto.ErrProtoMismatch) {
 				_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(&OpFailure{Code: "start_failed", Detail: err.Error(), MachineID: probe.MachineID}))
 			}
 			return
 		}
+	}
+
+	if adopting && files.Failed != nil {
+		_ = m.store.RecordCorraldFailedReleases(ctx, hostID, fingerprint, sshUser, files.Failed.ReleaseList())
 	}
 
 	if sc := m.sharedConnForHost(hostID, "", ""); sc != nil && files.Failed != nil {
@@ -3638,7 +3748,25 @@ func (m *Manager) attachAndHello(
 	ch *store.CorraldHost,
 	opID string,
 ) error {
+	return m.attachAndHelloOpt(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, own, probe, socketPath, ch, opID, false)
+}
+
+func (m *Manager) attachAndHelloOpt(
+	ctx context.Context,
+	userID, hostID int64,
+	corralUser, fp, sshUser string,
+	sshClient *ssh.Client,
+	own *sshOwnership,
+	probe *HostProbe,
+	socketPath string,
+	ch *store.CorraldHost,
+	opID string,
+	adoptIfAbsent bool,
+) error {
 	if m.AdminDisabled() {
+		if adoptIfAbsent {
+			return ErrAdminDisabled
+		}
 		// Item #5 / Fix5 #3: If serve just succeeded right before admin disabled,
 		// do not abandon the newly started daemon — reuse held op lock when
 		// called from install/update (opID != ""), or acquire cleanup op lock
@@ -3679,7 +3807,7 @@ func (m *Manager) attachAndHello(
 				ch.State = StateIncompatible
 				ch.LastError = lastErr
 				_, _ = m.store.UpdateCorraldHostIfOp(context.Background(), ch, opID, true)
-			} else {
+			} else if !adoptIfAbsent {
 				_, _ = m.store.SetCorraldIncompatibleIfIdle(context.Background(), hostID, "", 0, lastErr)
 			}
 		}
@@ -3694,7 +3822,7 @@ func (m *Manager) attachAndHello(
 			ch.Release = hello.Release
 			ch.LastError = lastErr
 			_, _ = m.store.UpdateCorraldHostIfOp(context.Background(), ch, opID, true)
-		} else {
+		} else if !adoptIfAbsent {
 			_, _ = m.store.SetCorraldIncompatibleIfIdle(context.Background(), hostID, hello.Version, hello.Release, lastErr)
 		}
 		return &proto.RPCError{Code: proto.ErrProtoMismatch, Message: "daemon protocol out of gateway range"}
@@ -3748,6 +3876,10 @@ func (m *Manager) attachAndHello(
 	}
 	refList := []*hostRef{{HostID: hostID, OwnerID: userID, CorralUser: corralUser}}
 	if m.AdminDisabled() {
+		if adoptIfAbsent {
+			_ = client.Close()
+			return ErrAdminDisabled
+		}
 		// Item #3: Use a non-cancelled context (ctx may be the cancelled install/update
 		// opCtx) so Health/ShutdownConditional and immediate uninstall can execute.
 		bgCtx := context.Background()
@@ -3815,6 +3947,10 @@ func (m *Manager) attachAndHello(
 	m.policyMu.RLock()
 	if m.adminDisabled.Load() {
 		m.policyMu.RUnlock()
+		if adoptIfAbsent {
+			_ = client.Close()
+			return ErrAdminDisabled
+		}
 		bgCtx := context.Background()
 		exclusive := m.enforceAdminDisableOnClient(bgCtx, client, hello, refList, []int64{hostID}, acct, 0, opID)
 		_ = client.Close()
@@ -3929,6 +4065,7 @@ func (m *Manager) attachAndHello(
 	sc.mu.Unlock()
 
 	now := time.Now().Unix()
+	adoptCommitted := true
 	if opID != "" {
 		ch.State = StateRunning
 		ch.Version = hello.Version
@@ -3942,6 +4079,25 @@ func (m *Manager) attachAndHello(
 			}
 		}
 		_, _ = m.store.UpdateCorraldHostIfOp(context.Background(), ch, opID, true)
+	} else if adoptIfAbsent {
+		mid := ch.MachineID
+		if probe != nil && probe.MachineID != "" {
+			mid = probe.MachineID
+		}
+		adoptRow := *ch
+		adoptRow.HostID = hostID
+		adoptRow.State = StateRunning
+		adoptRow.Version = hello.Version
+		adoptRow.Release = hello.Release
+		adoptRow.SocketPath = socketPath
+		adoptRow.MachineID = mid
+		adoptRow.LastOKAt = now
+		adoptRow.RestartCount = 0
+		adoptRow.LastError = ""
+		adoptCommitted = m.commitAdoptedRunning(
+			context.Background(), userID, hostID, fp, sshUser, &adoptRow,
+			hello.Version, hello.Release, socketPath, mid, ch.Files, now, true,
+		)
 	} else {
 		mid := ch.MachineID
 		if probe != nil && probe.MachineID != "" {
@@ -3972,6 +4128,11 @@ func (m *Manager) attachAndHello(
 		defer m.wg.Done()
 		m.monitorConn(sc, client)
 	}()
+
+	if adoptIfAbsent && !adoptCommitted {
+		m.detachHostFromKey(hostID, key)
+		return errors.New("adopted corrald host conflicted with concurrent state")
+	}
 
 	m.scheduleWatchReconcile(sc)
 	m.notifyCoverageForConn(sc)
@@ -5402,7 +5563,41 @@ func (m *Manager) removeHostRefFromConn(hostID int64, sc *sharedConn) {
 	}
 }
 
-func (m *Manager) tryAdoptPeer(ctx context.Context, userID, hostID int64, fp, sshUser string) *store.CorraldHost {
+const peerAttachRetryCooldown = 500 * time.Millisecond
+
+func cloneAdoptedCorraldHost(hostID int64, src *store.CorraldHost) *store.CorraldHost {
+	return &store.CorraldHost{
+		HostID:            hostID,
+		State:             StateStopped,
+		ConsentBy:         src.ConsentBy,
+		ConsentAt:         src.ConsentAt,
+		BoundFingerprint:  src.BoundFingerprint,
+		BoundUsername:     src.BoundUsername,
+		BoundGateway:      src.BoundGateway,
+		ManifestJSON:      src.ManifestJSON,
+		Version:           src.Version,
+		Release:           src.Release,
+		MachineID:         src.MachineID,
+		SocketPath:        src.SocketPath,
+		Files:             slices.Clone(src.Files),
+		PausedUsers:       []int64{},
+		FailedReleases:    slices.Clone(src.FailedReleases),
+		UpdatedFromVer:    src.UpdatedFromVer,
+		UpdatedFromRel:    src.UpdatedFromRel,
+		UpdatedFromTarget: src.UpdatedFromTarget,
+		UpdateTargetVer:   src.UpdateTargetVer,
+		UpdateTargetRel:   src.UpdateTargetRel,
+		UpdateReadyAt:     src.UpdateReadyAt,
+		UpdateCrashCount:  src.UpdateCrashCount,
+		LastOKAt:          src.LastOKAt,
+	}
+}
+
+func (m *Manager) hasAdoptablePeer(ctx context.Context, hostID int64, fp, sshUser string) bool {
+	return m.buildAdoptablePeerTemplate(ctx, hostID, fp, sshUser) != nil
+}
+
+func (m *Manager) buildAdoptablePeerTemplate(ctx context.Context, hostID int64, fp, sshUser string) *store.CorraldHost {
 	peers, err := m.store.CorraldPeersByBinding(ctx, fp, sshUser)
 	if err != nil || len(peers) == 0 {
 		return nil
@@ -5416,42 +5611,133 @@ func (m *Manager) tryAdoptPeer(ctx context.Context, userID, hostID int64, fp, ss
 			if err != nil || src.BoundGateway != m.gatewayID {
 				continue
 			}
-			adopted := &store.CorraldHost{
-				HostID:            hostID,
-				State:             src.State,
-				ConsentBy:         src.ConsentBy,
-				ConsentAt:         src.ConsentAt,
-				BoundFingerprint:  src.BoundFingerprint,
-				BoundUsername:     src.BoundUsername,
-				BoundGateway:      src.BoundGateway,
-				ManifestJSON:      src.ManifestJSON,
-				Version:           src.Version,
-				Release:           src.Release,
-				MachineID:         src.MachineID,
-				SocketPath:        src.SocketPath,
-				Files:             slices.Clone(src.Files),
-				PausedUsers:       []int64{},
-				FailedReleases:    slices.Clone(src.FailedReleases),
-				UpdatedFromVer:    src.UpdatedFromVer,
-				UpdatedFromRel:    src.UpdatedFromRel,
-				UpdatedFromTarget: src.UpdatedFromTarget,
-				UpdateTargetVer:   src.UpdateTargetVer,
-				UpdateTargetRel:   src.UpdateTargetRel,
-				UpdateReadyAt:     src.UpdateReadyAt,
-				UpdateCrashCount:  src.UpdateCrashCount,
-				LastOKAt:          src.LastOKAt,
-			}
-			if inserted, err := m.store.InsertCorraldHostIfAbsent(ctx, adopted); err == nil {
-				if inserted {
-					return adopted
-				}
-				if existing, gerr := m.store.CorraldHostByID(ctx, hostID); gerr == nil {
-					return existing
-				}
-			}
+			return cloneAdoptedCorraldHost(hostID, src)
 		}
 	}
 	return nil
+}
+
+func (m *Manager) peerTemplateForConn(ctx context.Context, hostID int64, fp, sshUser string, sc *sharedConn, fallback *store.CorraldHost) *store.CorraldHost {
+	if sc != nil {
+		sc.mu.Lock()
+		peerIDs := make([]int64, 0, len(sc.hostRefs))
+		for pid := range sc.hostRefs {
+			if pid != hostID {
+				peerIDs = append(peerIDs, pid)
+			}
+		}
+		sc.mu.Unlock()
+		for _, pid := range peerIDs {
+			src, err := m.store.CorraldHostByID(ctx, pid)
+			if err == nil && src != nil &&
+				src.BoundFingerprint == fp && src.BoundUsername == sshUser && src.BoundGateway == m.gatewayID {
+				return cloneAdoptedCorraldHost(hostID, src)
+			}
+		}
+	}
+	return fallback
+}
+
+// commitAdoptedRunning persists an adopted corrald_hosts row as StateRunning
+// AFTER hostID has been attached to its live sharedConn. Returns false if a
+// concurrent row already existed in an incompatible state (off, paused,
+// removing, remove_pending, rebind, installing, updating, or mismatched
+// binding), in which case the caller must detach hostID.
+func (m *Manager) commitAdoptedRunning(
+	ctx context.Context,
+	userID, hostID int64,
+	fp, sshUser string,
+	adopted *store.CorraldHost,
+	version string,
+	release int64,
+	socketPath, machineID string,
+	files []string,
+	lastOK int64,
+	clearNonUpdateErr bool,
+) bool {
+	inserted, err := m.store.InsertCorraldHostIfAbsent(ctx, adopted)
+	if err != nil {
+		return false
+	}
+	if inserted {
+		return true
+	}
+	existing, err := m.store.CorraldHostByID(ctx, hostID)
+	if err != nil || existing == nil {
+		return false
+	}
+	if !CheckBinding(toSnapshot(existing), fp, sshUser, m.gatewayID) {
+		return false
+	}
+	switch EffectiveUserState(toSnapshot(existing), userID) {
+	case StateOff, StateRebind, StateRemoving, StateRemovePending, StatePaused, StateInstalling, StateUpdating:
+		return false
+	}
+	updated, uerr := m.store.UpdateCorraldRunningIfIdle(
+		ctx, hostID, fp, sshUser, m.gatewayID,
+		version, release, socketPath, machineID, files, lastOK, clearNonUpdateErr, nil,
+	)
+	return uerr == nil && updated
+}
+
+// triggerPeerAttachAsync schedules a deduplicated background SSH-verified
+// attachment for a host record that has verified SSH access to (fp, sshUser)
+// and an adoptable peer in DB, but no corrald_hosts row yet.
+func (m *Manager) triggerPeerAttachAsync(userID, hostID int64, fp, sshUser string) {
+	if m == nil || m.ssh == nil || hostID <= 0 || userID <= 0 || fp == "" || sshUser == "" {
+		return
+	}
+	now := time.Now()
+	m.peerAttachMu.Lock()
+	if m.hostConnectInFlight[hostID] > 0 || m.peerAttachActive[hostID] || (!m.peerAttachAt[hostID].IsZero() && now.Sub(m.peerAttachAt[hostID]) < peerAttachRetryCooldown) {
+		m.peerAttachMu.Unlock()
+		return
+	}
+	m.peerAttachActive[hostID] = true
+	m.peerAttachMu.Unlock()
+
+	clearAttach := func() {
+		m.peerAttachMu.Lock()
+		delete(m.peerAttachActive, hostID)
+		m.peerAttachAt[hostID] = time.Now()
+		m.peerAttachMu.Unlock()
+	}
+
+	m.policyMu.RLock()
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		m.policyMu.RUnlock()
+		clearAttach()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	m.policyMu.RUnlock()
+
+	go func() {
+		defer m.wg.Done()
+		defer clearAttach()
+
+		baseCtx := m.bgCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		defer cancel()
+
+		sshClient, rel, gotFP, gotUser, err := m.ssh.AcquireSSH(ctx, userID, hostID)
+		if err != nil || sshClient == nil {
+			return
+		}
+		own := newSSHOwnership(rel)
+		defer own.releaseIfOwned()
+		if gotFP != fp || gotUser != sshUser {
+			return
+		}
+		corralUser := m.ssh.UserLabel(ctx, userID)
+		m.onHostConnectedOwned(ctx, userID, hostID, corralUser, gotFP, gotUser, sshClient, own)
+	}()
 }
 
 func (m *Manager) computeUsers(ctx context.Context, selfUserID int64, fp, sshUser string, remoteClients []proto.ClientInfo) *UsersInfo {

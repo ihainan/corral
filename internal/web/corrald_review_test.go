@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,8 +20,10 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
 )
 
@@ -1041,5 +1044,237 @@ func TestCorraldReview_EpochChangeUnknownResultNoRetry(t *testing.T) {
 		if calledWire {
 			t.Fatal("Section B regression: old-epoch op_id was built/sent to new epoch instead of rejected immediately")
 		}
+	}
+}
+
+// TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach exercises
+// the full HTTP flow of TestCorraldReview_UnauthenticatedUserCannotSeeSharedMetadata
+// (wrong password -> GET /corrald -> fix password -> POST /sessions -> GET /corrald)
+// plus unreadable-token isolation and gateway restart reconnection using real
+// SFTP instance-token verification.
+func TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach(t *testing.T) {
+	ctx := context.Background()
+	sockDir, err := os.MkdirTemp("", "cr3*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+
+	home := t.TempDir()
+	const midShort = "0123456789ab"
+	const midFull = "0123456789abcdef0123456789abcdef"
+	stateDir := filepath.Join(home, ".local", "state", "corral", "corrald", midShort)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.Repeat("a", 64)
+	tokPath := filepath.Join(stateDir, daemon.InstanceTokenFileName)
+	if err := daemon.WriteInstanceToken(tokPath, tok); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					var req proto.Request
+					if rerr := proto.ReadJSON(conn, &req); rerr != nil {
+						return
+					}
+					switch req.Method {
+					case proto.MethodDaemonHello:
+						res, _ := json.Marshal(proto.HelloResult{
+							Version:       "0.3.2",
+							Release:       2000,
+							Protocol:      proto.Protocol,
+							Epoch:         "ep-r3",
+							PID:           os.Getpid(),
+							Manifest:      proto.DefaultManifest(),
+							State:         proto.StateRunning,
+							Features:      proto.DefaultFeatures(),
+							MachineID:     midFull,
+							InstanceToken: tok,
+						})
+						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: res})
+					case proto.MethodDaemonResume:
+						res, _ := json.Marshal(proto.ResumeResult{Epoch: "ep-r3"})
+						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: res})
+					case proto.MethodDaemonHealth:
+						res, _ := json.Marshal(proto.HealthResult{
+							Caps:    map[string]string{"locate": "ok", "tails": "ok"},
+							PID:     os.Getpid(),
+							UptimeS: 42,
+							RSSKB:   1024,
+						})
+						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: res})
+					default:
+						_ = proto.WriteJSON(conn, proto.Response{
+							ID:    req.ID,
+							Error: &proto.RPCError{Code: proto.ErrMethodNotFound, Message: req.Method},
+						})
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
+	mHash, _ := proto.ManifestSHA256(proto.DefaultManifest())
+	dist := &gw.Dist{Version: "0.3.2", Release: 2000, Manifest: proto.DefaultManifest(), ManifestHash: mHash}
+
+	h := newHarness(t, func(c *config.Config) {
+		c.GatewayID = "gw-r3.local"
+	})
+	installMgr := func() {
+		if h.srv.corrald != nil {
+			h.srv.corrald.Close()
+		}
+		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+			Store:          h.store,
+			Dist:           dist,
+			GatewayID:      "gw-r3.local",
+			SSH:            &webSSHProvider{s: h.srv},
+			HealthInterval: time.Hour,
+			ProbeOverride: func(_ context.Context, _ *ssh.Client) (*gw.HostProbe, error) {
+				return &gw.HostProbe{
+					OS: "Linux", Machine: "x86_64", Arch: "amd64",
+					Home: home, HomeWritable: true, HasSymlink: true,
+					MachineID: midShort, VerifiedMachineID: midFull,
+					StateDir:          stateDir,
+					InstanceTokenPath: tokPath,
+					SocketPath:        sockPath,
+				}, nil
+			},
+		})
+	}
+	installMgr()
+
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	eve := h.member(admin, "eve")
+	carol := h.member(admin, "carol")
+
+	// Alice pins host, seeds running corrald_hosts row, and connects via OnHostConnected.
+	aliceHost, _ := createAndPinHost(t, alice, srv, "r3-alice")
+	aliceUID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+	hkA, err := h.store.HostKey(ctx, aliceUID, aliceHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.UpsertCorraldHost(ctx, &store.CorraldHost{
+		HostID: aliceHost, State: gw.StateRunning, ConsentBy: &aliceUID, ConsentAt: time.Now().Unix(),
+		BoundFingerprint: hkA.Fingerprint, BoundUsername: "alice", BoundGateway: "gw-r3.local",
+		ManifestJSON: string(mb), Version: "0.3.2", Release: 2000, MachineID: midShort, SocketPath: sockPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, alice.do("POST", "/api/sessions", map[string]any{"host_id": aliceHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "alice connect")
+	stAlice := waitCorraldState(t, alice, aliceHost, "running")
+	if stAlice["running"] == nil {
+		t.Fatalf("expected Alice running != nil, got %v", stAlice)
+	}
+
+	// 1. Eve fails SSH login with wrong password -> GET /corrald returns off with no shared metadata.
+	rEve := eve.do("POST", "/api/hosts", map[string]any{
+		"name": "r3-eve", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "wrong-password",
+	})
+	mustStatus(t, rEve, http.StatusCreated, "eve create host")
+	eveHost := int64(rEve.json()["id"].(float64))
+
+	if failSess := eve.do("POST", "/api/sessions", map[string]any{"host_id": eveHost}); failSess.Status == http.StatusCreated {
+		t.Fatal("expected auth failure for wrong password")
+	}
+	stEveFail := eve.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", eveHost), nil).json()
+	if stEveFail["state"] != "off" || stEveFail["running"] != nil || stEveFail["users"] != nil || stEveFail["consent"] != nil {
+		t.Fatalf("unauthenticated Eve saw shared metadata: %v", stEveFail)
+	}
+
+	// 2. Eve fixes password and logs in -> immediate GET /corrald polls must NEVER see
+	// state=="running" with running==nil, and must converge to running with shared conn.
+	mustStatus(t, eve.do("PUT", fmt.Sprintf("/api/hosts/%d", eveHost), map[string]any{
+		"name": "r3-eve", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	}), http.StatusOK, "eve fix password")
+	mustStatus(t, eve.do("POST", "/api/sessions", map[string]any{"host_id": eveHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "eve real login")
+
+	deadline := time.Now().Add(10 * time.Second)
+	var stEveOK map[string]any
+	for time.Now().Before(deadline) {
+		st := eve.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", eveHost), nil).json()
+		if st["state"] == "running" && st["running"] == nil {
+			t.Fatalf("regression: Eve saw state=running with running==nil: %v", st)
+		}
+		if st["state"] == "running" && st["running"] != nil {
+			stEveOK = st
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stEveOK == nil {
+		t.Fatal("timed out waiting for Eve to reach running with non-nil running info")
+	}
+	if n := h.srv.CorraldManager().SharedConnCount(); n != 1 {
+		t.Fatalf("SharedConnCount after Eve matching-token login = %d, want 1", n)
+	}
+
+	// 3. Remove instance-token file before Carol's first login -> Carol cannot verify
+	// token, so Carol MUST get her own dedicated connection and still reach running!=nil.
+	if err := os.Remove(tokPath); err != nil {
+		t.Fatal(err)
+	}
+	carolHost, _ := createAndPinHost(t, carol, srv, "r3-carol")
+	deadline = time.Now().Add(10 * time.Second)
+	var stCarolOK map[string]any
+	for time.Now().Before(deadline) {
+		st := carol.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", carolHost), nil).json()
+		if st["state"] == "running" && st["running"] == nil {
+			t.Fatalf("regression: Carol saw state=running with running==nil: %v", st)
+		}
+		if st["state"] == "running" && st["running"] != nil {
+			stCarolOK = st
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stCarolOK == nil {
+		t.Fatal("timed out waiting for Carol (unreadable token) to reach running with dedicated conn")
+	}
+	if n := h.srv.CorraldManager().SharedConnCount(); n != 2 {
+		t.Fatalf("SharedConnCount after Carol unreadable-token login = %d, want 2 (1 shared + 1 isolated)", n)
+	}
+
+	// 4. Restore instance-token and simulate gateway manager restart -> before reconnect,
+	// Status must NOT report running with running==nil; after Alice & Eve open sessions,
+	// both share 1 rebuilt connection with running!=nil.
+	if err := daemon.WriteInstanceToken(tokPath, tok); err != nil {
+		t.Fatal(err)
+	}
+	installMgr()
+	if stPre := eve.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", eveHost), nil).json(); stPre["state"] == "running" {
+		t.Fatalf("post-restart unattached Eve must not report state=running: %v", stPre)
+	}
+	mustStatus(t, alice.do("POST", "/api/sessions", map[string]any{"host_id": aliceHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "alice post-restart login")
+	if st := waitCorraldState(t, alice, aliceHost, "running"); st["running"] == nil {
+		t.Fatalf("Alice post-restart running == nil: %v", st)
+	}
+	mustStatus(t, eve.do("POST", "/api/sessions", map[string]any{"host_id": eveHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "eve post-restart login")
+	if st := waitCorraldState(t, eve, eveHost, "running"); st["running"] == nil {
+		t.Fatalf("Eve post-restart running == nil: %v", st)
+	}
+	if n := h.srv.CorraldManager().SharedConnCount(); n != 1 {
+		t.Fatalf("post-restart SharedConnCount = %d, want 1", n)
 	}
 }
