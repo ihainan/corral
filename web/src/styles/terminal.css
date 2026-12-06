@@ -2466,6 +2466,14 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-opt:hover:not(:disabled) { background: var(--term-hover); }
 .convo-ask-opt:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .convo-ask-opt:disabled { opacity: 0.6; cursor: default; }
+.convo-ask[aria-busy='true'] { cursor: progress; }
+.convo-ask[aria-busy='true'] .convo-ask-opt:disabled,
+.convo-ask[aria-busy='true'] .convo-ask-go:disabled,
+.convo-ask[aria-busy='true'] .convo-ask-act:disabled,
+.convo-ask[aria-busy='true'] .convo-ask-text .btn:disabled,
+.convo-ask[aria-busy='true'] .convo-ask-amend-acts .btn:disabled { opacity: 0.5; cursor: progress; }
+.convo-ask[aria-busy='true'] .convo-ask-opt:disabled { color: var(--term-fg-3); }
+.convo-ask[aria-busy='true'] .convo-ask-text .input:disabled { opacity: 0.6; cursor: progress; }
 /* (The rule under the last choice is the card's own edge, where nothing follows it.) */
 .convo-ask-opts:last-child > :last-child { border-bottom: 0; }
 .convo-ask-key {

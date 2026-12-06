@@ -147,6 +147,7 @@ export function useReply(
     onRefreshStatus,
     onNotWaitingDismiss,
     guard,
+    isBusy,
     quiet,
   }: {
     onLoaded?: () => void
@@ -156,6 +157,7 @@ export function useReply(
     onRefreshStatus?: () => void
     onNotWaitingDismiss?: () => void
     guard?: AskSubmitGuard
+    isBusy?: () => boolean
     quiet?: boolean
   },
 ) {
@@ -203,6 +205,9 @@ export function useReply(
   notWaitingDismissRef.current = onNotWaitingDismiss
   const guardRef = useRef(guard)
   guardRef.current = guard
+  const isBusyRef = useRef(isBusy)
+  isBusyRef.current = isBusy
+  const inFlightRef = useRef(false)
 
   const load = async () => {
     const n = ++seq.current
@@ -237,7 +242,7 @@ export function useReply(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base])
   const busyRef = useRef(false)
-  busyRef.current = busy
+  busyRef.current = busy || inFlightRef.current
   const firstSize = useRef(resizedAt)
   useEffect(() => {
     if (!resizedAt || resizedAt === firstSize.current) return
@@ -275,9 +280,10 @@ export function useReply(
   }
 
   const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
-    if (!screen || busy) return
+    if (!screen || inFlightRef.current || busy || isBusyRef.current?.()) return
     if (guardRef.current && !guardRef.current.canSubmit()) return
     guardRef.current?.markSubmit()
+    inFlightRef.current = true
     startRef.current?.()
     setBusy(true)
     setError('')
@@ -296,6 +302,7 @@ export function useReply(
       if (!quiet) toast(t('reply.sent'))
       if (live.current) onSent()
     } catch (e) {
+      guardRef.current?.reset?.()
       if (!live.current) return
       if (isCorraldUnknownResult(e)) {
         setError(t('corrald.unknownResult'))
@@ -316,16 +323,18 @@ export function useReply(
       } else if (e instanceof ApiError && e.code === 'cannot_verify') setError(t('reply.cannotVerify'))
       else setError(e instanceof ApiError && (e.code === 'herdr_busy' || e.code === 'busy') ? t('herdr.busy') : errorText(e))
     } finally {
+      inFlightRef.current = false
       if (live.current) setBusy(false)
     }
   }
   const submit = (e: FormEvent) => {
     e.preventDefault()
+    if (inFlightRef.current || busy || isBusyRef.current?.()) return
     const v = normalizeInlineText(text).trim()
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -338,12 +347,17 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
     markSubmit: () => {
       lastSubmitAt.current = Date.now()
     },
+    reset: () => {
+      lastSubmitAt.current = 0
+    },
   }
-  const { screen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: replying, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const isDialogBusyRef = useRef<() => boolean>(() => false)
+  const { screen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
     guard: submitGuard,
+    isBusy: () => isDialogBusyRef.current(),
   })
   // (Open still: a Codex answer in the person's words goes no further once it is closed — review p11-6.)
   const openNow = useRef(true)
@@ -353,7 +367,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
       openNow.current = false
     }
   }, [])
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, submitGuard.canSubmit)
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
   // The end of the screen is where the question is; where the screen is
@@ -377,7 +391,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   // a note to the choice clicked — as in the chat's card, codexAnswer.ts.)
   const target = herdrTarget(sessionId, agent)
   const [own, setOwn] = useState<{ busy: boolean; error: string; stuck: string }>({ busy: false, error: '', stuck: '' })
+  const ownBusyRef = useRef(false)
   const busy = replying || own.busy // (Enter, Esc and the rest wait for it too — review p11-5)
+  isDialogBusyRef.current = () => replyInFlight() || ownBusyRef.current || busy
   const askedKey = screen && agent.agent === 'codex' ? codexQuestionKey(screen.text) : null
   // (Not known what came of the last on a question: the words go nowhere from
   // here — not as a note to whichever choice the cursor is on — while no other
@@ -389,17 +405,21 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const cleanText = normalizeInlineText(text).trim()
   const cxWords = cxq && !cxStuck ? cleanText : ''
   const codexOwn = (n: number, words: string) => {
-    if (!screen || busy || !askedKey || !submitGuard.canSubmit()) return
+    if (!screen || busy || isDialogBusyRef.current() || !askedKey || !submitGuard.canSubmit()) return
     submitGuard.markSubmit()
+    ownBusyRef.current = true
     const q = askedKey
     setOwn({ busy: true, error: '', stuck: '' })
     codexAnswerWith(target, screen, n, words, () => openNow.current && document.visibilityState === 'visible')
       .then(() => {
+        ownBusyRef.current = false
         clearIf(words)
         setOwn({ busy: false, error: '', stuck: '' })
         onClose()
       })
       .catch((e) => {
+        ownBusyRef.current = false
+        submitGuard.reset?.()
         if (e instanceof ApiError && e.code === 'not_waiting') {
           setOwn({ busy: false, error: '', stuck: '' })
           void handleNotWaiting()
@@ -417,7 +437,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
       })
   }
   return (
-    <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />}>
+    <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />} dialogProps={{ 'aria-busy': busy }}>
       {agent.title && <p className="hint reply-sub">{agent.title}</p>}
       {failed ? (
         <LoadError onRetry={() => void load()} />
@@ -474,7 +494,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => !busy && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="reply-key" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="reply-what" title={c.original || undefined}>
@@ -497,7 +517,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               cxq
                 ? (e) => {
                     e.preventDefault()
-                    if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
+                    if (!busy && cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
                   }
                 : submit
             }
@@ -506,7 +526,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               className="input"
               value={text}
               maxLength={2000}
-              disabled={cxStuck}
+              disabled={cxStuck || busy}
               placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
               aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
               autoCapitalize="none"
@@ -522,10 +542,10 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
           </form>
           {cxq && cxWords && <p className="reply-desc">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
           <div className="reply-keys">
-            <button type="button" className={'btn btn-ghost btn-sm' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={confirm.enter}>
+            <button type="button" className={'btn btn-ghost btn-sm' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
               {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'reply.enter')}
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => void send({ keys: ['esc'] })}>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
               {t('reply.esc')}
             </button>
             {opts.length > 0 && (block || questionOnly) && (
@@ -838,8 +858,12 @@ export function InlineReply({
     markSubmit: () => {
       lastSubmitAt.current = Date.now()
     },
+    reset: () => {
+      lastSubmitAt.current = 0
+    },
   }
-  const { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: sending, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const isCardBusyRef = useRef<() => boolean>(() => false)
+  const { screen, setScreen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -847,6 +871,7 @@ export function InlineReply({
     onRefreshStatus,
     onNotWaitingDismiss: onNotWaiting,
     guard: submitGuard,
+    isBusy: () => isCardBusyRef.current(),
     quiet: true,
   })
   // A permission's amend: the person's words with Yes or No (Tab on it, then
@@ -863,11 +888,13 @@ export function InlineReply({
   // (The person's own words go on only while this card is theirs: shown, in front, its page visible — review513/515.)
   const stillHere = () => shownNow.current && activeRef.current && document.visibilityState === 'visible'
   const [amending, setAmending] = useState(false)
+  const amendingRef = useRef(false)
   const [amendError, setAmendError] = useState('')
   const [amendStuck, setAmendStuck] = useState('')
   const amend = (n: number, yes: boolean, words: string) => {
-    if (!screen || amending || !submitGuard.canSubmit()) return
+    if (!screen || amending || isCardBusyRef.current() || !submitGuard.canSubmit()) return
     submitGuard.markSubmit()
+    amendingRef.current = true
     act?.()
     setAmending(true)
     setAmendError('')
@@ -878,6 +905,7 @@ export function InlineReply({
         setSent(on)
       })
       .catch((e) => {
+        submitGuard.reset?.()
         if (e instanceof ApiError && e.code === 'not_waiting') {
           void handleNotWaiting()
           return
@@ -895,17 +923,21 @@ export function InlineReply({
         }
         void load()
       })
-      .finally(() => setAmending(false))
+      .finally(() => {
+        amendingRef.current = false
+        setAmending(false)
+      })
   }
   // A Codex question answered with the person's words: "None of the above"
   // with them, or the choice clicked with them as its note (codexAnswer.ts).
   // Not known what came of it: said so, not offered again on this question.
   const [codexStuck, setCodexStuck] = useState('') // (the question, as codexQuestionKey, whose answer is not known to have gone)
   const codexOwn = (n: number, words: string) => {
-    if (!screen || amending || !submitGuard.canSubmit()) return
+    if (!screen || amending || isCardBusyRef.current() || !submitGuard.canSubmit()) return
     const asked = codexQuestionKey(screen.text)
     if (!asked) return
     submitGuard.markSubmit()
+    amendingRef.current = true
     act?.()
     setAmending(true)
     setAmendError('')
@@ -917,6 +949,7 @@ export function InlineReply({
         setSent(on)
       })
       .catch((e) => {
+        submitGuard.reset?.()
         if (e instanceof ApiError && e.code === 'not_waiting') {
           void handleNotWaiting()
           return
@@ -934,7 +967,10 @@ export function InlineReply({
         }
         void load()
       })
-      .finally(() => setAmending(false))
+      .finally(() => {
+        amendingRef.current = false
+        setAmending(false)
+      })
   }
   // (Its log without a question of Claude Code's not yet answered — in auto
   // mode it writes it only once answered — the one its screen shows, drawn
@@ -958,9 +994,10 @@ export function InlineReply({
     () => setSent(answered.current),
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
-    { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard },
+    { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard, isBusy: () => isCardBusyRef.current() },
   )
   const busy = sending || driven.busy || amending
+  isCardBusyRef.current = () => replyInFlight() || driven.inFlight() || amendingRef.current || busy
   const error = sendError || driven.error || amendError
   const state = !driven.unsure ? read : ({ kind: 'unknown' } as const)
   const onScreen = state.kind === 'question' ? fromScreen : undefined
@@ -1121,7 +1158,7 @@ export function InlineReply({
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, submitGuard.canSubmit)
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1135,7 +1172,7 @@ export function InlineReply({
     held,
     cardRef,
     (k) => {
-      if (!submitGuard.canSubmit()) return
+      if (isCardBusyRef.current() || !submitGuard.canSubmit()) return
       act?.()
       if (cxWords) codexOwn(Number(k), cxWords)
       else confirm.choose(k)
@@ -1222,7 +1259,7 @@ export function InlineReply({
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
           </button>
-          <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={busy} onClick={() => void send({ keys: ['esc'] })}>
+          <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
             {t('convo.pressEscCancel')}
           </button>
         </div>
@@ -1251,7 +1288,7 @@ export function InlineReply({
       ? codexOptions(opts.map((o) => o.label)).map((c, i) => ({ ...opts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
       : opts
   return (
-    <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} onPointerDown={arm} onFocus={arm}>
+    <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} aria-busy={busy} onPointerDown={arm} onFocus={arm}>
       {errorBanner}
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
@@ -1292,7 +1329,7 @@ export function InlineReply({
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => !busy && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>
@@ -1335,7 +1372,7 @@ export function InlineReply({
                   cxq
                     ? (e) => {
                         e.preventDefault()
-                        if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
+                        if (!busy && cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
                       }
                     : submit
                 }
@@ -1344,7 +1381,7 @@ export function InlineReply({
                   className="input"
                   value={text}
                   maxLength={2000}
-                  disabled={cxStuck}
+                  disabled={cxStuck || busy}
                   placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
                   aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
                   autoCapitalize="none"
@@ -1384,13 +1421,13 @@ export function InlineReply({
                 </button>
               )}
               {opts.length === 0 && (
-                <button type="button" className={'btn btn-ghost btn-sm convo-ask-act' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={confirm.enter}>
+                <button type="button" className={'btn btn-ghost btn-sm convo-ask-act' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
                   {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'convo.pressEnter')}
                 </button>
               )}
               {opts.length === 0 && (
                 // (With choices, the last one says no, and Esc does too.)
-                <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => void send({ keys: ['esc'] })}>
+                <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
                   {t('convo.pressEsc')}
                 </button>
               )}

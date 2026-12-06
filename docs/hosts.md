@@ -59,7 +59,7 @@ Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`
 | Parent–child subagent nesting and background task counts | Yes | Active pane only (while open in conversation view) | No |
 | Structured conversation view (turns, tool calls, diffs, search, export) | Yes (any agent pane on Linux) | Active pane only (on Linux, when opened) | No |
 | Direct composer send without stealing terminal focus | Yes (verified foreground process in target pane) | Active pane only (verified foreground process) | No |
-| Permission and question approval cards in conversation view | Yes (rendered and answered directly from the card) | Partial (tool-logged questions appear when viewing the active pane and are answered in the terminal; permission prompts are not in logs so status shows as working) | No |
+| Permission and question approval cards in conversation view | Yes (rendered and answered directly from the card; key-sending controls disable while a request is in flight and multi-select ticks reflect the live terminal screen) | Partial (tool-logged questions appear when viewing the active pane and are answered in the terminal; permission prompts are not in logs so status shows as working) | No |
 | Background Web Push and webhook alerts for waiting/failed agents | Yes (with quick-reply actions on supported platforms) | No background alerts (terminal bell / OSC alerts only) | No (only terminal bell / OSC alerts) |
 | Multi-pane / workspace / tab operations (focus, zoom, rename pane, close pane, launch new agent in pane) | Yes | Limited (session rename/kill; launching a new agent creates a separate `tmux` session) | No |
 | Live pane terminal in session dock | Yes | Yes (active pane) | No |
