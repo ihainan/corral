@@ -1857,6 +1857,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	}
 
 	pongs := make(chan int64, 4)
+	inputNotSent := make(chan struct{}, 1)
 	go func() {
 		defer cancel()
 		for {
@@ -1870,6 +1871,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				}
 				if err := sess.Write(ctx, data); err != nil {
 					if errors.Is(err, term.ErrReconnecting) {
+						select {
+						case inputNotSent <- struct{}{}:
+						default:
+						}
 						continue
 					}
 					if errors.Is(err, term.ErrInputBusy) {
@@ -1963,6 +1968,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			return
 		case ts := <-pongs:
 			if err := writeText(map[string]any{"t": "pong", "ts": ts}); err != nil {
+				return
+			}
+		case <-inputNotSent:
+			if err := writeText(map[string]any{"t": "input_rejected", "reason": "reconnecting"}); err != nil {
 				return
 			}
 		case m := <-sub.Meta:

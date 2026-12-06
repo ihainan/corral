@@ -31,6 +31,7 @@ export type EndedTextKey =
   | 'term.ended.reconnectHostKey'
   | 'term.ended.reconnectSessionGone'
   | 'term.ended.reconnectWindowExceeded'
+  | 'term.ended.reconnectHostChanged'
   | 'term.ended.reconnectStopped'
   | 'term.ended.plainExited'
   | 'term.ended.tmuxExited'
@@ -129,6 +130,7 @@ export function endedBannerModel(input: EndedBannerInput): EndedBannerModel {
         case 'window_exceeded':
           return { textKey: 'term.ended.reconnectWindowExceeded', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
         case 'host_changed':
+          return { textKey: 'term.ended.reconnectHostChanged', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
         case 'no_credential':
         case 'no_host_key':
         case 'jump_failed':

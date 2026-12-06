@@ -1013,6 +1013,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		for _, si := range list {
 			if si.Running && ((herdrName == "" && si.Default) || si.Name == herdrName) {
 				socket = si.SocketPath
+				sess.SetHerdrIdentity(si.SocketPath, si.SessionDir)
 			}
 		}
 		if socket != "" {

@@ -311,6 +311,9 @@ func (f *forwarder) endStream(st *fwdStream) {
 
 // borrow takes a reference on a terminal session's connection.
 func (f *forwarder) borrow(c *ssh.Client) (*fwdConn, error) {
+	if c == nil {
+		return nil, sshx.ErrNilClient
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {

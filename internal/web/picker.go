@@ -252,9 +252,12 @@ func tmuxRenameCommand(oldName, newName, boundID string) string {
 
 // What a host has to choose from.
 type tmuxSession struct {
-	Name     string `json:"name"`
-	Windows  int    `json:"windows"`
-	Attached bool   `json:"attached"` // a client is attached (elsewhere, or a Corral terminal)
+	Name       string `json:"name"`
+	Windows    int    `json:"windows"`
+	Attached   bool   `json:"attached"` // a client is attached (elsewhere, or a Corral terminal)
+	ID         string `json:"-"`        // immutable tmux #{session_id} (e.g. "$0"), when available
+	ServerPID  string `json:"-"`        // tmux server #{pid}, when available
+	SocketPath string `json:"-"`        // tmux server #{socket_path}, when available
 }
 
 type herdrChoice struct {
@@ -280,11 +283,12 @@ type hostChoices struct {
 const probeTimeout = 6 * time.Second
 
 // tmuxListCommand lists the tmux sessions of the user ("name|windows|
-// attached"), after a line "tmux" if tmux is installed. No tmux server
-// running is no sessions; any other failure fails the command. Fixed text.
+// attached|session_id|pid|socket_path"), after a line "tmux" if tmux is
+// installed. No tmux server running is no sessions; any other failure fails the
+// command. Fixed text.
 const tmuxListCommand = `sh -c 'PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 	`command -v tmux >/dev/null 2>&1 || exit 0; echo tmux; ` +
-	`out=$(tmux -u list-sessions -F "#{session_name}|#{session_windows}|#{session_attached}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
+	`out=$(tmux -u list-sessions -F "#{session_name}|#{session_windows}|#{session_attached}|#{session_id}|#{pid}|#{socket_path}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
 	`case "$out" in *"no server running"*|*"(No such file or directory)"*) exit 0;; esac; ` +
 	`printf "%s\n" "$out" >&2; exit 1'`
 
@@ -309,13 +313,28 @@ func probeTmux(ctx context.Context, c *ssh.Client) (state tmuxProbeState, list [
 		return tmuxProbeUnknown, nil, nil
 	}
 	for _, l := range lines[1:] {
-		f := strings.Split(l, "|")
-		if len(f) != 3 || !tmuxNameRE.MatchString(f[0]) {
+		f := strings.SplitN(l, "|", 6)
+		if len(f) < 3 || !tmuxNameRE.MatchString(f[0]) {
 			continue // (a name Corral could not attach by: not offered)
 		}
 		n, _ := strconv.Atoi(f[1])
 		a, _ := strconv.Atoi(f[2])
-		list = append(list, tmuxSession{Name: f[0], Windows: n, Attached: a > 0})
+		ts := tmuxSession{Name: f[0], Windows: n, Attached: a > 0}
+		if len(f) >= 4 && tmuxSessionIDRE.MatchString(f[3]) {
+			ts.ID = f[3]
+		}
+		if len(f) >= 5 && isDigits(f[4]) {
+			if pid, perr := strconv.ParseInt(f[4], 10, 64); perr == nil && pid > 0 {
+				ts.ServerPID = f[4]
+			}
+		}
+		if len(f) >= 6 {
+			sock := unescapeTmuxField(f[5])
+			if isValidTmuxSocketPath(sock) {
+				ts.SocketPath = sock
+			}
+		}
+		list = append(list, ts)
 	}
 	return tmuxProbeInstalled, list, nil
 }

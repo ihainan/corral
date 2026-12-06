@@ -7,12 +7,13 @@ export interface ReconnectBannerProps {
   attempt: number
   nextRetryAt: number
   watch?: boolean
+  inputNotSent?: boolean
   onRetryNow?: () => void | Promise<void>
   onEndSession?: () => void | Promise<void>
   nowMs?: number // optional override for deterministic tests
 }
 
-export function ReconnectBanner({ attempt, nextRetryAt, watch = false, onRetryNow, onEndSession, nowMs }: ReconnectBannerProps) {
+export function ReconnectBanner({ attempt, nextRetryAt, watch = false, inputNotSent = false, onRetryNow, onEndSession, nowMs }: ReconnectBannerProps) {
   const [tick, setTick] = useState(() => nowMs ?? Date.now())
   const [retrying, setRetrying] = useState(false)
   const [ending, setEnding] = useState(false)
@@ -80,6 +81,11 @@ export function ReconnectBanner({ attempt, nextRetryAt, watch = false, onRetryNo
             </button>
           )}
         </span>
+      )}
+      {inputNotSent && (
+        <div className="host-reconnect-note" role="alert">
+          {t('term.hostReconnectInputNotSent')}
+        </div>
       )}
     </div>
   )

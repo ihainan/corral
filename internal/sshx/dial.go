@@ -266,7 +266,7 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(c, chans, reqs)
-	go keepalive(client)
+	go keepalive(client, keepaliveInterval, keepaliveTimeout, keepaliveMaxMisses)
 	if jump != nil {
 		// The connection through the jump host lives as long as both: the
 		// jump connection ending ends it, and it ending (closed here, or by
@@ -315,13 +315,12 @@ var (
 	keepaliveMaxMisses = 3
 )
 
-func keepalive(c *ssh.Client) {
+func keepalive(c *ssh.Client, interval, timeout time.Duration, maxMisses int) {
 	closed := make(chan struct{})
 	go func() {
 		_ = c.Wait()
 		close(closed)
 	}()
-	interval, timeout, maxMisses := keepaliveInterval, keepaliveTimeout, keepaliveMaxMisses
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	misses := 0

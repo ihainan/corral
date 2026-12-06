@@ -251,7 +251,9 @@ If a `tmux` or `herdr` session drops due to a transport failure (not a normal re
 
 - **One loop per `(user, host)`**: All dropped recoverable sessions belonging to the same user on the same host share a single reconnect loop so a sleeping host is never hammered by per-session dials.
 - **Backoff with jitter**: Retries back off through `2s`, `5s`, `10s`, `30s`, and then every `60s` with ±20% random jitter. Users can trigger an immediate attempt from the terminal or conversation banner (**Retry now**, `POST /api/sessions/{id}/reconnect`) or stop retrying (**End session**, `DELETE /api/sessions/{id}`).
-- **In-place reattachment**: Once the host responds, the gateway verifies each session still exists on the host and reattaches them sequentially in place, keeping the same session ID, terminal WebSocket, and Agents list entries (shown as **Reconnecting** while disconnected). Both terminal and conversation views resume automatically without user action.
+- **Input while reconnecting**: Terminal input typed while the host is reconnecting is rejected immediately (never buffered or replayed onto the next connection), and the reconnect banner displays a notice informing the user that the input was not sent.
+- **In-place reattachment with identity verification**: Once the host responds, the gateway verifies each remote session still matches its pre-disconnect identity (`tmux` immutable `#{session_id}` and server PID/socket when bound; `herdr` socket path and session directory when bound), reattaches sequentially in place, re-applies any terminal size confirmed during reconnection, and verifies the remote attach process stays running before publishing `running` and resuming views automatically without user action. Both terminal and conversation views keep the same session ID, terminal WebSocket, and Agents list entries (shown as **Reconnecting** while disconnected).
+- **Administrator visibility**: Sessions in `reconnecting` continue to count toward per-user session quotas, appear in the administrator online sessions list and user detail views with a **Reconnecting** status, and can be ended by an administrator (`POST /api/admin/sessions/{id}/end`).
 - **Gateway restart handoff**: Open-tab heartbeats continue for `reconnecting` sessions; if the gateway restarts while a host is still offline, startup restoration (`CORRAL_RESTORE_SESSIONS`) takes over once the gateway comes back.
 
 ### Stop Conditions and Audit Trail
@@ -260,8 +262,9 @@ Reconnection stops immediately with an explicit reason when any of the following
 
 - SSH authentication fails (`auth_failed`)
 - The target (or jump) host key no longer matches the pinned key (`host_key_mismatch`)
-- The remote `tmux` or `herdr` session no longer exists on the host (`session_not_found`)
-- The user closes/ends the session, deletes or modifies the host, or signs out
-- The session exceeds `CORRAL_RECONNECT_WINDOW` (default `12h`; set to `0` to disable automatic host reconnection)
+- The target (or jump) host configuration—address, port, username, credentials, or jump host—was modified after disconnect (`host_changed`)
+- The remote `tmux` or `herdr` session no longer exists on the host or was replaced by a different session of the same name (`session_not_found`)
+- The user closes/ends the session, deletes the host, or signs out of their last active device (including administrator sign-out-all, `no_login`)
+- The session exceeds `CORRAL_RECONNECT_WINDOW` (default `12h`; set to `0` to disable automatic host reconnection; enforced by both the reconnect loop and a session-reaper safety net as `window_exceeded`)
 
-Plain shell sessions and hosts without saved credentials (`ask` auth) or pinned host keys are not auto-reconnected and keep their immediate `lost` behavior. Successful reattachments are audited as `session.reconnect` (recording attempt count and disconnect duration), and abandoned loops are audited as `session.reconnect_failed` (recording the stop reason).
+Plain shell sessions and hosts without saved credentials (`ask` auth) or pinned host keys are not auto-reconnected and keep their immediate `lost` behavior. Successful reattachments are audited as `session.reconnect` (recording attempt count and disconnect duration) only after the remote attach process is confirmed running, and abandoned loops are audited as `session.reconnect_failed` (recording the stop reason) only when the session was not already closed by the user or an administrator.

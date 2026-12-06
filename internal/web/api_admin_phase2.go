@@ -82,9 +82,9 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	running := s.terms.RunningAll()
+	active := s.terms.ActiveAll()
 	sessions := make([]adminSessionView, 0)
-	for _, sess := range running {
+	for _, sess := range active {
 		if sess.OwnerID != u.ID {
 			continue
 		}
@@ -95,17 +95,20 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 		if persistence == store.PersistNone {
 			muxName = ""
 		}
+		ev := sess.StateEvent()
 		sessions = append(sessions, adminSessionView{
-			ID:              sess.ID,
-			UserID:          sess.OwnerID,
-			Username:        u.Username,
-			UserDisplayName: u.DisplayName,
-			UserAvatarAt:    u.AvatarAt,
-			HostName:        sess.HostName,
-			Persistence:     persistence,
-			MuxSession:      muxName,
-			CreatedAt:       sess.Created.Unix(),
-			LastActivityAt:  sess.LastActivityAt(),
+			ID:               sess.ID,
+			UserID:           sess.OwnerID,
+			Username:         u.Username,
+			UserDisplayName:  u.DisplayName,
+			UserAvatarAt:     u.AvatarAt,
+			HostName:         sess.HostName,
+			Persistence:      persistence,
+			MuxSession:       muxName,
+			State:            ev.State,
+			ReconnectAttempt: ev.Attempt,
+			CreatedAt:        sess.Created.Unix(),
+			LastActivityAt:   sess.LastActivityAt(),
 		})
 	}
 	sort.Slice(sessions, func(i, j int) bool {

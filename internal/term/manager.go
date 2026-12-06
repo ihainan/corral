@@ -9,6 +9,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -21,7 +22,34 @@ var (
 	ErrTooMany  = errors.New("too many open sessions")
 	// ErrClosing: the gateway is stopping; no session is started any more.
 	ErrClosing = errors.New("the gateway is stopping")
+	// ErrRemoteSessionGone: Reattach verified that the bound remote tmux/herdr
+	// session no longer exists (e.g. identity mismatch or missing multiplexer).
+	ErrRemoteSessionGone = errors.New("remote session no longer exists")
 )
+
+// AttachExitError indicates that a remote attach command exited immediately
+// during Reattach verification before the session could be marked running.
+type AttachExitError struct {
+	Status int
+}
+
+func (e *AttachExitError) Error() string {
+	return fmt.Sprintf("remote attach exited immediately with status %d", e.Status)
+}
+
+// ReattachOptions customizes Manager.Reattach.
+type ReattachOptions struct {
+	// PreExec, when set, is called right before starting the remote attach
+	// command (after PTY setup); an error aborts reattach without running it.
+	PreExec func(ctx context.Context) error
+}
+
+// reattachVerifyWait is how long Reattach waits after starting the remote
+// attach command to confirm it does not exit immediately before publishing
+// StateRunning. Variable so tests may adjust it.
+var reattachVerifyWait = 200 * time.Millisecond
+
+const tmuxAttachIdentityExit = 11
 
 const (
 	setupTimeout = 20 * time.Second // PTY + shell request after the SSH handshake
@@ -40,18 +68,22 @@ const (
 )
 
 type Manager struct {
-	mu            sync.Mutex
-	sessions      map[string]*Session
-	pending       map[int64]int // reserved slots per user (dialing, not yet registered)
-	detachTimeout time.Duration
-	maxPerUser    int
-	OnEnd         func(s *Session, state string, duration time.Duration)
+	mu              sync.Mutex
+	sessions        map[string]*Session
+	pending         map[int64]int // reserved slots per user (dialing, not yet registered)
+	detachTimeout   time.Duration
+	reconnectWindow time.Duration
+	maxPerUser      int
+	OnEnd           func(s *Session, state string, duration time.Duration)
 	// OnLost, when set, is called when a session's SSH transport drops
 	// unexpectedly (not a remote exit, not Close/pendingCloseReason, not gateway
 	// shutdown). Return true if the caller transitioned the session via
 	// s.EnterReconnecting and took over reconnection; return false to end in StateLost.
-	OnLost        func(s *Session, oldClient *ssh.Client) bool
-	OnAlert       func(s *Session, a Alert) // bells and notification escapes in output, called from one worker
+	OnLost func(s *Session, oldClient *ssh.Client) bool
+	// OnReconnectExpired, when set, is called when the reaper ends a
+	// StateReconnecting session whose reconnect window has elapsed.
+	OnReconnectExpired func(s *Session, disconnectedAt time.Time, attempts int)
+	OnAlert            func(s *Session, a Alert) // bells and notification escapes in output, called from one worker
 	// NewRecorder, when set, is asked for a recorder for each new session
 	// before its output starts; nil means that session is not recorded.
 	NewRecorder func(s *Session) Recorder
@@ -60,13 +92,15 @@ type Manager struct {
 	spilled     []*Session // sessions whose alert did not fit in alerts; each at most once
 	stop        chan struct{}
 
-	// closing: BeginShutdown was called (under mu): nothing is reserved,
-	// started or published after it. ops counts Starts under way (from
-	// their admission, under mu, to their session published or ended);
-	// ends counts onEnd calls under way (see Session.end).
-	closing bool
+	// closing: BeginShutdown was called (stored under mu, readable lock-free):
+	// nothing is reserved, started, reattached, or published after it. ops
+	// counts Starts and Reattaches under way; ends counts onEnd calls under way.
+	closing atomic.Bool
 	ops     sync.WaitGroup
 	ends    sync.WaitGroup
+
+	// Optional test hooks (nil in production).
+	beforeReattachInstall func()
 }
 
 // alertQueue bounds sessions waiting for the alert worker; alertRetry is how
@@ -91,6 +125,14 @@ func (m *Manager) SetDetachTimeout(d time.Duration) {
 	}
 	m.mu.Lock()
 	m.detachTimeout = d
+	m.mu.Unlock()
+}
+
+// SetReconnectWindow sets the fallback maximum duration a StateReconnecting
+// session may remain before the reaper terminates it with window_exceeded.
+func (m *Manager) SetReconnectWindow(d time.Duration) {
+	m.mu.Lock()
+	m.reconnectWindow = d
 	m.mu.Unlock()
 }
 
@@ -156,15 +198,13 @@ func (m *Manager) spill(s *Session) {
 // it as the gateway's stop: ReasonShutdown).
 func (m *Manager) BeginShutdown() {
 	m.mu.Lock()
-	m.closing = true
+	m.closing.Store(true)
 	m.mu.Unlock()
 }
 
-// Closing is true once BeginShutdown was called.
+// Closing is true once BeginShutdown was called. Safe to call under any lock.
 func (m *Manager) Closing() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.closing
+	return m.closing.Load()
 }
 
 // WaitStarts waits for the Starts under way to publish or end their
@@ -280,7 +320,7 @@ func (r *Reservation) Release() {
 func (m *Manager) Reserve(owner int64) (*Reservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closing {
+	if m.closing.Load() {
 		return nil, ErrClosing
 	}
 	if m.countRunning(owner)+m.pending[owner] >= m.maxPerUser {
@@ -308,7 +348,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	defer res.Release()
 	// (Admitted, and counted, in one: a stop begun after this waits for it.)
 	m.mu.Lock()
-	if m.closing {
+	if m.closing.Load() {
 		m.mu.Unlock()
 		client.Close()
 		return nil, ErrClosing
@@ -329,6 +369,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		s        *Session
 		pumps    *sync.WaitGroup
 		stdin    io.WriteCloser
+		input    chan []byte
 		connStop chan struct{}
 		err      error
 	}
@@ -408,11 +449,12 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			return
 		}
 		connStop := make(chan struct{})
+		input := make(chan []byte, inputQueue)
 		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
 			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
-			client: client, ssh: sess, stdin: stdin, input: make(chan []byte, inputQueue),
+			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
 			onAlert: m.OnAlert, alertq: m.alerts, spill: m.spill, ends: &m.ends,
@@ -426,9 +468,9 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			s.rec = m.NewRecorder(s)
 		}
 		pumps.Add(2)
-		go s.pumpWG(stdout, pumps)
-		go s.pumpWG(stderr, pumps)
-		done <- setup{sess: sess, s: s, pumps: pumps, stdin: stdin, connStop: connStop}
+		go s.pumpWG(stdout, pumps, 1)
+		go s.pumpWG(stderr, pumps, 1)
+		done <- setup{sess: sess, s: s, pumps: pumps, stdin: stdin, input: input, connStop: connStop}
 	}()
 
 	// abandon drops a session set up after we gave up on it, recording included.
@@ -507,7 +549,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	// (Decided once, under mu: published, a stop or a cancel after is the
 	// stop's to end. review523-1)
 	m.mu.Lock()
-	closing, gaveUp := m.closing, ctx.Err()
+	closing, gaveUp := m.closing.Load(), ctx.Err()
 	if !closing && gaveUp == nil {
 		m.sessions[s.ID] = s
 	}
@@ -539,19 +581,24 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		go lateFallback(s)
 	}
 
-	go s.writer(st.stdin, st.connStop)
-	m.watchTransport(s, 1, client, st.sess, st.pumps, releaseTerm)
+	waitDone := make(chan error, 1)
+	go func() {
+		err := st.sess.Wait()
+		releaseTerm()
+		waitDone <- err
+	}()
+	go s.writer(st.stdin, st.input, st.connStop)
+	m.watchTransport(s, 1, client, waitDone, st.pumps)
 	return s, nil
 }
 
 // watchTransport monitors a session's active SSH session and client for generation
 // gen. Remaining output is drained first, and an explicit exit status wins over
 // "connection lost".
-func (m *Manager) watchTransport(s *Session, gen uint64, client *ssh.Client, sshSess *ssh.Session, pumps *sync.WaitGroup, releaseTerm func()) {
+func (m *Manager) watchTransport(s *Session, gen uint64, client *ssh.Client, waitDone <-chan error, pumps *sync.WaitGroup) {
 	exited := make(chan struct{})
 	go func() {
-		err := sshSess.Wait()
-		releaseTerm()
+		err := <-waitDone
 		var exit *ssh.ExitError
 		switch {
 		case err == nil:
@@ -589,12 +636,50 @@ func (m *Manager) handleLost(s *Session, gen uint64, oldClient *ssh.Client) {
 	s.endForGen(gen, StateLost, -1, "connection lost", "")
 }
 
+// isTmuxSessionID reports whether id has the exact form "$<digits>".
+func isTmuxSessionID(id string) bool {
+	if len(id) < 2 || id[0] != '$' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isPositiveDigits reports whether s consists of ASCII digits representing a positive integer.
+func isPositiveDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		if s[i] != '0' {
+			nonZero = true
+		}
+	}
+	return nonZero
+}
+
 // Reattach attaches a new SSH client to an existing StateReconnecting tmux or
 // herdr session in place, preserving its session ID, output ring, and viewers.
 // On every failure path client is closed.
-func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) error {
+func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, opts ...ReattachOptions) error {
+	if client == nil {
+		return sshx.ErrNilClient
+	}
+	var opt ReattachOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
 	m.mu.Lock()
-	if m.closing {
+	if m.closing.Load() {
 		m.mu.Unlock()
 		client.Close()
 		return ErrClosing
@@ -611,6 +696,11 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) 
 	if persistence != "tmux" && persistence != "herdr" {
 		client.Close()
 		return errors.New("session is not recoverable")
+	}
+	boundID := s.CurrentTmuxSessionID()
+	boundPID, boundSock := s.CurrentTmuxServerIdentity()
+	if !isPositiveDigits(boundPID) {
+		boundPID = ""
 	}
 	cols, rows := s.Size()
 	cols, rows = clamp(cols, 20, 1000, 80), clamp(rows, 5, 500, 24)
@@ -669,9 +759,19 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) 
 			fail(ctx.Err())
 			return
 		}
+		if opt.PreExec != nil {
+			if err := opt.PreExec(ctx); err != nil {
+				fail(err)
+				return
+			}
+		}
 		switch persistence {
 		case "tmux":
-			err = sess.Start(TmuxAttachCommand(muxName))
+			if isTmuxSessionID(boundID) {
+				err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock))
+			} else {
+				err = sess.Start(TmuxAttachCommand(muxName))
+			}
 		case "herdr":
 			err = sess.Start(HerdrAttachCommand(muxName))
 		}
@@ -711,18 +811,68 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) 
 		return st.err
 	}
 
+	// Single waiter for st.sess.Wait() that also releases the session quota slot.
+	waitDone := make(chan error, 1)
+	go func() {
+		err := st.sess.Wait()
+		releaseTerm()
+		waitDone <- err
+	}()
+
+	classifyAttachExit := func(werr error) error {
+		var exitErr *ssh.ExitError
+		if errors.As(werr, &exitErr) {
+			if exitErr.ExitStatus() == tmuxAttachIdentityExit || exitErr.ExitStatus() == 127 {
+				return fmt.Errorf("%w: exit status %d", ErrRemoteSessionGone, exitErr.ExitStatus())
+			}
+			return &AttachExitError{Status: exitErr.ExitStatus()}
+		}
+		if werr != nil {
+			return fmt.Errorf("remote attach exited: %w", werr)
+		}
+		return &AttachExitError{Status: 0}
+	}
+
+	// Confirm the remote attach process is actually running (did not exit
+	// immediately because the remote session disappeared or mismatched) before
+	// publishing StateRunning and allowing the caller to audit session.reconnect.
+	if wait := reattachVerifyWait; wait > 0 {
+		verifyTimer := time.NewTimer(wait)
+		select {
+		case werr := <-waitDone:
+			verifyTimer.Stop()
+			client.Close()
+			return classifyAttachExit(werr)
+		case <-ctx.Done():
+			verifyTimer.Stop()
+			client.Close()
+			st.sess.Close()
+			return ctx.Err()
+		case <-verifyTimer.C:
+		}
+	}
+
+	if hook := m.beforeReattachInstall; hook != nil {
+		hook()
+	}
+
+	// Acquire only Session.sizeMu -> Session.mu (never Manager.mu; Closing() is lock-free).
 	s.sizeMu.Lock()
 	s.mu.Lock()
-	if s.state != StateReconnecting || m.Closing() || ctx.Err() != nil {
-		closing := m.Closing()
+	select {
+	case werr := <-waitDone:
+		s.mu.Unlock()
+		s.sizeMu.Unlock()
+		client.Close()
+		return classifyAttachExit(werr)
+	default:
+	}
+	closing := m.closing.Load()
+	if s.state != StateReconnecting || closing || ctx.Err() != nil {
 		s.mu.Unlock()
 		s.sizeMu.Unlock()
 		client.Close()
 		st.sess.Close()
-		go func() {
-			_ = st.sess.Wait()
-			releaseTerm()
-		}()
 		if closing {
 			return ErrClosing
 		}
@@ -735,29 +885,44 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) 
 	gen := s.connGen
 	s.lostHandling = false
 	connStop := make(chan struct{})
+	input := make(chan []byte, inputQueue)
 	s.connStop = connStop
+	s.input = input
 	s.client = client
 	s.ssh = st.sess
 	s.stdin = st.stdin
 	s.winch = st.sess.WindowChange
 	s.ptySize = [2]int{cols, rows}
+	wantCols, wantRows := s.cols, s.rows
 	s.state = StateRunning
 	s.reason = ""
 	s.reasonCode = ""
 	s.reconnectAttempt = 0
 	s.nextRetryAt = 0
 	s.disconnectedAt = time.Time{}
+	s.reconnectDeadline = time.Time{}
 	s.touchActivity()
 	pumps := &sync.WaitGroup{}
 	pumps.Add(2)
-	go s.pumpWG(st.stdout, pumps)
-	go s.pumpWG(st.stderr, pumps)
+	go s.pumpWG(st.stdout, pumps, gen)
+	go s.pumpWG(st.stderr, pumps, gen)
 	s.broadcastEventLocked(Event{State: StateRunning, Offset: s.buf.end()}, false)
 	s.mu.Unlock()
+
+	// Re-apply the latest confirmed terminal size (or active Roomy override)
+	// while still holding sizeMu so any resize confirmed during StateReconnecting
+	// reaches the new PTY immediately.
+	if s.roomy != ([2]int{}) {
+		if s.roomy != [2]int{cols, rows} {
+			_ = s.sendSize(s.roomy[0], s.roomy[1])
+		}
+	} else if wantCols >= 2 && wantRows >= 1 && (wantCols != cols || wantRows != rows) {
+		_ = s.sendSize(wantCols, wantRows)
+	}
 	s.sizeMu.Unlock()
 
-	go s.writer(st.stdin, connStop)
-	m.watchTransport(s, gen, client, st.sess, pumps, releaseTerm)
+	go s.writer(st.stdin, input, connStop)
+	m.watchTransport(s, gen, client, waitDone, pumps)
 	return nil
 }
 
@@ -801,6 +966,23 @@ func TmuxAttachCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// TmuxAttachByIDCommand verifies that tmux's immutable #{session_id} (and
+// #{pid} / socket path when known) still match the session originally attached
+// before exec'ing `tmux attach-session -t "$sessionID"`. Exits 11 on mismatch
+// or disappearance, 127 when tmux is missing; never starts a new session or
+// falls back to a shell. Fixed script with validated, shell-quoted arguments.
+func TmuxAttachByIDCommand(sessionID, serverPID, socketPath string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
+		`if [ -n "$3" ]; then cur=$(tmux -u -S "$3" display-message -p -t "$1:" '#{session_id}|#{pid}' 2>/dev/null || true); ` +
+		`else cur=$(tmux -u display-message -p -t "$1:" '#{session_id}|#{pid}' 2>/dev/null || true); fi; ` +
+		`case "$cur" in "$1|"*) ;; *) exit 11 ;; esac; ` +
+		`if [ -n "$2" ] && [ "${cur#*|}" != "$2" ]; then exit 11; fi; ` +
+		`if [ -n "$3" ]; then exec tmux -u -S "$3" attach-session -t "$1"; else exec tmux -u attach-session -t "$1"; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(serverPID) + " " + sshx.QuoteShell(socketPath)
 }
 
 // HerdrAttachCommand is HerdrCommand with no shell where herdr is missing.
@@ -1063,8 +1245,10 @@ func (s *Session) endedAtTime() time.Time {
 	return s.endedAt
 }
 
-// reap closes sessions nobody has looked at for detachTimeout and forgets
-// finished ones after a short grace period.
+// reap closes sessions nobody has looked at for detachTimeout, ends any
+// StateReconnecting session that exceeded its reconnect window (safety net in
+// case a reconnect loop exited unexpectedly), and forgets finished ones after
+// a short grace period.
 func (m *Manager) reap() {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
@@ -1074,29 +1258,57 @@ func (m *Manager) reap() {
 			return
 		case <-t.C:
 		}
-		now := time.Now()
-		var idle []*Session
-		m.mu.Lock()
-		for id, s := range m.sessions {
-			s.mu.Lock()
-			state, idleSince, endedAt := s.state, s.idleSince, s.endedAt
-			s.mu.Unlock()
-			if state == StateReconnecting {
-				continue
+		m.reapOnce(time.Now())
+	}
+}
+
+// ReapAt runs one reaper pass as of now (used by the background loop and tests).
+func (m *Manager) ReapAt(now time.Time) { m.reapOnce(now) }
+
+func (m *Manager) reapOnce(now time.Time) {
+	type expiredReconn struct {
+		s              *Session
+		gen            uint64
+		disconnectedAt time.Time
+		attempts       int
+	}
+	var idle []*Session
+	var expired []expiredReconn
+	m.mu.Lock()
+	detachTimeout := m.detachTimeout
+	reconnectWindow := m.reconnectWindow
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		state, idleSince, endedAt := s.state, s.idleSince, s.endedAt
+		connGen, disconnectedAt, deadline, attempts := s.connGen, s.disconnectedAt, s.reconnectDeadline, s.reconnectAttempt
+		s.mu.Unlock()
+		if state == StateReconnecting {
+			over := (!deadline.IsZero() && !now.Before(deadline)) ||
+				(deadline.IsZero() && reconnectWindow > 0 && !disconnectedAt.IsZero() && !now.Before(disconnectedAt.Add(reconnectWindow)))
+			if over {
+				expired = append(expired, expiredReconn{s: s, gen: connGen, disconnectedAt: disconnectedAt, attempts: attempts})
 			}
-			if state != StateRunning {
-				if now.Sub(endedAt) > exitedLinger {
-					delete(m.sessions, id)
-				}
-				continue
-			}
-			if !idleSince.IsZero() && now.Sub(idleSince) > m.detachTimeout {
-				idle = append(idle, s)
-			}
+			continue
 		}
-		m.mu.Unlock()
-		for _, s := range idle {
-			s.Close("no viewer for too long")
+		if state != StateRunning {
+			if now.Sub(endedAt) > exitedLinger {
+				delete(m.sessions, id)
+			}
+			continue
+		}
+		if !idleSince.IsZero() && now.Sub(idleSince) > detachTimeout {
+			idle = append(idle, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range idle {
+		s.Close("no viewer for too long")
+	}
+	for _, item := range expired {
+		if item.s.FailReconnectForGen(item.gen, "reconnect window exceeded", "window_exceeded") {
+			if m.OnReconnectExpired != nil {
+				m.OnReconnectExpired(item.s, item.disconnectedAt, item.attempts)
+			}
 		}
 	}
 }

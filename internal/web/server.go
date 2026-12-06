@@ -236,6 +236,14 @@ func New(d Deps) *Server {
 	go s.fwd.reap()
 	s.terms.OnAlert = s.onTerminalAlert
 	s.terms.OnLost = s.onSessionLost
+	s.terms.SetReconnectWindow(s.cfg.EffectiveReconnectWindow())
+	s.terms.OnReconnectExpired = func(sess *term.Session, disconnectedAt time.Time, attempts int) {
+		s.auditReconnectFailed(&reconnectEntry{
+			sess:           sess,
+			disconnectedAt: disconnectedAt,
+			attempts:       attempts,
+		}, nil, nil, "reconnect window exceeded", ReconnectReasonWindowExceeded)
+	}
 	prevEnd := s.terms.OnEnd
 	s.terms.OnEnd = func(sess *term.Session, state string, d time.Duration) {
 		s.removeReconnectingSession(sess)

@@ -201,6 +201,12 @@ html.term-mode body { position: fixed; inset: 0; }
   line-height: var(--lh-note);
   min-height: 28px;
 }
+.host-reconnect-note {
+  flex: 1 0 100%;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-muted);
+}
 @media (max-width: 599.98px) {
   .host-reconnect-actions {
     width: 100%;

@@ -64,6 +64,9 @@ type slotPool struct {
 
 // take reserves one slot on c up to limit; release is safe to call twice.
 func (p *slotPool) take(c *ssh.Client, limit int) (release func(), ok bool) {
+	if c == nil {
+		return nil, false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ops[c] >= limit {
@@ -80,6 +83,9 @@ func (p *slotPool) take(c *ssh.Client, limit int) (release func(), ok bool) {
 }
 
 func (p *slotPool) inUse(c *ssh.Client) int {
+	if c == nil {
+		return 0
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.ops[c]
@@ -190,6 +196,10 @@ type DialOptions struct {
 // held until it has really ended. The returned connection's reads and writes
 // return at once after Close, whatever the host does.
 func DialVia(ctx context.Context, c *ssh.Client, network, addr string, opt DialOptions) (net.Conn, error) {
+	if c == nil {
+		oneShot(opt.Release)()
+		return nil, ErrNilClient
+	}
 	return openGuarded(ctx, c, network, addr, opt, func() (ssh.Channel, <-chan *ssh.Request, error) {
 		return openForwarded(c, network, addr)
 	})
@@ -298,6 +308,9 @@ func openGuarded(ctx context.Context, c *ssh.Client, network, addr string, opt D
 // ssh.Client.Dial does, but keeps the channel's request stream: it is closed
 // when the channel has really ended, which is what quotas wait for.
 func openForwarded(c *ssh.Client, network, addr string) (ssh.Channel, <-chan *ssh.Request, error) {
+	if c == nil {
+		return nil, nil, ErrNilClient
+	}
 	switch network {
 	case "tcp":
 		host, p, err := net.SplitHostPort(addr)

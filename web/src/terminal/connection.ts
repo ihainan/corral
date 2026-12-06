@@ -42,9 +42,10 @@ export interface Handlers {
   onLive?(): void // the replayed backlog has been delivered
   onHello?(version: string, instance: string): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
   onDropped?(): void // input typed while disconnected was discarded (too much, or too old)
+  onInputRejected?(reason: 'reconnecting'): void // input was not sent because the host transport is reconnecting
 }
 
-export type SendResult = 'sent' | 'queued' | 'dropped'
+export type SendResult = 'sent' | 'queued' | 'dropped' | 'reconnecting'
 
 const PING_EVERY = 15_000
 const PONG_TIMEOUT = 8_000
@@ -67,6 +68,7 @@ export class TermConnection {
   private pongDeadline: number | undefined
   private closed = false
   private ended = false
+  private hostReconnecting = false
   // Input typed while disconnected, with the output position it was typed at.
   private queue: { at: number; data: Uint8Array; offset: number | null }[] = []
   private size: { cols: number; rows: number } | null = null
@@ -121,17 +123,26 @@ export class TermConnection {
     return this.status === 'open' && this.ws?.readyState === WebSocket.OPEN
   }
 
-  // goesAtOnce: input sent now would go out at once (not held, not dropped).
-  goesAtOnce() {
-    return !this.watch && !this.full && this.isOpen() && this.queue.length === 0
+  isHostReconnecting() {
+    return this.hostReconnecting
   }
 
-  // send delivers keyboard input. While reconnecting, a little input is held
-  // for a few seconds; anything larger or older is dropped instead of being
-  // replayed long after the user stopped expecting it.
+  // goesAtOnce: input sent now would go out at once (not held, not dropped).
+  goesAtOnce() {
+    return !this.watch && !this.full && !this.hostReconnecting && this.isOpen() && this.queue.length === 0
+  }
+
+  // send delivers keyboard input. While the browser-to-gateway socket is
+  // reconnecting, a little input is held for a few seconds; while the gateway
+  // is reconnecting to the host, input is rejected immediately (never queued
+  // or replayed) so the user sees it was not sent.
   send(data: string | Uint8Array): SendResult {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
     if (this.watch) return 'dropped'
+    if (this.hostReconnecting) {
+      this.h.onInputRejected?.('reconnecting')
+      return 'reconnecting'
+    }
     if (typeof data === 'string') this.noteText(data)
     if (this.full) {
       this.h.onDropped?.()
@@ -158,6 +169,10 @@ export class TermConnection {
   // sendNow sends at once, or not at all (false) when the connection is not
   // usable now or earlier input still waits; nothing is queued.
   sendNow(data: string): boolean {
+    if (this.hostReconnecting) {
+      this.h.onInputRejected?.('reconnecting')
+      return false
+    }
     if (this.watch || !this.isOpen() || this.queue.length > 0) return false
     this.noteText(data)
     const bytes = new TextEncoder().encode(data)
@@ -266,12 +281,15 @@ export class TermConnection {
           this.offset = m.offset
           this.setStatus('open')
           if (m.state === 'reconnecting') {
+            this.hostReconnecting = true
+            this.queue = []
             this.h.onHostReconnect?.({
               attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
               nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
               reason: typeof m.reason === 'string' ? m.reason : undefined,
             })
           } else if (m.state === 'running') {
+            this.hostReconnecting = false
             this.h.onHostReconnect?.(null)
           }
           // Report this window's size without claiming control on open or
@@ -288,6 +306,8 @@ export class TermConnection {
           this.startPing(ws, gen)
         } else if (m.t === 'state') {
           if (m.state === 'reconnecting') {
+            this.hostReconnecting = true
+            this.queue = []
             this.h.onHostReconnect?.({
               attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
               nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
@@ -296,15 +316,19 @@ export class TermConnection {
             return
           }
           if (m.state === 'running') {
+            this.hostReconnecting = false
             this.h.onHostReconnect?.(null)
             return
           }
+          this.hostReconnecting = false
           this.h.onHostReconnect?.(null)
           this.ended = true
           this.queue = []
           this.drop()
           this.setStatus('ended')
           this.h.onEnd({ state: m.state, code: m.code, reason: m.reason, reasonCode: typeof m.reason_code === 'string' ? m.reason_code : undefined })
+        } else if (m.t === 'input_rejected' && m.reason === 'reconnecting') {
+          this.h.onInputRejected?.('reconnecting')
         } else if (m.t === 'live') {
           this.backlog = false
           this.flushQueue(ws) // caught up: now it can be told whether the screen changed

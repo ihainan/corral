@@ -269,6 +269,8 @@ export interface AdminSession {
   host_name: string
   persistence: 'none' | 'tmux' | 'herdr'
   mux_session?: string
+  state?: 'running' | 'reconnecting'
+  reconnect_attempt?: number
   created_at: number
   last_activity_at: number
 }

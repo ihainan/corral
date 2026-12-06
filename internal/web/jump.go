@@ -39,23 +39,31 @@ func (e *jumpCredentialUnreadableError) Is(target error) bool {
 // storedTarget is what reaching h takes with what is stored: its saved
 // credential, the key pinned for it, and its jump host if it has one.
 func (s *Server) storedTarget(ctx context.Context, h *store.Host) (*sshx.Target, error) {
+	t, _, err := s.storedTargetWithJumpConfig(ctx, h)
+	return t, err
+}
+
+// storedTargetWithJumpConfig is storedTarget that also returns hostConfig of
+// h's jump host (or "" when h has no jump host), read under the jump host's gate.
+func (s *Server) storedTargetWithJumpConfig(ctx context.Context, h *store.Host) (*sshx.Target, string, error) {
 	if h.Auth == store.AuthAsk || h.CredentialID == nil {
-		return nil, errors.New("no stored credential")
+		return nil, "", errors.New("no stored credential")
 	}
 	_, sec, err := s.openCredential(ctx, h.OwnerID, *h.CredentialID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	k, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
 	if err != nil {
-		return nil, errors.New("connect to this host once from a terminal first")
+		return nil, "", errors.New("connect to this host once from a terminal first")
 	}
 	t := &sshx.Target{Address: h.Address, Port: h.Port, User: h.Username, Password: sec.Password, PrivateKey: []byte(sec.PrivateKey),
 		Passphrase: []byte(sec.Passphrase), Pinned: &sshx.Pinned{KeyType: k.KeyType, KeyData: k.KeyData, Fingerprint: k.Fingerprint}}
-	if t.Jump, _, err = s.jumpTarget(ctx, h); err != nil {
-		return nil, err
+	var jumpCfg string
+	if t.Jump, _, jumpCfg, err = s.jumpTargetWithConfig(ctx, h); err != nil {
+		return nil, "", err
 	}
-	return t, nil
+	return t, jumpCfg, nil
 }
 
 // jumpTarget is what reaching h's jump host takes, or nil without one,
@@ -63,37 +71,42 @@ func (s *Server) storedTarget(ctx context.Context, h *store.Host) (*sshx.Target,
 // the jump host's turn held, so that an edit of it (credential, address and
 // key are saved one after another) is never seen half done.
 func (s *Server) jumpTarget(ctx context.Context, h *store.Host) (*sshx.Target, int64, error) {
+	t, ver, _, err := s.jumpTargetWithConfig(ctx, h)
+	return t, ver, err
+}
+
+func (s *Server) jumpTargetWithConfig(ctx context.Context, h *store.Host) (*sshx.Target, int64, string, error) {
 	if h.JumpHostID == nil {
-		return nil, 0, nil
+		return nil, 0, "", nil
 	}
 	release, err := s.hostGate.acquire(ctx, [2]int64{h.OwnerID, *h.JumpHostID})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	defer release()
 	j, err := s.store.Host(ctx, h.OwnerID, *h.JumpHostID)
 	if err != nil {
-		return nil, 0, errJumpGone
+		return nil, 0, "", errJumpGone
 	}
 	if j.JumpHostID != nil {
-		return nil, 0, errJumpChained
+		return nil, 0, "", errJumpChained
 	}
 	if j.Auth == store.AuthAsk || j.CredentialID == nil {
-		return nil, 0, errJumpNoCredential
+		return nil, 0, "", errJumpNoCredential
 	}
 	_, sec, err := s.openCredential(ctx, j.OwnerID, *j.CredentialID)
 	if err != nil {
 		if errors.Is(err, vault.ErrDecrypt) {
-			return nil, 0, &jumpCredentialUnreadableError{HostID: j.ID, HostName: j.Name}
+			return nil, 0, "", &jumpCredentialUnreadableError{HostID: j.ID, HostName: j.Name}
 		}
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	k, err := s.store.HostKey(ctx, j.OwnerID, j.ID)
 	if err != nil {
-		return nil, 0, errJumpNotTrusted
+		return nil, 0, "", errJumpNotTrusted
 	}
 	return &sshx.Target{Address: j.Address, Port: j.Port, User: j.Username, Password: sec.Password, PrivateKey: []byte(sec.PrivateKey),
-		Passphrase: []byte(sec.Passphrase), Pinned: &sshx.Pinned{KeyType: k.KeyType, KeyData: k.KeyData, Fingerprint: k.Fingerprint}}, j.ConnVersion, nil
+		Passphrase: []byte(sec.Passphrase), Pinned: &sshx.Pinned{KeyType: k.KeyType, KeyData: k.KeyData, Fingerprint: k.Fingerprint}}, j.ConnVersion, hostConfig(j), nil
 }
 
 // jumpProblem is the user-facing code for a failure to reach a host through

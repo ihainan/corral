@@ -3,6 +3,14 @@
 // The gateway, not the browser, holds the SSH connection. Browsers come and go
 // (phones suspend tabs within seconds of locking); a session keeps running and
 // keeps a window of recent output so a returning browser can catch up exactly.
+//
+// Lock order within package term (strictly acyclic; never invert):
+//
+//	Manager.mu -> Session.sizeMu -> Session.mu -> Manager.spillMu
+//
+// No path acquires Manager.mu while holding Session.sizeMu or Session.mu, and
+// external callbacks (OnEnd, OnLost, OnAlert, OnFallback, OnReconnectExpired)
+// are never invoked while holding any of these locks.
 package term
 
 import (
@@ -195,16 +203,18 @@ type Session struct {
 	TmuxSession    string
 	TmuxSessionID  string
 	TmuxServerPID  string
-	TmuxSocketPath string
-	TmuxPrefix     string
-	HerdrSession   string
-	DisplayName    string
-	NoMux          bool
+	TmuxSocketPath  string
+	TmuxPrefix      string
+	HerdrSession    string
+	HerdrSocketPath string
+	HerdrSessionDir string
+	DisplayName     string
+	NoMux           bool
 
 	client *ssh.Client
 	ssh    *ssh.Session
 	stdin  io.WriteCloser
-	input  chan []byte
+	input  chan []byte // replaced on each connection generation; guarded by mu
 	pumps  sync.WaitGroup // kept for unit tests calling pump directly; Start/Reattach use per-generation WaitGroups
 
 	// sizeMu puts changes of the remote terminal size in one order: it is
@@ -229,6 +239,7 @@ type Session struct {
 	reconnectAttempt   int           // 1-based attempt number while StateReconnecting
 	nextRetryAt        int64         // unix ms of next scheduled reconnect attempt
 	disconnectedAt     time.Time     // when current reconnect cycle began
+	reconnectDeadline  time.Time     // deadline after which the reaper ends a stuck reconnecting session
 	cols               int
 	rows               int
 	sizeBy             string                 // the viewer (window) in charge of the size; "" if none, or it left
@@ -621,10 +632,27 @@ func (s *Session) State() string {
 	return s.state
 }
 
-// pump copies remote output into the ring and fans it out to viewers.
-func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps) }
+// ConnGen returns the current SSH transport generation counter of the session.
+func (s *Session) ConnGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connGen
+}
 
-func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup) {
+// SetReconnectDeadline records the latest time a StateReconnecting session may
+// keep waiting before the manager's reaper terminates it with window_exceeded.
+func (s *Session) SetReconnectDeadline(deadline time.Time) {
+	s.mu.Lock()
+	if s.state == StateReconnecting {
+		s.reconnectDeadline = deadline
+	}
+	s.mu.Unlock()
+}
+
+// pump copies remote output into the ring and fans it out to viewers.
+func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps, 0) }
+
+func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 	defer wg.Done()
 	buf := make([]byte, readChunk)
 	for {
@@ -632,6 +660,10 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup) {
 		if n > 0 {
 			var notifyFallback func(*Session)
 			s.mu.Lock()
+			if gen != 0 && (s.connGen != gen || s.state != StateRunning) {
+				s.mu.Unlock()
+				return
+			}
 			data := buf[:n]
 			if s.mux != nil && !s.mux.done {
 				var fellBack bool
@@ -645,6 +677,8 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup) {
 					s.TmuxSocketPath = ""
 					s.TmuxPrefix = ""
 					s.HerdrSession = ""
+					s.HerdrSocketPath = ""
+					s.HerdrSessionDir = ""
 					s.NoMux = true
 					if first && s.published && s.onFallback != nil {
 						notifyFallback = s.onFallback
@@ -659,23 +693,42 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup) {
 		}
 		if err != nil {
 			s.mu.Lock()
-			s.finishMuxProbeLocked()
+			if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
+				s.finishMuxProbeLocked()
+			}
 			s.mu.Unlock()
 			return
 		}
 	}
 }
 
-// writer is the only goroutine that writes to the remote stdin, so a host that
-// stops reading input blocks this goroutine instead of request handlers.
-func (s *Session) writer(stdin io.WriteCloser, stop <-chan struct{}) {
+// writer is the only goroutine that writes to the remote stdin for one
+// connection generation, so a host that stops reading input blocks this
+// goroutine instead of request handlers. Each connection generation owns its
+// own input channel and stop channel, so an older writer can never consume
+// input queued for a newer connection.
+func (s *Session) writer(stdin io.WriteCloser, input <-chan []byte, stop <-chan struct{}) {
 	for {
 		select {
 		case <-s.finished:
 			return
 		case <-stop:
 			return
-		case p := <-s.input:
+		default:
+		}
+		select {
+		case <-s.finished:
+			return
+		case <-stop:
+			return
+		case p := <-input:
+			select {
+			case <-s.finished:
+				return
+			case <-stop:
+				return
+			default:
+			}
 			if _, err := stdin.Write(p); err != nil {
 				return
 			}
@@ -1001,26 +1054,54 @@ func (s *Session) broadcastSizeLocked(from *Sub, changed bool) {
 	}
 }
 
-// Write queues input. When the host is slow to read, it waits (which pauses
-// reading from the browser, i.e. back-pressure) for up to inputWait, then
-// fails loudly: silently dropping keystrokes could turn a command into another.
+// Write queues input for the currently active connection generation. When the
+// host is slow to read, it waits (which pauses reading from the browser, i.e.
+// back-pressure) for up to inputWait, then fails loudly: silently dropping
+// keystrokes could turn a command into another.
+//
+// Each connection generation has its own input queue and stop channel, and the
+// fast path enqueues while holding s.mu so input can never cross generations.
 func (s *Session) Write(ctx context.Context, p []byte) error {
-	s.mu.Lock()
-	st, stop := s.state, s.connStop
-	s.mu.Unlock()
-	if st == StateReconnecting {
-		return ErrReconnecting
-	}
-	if st != StateRunning {
-		return ErrClosed
-	}
 	for len(p) > 0 {
 		n := min(len(p), inputChunk)
 		chunk := append([]byte(nil), p[:n]...)
+
+		s.mu.Lock()
+		if s.state == StateReconnecting {
+			s.mu.Unlock()
+			return ErrReconnecting
+		}
+		if s.state != StateRunning || s.input == nil {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		in, stop := s.input, s.connStop
+		select {
+		case in <- chunk:
+			s.mu.Unlock()
+			s.touchActivity()
+			p = p[n:]
+			continue
+		default:
+		}
+		s.mu.Unlock()
+
 		t := time.NewTimer(inputWait)
 		select {
-		case s.input <- chunk:
+		case in <- chunk:
 			t.Stop()
+			// If this generation stopped concurrently, do not report success:
+			// its writer checks stop before writing and will not consume chunk.
+			if stop != nil {
+				select {
+				case <-stop:
+					if s.State() == StateReconnecting {
+						return ErrReconnecting
+					}
+					return ErrClosed
+				default:
+				}
+			}
 			s.touchActivity()
 		case <-stop:
 			t.Stop()
@@ -1250,41 +1331,36 @@ func (s *Session) beginLost(gen uint64) bool {
 }
 
 // EnterReconnecting moves a running session whose transport dropped into
-// StateReconnecting, keeping viewers subscribed and the ring buffer intact.
-// Returns false if the session was already closed or transitioned.
+// StateReconnecting, keeping viewers subscribed, the ring buffer intact, and
+// the old (closed) SSH client pointer in place until Reattach swaps in a new
+// one so concurrent side-channel callers receive clean transport errors instead
+// of a nil pointer.
+//
+// Returns false without invoking callbacks if the session was already closed,
+// transitioned, or has a pendingCloseReason (the caller or Manager.handleLost
+// finishes ending it outside any caller-held locks).
 func (s *Session) EnterReconnecting(disconnectedAt time.Time, attempt int, nextRetryAt int64) bool {
 	s.mu.Lock()
-	if s.state != StateRunning {
+	if s.state != StateRunning || s.pendingCloseReason != "" {
 		s.mu.Unlock()
-		return false
-	}
-	if s.pendingCloseReason != "" {
-		reason := s.pendingCloseReason
-		s.mu.Unlock()
-		s.end(StateClosed, 0, reason)
 		return false
 	}
 	s.state = StateReconnecting
 	s.disconnectedAt = disconnectedAt
+	s.reconnectDeadline = time.Time{}
 	s.reconnectAttempt = attempt
 	s.nextRetryAt = nextRetryAt
 	s.reason = "connection lost"
 	s.reasonCode = ""
 	s.finishMuxProbeLocked()
+	// Retain s.client pointing at the closed transport until Reattach replaces
+	// it atomically so side-channel callers never observe a nil *ssh.Client.
 	oldClient, oldSSH := s.client, s.ssh
-	s.client, s.ssh, s.stdin, s.winch = nil, nil, nil, nil
+	s.ssh, s.stdin, s.input, s.winch = nil, nil, nil, nil
 	if s.connStop != nil {
 		close(s.connStop)
 		s.connStop = nil
 	}
-	for {
-		select {
-		case <-s.input:
-		default:
-			goto drained
-		}
-	}
-drained:
 	ev := Event{
 		State:       StateReconnecting,
 		Reason:      s.reason,
@@ -1326,9 +1402,18 @@ func (s *Session) UpdateReconnect(attempt int, nextRetryAt int64) bool {
 }
 
 // FailReconnect terminates a reconnecting session in StateLost with an explicit
-// reason and machine-readable reason code.
-func (s *Session) FailReconnect(reason, reasonCode string) {
-	s.endForGen(0, StateLost, -1, reason, reasonCode)
+// reason and machine-readable reason code. Returns true only if this call
+// transitioned the session from StateReconnecting to StateLost.
+func (s *Session) FailReconnect(reason, reasonCode string) bool {
+	return s.FailReconnectForGen(0, reason, reasonCode)
+}
+
+// FailReconnectForGen is FailReconnect scoped to connection generation gen (0
+// matches any generation). Returns true only if this call transitioned the
+// session from StateReconnecting to StateLost (false if already closed, running,
+// on a newer generation, or superseded by pendingCloseReason).
+func (s *Session) FailReconnectForGen(gen uint64, reason, reasonCode string) bool {
+	return s.endWithOptions(gen, true, StateLost, -1, reason, reasonCode)
 }
 
 // end moves the session to a final state once and tells every viewer. When the
@@ -1338,25 +1423,38 @@ func (s *Session) end(state string, code int, reason string) {
 	s.endForGen(0, state, code, reason, "")
 }
 
-func (s *Session) endForGen(gen uint64, state string, code int, reason, reasonCode string) {
+func (s *Session) endForGen(gen uint64, state string, code int, reason, reasonCode string) bool {
+	return s.endWithOptions(gen, false, state, code, reason, reasonCode)
+}
+
+func (s *Session) endWithOptions(gen uint64, onlyReconnecting bool, state string, code int, reason, reasonCode string) bool {
 	s.mu.Lock()
 	if !IsActiveState(s.state) {
 		s.mu.Unlock()
-		return
+		return false
+	}
+	if onlyReconnecting && s.state != StateReconnecting {
+		s.mu.Unlock()
+		return false
 	}
 	if gen != 0 && s.connGen != gen {
 		s.mu.Unlock()
-		return
+		return false
 	}
+	superseded := false
 	if state != StateClosed && s.pendingCloseReason != "" {
 		state, code, reason, reasonCode = StateClosed, 0, s.pendingCloseReason, ""
+		superseded = true
 	}
 	s.state, s.exitCode, s.reason, s.reasonCode, s.endedAt = state, code, reason, reasonCode, time.Now()
 	s.reconnectAttempt = 0
 	s.nextRetryAt = 0
+	s.reconnectDeadline = time.Time{}
 	s.finishMuxProbeLocked()
+	// Keep s.client non-nil (closed below) so concurrent side-channel callers
+	// never observe a nil *ssh.Client while the session is tearing down.
 	oldClient, oldSSH := s.client, s.ssh
-	s.client, s.ssh, s.stdin, s.winch = nil, nil, nil, nil
+	s.ssh, s.stdin, s.input, s.winch = nil, nil, nil, nil
 	if s.connStop != nil {
 		close(s.connStop)
 		s.connStop = nil
@@ -1390,6 +1488,7 @@ func (s *Session) endForGen(gen uint64, state string, code int, reason, reasonCo
 	if ends {
 		s.ends.Done()
 	}
+	return !superseded
 }
 
 func (s *Session) Close(reason string) { s.end(StateClosed, 0, reason) }
@@ -1466,6 +1565,37 @@ func (s *Session) CurrentHerdrSession() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.HerdrSession
+}
+
+// CurrentHerdrIdentity returns the bound herdr socket path and session directory, if known.
+func (s *Session) CurrentHerdrIdentity() (socketPath, sessionDir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.HerdrSocketPath, s.HerdrSessionDir
+}
+
+// SetHerdrIdentity CAS-binds the herdr session's socket path and session
+// directory. Already-bound non-empty fields are never overwritten with a
+// different value; returns true if the identity matches.
+func (s *Session) SetHerdrIdentity(socketPath, sessionDir string) bool {
+	if socketPath == "" && sessionDir == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.HerdrSocketPath != "" && socketPath != "" && s.HerdrSocketPath != socketPath {
+		return false
+	}
+	if s.HerdrSessionDir != "" && sessionDir != "" && s.HerdrSessionDir != sessionDir {
+		return false
+	}
+	if socketPath != "" {
+		s.HerdrSocketPath = socketPath
+	}
+	if sessionDir != "" {
+		s.HerdrSessionDir = sessionDir
+	}
+	return true
 }
 
 // MuxSnapshot returns the persistence mode and the mux session it is attached

@@ -19,20 +19,22 @@ import (
 // screen previews, or herdr/agent state).
 
 type adminSessionView struct {
-	ID              string `json:"id"`
-	UserID          int64  `json:"user_id"`
-	Username        string `json:"username"`
-	UserDisplayName string `json:"user_display_name"`
-	UserAvatarAt    int64  `json:"user_avatar_at,omitempty"`
-	HostName        string `json:"host_name"`
-	Persistence     string `json:"persistence"` // "none", "tmux", "herdr"
-	MuxSession      string `json:"mux_session,omitempty"`
-	CreatedAt       int64  `json:"created_at"`
-	LastActivityAt  int64  `json:"last_activity_at"`
+	ID               string `json:"id"`
+	UserID           int64  `json:"user_id"`
+	Username         string `json:"username"`
+	UserDisplayName  string `json:"user_display_name"`
+	UserAvatarAt     int64  `json:"user_avatar_at,omitempty"`
+	HostName         string `json:"host_name"`
+	Persistence      string `json:"persistence"` // "none", "tmux", "herdr"
+	MuxSession       string `json:"mux_session,omitempty"`
+	State            string `json:"state"` // "running" or "reconnecting"
+	ReconnectAttempt int    `json:"reconnect_attempt,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
+	LastActivityAt   int64  `json:"last_activity_at"`
 }
 
 func (s *Server) apiAdminListSessions(w http.ResponseWriter, r *http.Request) {
-	running := s.terms.RunningAll()
+	active := s.terms.ActiveAll()
 	users, err := s.store.ListUsers(r.Context())
 	if err != nil {
 		s.internalError(w, r, err)
@@ -42,8 +44,8 @@ func (s *Server) apiAdminListSessions(w http.ResponseWriter, r *http.Request) {
 	for _, u := range users {
 		byID[u.ID] = u
 	}
-	out := make([]adminSessionView, 0, len(running))
-	for _, sess := range running {
+	out := make([]adminSessionView, 0, len(active))
+	for _, sess := range active {
 		persistence, muxName := sess.MuxSnapshot()
 		if persistence == "" {
 			persistence = store.PersistNone
@@ -51,14 +53,17 @@ func (s *Server) apiAdminListSessions(w http.ResponseWriter, r *http.Request) {
 		if persistence == store.PersistNone {
 			muxName = ""
 		}
+		ev := sess.StateEvent()
 		v := adminSessionView{
-			ID:             sess.ID,
-			UserID:         sess.OwnerID,
-			HostName:       sess.HostName,
-			Persistence:    persistence,
-			MuxSession:     muxName,
-			CreatedAt:      sess.Created.Unix(),
-			LastActivityAt: sess.LastActivityAt(),
+			ID:               sess.ID,
+			UserID:           sess.OwnerID,
+			HostName:         sess.HostName,
+			Persistence:      persistence,
+			MuxSession:       muxName,
+			State:            ev.State,
+			ReconnectAttempt: ev.Attempt,
+			CreatedAt:        sess.Created.Unix(),
+			LastActivityAt:   sess.LastActivityAt(),
 		}
 		if u := byID[sess.OwnerID]; u != nil {
 			v.Username = u.Username
@@ -83,13 +88,33 @@ func (s *Server) apiAdminEndSession(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	sess, err := s.terms.GetAny(id)
-	if err != nil || sess.State() != term.StateRunning {
+	if err != nil || !term.IsActiveState(sess.State()) {
 		writeError(w, http.StatusNotFound, "not_found", "no such online session")
 		return
 	}
 	ownerName := ""
 	if u, err := s.store.UserByID(r.Context(), sess.OwnerID); err == nil {
 		ownerName = u.Username
+	}
+	if sess.State() == term.StateReconnecting {
+		persistence, muxName := sess.MuxSnapshot()
+		if persistence == "" {
+			persistence = store.PersistNone
+		}
+		sess.Close(term.ReasonAdminEnded)
+		detail := map[string]any{
+			"kind":     persistence,
+			"result":   "ok",
+			"state":    term.StateReconnecting,
+			"owner":    ownerName,
+			"owner_id": sess.OwnerID,
+		}
+		if muxName != "" {
+			detail["name"] = muxName
+		}
+		s.audit(r, "session.admin_end", sess.ID, detail)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
+		return
 	}
 	s.endSession(w, r, sess, endSessionOpts{
 		auditAction: "session.admin_end",
@@ -100,7 +125,7 @@ func (s *Server) apiAdminEndSession(w http.ResponseWriter, r *http.Request) {
 		closeReason: term.ReasonAdminEnded,
 		// Keep the closed session lingering in Manager so returning tabs see
 		// ReasonAdminEnded ("ended by administrator"), while live lists filter
-		// strictly on StateRunning.
+		// strictly on active states.
 		closeLocal: func() { sess.Close(term.ReasonAdminEnded) },
 	})
 }
@@ -235,9 +260,11 @@ func (s *Server) apiAdminLogoutUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Disconnect active browser WebSockets, pending connects, login-bound
-	// forward accesses, and push subscriptions — without closing running
-	// terminal sessions in s.terms so the user can reattach after signing in.
+	// forward accesses, push subscriptions, and host reconnect loops — without
+	// closing running terminal sessions in s.terms so the user can reattach
+	// after signing in.
 	s.closeSockets(target.ID, "")
+	s.cancelReconnectsNoLogin(target.ID)
 	s.endForwardOtherLogins(target.ID, "")
 	if s.notifier != nil {
 		s.notifier.Revoke(target.ID)

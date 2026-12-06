@@ -716,7 +716,11 @@ export function UserDetailAside({
                   <li className="admin-card" key={s.id}>
                     <div className="admin-card-top">
                       <span className="admin-card-title">{s.host_name}</span>
-                      <span className="admin-badge">{adminSessionModeText(s)}</span>
+                      <span className="admin-badge">
+                        {s.state === 'reconnecting'
+                          ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
+                          : adminSessionModeText(s)}
+                      </span>
                     </div>
                     <dl className="admin-card-meta">
                       <div>
@@ -958,7 +962,15 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     {detail.sessions.map((s) => (
                       <tr key={s.id}>
                         <td title={s.host_name}>{s.host_name}</td>
-                        <td className="desk-dim" title={adminSessionModeText(s)}>{adminSessionModeText(s)}</td>
+                        <td className="desk-dim" title={adminSessionModeText(s)}>
+                          {adminSessionModeText(s)}
+                          {s.state === 'reconnecting' && (
+                            <>
+                              {' '}
+                              <span className="admin-badge">{t('admin.sessions.state.reconnecting')}</span>
+                            </>
+                          )}
+                        </td>
                         <td className="tnum desk-dim" title={formatDateTime(s.created_at * 1000)}>{whenText(s.created_at)}</td>
                         <td className="tnum desk-dim" title={formatDateTime(s.last_activity_at * 1000)}>{whenText(s.last_activity_at)}</td>
                         <td className="admin-col-action">
@@ -975,7 +987,11 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     <li className="admin-card" key={s.id}>
                       <div className="admin-card-top">
                         <span className="admin-card-title">{s.host_name}</span>
-                        <span className="admin-badge">{adminSessionModeText(s)}</span>
+                        <span className="admin-badge">
+                          {s.state === 'reconnecting'
+                            ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
+                            : adminSessionModeText(s)}
+                        </span>
                       </div>
                       <dl className="admin-card-meta">
                         <div>

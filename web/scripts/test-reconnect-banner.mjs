@@ -164,6 +164,154 @@ const { ReconnectBanner } = await import(compUrl)
     endedBannerModel({ ...base, end: { state: 'lost', code: -1, reason: 'window exceeded', reasonCode: 'window_exceeded' } }),
     { textKey: 'term.ended.reconnectWindowExceeded', actionKey: 'term.reopen' },
   )
+  assert.deepEqual(
+    endedBannerModel({ ...base, end: { state: 'lost', code: -1, reason: 'host configuration changed', reasonCode: 'host_changed' } }),
+    { textKey: 'term.ended.reconnectHostChanged', actionKey: 'term.reopen' },
+  )
+}
+
+// 3b. ReconnectBanner shows the input-not-sent hint beneath the banner in zh-CN & en.
+{
+  const now = 1_700_000_000_000
+  i18n.setLang('zh-CN')
+  const htmlZhWarn = renderToStaticMarkup(
+    React.createElement(ReconnectBanner, {
+      attempt: 1,
+      nextRetryAt: now + 5_000,
+      nowMs: now,
+      inputNotSent: true,
+      onRetryNow: () => {},
+      onEndSession: () => {},
+    }),
+  )
+  assert.ok(htmlZhWarn.includes('主机正在重连，刚才的输入未发送，也不会自动补发。'), `zh input warn: ${htmlZhWarn}`)
+
+  i18n.setLang('en')
+  const htmlEnWarn = renderToStaticMarkup(
+    React.createElement(ReconnectBanner, {
+      attempt: 1,
+      nextRetryAt: now + 5_000,
+      nowMs: now,
+      inputNotSent: true,
+      onRetryNow: () => {},
+      onEndSession: () => {},
+    }),
+  )
+  assert.ok(htmlEnWarn.includes('Host is reconnecting — your input was not sent and will not be replayed.'), `en input warn: ${htmlEnWarn}`)
+}
+
+// 3c. TermConnection rejects input during host reconnection without queuing or replaying.
+{
+  const sentFrames = []
+  const instances = []
+  class FakeWebSocket {
+    static OPEN = 1
+    static CONNECTING = 0
+    static CLOSED = 3
+    readyState = FakeWebSocket.OPEN
+    binaryType = 'arraybuffer'
+    onmessage = null
+    onclose = null
+    onerror = null
+    constructor(url) {
+      this.url = url
+      instances.push(this)
+    }
+    send(d) {
+      sentFrames.push(d)
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED
+    }
+  }
+  const origWS = globalThis.WebSocket
+  const origWin = globalThis.window
+  const origLoc = globalThis.location
+  const origDoc = globalThis.document
+  globalThis.WebSocket = FakeWebSocket
+  globalThis.location = { protocol: 'https:', host: 'example.test', pathname: '/sessions/s1', search: '' }
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  globalThis.document = {
+    documentElement: { lang: 'en' },
+    visibilityState: 'visible',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  try {
+    const leaveStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const allowLeave = () => {}\nexport const isActiveTerminalStatus = () => false\nexport const setLeaveGuardTerminal = () => {}\n`,
+    ).toString('base64')}`
+    const storageStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const clearUserStorage = async () => {}\nexport const setStorageUser = () => {}\n`,
+    ).toString('base64')}`
+    const connUrl = loadTs('../src/terminal/connection.ts', {
+      '../leaveGuard': leaveStubUrl,
+      '../storage': storageStubUrl,
+    })
+    const { TermConnection } = await import(connUrl)
+
+    let rejected = 0
+    let hostState = null
+    const conn = new TermConnection('s1', {
+      onReset: () => true,
+      onData: () => true,
+      onStatus: () => {},
+      onEnd: () => {},
+      onLatency: () => {},
+      onHostReconnect: (s) => {
+        hostState = s
+      },
+      onInputRejected: (reason) => {
+        assert.equal(reason, 'reconnecting')
+        rejected++
+      },
+    })
+    const ws = instances.at(-1)
+    ws.onmessage({ data: JSON.stringify({ t: 'hello', offset: 0, reset: false, state: 'running', version: '1', instance: 'a' }) })
+    ws.onmessage({ data: JSON.stringify({ t: 'live' }) })
+    sentFrames.length = 0
+
+    // Enter host reconnecting state.
+    ws.onmessage({ data: JSON.stringify({ t: 'state', state: 'reconnecting', attempt: 1, next_retry_at: Date.now() + 5000 }) })
+    assert.ok(hostState !== null)
+    assert.equal(conn.isHostReconnecting(), true)
+    assert.equal(conn.goesAtOnce(), false)
+
+    // Input during host reconnecting must return 'reconnecting' (not 'sent'/'queued'),
+    // trigger onInputRejected, and never transmit or buffer.
+    assert.equal(conn.send('rm -rf /tmp/test\r'), 'reconnecting')
+    assert.equal(conn.sendNow('ls\r'), false)
+    assert.equal(rejected, 2)
+    assert.equal(sentFrames.length, 0)
+
+    // Server-side input_rejected message also invokes onInputRejected.
+    ws.onmessage({ data: JSON.stringify({ t: 'input_rejected', reason: 'reconnecting' }) })
+    assert.equal(rejected, 3)
+
+    // When host returns to running, nothing from the reconnecting period is replayed.
+    ws.onmessage({ data: JSON.stringify({ t: 'state', state: 'running' }) })
+    assert.equal(hostState, null)
+    assert.equal(conn.isHostReconnecting(), false)
+    assert.equal(sentFrames.length, 0)
+
+    // Fresh input after recovery sends normally.
+    assert.equal(conn.send('echo ok\r'), 'sent')
+    assert.equal(sentFrames.length, 1)
+
+    conn.dispose()
+  } finally {
+    globalThis.WebSocket = origWS
+    globalThis.window = origWin
+    globalThis.location = origLoc
+    globalThis.document = origDoc
+  }
 }
 
 // 4. Push event parser handles session_state messages.

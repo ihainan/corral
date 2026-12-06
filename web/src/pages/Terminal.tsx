@@ -273,6 +273,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
   const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
+  const [reconnectInputWarn, setReconnectInputWarn] = useState(false)
   const [ctrl, setCtrl] = useState<ModState>('off')
   const [alt, setAlt] = useState<ModState>('off')
   const [fn, setFn] = useState(false)
@@ -1112,7 +1113,11 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       },
       onStatus: setStatus,
       onEnd: setEnd,
-      onHostReconnect: setHostReconnect,
+      onHostReconnect: (hr) => {
+        setHostReconnect(hr)
+        if (!hr) setReconnectInputWarn(false)
+      },
+      onInputRejected: () => setReconnectInputWarn(true),
       onLatency: setLatency,
       onSize: (cols, rows, own) => {
         // (Only a change: claims of the same size do not redraw anything.)
@@ -2313,7 +2318,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return
     }
     if (!conn.sendNow(payload)) {
-      toast(t('term.notConnected'), true)
+      toast(t(conn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
       return
     }
     remember(historyKey, draft)
@@ -3520,6 +3525,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           attempt={hostReconnect.attempt}
           nextRetryAt={hostReconnect.nextRetryAt}
           watch={watch}
+          inputNotSent={reconnectInputWarn}
           onRetryNow={async () => {
             try {
               await api('POST', `/api/sessions/${id}/reconnect`)
