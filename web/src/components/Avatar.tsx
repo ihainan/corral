@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { toSafeImageBlob } from '../imageBlob'
 
 // An account's picture (doc UI item 6, 11-24): the one it set in its settings,
 // or else the first letter of its name. Its address names when it was set, so
@@ -69,9 +70,11 @@ export async function pictureSize(file: Blob): Promise<[number, number] | null> 
 // one too big to open, another error if the browser cannot read it.
 export async function squareAvatar(file: Blob): Promise<Blob> {
   if (file.size > AVATAR_MAX_FILE) throw new AvatarTooLarge()
-  const size = await pictureSize(file)
+  const safeFile = toSafeImageBlob(file)
+  if (!safeFile) throw new Error('unsupported picture type')
+  const size = await pictureSize(safeFile)
   if (size && size[0] * size[1] > AVATAR_MAX_PIXELS) throw new AvatarTooLarge()
-  const url = URL.createObjectURL(file)
+  const url = URL.createObjectURL(safeFile)
   try {
     const img = new Image()
     img.src = url

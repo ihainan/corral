@@ -4,7 +4,10 @@ import { ChevronLeft, ChevronRight, Copy, Download, FolderOpen } from 'lucide-re
 import { ApiError, authGen, errorText, onAuthChange } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, HeadTool, useToast } from '../components/ui'
+import { isSafeImageBlob, isSafeRasterImageType, SAFE_RASTER_IMAGE_TYPES, toSafeImageBlob } from '../imageBlob'
 import { FileTypeIcon } from './fileIcons'
+
+export { isSafeImageBlob, isSafeRasterImageType, SAFE_RASTER_IMAGE_TYPES, toSafeImageBlob }
 
 // Pictures of a session's host shown on the page (files/view). Asked for one
 // at a time a session — each is a transfer, and a host's file channels are
@@ -125,8 +128,12 @@ async function fetchPicture(job: Job): Promise<Blob> {
     const res = await fetch(picURL(job.sid, job.path), { credentials: 'same-origin', signal: job.signal })
     if (job.gen !== authGen()) throw new ApiError(401, 'unauthorized', 'signed out') // (asked as another sign-in)
     if (res.ok) {
-      const blob = await res.blob()
+      const headerType = res.headers.get('content-type') ?? ''
+      if (!isSafeRasterImageType(headerType)) throw new ApiError(415, 'not_an_image', 'unsupported image type')
+      const raw = await res.blob()
       if (job.gen !== authGen()) throw new ApiError(401, 'unauthorized', 'signed out')
+      const blob = toSafeImageBlob(raw, headerType)
+      if (!blob) throw new ApiError(415, 'not_an_image', 'unsupported image type')
       keep(keyOf(job.sid, job.path), blob)
       return blob
     }
@@ -147,11 +154,14 @@ async function fetchPicture(job: Job): Promise<Blob> {
   }
 }
 
-// useObjectURL is an object URL of a picture while it is shown.
+// useObjectURL is an object URL of a raster picture while it is shown.
+// Non-raster or unknown MIME types (e.g. image/svg+xml, text/html, empty) are
+// refused so a same-origin blob: URL can never execute scripts if opened in a
+// new tab.
 export function useObjectURL(blob: Blob | null): string | null {
   const [url, setUrl] = useState<string | null>(null)
   useEffect(() => {
-    if (!blob) return setUrl(null)
+    if (!isSafeImageBlob(blob)) return setUrl(null)
     const u = URL.createObjectURL(blob)
     setUrl(u)
     return () => URL.revokeObjectURL(u)

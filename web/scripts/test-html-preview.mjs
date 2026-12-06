@@ -339,10 +339,14 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
 }
 
 // ============================================================================
-// 4. SVG file: toggle button present, defaults to source, toggles to <img src="blob:...">
-//    (no iframe, scripts cannot execute in <img>).
+// 4. SVG file: toggle button present, defaults to source, toggles to
+//    <img src="/api/sessions/.../files/svg?path=..."> (never blob: or data:,
+//    no iframe, never calls createObjectURL).
 // ============================================================================
 {
+  const previewSrc = readSrc('../src/terminal/textPreview.tsx')
+  assert.doesNotMatch(previewSrc, /createObjectURL|useObjectURL|new\s+Blob\b/, 'textPreview.tsx must not create object URLs or Blobs for SVG preview')
+
   const read = { text: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>', size: 60, cut: false }
   const { TextPreview, hooks, blobURLs } = loadTextPreview(makeHooks(), { initialRead: read })
   const render = () => {
@@ -359,19 +363,32 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
   const tree2 = render()
   const imgs = findAll(tree2, (el) => el.type === 'img')
   assert.equal(imgs.length, 1, 'switching .svg to preview must render <img>')
-  assert.match(imgs[0].props.src, /^blob:/, 'SVG preview <img> must use blob: URL')
+  assert.equal(imgs[0].props.src, '/api/sessions/s1/files/svg?path=%2Ftmp%2Fdiagram.svg', 'SVG preview <img> must use sandboxed /files/svg endpoint')
+  assert.doesNotMatch(imgs[0].props.src, /^(?:blob|data):/i, 'SVG preview <img> must never use blob: or data: URL')
+  assert.equal(imgs[0].props.referrerPolicy, 'no-referrer')
   assert.equal(findAll(tree2, (el) => el.type === 'iframe').length, 0, 'SVG preview must not use iframe')
-  assert.equal(blobURLs.length, 1)
-  assert.match(blobURLs[0].blob.type, /^image\/svg\+xml/i)
+  assert.equal(blobURLs.length, 0, 'SVG preview must not call useObjectURL')
 
-  // Fix 1: SVG error clears when the file is re-read with new content (e.g., returning from a hidden tab)
-  // AND when toggling Source -> Preview.
+  // SVG error clears when the file is re-read with new content (e.g., returning from a hidden tab),
+  // when clicking Retry, AND when toggling Source -> Preview.
   imgs[0].props.onError()
   const treeErr = render()
   assert.equal(findAll(treeErr, (el) => el.type === 'img').length, 0, 'failed SVG must hide <img>')
   assert.equal(findAll(treeErr, (el) => el.type === 'p' && el.props.children === 'preview.svgInvalid').length, 1)
 
-  // Simulate re-reading a fixed SVG for the SAME path/sid/mode/again:
+  // Clicking Retry clears the error and remounts <img> with a new key:
+  const prevSvgKey = imgs[0].key
+  const [retryBtn] = findAll(treeErr, (el) => el.type === 'button' && el.props.children === 'common.retry')
+  assert.ok(retryBtn, 'SVG error must provide Retry button')
+  retryBtn.props.onClick()
+  const treeRetried = render()
+  const retriedImgs = findAll(treeRetried, (el) => el.type === 'img')
+  assert.equal(retriedImgs.length, 1, 'clicking Retry must render <img> again')
+  assert.notEqual(retriedImgs[0].key, prevSvgKey, 'retried SVG <img> must have a new React key')
+
+  // Simulate re-reading a fixed SVG for the SAME path/sid/mode/again after error:
+  retriedImgs[0].props.onError()
+  assert.equal(findAll(render(), (el) => el.type === 'p' && el.props.children === 'preview.svgInvalid').length, 1)
   hooks.setStateAt(0, { text: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>', size: 75, cut: false })
   const treeFixed = render()
   assert.equal(findAll(treeFixed, (el) => el.type === 'p' && el.props.children === 'preview.svgInvalid').length, 0, 'stale SVG error must clear when new content is read')

@@ -6,7 +6,7 @@ import { Dialog, DialogHead, HeadTool } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import { Code } from './Code'
 import { Markdown } from './markdown'
-import { FileTools, fileWhere, useDownload, useObjectURL } from './picture'
+import { FileTools, fileWhere, useDownload } from './picture'
 import { FileTypeIcon } from './fileIcons'
 import { formatSize } from './FilesDialog'
 import type { LineSpan } from './paths'
@@ -17,7 +17,9 @@ import type { LineSpan } from './paths'
 // source a tap away; anything else as it is. HTML and SVG open as source
 // by default, with an opt-in preview: HTML via a sandboxed iframe
 // (sandbox="allow-scripts", no allow-same-origin, served from …/files/html
-// under a strict CSP), and SVG via <img src="blob:..."> so scripts never run.
+// under a strict CSP), and SVG via <img src="…/files/svg"> served under a
+// scriptless opaque-origin sandbox CSP so opening it in a new tab cannot run
+// scripts under the gateway origin.
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i
 export const HTML_EXT = /\.html?$/i
@@ -153,11 +155,14 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const htmlErrKey = [sid, path, again, htmlTry].join('\0')
   const [htmlFailed, setHtmlFailed] = useState<{ key: string; text: string } | null>(null)
   const htmlErr = htmlFailed?.key === htmlErrKey ? htmlFailed.text : ''
+  const [svgTry, setSvgTry] = useState(0)
+  const svgKey = [sid, path, again, svgTry].join('\0')
+  const [svgFailed, setSvgFailed] = useState<{ read: Read; key: string } | null>(null)
   const setSource = (next: boolean) => {
     setMode({ key: modeKey, source: next })
     setHtmlFailed(null)
+    setSvgFailed(null)
   }
-  const [svgFailedBlob, setSvgFailedBlob] = useState<Blob | null>(null)
   const htmlFrame = useRef<HTMLIFrameElement>(null)
   const readOf = useRef('')
   useEffect(() => {
@@ -190,14 +195,10 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const svgPreview = isSvg && !source && !!read && read.text !== '' && !read.cut
   const svgTooLarge = isSvg && !source && !!read && read.cut
   const htmlExternalRefs = useMemo(() => (htmlFrameActive && read ? htmlHasExternalRefs(read.text) : false), [htmlFrameActive, read])
-  const svgBlob = useMemo(
-    () => (svgPreview && read ? new Blob([read.text], { type: 'image/svg+xml;charset=utf-8' }) : null),
-    [svgPreview, read],
-  )
-  // (Tied to the Blob created for this read: when the file is re-read with new
-  // content or toggled back into preview, a new Blob clears the stale error.)
-  const svgErr = !!svgBlob && svgFailedBlob === svgBlob
-  const svgUrl = useObjectURL(svgErr ? null : svgBlob)
+  // (Tied to the read object and retry key: when the file is re-read with new
+  // content, retried, or toggled back into preview, the stale error clears.)
+  const svgErr = !!svgPreview && !!read && svgFailed?.read === read && svgFailed.key === svgKey
+  const svgSrc = svgPreview ? `/api/sessions/${encodeURIComponent(sid)}/files/svg?path=${encodeURIComponent(path)}` : ''
   useEffect(() => {
     if (!htmlFrameActive) return
     const onMsg = (e: MessageEvent) => {
@@ -337,12 +338,20 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
             <div className="picture-note" role="alert">
               <p>{t('preview.svgInvalid')}</p>
               <span className="picture-acts">
+                <button type="button" className="btn" onClick={() => { setSvgFailed(null); setSvgTry((n) => n + 1) }}>{t('common.retry')}</button>
                 <button type="button" className="btn" onClick={() => setSource(true)}><FileCode2 size={15} /> {t('preview.source')}</button>
               </span>
             </div>
           ) : (
             <div className="text-preview-svg">
-              {svgUrl && <img className="text-preview-svg-img" src={svgUrl} alt={name} onError={() => setSvgFailedBlob(svgBlob)} />}
+              <img
+                key={svgKey}
+                className="text-preview-svg-img"
+                src={svgSrc}
+                alt={name}
+                referrerPolicy="no-referrer"
+                onError={() => read && setSvgFailed({ read, key: svgKey })}
+              />
             </div>
           )
         ) : (

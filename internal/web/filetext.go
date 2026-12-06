@@ -15,8 +15,8 @@ import (
 // A text file of the session's host read for the page to show (the files
 // panel's preview, a path an agent named): its words, as JSON — never the
 // file as itself, so that nothing in it is taken for a page, whatever it
-// is named (HTML, SVG are shown as their source here; HTML preview has its
-// own sandboxed endpoint in filehtml.go). Read up to textMaxBytes: a longer
+// is named (HTML, SVG are shown as their source here; HTML and SVG previews
+// have their own sandboxed endpoints in filehtml.go and filesvg.go). Read up to textMaxBytes: a longer
 // file's beginning, cut at a whole character, and said cut. Only UTF-8 with
 // no NUL near its start counts as text; anything else is refused, to be
 // downloaded instead. Each read is audited.

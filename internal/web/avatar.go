@@ -84,6 +84,10 @@ func (s *Server) apiGetAvatar(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	if mime != "image/png" && mime != "image/jpeg" {
+		writeError(w, http.StatusNotFound, "not_found", "no such picture")
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", mime)
 	h.Set("X-Content-Type-Options", "nosniff")
