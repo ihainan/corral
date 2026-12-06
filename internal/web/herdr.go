@@ -1883,7 +1883,19 @@ type paneReply struct {
 	users      int           // holding or waiting for the turn
 	digest     string
 	instanceID string
+	stateHash  string // the prompt's interaction state answered from (sem gate only)
 	at         time.Time
+}
+
+// repeats reports whether a reply would answer again what this pane's last
+// answer answered: the same screen, or the same prompt instance in the same
+// interaction state. The same instance in another state is the next step of
+// one answer (Enter after a cursor move, the next tab, the review's Submit).
+func (r *paneReply) repeats(digest, instanceID, stateHash string) bool {
+	if r.digest != "" && r.digest == digest {
+		return true
+	}
+	return instanceID != "" && r.instanceID == instanceID && stateHash != "" && r.stateHash == stateHash
 }
 
 // lock takes a pane's turn, waiting for an answer under way, or gives up

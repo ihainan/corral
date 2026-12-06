@@ -495,3 +495,23 @@ func TestCorraldSemanticGateCapabilityNegotiation(t *testing.T) {
 		}
 	})
 }
+
+func TestPaneReplyRepeatsOnlySameInstanceAndState(t *testing.T) {
+	last := &paneReply{digest: "d1", instanceID: "toolu_1", stateHash: "s-cursor-on-2"}
+	cases := []struct {
+		name                string
+		digest, inst, state string
+		want                bool
+	}{
+		{"same screen again", "d1", "toolu_1", "s-cursor-on-2", true},
+		{"same prompt and state, a timer ticked", "d2", "toolu_1", "s-cursor-on-2", true},
+		{"same prompt, next step (Enter after the move)", "d3", "toolu_1", "s-cursor-moved", false},
+		{"same prompt, state unknown", "d4", "toolu_1", "", false},
+		{"another prompt", "d5", "toolu_2", "s-cursor-on-2", false},
+	}
+	for _, c := range cases {
+		if got := last.repeats(c.digest, c.inst, c.state); got != c.want {
+			t.Errorf("%s: repeats=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
