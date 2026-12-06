@@ -17,7 +17,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { api, authGen, type Host, type SessionInfo, type SharedSession } from '../api'
+import { api, authGen, isActiveSessionState, type Host, type SessionInfo, type SharedSession } from '../api'
 import { joinClause, joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
@@ -264,7 +264,7 @@ export function HostsPage() {
     return a && !a.lost && !sessFailed ? a.waiting : 0
   }
   const running = sessions
-    .filter((s) => s.state === 'running')
+    .filter((s) => isActiveSessionState(s.state))
     .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
 
   const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) => {

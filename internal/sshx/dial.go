@@ -307,13 +307,22 @@ func notOffered(err error) bool {
 
 // keepalive probes the server and closes the client when it stops answering, so
 // a dead network path surfaces as a closed session instead of a silent hang.
+// With a 15s interval, 10s reply timeout, and 3 consecutive misses, a dead
+// connection (host sleep or network loss) is detected within 55s (< 60s).
+var (
+	keepaliveInterval  = 15 * time.Second
+	keepaliveTimeout   = 10 * time.Second
+	keepaliveMaxMisses = 3
+)
+
 func keepalive(c *ssh.Client) {
 	closed := make(chan struct{})
 	go func() {
 		_ = c.Wait()
 		close(closed)
 	}()
-	t := time.NewTicker(30 * time.Second)
+	interval, timeout, maxMisses := keepaliveInterval, keepaliveTimeout, keepaliveMaxMisses
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	misses := 0
 	for {
@@ -336,10 +345,10 @@ func keepalive(c *ssh.Client) {
 			} else {
 				misses = 0
 			}
-		case <-time.After(15 * time.Second):
+		case <-time.After(timeout):
 			misses++
 		}
-		if misses >= 3 {
+		if misses >= maxMisses {
 			c.Close()
 			return
 		}

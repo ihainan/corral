@@ -572,6 +572,10 @@ func (s *Server) revokeForwardGrants(id string, keepUser int64) {
 // once the HTTP server has stopped taking requests.
 func (s *Server) Close() {
 	s.closed.Store(true)
+	s.stopReconnects()
+	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	s.WaitReconnects(wctx)
+	wcancel()
 	if s.events != nil {
 		s.events.Close()
 	}

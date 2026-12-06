@@ -1,5 +1,5 @@
 import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushEndpointHash } from '../push'
-import { PUSH_FOCUS_IDLE_MS, PushEventClient, type PushInPageAlert, type SocketLike } from './pushEventsLogic'
+import { PUSH_FOCUS_IDLE_MS, PushEventClient, type PushInPageAlert, type PushSessionStateMsg, type SocketLike } from './pushEventsLogic'
 
 // Per-tab singleton WebSocket client for /api/events/ws hint push.
 
@@ -102,6 +102,10 @@ export function onPushAlertDismiss(fn: (tag: string, seq?: number) => void): () 
 
 export function onPushInPageAlert(fn: (alert: PushInPageAlert) => void): () => void {
   return client.onInPageAlert(fn)
+}
+
+export function onPushSessionState(fn: (msg: PushSessionStateMsg) => void): () => void {
+  return client.onSessionState(fn)
 }
 
 export function onPushStateChange(fn: () => void): () => void {

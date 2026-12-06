@@ -10,10 +10,17 @@ import { clearUserStorage, setStorageUser } from '../storage'
 
 export type Status = 'connecting' | 'open' | 'reconnecting' | 'offline' | 'ended' | 'gone' | 'full' | 'revoked'
 
+export interface HostReconnectState {
+  attempt: number
+  nextRetryAt: number // unix ms (0 while an attempt is in flight)
+  reason?: string
+}
+
 export interface EndInfo {
   state: 'exited' | 'lost' | 'closed'
   code: number
   reason: string
+  reasonCode?: string
 }
 
 export interface Handlers {
@@ -26,6 +33,7 @@ export interface Handlers {
   onData(data: Uint8Array, backlog: boolean): boolean
   onStatus(s: Status): void
   onEnd(info: EndInfo): void
+  onHostReconnect?(info: HostReconnectState | null): void
   onLatency(ms: number): void
   onMeta?(m: any): void // side information such as herdr state
   // The terminal's size, and whether this window set it. Notes older than
@@ -257,6 +265,15 @@ export class TermConnection {
           }
           this.offset = m.offset
           this.setStatus('open')
+          if (m.state === 'reconnecting') {
+            this.h.onHostReconnect?.({
+              attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
+              nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
+              reason: typeof m.reason === 'string' ? m.reason : undefined,
+            })
+          } else if (m.state === 'running') {
+            this.h.onHostReconnect?.(null)
+          }
           // Report this window's size without claiming control on open or
           // reconnect: if no viewer is currently in charge, the gateway
           // grants control automatically; otherwise this window follows until
@@ -270,11 +287,24 @@ export class TermConnection {
           if (!this.watch) ws.send(JSON.stringify({ t: 'visible', v: this.looking() }))
           this.startPing(ws, gen)
         } else if (m.t === 'state') {
+          if (m.state === 'reconnecting') {
+            this.h.onHostReconnect?.({
+              attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
+              nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
+              reason: typeof m.reason === 'string' ? m.reason : undefined,
+            })
+            return
+          }
+          if (m.state === 'running') {
+            this.h.onHostReconnect?.(null)
+            return
+          }
+          this.h.onHostReconnect?.(null)
           this.ended = true
           this.queue = []
           this.drop()
           this.setStatus('ended')
-          this.h.onEnd({ state: m.state, code: m.code, reason: m.reason })
+          this.h.onEnd({ state: m.state, code: m.code, reason: m.reason, reasonCode: typeof m.reason_code === 'string' ? m.reason_code : undefined })
         } else if (m.t === 'live') {
           this.backlog = false
           this.flushQueue(ws) // caught up: now it can be told whether the screen changed

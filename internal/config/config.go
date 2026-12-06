@@ -49,6 +49,8 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 
 	DetachTimeout      time.Duration
+	ReconnectWindow    time.Duration
+	ReconnectDisabled  bool
 	LoginIdleTimeout   time.Duration
 	LoginAbsoluteLimit time.Duration
 	MaxSessionsPerUser int
@@ -489,6 +491,9 @@ func Load() (*Config, error) {
 	if c.DetachTimeout, err = envDuration("CORRAL_DETACH_TIMEOUT", 24*time.Hour); err != nil {
 		return nil, err
 	}
+	if c.ReconnectWindow, c.ReconnectDisabled, err = envReconnectWindow("CORRAL_RECONNECT_WINDOW", DefaultReconnectWindow); err != nil {
+		return nil, err
+	}
 	if c.LoginIdleTimeout, err = envDuration("CORRAL_LOGIN_IDLE_TIMEOUT", 7*24*time.Hour); err != nil {
 		return nil, err
 	}
@@ -831,6 +836,26 @@ func env(key, def string) string {
 	return def
 }
 
+// DefaultReconnectWindow is how long the gateway keeps retrying to reconnect
+// recoverable (tmux/herdr) sessions to a host after an unexpected disconnect.
+const DefaultReconnectWindow = 12 * time.Hour
+
+// EffectiveReconnectWindow returns the configured reconnect window, or 0 when
+// disabled via CORRAL_RECONNECT_WINDOW=0. A zero-valued Config without
+// ReconnectDisabled falls back to DefaultReconnectWindow.
+func (c *Config) EffectiveReconnectWindow() time.Duration {
+	if c == nil {
+		return DefaultReconnectWindow
+	}
+	if c.ReconnectDisabled {
+		return 0
+	}
+	if c.ReconnectWindow > 0 {
+		return c.ReconnectWindow
+	}
+	return DefaultReconnectWindow
+}
+
 func envDuration(key string, def time.Duration) (time.Duration, error) {
 	v := env(key, "")
 	if v == "" {
@@ -841,6 +866,21 @@ func envDuration(key string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: invalid duration %q", key, v)
 	}
 	return d, nil
+}
+
+func envReconnectWindow(key string, def time.Duration) (time.Duration, bool, error) {
+	v := env(key, "")
+	if v == "" {
+		return def, false, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, false, fmt.Errorf("%s: invalid duration %q", key, v)
+	}
+	if d == 0 {
+		return 0, true, nil
+	}
+	return d, false, nil
 }
 
 func isLoopbackIP(host string) bool {

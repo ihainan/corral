@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applySessionStatePush, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
 import { clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
-import { setPushEventsActive } from './terminal/pushEvents'
+import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
@@ -185,7 +185,11 @@ export function App() {
     }
     setPushEventsActive(false)
     setPushEventsActive(true)
-    return () => setPushEventsActive(false)
+    const offSessionState = onPushSessionState(applySessionStatePush)
+    return () => {
+      offSessionState()
+      setPushEventsActive(false)
+    }
   }, [me?.id, me?.must_change_password, me?.mfa_required])
 
   // What the start-up answer says about the user (such as whether there are

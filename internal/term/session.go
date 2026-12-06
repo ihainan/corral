@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/sshx"
 )
 
 const (
@@ -29,10 +31,11 @@ const (
 	inputWait    = 10 * time.Second
 	maxViewers   = 8 // open sockets per session, of its owner
 	maxWatchers  = 4 // and of others watching
-	StateRunning = "running"
-	StateExited  = "exited" // the remote program ended normally
-	StateLost    = "lost"   // the SSH connection dropped
-	StateClosed  = "closed" // closed by the user or an administrator
+	StateRunning      = "running"
+	StateReconnecting = "reconnecting"
+	StateExited       = "exited" // the remote program ended normally
+	StateLost         = "lost"   // the SSH connection dropped
+	StateClosed       = "closed" // closed by the user or an administrator
 	// The reason of sessions closed because the gateway is stopping (an
 	// update): the browser opens tmux and herdr sessions again by itself.
 	ReasonShutdown = "server shutting down"
@@ -44,9 +47,15 @@ const (
 
 var (
 	ErrClosed         = errors.New("session closed")
+	ErrReconnecting   = errors.New("session reconnecting")
 	ErrInputBusy      = errors.New("the host is not reading input")
 	ErrTooManyViewers = errors.New("too many open windows for this session")
 )
+
+// IsActiveState reports whether state is a live (non-final) session state.
+func IsActiveState(state string) bool {
+	return state == StateRunning || state == StateReconnecting
+}
 
 // Chunk is a piece of output and the absolute offset where it starts.
 type Chunk struct {
@@ -55,11 +64,16 @@ type Chunk struct {
 }
 
 // Event is a state change pushed to viewers after all output before it.
+// Non-final events (StateReconnecting, StateRunning) leave subscriptions open;
+// final events (StateExited, StateLost, StateClosed) close them.
 type Event struct {
-	State    string
-	ExitCode int
-	Reason   string
-	Offset   uint64 // total output; a viewer has everything once it reached this
+	State       string
+	ExitCode    int
+	Reason      string
+	ReasonCode  string
+	Offset      uint64 // total output; a viewer has everything once it reached this
+	Attempt     int    // 1-based reconnect attempt while StateReconnecting
+	NextRetryAt int64  // unix ms of next scheduled reconnect attempt (0 while attempting)
 }
 
 // Sub is one attached viewer.
@@ -149,6 +163,12 @@ type Info struct {
 	Meta json.RawMessage `json:"meta,omitempty"`
 	// Counts the previews sent (see Preview); 0 if none yet.
 	PreviewRev int64 `json:"preview_rev,omitempty"`
+	// Reconnect state, populated while State == StateReconnecting (and final
+	// failure reason/code when ended due to reconnect failure or disconnect).
+	ReconnectAttempt int    `json:"reconnect_attempt,omitempty"`
+	NextRetryAt      int64  `json:"next_retry_at,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	ReasonCode       string `json:"reason_code,omitempty"`
 }
 
 // Preview is the screen as one of the owner's windows last showed it, as
@@ -185,7 +205,7 @@ type Session struct {
 	ssh    *ssh.Session
 	stdin  io.WriteCloser
 	input  chan []byte
-	pumps  sync.WaitGroup
+	pumps  sync.WaitGroup // kept for unit tests calling pump directly; Start/Reattach use per-generation WaitGroups
 
 	// sizeMu puts changes of the remote terminal size in one order: it is
 	// held from recording a size until it was sent, so the host always ends
@@ -193,7 +213,7 @@ type Session struct {
 	sizeMu  sync.Mutex
 	ptySize [2]int                     // cols, rows the host was last sent; under sizeMu
 	roomy   [2]int                     // the size held by Roomy, or zero; under sizeMu
-	winch   func(rows, cols int) error // sends a size to the host (ssh.Session.WindowChange)
+	winch   func(rows, cols int) error // sends a size to the host (ssh.Session.WindowChange); under mu
 
 	mu                 sync.Mutex
 	buf                *ring
@@ -201,7 +221,14 @@ type Session struct {
 	state              string
 	exitCode           int
 	reason             string
+	reasonCode         string
 	pendingCloseReason string // if non-empty, remote exit/drop ends as StateClosed with this reason
+	connGen            uint64        // increments on Start and each Reattach
+	connStop           chan struct{} // closed when current transport drops or session ends
+	lostHandling       bool          // guards OnLost so Wait() goroutines handle a drop once
+	reconnectAttempt   int           // 1-based attempt number while StateReconnecting
+	nextRetryAt        int64         // unix ms of next scheduled reconnect attempt
+	disconnectedAt     time.Time     // when current reconnect cycle began
 	cols               int
 	rows               int
 	sizeBy             string                 // the viewer (window) in charge of the size; "" if none, or it left
@@ -495,7 +522,8 @@ func (s *Session) Info() Info {
 	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
 		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
-		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
+		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
+		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
 }
 
 type winSeq struct {
@@ -545,7 +573,26 @@ func (s *Session) Preview() *Preview {
 }
 
 // Client exposes the SSH connection for side channels (file upload, herdr).
-func (s *Session) Client() *ssh.Client { return s.client }
+func (s *Session) Client() *ssh.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client
+}
+
+// StateEvent returns a snapshot of the session's current state and reconnect metadata.
+func (s *Session) StateEvent() Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Event{
+		State:       s.state,
+		ExitCode:    s.exitCode,
+		Reason:      s.reason,
+		ReasonCode:  s.reasonCode,
+		Offset:      s.buf.end(),
+		Attempt:     s.reconnectAttempt,
+		NextRetryAt: s.nextRetryAt,
+	}
+}
 
 // Finished is closed when the session ends.
 func (s *Session) Finished() <-chan struct{} { return s.finished }
@@ -575,8 +622,10 @@ func (s *Session) State() string {
 }
 
 // pump copies remote output into the ring and fans it out to viewers.
-func (s *Session) pump(r io.Reader) {
-	defer s.pumps.Done()
+func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps) }
+
+func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup) {
+	defer wg.Done()
 	buf := make([]byte, readChunk)
 	for {
 		n, err := r.Read(buf)
@@ -619,13 +668,15 @@ func (s *Session) pump(r io.Reader) {
 
 // writer is the only goroutine that writes to the remote stdin, so a host that
 // stops reading input blocks this goroutine instead of request handlers.
-func (s *Session) writer() {
+func (s *Session) writer(stdin io.WriteCloser, stop <-chan struct{}) {
 	for {
 		select {
 		case <-s.finished:
 			return
+		case <-stop:
+			return
 		case p := <-s.input:
-			if _, err := s.stdin.Write(p); err != nil {
+			if _, err := stdin.Write(p); err != nil {
 				return
 			}
 		}
@@ -661,7 +712,7 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 		}
 	}
 	// Watchers have room of their own: they never crowd out the owner.
-	if s.state == StateRunning {
+	if IsActiveState(s.state) {
 		n := 0
 		for x := range s.subs {
 			if (x.watcher != 0) == (watcher != 0) {
@@ -698,8 +749,8 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 	if s.meta != nil {
 		sub.Meta <- s.meta
 	}
-	if s.state != StateRunning {
-		e := Event{State: s.state, ExitCode: s.exitCode, Reason: s.reason, Offset: s.buf.end()}
+	if !IsActiveState(s.state) {
+		e := Event{State: s.state, ExitCode: s.exitCode, Reason: s.reason, ReasonCode: s.reasonCode, Offset: s.buf.end()}
 		ev = &e
 		sub.close()
 		return
@@ -954,6 +1005,15 @@ func (s *Session) broadcastSizeLocked(from *Sub, changed bool) {
 // reading from the browser, i.e. back-pressure) for up to inputWait, then
 // fails loudly: silently dropping keystrokes could turn a command into another.
 func (s *Session) Write(ctx context.Context, p []byte) error {
+	s.mu.Lock()
+	st, stop := s.state, s.connStop
+	s.mu.Unlock()
+	if st == StateReconnecting {
+		return ErrReconnecting
+	}
+	if st != StateRunning {
+		return ErrClosed
+	}
 	for len(p) > 0 {
 		n := min(len(p), inputChunk)
 		chunk := append([]byte(nil), p[:n]...)
@@ -962,6 +1022,12 @@ func (s *Session) Write(ctx context.Context, p []byte) error {
 		case s.input <- chunk:
 			t.Stop()
 			s.touchActivity()
+		case <-stop:
+			t.Stop()
+			if s.State() == StateReconnecting {
+				return ErrReconnecting
+			}
+			return ErrClosed
 		case <-s.finished:
 			t.Stop()
 			return ErrClosed
@@ -1079,10 +1145,17 @@ func (s *Session) Size() (cols, rows int) {
 
 // sendSize sends a size to the host; called with sizeMu held.
 func (s *Session) sendSize(cols, rows int) error {
+	s.mu.Lock()
+	winch := s.winch
+	running := s.state == StateRunning
+	s.mu.Unlock()
+	if !running || winch == nil {
+		return nil
+	}
 	// Recorded before the host hears of it, so output drawn at the new size
 	// comes after the size in the recording; put back if it was not sent.
 	s.recordSize(cols, rows)
-	if err := s.winch(rows, cols); err != nil {
+	if err := winch(rows, cols); err != nil {
 		s.recordSize(s.ptySize[0], s.ptySize[1])
 		return err
 	}
@@ -1119,34 +1192,183 @@ func (s *Session) Redraw() {
 	_ = s.sendSize(cols, rows)
 }
 
+// pushEventLocked delivers ev to sub.Events without blocking. Final events
+// displace queued non-final events so terminal closure is never dropped behind
+// reconnect progress ticks. Called with s.mu held.
+func pushEventLocked(sub *Sub, ev Event, final bool) {
+	if final {
+		for {
+			select {
+			case <-sub.Events:
+			default:
+				goto send
+			}
+		}
+	}
+send:
+	select {
+	case sub.Events <- ev:
+		return
+	default:
+	}
+	select {
+	case <-sub.Events:
+	default:
+	}
+	select {
+	case sub.Events <- ev:
+	default:
+	}
+}
+
+func (s *Session) broadcastEventLocked(ev Event, final bool) {
+	for sub := range s.subs {
+		pushEventLocked(sub, ev, final)
+		if final {
+			sub.close()
+		}
+	}
+}
+
+// beginLost claims drop handling for connGen once. If pendingCloseReason was
+// already set, it ends the session in StateClosed and returns false.
+func (s *Session) beginLost(gen uint64) bool {
+	s.mu.Lock()
+	if s.state != StateRunning || (gen != 0 && s.connGen != gen) || s.lostHandling {
+		s.mu.Unlock()
+		return false
+	}
+	if s.pendingCloseReason != "" {
+		reason := s.pendingCloseReason
+		s.mu.Unlock()
+		s.endForGen(gen, StateClosed, 0, reason, "")
+		return false
+	}
+	s.lostHandling = true
+	s.mu.Unlock()
+	return true
+}
+
+// EnterReconnecting moves a running session whose transport dropped into
+// StateReconnecting, keeping viewers subscribed and the ring buffer intact.
+// Returns false if the session was already closed or transitioned.
+func (s *Session) EnterReconnecting(disconnectedAt time.Time, attempt int, nextRetryAt int64) bool {
+	s.mu.Lock()
+	if s.state != StateRunning {
+		s.mu.Unlock()
+		return false
+	}
+	if s.pendingCloseReason != "" {
+		reason := s.pendingCloseReason
+		s.mu.Unlock()
+		s.end(StateClosed, 0, reason)
+		return false
+	}
+	s.state = StateReconnecting
+	s.disconnectedAt = disconnectedAt
+	s.reconnectAttempt = attempt
+	s.nextRetryAt = nextRetryAt
+	s.reason = "connection lost"
+	s.reasonCode = ""
+	s.finishMuxProbeLocked()
+	oldClient, oldSSH := s.client, s.ssh
+	s.client, s.ssh, s.stdin, s.winch = nil, nil, nil, nil
+	if s.connStop != nil {
+		close(s.connStop)
+		s.connStop = nil
+	}
+	for {
+		select {
+		case <-s.input:
+		default:
+			goto drained
+		}
+	}
+drained:
+	ev := Event{
+		State:       StateReconnecting,
+		Reason:      s.reason,
+		Offset:      s.buf.end(),
+		Attempt:     attempt,
+		NextRetryAt: nextRetryAt,
+	}
+	s.broadcastEventLocked(ev, false)
+	s.mu.Unlock()
+	if oldClient != nil {
+		sshx.SetBusyObserver(oldClient, nil)
+		oldClient.Close()
+	}
+	if oldSSH != nil {
+		oldSSH.Close()
+	}
+	return true
+}
+
+// UpdateReconnect updates the attempt number and next retry timestamp while in
+// StateReconnecting and notifies subscribed viewers.
+func (s *Session) UpdateReconnect(attempt int, nextRetryAt int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateReconnecting {
+		return false
+	}
+	s.reconnectAttempt = attempt
+	s.nextRetryAt = nextRetryAt
+	ev := Event{
+		State:       StateReconnecting,
+		Reason:      s.reason,
+		Offset:      s.buf.end(),
+		Attempt:     attempt,
+		NextRetryAt: nextRetryAt,
+	}
+	s.broadcastEventLocked(ev, false)
+	return true
+}
+
+// FailReconnect terminates a reconnecting session in StateLost with an explicit
+// reason and machine-readable reason code.
+func (s *Session) FailReconnect(reason, reasonCode string) {
+	s.endForGen(0, StateLost, -1, reason, reasonCode)
+}
+
 // end moves the session to a final state once and tells every viewer. When the
 // remote side ended on its own, the caller waits for the output pumps first so
 // the final event follows the last byte.
 func (s *Session) end(state string, code int, reason string) {
+	s.endForGen(0, state, code, reason, "")
+}
+
+func (s *Session) endForGen(gen uint64, state string, code int, reason, reasonCode string) {
 	s.mu.Lock()
-	if s.state != StateRunning {
+	if !IsActiveState(s.state) {
+		s.mu.Unlock()
+		return
+	}
+	if gen != 0 && s.connGen != gen {
 		s.mu.Unlock()
 		return
 	}
 	if state != StateClosed && s.pendingCloseReason != "" {
-		state, code, reason = StateClosed, 0, s.pendingCloseReason
+		state, code, reason, reasonCode = StateClosed, 0, s.pendingCloseReason, ""
 	}
-	s.state, s.exitCode, s.reason, s.endedAt = state, code, reason, time.Now()
+	s.state, s.exitCode, s.reason, s.reasonCode, s.endedAt = state, code, reason, reasonCode, time.Now()
+	s.reconnectAttempt = 0
+	s.nextRetryAt = 0
 	s.finishMuxProbeLocked()
+	oldClient, oldSSH := s.client, s.ssh
+	s.client, s.ssh, s.stdin, s.winch = nil, nil, nil, nil
+	if s.connStop != nil {
+		close(s.connStop)
+		s.connStop = nil
+	}
 	// (Counted where the final state is set: one who sees it ended knows its
 	// onEnd is counted, done or under way.)
 	ends := s.onEnd != nil && s.ends != nil
 	if ends {
 		s.ends.Add(1)
 	}
-	ev := Event{State: state, ExitCode: code, Reason: reason, Offset: s.buf.end()}
-	for sub := range s.subs {
-		select {
-		case sub.Events <- ev:
-		default:
-		}
-		sub.close()
-	}
+	ev := Event{State: state, ExitCode: code, Reason: reason, ReasonCode: reasonCode, Offset: s.buf.end()}
+	s.broadcastEventLocked(ev, true)
 	s.subs = map[*Sub]struct{}{}
 	close(s.finished)
 	if s.rec != nil {
@@ -1155,11 +1377,12 @@ func (s *Session) end(state string, code int, reason string) {
 	s.mu.Unlock()
 	// The connection first: closing it cannot block, and it makes the channel
 	// close below fail fast instead of waiting on a stalled transport.
-	if s.client != nil {
-		s.client.Close()
+	if oldClient != nil {
+		sshx.SetBusyObserver(oldClient, nil)
+		oldClient.Close()
 	}
-	if s.ssh != nil {
-		s.ssh.Close()
+	if oldSSH != nil {
+		oldSSH.Close()
 	}
 	if s.onEnd != nil {
 		s.onEnd(s)
@@ -1181,7 +1404,7 @@ func (s *Session) SetPendingCloseReason(reason string) {
 		return
 	}
 	s.mu.Lock()
-	if s.state == StateRunning && s.pendingCloseReason == "" {
+	if IsActiveState(s.state) && s.pendingCloseReason == "" {
 		s.pendingCloseReason = reason
 	}
 	s.mu.Unlock()
@@ -1189,10 +1412,13 @@ func (s *Session) SetPendingCloseReason(reason string) {
 
 // waitPumps waits (briefly) for remaining output to be read after the remote
 // program exited.
-func (s *Session) waitPumps(limit time.Duration) {
+func waitPumps(wg *sync.WaitGroup, limit time.Duration) {
+	if wg == nil {
+		return
+	}
 	done := make(chan struct{})
 	go func() {
-		s.pumps.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	select {

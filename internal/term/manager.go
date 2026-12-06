@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -45,6 +46,11 @@ type Manager struct {
 	detachTimeout time.Duration
 	maxPerUser    int
 	OnEnd         func(s *Session, state string, duration time.Duration)
+	// OnLost, when set, is called when a session's SSH transport drops
+	// unexpectedly (not a remote exit, not Close/pendingCloseReason, not gateway
+	// shutdown). Return true if the caller transitioned the session via
+	// s.EnterReconnecting and took over reconnection; return false to end in StateLost.
+	OnLost        func(s *Session, oldClient *ssh.Client) bool
 	OnAlert       func(s *Session, a Alert) // bells and notification escapes in output, called from one worker
 	// NewRecorder, when set, is asked for a recorder for each new session
 	// before its output starts; nil means that session is not recorded.
@@ -287,7 +293,7 @@ func (m *Manager) Reserve(owner int64) (*Reservation, error) {
 func (m *Manager) countRunning(owner int64) int {
 	n := 0
 	for _, s := range m.sessions {
-		if s.OwnerID == owner && s.State() == StateRunning {
+		if s.OwnerID == owner && IsActiveState(s.State()) {
 			n++
 		}
 	}
@@ -319,9 +325,12 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	}
 
 	type setup struct {
-		sess *ssh.Session
-		s    *Session
-		err  error
+		sess     *ssh.Session
+		s        *Session
+		pumps    *sync.WaitGroup
+		stdin    io.WriteCloser
+		connStop chan struct{}
+		err      error
 	}
 	done := make(chan setup, 1)
 	go func() {
@@ -398,11 +407,13 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			fail(fmt.Errorf("cannot start shell: %w", err))
 			return
 		}
+		connStop := make(chan struct{})
+		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
 			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
 			client: client, ssh: sess, stdin: stdin, input: make(chan []byte, inputQueue),
-			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning,
+			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
 			onAlert: m.OnAlert, alertq: m.alerts, spill: m.spill, ends: &m.ends,
 			mux: newMuxProbe(fallbackNonce, time.Now()), onFallback: opt.OnFallback,
@@ -414,10 +425,10 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		if m.NewRecorder != nil {
 			s.rec = m.NewRecorder(s)
 		}
-		s.pumps.Add(2)
-		go s.pump(stdout)
-		go s.pump(stderr)
-		done <- setup{sess: sess, s: s}
+		pumps.Add(2)
+		go s.pumpWG(stdout, pumps)
+		go s.pumpWG(stderr, pumps)
+		done <- setup{sess: sess, s: s, pumps: pumps, stdin: stdin, connStop: connStop}
 	}()
 
 	// abandon drops a session set up after we gave up on it, recording included.
@@ -528,38 +539,226 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		go lateFallback(s)
 	}
 
-	go s.writer()
-	// Both the program exiting and the connection dropping end the session.
-	// Either way, remaining output is read first, and an exit status that
-	// arrived wins over "connection lost".
+	go s.writer(st.stdin, st.connStop)
+	m.watchTransport(s, 1, client, st.sess, st.pumps, releaseTerm)
+	return s, nil
+}
+
+// watchTransport monitors a session's active SSH session and client for generation
+// gen. Remaining output is drained first, and an explicit exit status wins over
+// "connection lost".
+func (m *Manager) watchTransport(s *Session, gen uint64, client *ssh.Client, sshSess *ssh.Session, pumps *sync.WaitGroup, releaseTerm func()) {
 	exited := make(chan struct{})
 	go func() {
-		err := st.sess.Wait()
+		err := sshSess.Wait()
 		releaseTerm()
 		var exit *ssh.ExitError
 		switch {
 		case err == nil:
-			s.waitPumps(3 * time.Second)
-			s.end(StateExited, 0, "")
+			waitPumps(pumps, 3*time.Second)
+			s.endForGen(gen, StateExited, 0, "", "")
 		case errors.As(err, &exit):
-			s.waitPumps(3 * time.Second)
-			s.end(StateExited, exit.ExitStatus(), "")
+			waitPumps(pumps, 3*time.Second)
+			s.endForGen(gen, StateExited, exit.ExitStatus(), "", "")
 		default:
-			s.waitPumps(3 * time.Second)
-			s.end(StateLost, -1, "connection lost")
+			waitPumps(pumps, 3*time.Second)
+			m.handleLost(s, gen, client)
 		}
 		close(exited)
 	}()
 	go func() {
 		_ = client.Wait()
-		s.waitPumps(3 * time.Second)
+		waitPumps(pumps, 3*time.Second)
 		select {
 		case <-exited:
 		case <-time.After(500 * time.Millisecond):
 		}
-		s.end(StateLost, -1, "connection lost")
+		m.handleLost(s, gen, client)
 	}()
-	return s, nil
+}
+
+func (m *Manager) handleLost(s *Session, gen uint64, oldClient *ssh.Client) {
+	if !s.beginLost(gen) {
+		return
+	}
+	if m.OnLost != nil && !m.Closing() {
+		if m.OnLost(s, oldClient) {
+			return
+		}
+	}
+	s.endForGen(gen, StateLost, -1, "connection lost", "")
+}
+
+// Reattach attaches a new SSH client to an existing StateReconnecting tmux or
+// herdr session in place, preserving its session ID, output ring, and viewers.
+// On every failure path client is closed.
+func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client) error {
+	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		client.Close()
+		return ErrClosing
+	}
+	m.ops.Add(1)
+	m.mu.Unlock()
+	defer m.ops.Done()
+
+	if s.State() != StateReconnecting {
+		client.Close()
+		return ErrClosed
+	}
+	persistence, muxName := s.MuxSnapshot()
+	if persistence != "tmux" && persistence != "herdr" {
+		client.Close()
+		return errors.New("session is not recoverable")
+	}
+	cols, rows := s.Size()
+	cols, rows = clamp(cols, 20, 1000, 80), clamp(rows, 5, 500, 24)
+
+	releaseTerm, err := sshx.AcquireSession(ctx, client, sshx.SessionTerminal, true, 0)
+	if err != nil {
+		client.Close()
+		return err
+	}
+
+	type setup struct {
+		sess   *ssh.Session
+		stdin  io.WriteCloser
+		stdout io.Reader
+		stderr io.Reader
+		err    error
+	}
+	done := make(chan setup, 1)
+	go func() {
+		sess, err := client.NewSession()
+		if err != nil {
+			releaseTerm()
+			done <- setup{err: err}
+			return
+		}
+		fail := func(err error) {
+			sess.Close()
+			go func() {
+				_ = client.Wait()
+				releaseTerm()
+			}()
+			done <- setup{err: err}
+		}
+		modes := ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 115200, ssh.TTY_OP_OSPEED: 115200}
+		_ = sess.Setenv("COLORTERM", "truecolor")
+		if err := sess.RequestPty("xterm-256color", rows, cols, modes); err != nil {
+			fail(fmt.Errorf("cannot allocate terminal: %w", err))
+			return
+		}
+		stdin, err := sess.StdinPipe()
+		if err != nil {
+			fail(err)
+			return
+		}
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			fail(err)
+			return
+		}
+		stderr, err := sess.StderrPipe()
+		if err != nil {
+			fail(err)
+			return
+		}
+		if ctx.Err() != nil {
+			fail(ctx.Err())
+			return
+		}
+		switch persistence {
+		case "tmux":
+			err = sess.Start(TmuxAttachCommand(muxName))
+		case "herdr":
+			err = sess.Start(HerdrAttachCommand(muxName))
+		}
+		if err != nil {
+			fail(fmt.Errorf("cannot start shell: %w", err))
+			return
+		}
+		done <- setup{sess: sess, stdin: stdin, stdout: stdout, stderr: stderr}
+	}()
+
+	var st setup
+	select {
+	case st = <-done:
+	case <-ctx.Done():
+		client.Close()
+		st = <-done
+		if st.sess != nil {
+			go func() {
+				_ = st.sess.Wait()
+				releaseTerm()
+			}()
+		}
+		return ctx.Err()
+	case <-time.After(setupTimeout):
+		client.Close()
+		st = <-done
+		if st.sess != nil {
+			go func() {
+				_ = st.sess.Wait()
+				releaseTerm()
+			}()
+		}
+		return errors.New("the host did not start a terminal in time")
+	}
+	if st.err != nil {
+		client.Close()
+		return st.err
+	}
+
+	s.sizeMu.Lock()
+	s.mu.Lock()
+	if s.state != StateReconnecting || m.Closing() || ctx.Err() != nil {
+		closing := m.Closing()
+		s.mu.Unlock()
+		s.sizeMu.Unlock()
+		client.Close()
+		st.sess.Close()
+		go func() {
+			_ = st.sess.Wait()
+			releaseTerm()
+		}()
+		if closing {
+			return ErrClosing
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrClosed
+	}
+	s.connGen++
+	gen := s.connGen
+	s.lostHandling = false
+	connStop := make(chan struct{})
+	s.connStop = connStop
+	s.client = client
+	s.ssh = st.sess
+	s.stdin = st.stdin
+	s.winch = st.sess.WindowChange
+	s.ptySize = [2]int{cols, rows}
+	s.state = StateRunning
+	s.reason = ""
+	s.reasonCode = ""
+	s.reconnectAttempt = 0
+	s.nextRetryAt = 0
+	s.disconnectedAt = time.Time{}
+	s.touchActivity()
+	pumps := &sync.WaitGroup{}
+	pumps.Add(2)
+	go s.pumpWG(st.stdout, pumps)
+	go s.pumpWG(st.stderr, pumps)
+	s.broadcastEventLocked(Event{State: StateRunning, Offset: s.buf.end()}, false)
+	s.mu.Unlock()
+	s.sizeMu.Unlock()
+
+	go s.writer(st.stdin, connStop)
+	m.watchTransport(s, gen, client, st.sess, pumps, releaseTerm)
+	return nil
 }
 
 // Fallback notices printed in the terminal when a requested multiplexer is
@@ -690,7 +889,7 @@ func (m *Manager) SharedWith(user int64) []*Session {
 	m.mu.Unlock()
 	var out []*Session
 	for _, s := range all {
-		if s.OwnerID != user && s.Granted(user) && s.State() == StateRunning {
+		if s.OwnerID != user && s.Granted(user) && IsActiveState(s.State()) {
 			out = append(out, s)
 		}
 	}
@@ -741,6 +940,32 @@ func (m *Manager) RunningAll() []*Session {
 	return out
 }
 
+// Active returns a user's running or reconnecting sessions to a host.
+func (m *Manager) Active(owner, hostID int64) []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for _, s := range m.sessions {
+		if s.OwnerID == owner && s.HostID == hostID && IsActiveState(s.State()) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ActiveAll returns every running or reconnecting session.
+func (m *Manager) ActiveAll() []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for _, s := range m.sessions {
+		if IsActiveState(s.State()) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // DropUser closes every session owned by owner and removes all of owner's
 // sessions (running and already closed) from gateway memory. It returns the IDs
 // of sessions that were still running when dropped.
@@ -751,7 +976,7 @@ func (m *Manager) DropUser(owner int64, reason string) []string {
 	for id, s := range m.sessions {
 		if s.OwnerID == owner {
 			hit = append(hit, s)
-			if s.State() == StateRunning {
+			if IsActiveState(s.State()) {
 				runningIDs = append(runningIDs, id)
 			}
 			delete(m.sessions, id)
@@ -819,7 +1044,7 @@ func (m *Manager) trimEnded(owner int64) {
 	defer m.mu.Unlock()
 	var ended []*Session
 	for _, s := range m.sessions {
-		if s.OwnerID == owner && s.State() != StateRunning {
+		if s.OwnerID == owner && !IsActiveState(s.State()) {
 			ended = append(ended, s)
 		}
 	}
@@ -856,6 +1081,9 @@ func (m *Manager) reap() {
 			s.mu.Lock()
 			state, idleSince, endedAt := s.state, s.idleSince, s.endedAt
 			s.mu.Unlock()
+			if state == StateReconnecting {
+				continue
+			}
 			if state != StateRunning {
 				if now.Sub(endedAt) > exitedLinger {
 					delete(m.sessions, id)

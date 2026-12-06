@@ -131,12 +131,12 @@ func (s *Server) RunTabHeartbeat(ctx context.Context) {
 func (s *Server) keepRunningTabs(ctx context.Context) {
 	now := time.Now().Unix()
 	var states []store.TabState
-	for _, sess := range s.terms.RunningAll() {
+	for _, sess := range s.terms.ActiveAll() {
 		if p := sess.CurrentPersistence(); p != store.PersistTmux && p != store.PersistHerdr {
 			continue
 		}
 		snap := sess.Snapshot()
-		if snap.State != term.StateRunning {
+		if !term.IsActiveState(snap.State) {
 			continue
 		}
 		var idle int64
@@ -161,6 +161,7 @@ func (s *Server) BeginShutdown(stop context.Context) {
 	s.stopMu.Unlock()
 	s.terms.BeginShutdown()
 	s.stopRestores()
+	s.stopReconnects()
 	s.closeCorraldNotify()
 	s.sockMu.Lock()
 	s.stopping = true

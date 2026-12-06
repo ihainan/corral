@@ -189,6 +189,7 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	// discard all gateway-memory terminal sessions belonging to this user.
 	socketsClosed := s.closeSockets(id, "")
 	s.cancelRestores(id, 0)
+	s.cancelReconnects(id, 0)
 	forwardsClosed := s.closeUserForwards(id)
 	s.forgetUserCode(id)
 	s.forgetUserHerdrInstall(id)

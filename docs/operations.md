@@ -240,3 +240,28 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now corral
 sudo journalctl -u corral -n 50 --no-pager
 ```
+
+## Host Disconnects and Automatic Reconnection
+
+When a target host loses network connectivity or goes to sleep, the gateway detects the dead SSH transport via `keepalive@openssh.com` probes (sent every 15 seconds with a 10-second reply timeout; 3 consecutive misses close the transport, detecting a silent drop in at most 55 seconds).
+
+### Recoverable Sessions (`tmux` and `herdr`)
+
+If a `tmux` or `herdr` session drops due to a transport failure (not a normal remote exit and not user-initiated closure) and meets the same prerequisites as gateway restart restoration—signed-in active user, saved host credential, pinned host key (including any jump host), and `CORRAL_RECONNECT_WINDOW` greater than `0`—the gateway transitions the session into the `reconnecting` state instead of marking it `lost`:
+
+- **One loop per `(user, host)`**: All dropped recoverable sessions belonging to the same user on the same host share a single reconnect loop so a sleeping host is never hammered by per-session dials.
+- **Backoff with jitter**: Retries back off through `2s`, `5s`, `10s`, `30s`, and then every `60s` with ±20% random jitter. Users can trigger an immediate attempt from the terminal or conversation banner (**Retry now**, `POST /api/sessions/{id}/reconnect`) or stop retrying (**End session**, `DELETE /api/sessions/{id}`).
+- **In-place reattachment**: Once the host responds, the gateway verifies each session still exists on the host and reattaches them sequentially in place, keeping the same session ID, terminal WebSocket, and Agents list entries (shown as **Reconnecting** while disconnected). Both terminal and conversation views resume automatically without user action.
+- **Gateway restart handoff**: Open-tab heartbeats continue for `reconnecting` sessions; if the gateway restarts while a host is still offline, startup restoration (`CORRAL_RESTORE_SESSIONS`) takes over once the gateway comes back.
+
+### Stop Conditions and Audit Trail
+
+Reconnection stops immediately with an explicit reason when any of the following occurs:
+
+- SSH authentication fails (`auth_failed`)
+- The target (or jump) host key no longer matches the pinned key (`host_key_mismatch`)
+- The remote `tmux` or `herdr` session no longer exists on the host (`session_not_found`)
+- The user closes/ends the session, deletes or modifies the host, or signs out
+- The session exceeds `CORRAL_RECONNECT_WINDOW` (default `12h`; set to `0` to disable automatic host reconnection)
+
+Plain shell sessions and hosts without saved credentials (`ask` auth) or pinned host keys are not auto-reconnected and keep their immediate `lost` behavior. Successful reattachments are audited as `session.reconnect` (recording attempt count and disconnect duration), and abandoned loops are audited as `session.reconnect_failed` (recording the stop reason).

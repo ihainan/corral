@@ -176,9 +176,11 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	// re-attaches without a password, like opening the terminal from the
 	// list: no new connection is made and nothing is sent to the host.)
 	if choice != nil && (choice.Kind == openTmux || choice.Kind == openHerdr) {
-		for _, rs := range s.terms.Running(u.ID, h.ID) {
+		for _, rs := range s.terms.Active(u.ID, h.ID) {
 			if rs.HostConfig == cfg && sessionKind(rs.CurrentPersistence()) == choice.Kind && sameMux(choice.Kind, rs.Info().MuxSession, choice.Name) {
-				if s.corrald != nil && rs.Client() != nil {
+				if rs.State() == term.StateReconnecting {
+					s.retryReconnectNow(u.ID, h.ID)
+				} else if s.corrald != nil && rs.Client() != nil {
 					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
 				// Marked as reused: a client that gave up on this open must
@@ -1792,9 +1794,21 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		}
 		return nil
 	}
-	sendState := func(e term.Event) {
-		_ = writeText(map[string]any{"t": "state", "state": e.State, "code": e.ExitCode, "reason": e.Reason, "offset": e.Offset})
-		c.Close(websocket.StatusNormalClosure, "session ended")
+	sendState := func(e term.Event) bool {
+		msg := map[string]any{"t": "state", "state": e.State, "code": e.ExitCode, "reason": e.Reason, "offset": e.Offset}
+		if e.ReasonCode != "" {
+			msg["reason_code"] = e.ReasonCode
+		}
+		if e.State == term.StateReconnecting {
+			msg["attempt"] = e.Attempt
+			msg["next_retry_at"] = e.NextRetryAt
+		}
+		_ = writeText(msg)
+		if !term.IsActiveState(e.State) {
+			c.Close(websocket.StatusNormalClosure, "session ended")
+			return true
+		}
+		return false
 	}
 	// drain forwards output already queued for this viewer, keeping order.
 	drain := func() error {
@@ -1810,7 +1824,15 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		}
 	}
 
-	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": sess.State(), "version": Version, "instance": instance}
+	ev0 := sess.StateEvent()
+	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "version": Version, "instance": instance}
+	if ev0.State == term.StateReconnecting {
+		hello["attempt"] = ev0.Attempt
+		hello["next_retry_at"] = ev0.NextRetryAt
+		if ev0.Reason != "" {
+			hello["reason"] = ev0.Reason
+		}
+	}
 	if len(sub.Prelude) > 0 {
 		hello["modes"] = string(sub.Prelude)
 	}
@@ -1847,6 +1869,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 					continue // read-only
 				}
 				if err := sess.Write(ctx, data); err != nil {
+					if errors.Is(err, term.ErrReconnecting) {
+						continue
+					}
 					if errors.Is(err, term.ErrInputBusy) {
 						c.Close(websocket.StatusTryAgainLater, "the host is not reading input")
 					}
@@ -1911,10 +1936,12 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				return
 			}
 		case e := <-sub.Events:
-			if drain() == nil {
-				sendState(e)
+			if drain() != nil {
+				return
 			}
-			return
+			if sendState(e) {
+				return
+			}
 		case <-sub.Done():
 			if revoked() {
 				c.Close(statusRevoked, "revoked")

@@ -24,9 +24,10 @@ export interface AgentRow {
   wsNum?: number // (its workspace/window number)
   wsAutoRename?: boolean // (tmux #{automatic-rename}: true=on, false=off)
   status: AgentStatus
-  last?: AgentStatus // (herdr lost: what it said last)
+  last?: AgentStatus // (herdr lost or host reconnecting: what it said last)
   lost?: boolean // (the gateway lost herdr after this summary)
   lostAt?: number // (unix ms) when the gateway first lost herdr
+  reconnecting?: boolean // (the gateway lost SSH to this host and is reconnecting)
   // Its turn over, subagents it sent off still out: it works on in the
   // background ("running"), or has for so long that it is to be looked at
   // ("stale"; see BG_STALE).
@@ -129,16 +130,21 @@ export function listAgents(sessions: SessionInfo[], now = Date.now()): { rows: A
       continue
     }
     let added = 0
+    const hostReconnecting = s.state === 'reconnecting'
     for (const w of m.workspaces) {
       for (const a of w.agents) {
         added++
         const key = agentKey(s, a.pane_id)
         const had = byKey.get(key)
-        // (Of two tabs' word, a current summary's over one the gateway lost.)
-        if (had && !(had.lost && !m.lost)) continue
+        // (Of two tabs' word, a live running summary's over one lost or reconnecting.)
+        if (had && !((had.lost || had.reconnecting) && !m.lost && !hostReconnecting)) continue
         const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
         const wsMeta = { ws: w.label, wsId: w.id, wsNum: w.number, wsAutoRename: w.auto_rename }
-        byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
+        if (hostReconnecting) {
+          byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', reconnecting: true, last: known === 'unknown' ? undefined : known })
+        } else {
+          byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
+        }
       }
     }
     // A tmux session with no agent panes stays in "others" so users can still open it.
@@ -223,16 +229,76 @@ export function forgetSessions() {
 let listFailed = false
 const listeners = new Set<() => void>()
 const told = () => listeners.forEach((f) => f())
+const isActiveSession = (st: SessionInfo['state']): boolean => st === 'running' || st === 'reconnecting'
+
 export function noteSessions(all: SessionInfo[] | null, at = 0) {
   if (all === null) listFailed = true
   else {
-    rawList = all.filter((x) => x.state === 'running')
+    rawList = all.filter((x) => isActiveSession(x.state))
     lastList = withExpected(rawList)
     observeHerdrGenerations(lastList)
     markRead(lastList, at)
     listFailed = false
   }
   told()
+}
+
+// Applies a real-time session_state push event from /api/events/ws to the cached
+// session list so AgentsChat, ConversationView, and navigation badges reflect
+// host reconnect progress and recovery immediately.
+export function applySessionStatePush(msg: {
+  session: string
+  host: number
+  state: SessionInfo['state']
+  attempt?: number
+  next_retry_at?: number
+  reason?: string
+  reason_code?: string
+}) {
+  if (!rawList) {
+    readSessionsNow()
+    return
+  }
+  const idx = rawList.findIndex((x) => x.id === msg.session)
+  if (idx < 0) {
+    if (isActiveSession(msg.state)) readSessionsNow()
+    return
+  }
+  const cur = rawList[idx]
+  if (msg.state === 'reconnecting') {
+    const next: SessionInfo = {
+      ...cur,
+      state: 'reconnecting',
+      reconnect_attempt: msg.attempt ?? cur.reconnect_attempt ?? 1,
+      next_retry_at: msg.next_retry_at ?? 0,
+      reason: msg.reason ?? cur.reason,
+      reason_code: undefined,
+    }
+    rawList = rawList.map((x, i) => (i === idx ? next : x))
+    lastList = withExpected(rawList)
+    told()
+    return
+  }
+  if (msg.state === 'running') {
+    const next: SessionInfo = {
+      ...cur,
+      state: 'running',
+      reconnect_attempt: undefined,
+      next_retry_at: undefined,
+      reason: undefined,
+      reason_code: undefined,
+    }
+    rawList = rawList.map((x, i) => (i === idx ? next : x))
+    lastList = withExpected(rawList)
+    told()
+    readSessionsNow()
+    return
+  }
+  // Session reached a final state (lost / exited / closed).
+  rawList = rawList.filter((x) => x.id !== msg.session)
+  lastList = withExpected(rawList)
+  told()
+  readSessionsNow()
 }
 
 // A change asked for here and answered, shown at once — not when the next
@@ -343,7 +409,7 @@ export function selectCountedAgents(
   const waiting: AgentRow[] = []
   const working: AgentRow[] = []
   for (const r of rows) {
-    if (r.lost) continue
+    if (r.lost || r.reconnecting) continue
     const c = classifyAgentState(r.a, { key: r.key, lost: r.lost, notifySubagents: subMode, now })
     if (c.waiting) waiting.push(r)
     else if (c.working) working.push(r)
