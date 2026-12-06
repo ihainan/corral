@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/architecture.md sha256:6f49e85ae58e -->
+<!-- i18n-source: docs/architecture.md sha256:e238081f6b49 -->
 [English](../architecture.md) | **简体中文**
 
 # 架构说明
@@ -71,7 +71,7 @@ flowchart LR
 
 ### 浏览器 ↔ 网关
 
-- **REST API（`/api/*`）**：通过 `HttpOnly`、`SameSite=Lax` 会话 Cookie 鉴权（HTTPS 下使用 `__Host-` 前缀）。所有修改状态的请求与 WebSocket 升级均对照 `CORRAL_PUBLIC_URL` 与 `CORRAL_EXTRA_URLS` 执行 `Origin` 校验。
+- **REST API（`/api/*`）**：通过 `HttpOnly`、`SameSite=Lax` 会话 Cookie 鉴权（HTTPS 下使用 `__Host-` 前缀）。所有修改状态的请求与 WebSocket 升级均对照 `CORRAL_PUBLIC_URL` 与 `CORRAL_EXTRA_URLS` 执行 `Origin` 校验。已登录用户与仅管理员可访问的接口在响应中携带 `X-Corral-Version` 头，已打开的页面（包括 `/agents`）据此发现网关已升级，无需等待页面切回前台或终端 WebSocket 重连；随后出现的刷新提示会一直显示，直到用户刷新或关闭。
 - **终端 WebSocket（`/api/sessions/{id}/ws` 与窗格 WebSocket）**：以单调递增的字节偏移量传输原始 PTY 输出块（重连时可从 2 MiB 环形缓冲区无损续传），并承载键盘输入、终端窗口尺寸变更以及带外 `herdr` 元数据。
 - **实时事件 WebSocket（`/api/events/ws`）**：向工作台界面实时推送会话与智能体状态变更。
 - **转发子域名（`<port>-<id>.<domain>`、`code-<id>.<domain>`）**：每次请求均校验当前登录的 Corral 用户，并通过 SSH `direct-tcpip` 通道代理至目标主机。
