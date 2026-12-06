@@ -513,3 +513,54 @@ func TestHelloFeaturesAndConditionalShutdownCompat(t *testing.T) {
 		t.Fatalf("ShutdownResult mismatch: got %+v, want %+v", srGot, sr)
 	}
 }
+
+func TestHelloResultMachineIDForwardBackwardCompat(t *testing.T) {
+	const mid = "0123456789abcdef0123456789abcdef"
+
+	// 1. New daemon HelloResult includes machine_id when verified.
+	newHello := HelloResult{
+		Version:   "0.3.2",
+		Release:   2000,
+		Protocol:  Protocol,
+		MachineID: mid,
+	}
+	b, err := json.Marshal(newHello)
+	if err != nil {
+		t.Fatalf("marshal HelloResult: %v", err)
+	}
+	if !strings.Contains(string(b), `"machine_id":"`+mid+`"`) {
+		t.Fatalf("expected machine_id in JSON, got %s", string(b))
+	}
+
+	// 2. Old gateway struct without MachineID ignores the new field cleanly.
+	var oldGatewayView struct {
+		Version  string `json:"version"`
+		Release  int64  `json:"release"`
+		Protocol int    `json:"protocol"`
+	}
+	if err := json.Unmarshal(b, &oldGatewayView); err != nil {
+		t.Fatalf("old gateway unmarshal failed: %v", err)
+	}
+	if oldGatewayView.Version != "0.3.2" || oldGatewayView.Release != 2000 || oldGatewayView.Protocol != Protocol {
+		t.Fatalf("unexpected old gateway view: %+v", oldGatewayView)
+	}
+
+	// 3. New gateway unmarshaling legacy daemon payload (no machine_id) gets empty MachineID.
+	legacyJSON := `{"version":"0.3.1","release":1000,"protocol":1,"pid":4242}`
+	var decodedLegacy HelloResult
+	if err := json.Unmarshal([]byte(legacyJSON), &decodedLegacy); err != nil {
+		t.Fatalf("unmarshal legacy HelloResult: %v", err)
+	}
+	if decodedLegacy.MachineID != "" {
+		t.Fatalf("expected empty MachineID for legacy daemon, got %q", decodedLegacy.MachineID)
+	}
+
+	// 4. Empty MachineID is omitted on marshal.
+	emptyB, err := json.Marshal(HelloResult{Version: "0.3.2", Release: 2000, Protocol: Protocol})
+	if err != nil {
+		t.Fatalf("marshal empty MachineID: %v", err)
+	}
+	if strings.Contains(string(emptyB), "machine_id") {
+		t.Fatalf("expected machine_id omitted when empty, got %s", string(emptyB))
+	}
+}

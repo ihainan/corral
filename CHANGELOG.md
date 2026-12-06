@@ -101,6 +101,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Hardened OIDC authentication flow validation (refusing whitespace/queries/fragments in issuer URLs, verifying `nbf`, enforcing login-bound account linking, and preventing unlinking SSO on passwordless accounts).
 - Hardened Pi and agent log readers with canonical SFTP symlink resolution (`RealPath` + `Lstat`/`ReadLink` walk) and isolated `python3 -I` read-only SQLite queries (`?mode=ro`).
 - Enforced server-side `corral.lock` exclusion and kept unreadable vault rows from leaking plaintext in startup logs or `corral rekey` output.
+- Keyed shared `corrald` gateway connections by `(host key fingerprint, SSH username, verified machine ID)` and verified `/etc/machine-id` (falling back to `/var/lib/dbus/machine-id`) over each user's own SSH connection against `HelloResult.machine_id` before reusing a connection; hosts with different or unknown machine IDs and legacy `corrald` daemons now use isolated per-host connections.
+- Persisted SSH host keys only after SSH authentication succeeds so failed logins cannot pin a host key or probe other users' `shared_account` status.
+- Clarified shared-system-account isolation boundaries in `docs/security.md` and the host settings UI notice.
+- Fixed out-of-bounds slice panics in Antigravity, OpenCode, and Devin terminal screen parsers when encountering invalid or truncated UTF-8 byte sequences.
 
 ## [0.2.0] - 2026-10-21
 

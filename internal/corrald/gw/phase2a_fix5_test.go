@@ -78,7 +78,7 @@ func TestFix5_Item1_StaleDisableBlockedInHealthNeverShutdownsOrClobbersReallowed
 	m := NewManager(ManagerConfig{Store: st, GatewayID: gwID})
 	defer m.Close()
 
-	key := accountKey{Fingerprint: fp, Username: sshUser}
+	key := connKey{Fingerprint: fp, Username: sshUser}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.hello = &proto.HelloResult{
@@ -364,7 +364,7 @@ func TestFix5_Item5_ShutdownConditionalResponseLostMarksRemovePending(t *testing
 	m := NewManager(ManagerConfig{Store: st, GatewayID: gwID})
 	defer m.Close()
 
-	key := accountKey{Fingerprint: fp, Username: sshUser}
+	key := connKey{Fingerprint: fp, Username: sshUser}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.hello = &proto.HelloResult{

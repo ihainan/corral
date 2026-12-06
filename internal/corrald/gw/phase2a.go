@@ -183,8 +183,8 @@ func (m *Manager) SetAdminDisabled(ctx context.Context, disabled bool) {
 	for hid := range m.hostConn {
 		detachedHostIDs = append(detachedHostIDs, hid)
 	}
-	m.conns = make(map[accountKey]*sharedConn)
-	m.hostConn = make(map[int64]accountKey)
+	m.conns = make(map[connKey]*sharedConn)
+	m.hostConn = make(map[int64]connKey)
 	if !closed && len(conns) > 0 {
 		m.wg.Add(1)
 	}
@@ -258,7 +258,7 @@ func (m *Manager) enforceAdminDisableOnConn(ctx context.Context, sc *sharedConn,
 		return
 	}
 
-	exclusive := m.enforceAdminDisableOnClient(ctx, client, hello, refs, hostIDs, key, gen, "")
+	exclusive := m.enforceAdminDisableOnClient(ctx, client, hello, refs, hostIDs, key.account(), gen, "")
 	if !exclusive {
 		return
 	}
@@ -481,7 +481,7 @@ func (m *Manager) releaseCleanupOpLock(rop *runningOp) {
 // holds the account's runningOp lock and this function reuses it.
 func (m *Manager) tryImmediateAdminUninstall(
 	ctx context.Context,
-	key accountKey,
+	key connKey,
 	refs []*hostRef,
 	hostIDs []int64,
 	scSSH *ssh.Client,
@@ -500,7 +500,7 @@ func (m *Manager) tryImmediateAdminUninstall(
 	}
 	opID := heldOpID
 	if heldOpID == "" {
-		rop, ok := m.acquireCleanupOpLock(primaryHostID, key)
+		rop, ok := m.acquireCleanupOpLock(primaryHostID, key.account())
 		if !ok {
 			return
 		}

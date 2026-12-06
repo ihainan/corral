@@ -48,6 +48,7 @@ Web Push notifications and webhook alerts include the agent status, host or task
 - Passwords set by an administrator (when creating an account directly or resetting a password) must be changed at the user's next sign-in before accessing the application, unless the administrator unticks that option.
 - Disabling an account or resetting its password as an administrator immediately terminates all of its browser logins, open terminals, port forwards, and VS Code instances, revokes its push subscriptions, and cleans up its `corrald` host helper state.
 - Changing your own password signs out your other browsers. Signing out ends only the current browser's login.
+- SSH host keys are verified against the host's pinned record during the handshake before credentials are sent, and newly seen (or user-confirmed rotated) host keys are persisted only after SSH authentication succeeds—failed logins never pin a key or affect shared-account detection.
 - Terminals otherwise keep running until closed or detached longer than `CORRAL_DETACH_TIMEOUT` (default `24h`).
 
 ## Network controls and jump hosts
@@ -66,6 +67,16 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 - **Recordings** capture whatever the terminal screen displayed: echoed input appears, while passwords typed at prompts that disable echo do not. Owners can view their own recordings; administrators can view everyone's and delete recordings. Watching a recording is recorded in the audit log, and terminals display an indicator while recording is active.
 - **Read-only watching** shares a live terminal screen (including recent scrollback) with users added by the session owner. Watchers cannot type, resize, browse files, or view the session owner's agent conversation logs.
 
+## Shared system accounts
+
+Corral isolates hosts, saved credentials, browser sessions, recordings, port forwards, and audit entries per Corral user at the gateway layer. However, if multiple Corral users register the **same system account** (the same OS user) on the same host, they share the same operating-system identity on that host and are **not isolated from each other** there:
+
+- Each user can see, attach to, interact with, and end the other's `tmux` and `herdr` sessions running under that account.
+- Each user can read and interact with the other's agent conversations and files in that account's home directory and workspaces.
+- Each user receives waiting and approval alerts for agents running under that shared account (and can answer prompts from them), and host-side configuration changes such as installing `corrald` or the Claude Code question hook affect the shared home directory.
+
+Whenever isolation between Corral users is needed, give each person their own dedicated system account on the host.
+
 ## Agent subscriptions and shared hosts
 
 - Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are licensed for individual use only.
@@ -83,6 +94,7 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 
 - Installed only after explicit per-host user consent against a verified capability manifest hash.
 - Runs strictly under the user's own system account with no root privileges, no listening network ports, and no outbound internet access; communicates only over a local Unix domain socket forwarded through the existing SSH connection.
+- Reuses a shared gateway-to-`corrald` connection across host records only when the SSH host key fingerprint, username, and verified host machine ID (`/etc/machine-id`, falling back to `/var/lib/dbus/machine-id`) all match what the daemon reports in `daemon.hello`; cloned hosts with identical SSH host keys but different machine IDs, hosts whose machine ID is unreadable, and older `corrald` builds that do not report `machine_id` each get an isolated connection.
 - Accepts only predefined user-initiated operations (reading process/agent status, conversation logs, and pane screens; sending text/keys and answering prompt cards); never executes arbitrary shell commands.
 - Does not modify agent configuration files, shell rc files, `PATH`, `crontab`, systemd units, or `~/.ssh/`.
 - Logs operations and errors only (`corrald.log`, capped at 5 MB with one backup), never conversations or screen contents.

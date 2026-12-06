@@ -233,6 +233,7 @@ type HelloResult struct {
 	Clients   []ClientInfo `json:"clients"`
 	State     string       `json:"state"`
 	Features  []string     `json:"features,omitempty"`
+	MachineID string       `json:"machine_id,omitempty"`
 }
 
 // HasFeature reports whether the daemon advertised feature in HelloResult.

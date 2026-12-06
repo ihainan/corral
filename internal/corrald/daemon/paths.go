@@ -37,10 +37,11 @@ const (
 
 // Layout holds all host-side paths for a given (home, uid, machineID) tuple.
 type Layout struct {
-	Home            string
-	UID             uint32
-	MachineID       string
-	MachineIDSource string
+	Home              string
+	UID               uint32
+	MachineID         string
+	MachineIDSource   string
+	VerifiedMachineID string
 
 	LibDir         string // ~/.local/lib/corral
 	CurrentSymlink string // ~/.local/lib/corral/corrald
@@ -67,19 +68,46 @@ type Layout struct {
 
 // PathOptions configures Layout resolution (primarily for unit tests).
 type PathOptions struct {
-	Home            string
-	UID             *uint32
-	MachineID       string
-	MachineIDSource string
-	TmpBase         string // defaults to "/tmp"
-	MachineIDPaths  []string
-	HostnameFn      func() (string, error)
+	Home              string
+	UID               *uint32
+	MachineID         string
+	MachineIDSource   string
+	VerifiedMachineID string
+	TmpBase           string // defaults to "/tmp"
+	MachineIDPaths    []string
+	HostnameFn        func() (string, error)
+}
+
+// NormalizeVerifiedMachineID validates and normalizes a machine identifier
+// obtained from /etc/machine-id or /var/lib/dbus/machine-id. It trims
+// whitespace, removes hyphens, lowercases hex digits, and requires 12..64 hex
+// characters. Returns ("", false) when the input is empty or invalid.
+func NormalizeVerifiedMachineID(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "-", "")
+	if len(s) < 12 || len(s) > 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return s, true
 }
 
 // ResolveMachineID determines the 12-hex-character machine identifier <mid> and
 // its source according to spec section 3: /etc/machine-id, then
 // /var/lib/dbus/machine-id, then sha256(hostname)[:12].
 func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string, string, error) {
+	id, _, src, err := resolveMachineIDFull(paths, hostnameFn)
+	return id, src, err
+}
+
+// resolveMachineIDFull returns the 12-hex layout MachineID, the full verified
+// machine ID (empty when falling back to hostname), and the source.
+func resolveMachineIDFull(paths []string, hostnameFn func() (string, error)) (string, string, string, error) {
 	if len(paths) == 0 {
 		paths = []string{MachineIDSourceEtc, MachineIDSourceDbus}
 	}
@@ -88,8 +116,8 @@ func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string
 		if err != nil {
 			continue
 		}
-		if id, ok := extractHex12(string(b)); ok {
-			return id, p, nil
+		if full, ok := NormalizeVerifiedMachineID(string(b)); ok {
+			return full[:12], full, p, nil
 		}
 	}
 	if hostnameFn == nil {
@@ -100,23 +128,10 @@ func ResolveMachineID(paths []string, hostnameFn func() (string, error)) (string
 		if err == nil {
 			err = errors.New("empty hostname")
 		}
-		return "", "", fmt.Errorf("resolve machine id from hostname: %w", err)
+		return "", "", "", fmt.Errorf("resolve machine id from hostname: %w", err)
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(host)))
-	return hex.EncodeToString(sum[:6]), MachineIDSourceHostname, nil
-}
-
-func extractHex12(raw string) (string, bool) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.ReplaceAll(s, "-", "")
-	if len(s) < 12 {
-		return "", false
-	}
-	cand := s[:12]
-	if !hex12RE.MatchString(cand) {
-		return "", false
-	}
-	return cand, true
+	return hex.EncodeToString(sum[:6]), "", MachineIDSourceHostname, nil
 }
 
 // ResolveLayout computes all corrald paths for the current or configured user.
@@ -141,9 +156,10 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 
 	mid := opts.MachineID
 	midSrc := opts.MachineIDSource
+	verifiedMID := ""
 	if mid == "" {
 		var err error
-		mid, midSrc, err = ResolveMachineID(opts.MachineIDPaths, opts.HostnameFn)
+		mid, verifiedMID, midSrc, err = resolveMachineIDFull(opts.MachineIDPaths, opts.HostnameFn)
 		if err != nil {
 			return nil, err
 		}
@@ -155,6 +171,16 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		if midSrc == "" {
 			midSrc = MachineIDSourceOverride
 		}
+		if midSrc == MachineIDSourceEtc || midSrc == MachineIDSourceDbus {
+			verifiedMID = mid
+		}
+	}
+	if opts.VerifiedMachineID != "" {
+		v, ok := NormalizeVerifiedMachineID(opts.VerifiedMachineID)
+		if !ok {
+			return nil, fmt.Errorf("invalid verified machine id %q", opts.VerifiedMachineID)
+		}
+		verifiedMID = v
 	}
 
 	tmpBase := opts.TmpBase
@@ -179,10 +205,11 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 	}
 
 	return &Layout{
-		Home:             home,
-		UID:              uid,
-		MachineID:        mid,
-		MachineIDSource:  midSrc,
+		Home:              home,
+		UID:               uid,
+		MachineID:         mid,
+		MachineIDSource:   midSrc,
+		VerifiedMachineID: verifiedMID,
 		LibDir:           libDir,
 		CurrentSymlink:   filepath.Join(libDir, "corrald"),
 		ReadmePath:       filepath.Join(libDir, "README.txt"),

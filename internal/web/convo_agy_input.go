@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
@@ -289,15 +290,7 @@ func agyLineAllGrey(line string, firstLine bool) bool {
 			line = line[loc[1]:]
 			continue
 		}
-		r := rune(line[0])
-		size := 1
-		if r >= 0x80 {
-			for _, ch := range line {
-				r = ch
-				size = len(string(ch))
-				break
-			}
-		}
+		r, size := utf8.DecodeRuneInString(line)
 		line = line[size:]
 		if !pastPrompt {
 			if unicode.IsSpace(r) {

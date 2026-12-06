@@ -115,7 +115,7 @@ func TestRebindConditionalSQLDoesNotOverwriteConcurrentReinstall(t *testing.T) {
 
 		// Attach a live sharedConn for the NEW key so we can also assert the stale
 		// rebind path does NOT detach the freshly established connection.
-		newKey := accountKey{Fingerprint: "fp-new", Username: "alice"}
+		newKey := connKey{Fingerprint: "fp-new", Username: "alice"}
 		newSC := newSharedConn(newKey)
 		c1, c2 := net.Pipe()
 		defer c1.Close()
@@ -135,7 +135,7 @@ func TestRebindConditionalSQLDoesNotOverwriteConcurrentReinstall(t *testing.T) {
 			case "on_host_connected":
 				mgr.OnHostConnected(ctx, u.ID, h.ID, "alice", "fp-new", "alice", sshClient)
 			case "acquire_matching_ssh":
-				_, _, _ = mgr.acquireMatchingSSH(ctx, accountKey{Fingerprint: "fp-old", Username: "alice"}, []*hostRef{{HostID: h.ID, OwnerID: u.ID, CorralUser: "alice"}})
+				_, _, _ = mgr.acquireMatchingSSH(ctx, connKey{Fingerprint: "fp-old", Username: "alice"}, []*hostRef{{HostID: h.ID, OwnerID: u.ID, CorralUser: "alice"}})
 			}
 		}()
 
@@ -340,7 +340,7 @@ func TestAutoRestartUsesSelectStartBinarySkipsBlacklisted(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	key := accountKey{Fingerprint: "fp-1", Username: "alice"}
+	key := connKey{Fingerprint: "fp-1", Username: "alice"}
 	sc := newSharedConn(key)
 	sc.libDir = libDir
 	sc.stateDir = stateDir
@@ -432,7 +432,7 @@ func TestScopeConfirmFailureCancelPanicReleasesActiveOpID(t *testing.T) {
 		cl := NewClient(c1, nil)
 		t.Cleanup(func() { _ = cl.Close() })
 
-		key := accountKey{Fingerprint: "fp-1", Username: "alice"}
+		key := connKey{Fingerprint: "fp-1", Username: "alice"}
 		sc := newSharedConn(key)
 		sc.client = cl
 		sc.hello = &proto.HelloResult{Version: "0.3.2", Release: 2000, Manifest: grownManifest}
@@ -868,7 +868,7 @@ func TestConcurrentHandoffHigherReleaseRecordsActualCrashWindow(t *testing.T) {
 			after.UpdatedFromVer, after.UpdatedFromRel, after.UpdatedFromTarget)
 	}
 
-	sc := mgr.getSharedConn(accountKey{Fingerprint: "fp-1", Username: "alice"})
+	sc := mgr.sharedConnForHost(h.ID, "", "")
 	if sc == nil {
 		t.Fatal("expected sharedConn")
 	}

@@ -371,14 +371,7 @@ func (s *Server) runHerdrInstallJob(
 	}
 	target.Jump = jt
 	target.Verify = func(seen *sshx.Pinned) error {
-		ok, _, err := s.trustHostKey(ctx, h, seen, acceptFP)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errHostKeyRejected
-		}
-		return nil
+		return s.verifyHostKey(ctx, h, seen, acceptFP)
 	}
 
 	dialed, err := sshx.Dial(ctx, s.guard, target)
@@ -402,6 +395,24 @@ func (s *Server) runHerdrInstallJob(
 		return
 	}
 	defer dialed.Client.Close()
+
+	if ok, _, kerr := s.trustHostKey(ctx, h, dialed.SeenKey, acceptFP); kerr != nil || !ok {
+		if kerr == nil {
+			kerr = errHostKeyRejected
+		}
+		code, detail, expected, got := classifyHerdrDialError(kerr)
+		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
+			st.State = herdrInstallFailed
+			st.Error = code
+			st.Detail = detail
+			st.Expected = expected
+			st.Got = got
+		})
+		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+			"host": h.ID, "op_id": opID, "phase": "done", "ok": false, "error": code,
+		})
+		return
+	}
 
 	res, ierr := herdr.Install(ctx, dialed.Client, dist, herdr.InstallOptions{
 		Replace: replace,

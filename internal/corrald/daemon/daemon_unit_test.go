@@ -1768,3 +1768,152 @@ func TestShouldUpdateSharedSymlinkAndHandoffFailsClosedOnStatError(t *testing.T)
 		}
 	}
 }
+
+func TestResolveLayoutVerifiedMachineIDAndHelloReport(t *testing.T) {
+	dir := t.TempDir()
+	etcFile := filepath.Join(dir, "etc-machine-id")
+	dbusFile := filepath.Join(dir, "dbus-machine-id")
+
+	// 1. Primary /etc/machine-id sets full VerifiedMachineID and 12-hex layout MachineID.
+	const fullEtc = "01234567-89ab-cdef-0123-456789abcdef"
+	const wantEtc = "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(etcFile, []byte(fullEtc+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home1 := t.TempDir()
+	layout1, err := ResolveLayout(PathOptions{
+		Home:           home1,
+		TmpBase:        os.TempDir(),
+		MachineIDPaths: []string{etcFile, dbusFile},
+		HostnameFn:     func() (string, error) { return "box-a", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout1.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	if layout1.SocketUsesTmpDir {
+		t.Cleanup(func() { _ = os.RemoveAll(layout1.SocketDir) })
+	}
+	if layout1.MachineID != wantEtc[:12] || layout1.VerifiedMachineID != wantEtc || layout1.MachineIDSource != etcFile {
+		t.Fatalf("etc layout = (mid=%q verified=%q src=%q), want (%q, %q, %q)",
+			layout1.MachineID, layout1.VerifiedMachineID, layout1.MachineIDSource, wantEtc[:12], wantEtc, etcFile)
+	}
+
+	// Start daemon with verified layout and confirm daemon.hello reports machine_id.
+	ready1 := make(chan struct{})
+	srv1, err := NewServer(ServerConfig{
+		Layout:  layout1,
+		Build:   proto.BuildInfo{Version: "0.3.2", Release: 2000},
+		OnReady: func() { close(ready1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- srv1.Serve(ctx1) }()
+	select {
+	case <-ready1:
+	case err := <-done1:
+		t.Fatalf("srv1.Serve exited early: %v", err)
+	}
+	defer func() { cancel1(); <-done1 }()
+
+	c1 := dialRPC(t, layout1.SocketPath)
+	defer c1.close()
+	resp1, _ := c1.call(t, proto.MethodDaemonHello, proto.HelloParams{
+		Gateway: "gw-1", GatewayVersion: "dev", ProtoMin: 1, ProtoMax: 1,
+		Client: proto.ClientIdentity{CorralUser: "alice", HostID: "1"},
+	})
+	if resp1.Error != nil {
+		t.Fatalf("hello1 error: %v", resp1.Error)
+	}
+	var hr1 proto.HelloResult
+	if err := json.Unmarshal(resp1.Result, &hr1); err != nil {
+		t.Fatal(err)
+	}
+	if hr1.MachineID != wantEtc {
+		t.Fatalf("hello1 MachineID = %q, want %q", hr1.MachineID, wantEtc)
+	}
+
+	// 2. Invalid /etc/machine-id ("uninitialized") falls back to dbus file.
+	if err := os.WriteFile(etcFile, []byte("uninitialized\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const wantDbus = "fedcba9876543210fedcba9876543210"
+	if err := os.WriteFile(dbusFile, []byte(wantDbus+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	layout2, err := ResolveLayout(PathOptions{
+		Home:           t.TempDir(),
+		MachineIDPaths: []string{etcFile, dbusFile},
+		HostnameFn:     func() (string, error) { return "box-b", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layout2.VerifiedMachineID != wantDbus || layout2.MachineID != wantDbus[:12] {
+		t.Fatalf("dbus fallback layout = (mid=%q verified=%q), want (%q, %q)",
+			layout2.MachineID, layout2.VerifiedMachineID, wantDbus[:12], wantDbus)
+	}
+
+	// 3. Missing both files -> hostname fallback leaves VerifiedMachineID empty and daemon.hello omits machine_id.
+	_ = os.Remove(etcFile)
+	_ = os.Remove(dbusFile)
+	layout3, err := ResolveLayout(PathOptions{
+		Home:           t.TempDir(),
+		TmpBase:        os.TempDir(),
+		MachineIDPaths: []string{etcFile, dbusFile},
+		HostnameFn:     func() (string, error) { return "cloned-box", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout3.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	if layout3.SocketUsesTmpDir {
+		t.Cleanup(func() { _ = os.RemoveAll(layout3.SocketDir) })
+	}
+	if layout3.MachineIDSource != MachineIDSourceHostname || layout3.VerifiedMachineID != "" {
+		t.Fatalf("hostname fallback layout = (src=%q verified=%q), want (%q, \"\")",
+			layout3.MachineIDSource, layout3.VerifiedMachineID, MachineIDSourceHostname)
+	}
+	ready3 := make(chan struct{})
+	srv3, err := NewServer(ServerConfig{
+		Layout:  layout3,
+		Build:   proto.BuildInfo{Version: "0.3.2", Release: 2000},
+		OnReady: func() { close(ready3) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan error, 1)
+	go func() { done3 <- srv3.Serve(ctx3) }()
+	select {
+	case <-ready3:
+	case err := <-done3:
+		t.Fatalf("srv3.Serve exited early: %v", err)
+	}
+	defer func() { cancel3(); <-done3 }()
+
+	c3 := dialRPC(t, layout3.SocketPath)
+	defer c3.close()
+	resp3, _ := c3.call(t, proto.MethodDaemonHello, proto.HelloParams{
+		Gateway: "gw-1", GatewayVersion: "dev", ProtoMin: 1, ProtoMax: 1,
+		Client: proto.ClientIdentity{CorralUser: "alice", HostID: "2"},
+	})
+	if resp3.Error != nil {
+		t.Fatalf("hello3 error: %v", resp3.Error)
+	}
+	var hr3 proto.HelloResult
+	if err := json.Unmarshal(resp3.Result, &hr3); err != nil {
+		t.Fatal(err)
+	}
+	if hr3.MachineID != "" {
+		t.Fatalf("hostname fallback hello MachineID = %q, want empty", hr3.MachineID)
+	}
+}

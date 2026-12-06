@@ -25,9 +25,8 @@ var MinFreeKB int64 = 30 << 10
 const MaxSocketPath = 99
 
 var (
-	hex12RE = regexp.MustCompile(`^[0-9a-f]{12}$`)
-	uidRE   = regexp.MustCompile(`^[0-9]{1,10}$`)
-	opIDRE  = regexp.MustCompile(`^[0-9A-Za-z_-]{8,96}$`)
+	uidRE  = regexp.MustCompile(`^[0-9]{1,10}$`)
+	opIDRE = regexp.MustCompile(`^[0-9A-Za-z_-]{8,96}$`)
 )
 
 // ArchMap maps `uname -m` values to Go/distribution architecture names.
@@ -95,9 +94,10 @@ type HostProbe struct {
 	UID           string
 	Home          string
 	FreeKB        int64 // -1 if unknown
-	MachineID     string
-	MachineIDSrc  string
-	HomeWritable  bool
+	MachineID         string
+	MachineIDSrc      string
+	VerifiedMachineID string
+	HomeWritable      bool
 	HasTombstone  bool
 	HasSymlink    bool
 	HasInstall    bool
@@ -155,22 +155,13 @@ echo "machine=$(uname -m 2>/dev/null)"
 echo "uid=$(id -u 2>/dev/null)"
 echo "home=$HOME"
 echo "free_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"
-mid=
-mid_src=
 if [ -r /etc/machine-id ]; then
-  mid=$(head -n 1 /etc/machine-id 2>/dev/null | tr -d ' \t\r\n-')
-  mid_src=/etc/machine-id
-elif [ -r /var/lib/dbus/machine-id ]; then
-  mid=$(head -n 1 /var/lib/dbus/machine-id 2>/dev/null | tr -d ' \t\r\n-')
-  mid_src=/var/lib/dbus/machine-id
+  echo "etc_mid=$(head -n 1 /etc/machine-id 2>/dev/null | tr -d ' \t\r\n-')"
 fi
-if [ -z "$mid" ]; then
-  mid_src=hostname
-  echo "hostname=$(hostname 2>/dev/null)"
-else
-  echo "mid_raw=$mid"
+if [ -r /var/lib/dbus/machine-id ]; then
+  echo "dbus_mid=$(head -n 1 /var/lib/dbus/machine-id 2>/dev/null | tr -d ' \t\r\n-')"
 fi
-echo "mid_src=$mid_src"
+echo "hostname=$(hostname 2>/dev/null)"
 if [ -w "$HOME" ]; then
   echo "home_writable=1"
 else
@@ -265,16 +256,44 @@ func ParseProbe(out []byte) (*HostProbe, error) {
 	}
 
 	// Resolve machine id identically to daemon.ResolveMachineID.
-	midRaw := strings.ToLower(strings.TrimSpace(f["mid_raw"]))
-	if len(midRaw) >= 12 && hex12RE.MatchString(midRaw[:12]) {
-		p.MachineID = midRaw[:12]
-		p.MachineIDSrc = f["mid_src"]
-	} else {
+	// VerifiedMachineID is populated ONLY from /etc/machine-id or
+	// /var/lib/dbus/machine-id (never from hostname).
+	switch {
+	case func() bool {
+		vmid, ok := daemon.NormalizeVerifiedMachineID(f["etc_mid"])
+		if ok {
+			p.MachineID = vmid[:12]
+			p.MachineIDSrc = daemon.MachineIDSourceEtc
+			p.VerifiedMachineID = vmid
+		}
+		return ok
+	}():
+	case func() bool {
+		vmid, ok := daemon.NormalizeVerifiedMachineID(f["dbus_mid"])
+		if ok {
+			p.MachineID = vmid[:12]
+			p.MachineIDSrc = daemon.MachineIDSourceDbus
+			p.VerifiedMachineID = vmid
+		}
+		return ok
+	}():
+	case func() bool {
+		vmid, ok := daemon.NormalizeVerifiedMachineID(f["mid_raw"])
+		if ok {
+			p.MachineID = vmid[:12]
+			p.MachineIDSrc = f["mid_src"]
+			if p.MachineIDSrc == daemon.MachineIDSourceEtc || p.MachineIDSrc == daemon.MachineIDSourceDbus || p.MachineIDSrc == "" {
+				p.VerifiedMachineID = vmid
+			}
+		}
+		return ok
+	}():
+	default:
 		host := strings.TrimSpace(f["hostname"])
 		if host != "" {
 			sum := sha256.Sum256([]byte(host))
 			p.MachineID = hex.EncodeToString(sum[:6])
-			p.MachineIDSrc = "hostname"
+			p.MachineIDSrc = daemon.MachineIDSourceHostname
 		}
 	}
 
@@ -296,6 +315,41 @@ func ParseProbe(out []byte) (*HostProbe, error) {
 		p.SocketPath = ComputeSocketPath(home, p.UID, p.MachineID)
 	}
 	return p, nil
+}
+
+// ReadMachineIDCommand reads the host's machine identifier from
+// /etc/machine-id and /var/lib/dbus/machine-id over the user's own SSH
+// connection. Never falls back to hostname: if neither file is readable or
+// valid, ParseMachineID returns "".
+func ReadMachineIDCommand() string {
+	return shellScript(`if [ -r /etc/machine-id ]; then
+  echo "etc_mid=$(head -n 1 /etc/machine-id 2>/dev/null | tr -d ' \t\r\n-')"
+fi
+if [ -r /var/lib/dbus/machine-id ]; then
+  echo "dbus_mid=$(head -n 1 /var/lib/dbus/machine-id 2>/dev/null | tr -d ' \t\r\n-')"
+fi
+echo "result=ok"
+`)
+}
+
+// ParseMachineID extracts and normalizes the verified machine ID from
+// ReadMachineIDCommand output. Returns "" when neither /etc/machine-id nor
+// /var/lib/dbus/machine-id produced a valid hex machine identifier.
+func ParseMachineID(out []byte) string {
+	f := ParseKeyValues(out)
+	if f["result"] != "ok" {
+		return ""
+	}
+	if id, ok := daemon.NormalizeVerifiedMachineID(f["etc_mid"]); ok {
+		return id
+	}
+	if id, ok := daemon.NormalizeVerifiedMachineID(f["dbus_mid"]); ok {
+		return id
+	}
+	if id, ok := daemon.NormalizeVerifiedMachineID(f["mid_raw"]); ok {
+		return id
+	}
+	return ""
 }
 
 // ComputeSocketPath mirrors daemon.ResolveLayout's socket path computation.

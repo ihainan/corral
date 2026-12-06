@@ -83,7 +83,7 @@ func TestFix4_Item1_OldDaemonAndConditionalShutdownRefusal(t *testing.T) {
 		m := NewManager(ManagerConfig{Store: st, GatewayID: gwID})
 		defer m.Close()
 
-		key := accountKey{Fingerprint: fp, Username: sshUser}
+		key := connKey{Fingerprint: fp, Username: sshUser}
 		sc := newSharedConn(key)
 		sc.client = cl
 		sc.hello = &proto.HelloResult{
@@ -169,7 +169,7 @@ func TestFix4_Item1_OldDaemonAndConditionalShutdownRefusal(t *testing.T) {
 		m := NewManager(ManagerConfig{Store: st, GatewayID: gwID})
 		defer m.Close()
 
-		key := accountKey{Fingerprint: fp, Username: sshUser}
+		key := connKey{Fingerprint: fp, Username: sshUser}
 		sc := newSharedConn(key)
 		sc.client = cl
 		sc.hello = &proto.HelloResult{
@@ -263,7 +263,7 @@ func TestFix4_Item4_RepeatedSetAdminDisabledIsIdempotent(t *testing.T) {
 
 	cl := NewClient(clientConn, nil)
 	defer cl.Close()
-	key := accountKey{Fingerprint: fp, Username: sshUser}
+	key := connKey{Fingerprint: fp, Username: sshUser}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.hello = &proto.HelloResult{Version: "0.3.2", Release: 2000, Features: proto.DefaultFeatures()}
@@ -478,7 +478,7 @@ func TestFix4_Item9_ReconnectPublishSynchronizedWithClose(t *testing.T) {
 			},
 		})
 
-		key := accountKey{Fingerprint: fp, Username: sshUser}
+		key := connKey{Fingerprint: fp, Username: sshUser}
 		sc := newSharedConn(key)
 		sc.hostRefs[hostID] = &hostRef{HostID: hostID, OwnerID: uID, CorralUser: "tester"}
 		var releaseCalls atomic.Int32

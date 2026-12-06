@@ -420,7 +420,7 @@ func TestWatchResubscribesOnHandoffReconnectAndUnexpectedDrop(t *testing.T) {
 	}
 	waitCond(t, 5*time.Second, "initial covered", func() bool { return mgr.IsWatchCovered(uid, hid) })
 
-	sc := mgr.getSharedConn(accountKey{Fingerprint: fp, Username: "alice"})
+	sc := mgr.sharedConnForHost(hid, "", "")
 	if sc == nil {
 		t.Fatal("expected sharedConn")
 	}
@@ -749,7 +749,7 @@ func TestWatchMutateAfterClientAlreadyClosedNotifiesCoverage(t *testing.T) {
 		<-coverCh
 	}
 
-	sc := mgr.getSharedConn(accountKey{Fingerprint: fp, Username: "alice"})
+	sc := mgr.sharedConnForHost(hid, "", "")
 	if sc == nil {
 		t.Fatal("expected sharedConn")
 	}

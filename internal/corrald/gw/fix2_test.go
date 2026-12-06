@@ -104,7 +104,7 @@ func TestScopeConfirmCannotOverwriteConcurrentRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key := accountKey{Fingerprint: "fp-1", Username: "alice"}
+	key := connKey{Fingerprint: "fp-1", Username: "alice"}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.hello = &proto.HelloResult{Version: "0.3.2", Release: 2000, Manifest: grownManifest}
@@ -196,7 +196,7 @@ func TestCanSeeSharedRequiresSSHVerifiedNotConsentBy(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	key := accountKey{Fingerprint: "fp-shared", Username: "ubuntu"}
+	key := connKey{Fingerprint: "fp-shared", Username: "ubuntu"}
 	sc := newSharedConn(key)
 	sc.client = cl
 	sc.health = &proto.HealthResult{PID: 4242, UptimeS: 99, RSSKB: 12345}

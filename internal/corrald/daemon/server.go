@@ -1147,6 +1147,7 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 		Clients:   clients,
 		State:     s.currentState(),
 		Features:  proto.DefaultFeatures(),
+		MachineID: s.layout.VerifiedMachineID,
 	}, nil
 }
 
