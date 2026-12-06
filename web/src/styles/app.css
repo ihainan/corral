@@ -1178,6 +1178,7 @@ details.adv > .form { margin-top: 16px; }
   font-size: var(--fs-ui); line-height: var(--lh-ui); padding: 7px 0; outline: none;
 }
 .pick-search-input::placeholder { color: var(--fg-3); }
+.pick-search-input:focus, .pick-search-input:focus-visible { outline: none; box-shadow: none; } /* (the box shows it) */
 .pick-empty { margin: 4px 0; }
 .pick-more { width: 100%; justify-content: center; }
 @media (pointer: coarse), (any-pointer: coarse) {
