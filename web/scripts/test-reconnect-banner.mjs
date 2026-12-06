@@ -29,7 +29,7 @@ globalThis.document = { documentElement: { lang: 'zh-CN' } }
 const i18nUrl = loadTs('../src/i18n.ts')
 const i18n = await import(i18nUrl)
 const bannerLogicUrl = loadTs('../src/terminal/reconnectBanner.ts')
-const { reconnectBannerModel, reconnectSecondsLeft } = await import(bannerLogicUrl)
+const { appendUnsent, reconnectBannerModel, reconnectSecondsLeft } = await import(bannerLogicUrl)
 const endedBannerUrl = loadTs('../src/terminal/endedBanner.ts')
 const { endedBannerModel } = await import(endedBannerUrl)
 const pushLogicUrl = loadTs('../src/terminal/pushEventsLogic.ts')
@@ -61,7 +61,7 @@ const compUrl = loadTs(
   },
   true,
 )
-const { InputRejectedNotice, ReconnectBanner } = await import(compUrl)
+const { formatUnsentPreview, InputRejectedNotice, ReconnectBanner } = await import(compUrl)
 const endPolicyUrl = loadTs('../src/terminal/endSessionPolicy.ts', {
   './sessionName': `data:text/javascript;base64,${Buffer.from('export const sessionWhich = () => ""\n').toString('base64')}`,
 })
@@ -581,6 +581,77 @@ const { adminEndSessionCopy } = await import(pageTextUrl)
   assert.ok(tmuxCopyEn.body.includes('only closes the Corral session') && tmuxCopyEn.body.includes('keep running'), `en tmux copy: ${tmuxCopyEn.body}`)
   assert.ok(i18n.t(adminEndSessionToastKey('local_closed', 'tmux')).includes('remote tmux session is still running'))
   assert.ok(i18n.t(adminEndSessionToastKey('local_closed', 'herdr')).includes('remote herdr session is still running'))
+}
+
+// 8. Unsent-input accumulation concatenates per-keystroke pieces without inserting spaces,
+//    preserves typed spaces and multi-byte CJK text, and caps to the last 512 characters.
+{
+  const pieces = [...'echo during-x', '\r']
+  const acc = pieces.reduce((prev, piece) => appendUnsent(prev, piece), '')
+  assert.equal(acc, 'echo during-x\r')
+  assert.equal(formatUnsentPreview(acc), 'echo during-x')
+
+  i18n.setLang('zh-CN')
+  const renderedNotice = renderToStaticMarkup(
+    React.createElement(InputRejectedNotice, { unsent: acc, unsentBytes: acc.length, onDismiss: () => {} }),
+  )
+  assert.ok(renderedNotice.includes('「echo during-x」'), `expected intact preview in notice: ${renderedNotice}`)
+
+  // Multi-byte CJK piece stays intact (including alongside ASCII and spaces).
+  const cjkAcc = ['echo ', '你好世界', '\r'].reduce((prev, piece) => appendUnsent(prev, piece), '')
+  assert.equal(cjkAcc, 'echo 你好世界\r')
+  assert.equal(formatUnsentPreview(cjkAcc), 'echo 你好世界')
+
+  // Empty piece leaves previous unsent text untouched.
+  assert.equal(appendUnsent('abc', ''), 'abc')
+
+  // Keeps the last 512 characters without splitting surrogate pairs.
+  const longAcc = appendUnsent('a'.repeat(500), 'b'.repeat(20))
+  assert.equal(longAcc.length, 512)
+  assert.equal(longAcc, 'a'.repeat(492) + 'b'.repeat(20))
+
+  const emojiLead = appendUnsent('🚀' + 'x'.repeat(511), 'y')
+  assert.equal(Array.from(emojiLead).length, 512)
+  assert.equal(emojiLead, 'x'.repeat(511) + 'y')
+}
+
+// 9. Reconnect & input-rejected ghost buttons use terminal palette tokens with >= 4.5:1 contrast.
+{
+  const schemesUrl = loadTs('../src/terminal/schemes.ts')
+  const themesUrl = loadTs('../src/terminal/themes.ts', { './schemes': schemesUrl })
+  const { allSchemes, chromeVars, contrast } = await import(themesUrl)
+
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.ok(css.includes('.term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost'), 'reconnect banner ghost button styled')
+  assert.ok(css.includes('.term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost'), 'input-rejected close button styled')
+  assert.ok(css.includes('.host-reconnect-btn.btn-ghost:hover:not(:disabled)'), 'banner ghost button hover styled')
+  assert.ok(css.includes('.host-reconnect-btn:focus-visible'), 'banner button focus-visible styled')
+
+  // Verify dark & light terminal.css tokens meet >= 4.5:1 on both rest (--term-key) and hover (--term-key-active).
+  const tokenBlock = (sel) => {
+    const start = css.indexOf(sel)
+    assert.ok(start >= 0, `missing selector ${sel}`)
+    const end = css.indexOf('}', start)
+    const block = css.slice(start, end)
+    const get = (name) => {
+      const m = new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`).exec(block)
+      assert.ok(m, `missing ${name} in ${sel}`)
+      return m[1]
+    }
+    return { fg: get('--term-fg'), key: get('--term-key'), keyActive: get('--term-key-active'), chrome: get('--term-chrome') }
+  }
+  for (const sel of ['.term-root.dark, .term-vars.dark', '.term-root.light, .term-vars.light']) {
+    const tok = tokenBlock(sel)
+    assert.ok(contrast(tok.fg, tok.key) >= 4.5, `${sel} rest contrast ${contrast(tok.fg, tok.key)}`)
+    assert.ok(contrast(tok.fg, tok.keyActive) >= 4.5, `${sel} hover contrast ${contrast(tok.fg, tok.keyActive)}`)
+    assert.ok(contrast(tok.fg, tok.chrome) >= 4.5, `${sel} chrome contrast ${contrast(tok.fg, tok.chrome)}`)
+  }
+  for (const s of allSchemes) {
+    const vars = chromeVars(s)
+    if (!vars['--term-fg']) continue
+    assert.ok(contrast(vars['--term-fg'], vars['--term-key']) >= 4.5, `${s.id} rest contrast`)
+    assert.ok(contrast(vars['--term-fg'], vars['--term-key-active']) >= 4.5, `${s.id} hover contrast`)
+  }
 }
 
 console.log('reconnectBanner: all tests passed')

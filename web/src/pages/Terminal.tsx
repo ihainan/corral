@@ -16,7 +16,7 @@ import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
 import { clampSize, TermConnection, type EndInfo, type HostReconnectState, type Status } from '../terminal/connection'
-import { InputRejectedNotice, ReconnectBanner } from '../terminal/ReconnectBanner'
+import { appendUnsent, InputRejectedNotice, ReconnectBanner } from '../terminal/ReconnectBanner'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
 import { KeyBar, type ModState } from '../terminal/KeyBar'
 import { macroBytes, parseMacro, type Step } from '../terminal/macro'
@@ -1122,14 +1122,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           const nextText = detail?.unsent ?? ''
           const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
           if (!prev) {
-            return { unsent: nextText, unsentBytes: nextBytes }
+            return { unsent: appendUnsent('', nextText), unsentBytes: nextBytes }
           }
-          const combined = nextText
-            ? prev.unsent
-              ? (prev.unsent + ' ' + nextText).slice(-512)
-              : nextText
-            : prev.unsent
-          return { unsent: combined, unsentBytes: prev.unsentBytes + nextBytes }
+          return {
+            unsent: appendUnsent(prev.unsent, nextText),
+            unsentBytes: prev.unsentBytes + nextBytes,
+          }
         })
       },
       onLatency: setLatency,

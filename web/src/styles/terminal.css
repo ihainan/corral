@@ -191,6 +191,7 @@ html.term-mode body { position: fixed; inset: 0; }
 }
 .host-reconnect-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   flex: none;
@@ -200,6 +201,32 @@ html.term-mode body { position: fixed; inset: 0; }
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   min-height: 28px;
+}
+.term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost,
+.term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost {
+  background: var(--term-key);
+  border-color: color-mix(in srgb, var(--term-fg) 20%, var(--term-chrome));
+  color: var(--term-fg);
+}
+.term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost:hover:not(:disabled),
+.term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost:hover:not(:disabled) {
+  background: var(--term-key-active);
+  border-color: color-mix(in srgb, var(--term-fg) 32%, var(--term-chrome));
+  color: var(--term-fg);
+}
+.term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost:active:not(:disabled),
+.term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost:active:not(:disabled) {
+  background: var(--term-key-active);
+}
+.term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost:disabled:hover,
+.term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost:disabled:hover {
+  background: var(--term-key);
+}
+.term-root .host-reconnect-banner .host-reconnect-btn:focus-visible,
+.term-root .host-input-rejected-banner .host-reconnect-btn:focus-visible {
+  outline: 2px solid var(--term-accent-text);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 .host-reconnect-note {
   flex: 1 0 100%;

@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { RotateCw } from 'lucide-react'
 import { t } from '../i18n'
-import { reconnectBannerModel } from './reconnectBanner'
+import { appendUnsent, reconnectBannerModel } from './reconnectBanner'
+
+export { appendUnsent }
 
 export function formatUnsentPreview(raw?: string): string {
   if (!raw) return ''

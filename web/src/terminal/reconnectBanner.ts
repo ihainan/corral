@@ -37,3 +37,14 @@ export function reconnectBannerModel(input: ReconnectBannerInput): ReconnectBann
     attempt,
   }
 }
+
+// Concatenate consecutive rejected input pieces (one input stream, often one
+// keystroke per message) with no separator, keeping the last `maxChars`
+// Unicode characters intact.
+export function appendUnsent(prev: string, next: string, maxChars = 512): string {
+  const combined = next ? prev + next : prev
+  if (combined.length <= maxChars) return combined
+  const chars = Array.from(combined)
+  if (chars.length <= maxChars) return combined
+  return chars.slice(-maxChars).join('')
+}
