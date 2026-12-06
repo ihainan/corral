@@ -62,7 +62,7 @@ import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, Convo
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
-import { useThoughtTranslation } from './thoughtTranslate'
+import { dismissDefaultTranslateNotice, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
@@ -9601,6 +9601,7 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
         )}
       </button>
       {!open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
+      {!open && previewTr.showDefaultNotice && <DefaultTranslateNotice host={previewTr.disclosureHost} />}
       {!open && hasSubBatch && <SubagentBatch workKey={it.key} tools={sent} />}
       {!open && !hasSubBatch && sent.length === 1 && (
         <ul className="convo-work-sent">
@@ -9778,6 +9779,31 @@ function liveText(tool: ConvoTool): string {
   return v ? t(VERB_SAID[v].live, { s: o }) : t('convo.live.other', { s: toolName(tool.name) })
 }
 
+function translateErrorLabel(errorCode?: string): string {
+  if (errorCode === 'translate_quota_exceeded') return t('convo.translate.quotaExceeded')
+  if (errorCode === 'translate_rate_limited') return t('convo.translate.rateLimited')
+  return t('convo.translate.failed')
+}
+
+function DefaultTranslateNotice({ host }: { host?: string }) {
+  return (
+    <div className="convo-thinking-notice" role="note" data-translate-default-notice="">
+      <span>
+        {host
+          ? t('convo.translate.defaultNoticeHost', { host })
+          : t('convo.translate.defaultNoticeGeneric')}
+      </span>
+      <button
+        type="button"
+        className="convo-thinking-toggle"
+        onClick={() => dismissDefaultTranslateNotice()}
+      >
+        {t('convo.translate.defaultNoticeDismiss')}
+      </button>
+    </div>
+  )
+}
+
 function Thinking({ text, live }: { text: string; live?: boolean }) {
   const openAll = useContext(OpenAllOf)
   const wantOpen = openAll >= 1
@@ -9799,7 +9825,12 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
   const isSummary = tr.mode === 'summarize'
   const shown = translated && !showOrig ? tr.text! : text
   const title = thoughtTitle(isSummary ? (translated ? tr.text! : text) : shown)
-  const showInlineBar = open && !isSummary && (translated || tr.status === 'loading' || tr.status === 'error')
+  const isQuotaOrRateErr =
+    tr.status === 'error' &&
+    (tr.errorCode === 'translate_quota_exceeded' || tr.errorCode === 'translate_rate_limited')
+  const showInlineBar =
+    (open && !isSummary && (translated || tr.status === 'loading' || tr.status === 'error')) ||
+    (!open && isQuotaOrRateErr)
   return (
     <div ref={setEl} className="convo-step is-thought">
       {/* (The mark stands for "thinking": said to a reader by the button's name, not
@@ -9812,7 +9843,7 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
         {showInlineBar && (
           <div className="convo-thinking-bar">
             {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.loading')}</span>}
-            {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{t('convo.translate.failed')}</span>}
+            {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
             {translated && (
               <button
                 type="button"
@@ -9850,7 +9881,7 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
                     <span>{t('convo.translate.summaryLabel')}</span>
                     {/* (Its state in the head's own line, at its end: not run on after the label's words.) */}
                     {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.summarizing')}</span>}
-                    {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{t('convo.translate.failed')}</span>}
+                    {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
                   </div>
                   {translated && <Markdown text={tr.text!} />}
                 </div>
@@ -9859,8 +9890,10 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
           ) : (
             <Markdown text={shown} />
           )}
+          {tr.showDefaultNotice && <DefaultTranslateNotice host={tr.disclosureHost} />}
         </div>
       )}
+      {!open && tr.showDefaultNotice && <DefaultTranslateNotice host={tr.disclosureHost} />}
     </div>
   )
 }

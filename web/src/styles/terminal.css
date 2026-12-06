@@ -1914,6 +1914,20 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-thinking-summary-head > .convo-thinking-status { margin-left: auto; padding-left: 12px; font-weight: 400; }
 .convo-thinking-summary-head:last-child { margin-bottom: 0; } /* (only the head yet, while summarizing) */
 .convo-thinking-summary p:last-child, .convo-thinking-summary ul:last-child, .convo-thinking-summary ol:last-child { margin-bottom: 0; }
+.convo-thinking-notice {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--term-line);
+  border-radius: var(--r);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg-2);
+}
+.convo-thinking-notice > .convo-thinking-toggle { flex: none; }
 .convo-work-body > .convo-note { margin: 0; padding-left: 24px; }
 /* What a rewind took back: a quiet line; what it was, faded, behind it. */
 .convo-gone { display: flex; flex-direction: column; min-width: 0; }

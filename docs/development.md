@@ -80,3 +80,7 @@ The [Codex chat validation plan](codex-chat-validation.md) describes the isolate
 ## Third-party notices
 
 Third-party licenses are listed in [`web/public/THIRD-PARTY-NOTICES.txt`](../web/public/THIRD-PARTY-NOTICES.txt), which is also served by the web interface. Run `make notices` whenever Go or npm dependencies change and commit the updated file.
+
+## Releases and CI Go toolchain
+
+`go.mod` specifies the minimum Go version (`1.26.0`), while CI and release workflows (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) install the latest patch release in that minor line via `actions/setup-go` (`go-version: '1.26.x'`, `check-latest: true`) rather than pinning to `go.mod`. Release builds run `govulncheck ./...` before compiling release binaries and fail if any reachable vulnerability is detected, generate `SHA256SUMS`, and publish SLSA build provenance attestations via `actions/attest-build-provenance`.

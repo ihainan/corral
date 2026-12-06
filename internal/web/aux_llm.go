@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -45,13 +48,18 @@ type auxLLMTarget struct {
 }
 
 type auxLLMCallError struct {
-	Kind       string // "timeout", "blocked", "redirect", "network", "upstream_status", "invalid_response", "empty_response"
+	Kind       string // "timeout", "dns", "conn_refused", "tls", "blocked", "redirect", "network", "upstream_status", "invalid_response", "empty_response"
 	StatusCode int
 	Detail     string // raw upstream body or transport message; NEVER shown raw to regular users
+	Err        error
 }
 
 func (e *auxLLMCallError) Error() string {
 	return formatAuxErrorForUser(e)
+}
+
+func (e *auxLLMCallError) Unwrap() error {
+	return e.Err
 }
 
 func auxEndUserID(userID int64) string {
@@ -611,66 +619,98 @@ func auxStatusCategory(code int) string {
 }
 
 // formatAuxErrorForUser returns a safe category + status message for regular
-// users with zero upstream response body and zero organization endpoint URL.
+// users (including personal connection tests) with zero raw transport errors,
+// zero resolver addresses or internal hostnames, and zero upstream response bodies.
 func formatAuxErrorForUser(err error) string {
 	var ce *auxLLMCallError
 	if errors.As(err, &ce) {
 		switch ce.Kind {
 		case "timeout":
-			return "auxiliary model request timed out"
+			return "connection timed out"
+		case "dns":
+			return "could not resolve hostname"
+		case "conn_refused":
+			return "connection refused by remote host"
+		case "tls":
+			return "TLS handshake or certificate verification failed"
 		case "blocked":
-			return "auxiliary model destination address is blocked"
+			return "destination address is blocked by policy"
 		case "redirect":
-			return "auxiliary model redirect is not allowed"
+			return "redirect is not allowed"
 		case "network":
-			return "auxiliary model connection failed"
+			return "network connection failed"
 		case "upstream_status":
-			return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
+			return fmt.Sprintf("upstream service returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
 		case "invalid_response":
-			return "unexpected auxiliary model response format"
+			return "unexpected upstream response format"
 		case "empty_response":
-			return "empty auxiliary model response"
+			return "empty upstream response"
 		}
 	}
 	if errors.Is(err, errAuxAddrBlocked) {
-		return "auxiliary model destination address is blocked"
+		return "destination address is blocked by policy"
 	}
 	if errors.Is(err, errAuxRedirectBlocked) {
-		return "auxiliary model redirect is not allowed"
+		return "redirect is not allowed"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "auxiliary model request timed out"
+		return "connection timed out"
 	}
-	return "auxiliary model request failed"
+	return "upstream request failed"
 }
 
 var reAuxAPIKey = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
 
+func redactAuxDetail(raw, secretToRedact string) string {
+	detail := strings.TrimSpace(raw)
+	if detail == "" {
+		return ""
+	}
+	if secretToRedact != "" {
+		detail = strings.ReplaceAll(detail, secretToRedact, "…")
+	}
+	detail = reAuxAPIKey.ReplaceAllString(detail, "…")
+	detail = maskSecrets(detail)
+	detail = strings.Join(strings.Fields(detail), " ")
+	return truncateRunes(detail, 200)
+}
+
+func (s *Server) logPersonalConnectionTestError(endpoint string, userID int64, err error, secretToRedact string) {
+	if s.log == nil || err == nil {
+		return
+	}
+	kind := "unknown"
+	rawDetail := err.Error()
+	var ace *auxLLMCallError
+	if errors.As(err, &ace) {
+		kind = ace.Kind
+		if ace.Detail != "" {
+			rawDetail = ace.Detail
+		}
+	}
+	s.log.Warn("personal connection test failed",
+		"endpoint", endpoint,
+		"user_id", userID,
+		"kind", kind,
+		"detail", redactAuxDetail(rawDetail, secretToRedact),
+	)
+}
+
 // formatAuxErrorForAdminOrSelfTest returns a diagnostic message with secrets
-// masked and truncated, suitable ONLY for the admin test endpoint or a user
-// testing their own personal connection.
+// masked and truncated, suitable ONLY for the admin test endpoints.
 func formatAuxErrorForAdminOrSelfTest(err error, secretToRedact string) string {
 	var ce *auxLLMCallError
 	if !errors.As(err, &ce) {
 		return formatAuxErrorForUser(err)
 	}
-	detail := strings.TrimSpace(ce.Detail)
-	if detail != "" {
-		if secretToRedact != "" {
-			detail = strings.ReplaceAll(detail, secretToRedact, "…")
-		}
-		detail = reAuxAPIKey.ReplaceAllString(detail, "…")
-		detail = maskSecrets(detail)
-		detail = strings.Join(strings.Fields(detail), " ")
-		detail = truncateRunes(detail, 200)
-	}
+	detail := redactAuxDetail(ce.Detail, secretToRedact)
 	switch ce.Kind {
 	case "upstream_status":
 		if detail != "" {
 			return fmt.Sprintf("auxiliary model returned %d (%s): %s", ce.StatusCode, auxStatusCategory(ce.StatusCode), detail)
 		}
 		return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
-	case "timeout", "blocked", "redirect", "network":
+	case "timeout", "dns", "conn_refused", "tls", "blocked", "redirect", "network":
 		base := formatAuxErrorForUser(ce)
 		if detail != "" {
 			return base + ": " + detail
@@ -689,21 +729,64 @@ func (s *Server) callAuxChatLLM(ctx context.Context, target *auxLLMTarget, syste
 	return out, err
 }
 
+func isAuxTLSError(err error) bool {
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	var verErr *tls.CertificateVerificationError
+	if errors.As(err, &verErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	var unkAuth x509.UnknownAuthorityError
+	if errors.As(err, &unkAuth) {
+		return true
+	}
+	var certInv x509.CertificateInvalidError
+	if errors.As(err, &certInv) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var sysRoots x509.SystemRootsError
+	if errors.As(err, &sysRoots) {
+		return true
+	}
+	var constraintErr x509.ConstraintViolationError
+	return errors.As(err, &constraintErr)
+}
+
 func classifyAuxTransportErr(err error) *auxLLMCallError {
 	if errors.Is(err, errAuxAddrBlocked) {
-		return &auxLLMCallError{Kind: "blocked", Detail: err.Error()}
+		return &auxLLMCallError{Kind: "blocked", Detail: err.Error(), Err: err}
 	}
 	if errors.Is(err, errAuxRedirectBlocked) {
-		return &auxLLMCallError{Kind: "redirect", Detail: err.Error()}
+		return &auxLLMCallError{Kind: "redirect", Detail: err.Error(), Err: err}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &auxLLMCallError{Kind: "timeout", Detail: err.Error()}
+		return &auxLLMCallError{Kind: "timeout", Detail: err.Error(), Err: err}
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
-		return &auxLLMCallError{Kind: "timeout", Detail: err.Error()}
+		return &auxLLMCallError{Kind: "timeout", Detail: err.Error(), Err: err}
 	}
-	return &auxLLMCallError{Kind: "network", Detail: err.Error()}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return &auxLLMCallError{Kind: "dns", Detail: err.Error(), Err: err}
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return &auxLLMCallError{Kind: "conn_refused", Detail: err.Error(), Err: err}
+	}
+	if isAuxTLSError(err) {
+		return &auxLLMCallError{Kind: "tls", Detail: err.Error(), Err: err}
+	}
+	return &auxLLMCallError{Kind: "network", Detail: err.Error(), Err: err}
 }
 
 func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, systemPrompt, text string, temperature float64, withReasoningOff bool) (string, bool, error) {
@@ -1182,7 +1265,8 @@ func (s *Server) apiListUserTranslateModels(w http.ResponseWriter, r *http.Reque
 	defer cancel()
 	models, err := s.fetchAuxModels(tctx, baseURL, apiKey, false)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForAdminOrSelfTest(err, apiKey))
+		s.logPersonalConnectionTestError("translate_models", uid, err, apiKey)
+		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForUser(err))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

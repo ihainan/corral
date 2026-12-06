@@ -8,12 +8,13 @@ import (
 
 // SealedSecretKind names which database table holds a vault-sealed blob.
 const (
-	SealedKindCredential   = "credential"
-	SealedKindTOTP         = "totp"
-	SealedKindTranslate    = "translate"
-	SealedKindSpeech       = "speech"
-	SealedKindWebhook      = "webhook"
-	SealedKindSystemSecret = "system_secret"
+	SealedKindCredential       = "credential"
+	SealedKindTOTP             = "totp"
+	SealedKindTranslate        = "translate"
+	SealedKindSpeech           = "speech"
+	SealedKindWebhook          = "webhook"
+	SealedKindPushSubscription = "push_subscription"
+	SealedKindSystemSecret     = "system_secret"
 )
 
 // SealedSecret is a single vault-encrypted row across all tables that store
@@ -44,6 +45,8 @@ func (s SealedSecret) AAD() []byte {
 		return []byte("speech:" + strconv.FormatInt(s.ID, 10))
 	case SealedKindWebhook:
 		return []byte("webhook:" + strconv.FormatInt(s.ID, 10))
+	case SealedKindPushSubscription:
+		return []byte("push-sub:" + strconv.FormatInt(s.OwnerID, 10) + ":" + s.Name)
 	case SealedKindSystemSecret:
 		return []byte("system-secret:" + s.Name)
 	default:
@@ -184,7 +187,32 @@ func (s *Store) ListAllSealedSecrets(ctx context.Context) ([]SealedSecret, error
 	}
 	rows.Close()
 
-	// 6. Organization-level system secrets (e.g. auxiliary model / speech API keys).
+	// 6. Browser push subscription keys (p256dh, auth).
+	rows, err = s.db.QueryContext(ctx,
+		`SELECT id, user_id, endpoint, keys_ciphertext, keys_wrapped_key, keys_key_id
+		 FROM push_subscriptions
+		 WHERE keys_ciphertext IS NOT NULL AND length(keys_ciphertext) > 0
+		 ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("list push subscription secrets: %w", err)
+	}
+	for rows.Next() {
+		var sec SealedSecret
+		sec.Table = SealedKindPushSubscription
+		sec.Kind = SealedKindPushSubscription
+		if err := rows.Scan(&sec.ID, &sec.OwnerID, &sec.Name, &sec.Ciphertext, &sec.WrappedKey, &sec.KeyID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan push subscription secret: %w", err)
+		}
+		out = append(out, sec)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// 7. Organization-level system secrets (e.g. auxiliary model / speech API keys, VAPID private key).
 	rows, err = s.db.QueryContext(ctx,
 		`SELECT name, ciphertext, wrapped_key, key_id
 		 FROM system_secrets
@@ -290,6 +318,20 @@ func (s *Store) ReplaceSealedSecret(ctx context.Context, old SealedSecret, newCT
 			 WHERE user_id = ? AND ciphertext = ? AND wrapped_key = ? AND key_id = ?`,
 			newCT, newWK, newKeyID, now,
 			old.ID, old.Ciphertext, old.WrappedKey, old.KeyID)
+		if err != nil {
+			return false, err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	case SealedKindPushSubscription:
+		res, err := tx.ExecContext(ctx,
+			`UPDATE push_subscriptions
+			 SET keys_ciphertext = ?, keys_wrapped_key = ?, keys_key_id = ?
+			 WHERE id = ? AND user_id = ? AND keys_ciphertext = ? AND keys_wrapped_key = ? AND keys_key_id = ?`,
+			newCT, newWK, newKeyID,
+			old.ID, old.OwnerID, old.Ciphertext, old.WrappedKey, old.KeyID)
 		if err != nil {
 			return false, err
 		}

@@ -40,6 +40,8 @@ const (
 	SettingAuxLLMThoughtDefaultEnabled = "aux_llm_thought_default_enabled"
 	SettingAuxLLMThoughtDefaultMode    = "aux_llm_thought_default_mode"
 	SettingAuxLLMThoughtDefaultLang    = "aux_llm_thought_default_lang"
+	SettingAuxLLMRateLimitRPM          = "aux_llm_rate_limit_rpm"
+	SettingAuxLLMDailyChars            = "aux_llm_daily_chars"
 	SettingSpeechBaseURL               = "speech_base_url"
 	SettingSpeechModel                 = "speech_model"
 	SettingSpeechAPIKey                = "speech_api_key"
@@ -98,6 +100,14 @@ const (
 	defaultSpeechDailyMinutes = 60
 	minSpeechDailyMinutes     = 0
 	maxSpeechDailyMinutes     = 1440
+
+	defaultAuxLLMRateLimitRPM = 30
+	minAuxLLMRateLimitRPM     = 0
+	maxAuxLLMRateLimitRPM     = 600
+
+	defaultAuxLLMDailyChars   = 500000
+	minAuxLLMDailyChars       = 0
+	maxAuxLLMDailyChars       = 50000000
 )
 
 type settingSpec struct {
@@ -121,6 +131,8 @@ var systemSettingSpecs = []settingSpec{
 	{Key: SettingAuxLLMThoughtDefaultEnabled, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED", Group: "aux_llm", Type: "bool"},
 	{Key: SettingAuxLLMThoughtDefaultMode, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE", Group: "aux_llm", Type: "enum", Options: []string{"translate", "summarize"}},
 	{Key: SettingAuxLLMThoughtDefaultLang, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG", Group: "aux_llm", Type: "enum", Options: []string{"zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"}},
+	{Key: SettingAuxLLMRateLimitRPM, Env: "CORRAL_AUX_LLM_RATE_LIMIT_RPM", Group: "aux_llm", Type: "int", Unit: "rpm", Min: i64p(minAuxLLMRateLimitRPM), Max: i64p(maxAuxLLMRateLimitRPM)},
+	{Key: SettingAuxLLMDailyChars, Env: "CORRAL_AUX_LLM_DAILY_CHARS", Group: "aux_llm", Type: "int", Unit: "chars", Min: i64p(minAuxLLMDailyChars), Max: i64p(maxAuxLLMDailyChars)},
 	{Key: SettingSpeechBaseURL, Env: "CORRAL_SPEECH_BASE_URL", Group: "speech", Type: "string"},
 	{Key: SettingSpeechModel, Env: "CORRAL_SPEECH_MODEL", Group: "speech", Type: "string"},
 	{Key: SettingSpeechAPIKey, Env: "CORRAL_SPEECH_API_KEY", Group: "speech", Type: "secret"},
@@ -173,6 +185,8 @@ type orgAuxLLMSnapshot struct {
 	KeyFingerprint string
 	DecryptErr     error
 	AllowUser      bool
+	RateLimitRPM   int
+	DailyChars     int
 	Version        uint64
 	ConfigTag      string // opaque 16-hex version tag safe to send to clients
 }
@@ -302,6 +316,8 @@ func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 		prevOrg.KeySet != candidate.auxOrg.KeySet ||
 		prevOrg.APIKey != candidate.auxOrg.APIKey ||
 		prevOrg.AllowUser != candidate.auxOrg.AllowUser ||
+		prevOrg.RateLimitRPM != candidate.auxOrg.RateLimitRPM ||
+		prevOrg.DailyChars != candidate.auxOrg.DailyChars ||
 		(prevOrg.DecryptErr == nil) != (candidate.auxOrg.DecryptErr == nil) {
 		nextAuxVer++
 		changed = true
@@ -357,12 +373,14 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 	speechKeyRow := secrets[store.SystemSecretSpeechAPIKey]
 
 	org := orgAuxLLMSnapshot{
-		BaseURL:   ss.baseAuxLLMBaseURL(),
-		Model:     ss.baseAuxLLMModel(),
-		KeySet:    ss.baseAuxLLMAPIKeySet(),
-		KeyHint:   ss.baseAuxLLMAPIKeyHint(),
-		AllowUser: ss.baseAuxLLMAllowUser(),
-		Version:   auxOrgVersion,
+		BaseURL:      ss.baseAuxLLMBaseURL(),
+		Model:        ss.baseAuxLLMModel(),
+		KeySet:       ss.baseAuxLLMAPIKeySet(),
+		KeyHint:      ss.baseAuxLLMAPIKeyHint(),
+		AllowUser:    ss.baseAuxLLMAllowUser(),
+		RateLimitRPM: ss.baseAuxLLMRateLimitRPM(),
+		DailyChars:   ss.baseAuxLLMDailyChars(),
+		Version:      auxOrgVersion,
 	}
 	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
 		org.APIKey = ss.cfg.AuxLLMAPIKey
@@ -533,6 +551,20 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		if r := rows[SettingAuxLLMAllowUser]; r != nil {
 			if b, err := strconv.ParseBool(r.Value); err == nil {
 				res.auxOrg.AllowUser = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMRateLimitRPM) {
+		if r := rows[SettingAuxLLMRateLimitRPM]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minAuxLLMRateLimitRPM && n <= maxAuxLLMRateLimitRPM {
+				res.auxOrg.RateLimitRPM = n
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMDailyChars) {
+		if r := rows[SettingAuxLLMDailyChars]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minAuxLLMDailyChars && n <= maxAuxLLMDailyChars {
+				res.auxOrg.DailyChars = n
 			}
 		}
 	}
@@ -790,6 +822,20 @@ func (ss *systemSettings) baseAuxLLMThoughtDefaultLang() string {
 		}
 	}
 	return store.DefaultTranslateLang
+}
+
+func (ss *systemSettings) baseAuxLLMRateLimitRPM() int {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_RATE_LIMIT_RPM") {
+		return ss.cfg.AuxLLMRateLimitRPM
+	}
+	return defaultAuxLLMRateLimitRPM
+}
+
+func (ss *systemSettings) baseAuxLLMDailyChars() int {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_DAILY_CHARS") {
+		return ss.cfg.AuxLLMDailyChars
+	}
+	return defaultAuxLLMDailyChars
 }
 
 func (ss *systemSettings) baseSpeechBaseURL() string {
@@ -1156,6 +1202,10 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 		return res.auxLLMThoughtDefaultMode
 	case SettingAuxLLMThoughtDefaultLang:
 		return res.auxLLMThoughtDefaultLang
+	case SettingAuxLLMRateLimitRPM:
+		return res.auxOrg.RateLimitRPM
+	case SettingAuxLLMDailyChars:
+		return res.auxOrg.DailyChars
 	case SettingSpeechBaseURL:
 		return res.speechOrg.BaseURL
 	case SettingSpeechModel:
@@ -1213,6 +1263,10 @@ func (ss *systemSettings) defaultAPIValue(key string) any {
 		return store.DefaultTranslateMode
 	case SettingAuxLLMThoughtDefaultLang:
 		return store.DefaultTranslateLang
+	case SettingAuxLLMRateLimitRPM:
+		return defaultAuxLLMRateLimitRPM
+	case SettingAuxLLMDailyChars:
+		return defaultAuxLLMDailyChars
 	case SettingSpeechBaseURL:
 		return ""
 	case SettingSpeechModel:

@@ -936,7 +936,8 @@ func TestAuxLLMErrorSanitizationAndAudienceSeparation(t *testing.T) {
 		t.Fatalf("admin test response did not mask secret: %s", admStr)
 	}
 
-	// 4. User testing their OWN personal connection -> sees masked detail for their own endpoint.
+	// 4. User testing their OWN personal connection -> receives classified status/category only,
+	//    never echoing raw upstream body or secrets.
 	rBobSelf := bob.do("POST", "/api/me/translate/test", map[string]any{
 		"aux_source": "user",
 		"base_url":   errServer.URL + "/v1",
@@ -945,11 +946,13 @@ func TestAuxLLMErrorSanitizationAndAudienceSeparation(t *testing.T) {
 	})
 	mustStatus(t, rBobSelf, http.StatusBadGateway, "bob test personal 401")
 	selfStr := string(rBobSelf.Body)
-	if !strings.Contains(selfStr, "401") || !strings.Contains(selfStr, "bad credential") {
-		t.Fatalf("expected masked detail for personal test, got %s", selfStr)
+	if !strings.Contains(selfStr, "401") || !strings.Contains(selfStr, "authentication failed") {
+		t.Fatalf("expected classified status+category for personal test, got %s", selfStr)
 	}
-	if strings.Contains(selfStr, leakedToken) {
-		t.Fatalf("personal test response did not mask secret: %s", selfStr)
+	for _, forbidden := range []string{leakedToken, "bad credential", internalHint} {
+		if strings.Contains(selfStr, forbidden) {
+			t.Fatalf("personal test response leaked %q: %s", forbidden, selfStr)
+		}
 	}
 
 	// 5. Network error on org connection must NEVER leak org URL/port to regular users.

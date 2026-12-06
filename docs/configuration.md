@@ -27,17 +27,17 @@ When an environment variable mapped to a System Settings entry is set to a non-e
 |---|---|---|---|
 | `CORRAL_PUBLIC_URL` | (required) | Absolute `http://` or `https://` URL used to access Corral (for example `https://ssh.example.com`). Default ports (`:443` for `https`, `:80` for `http`) are stripped. Used for same-origin checks, session cookies, setup links, OIDC callbacks, and forwarded-port authentication. | No |
 | `CORRAL_EXTRA_URLS` | — | Comma-separated additional absolute URLs for the same site (for example an internal hostname alongside an external domain). Must use the same scheme as `CORRAL_PUBLIC_URL`, have no path, query, fragment, or credentials, use ASCII (`xn--`) hostnames (no IPv4-in-IPv6 literals or IPv6 zone IDs), and not fall under `CORRAL_FORWARD_DOMAIN`. Cannot be used over plain HTTP together with `CORRAL_FORWARD_DOMAIN`. Passes origin checks; each origin holds its own sign-in cookie, while forwarded ports and VS Code remain on `CORRAL_PUBLIC_URL`. | No |
-| `CORRAL_MASTER_KEY` | (required unless `CORRAL_MASTER_KEY_FILE` is set) | 32 random bytes, standard base64-encoded (generate with `corral genkey`). Envelope-encrypts stored SSH credentials, TOTP secrets, per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level system secrets. The gateway refuses to start if missing or not exactly 32 decoded bytes. | No |
+| `CORRAL_MASTER_KEY` | (required unless `CORRAL_MASTER_KEY_FILE` is set) | 32 random bytes, standard base64-encoded (generate with `corral genkey`). Envelope-encrypts stored SSH credentials, TOTP secrets, Web Push VAPID private key and subscription keys (`p256dh`/`auth`), per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level system secrets. The gateway refuses to start if missing or not exactly 32 decoded bytes. | No |
 | `CORRAL_MASTER_KEY_FILE` | — | Path to a file containing the base64-encoded 32-byte master key (whitespace is trimmed). Takes precedence over `CORRAL_MASTER_KEY` if both are set. | No |
 | `CORRAL_MASTER_KEY_PREVIOUS` | — | Optional previous 32-byte base64-encoded master key used during rotation. Must differ from `CORRAL_MASTER_KEY`. Decryption selects the matching key by each secret's stored `key_id` (falling back to other configured keys if needed); new writes always use `CORRAL_MASTER_KEY`. | No |
 | `CORRAL_MASTER_KEY_PREVIOUS_FILE` | — | Path to a file containing the previous 32-byte base64-encoded master key. Takes precedence over `CORRAL_MASTER_KEY_PREVIOUS` if both are set; an empty file is rejected. | No |
 | `CORRAL_LISTEN` | `127.0.0.1:8080` (`0.0.0.0:8080` in container image) | TCP address the HTTP server binds to. | No |
-| `CORRAL_DATA_DIR` | `./data` (`/data` in container image) | Directory storing the SQLite database (`corral.db`), server lock file (`corral.lock`), and session recordings (`recordings/`). Created with mode `0700` if absent. | No |
+| `CORRAL_DATA_DIR` | `./data` (`/data` in container image) | Directory storing the SQLite database (`corral.db`), server lock file (`corral.lock`), and session recordings (`recordings/`). Created with mode `0700`; on startup, Corral logs a warning and tightens the directory to `0700` and database/WAL/SHM/backup files to `0600` if their permissions are wider. | No |
 | `CORRAL_DEFAULT_LANGUAGE` | browser language (`en` for webhooks) | Default UI language (`zh-CN` or `en`; empty falls back to the browser's language) and language used for webhook alerts. | Yes (`default_language`) |
 
 ### Rotating the Master Key
 
-All stored SSH credentials, two-step authenticator (TOTP) secrets, per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level auxiliary LLM and speech API keys are envelope-encrypted with `CORRAL_MASTER_KEY`. To rotate to a new master key without invalidating stored secrets:
+All stored SSH credentials, two-step authenticator (TOTP) secrets, Web Push VAPID private key and subscription keys (`p256dh`/`auth`), per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level auxiliary LLM and speech API keys are envelope-encrypted with `CORRAL_MASTER_KEY`. To rotate to a new master key without invalidating stored secrets:
 
 1. Generate a new key with `corral genkey`.
 2. Set `CORRAL_MASTER_KEY_PREVIOUS` (or `CORRAL_MASTER_KEY_PREVIOUS_FILE`) to the **current** master key.
@@ -81,6 +81,8 @@ Organization-level auxiliary LLM settings power server-side helper features such
 | `CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED` | `false` | `on`/`true`/`1`/`yes` or `off`/`false`/`0`/`no`. Default state of thinking-block translation/summarization for users who have not explicitly toggled it. | Yes (`aux_llm_thought_default_enabled`) |
 | `CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE` | `translate` | Default processing mode for thinking blocks: `translate` or `summarize`. | Yes (`aux_llm_thought_default_mode`) |
 | `CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG` | `zh-CN` | Default target language for thinking-block translation/summarization. Supported values: `zh-CN`, `zh-TW`, `en`, `ja`, `ko`, `fr`, `de`, `es`. | Yes (`aux_llm_thought_default_lang`) |
+| `CORRAL_AUX_LLM_RATE_LIMIT_RPM` | `30` | Maximum organization auxiliary model requests per user per minute (`0`–`600`; `0` disables the limit). Applies only to organization-provided connections. | Yes (`aux_llm_rate_limit_rpm`) |
+| `CORRAL_AUX_LLM_DAILY_CHARS` | `500000` | Maximum organization auxiliary model input characters per user per day (`0`–`50000000`; `0` disables the limit). Applies only to organization-provided connections. | Yes (`aux_llm_daily_chars`) |
 
 ## Server-Side Speech Recognition
 

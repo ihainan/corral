@@ -3,6 +3,8 @@ package speech
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -61,8 +64,13 @@ type CallError struct {
 	Code           string
 	HTTPStatus     int
 	UpstreamStatus int
-	Kind           string // "timeout", "upstream_status", "invalid_response", "network", "too_large"
+	Kind           string // "timeout", "dns", "conn_refused", "tls", "upstream_status", "invalid_response", "network", "too_large"
 	Detail         string
+	Err            error
+}
+
+func (e *CallError) Unwrap() error {
+	return e.Err
 }
 
 func (e *CallError) Error() string {
@@ -440,6 +448,39 @@ func doUpstreamRequest(client *http.Client, req *http.Request) ([]byte, *CallErr
 	return raw, nil
 }
 
+func isTLSTransportErr(err error) bool {
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	var verErr *tls.CertificateVerificationError
+	if errors.As(err, &verErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	var unkAuth x509.UnknownAuthorityError
+	if errors.As(err, &unkAuth) {
+		return true
+	}
+	var certInv x509.CertificateInvalidError
+	if errors.As(err, &certInv) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var sysRoots x509.SystemRootsError
+	if errors.As(err, &sysRoots) {
+		return true
+	}
+	var constraintErr x509.ConstraintViolationError
+	return errors.As(err, &constraintErr)
+}
+
 func classifyTransportErr(err error) *CallError {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &CallError{
@@ -447,6 +488,7 @@ func classifyTransportErr(err error) *CallError {
 			HTTPStatus: http.StatusGatewayTimeout,
 			Kind:       "timeout",
 			Detail:     err.Error(),
+			Err:        err,
 		}
 	}
 	var ne net.Error
@@ -456,6 +498,35 @@ func classifyTransportErr(err error) *CallError {
 			HTTPStatus: http.StatusGatewayTimeout,
 			Kind:       "timeout",
 			Detail:     err.Error(),
+			Err:        err,
+		}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return &CallError{
+			Code:       CodeUpstreamError,
+			HTTPStatus: http.StatusBadGateway,
+			Kind:       "dns",
+			Detail:     err.Error(),
+			Err:        err,
+		}
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return &CallError{
+			Code:       CodeUpstreamError,
+			HTTPStatus: http.StatusBadGateway,
+			Kind:       "conn_refused",
+			Detail:     err.Error(),
+			Err:        err,
+		}
+	}
+	if isTLSTransportErr(err) {
+		return &CallError{
+			Code:       CodeUpstreamError,
+			HTTPStatus: http.StatusBadGateway,
+			Kind:       "tls",
+			Detail:     err.Error(),
+			Err:        err,
 		}
 	}
 	return &CallError{
@@ -463,5 +534,6 @@ func classifyTransportErr(err error) *CallError {
 		HTTPStatus: http.StatusBadGateway,
 		Kind:       "network",
 		Detail:     err.Error(),
+		Err:        err,
 	}
 }

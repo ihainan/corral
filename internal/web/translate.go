@@ -14,20 +14,30 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/vault"
 )
 
 const (
-	translateMaxItems       = 16
-	translateMaxTextBytes   = 32 << 10
-	translateMaxRespBytes   = 256 << 10
-	translateMaxBaseURLLen  = 512
-	translateMaxModelLen    = 128
-	translateMaxKeyLen      = 4096
-	translateMaxConcurrency = 4
-	translateUpstreamTime   = 30 * time.Second
+	translateMaxItems        = 16
+	translateMaxItemChars    = 8000
+	translateMaxTextBytes    = 16 << 10
+	translateMaxBatchChars   = 32000
+	translateMaxBatchBytes   = 64 << 10
+	translateMaxReqBodyBytes = 128 << 10
+	translateMaxRespBytes    = 256 << 10
+	translateMaxBaseURLLen   = 512
+	translateMaxModelLen     = 128
+	translateMaxKeyLen       = 4096
+	translateMaxConcurrency  = 4
+	translateUpstreamTime    = 30 * time.Second
+)
+
+var (
+	errAuxRateLimited   = errors.New("organization auxiliary model rate limit exceeded")
+	errAuxQuotaExceeded = errors.New("organization auxiliary model daily character quota exceeded")
 )
 
 var translateLangNames = map[string]string{
@@ -177,9 +187,64 @@ func needsThoughtTranslation(text, targetLang string) bool {
 }
 
 type translateFlightState struct {
-	mu    sync.Mutex
-	calls map[string]*translateCall
-	sems  map[int64]chan struct{}
+	mu      sync.Mutex
+	calls   map[string]*translateCall
+	sems    map[int64]chan struct{}
+	rpmHits map[int64][]time.Time
+}
+
+func (f *translateFlightState) allowOrgRequest(userID int64, limitRPM int, now time.Time) bool {
+	if limitRPM <= 0 {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rpmHits == nil {
+		f.rpmHits = map[int64][]time.Time{}
+	}
+	cutoff := now.Add(-time.Minute)
+	hits := f.rpmHits[userID]
+	keep := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	if len(keep) >= limitRPM {
+		f.rpmHits[userID] = keep
+		return false
+	}
+	f.rpmHits[userID] = append(keep, now)
+	return true
+}
+
+func (s *Server) auxUsageTodayDate() string {
+	return s.store.Now().Local().Format("2006-01-02")
+}
+
+// checkAndConsumeOrgAuxQuota enforces per-user RPM and daily character limits
+// for organization-level auxiliary LLM usage.
+func (s *Server) checkAndConsumeOrgAuxQuota(ctx context.Context, userID int64, chars int) (snap orgAuxLLMSnapshot, err error) {
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.RateLimitRPM = defaultAuxLLMRateLimitRPM
+		snap.DailyChars = defaultAuxLLMDailyChars
+	}
+	if !s.translateFlight.allowOrgRequest(userID, snap.RateLimitRPM, s.store.Now()) {
+		return snap, errAuxRateLimited
+	}
+	if chars < 0 {
+		chars = 0
+	}
+	_, allowed, qerr := s.store.ConsumeOrgAuxQuota(ctx, userID, s.auxUsageTodayDate(), chars, snap.DailyChars)
+	if qerr != nil {
+		return snap, qerr
+	}
+	if !allowed {
+		return snap, errAuxQuotaExceeded
+	}
+	return snap, nil
 }
 
 type translateCall struct {
@@ -332,27 +397,45 @@ func (s *Server) openTranslateKey(cfg *store.TranslateConfig) (string, error) {
 	return string(plain), nil
 }
 
+func auxDisplayHost(baseURL string) string {
+	s := strings.TrimSpace(baseURL)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
 type auxOrgView struct {
 	Configured bool   `json:"configured"`
 	Model      string `json:"model,omitempty"`
+	Host       string `json:"host,omitempty"`
 	AllowUser  bool   `json:"allow_user"`
 }
 
 type translateConfigView struct {
-	Enabled      bool       `json:"enabled"`
-	Mode         string     `json:"mode"`
-	TargetLang   string     `json:"target_lang"`
-	AuxSource    string     `json:"aux_source"`
-	ActiveSource string     `json:"active_source"` // "org", "user", or "none"
-	ActiveModel  string     `json:"active_model"`
-	ConnVersion  string     `json:"conn_version"` // opaque version token for browser cache isolation
-	OrgAux       auxOrgView `json:"org_aux"`
-	BaseURL      string     `json:"base_url"`
-	Model        string     `json:"model"`
-	HasKey       bool       `json:"has_key"`
+	Enabled        bool       `json:"enabled"`
+	DefaultEnabled bool       `json:"default_enabled"`
+	Mode           string     `json:"mode"`
+	TargetLang     string     `json:"target_lang"`
+	AuxSource      string     `json:"aux_source"`
+	ActiveSource   string     `json:"active_source"` // "org", "user", or "none"
+	ActiveModel    string     `json:"active_model"`
+	ActiveHost     string     `json:"active_host,omitempty"`
+	ConnVersion    string     `json:"conn_version"` // opaque version token for browser cache isolation
+	OrgAux         auxOrgView `json:"org_aux"`
+	BaseURL        string     `json:"base_url"`
+	Model          string     `json:"model"`
+	HasKey         bool       `json:"has_key"`
+	DailyCharLimit int        `json:"daily_char_limit,omitempty"`
+	UsedTodayChars int        `json:"used_today_chars,omitempty"`
+	RateLimitRPM   int        `json:"rate_limit_rpm,omitempty"`
 }
 
-func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
+func (s *Server) translateView(ctx context.Context, cfg *store.TranslateConfig) translateConfigView {
 	mode := cfg.Mode
 	if mode != "summarize" {
 		mode = store.DefaultTranslateMode
@@ -379,32 +462,55 @@ func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
 		activeModel = snap.Model
 	}
 
+	orgHost := ""
+	if snap.Configured {
+		orgHost = auxDisplayHost(snap.BaseURL)
+	}
+	activeHost := ""
 	connVersion := "none"
+	dailyCharLimit := 0
+	usedTodayChars := 0
+	rateLimitRPM := 0
 	switch activeSource {
 	case store.AuxSourceOrg:
 		// Opaque tag derived from org snapshot (version + URL + model + key fingerprint);
 		// changes whenever any org connection field changes without exposing URL or key.
 		connVersion = "org:" + snap.ConfigTag
+		activeHost = orgHost
+		dailyCharLimit = snap.DailyChars
+		rateLimitRPM = snap.RateLimitRPM
+		if s.store != nil && cfg.UserID > 0 {
+			if used, err := s.store.GetOrgAuxUsedChars(ctx, cfg.UserID, s.auxUsageTodayDate()); err == nil {
+				usedTodayChars = used
+			}
+		}
 	case store.AuxSourceUser:
 		connVersion = auxUserConnVersion(cfg)
+		activeHost = auxDisplayHost(cfg.BaseURL)
 	}
 
 	v := translateConfigView{
-		Enabled:      cfg.Enabled,
-		Mode:         mode,
-		TargetLang:   cfg.TargetLang,
-		AuxSource:    cfg.AuxSource,
-		ActiveSource: activeSource,
-		ActiveModel:  activeModel,
-		ConnVersion:  connVersion,
+		Enabled:        cfg.Enabled,
+		DefaultEnabled: !cfg.HasSaved && cfg.Enabled,
+		Mode:           mode,
+		TargetLang:     cfg.TargetLang,
+		AuxSource:      cfg.AuxSource,
+		ActiveSource:   activeSource,
+		ActiveModel:    activeModel,
+		ActiveHost:     activeHost,
+		ConnVersion:    connVersion,
 		OrgAux: auxOrgView{
 			Configured: snap.Configured,
 			Model:      snap.Model,
+			Host:       orgHost,
 			AllowUser:  snap.AllowUser,
 		},
-		BaseURL: cfg.BaseURL,
-		Model:   cfg.Model,
-		HasKey:  len(cfg.Ciphertext) > 0,
+		BaseURL:        cfg.BaseURL,
+		Model:          cfg.Model,
+		HasKey:         len(cfg.Ciphertext) > 0,
+		DailyCharLimit: dailyCharLimit,
+		UsedTodayChars: usedTodayChars,
+		RateLimitRPM:   rateLimitRPM,
 	}
 	if !snap.AllowUser {
 		// Hide personal connection details while locked (kept intact in DB for unlock).
@@ -423,7 +529,7 @@ func (s *Server) apiGetTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, s.translateView(cfg))
+	writeJSON(w, http.StatusOK, s.translateView(r.Context(), cfg))
 }
 
 // PUT /api/me/translate
@@ -558,7 +664,7 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		cfg = fresh
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, s.translateView(cfg))
+	writeJSON(w, http.StatusOK, s.translateView(r.Context(), cfg))
 }
 
 // POST /api/me/translate/test
@@ -700,19 +806,35 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 	if targetLang == "en" {
 		sampleIn = "先检查缓存命中情况，再返回结果。\n\n- 确认 `cache.get(key)` 返回的是有效条目。\n- 如果缓存已过期，则回退请求上游接口。"
 	}
+	if target.Source == store.AuxSourceOrg {
+		qSnap, qerr := s.checkAndConsumeOrgAuxQuota(r.Context(), uid, utf8.RuneCountInString(sampleIn))
+		if errors.Is(qerr, errAuxRateLimited) {
+			s.audit(r, "translate.rate_limited", "aux_llm", map[string]any{"limit_rpm": qSnap.RateLimitRPM})
+			writeError(w, http.StatusTooManyRequests, "translate_rate_limited", "translation rate limit exceeded; please try again shortly")
+			return
+		}
+		if errors.Is(qerr, errAuxQuotaExceeded) {
+			s.audit(r, "translate.quota_exceeded", "aux_llm", map[string]any{"limit_chars": qSnap.DailyChars})
+			writeError(w, http.StatusTooManyRequests, "translate_quota_exceeded", "daily translation quota has been reached")
+			return
+		}
+		if qerr != nil {
+			s.internalError(w, r, qerr)
+			return
+		}
+	}
 	t0 := time.Now()
 	tctx, cancel := context.WithTimeout(r.Context(), translateUpstreamTime)
 	defer cancel()
 	out, err := s.callTranslateLLM(tctx, target, targetLang, mode, sampleIn)
 	if err != nil {
-		// Never expose upstream error bodies or org URLs to regular users testing
-		// the organization connection; users testing their own personal endpoint
-		// receive masked, truncated diagnostics.
-		errMsg := formatAuxErrorForUser(err)
+		// Return only classified error categories to users — never echo raw
+		// underlying network errors (DNS resolver IPs, internal hostnames) or
+		// upstream response bodies; record the redacted detail in server logs.
 		if target.Source == store.AuxSourceUser {
-			errMsg = formatAuxErrorForAdminOrSelfTest(err, target.APIKey)
+			s.logPersonalConnectionTestError("translate_test", uid, err, target.APIKey)
 		}
-		writeError(w, http.StatusBadGateway, "translate_failed", errMsg)
+		writeError(w, http.StatusBadGateway, "translate_failed", formatAuxErrorForUser(err))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -737,6 +859,7 @@ type translateThoughtResult struct {
 
 // POST /api/translate/thoughts
 func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, translateMaxReqBodyBytes)
 	var b struct {
 		Mode       string `json:"mode"`
 		TargetLang string `json:"target_lang"`
@@ -745,11 +868,33 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		} `json:"items"`
 	}
 	if err := readJSON(r, &b); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "translate_text_too_long", "request body exceeds maximum allowed size")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	if len(b.Items) == 0 || len(b.Items) > translateMaxItems {
 		writeError(w, http.StatusBadRequest, "bad_request", "items must have between 1 and 16 entries")
+		return
+	}
+	totalBatchBytes := 0
+	totalBatchChars := 0
+	for _, it := range b.Items {
+		txt := strings.TrimSpace(it.Text)
+		if len(txt) > translateMaxTextBytes || utf8.RuneCountInString(txt) > translateMaxItemChars {
+			writeError(w, http.StatusBadRequest, "translate_text_too_long",
+				fmt.Sprintf("each thought item must be at most %d characters (%d bytes)", translateMaxItemChars, translateMaxTextBytes))
+			return
+		}
+		totalBatchBytes += len(txt)
+		totalBatchChars += utf8.RuneCountInString(txt)
+	}
+	if totalBatchBytes > translateMaxBatchBytes || totalBatchChars > translateMaxBatchChars {
+		writeError(w, http.StatusBadRequest, "translate_text_too_long",
+			fmt.Sprintf("total thought text in one request must be at most %d characters (%d bytes)", translateMaxBatchChars, translateMaxBatchBytes))
 		return
 	}
 	uid := currentUser(r).ID
@@ -830,6 +975,32 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if len(misses) > 0 {
+			if target.Source == store.AuxSourceOrg {
+				uniqueMissChars := 0
+				countedHash := map[string]bool{}
+				for _, idx := range misses {
+					h := results[idx].Hash
+					if !countedHash[h] {
+						countedHash[h] = true
+						uniqueMissChars += utf8.RuneCountInString(strings.TrimSpace(b.Items[idx].Text))
+					}
+				}
+				qSnap, qerr := s.checkAndConsumeOrgAuxQuota(r.Context(), uid, uniqueMissChars)
+				if errors.Is(qerr, errAuxRateLimited) {
+					s.audit(r, "translate.rate_limited", "aux_llm", map[string]any{"limit_rpm": qSnap.RateLimitRPM})
+					writeError(w, http.StatusTooManyRequests, "translate_rate_limited", "translation rate limit exceeded; please try again shortly")
+					return
+				}
+				if errors.Is(qerr, errAuxQuotaExceeded) {
+					s.audit(r, "translate.quota_exceeded", "aux_llm", map[string]any{"chars": uniqueMissChars, "limit_chars": qSnap.DailyChars})
+					writeError(w, http.StatusTooManyRequests, "translate_quota_exceeded", "daily translation quota has been reached")
+					return
+				}
+				if qerr != nil {
+					s.internalError(w, r, qerr)
+					return
+				}
+			}
 			sem := s.translateFlight.sem(uid)
 			var wg sync.WaitGroup
 			for _, idx := range misses {

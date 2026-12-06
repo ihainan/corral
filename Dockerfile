@@ -35,12 +35,13 @@ RUN sh /tmp/fetch-herdr.sh --out /herdr
 
 # The image's user, time zones and data folder, made here too (files only).
 FROM --platform=$BUILDPLATFORM alpine:3.22 AS root
-RUN apk add --no-cache tzdata && adduser -D -H -u 10001 corral && mkdir /data && chown corral /data
+RUN apk add --no-cache tzdata && adduser -D -H -u 10001 corral && install -d -m 0700 -o corral -g corral /data
 
 FROM alpine:3.22
 COPY --from=root /etc/passwd /etc/group /etc/
 COPY --from=root /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=root --chown=10001:10001 /data /data
+RUN chmod 0700 /data
 COPY --from=build /corral /usr/local/bin/corral
 COPY --from=build /corrald /usr/local/share/corral/corrald
 COPY --from=herdr /herdr /usr/local/share/corral/herdr

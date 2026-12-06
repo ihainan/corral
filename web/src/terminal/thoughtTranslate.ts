@@ -8,21 +8,27 @@ export type ActiveAuxSource = 'org' | 'user' | 'none'
 export interface OrgAuxInfo {
   configured: boolean
   model?: string
+  host?: string
   allow_user: boolean
 }
 
 export interface TranslateConfig {
   enabled: boolean
+  default_enabled?: boolean
   mode: TranslateMode
   target_lang: string
   aux_source: AuxSource
   active_source: ActiveAuxSource
   active_model: string
+  active_host?: string
   conn_version?: string
   org_aux: OrgAuxInfo
   base_url: string
   model: string
   has_key: boolean
+  daily_char_limit?: number
+  used_today_chars?: number
+  rate_limit_rpm?: number
 }
 
 export interface TranslateConfigPatch {
@@ -52,6 +58,9 @@ export interface ThoughtTranslationState {
   status: 'idle' | 'loading' | 'done' | 'skipped' | 'error'
   text?: string
   error?: string
+  errorCode?: string
+  showDefaultNotice?: boolean
+  disclosureHost?: string
 }
 
 export const TRANSLATE_LANGS = [
@@ -69,12 +78,76 @@ interface CacheEntry {
   status: 'loading' | 'done' | 'skipped' | 'error'
   text?: string
   error?: string
+  errorCode?: string
 }
 
 const MAX_CACHE = 500
 const BATCH_MAX = 8
 const MAX_INFLIGHT = 2
 const BATCH_DELAY_MS = 80
+export const MAX_THOUGHT_CHARS = 8000
+
+const DEFAULT_NOTICE_STORAGE_KEY = 'corral.thought_translate_default_notice_dismissed'
+
+function readDefaultNoticeDismissed(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(DEFAULT_NOTICE_STORAGE_KEY) === '1'
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  return false
+}
+
+let defaultNoticeDismissed = readDefaultNoticeDismissed()
+let defaultNoticeOwnerKey: string | null = null
+
+export function extractHostFromUrl(raw?: string | null): string {
+  const s = (raw ?? '').trim()
+  if (!s) return ''
+  try {
+    return new URL(s).hostname
+  } catch {
+    return ''
+  }
+}
+
+export function translateDisclosureHost(cfg: TranslateConfig | null, selectedSource?: 'org' | 'user'): string {
+  if (!cfg) return ''
+  const src = selectedSource ?? (cfg.active_source === 'org' || cfg.active_source === 'user' ? cfg.active_source : undefined)
+  if (src === 'org') {
+    return cfg.org_aux?.host || cfg.active_host || ''
+  }
+  if (src === 'user') {
+    return extractHostFromUrl(cfg.base_url) || (cfg.active_source === 'user' ? cfg.active_host || '' : '')
+  }
+  return cfg.active_host || cfg.org_aux?.host || extractHostFromUrl(cfg.base_url) || ''
+}
+
+export function dismissDefaultTranslateNotice() {
+  defaultNoticeDismissed = true
+  defaultNoticeOwnerKey = null
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DEFAULT_NOTICE_STORAGE_KEY, '1')
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  notify()
+}
+
+export function resetDefaultTranslateNoticeForTest() {
+  defaultNoticeDismissed = readDefaultNoticeDismissed()
+  defaultNoticeOwnerKey = null
+}
+
+function maybeClaimDefaultNotice(key: string) {
+  if (!defaultNoticeDismissed && !defaultNoticeOwnerKey && config?.enabled && config?.default_enabled) {
+    defaultNoticeOwnerKey = key
+  }
+}
 
 let config: TranslateConfig | null = null
 let configLoaded = false
@@ -165,6 +238,7 @@ function resetStore() {
   configLoaded = false
   configStale = false
   configPromise = null
+  defaultNoticeOwnerKey = null
   cache.clear()
   queue.length = 0
   queuedKeys.clear()
@@ -325,8 +399,10 @@ export function clientNeedsTranslation(raw: string, targetLang: string): boolean
 }
 
 function clientNeedsProcessing(raw: string, targetLang: string, mode: TranslateMode): boolean {
-  if (clientNeedsTranslation(raw, targetLang)) return true
-  if (mode === 'summarize' && raw.trim().length >= 180) return true
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_THOUGHT_CHARS) return false
+  if (clientNeedsTranslation(trimmed, targetLang)) return true
+  if (mode === 'summarize' && trimmed.length >= 180) return true
   return false
 }
 
@@ -435,6 +511,7 @@ async function sendBatch(
           setCache(newKey, { status: 'error', error: 'missing result' })
         } else if (r.status === 'ok' && r.text) {
           setCache(newKey, { status: 'done', text: r.text })
+          maybeClaimDefaultNotice(newKey)
         } else if (r.status === 'skipped') {
           setCache(newKey, { status: 'skipped' })
         } else {
@@ -453,6 +530,7 @@ async function sendBatch(
         setCache(b.key, { status: 'error', error: 'missing result' })
       } else if (r.status === 'ok' && r.text) {
         setCache(b.key, { status: 'done', text: r.text })
+        maybeClaimDefaultNotice(b.key)
       } else if (r.status === 'skipped') {
         setCache(b.key, { status: 'skipped' })
       } else {
@@ -469,10 +547,22 @@ async function sendBatch(
         cache.delete(b.key)
       }
     } else {
+      const code = err instanceof ApiError ? err.code : undefined
       const msg = err instanceof Error ? err.message : 'translation failed'
       for (const b of batch) {
         queuedKeys.delete(b.key)
-        setCache(b.key, { status: 'error', error: msg })
+        setCache(b.key, { status: 'error', error: msg, errorCode: code })
+      }
+      if (code === 'translate_quota_exceeded') {
+        while (queue.length > 0) {
+          const item = queue.shift()!
+          queuedKeys.delete(item.key)
+          setCache(item.key, { status: 'error', error: msg, errorCode: code })
+        }
+        if (flushTimer) {
+          clearTimeout(flushTimer)
+          flushTimer = null
+        }
       }
     }
   }
@@ -510,5 +600,19 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }
   if (!needs) return { enabled, mode, status: 'skipped' }
   if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle' }
-  return { enabled, mode, status: entry.status, text: entry.text, error: entry.error }
+  const showDefaultNotice =
+    entry.status === 'done' &&
+    !defaultNoticeDismissed &&
+    !!config?.default_enabled &&
+    defaultNoticeOwnerKey === key
+  return {
+    enabled,
+    mode,
+    status: entry.status,
+    text: entry.text,
+    error: entry.error,
+    errorCode: entry.errorCode,
+    showDefaultNotice,
+    disclosureHost: showDefaultNotice ? translateDisclosureHost(config) : undefined,
+  }
 }

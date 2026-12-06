@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -287,7 +288,7 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 	if err != nil {
 		return nil, err
 	}
-	pub, priv, err := vapidKeys(ctx, st)
+	pub, priv, err := vapidKeys(ctx, st, opt.Vault, log)
 	if err != nil {
 		return nil, err
 	}
@@ -366,20 +367,223 @@ func hasDotSegment(p string) bool {
 	return false
 }
 
-func vapidKeys(ctx context.Context, st *store.Store) (string, string, error) {
+type pushSubscriptionKeysPayload struct {
+	P256dh string `json:"p256dh"`
+	Auth   string `json:"auth"`
+}
+
+// PushSubscriptionAAD returns the vault associated data binding a push
+// subscription's encrypted keys to its owning user and endpoint.
+// Must stay identical to store.SealedSecret.AAD() for SealedKindPushSubscription.
+func PushSubscriptionAAD(userID int64, endpoint string) []byte {
+	return []byte("push-sub:" + strconv.FormatInt(userID, 10) + ":" + endpoint)
+}
+
+func vapidPrivateAAD() []byte {
+	return []byte("system-secret:" + store.SystemSecretVAPIDPrivate)
+}
+
+// SealPushSubscriptionKeys encrypts a subscription's p256dh and auth secrets
+// with v, bound to (userID, endpoint).
+func SealPushSubscriptionKeys(v *vault.Vault, userID int64, endpoint, p256dh, auth string) (vault.Sealed, error) {
+	if v == nil {
+		return vault.Sealed{}, errors.New("vault is required to seal push subscription keys")
+	}
+	raw, err := json.Marshal(pushSubscriptionKeysPayload{P256dh: p256dh, Auth: auth})
+	if err != nil {
+		return vault.Sealed{}, err
+	}
+	defer clear(raw)
+	return v.Seal(raw, PushSubscriptionAAD(userID, endpoint))
+}
+
+// OpenPushSubscriptionKeys decrypts a vault-sealed push subscription's keys, or
+// falls back to legacy plaintext p256dh/auth columns when not yet migrated.
+func OpenPushSubscriptionKeys(v *vault.Vault, s *store.PushSubscription) (p256dh, auth string, err error) {
+	if s == nil {
+		return "", "", errors.New("push subscription is nil")
+	}
+	if len(s.KeysCiphertext) == 0 {
+		return s.P256dh, s.Auth, nil
+	}
+	if v == nil {
+		return "", "", errors.New("vault is required to decrypt push subscription keys")
+	}
+	plain, err := v.Open(vault.Sealed{
+		Ciphertext: s.KeysCiphertext,
+		WrappedKey: s.KeysWrappedKey,
+		KeyID:      s.KeysKeyID,
+	}, PushSubscriptionAAD(s.UserID, s.Endpoint))
+	if err != nil {
+		return "", "", err
+	}
+	defer clear(plain)
+	var keys pushSubscriptionKeysPayload
+	if err := json.Unmarshal(plain, &keys); err != nil {
+		return "", "", fmt.Errorf("decode push subscription keys: %w", err)
+	}
+	return keys.P256dh, keys.Auth, nil
+}
+
+// MigratePushSecrets runs idempotently at startup (once Vault is available) to
+// encrypt any legacy plaintext VAPID private key in app_settings and any legacy
+// plaintext p256dh/auth columns in push_subscriptions, then removes the
+// plaintext copies and runs VACUUM + WAL checkpoint(TRUNCATE) if anything changed.
+func MigratePushSecrets(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.Logger) error {
+	if st == nil || v == nil {
+		return nil
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	cleanedCount := 0
+
+	// 1. Legacy plaintext VAPID private key in app_settings.
+	if legacyPriv, ok, err := st.AppSetting(ctx, "vapid_private"); err != nil {
+		return fmt.Errorf("read legacy vapid_private: %w", err)
+	} else if ok {
+		if legacyPriv != "" {
+			if _, serr := st.GetSystemSecret(ctx, store.SystemSecretVAPIDPrivate); errors.Is(serr, store.ErrNotFound) {
+				sealed, err := v.Seal([]byte(legacyPriv), vapidPrivateAAD())
+				if err != nil {
+					return fmt.Errorf("seal legacy vapid_private: %w", err)
+				}
+				if _, err := st.SetSystemSecretOnce(ctx, &store.SystemSecretRow{
+					Name:       store.SystemSecretVAPIDPrivate,
+					Ciphertext: sealed.Ciphertext,
+					WrappedKey: sealed.WrappedKey,
+					KeyID:      sealed.KeyID,
+				}); err != nil {
+					return fmt.Errorf("store sealed vapid_private: %w", err)
+				}
+			} else if serr != nil {
+				return fmt.Errorf("check sealed vapid_private: %w", serr)
+			}
+		}
+		if err := st.DeleteAppSetting(ctx, "vapid_private"); err != nil {
+			return fmt.Errorf("delete legacy vapid_private: %w", err)
+		}
+		cleanedCount++
+		log.Info("migrated legacy plaintext VAPID private key to encrypted storage")
+	}
+
+	// 2. Legacy plaintext push_subscriptions (p256dh / auth).
+	subs, err := st.ListPlaintextPushSubscriptions(ctx)
+	if err != nil {
+		return fmt.Errorf("list plaintext push subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		sealed, err := SealPushSubscriptionKeys(v, sub.UserID, sub.Endpoint, sub.P256dh, sub.Auth)
+		if err != nil {
+			return fmt.Errorf("seal push subscription %d: %w", sub.ID, err)
+		}
+		updated, err := st.SealPushSubscriptionKeys(ctx, sub.ID, sub.Version, sealed.Ciphertext, sealed.WrappedKey, sealed.KeyID)
+		if err != nil {
+			return fmt.Errorf("update push subscription %d: %w", sub.ID, err)
+		}
+		if updated {
+			cleanedCount++
+		}
+	}
+	if len(subs) > 0 && cleanedCount > 0 {
+		log.Info("migrated legacy plaintext push subscription keys to encrypted storage", "count", len(subs))
+	}
+
+	if cleanedCount > 0 {
+		if err := st.Vacuum(ctx); err != nil {
+			return fmt.Errorf("vacuum after push secrets migration: %w", err)
+		}
+		log.Info("vacuumed database after encrypting legacy push secrets", "count", cleanedCount)
+	}
+	return nil
+}
+
+func vapidKeys(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.Logger) (string, string, error) {
 	if pub, ok, err := st.AppSetting(ctx, "vapid_public"); err != nil {
 		return "", "", err
 	} else if ok {
+		if sec, serr := st.GetSystemSecret(ctx, store.SystemSecretVAPIDPrivate); serr == nil {
+			if v == nil {
+				return "", "", errors.New("vault is required to decrypt VAPID private key")
+			}
+			plain, err := v.Open(vault.Sealed{
+				Ciphertext: sec.Ciphertext,
+				WrappedKey: sec.WrappedKey,
+				KeyID:      sec.KeyID,
+			}, vapidPrivateAAD())
+			if err != nil {
+				return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
+			}
+			priv := string(plain)
+			clear(plain)
+			// Clean up any leftover legacy plaintext row if one remains.
+			_ = st.DeleteAppSetting(ctx, "vapid_private")
+			return pub, priv, nil
+		} else if !errors.Is(serr, store.ErrNotFound) {
+			return "", "", serr
+		}
+		// Backward-compatible read of legacy plaintext vapid_private in app_settings.
 		priv, _, err := st.AppSetting(ctx, "vapid_private")
-		return pub, priv, err
+		if err != nil {
+			return "", "", err
+		}
+		if priv != "" && v != nil {
+			sealed, err := v.Seal([]byte(priv), vapidPrivateAAD())
+			if err != nil {
+				return "", "", err
+			}
+			if _, err := st.SetSystemSecretOnce(ctx, &store.SystemSecretRow{
+				Name:       store.SystemSecretVAPIDPrivate,
+				Ciphertext: sealed.Ciphertext,
+				WrappedKey: sealed.WrappedKey,
+				KeyID:      sealed.KeyID,
+			}); err != nil {
+				return "", "", err
+			}
+			_ = st.DeleteAppSetting(ctx, "vapid_private")
+			if log != nil {
+				log.Info("migrated legacy plaintext VAPID private key to encrypted storage")
+			}
+		}
+		return pub, priv, nil
 	}
 	priv, pub, err := webpush.GenerateVAPIDKeys()
 	if err != nil {
 		return "", "", err
 	}
-	// Two inserts that each keep an existing value: concurrent first starts agree.
-	if priv, err = st.SetAppSettingOnce(ctx, "vapid_private", priv); err != nil {
-		return "", "", err
+	if v != nil {
+		sealed, err := v.Seal([]byte(priv), vapidPrivateAAD())
+		if err != nil {
+			return "", "", err
+		}
+		// Insert-once so concurrent first starts agree on the stored private key.
+		if _, err := st.SetSystemSecretOnce(ctx, &store.SystemSecretRow{
+			Name:       store.SystemSecretVAPIDPrivate,
+			Ciphertext: sealed.Ciphertext,
+			WrappedKey: sealed.WrappedKey,
+			KeyID:      sealed.KeyID,
+		}); err != nil {
+			return "", "", err
+		}
+		sec, err := st.GetSystemSecret(ctx, store.SystemSecretVAPIDPrivate)
+		if err != nil {
+			return "", "", err
+		}
+		plain, err := v.Open(vault.Sealed{
+			Ciphertext: sec.Ciphertext,
+			WrappedKey: sec.WrappedKey,
+			KeyID:      sec.KeyID,
+		}, vapidPrivateAAD())
+		if err != nil {
+			return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
+		}
+		priv = string(plain)
+		clear(plain)
+	} else {
+		// Fallback for unit tests running without a vault.
+		if priv, err = st.SetAppSettingOnce(ctx, "vapid_private", priv); err != nil {
+			return "", "", err
+		}
 	}
 	if pub, err = st.SetAppSettingOnce(ctx, "vapid_public", pub); err != nil {
 		return "", "", err
@@ -1778,6 +1982,10 @@ func classifyPushRejectStatus(statusCode int) string {
 
 // push sends one encrypted message to one browser.
 func (n *Notifier) push(ctx context.Context, s *store.PushSubscription, payload []byte, note Note) (*http.Response, error) {
+	p256dh, auth, err := OpenPushSubscriptionKeys(n.vault, s)
+	if err != nil {
+		return nil, err
+	}
 	urgency := webpush.UrgencyHigh
 	if note.Quiet {
 		urgency = webpush.UrgencyNormal
@@ -1786,7 +1994,7 @@ func (n *Notifier) push(ctx context.Context, s *store.PushSubscription, payload 
 	// length, it must copy, and the registrations of one user (pushed at once,
 	// sharing this payload) never write into the same array.
 	return webpush.SendNotificationWithContext(ctx, payload[:len(payload):len(payload)], &webpush.Subscription{
-		Endpoint: s.Endpoint, Keys: webpush.Keys{P256dh: s.P256dh, Auth: s.Auth},
+		Endpoint: s.Endpoint, Keys: webpush.Keys{P256dh: p256dh, Auth: auth},
 	}, &webpush.Options{
 		HTTPClient: n.http, Subscriber: n.subscriber, VAPIDPublicKey: n.vapidPublic, VAPIDPrivateKey: n.vapidPrivate,
 		TTL: 3600, Urgency: urgency, Topic: topic(note.Tag),

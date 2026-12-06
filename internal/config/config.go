@@ -105,6 +105,8 @@ type Config struct {
 	AuxLLMThoughtDefaultEnabled bool
 	AuxLLMThoughtDefaultMode    string
 	AuxLLMThoughtDefaultLang    string
+	AuxLLMRateLimitRPM          int
+	AuxLLMDailyChars            int
 
 	// Organization-level speech-to-text configuration (dictation into composer).
 	SpeechBaseURL      string
@@ -361,6 +363,8 @@ func Load() (*Config, error) {
 		AuxLLMAllowUser:          true,
 		AuxLLMThoughtDefaultMode: "translate",
 		AuxLLMThoughtDefaultLang: "zh-CN",
+		AuxLLMRateLimitRPM:       30,
+		AuxLLMDailyChars:         500000,
 		SpeechAllowUser:          true,
 		SpeechDailyMinutes:       60,
 		EnvSet:                   map[string]bool{},
@@ -391,6 +395,8 @@ func Load() (*Config, error) {
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+		"CORRAL_AUX_LLM_RATE_LIMIT_RPM",
+		"CORRAL_AUX_LLM_DAILY_CHARS",
 		"CORRAL_SPEECH_BASE_URL",
 		"CORRAL_SPEECH_MODEL",
 		"CORRAL_SPEECH_API_KEY",
@@ -940,6 +946,20 @@ func (c *Config) loadAuxLLM() error {
 		default:
 			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG unsupported language %q", raw)
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_RATE_LIMIT_RPM")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 600 {
+			return fmt.Errorf("CORRAL_AUX_LLM_RATE_LIMIT_RPM: an integer from 0 to 600, got %q", raw)
+		}
+		c.AuxLLMRateLimitRPM = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_DAILY_CHARS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 50000000 {
+			return fmt.Errorf("CORRAL_AUX_LLM_DAILY_CHARS: an integer from 0 to 50000000, got %q", raw)
+		}
+		c.AuxLLMDailyChars = n
 	}
 	return nil
 }
