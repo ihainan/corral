@@ -142,19 +142,25 @@ func (s *Service) globalSerializeWait() time.Duration {
 	return GlobalSerializeWait
 }
 
-func (s *Service) verifyHash(pw, encoded string) (bool, error) {
+// verifyDummy spends one password check on dummyHash (unknown accounts, locked
+// attempts) so those paths cost the same as a real check.
+func (s *Service) verifyDummy(pw string) error {
 	if s.checkPassword != nil {
-		return s.checkPassword(pw, encoded)
+		_, err := s.checkPassword(pw, dummyHash)
+		return err
 	}
-	return CheckPassword(pw, encoded)
+	_, err := CheckPassword(pw, dummyHash)
+	return err
 }
 
 func (s *Service) verifyUserPassword(pw string, u *store.User) (bool, error) {
-	if !u.HasPassword() {
-		_, err := s.verifyHash(pw, dummyHash)
-		return false, err
+	if s.checkPassword == nil {
+		return verifyPassword(pw, u)
 	}
-	return s.verifyHash(pw, u.PasswordHash())
+	if !u.HasPassword() {
+		return false, s.verifyDummy(pw)
+	}
+	return s.checkPassword(pw, u.PasswordHash())
 }
 
 func lockedError(until, now time.Time) *LockedError {
@@ -312,7 +318,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 		// Spend the same Argon2id cost as an unlocked attempt so locked
 		// responses match unlocked timing and never distinguish existing vs
 		// nonexistent usernames.
-		if _, err := s.verifyHash(password, dummyHash); errors.Is(err, ErrBusy) {
+		if err := s.verifyDummy(password); errors.Is(err, ErrBusy) {
 			return nil, "", ErrBusy
 		}
 		return nil, "", lockedError(until, now)
@@ -345,7 +351,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	}
 	u, err := s.store.UserByName(ctx, strings.TrimSpace(username))
 	if errors.Is(err, store.ErrNotFound) {
-		if _, err := s.verifyHash(password, dummyHash); errors.Is(err, ErrBusy) {
+		if err := s.verifyDummy(password); errors.Is(err, ErrBusy) {
 			return nil, "", ErrBusy
 		}
 		s.failures().recordFailure(normUser, normIP, s.Now())
