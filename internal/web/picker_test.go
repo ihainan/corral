@@ -380,11 +380,14 @@ func TestAuxNoTmuxDoesNotDowngradeRealTmuxSession(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(sysWithTmux, "tmux"), []byte("#!/bin/sh\nprintf 'in-tmux\\r\\n'\nread _x\n"), 0o755)
 
+	// (The terminal's own start/attach scripts look the session up too, with
+	// list-sessions/display-message: they run as the terminal, with tmux.)
 	auxExec := testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message")
+		return !isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
+			(strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message"))
 	}, "PATH="+sysOnly)
 	ptyExec := testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "new-session")
+		return isTmuxSessionStart(cmd) || strings.Contains(cmd, "attach-session")
 	}, "PATH="+sysWithTmux)
 	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
 		if fn := auxExec(cmd); fn != nil {
