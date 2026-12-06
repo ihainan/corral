@@ -30,8 +30,9 @@ import (
 )
 
 type fakeNotifyCorrald struct {
-	sockPath string
-	ln       net.Listener
+	sockPath      string
+	ln            net.Listener
+	instanceToken string
 
 	mu           sync.Mutex
 	conns        map[net.Conn]*sync.Mutex
@@ -44,6 +45,10 @@ type fakeNotifyCorrald struct {
 }
 
 func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
+	return startFakeNotifyCorraldWithToken(t, "")
+}
+
+func startFakeNotifyCorraldWithToken(t *testing.T, instanceToken string) *fakeNotifyCorrald {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "corral-wn-*")
 	if err != nil {
@@ -56,11 +61,12 @@ func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
 		t.Fatalf("listen %s: %v", sock, err)
 	}
 	d := &fakeNotifyCorrald{
-		sockPath:  sock,
-		ln:        ln,
-		conns:     make(map[net.Conn]*sync.Mutex),
-		watchCh:   make(chan struct{}, 16),
-		unwatchCh: make(chan struct{}, 16),
+		sockPath:      sock,
+		ln:            ln,
+		instanceToken: instanceToken,
+		conns:         make(map[net.Conn]*sync.Mutex),
+		watchCh:       make(chan struct{}, 16),
+		unwatchCh:     make(chan struct{}, 16),
 	}
 	t.Cleanup(func() {
 		_ = ln.Close()
@@ -109,15 +115,16 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 		switch req.Method {
 		case proto.MethodDaemonHello:
 			writeResp(req.ID, proto.HelloResult{
-				Version:   "0.3.1",
-				Release:   1000,
-				Protocol:  proto.Protocol,
-				Epoch:     "ep-notify",
-				Seq:       d.seq.Load(),
-				PID:       os.Getpid(),
-				StartTime: "1",
-				Manifest:  proto.DefaultManifest(),
-				State:     proto.StateRunning,
+				Version:       "0.3.1",
+				Release:       1000,
+				Protocol:      proto.Protocol,
+				Epoch:         "ep-notify",
+				Seq:           d.seq.Load(),
+				PID:           os.Getpid(),
+				StartTime:     "1",
+				InstanceToken: d.instanceToken,
+				Manifest:      proto.DefaultManifest(),
+				State:         proto.StateRunning,
 			})
 		case proto.MethodDaemonHealth:
 			writeResp(req.ID, proto.HealthResult{
@@ -258,6 +265,11 @@ func (f corraldTestRoundTripper) RoundTrip(r *http.Request) (*http.Response, err
 
 func setupCorraldNotifyEnv(t *testing.T, enableCorrald bool) *corraldNotifyEnv {
 	t.Helper()
+	return setupCorraldNotifyEnvWithToken(t, enableCorrald, "")
+}
+
+func setupCorraldNotifyEnvWithToken(t *testing.T, enableCorrald bool, instanceToken string) *corraldNotifyEnv {
+	t.Helper()
 	h := newHarness(t)
 	admin := h.admin()
 	uid := h.userID(admin)
@@ -334,7 +346,17 @@ func setupCorraldNotifyEnv(t *testing.T, enableCorrald bool) *corraldNotifyEnv {
 	}
 	_ = h.store.RecordSSHVerified(context.Background(), hostRec.ID, fp, "testuser")
 
-	daemon := startFakeNotifyCorrald(t)
+	stateDir := filepath.Join(home, ".local", "state", "corral", "corrald", "0123456789ab")
+	if instanceToken != "" {
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "instance-token"), []byte(instanceToken+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	daemon := startFakeNotifyCorraldWithToken(t, instanceToken)
 
 	if enableCorrald {
 		mb, _ := proto.MarshalManifest(proto.DefaultManifest())
@@ -1070,7 +1092,7 @@ func TestCorraldFix3_Item9_LiveRecordsNeverEvictedPerUserCapRefusesNew(t *testin
 		t.Fatalf("admin cap refusal must preserve 3 live records, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
 
-	// Admin's oldest live record (p1) leaves blocked: NO replacement push, count drops to 2.
+	// p1 leaves blocked for both users: NO replacement push, both counts drop to 2.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     sock,
 		PaneID:     "w1:p1",
@@ -1083,9 +1105,12 @@ func TestCorraldFix3_Item9_LiveRecordsNeverEvictedPerUserCapRefusesNew(t *testin
 		To:         herdr.StatusWorking,
 	})
 	waitForAgentsWaiting(t, env.h.srv, env.uid, 2, 2*time.Second)
+	waitForAgentsWaiting(t, env.h.srv, bobUID, 2, 2*time.Second)
 	assertNoNote(t, env.notes, 150*time.Millisecond)
 
-	// Now that admin is below cap (2/3), a new blocked pane (p5) is accepted!
+	// Now that both admin and bob are below cap (2/3), a new blocked pane (p5)
+	// is accepted for both users (delivery order across users is independent,
+	// including when each host has its own isolated corrald connection).
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     sock,
 		PaneID:     "w1:p5",
@@ -1097,9 +1122,21 @@ func TestCorraldFix3_Item9_LiveRecordsNeverEvictedPerUserCapRefusesNew(t *testin
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
-	got5 := waitNote(t, env.notes, 3*time.Second)
-	if got5.UserID != env.uid || got5.Note.Title != "a-p5 needs you" {
-		t.Fatalf("expected p5 accepted for admin after freeing slot, got %+v", got5)
+	got5A := waitNote(t, env.notes, 3*time.Second)
+	got5B := waitNote(t, env.notes, 3*time.Second)
+	got5ByUser := map[int64]capturedNote{
+		got5A.UserID: got5A,
+		got5B.UserID: got5B,
+	}
+	for _, uid := range []int64{env.uid, bobUID} {
+		got, ok := got5ByUser[uid]
+		if !ok || got.Note.Title != "a-p5 needs you" {
+			t.Fatalf("expected p5 accepted for user %d after freeing slot, got notes %+v and %+v", uid, got5A, got5B)
+		}
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 3 || env.h.srv.agentsWaiting(bobUID) != 3 {
+		t.Fatalf("expected 3 waiting for both users after p5, got admin=%d bob=%d",
+			env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
 	}
 }
 
@@ -2486,5 +2523,105 @@ func TestCorraldNotify_ReviewK3_OrphanSubagentTreatedAsTopLevelLikeTerminal(t *t
 	nShell := waitNote(t, env.notes, 3*time.Second)
 	if nShell.Note.Title != "shell-parent-child needs you" || nShell.Note.Subagent {
 		t.Fatalf("expected top-level alert when parent pane has no live agent, got %+v", nShell.Note)
+	}
+}
+
+// TestCorraldNotify_MultiUserCapIsolation_SharedAndIsolatedConns verifies that
+// per-user blocked-record caps and multi-user notification delivery work
+// deterministically both when users share a verified instance-token connection
+// (1 sharedConn) and when a legacy daemon without instance_token isolates each
+// host onto its own connection (2 sharedConns delivering concurrently).
+func TestCorraldNotify_MultiUserCapIsolation_SharedAndIsolatedConns(t *testing.T) {
+	cases := []struct {
+		name          string
+		instanceToken string
+		wantConns     int
+	}{
+		{
+			name:          "IsolatedLegacyConn",
+			instanceToken: "",
+			wantConns:     2,
+		},
+		{
+			name:          "SharedVerifiedTokenConn",
+			instanceToken: strings.Repeat("a", 64),
+			wantConns:     1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := setupCorraldNotifyEnvWithToken(t, true, tc.instanceToken)
+			origCap := corraldMaxBlockedPerUser
+			corraldMaxBlockedPerUser = 2
+			t.Cleanup(func() { corraldMaxBlockedPerUser = origCap })
+
+			bobUID, _ := attachSecondUserOnSameAccount(t, env, "bob")
+			if got := env.h.srv.corrald.SharedConnCount(); got != tc.wantConns {
+				t.Fatalf("SharedConnCount() = %d, want %d", got, tc.wantConns)
+			}
+
+			const sock = "/tmp/herdr-test/cap-mode.sock"
+			for i := 1; i <= 2; i++ {
+				pid := "w1:p" + string(rune('0'+i))
+				env.daemon.emitStatus(proto.AgentStatusEventData{
+					Socket:     sock,
+					PaneID:     pid,
+					Workspace:  "corral",
+					Agent:      "claude",
+					Label:      "m-" + pid,
+					TerminalID: "tm-" + pid,
+					StateSeq:   1,
+					From:       herdr.StatusWorking,
+					To:         herdr.StatusBlocked,
+				})
+				_ = waitNote(t, env.notes, 3*time.Second)
+				_ = waitNote(t, env.notes, 3*time.Second)
+			}
+			if env.h.srv.agentsWaiting(env.uid) != 2 || env.h.srv.agentsWaiting(bobUID) != 2 {
+				t.Fatalf("expected 2 waiting for both users, got admin=%d bob=%d",
+					env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
+			}
+
+			// Free p1 for both users, then emit p3 -> both must accept p3 in any order.
+			env.daemon.emitStatus(proto.AgentStatusEventData{
+				Socket:     sock,
+				PaneID:     "w1:p1",
+				Workspace:  "corral",
+				Agent:      "claude",
+				Label:      "m-w1:p1",
+				TerminalID: "tm-w1:p1",
+				StateSeq:   2,
+				From:       herdr.StatusBlocked,
+				To:         herdr.StatusWorking,
+			})
+			waitForAgentsWaiting(t, env.h.srv, env.uid, 1, 2*time.Second)
+			waitForAgentsWaiting(t, env.h.srv, bobUID, 1, 2*time.Second)
+			assertNoNote(t, env.notes, 150*time.Millisecond)
+
+			env.daemon.emitStatus(proto.AgentStatusEventData{
+				Socket:     sock,
+				PaneID:     "w1:p3",
+				Workspace:  "corral",
+				Agent:      "claude",
+				Label:      "m-p3",
+				TerminalID: "tm-p3",
+				StateSeq:   1,
+				From:       herdr.StatusWorking,
+				To:         herdr.StatusBlocked,
+			})
+			n1 := waitNote(t, env.notes, 3*time.Second)
+			n2 := waitNote(t, env.notes, 3*time.Second)
+			byUser := map[int64]capturedNote{n1.UserID: n1, n2.UserID: n2}
+			for _, uid := range []int64{env.uid, bobUID} {
+				got, ok := byUser[uid]
+				if !ok || got.Note.Title != "m-p3 needs you" {
+					t.Fatalf("expected p3 accepted for user %d, got %+v and %+v", uid, n1, n2)
+				}
+			}
+			if byUser[env.uid].Note.Tag == byUser[bobUID].Note.Tag {
+				t.Fatalf("expected distinct tags per user, both got %q", byUser[env.uid].Note.Tag)
+			}
+		})
 	}
 }
