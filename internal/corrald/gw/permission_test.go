@@ -138,3 +138,53 @@ func TestClientPermissionListAndDecideRPC(t *testing.T) {
 	}
 	<-done
 }
+
+func TestClientPermissionListFollowsPagination(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for page := 0; page < 2; page++ {
+			var req proto.Request
+			if err := proto.ReadJSON(b, &req); err != nil {
+				return
+			}
+			if page == 0 {
+				res, _ := json.Marshal(proto.PermissionListResult{
+					Requests:   []proto.PermissionRequestInfo{{ID: "p1", ToolName: "Bash"}},
+					NextCursor: "100:p1",
+				})
+				_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Result: res})
+			} else {
+				var p proto.PermissionListParams
+				_ = json.Unmarshal(req.Params, &p)
+				if p.Cursor != "100:p1" {
+					_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Error: &proto.RPCError{Code: proto.ErrInvalidParams, Message: "bad cursor"}})
+					return
+				}
+				res, _ := json.Marshal(proto.PermissionListResult{
+					Requests: []proto.PermissionRequestInfo{{ID: "p2", ToolName: "Edit"}},
+				})
+				_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Result: res})
+			}
+		}
+	}()
+
+	cl := NewClient(a, nil)
+	defer cl.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	list, err := cl.PermissionList(ctx)
+	if err != nil {
+		t.Fatalf("PermissionList: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != "p1" || list[1].ID != "p2" {
+		t.Fatalf("PermissionList = %+v, want [p1, p2]", list)
+	}
+	<-done
+}

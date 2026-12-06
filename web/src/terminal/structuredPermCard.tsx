@@ -8,11 +8,13 @@ import {
   areAllQuestionsAnswered,
   buildQuestionAnswersPayload,
   classifyPermissionOutcome,
+  createQuestionDrafts,
   formatToolApprovalView,
+  getQuestionDraft,
   isQuestionAnswered,
   parseStructuredAskQuestions,
+  setQuestionDraft,
   type QuestionAnswerDraft,
-  type StructuredAskQuestion,
 } from './structuredPermLogic'
 
 interface PermissionDecideResponse {
@@ -58,7 +60,8 @@ export function StructuredPermissionCard({
   const [resolvedStatus, setResolvedStatus] = useState('')
   const [tab, setTab] = useState(0)
   const [preview, setPreview] = useState(-1)
-  const [drafts, setDrafts] = useState<Record<string, QuestionAnswerDraft>>({})
+  const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
+  const [expandedFields, setExpandedFields] = useState<Set<number>>(() => new Set())
   const [denyNote, setDenyNote] = useState('')
 
   // Reset local card state whenever a new request id arrives.
@@ -68,7 +71,8 @@ export function StructuredPermissionCard({
     setResolvedStatus('')
     setTab(0)
     setPreview(-1)
-    setDrafts({})
+    setDrafts(createQuestionDrafts())
+    setExpandedFields(new Set())
     setDenyNote('')
   }, [request.id])
 
@@ -124,20 +128,17 @@ export function StructuredPermissionCard({
   if (questions) {
     const safeIdx = Math.min(tab, questions.length - 1)
     const curQ = questions[safeIdx]
-    const curDraft = drafts[curQ.question] ?? { selected: [], text: '' }
+    const curDraft = getQuestionDraft(drafts, safeIdx)
     const multiQuestion = questions.length > 1
     const allReady = areAllQuestionsAnswered(questions, drafts)
 
-    const updateDraft = (q: StructuredAskQuestion, next: QuestionAnswerDraft) => {
-      setDrafts((prev) => ({ ...prev, [q.question]: next }))
+    const updateDraft = (index: number, next: QuestionAnswerDraft) => {
+      setDrafts((prev) => setQuestionDraft(prev, index, next))
     }
 
     const pickSingle = (label: string) => {
       if (busy) return
-      const nextDrafts: Record<string, QuestionAnswerDraft> = {
-        ...drafts,
-        [curQ.question]: { selected: [label], text: '' },
-      }
+      const nextDrafts = setQuestionDraft(drafts, safeIdx, { selected: [label], text: '' })
       setDrafts(nextDrafts)
       if (!multiQuestion) {
         void submitDecision({
@@ -146,7 +147,7 @@ export function StructuredPermissionCard({
         })
         return
       }
-      const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts[q.question]))
+      const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
       if (nextUnanswered >= 0) {
         setTab(nextUnanswered)
         setPreview(-1)
@@ -158,15 +159,16 @@ export function StructuredPermissionCard({
       onAct?.()
       const has = curDraft.selected.includes(label)
       const selected = has ? curDraft.selected.filter((x) => x !== label) : [...curDraft.selected, label]
-      updateDraft(curQ, { ...curDraft, selected })
+      updateDraft(safeIdx, { ...curDraft, selected })
     }
 
     const submitOwn = (text: string) => {
       if (busy) return
-      const nextDrafts: Record<string, QuestionAnswerDraft> = {
-        ...drafts,
-        [curQ.question]: curQ.multiSelect ? { ...curDraft, text } : { selected: [], text },
-      }
+      const nextDrafts = setQuestionDraft(
+        drafts,
+        safeIdx,
+        curQ.multiSelect ? { ...curDraft, text } : { selected: [], text },
+      )
       setDrafts(nextDrafts)
       if (!multiQuestion && !curQ.multiSelect) {
         void submitDecision({
@@ -176,7 +178,7 @@ export function StructuredPermissionCard({
         return
       }
       if (multiQuestion) {
-        const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts[q.question]))
+        const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
         if (nextUnanswered >= 0) {
           setTab(nextUnanswered)
           setPreview(-1)
@@ -195,9 +197,9 @@ export function StructuredPermissionCard({
           {multiQuestion && (
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
               {questions.map((q, i) => {
-                const done = isQuestionAnswered(q, drafts[q.question])
+                const done = isQuestionAnswered(q, drafts.get(i))
                 return (
-                  <li key={q.question} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
+                  <li key={i} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
                     <button
                       type="button"
                       className="link-btn"
@@ -221,7 +223,7 @@ export function StructuredPermissionCard({
               const n = i + 1
               const selected = curDraft.selected.includes(o.label)
               return (
-                <div key={o.label + ':' + n} className="convo-ask-opt-wrap">
+                <div key={i} className="convo-ask-opt-wrap">
                   <button
                     type="button"
                     className={'convo-ask-opt' + (selected ? ' is-ticked' : '')}
@@ -288,6 +290,18 @@ export function StructuredPermissionCard({
   // Ordinary tool approval card (allow / deny with optional message).
   const view = formatToolApprovalView(request)
   const cleanNote = normalizeInlineText(denyNote).trim()
+  const toggleFieldExpanded = (idx: number) => {
+    setExpandedFields((prev) => {
+      const next = new Set(prev)
+      if (next.has(idx)) {
+        next.delete(idx)
+      } else {
+        next.add(idx)
+      }
+      return next
+    })
+  }
+
   return (
     <div className="convo-ask is-new" role="group" aria-label={t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
       {error && (
@@ -296,10 +310,39 @@ export function StructuredPermissionCard({
         </p>
       )}
       <div className="convo-ask-q">{t('permHook.toolApproval', { tool: view.heading })}</div>
-      {(view.description || view.body) && (
+      {(view.description || view.fields.length > 0) && (
         <div className="convo-ask-asked">
           {view.description && <p className="convo-ask-desc">{view.description}</p>}
-          {view.body && <pre className="convo-ask-block">{view.body}</pre>}
+          {view.fields.length > 0 && (
+            <div className="convo-ask-fields">
+              {view.fields.map((field, idx) => {
+                const expanded = expandedFields.has(idx)
+                const shownText = field.collapsible && !expanded ? field.preview : field.value
+                return (
+                  <div key={idx} className="convo-ask-field">
+                    <div className="convo-ask-field-head">
+                      <span className="convo-ask-field-label">{field.label}</span>
+                      {field.collapsible && (
+                        <button
+                          type="button"
+                          className="link-btn convo-ask-expand-btn"
+                          aria-expanded={expanded}
+                          onClick={() => toggleFieldExpanded(idx)}
+                        >
+                          {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                        </button>
+                      )}
+                    </div>
+                    {field.code ? (
+                      <pre className={'convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                    ) : (
+                      <p className="convo-ask-desc">{shownText}</p>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
       <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>

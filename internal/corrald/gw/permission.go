@@ -16,13 +16,46 @@ type PermissionHookTarget struct {
 	SocketPath string
 }
 
-// PermissionList queries corrald for all currently pending PermissionRequests.
+const maxPermissionListPages = 64
+
+// PermissionList queries corrald for all currently pending PermissionRequests,
+// transparently following pagination cursors so no single wire frame exceeds
+// proto.MaxFrameSize even when all 32 slots carry maximal payloads.
 func (c *Client) PermissionList(ctx context.Context) ([]proto.PermissionRequestInfo, error) {
-	var res proto.PermissionListResult
-	if err := c.Call(ctx, proto.MethodPermissionList, nil, &res); err != nil {
-		return nil, err
+	var (
+		all    []proto.PermissionRequestInfo
+		seen   map[string]struct{}
+		cursor string
+	)
+	for page := 0; page < maxPermissionListPages; page++ {
+		var params any
+		if cursor != "" {
+			params = proto.PermissionListParams{Cursor: cursor}
+		}
+		var res proto.PermissionListResult
+		if err := c.Call(ctx, proto.MethodPermissionList, params, &res); err != nil {
+			return nil, err
+		}
+		for _, req := range res.Requests {
+			if req.ID == "" {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(res.Requests))
+			}
+			if _, dup := seen[req.ID]; dup {
+				continue
+			}
+			seen[req.ID] = struct{}{}
+			all = append(all, req)
+		}
+		next := strings.TrimSpace(res.NextCursor)
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
 	}
-	return res.Requests, nil
+	return all, nil
 }
 
 // PermissionDecide sends a structured allow/deny decision for a pending
@@ -37,11 +70,15 @@ func (c *Client) PermissionDecide(ctx context.Context, params proto.PermissionDe
 
 // SetPermissionCallbacks registers callbacks invoked when corrald pushes
 // permission.request / permission.resolved events or syncs pending requests
-// after (re)connect.
+// after (re)connect. onSyncBegin, if non-nil, is called right before issuing
+// permission.list and its returned sequence token is passed to onSync so
+// requests arriving while the list snapshot is in flight are never closed by
+// the stale snapshot.
 func (m *Manager) SetPermissionCallbacks(
 	onRequest func(refs []HostUserRef, req proto.PermissionRequestInfo),
 	onResolved func(refs []HostUserRef, ev proto.PermissionResolvedEventData),
-	onSync func(refs []HostUserRef, reqs []proto.PermissionRequestInfo),
+	onSyncBegin func() uint64,
+	onSync func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64),
 ) {
 	if m == nil {
 		return
@@ -49,6 +86,7 @@ func (m *Manager) SetPermissionCallbacks(
 	m.watchCbMu.Lock()
 	m.onPermissionRequest = onRequest
 	m.onPermissionResolved = onResolved
+	m.onPermissionSyncBegin = onSyncBegin
 	m.onPermissionSync = onSync
 	m.watchCbMu.Unlock()
 }
@@ -146,6 +184,7 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 		return
 	}
 	m.watchCbMu.RLock()
+	beginFn := m.onPermissionSyncBegin
 	fn := m.onPermissionSync
 	m.watchCbMu.RUnlock()
 	if fn == nil {
@@ -160,6 +199,10 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
+		var syncSeq uint64
+		if beginFn != nil {
+			syncSeq = beginFn()
+		}
 		ctx, cancel := context.WithTimeout(m.bgCtx, 5*time.Second)
 		defer cancel()
 		reqs, err := client.PermissionList(ctx)
@@ -173,6 +216,6 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 		if !stillActive || len(refs) == 0 {
 			return
 		}
-		fn(refs, reqs)
+		fn(refs, reqs, syncSeq)
 	}()
 }

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	// maxHookStdinBytes caps the JSON read from Claude Code's hook stdin.
-	maxHookStdinBytes = 256 << 10
+	// maxHookStdinBytes caps the JSON read from Claude Code's hook stdin
+	// (256 KiB tool_input + metadata headroom).
+	maxHookStdinBytes = proto.MaxPermissionRegisterParamsBytes
 
 	// hookDialTimeout bounds dialing the local corrald Unix socket. Missing or
 	// unlistening sockets fail synchronously in <1 ms with ENOENT/ECONNREFUSED.
@@ -25,11 +27,21 @@ const (
 	// hookWriteTimeout bounds writing the permission.register RPC frame.
 	hookWriteTimeout = 2 * time.Second
 
-	// defaultHookWaitTimeout slightly exceeds corrald's 10-minute hold deadline
-	// so the daemon's own release arrives first while guaranteeing the hook
-	// process always exits within Claude Code's 660 s hook timeout.
-	defaultHookWaitTimeout = 610 * time.Second
+	// defaultHookWaitTimeout matches corrald's 10-minute hold deadline so a
+	// socket that accepts but never replies cannot hold Claude Code longer than
+	// the hold deadline itself.
+	defaultHookWaitTimeout = 10 * time.Minute
 )
+
+// hookPeerUIDCheck verifies via SO_PEERCRED that the dialed Unix socket peer
+// runs as the current process's effective UID. Overridden only in unit tests.
+var hookPeerUIDCheck = func(conn *net.UnixConn, expectedUID uint32) error {
+	_, _, err := CheckPeerCred(conn, expectedUID)
+	return err
+}
+
+// hookWaitTimeoutOverride lets unit tests test sub-second total no-reply bounds.
+var hookWaitTimeoutOverride time.Duration
 
 type claudePermissionHookInput struct {
 	SessionID             string          `json:"session_id"`
@@ -61,6 +73,7 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	fs := flag.NewFlagSet("permission-request", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	sockPath := fs.String("socket", "", "corrald unix socket path")
+	launchFlag := fs.String("launch", "", "corral launch token")
 	timeoutSec := fs.Int("timeout", int(defaultHookWaitTimeout.Seconds()), "max wait seconds")
 	if err := fs.Parse(args); err != nil {
 		return 0
@@ -69,9 +82,16 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	if sock == "" {
 		return 0
 	}
+	launchToken := strings.TrimSpace(*launchFlag)
+	if launchToken != "" && !proto.ValidPermissionLaunchToken(launchToken) {
+		return 0
+	}
 	waitTimeout := defaultHookWaitTimeout
-	if *timeoutSec > 0 && *timeoutSec <= 3600 {
+	if *timeoutSec > 0 && *timeoutSec <= int(defaultHookWaitTimeout.Seconds()) {
 		waitTimeout = time.Duration(*timeoutSec) * time.Second
+	}
+	if hookWaitTimeoutOverride > 0 {
+		waitTimeout = hookWaitTimeoutOverride
 	}
 
 	if stdin == nil {
@@ -99,33 +119,59 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	if strings.TrimSpace(in.SessionID) == "" && strings.TrimSpace(in.TranscriptPath) == "" {
 		return 0
 	}
-	if !hookToolHandled(in.ToolName, in.ToolInput) {
+	toolName := strings.TrimSpace(in.ToolName)
+	if !proto.ValidPermissionToolName(toolName) || !hookToolHandled(toolName, in.ToolInput) {
+		return 0
+	}
+	compactInput := compactRaw(in.ToolInput)
+	if len(compactInput) > proto.MaxPermissionToolInputBytes {
 		return 0
 	}
 
-	d := net.Dialer{Timeout: hookDialTimeout}
+	deadline := time.Now().Add(waitTimeout)
+	dialTimeout := hookDialTimeout
+	if rem := time.Until(deadline); rem <= 0 {
+		return 0
+	} else if rem < dialTimeout {
+		dialTimeout = rem
+	}
+
+	d := net.Dialer{Timeout: dialTimeout}
 	conn, err := d.Dial("unix", sock)
 	if err != nil {
 		return 0
 	}
 	defer conn.Close()
 
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0
+	}
+	if err := hookPeerUIDCheck(unixConn, uint32(os.Geteuid())); err != nil {
+		return 0
+	}
+
 	params := proto.PermissionRegisterParams{
+		LaunchToken:           launchToken,
 		SessionID:             strings.TrimSpace(in.SessionID),
 		TranscriptPath:        strings.TrimSpace(in.TranscriptPath),
 		CWD:                   strings.TrimSpace(in.CWD),
 		PromptID:              strings.TrimSpace(in.PromptID),
 		PermissionMode:        strings.TrimSpace(in.PermissionMode),
-		ToolName:              strings.TrimSpace(in.ToolName),
-		ToolInput:             compactRaw(in.ToolInput),
+		ToolName:              toolName,
+		ToolInput:             compactInput,
 		PermissionSuggestions: compactRaw(in.PermissionSuggestions),
 	}
 	rawParams, err := json.Marshal(params)
-	if err != nil {
+	if err != nil || len(rawParams) > proto.MaxPermissionRegisterParamsBytes {
 		return 0
 	}
 
-	_ = conn.SetWriteDeadline(time.Now().Add(hookWriteTimeout))
+	writeDeadline := time.Now().Add(hookWriteTimeout)
+	if writeDeadline.After(deadline) {
+		writeDeadline = deadline
+	}
+	_ = conn.SetWriteDeadline(writeDeadline)
 	if err := proto.WriteJSON(conn, proto.Request{
 		ID:     1,
 		Method: proto.MethodPermissionRegister,
@@ -133,8 +179,8 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	}); err != nil {
 		return 0
 	}
-	_ = conn.SetWriteDeadline(time.Time{})
-	_ = conn.SetReadDeadline(time.Now().Add(waitTimeout))
+	// Enforce the single shared hold deadline across the entire no-reply wait.
+	_ = conn.SetDeadline(deadline)
 
 	for {
 		var env proto.Envelope

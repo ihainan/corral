@@ -67,6 +67,12 @@ type MethodOptions struct {
 	// the handler executes, guaranteeing that any admitted write is captured in
 	// a handoff snapshot even if it stalls before reaching handler logic.
 	Idempotent bool
+
+	// Admit, if non-nil, runs synchronously on the connection reader loop BEFORE
+	// starting a handler goroutine. When handled is true, result/rpcErr is
+	// enqueued immediately without spawning a goroutine. When handled is false,
+	// nextCtx (if non-nil) is passed to the handler goroutine.
+	Admit func(ctx context.Context, conn *Conn, params json.RawMessage) (nextCtx context.Context, result any, rpcErr *proto.RPCError, handled bool)
 }
 
 // HandlerFunc handles an RPC request. Returning nil result and nil error sends
@@ -1020,11 +1026,25 @@ func (s *Server) serveConn(ctx context.Context, c *Conn) {
 			s.dispatchRequest(ctx, c, req)
 			continue
 		}
+		reqCtx := ctx
+		s.mu.RLock()
+		reg, hasReg := s.methods[req.Method]
+		s.mu.RUnlock()
+		if hasReg && reg.opts.Admit != nil {
+			nextCtx, admitRes, admitErr, handled := reg.opts.Admit(ctx, c, req.Params)
+			if handled {
+				c.enqueueResponse(req.ID, admitRes, admitErr)
+				continue
+			}
+			if nextCtx != nil {
+				reqCtx = nextCtx
+			}
+		}
 		reqWG.Add(1)
-		go func(r proto.Request) {
+		go func(rctx context.Context, r proto.Request) {
 			defer reqWG.Done()
-			s.dispatchRequest(ctx, c, r)
-		}(req)
+			s.dispatchRequest(rctx, c, r)
+		}(reqCtx, req)
 	}
 
 	close(c.readClosedCh)

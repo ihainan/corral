@@ -131,7 +131,8 @@ func TestHookDecisionAndReleaseOverSocket(t *testing.T) {
 		})
 		in := `{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}`
 		var out bytes.Buffer
-		rc := runPermissionRequestHook([]string{"--socket", sock, "--timeout", "5"}, strings.NewReader(in), &out)
+		launchTok := "abcdefghijklmnopqrstuvwxyz012345"
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--launch", launchTok, "--timeout", "5"}, strings.NewReader(in), &out)
 		<-done
 		if rc != 0 {
 			t.Fatalf("rc = %d, want 0", rc)
@@ -140,6 +141,108 @@ func TestHookDecisionAndReleaseOverSocket(t *testing.T) {
 		want := `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"use git status instead"}}}`
 		if got != want {
 			t.Fatalf("stdout = %s\nwant   = %s", got, want)
+		}
+	})
+
+	t.Run("launch token forwarded in permission.register", func(t *testing.T) {
+		var gotTok string
+		done := serveOne(t, func(req proto.Request) (any, *proto.RPCError) {
+			var p proto.PermissionRegisterParams
+			_ = json.Unmarshal(req.Params, &p)
+			gotTok = p.LaunchToken
+			return proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTerminal,
+			}, nil
+		})
+		launchTok := "launch_Token-0123456789ABCDEF"
+		in := `{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}`
+		var out bytes.Buffer
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--launch", launchTok, "--timeout", "5"}, strings.NewReader(in), &out)
+		<-done
+		if rc != 0 || out.Len() != 0 {
+			t.Fatalf("rc=%d out=%q", rc, out.String())
+		}
+		if gotTok != launchTok {
+			t.Fatalf("forwarded launch_token = %q, want %q", gotTok, launchTok)
+		}
+	})
+
+	t.Run("peer uid mismatch exits empty without sending request", func(t *testing.T) {
+		origCheck := hookPeerUIDCheck
+		defer func() { hookPeerUIDCheck = origCheck }()
+		hookPeerUIDCheck = func(conn *net.UnixConn, expectedUID uint32) error {
+			// Verify real kernel SO_PEERCRED rejects a mismatched UID.
+			_, _, err := CheckPeerCred(conn, expectedUID+1)
+			return err
+		}
+
+		accepted := make(chan struct{})
+		receivedReq := false
+		go func() {
+			defer close(accepted)
+			_ = ln.SetDeadline(time.Now().Add(2 * time.Second))
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			var req proto.Request
+			if err := proto.ReadJSON(c, &req); err == nil {
+				receivedReq = true
+			}
+		}()
+
+		in := `{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}`
+		var out bytes.Buffer
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--timeout", "5"}, strings.NewReader(in), &out)
+		<-accepted
+		if rc != 0 || out.Len() != 0 {
+			t.Fatalf("peer uid mismatch: rc=%d out=%q, want 0 and empty", rc, out.String())
+		}
+		if receivedReq {
+			t.Fatal("hook sent permission.register despite peer UID mismatch")
+		}
+	})
+
+	t.Run("silent accepting socket hits single total no-reply deadline", func(t *testing.T) {
+		if defaultHookWaitTimeout != 10*time.Minute {
+			t.Fatalf("defaultHookWaitTimeout = %v, want 10m (same as hold deadline)", defaultHookWaitTimeout)
+		}
+		origOverride := hookWaitTimeoutOverride
+		hookWaitTimeoutOverride = 180 * time.Millisecond
+		defer func() { hookWaitTimeoutOverride = origOverride }()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			_ = ln.SetDeadline(time.Now().Add(2 * time.Second))
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			// Read the request and intentionally never reply until peer closes.
+			var req proto.Request
+			_ = proto.ReadJSON(c, &req)
+			buf := make([]byte, 1)
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = c.Read(buf)
+		}()
+
+		in := `{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}`
+		var out bytes.Buffer
+		start := time.Now()
+		rc := runPermissionRequestHook([]string{"--socket", sock}, strings.NewReader(in), &out)
+		elapsed := time.Since(start)
+		<-serverDone
+
+		if rc != 0 || out.Len() != 0 {
+			t.Fatalf("rc=%d out=%q, want 0 and empty", rc, out.String())
+		}
+		if elapsed < 120*time.Millisecond || elapsed > 1200*time.Millisecond {
+			t.Fatalf("silent socket exit elapsed = %v, want ~180ms", elapsed)
 		}
 	})
 

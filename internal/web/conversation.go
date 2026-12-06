@@ -3438,7 +3438,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		s.attachConversationPermission(sess, st, &ans)
+		s.attachConversationPermission(sess, pane, st, &ans)
 		writeJSON(w, http.StatusOK, ans)
 		return
 	}
@@ -3661,7 +3661,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
-	s.attachConversationPermission(sess, st, &ans)
+	s.attachConversationPermission(sess, pane, st, &ans)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
 
@@ -8636,7 +8636,7 @@ func (s *Server) subagentAnswer(w http.ResponseWriter, r *http.Request, sess *te
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
-	s.attachConversationPermission(sess, st, &ans)
+	s.attachConversationPermission(sess, "", st, &ans)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
 

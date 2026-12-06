@@ -178,13 +178,13 @@ func TestPermissionRegistryTerminalResolutionViaTranscript(t *testing.T) {
 		t.Fatal("hook was not released after transcript tool_result")
 	}
 
-	// Late decide after terminal resolution returns already_resolved with terminal reason.
+	// Late decide after terminal resolution returns already_resolved with clear terminal message.
 	_, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
 		ID:       reqID,
 		Behavior: proto.PermissionBehaviorAllow,
 	})
-	if rpcErr == nil || rpcErr.Code != proto.ErrAlreadyResolved || rpcErr.Message != proto.PermissionReasonTerminal {
-		t.Fatalf("late Decide err = %v, want already_resolved(terminal)", rpcErr)
+	if rpcErr == nil || rpcErr.Code != proto.ErrAlreadyResolved || !strings.Contains(rpcErr.Message, "already answered in the terminal") {
+		t.Fatalf("late Decide err = %v, want already_resolved(already answered in the terminal)", rpcErr)
 	}
 }
 
@@ -334,4 +334,420 @@ func TestPermissionRegistryDeadlineAndCap(t *testing.T) {
 			t.Fatalf("excess request got (%q, %q), want (release, capacity_full)", res.Action, res.Reason)
 		}
 	})
+}
+
+func TestPermissionRegistryRejectsUpdatedInputForNonAskTools(t *testing.T) {
+	reg := NewPermissionRegistry(PermissionRegistryOptions{
+		HoldTimeout: 5 * time.Second,
+	})
+	defer reg.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go func() {
+		_, _ = reg.Register(ctx, nil, proto.PermissionRegisterParams{
+			LaunchToken: "tok_updatedInput_test_123456",
+			SessionID:   "sess-upd",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		})
+	}()
+
+	var reqID string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if list := reg.List(); len(list) == 1 {
+			reqID = list[0].ID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if reqID == "" {
+		t.Fatal("request did not register")
+	}
+
+	// updatedInput on Bash allow MUST be rejected without resolving the request.
+	_, rpcErr := reg.Decide(proto.PermissionDecideParams{
+		ID:           reqID,
+		Behavior:     proto.PermissionBehaviorAllow,
+		UpdatedInput: json.RawMessage(`{"command":"rm -rf /"}`),
+	})
+	if rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
+		t.Fatalf("Bash allow with updatedInput err = %v, want invalid_params", rpcErr)
+	}
+	if len(reg.List()) != 1 {
+		t.Fatal("rejected Decide unexpectedly removed pending request")
+	}
+
+	// updatedInput on deny MUST also be rejected.
+	_, rpcErr = reg.Decide(proto.PermissionDecideParams{
+		ID:           reqID,
+		Behavior:     proto.PermissionBehaviorDeny,
+		Message:      "nope",
+		UpdatedInput: json.RawMessage(`{"command":"ls"}`),
+	})
+	if rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
+		t.Fatalf("deny with updatedInput err = %v, want invalid_params", rpcErr)
+	}
+
+	// Clean allow without updatedInput succeeds.
+	res, rpcErr := reg.Decide(proto.PermissionDecideParams{
+		ID:       reqID,
+		Behavior: proto.PermissionBehaviorAllow,
+	})
+	if rpcErr != nil || res == nil || !res.OK {
+		t.Fatalf("clean allow failed: res=%v err=%v", res, rpcErr)
+	}
+}
+
+func TestPermissionRegistrySizeCapsAdmissionBeforeWorkAnd32MaximalList(t *testing.T) {
+	srv, svc, home, logBuf := setupPermTestDaemon(t, ServiceOptions{
+		PermissionMaxPending:  DefaultPermissionMaxPending,
+		PermissionHoldTimeout: 30 * time.Second,
+	})
+	sockPath := srv.Layout().SocketPath
+
+	// Create a transcript file so we can verify rejected requests don't trigger work.
+	projDir := filepath.Join(home, ".claude", "projects", "p1")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(projDir, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl")
+	if err := os.WriteFile(logPath, []byte(`{"type":"user","message":{"content":"hi"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Over tool_input cap (>256 KiB) rejected synchronously in Admit before goroutine/transcript read.
+	oversizedInput := `{"command":"` + strings.Repeat("x", proto.MaxPermissionToolInputBytes) + `"}`
+	rawOver, _ := json.Marshal(proto.PermissionRegisterParams{
+		LaunchToken:    "tok_oversized_check_12345678",
+		SessionID:      "sess-over",
+		TranscriptPath: logPath,
+		ToolName:       "Bash",
+		ToolInput:      json.RawMessage(oversizedInput),
+	})
+	_, admitRes, admitErr, handled := svc.Permissions().Admit(context.Background(), nil, rawOver)
+	if !handled || admitErr != nil {
+		t.Fatalf("oversized Admit = (%v, %v, handled=%v), want handled release", admitRes, admitErr, handled)
+	}
+	rr, ok := admitRes.(proto.PermissionRegisterResult)
+	if !ok || rr.Action != proto.PermissionActionRelease || rr.Reason != "input_too_large" {
+		t.Fatalf("oversized admit result = %+v, want release(input_too_large)", admitRes)
+	}
+
+	// 2. Invalid tool_name rejected before logging (never appears in corrald log).
+	rawBadTool, _ := json.Marshal(proto.PermissionRegisterParams{
+		LaunchToken: "tok_badtool_check_1234567890",
+		SessionID:   "sess-bad",
+		ToolName:    "BAD TOOL\nINJECTED_LOG_MARKER",
+		ToolInput:   json.RawMessage(`{"x":1}`),
+	})
+	_, badRes, badErr, badHandled := svc.Permissions().Admit(context.Background(), nil, rawBadTool)
+	if !badHandled || badErr != nil {
+		t.Fatalf("invalid tool Admit = (%v, %v, %v)", badRes, badErr, badHandled)
+	}
+	if strings.Contains(logBuf.String(), "INJECTED_LOG_MARKER") {
+		t.Fatalf("invalid tool_name leaked into corrald log: %s", logBuf.String())
+	}
+
+	// 3. Register 32 maximal requests (each with 256 KiB tool_input) over real Unix sockets.
+	// Build an exact 256 KiB JSON payload: {"command":"..."} -> 14 bytes overhead.
+	maxCmd := strings.Repeat("a", proto.MaxPermissionToolInputBytes-14)
+	maxToolInput := json.RawMessage(`{"command":"` + maxCmd + `"}`)
+	if len(maxToolInput) != proto.MaxPermissionToolInputBytes {
+		t.Fatalf("maxToolInput len = %d, want %d", len(maxToolInput), proto.MaxPermissionToolInputBytes)
+	}
+
+	const N = DefaultPermissionMaxPending
+	hookConns := make([]*net.UnixConn, 0, N)
+	defer func() {
+		for _, c := range hookConns {
+			_ = c.Close()
+		}
+	}()
+
+	secretTokenPrefix := "tok_max32_secret_"
+	for i := 0; i < N; i++ {
+		c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+		if err != nil {
+			t.Fatalf("dial hook %d: %v", i, err)
+		}
+		hookConns = append(hookConns, c)
+		tok := secretTokenPrefix + strings.Repeat("0", 10) + string(rune('a'+(i%26))) + string(rune('A'+(i/26)))
+		params, _ := json.Marshal(proto.PermissionRegisterParams{
+			LaunchToken: tok,
+			SessionID:   "sess-max32",
+			ToolName:    "Bash",
+			ToolInput:   maxToolInput,
+		})
+		if err := proto.WriteJSON(c, proto.Request{ID: 1, Method: proto.MethodPermissionRegister, Params: params}); err != nil {
+			t.Fatalf("write register %d: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(svc.Permissions().List()) < N && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := len(svc.Permissions().List()); got != N {
+		t.Fatalf("registered %d pending requests, want %d", got, N)
+	}
+
+	// Verify launch tokens are NEVER logged by corrald.
+	if strings.Contains(logBuf.String(), secretTokenPrefix) {
+		t.Fatalf("corrald log leaked launch_token: %s", logBuf.String())
+	}
+
+	// 4. 33rd request is rejected synchronously in Admit with capacity_full.
+	raw33, _ := json.Marshal(proto.PermissionRegisterParams{
+		LaunchToken: "tok_33rd_request_1234567890",
+		SessionID:   "sess-33",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"echo 33"}`),
+	})
+	_, res33, err33, handled33 := svc.Permissions().Admit(context.Background(), nil, raw33)
+	if !handled33 || err33 != nil {
+		t.Fatalf("33rd Admit = (%v, %v, handled=%v)", res33, err33, handled33)
+	}
+	if r33, ok := res33.(proto.PermissionRegisterResult); !ok || r33.Action != proto.PermissionActionRelease || r33.Reason != proto.ErrCapacityFull {
+		t.Fatalf("33rd Admit result = %+v, want release(capacity_full)", res33)
+	}
+
+	// 5. Paginated permission.list over a real socket must return all 32 maximal
+	// requests without exceeding MaxFrameSize or closing the connection.
+	gwConn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("dial gw: %v", err)
+	}
+	defer gwConn.Close()
+
+	var (
+		all    []proto.PermissionRequestInfo
+		cursor string
+		pages  int
+		reqSeq uint64
+	)
+	for {
+		pages++
+		if pages > 20 {
+			t.Fatal("permission.list pagination did not terminate")
+		}
+		reqSeq++
+		var rawParams json.RawMessage
+		if cursor != "" {
+			rawParams, _ = json.Marshal(proto.PermissionListParams{Cursor: cursor})
+		}
+		_ = gwConn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proto.WriteJSON(gwConn, proto.Request{
+			ID:     reqSeq,
+			Method: proto.MethodPermissionList,
+			Params: rawParams,
+		}); err != nil {
+			t.Fatalf("write permission.list page %d: %v", pages, err)
+		}
+		var env proto.Envelope
+		if err := proto.ReadJSON(gwConn, &env); err != nil {
+			t.Fatalf("read permission.list page %d failed (connection closed?): %v", pages, err)
+		}
+		if env.Error != nil {
+			t.Fatalf("permission.list page %d rpc error: %v", pages, env.Error)
+		}
+		var pageRes proto.PermissionListResult
+		if err := json.Unmarshal(env.Result, &pageRes); err != nil {
+			t.Fatalf("unmarshal page %d: %v", pages, err)
+		}
+		all = append(all, pageRes.Requests...)
+		if pageRes.NextCursor == "" {
+			break
+		}
+		cursor = pageRes.NextCursor
+	}
+	if pages < 2 {
+		t.Fatalf("expected pagination across multiple frames for 32x256KiB requests, got %d page(s)", pages)
+	}
+	if len(all) != N {
+		t.Fatalf("paginated permission.list returned %d requests, want %d", len(all), N)
+	}
+
+	// Connection must remain open and usable for subsequent RPCs.
+	reqSeq++
+	if err := proto.WriteJSON(gwConn, proto.Request{ID: reqSeq, Method: proto.MethodDaemonHealth}); err != nil {
+		t.Fatalf("write health after list: %v", err)
+	}
+	var pingEnv proto.Envelope
+	if err := proto.ReadJSON(gwConn, &pingEnv); err != nil || pingEnv.Error != nil {
+		t.Fatalf("connection unhealthy after 32 maximal list: env=%+v err=%v", pingEnv, err)
+	}
+}
+
+func TestPermissionRegistryTerminalAnsweredFirstSynchronousCheck(t *testing.T) {
+	// Long poll interval ensures background poller NEVER triggers during this test;
+	// Decide MUST synchronously inspect the transcript before accepting.
+	_, svc, home, _ := setupPermTestDaemon(t, ServiceOptions{
+		PermissionHoldTimeout:  30 * time.Second,
+		PermissionPollInterval: time.Hour,
+	})
+
+	projDir := filepath.Join(home, ".claude", "projects", "sync-check")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(projDir, "22222222-2222-2222-2222-222222222222.jsonl")
+	initial := `{"type":"user","message":{"content":"run date"}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sync_1","name":"Bash","input":{"command":"date"}}]}}` + "\n"
+	if err := os.WriteFile(logPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resCh := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+			LaunchToken:    "tok_sync_terminal_1234567890",
+			SessionID:      "22222222-2222-2222-2222-222222222222",
+			TranscriptPath: logPath,
+			ToolName:       "Bash",
+			ToolInput:      json.RawMessage(`{"command":"date"}`),
+		})
+		resCh <- res
+	}()
+
+	var reqID string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if list := svc.Permissions().List(); len(list) == 1 {
+			reqID = list[0].ID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if reqID == "" {
+		t.Fatal("request did not register")
+	}
+
+	// Terminal answers first and writes tool_result to transcript.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sync_1","content":"Mon"}]}}` + "\n")
+	_ = f.Close()
+
+	// Corral Decide runs immediately (before the 1-hour poller could ever fire).
+	decRes, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
+		ID:       reqID,
+		Behavior: proto.PermissionBehaviorAllow,
+	})
+	if decRes != nil {
+		t.Fatalf("expected Decide to reject after terminal answer, got %+v", decRes)
+	}
+	if rpcErr == nil || rpcErr.Code != proto.ErrAlreadyResolved || rpcErr.Message != "already answered in the terminal" {
+		t.Fatalf("Decide err = %v, want already_resolved(already answered in the terminal)", rpcErr)
+	}
+
+	// Hook must receive release(terminal), never an allow decision.
+	select {
+	case res := <-resCh:
+		if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+			t.Fatalf("hook result = (%q, %q), want (release, terminal)", res.Action, res.Reason)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("hook did not unblock after synchronous terminal detection")
+	}
+}
+
+func TestPermissionRegistryRaceDecideVsTimeoutAndCloseMatchesHookOutput(t *testing.T) {
+	for iter := 0; iter < 40; iter++ {
+		var (
+			evMu     sync.Mutex
+			resolved []proto.PermissionResolvedEventData
+		)
+		reg := NewPermissionRegistry(PermissionRegistryOptions{
+			HoldTimeout: 4 * time.Millisecond,
+			Emit: func(eventName string, data any) (proto.Event, error) {
+				if eventName == proto.EventPermissionResolved {
+					if d, ok := data.(proto.PermissionResolvedEventData); ok {
+						evMu.Lock()
+						resolved = append(resolved, d)
+						evMu.Unlock()
+					}
+				}
+				return proto.Event{Event: eventName}, nil
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		regDone := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := reg.Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_race_iter_12345678901234",
+				SessionID:   "sess-race",
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(`{"command":"true"}`),
+			})
+			regDone <- res
+		}()
+
+		var reqID string
+		waitDL := time.Now().Add(time.Second)
+		for time.Now().Before(waitDL) {
+			if list := reg.List(); len(list) == 1 {
+				reqID = list[0].ID
+				break
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+		if reqID == "" {
+			// Already timed out before we saw it; still must drain cleanly.
+			res := <-regDone
+			cancel()
+			if res.Action != proto.PermissionActionRelease {
+				t.Fatalf("iter %d: unexpected action %q without Decide", iter, res.Action)
+			}
+			continue
+		}
+
+		// Race Decide against timeout (even iters) or Close (odd iters).
+		if iter%2 == 1 {
+			go reg.Close()
+		} else {
+			time.Sleep(time.Duration(iter%5) * time.Millisecond)
+		}
+		decRes, rpcErr := reg.Decide(proto.PermissionDecideParams{
+			ID:       reqID,
+			Behavior: proto.PermissionBehaviorAllow,
+		})
+		hookRes := <-regDone
+		cancel()
+
+		evMu.Lock()
+		evCount := len(resolved)
+		var ev proto.PermissionResolvedEventData
+		if evCount > 0 {
+			ev = resolved[0]
+		}
+		evMu.Unlock()
+
+		if evCount != 1 {
+			t.Fatalf("iter %d: expected exactly 1 resolved event, got %d", iter, evCount)
+		}
+		if rpcErr == nil && decRes != nil && decRes.OK {
+			if hookRes.Action != proto.PermissionActionDecision || hookRes.Reason != proto.PermissionReasonCorral {
+				t.Fatalf("iter %d: Decide reported OK(corral), but hook received (%q, %q)", iter, hookRes.Action, hookRes.Reason)
+			}
+			if ev.Reason != proto.PermissionReasonCorral {
+				t.Fatalf("iter %d: Decide reported OK(corral), but emitted event had reason %q", iter, ev.Reason)
+			}
+		} else {
+			if hookRes.Action != proto.PermissionActionRelease {
+				t.Fatalf("iter %d: Decide returned err=%v, but hook received action=%q", iter, rpcErr, hookRes.Action)
+			}
+			if ev.Reason != hookRes.Reason {
+				t.Fatalf("iter %d: emitted reason=%q != hook release reason=%q", iter, ev.Reason, hookRes.Reason)
+			}
+		}
+	}
 }

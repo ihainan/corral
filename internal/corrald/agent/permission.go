@@ -3,9 +3,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +31,8 @@ const (
 	// session transcript for terminal resolution of pending PermissionRequests.
 	DefaultPermissionPollInterval = 400 * time.Millisecond
 
-	maxResolvedHistory = 256
+	maxResolvedHistory   = 256
+	maxPermMetadataBytes = 4096
 )
 
 // PermissionRegistryOptions configures a PermissionRegistry (mainly for tests).
@@ -44,16 +48,23 @@ type PermissionRegistryOptions struct {
 }
 
 type pendingPermEntry struct {
-	info    proto.PermissionRequestInfo
-	conn    *daemon.Conn
-	resCh   chan proto.PermissionRegisterResult
-	tracker convo.ClaudePermissionTracker
+	info      proto.PermissionRequestInfo
+	conn      *daemon.Conn
+	expiresAt time.Time
+	resCh     chan proto.PermissionRegisterResult
+	tracker   convo.ClaudePermissionTracker
 }
 
 type resolvedPermRecord struct {
 	reason   string
 	behavior string
 	at       time.Time
+}
+
+type permAdmittedKey struct{}
+
+type permAdmission struct {
+	params proto.PermissionRegisterParams
 }
 
 // PermissionRegistry holds pending main-agent Claude Code PermissionRequest
@@ -72,6 +83,7 @@ type PermissionRegistry struct {
 
 	mu       sync.Mutex
 	closed   bool
+	admitted int
 	pending  map[string]*pendingPermEntry
 	resolved map[string]resolvedPermRecord
 	resOrder []string
@@ -109,6 +121,99 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 	}
 }
 
+func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (proto.PermissionRegisterParams, string) {
+	toolName := strings.TrimSpace(params.ToolName)
+	if !proto.ValidPermissionToolName(toolName) {
+		return proto.PermissionRegisterParams{}, "invalid_tool_name"
+	}
+	if toolName == "ExitPlanMode" || toolName == "EnterPlanMode" {
+		return proto.PermissionRegisterParams{}, "unsupported_tool"
+	}
+	launchToken := strings.TrimSpace(params.LaunchToken)
+	if launchToken != "" && !proto.ValidPermissionLaunchToken(launchToken) {
+		return proto.PermissionRegisterParams{}, "invalid_launch_token"
+	}
+	sessionID := strings.TrimSpace(params.SessionID)
+	transcriptPath := strings.TrimSpace(params.TranscriptPath)
+	if sessionID == "" && transcriptPath == "" {
+		return proto.PermissionRegisterParams{}, "missing_session"
+	}
+	cwd := strings.TrimSpace(params.CWD)
+	promptID := strings.TrimSpace(params.PromptID)
+	permMode := strings.TrimSpace(params.PermissionMode)
+	if len(sessionID) > maxPermMetadataBytes ||
+		len(transcriptPath) > maxPermMetadataBytes ||
+		len(cwd) > maxPermMetadataBytes ||
+		len(promptID) > maxPermMetadataBytes ||
+		len(permMode) > maxPermMetadataBytes {
+		return proto.PermissionRegisterParams{}, "input_too_large"
+	}
+	toolInput := bytes.TrimSpace(params.ToolInput)
+	if len(toolInput) > proto.MaxPermissionToolInputBytes {
+		return proto.PermissionRegisterParams{}, "input_too_large"
+	}
+	if len(toolInput) > 0 && !json.Valid(toolInput) {
+		return proto.PermissionRegisterParams{}, "invalid_tool_input"
+	}
+	return proto.PermissionRegisterParams{
+		LaunchToken:           launchToken,
+		SessionID:             sessionID,
+		TranscriptPath:        transcriptPath,
+		CWD:                   cwd,
+		PromptID:              promptID,
+		PermissionMode:        permMode,
+		ToolName:              toolName,
+		ToolInput:             toolInput,
+		PermissionSuggestions: params.PermissionSuggestions,
+	}, ""
+}
+
+// Admit runs synchronously on the daemon connection reader loop BEFORE starting
+// a handler goroutine or reading the session transcript. It validates size
+// limits, tool_name hygiene, and the 32-pending cap, returning an immediate
+// empty-exit release when over cap or invalid.
+func (r *PermissionRegistry) Admit(ctx context.Context, conn *daemon.Conn, raw json.RawMessage) (context.Context, any, *proto.RPCError, bool) {
+	if conn != nil {
+		conn.MarkHook()
+	}
+	if len(raw) == 0 {
+		return nil, nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}, true
+	}
+	if len(raw) > proto.MaxPermissionRegisterParamsBytes {
+		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: "input_too_large"}, nil, true
+	}
+	var p proto.PermissionRegisterParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}, true
+	}
+	clean, rejectReason := validatePermissionRegisterParams(p)
+	if rejectReason != "" {
+		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: rejectReason}, nil, true
+	}
+	if reason := r.reserveSlot(clean.ToolName); reason != "" {
+		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: reason}, nil, true
+	}
+	return context.WithValue(ctx, permAdmittedKey{}, &permAdmission{params: clean}), nil, nil, false
+}
+
+func (r *PermissionRegistry) reserveSlot(validatedToolName string) string {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return proto.PermissionReasonShutdown
+	}
+	if len(r.pending)+r.admitted >= r.maxPending {
+		r.mu.Unlock()
+		if r.log != nil {
+			r.log.Warn("permission request rejected: pending cap reached", "tool", validatedToolName, "cap", r.maxPending)
+		}
+		return proto.ErrCapacityFull
+	}
+	r.admitted++
+	r.mu.Unlock()
+	return ""
+}
+
 // Register records a new pending PermissionRequest from a local hook process
 // and blocks until a gateway decides it, the matching tool call resolves in the
 // terminal, the hook connection closes, the hold deadline passes, or the daemon
@@ -117,66 +222,88 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	if conn != nil {
 		conn.MarkHook()
 	}
-	toolName := strings.TrimSpace(params.ToolName)
-	if toolName == "" || toolName == "ExitPlanMode" || toolName == "EnterPlanMode" {
-		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: "unsupported_tool"}, nil
-	}
-	if strings.TrimSpace(params.SessionID) == "" && strings.TrimSpace(params.TranscriptPath) == "" {
-		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: "missing_session"}, nil
+
+	var clean proto.PermissionRegisterParams
+	if adm, ok := ctx.Value(permAdmittedKey{}).(*permAdmission); ok && adm != nil {
+		clean = adm.params
+	} else {
+		var rejectReason string
+		clean, rejectReason = validatePermissionRegisterParams(params)
+		if rejectReason != "" {
+			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: rejectReason}, nil
+		}
+		if reason := r.reserveSlot(clean.ToolName); reason != "" {
+			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: reason}, nil
+		}
 	}
 
-	// Capture the transcript baseline before admitting and publishing so earlier
+	transferred := false
+	defer func() {
+		if !transferred {
+			r.mu.Lock()
+			if r.admitted > 0 {
+				r.admitted--
+			}
+			r.mu.Unlock()
+		}
+	}()
+
+	// Capture the transcript baseline after passing admission limits so earlier
 	// answered calls with the same tool_name/tool_input in the same turn never
 	// falsely resolve this hook.
 	tracker := convo.ClaudePermissionTracker{
-		ToolName:  toolName,
-		ToolInput: params.ToolInput,
+		ToolName:  clean.ToolName,
+		ToolInput: clean.ToolInput,
 	}
-	if tail, ok := r.readTranscriptTail(params.TranscriptPath); ok {
+	if tail, ok := r.readTranscriptTail(clean.TranscriptPath); ok {
 		tracker.Init(tail)
 	} else {
 		tracker.Init(nil)
 	}
 
 	now := r.nowFn()
+	expiresAt := now.Add(r.holdTimeout)
 	id := daemon.RandomHex(16)
 	info := proto.PermissionRequestInfo{
 		ID:             id,
-		SessionID:      strings.TrimSpace(params.SessionID),
-		TranscriptPath: strings.TrimSpace(params.TranscriptPath),
-		CWD:            strings.TrimSpace(params.CWD),
-		PromptID:       strings.TrimSpace(params.PromptID),
-		PermissionMode: strings.TrimSpace(params.PermissionMode),
-		ToolName:       toolName,
-		ToolInput:      params.ToolInput,
+		LaunchToken:    clean.LaunchToken,
+		SessionID:      clean.SessionID,
+		TranscriptPath: clean.TranscriptPath,
+		CWD:            clean.CWD,
+		PromptID:       clean.PromptID,
+		PermissionMode: clean.PermissionMode,
+		ToolName:       clean.ToolName,
+		ToolInput:      clean.ToolInput,
 		CreatedAtMs:    now.UnixMilli(),
-		ExpiresAtMs:    now.Add(r.holdTimeout).UnixMilli(),
+		ExpiresAtMs:    expiresAt.UnixMilli(),
 	}
 	entry := &pendingPermEntry{
-		info:    info,
-		conn:    conn,
-		resCh:   make(chan proto.PermissionRegisterResult, 1),
-		tracker: tracker,
+		info:      info,
+		conn:      conn,
+		expiresAt: expiresAt,
+		resCh:     make(chan proto.PermissionRegisterResult, 1),
+		tracker:   tracker,
 	}
 
 	r.mu.Lock()
+	if r.admitted > 0 {
+		r.admitted--
+	}
+	transferred = true
 	if r.closed {
 		r.mu.Unlock()
 		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonShutdown}, nil
 	}
-	if len(r.pending) >= r.maxPending {
+	if connIsDead(conn) {
 		r.mu.Unlock()
-		if r.log != nil {
-			r.log.Warn("permission request rejected: pending cap reached", "tool", toolName, "cap", r.maxPending)
-		}
-		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.ErrCapacityFull}, nil
+		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
 	}
 	r.pending[id] = entry
 	r.mu.Unlock()
 
 	if r.log != nil {
-		// Never log tool_input content; log only the tool name and request id.
-		r.log.Info("permission request registered", "id", id, "tool", toolName)
+		// Never log tool_input or launch_token; log only request id and validated tool name.
+		r.log.Info("permission request registered", "id", id, "tool", clean.ToolName)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionRequest, info)
@@ -204,32 +331,51 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		case res := <-entry.resCh:
 			return res, nil
 		case <-connDone:
-			r.release(id, proto.PermissionReasonClosed)
-			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
+			return r.releaseAndRecv(id, entry, proto.PermissionReasonClosed), nil
 		case <-connReadClosed:
-			r.release(id, proto.PermissionReasonClosed)
-			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
+			return r.releaseAndRecv(id, entry, proto.PermissionReasonClosed), nil
 		case <-ctx.Done():
-			r.release(id, proto.PermissionReasonShutdown)
-			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonShutdown}, nil
+			return r.releaseAndRecv(id, entry, proto.PermissionReasonShutdown), nil
 		case <-timer.C:
-			r.release(id, proto.PermissionReasonTimeout)
-			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonTimeout}, nil
+			return r.releaseAndRecv(id, entry, proto.PermissionReasonTimeout), nil
 		case <-pollC:
-			if tail, ok := r.readTranscriptTail(info.TranscriptPath); ok && entry.tracker.CheckResolved(tail) {
-				if r.release(id, proto.PermissionReasonTerminal) {
-					return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonTerminal}, nil
-				}
-				// Already resolved concurrently (e.g. by Decide); return its result.
-				select {
-				case res := <-entry.resCh:
-					return res, nil
-				default:
-					return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonTerminal}, nil
+			if tail, ok := r.readTranscriptTail(info.TranscriptPath); ok {
+				if r.checkTrackerResolved(id, entry, tail) {
+					return r.releaseAndRecv(id, entry, proto.PermissionReasonTerminal), nil
 				}
 			}
 		}
 	}
+}
+
+func connIsDead(c *daemon.Conn) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.Done():
+		return true
+	case <-c.ReadClosed():
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *PermissionRegistry) checkTrackerResolved(id string, entry *pendingPermEntry, tail []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.pending[id]; !ok || cur != entry {
+		return false
+	}
+	return entry.tracker.CheckResolved(tail)
+}
+
+func (r *PermissionRegistry) releaseAndRecv(id string, entry *pendingPermEntry, reason string) proto.PermissionRegisterResult {
+	r.release(id, reason)
+	// entry.resCh is guaranteed to receive exactly one winning outcome
+	// (either our release or whichever concurrent Decide/Close won r.mu first).
+	return <-entry.resCh
 }
 
 // List returns all currently pending permission requests ordered oldest-first.
@@ -249,8 +395,87 @@ func (r *PermissionRegistry) List() []proto.PermissionRequestInfo {
 	return out
 }
 
+func formatPermCursor(info proto.PermissionRequestInfo) string {
+	return strconv.FormatInt(info.CreatedAtMs, 10) + ":" + info.ID
+}
+
+func parsePermCursor(cursor string) (int64, string, bool) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor == "" {
+		return 0, "", false
+	}
+	msStr, id, ok := strings.Cut(cursor, ":")
+	if !ok || id == "" {
+		return 0, "", false
+	}
+	ms, err := strconv.ParseInt(msStr, 10, 64)
+	if err != nil {
+		return 0, "", false
+	}
+	return ms, id, true
+}
+
+// ListPage returns a page of pending permission requests ordered oldest-first
+// whose serialized JSON fits comfortably within maxBytes (capped at
+// proto.MaxPermissionListFrameBytes < proto.MaxFrameSize).
+func (r *PermissionRegistry) ListPage(cursor string, maxBytes int) proto.PermissionListResult {
+	budget := maxBytes
+	if budget <= 0 || budget > proto.MaxPermissionListFrameBytes {
+		budget = proto.MaxPermissionListFrameBytes
+	}
+	all := r.List()
+	curMs, curID, hasCursor := parsePermCursor(cursor)
+	start := 0
+	if hasCursor {
+		for start < len(all) {
+			item := all[start]
+			if item.CreatedAtMs > curMs || (item.CreatedAtMs == curMs && item.ID > curID) {
+				break
+			}
+			start++
+		}
+	}
+	if start >= len(all) {
+		return proto.PermissionListResult{Requests: []proto.PermissionRequestInfo{}}
+	}
+
+	// Reserve headroom for the outer PermissionListResult and Response envelope.
+	const envelopeOverhead = 256
+	used := envelopeOverhead
+	page := make([]proto.PermissionRequestInfo, 0, len(all)-start)
+	nextCursor := ""
+	for i := start; i < len(all); i++ {
+		item := all[i]
+		b, err := json.Marshal(item)
+		if err != nil {
+			continue
+		}
+		need := len(b) + 1 // comma separator
+		if len(page) > 0 && used+need > budget {
+			nextCursor = formatPermCursor(page[len(page)-1])
+			break
+		}
+		page = append(page, item)
+		used += need
+	}
+	return proto.PermissionListResult{
+		Requests:   page,
+		NextCursor: nextCursor,
+	}
+}
+
+func alreadyResolvedRPCError(reason string) *proto.RPCError {
+	if reason == proto.PermissionReasonTerminal {
+		return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: "already answered in the terminal"}
+	}
+	return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: reason}
+}
+
 // Decide resolves a pending permission request with the given decision. First
 // decision wins; subsequent decisions for the same id return already_resolved.
+// Before accepting a Corral decision, Decide synchronously re-checks the
+// session transcript so a request already answered in the terminal returns an
+// explicit "already answered in the terminal" error.
 func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto.PermissionDecideResult, *proto.RPCError) {
 	id := strings.TrimSpace(params.ID)
 	if id == "" {
@@ -264,7 +489,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		rec, wasResolved := r.resolved[id]
 		r.mu.Unlock()
 		if wasResolved {
-			return nil, &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: rec.reason}
+			return nil, alreadyResolvedRPCError(rec.reason)
 		}
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 	}
@@ -275,27 +500,89 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 	}
 
-	delete(r.pending, id)
-	r.recordResolvedLocked(id, proto.PermissionReasonCorral, params.Behavior)
-	entry.resCh <- proto.PermissionRegisterResult{
+	if connIsDead(entry.conn) {
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: proto.PermissionReasonClosed,
+		}, proto.PermissionReasonClosed, "")
+		r.mu.Unlock()
+		r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
+		return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
+	}
+	if !r.nowFn().Before(entry.expiresAt) {
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: proto.PermissionReasonTimeout,
+		}, proto.PermissionReasonTimeout, "")
+		r.mu.Unlock()
+		r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+		return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+	}
+
+	transcriptPath := entry.info.TranscriptPath
+	if transcriptPath != "" {
+		r.mu.Unlock()
+		tail, tailOK := r.readTranscriptTail(transcriptPath)
+		r.mu.Lock()
+
+		cur, stillPending := r.pending[id]
+		if !stillPending || cur != entry {
+			rec, wasResolved := r.resolved[id]
+			r.mu.Unlock()
+			if wasResolved {
+				return nil, alreadyResolvedRPCError(rec.reason)
+			}
+			return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
+		}
+		if connIsDead(entry.conn) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonClosed,
+			}, proto.PermissionReasonClosed, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
+		}
+		if !r.nowFn().Before(entry.expiresAt) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+		}
+		if tailOK && entry.tracker.CheckResolved(tail) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTerminal,
+			}, proto.PermissionReasonTerminal, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonTerminal, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTerminal)
+		}
+	}
+
+	behavior := strings.TrimSpace(params.Behavior)
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 		Action: proto.PermissionActionDecision,
 		Output: out,
 		Reason: proto.PermissionReasonCorral,
-	}
-	info := entry.info
+	}, proto.PermissionReasonCorral, behavior)
 	r.mu.Unlock()
 
 	if r.log != nil {
-		r.log.Info("permission request decided", "id", id, "tool", info.ToolName, "behavior", params.Behavior)
+		r.log.Info("permission request decided", "id", id, "tool", info.ToolName, "behavior", behavior)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
 			ID:             id,
+			LaunchToken:    info.LaunchToken,
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
 			ToolName:       info.ToolName,
 			Reason:         proto.PermissionReasonCorral,
-			Behavior:       params.Behavior,
+			Behavior:       behavior,
 		})
 	}
 	return &proto.PermissionDecideResult{
@@ -314,31 +601,42 @@ func (r *PermissionRegistry) Close() {
 		return
 	}
 	r.closed = true
-	entries := make([]*pendingPermEntry, 0, len(r.pending))
+	infos := make([]proto.PermissionRequestInfo, 0, len(r.pending))
 	for id, e := range r.pending {
-		delete(r.pending, id)
-		r.recordResolvedLocked(id, proto.PermissionReasonShutdown, "")
-		entries = append(entries, e)
+		info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: proto.PermissionReasonShutdown,
+		}, proto.PermissionReasonShutdown, "")
+		infos = append(infos, info)
 	}
 	r.mu.Unlock()
 
-	for _, e := range entries {
-		e.resCh <- proto.PermissionRegisterResult{
-			Action: proto.PermissionActionRelease,
-			Reason: proto.PermissionReasonShutdown,
-		}
-		if r.log != nil {
-			r.log.Info("permission request released", "id", e.info.ID, "tool", e.info.ToolName, "reason", proto.PermissionReasonShutdown)
-		}
-		if r.emit != nil {
-			_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
-				ID:             e.info.ID,
-				SessionID:      e.info.SessionID,
-				TranscriptPath: e.info.TranscriptPath,
-				ToolName:       e.info.ToolName,
-				Reason:         proto.PermissionReasonShutdown,
-			})
-		}
+	for _, info := range infos {
+		r.logAndEmitResolved(info, proto.PermissionReasonShutdown, "")
+	}
+}
+
+func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, res proto.PermissionRegisterResult, reason, behavior string) proto.PermissionRequestInfo {
+	delete(r.pending, id)
+	r.recordResolvedLocked(id, reason, behavior)
+	entry.resCh <- res
+	return entry.info
+}
+
+func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo, reason, behavior string) {
+	if r.log != nil {
+		r.log.Info("permission request released", "id", info.ID, "tool", info.ToolName, "reason", reason)
+	}
+	if r.emit != nil {
+		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
+			ID:             info.ID,
+			LaunchToken:    info.LaunchToken,
+			SessionID:      info.SessionID,
+			TranscriptPath: info.TranscriptPath,
+			ToolName:       info.ToolName,
+			Reason:         reason,
+			Behavior:       behavior,
+		})
 	}
 }
 
@@ -349,27 +647,13 @@ func (r *PermissionRegistry) release(id, reason string) bool {
 		r.mu.Unlock()
 		return false
 	}
-	delete(r.pending, id)
-	r.recordResolvedLocked(id, reason, "")
-	entry.resCh <- proto.PermissionRegisterResult{
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 		Action: proto.PermissionActionRelease,
 		Reason: reason,
-	}
-	info := entry.info
+	}, reason, "")
 	r.mu.Unlock()
 
-	if r.log != nil {
-		r.log.Info("permission request released", "id", id, "tool", info.ToolName, "reason", reason)
-	}
-	if r.emit != nil {
-		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
-			ID:             id,
-			SessionID:      info.SessionID,
-			TranscriptPath: info.TranscriptPath,
-			ToolName:       info.ToolName,
-			Reason:         reason,
-		})
-	}
+	r.logAndEmitResolved(info, reason, "")
 	return true
 }
 

@@ -89,9 +89,10 @@ type ManagerConfig struct {
 	OnCoverageChanged  func(hostIDs []int64)
 	OnAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
 	OnHostDisconnected   func(refs []HostUserRef)
-	OnPermissionRequest  func(refs []HostUserRef, req proto.PermissionRequestInfo)
-	OnPermissionResolved func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
-	OnPermissionSync     func(refs []HostUserRef, reqs []proto.PermissionRequestInfo)
+	OnPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
+	OnPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
+	OnPermissionSyncBegin func() uint64
+	OnPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
 	HasNotifyDemand      func(userID, hostID int64) bool
 	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
@@ -430,9 +431,10 @@ type Manager struct {
 	onCoverageChanged    func(hostIDs []int64)
 	onAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
 	onHostDisconnected   func(refs []HostUserRef)
-	onPermissionRequest  func(refs []HostUserRef, req proto.PermissionRequestInfo)
-	onPermissionResolved func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
-	onPermissionSync     func(refs []HostUserRef, reqs []proto.PermissionRequestInfo)
+	onPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
+	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
+	onPermissionSyncBegin func() uint64
+	onPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
 	hasNotifyDemand      func(userID, hostID int64) bool
 
 	mu             sync.Mutex
@@ -533,6 +535,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		onHostDisconnected:     cfg.OnHostDisconnected,
 		onPermissionRequest:    cfg.OnPermissionRequest,
 		onPermissionResolved:   cfg.OnPermissionResolved,
+		onPermissionSyncBegin:  cfg.OnPermissionSyncBegin,
 		onPermissionSync:       cfg.OnPermissionSync,
 		hasNotifyDemand:        cfg.HasNotifyDemand,
 		conns:                  make(map[connKey]*sharedConn),

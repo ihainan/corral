@@ -147,7 +147,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodAgentWatch, daemon.MethodOptions{}, svc.handleWatch)
 	srv.Register(proto.MethodAgentUnwatch, daemon.MethodOptions{}, svc.handleUnwatch)
 	srv.Register(proto.MethodPaneSend, daemon.MethodOptions{Mutating: true, Idempotent: true}, svc.handlePaneSend)
-	srv.Register(proto.MethodPermissionRegister, daemon.MethodOptions{}, svc.handlePermissionRegister)
+	srv.Register(proto.MethodPermissionRegister, daemon.MethodOptions{Admit: perms.Admit}, svc.handlePermissionRegister)
 	srv.Register(proto.MethodPermissionList, daemon.MethodOptions{}, svc.handlePermissionList)
 	srv.Register(proto.MethodPermissionDecide, daemon.MethodOptions{}, svc.handlePermissionDecide)
 
@@ -194,6 +194,9 @@ func (s *Service) Sender() *PaneSender { return s.sender }
 func (s *Service) Permissions() *PermissionRegistry { return s.perms }
 
 func (s *Service) handlePermissionRegister(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if adm, ok := ctx.Value(permAdmittedKey{}).(*permAdmission); ok && adm != nil {
+		return s.perms.Register(ctx, c, adm.params)
+	}
 	var p proto.PermissionRegisterParams
 	if len(raw) == 0 {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}
@@ -204,8 +207,14 @@ func (s *Service) handlePermissionRegister(ctx context.Context, c *daemon.Conn, 
 	return s.perms.Register(ctx, c, p)
 }
 
-func (s *Service) handlePermissionList(_ context.Context, _ *daemon.Conn, _ json.RawMessage) (any, *proto.RPCError) {
-	return proto.PermissionListResult{Requests: s.perms.List()}, nil
+func (s *Service) handlePermissionList(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	var p proto.PermissionListParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	return s.perms.ListPage(p.Cursor, p.MaxBytes), nil
 }
 
 func (s *Service) handlePermissionDecide(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {

@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/askhook"
+	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
@@ -247,6 +248,7 @@ type agentStart struct {
 	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 	permHookBin    string // absolute host corrald binary path when host advertises permission_hook
 	permHookSocket string // host corrald unix socket path when host advertises permission_hook
+	permHookLaunch string // random URL-safe launch token routing hook requests back to this owner/session/pane
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart) {
@@ -357,15 +359,28 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			home = claudeCfgDir
 		}
 		tmuxSock := tmuxSocketOf(sess)
+		if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
+			if tok, terr := newPermLaunchToken(); terr == nil {
+				how.permHookLaunch = tok
+				s.permHooks.registerLaunch(tok, permLaunchTarget{
+					OwnerID:     sess.OwnerID,
+					HostID:      sess.HostID,
+					TmuxSession: name,
+					TmuxSocket:  tmuxSock,
+				})
+			}
+		}
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
+			s.permHooks.removeLaunch(how.permHookLaunch)
 			writeSSHChannelsBusy(w)
 			return
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
+			s.permHooks.removeLaunch(how.permHookLaunch)
 			trimmed := strings.TrimSpace(string(out))
 			why := strings.TrimSpace(strings.TrimPrefix(trimmed, "exited"))
 			if why == "" && err != nil {
@@ -393,8 +408,16 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			return
 		}
 		out2 := map[string]any{"tmux": name, "tmux_socket": tmuxSock}
-		if sid := tmuxMadeSessionID(string(out)); sid != "" {
-			out2["tmux_session_id"] = sid
+		tmuxSID := tmuxMadeSessionID(string(out))
+		if tmuxSID != "" {
+			out2["tmux_session_id"] = tmuxSID
+		}
+		if how.permHookLaunch != "" {
+			var tmuxPaneID string
+			if tp, ok := tmuxMadePane(sess, string(out)); ok {
+				tmuxPaneID = tp.pane
+			}
+			s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, tmuxPaneID)
 		}
 		if kind == "codex" && how.fork {
 			tp, ok := tmuxMadePane(sess, string(out))
@@ -476,10 +499,22 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	if how.placement == "split" && rawLabel == "" {
 		startName = agentName(kind, kind)
 	}
+	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
+		if tok, terr := newPermLaunchToken(); terr == nil {
+			how.permHookLaunch = tok
+			s.permHooks.registerLaunch(tok, permLaunchTarget{
+				OwnerID:   sess.OwnerID,
+				HostID:    sess.HostID,
+				SessionID: sess.ID,
+				Pane:      pane,
+			})
+		}
+	}
 	failed, busy, why := s.startAgent(ctx, sess, socket, pane, startName, kind, how)
 	switch {
 	case busy:
 		keep = false
+		s.permHooks.removeLaunch(how.permHookLaunch)
 		if how.placement == "split" {
 			_ = s.closePane(sess, socket, pane)
 		} else if how.herdrWorktree {
@@ -493,6 +528,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	case failed:
 		keep = false
+		s.permHooks.removeLaunch(how.permHookLaunch)
 		var closed bool
 		if how.placement == "split" {
 			closed = s.closePane(sess, socket, pane) == nil
@@ -572,13 +608,14 @@ const permissionHookTimeoutSec = 660
 
 // permissionHookCommand builds the shell-quoted corrald hook invocation passed
 // as the inline PermissionRequest hook command when starting Claude Code.
-func permissionHookCommand(binPath, socketPath string) string {
+func permissionHookCommand(binPath, socketPath, launchToken string) string {
 	binPath = strings.TrimSpace(binPath)
 	socketPath = strings.TrimSpace(socketPath)
-	if binPath == "" || socketPath == "" {
+	launchToken = strings.TrimSpace(launchToken)
+	if binPath == "" || socketPath == "" || !proto.ValidPermissionLaunchToken(launchToken) {
 		return ""
 	}
-	return sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath)
+	return sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath) + " --launch " + sshx.QuoteShell(launchToken)
 }
 
 // agentArgs: what an agent of kind is started with, after its program's
@@ -591,7 +628,7 @@ func agentArgs(kind string, how agentStart) []string {
 	var args []string
 	if kind == "claude" {
 		includeAsk := askhook.NeedsHook(how.claudeVersion)
-		permCmd := permissionHookCommand(how.permHookBin, how.permHookSocket)
+		permCmd := permissionHookCommand(how.permHookBin, how.permHookSocket, how.permHookLaunch)
 		if settings := askhook.InlineSettings(includeAsk, permCmd, permissionHookTimeoutSec); settings != "" {
 			args = append(args, "--settings", settings)
 		}

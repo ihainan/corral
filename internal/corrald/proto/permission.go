@@ -1,10 +1,72 @@
 package proto
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 )
+
+// Permission hook limits shared across corrald, hook client, and gateway.
+const (
+	// MaxPermissionToolInputBytes caps a single PermissionRequest's tool_input
+	// JSON payload (256 KiB). Requests over this cap fall back immediately to
+	// Claude Code's terminal dialog without spawning a handler or reading logs.
+	MaxPermissionToolInputBytes = 256 << 10
+
+	// MaxPermissionRegisterParamsBytes caps the entire permission.register JSON
+	// params payload (256 KiB tool_input + 32 KiB metadata headroom).
+	MaxPermissionRegisterParamsBytes = MaxPermissionToolInputBytes + (32 << 10)
+
+	// MaxPermissionToolNameBytes caps validated tool names logged by corrald.
+	MaxPermissionToolNameBytes = 128
+
+	// MaxPermissionLaunchTokenBytes caps URL-safe launch tokens.
+	MaxPermissionLaunchTokenBytes = 128
+
+	// MaxPermissionListFrameBytes caps the serialized payload of a single
+	// permission.list page well below MaxFrameSize (4 MiB).
+	MaxPermissionListFrameBytes = 3 << 20
+)
+
+// ValidPermissionToolName reports whether name is a safe, bounded tool name
+// suitable for logging and auditing (ASCII [A-Za-z0-9_][A-Za-z0-9_.:/-]*,
+// length 1..128).
+func ValidPermissionToolName(name string) bool {
+	if len(name) == 0 || len(name) > MaxPermissionToolNameBytes {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum && c != '_' {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '_' && c != '-' && c != '.' && c != ':' && c != '/' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidPermissionLaunchToken reports whether tok is a syntactically valid
+// URL-safe launch token (ASCII [A-Za-z0-9_-], length 16..128).
+func ValidPermissionLaunchToken(tok string) bool {
+	if len(tok) < 16 || len(tok) > MaxPermissionLaunchTokenBytes {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 // Permission hook actions returned by permission.register.
 const (
@@ -32,6 +94,7 @@ const (
 // the local Unix socket to register a pending main-agent Claude Code
 // PermissionRequest and wait for a decision or release.
 type PermissionRegisterParams struct {
+	LaunchToken           string          `json:"launch_token,omitempty"`
 	SessionID             string          `json:"session_id"`
 	TranscriptPath        string          `json:"transcript_path,omitempty"`
 	CWD                   string          `json:"cwd,omitempty"`
@@ -55,6 +118,7 @@ type PermissionRegisterResult struct {
 // permission.request events).
 type PermissionRequestInfo struct {
 	ID             string          `json:"id"`
+	LaunchToken    string          `json:"launch_token,omitempty"`
 	SessionID      string          `json:"session_id"`
 	TranscriptPath string          `json:"transcript_path,omitempty"`
 	CWD            string          `json:"cwd,omitempty"`
@@ -66,9 +130,18 @@ type PermissionRequestInfo struct {
 	ExpiresAtMs    int64           `json:"expires_at_ms"`
 }
 
+// PermissionListParams optionally paginates permission.list so no single wire
+// frame ever exceeds MaxFrameSize even when all pending requests carry maximal
+// tool_input payloads.
+type PermissionListParams struct {
+	Cursor   string `json:"cursor,omitempty"`
+	MaxBytes int    `json:"max_bytes,omitempty"`
+}
+
 // PermissionListResult is returned by permission.list.
 type PermissionListResult struct {
-	Requests []PermissionRequestInfo `json:"requests"`
+	Requests   []PermissionRequestInfo `json:"requests"`
+	NextCursor string                  `json:"next_cursor,omitempty"`
 }
 
 // PermissionDecideParams are sent by the gateway to answer a pending
@@ -90,6 +163,7 @@ type PermissionDecideResult struct {
 // PermissionResolvedEventData is pushed in permission.resolved events.
 type PermissionResolvedEventData struct {
 	ID             string `json:"id"`
+	LaunchToken    string `json:"launch_token,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	TranscriptPath string `json:"transcript_path,omitempty"`
 	ToolName       string `json:"tool_name,omitempty"`
@@ -113,23 +187,22 @@ type permissionHookResponse struct {
 }
 
 // BuildPermissionHookOutput encodes the verified Claude Code PermissionRequest
-// hook stdout JSON for allow/deny decisions (with optional updatedInput for
-// AskUserQuestion or message for deny).
+// hook stdout JSON for allow/deny decisions. updatedInput is accepted ONLY for
+// AskUserQuestion allow decisions (carrying the user's answers) and rejected
+// for every other tool and for deny decisions.
 func BuildPermissionHookOutput(toolName, behavior, message string, updatedInput json.RawMessage) (json.RawMessage, error) {
 	behavior = strings.TrimSpace(behavior)
+	trimmedInput := bytes.TrimSpace(updatedInput)
 	switch behavior {
 	case PermissionBehaviorAllow:
 		d := hookDecisionPayload{Behavior: PermissionBehaviorAllow}
 		if toolName == "AskUserQuestion" {
-			if len(updatedInput) == 0 || !json.Valid(updatedInput) {
-				return nil, fmt.Errorf("AskUserQuestion allow requires valid updatedInput")
+			if len(trimmedInput) == 0 || trimmedInput[0] != '{' || !json.Valid(trimmedInput) {
+				return nil, fmt.Errorf("AskUserQuestion allow requires valid updatedInput object")
 			}
-			d.UpdatedInput = updatedInput
-		} else if len(updatedInput) > 0 {
-			if !json.Valid(updatedInput) {
-				return nil, fmt.Errorf("invalid updatedInput JSON")
-			}
-			d.UpdatedInput = updatedInput
+			d.UpdatedInput = trimmedInput
+		} else if len(trimmedInput) > 0 {
+			return nil, fmt.Errorf("updatedInput is only allowed for AskUserQuestion")
 		}
 		b, err := json.Marshal(permissionHookResponse{
 			HookSpecificOutput: hookSpecificOutputPayload{
@@ -142,6 +215,9 @@ func BuildPermissionHookOutput(toolName, behavior, message string, updatedInput 
 		}
 		return json.RawMessage(b), nil
 	case PermissionBehaviorDeny:
+		if len(trimmedInput) > 0 {
+			return nil, fmt.Errorf("updatedInput is not allowed for deny")
+		}
 		d := hookDecisionPayload{
 			Behavior: PermissionBehaviorDeny,
 			Message:  strings.TrimSpace(message),

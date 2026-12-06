@@ -1860,17 +1860,11 @@ func convoReadTrigger(raw string) string {
 }
 
 // WakeConvoForPermission immediately pushes a "convo" hint to active browser
-// subscribers whose bound conversation on (ownerID, hostID) matches the
-// PermissionRequest's transcript_path or session_id (or has no log bound yet).
-func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, transcriptPath string) {
-	if h == nil || ownerID <= 0 || hostID <= 0 {
+// subscribers for the exact (ownerID, hostID, sessionID, pane) conversation
+// identified by a PermissionRequest's launch token.
+func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, pane string) {
+	if h == nil || ownerID <= 0 || hostID <= 0 || sessionID == "" {
 		return
-	}
-	wantPath := cleanPosixPath(transcriptPath)
-	wantSID := strings.TrimSpace(sessionID)
-	wantSuffix := ""
-	if wantSID != "" {
-		wantSuffix = "/" + wantSID + ".jsonl"
 	}
 
 	h.mu.Lock()
@@ -1878,28 +1872,35 @@ func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, tran
 		h.mu.Unlock()
 		return
 	}
+	seen := make(map[coalesceKey]struct{})
 	var keys []coalesceKey
 	for _, b := range h.bindings {
-		if b.ownerID != ownerID || b.hostID != hostID {
+		if b.ownerID != ownerID || b.hostID != hostID || b.sessionID != sessionID {
 			continue
 		}
-		bLog := cleanPosixPath(b.log)
-		matched := bLog == ""
-		if !matched && wantPath != "" && bLog == wantPath {
-			matched = true
+		if pane != "" && b.pane != pane && b.bindPane != pane {
+			continue
 		}
-		if !matched && wantSuffix != "" && strings.HasSuffix(bLog, wantSuffix) {
-			matched = true
+		k := coalesceKey{
+			kind:      "convo",
+			userID:    b.ownerID,
+			hostID:    b.hostID,
+			sessionID: b.sessionID,
+			pane:      b.bindPane,
 		}
-		if matched {
-			keys = append(keys, coalesceKey{
-				kind:      "convo",
-				userID:    b.ownerID,
-				hostID:    b.hostID,
-				sessionID: b.sessionID,
-				pane:      b.bindPane,
-			})
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
 		}
+	}
+	if len(keys) == 0 {
+		keys = append(keys, coalesceKey{
+			kind:      "convo",
+			userID:    ownerID,
+			hostID:    hostID,
+			sessionID: sessionID,
+			pane:      pane,
+		})
 	}
 	h.mu.Unlock()
 
