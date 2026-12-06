@@ -49,7 +49,9 @@ export async function saveFile(name: string, blob: Blob): Promise<Saved> {
       return { how: e instanceof DOMException && e.name === 'AbortError' ? 'cancelled' : 'failed' }
     }
   }
-  const url = URL.createObjectURL(blob)
+  // Force application/octet-stream on the fallback object URL so it can never
+  // render as an active document (SVG/HTML) under the gateway origin.
+  const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }))
   const a = document.createElement('a')
   a.href = url
   a.download = name

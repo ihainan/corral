@@ -436,6 +436,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/files/view", SignedIn, s.apiFilesView)
 	s.handle("GET /api/sessions/{id}/files/text", SignedIn, s.apiFilesText)
 	s.handleWrapped("GET /api/sessions/{id}/files/html", SignedIn, s.htmlPreviewErrors, s.apiFilesHTML)
+	s.handle("GET /api/sessions/{id}/files/svg", SignedIn, s.apiFilesSVG)
 	s.handle("POST /api/sessions/{id}/files/upload", SignedIn, s.apiFilesUpload)
 	s.handle("POST /api/sessions/{id}/files/mkdir", SignedIn, s.apiFilesMkdir)
 	s.handle("POST /api/sessions/{id}/files/rename", SignedIn, s.apiFilesRename)

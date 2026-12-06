@@ -3445,7 +3445,7 @@ function AvatarSetting({ preview }: { preview: boolean }) {
     <Setting label={t('settings.avatar')} hint={t('settings.avatarHint')} icon={<Image {...ROW_ICON} />} itemId="avatar">
       {preview && <Avatar id={me?.id} at={me?.avatar_at} name={me?.display_name || me?.username || '?'} className="sm-avatar" />}
       <label className={'btn avatar-pick' + (busy ? ' is-busy' : '')} aria-disabled={busy || undefined}>
-        <input ref={input} type="file" accept="image/*" className="sr-only" disabled={busy} onChange={(e) => void send(e.target.files?.[0])} />
+        <input ref={input} type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp" className="sr-only" disabled={busy} onChange={(e) => void send(e.target.files?.[0])} />
         {t(has ? 'settings.avatarChange' : 'settings.avatarSet')}
       </label>
       {has && (
