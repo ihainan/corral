@@ -147,6 +147,7 @@ export interface Host {
   jump_host_id: number | null // reached through this host of the user's
   persistence: 'none' | 'tmux' | 'herdr'
   tmux_session: string
+  tmux_socket?: string
   herdr_session: string
   created_at: number
   updated_at: number
@@ -211,13 +212,14 @@ export interface SessionPreview {
 export interface OpenChoice {
   kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new'
   name?: string
+  session_id?: string
 }
 
 // What a host has to open, as the gateway found it.
 export interface HostChoices {
   choose: {
     tmux: boolean
-    tmux_sessions: { name: string; windows: number; attached: boolean }[]
+    tmux_sessions: { id?: string; name: string; windows: number; attached: boolean }[]
     herdr: boolean
     herdr_sessions: { name: string; display_name?: string; default: boolean; running: boolean }[]
     unknown?: boolean

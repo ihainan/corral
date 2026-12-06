@@ -316,7 +316,7 @@ func TestHostCapsScriptAgentPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Fake tmux executes the pane inner command via /bin/sh -c.
-				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\n[ \"$1\" = -u ] && shift\nif [ \"$1\" = -L ] || [ \"$1\" = -S ]; then shift 2; fi\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '$1 %1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				tmuxCmd := agentTmuxCmd("s1", home, "codex", "", agentStart{})
@@ -364,7 +364,7 @@ exit 2
 			if err := os.WriteFile(fishBin, []byte(fishScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\n[ \"$1\" = -u ] && shift\nif [ \"$1\" = -L ] || [ \"$1\" = -S ]; then shift 2; fi\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '$2 %2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			// hostCapsScript detects both fish-profile claude and nvm codex.

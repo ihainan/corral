@@ -678,16 +678,30 @@ func procEnvironByPIDCommand(pid int) string {
 }
 
 const tmuxPaneEnvironScript = `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-sess=$1 pane=$2 sess_id=$3
+unset TMUX TMUX_PANE
+sess=$1 pane=$2 sess_id=$3 tsock=$4
+` + tmuxCmdHelperSh + `
 if [ ! -d /proc/self ]; then
   printf 'ERR\tno_proc\n'
   exit 0
 fi
-if [ -z "$sess" ]; then
+if [ -z "$sess" ] && [ -z "$sess_id" ]; then
   printf 'ERR\tpane_not_in_session\n'
   exit 0
 fi
-cur_id=$(tmux -u display-message -p -t "=$sess:" '#{session_id}' 2>/dev/null)
+cur_id=""
+if [ -n "$sess" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$sess" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$sess" ] && { cur_id="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { cur_id="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
 case "$cur_id" in
   '$'[0-9]*)
     case "${cur_id#\$}" in
@@ -698,7 +712,7 @@ case "$cur_id" in
 esac
 if [ -n "$sess_id" ]; then
   if [ "$cur_id" != "$sess_id" ]; then
-    if [ -n "$cur_id" ] || tmux -u has-session -t "$sess_id" >/dev/null 2>&1; then
+    if [ -n "$cur_id" ] || tcmd has-session -t "$sess_id" >/dev/null 2>&1; then
       printf 'ERR\tsession_mismatch\n'
     else
       printf 'ERR\tno_process\n'
@@ -715,7 +729,7 @@ else
   target="$cur_id:"
 fi
 if [ -n "$pane" ]; then
-  if ! panes=$(tmux -u list-panes -s -t "$target" -F '#{pane_id}' 2>/dev/null); then
+  if ! panes=$(tcmd list-panes -s -t "$target" -F '#{pane_id}' 2>/dev/null); then
     printf 'ERR\tno_process\n'
     exit 0
   fi
@@ -732,9 +746,9 @@ EOF
     printf 'ERR\tpane_not_in_session\n'
     exit 0
   fi
-  pane_pid=$(tmux -u display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
+  pane_pid=$(tcmd display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
 else
-  pane_pid=$(tmux -u display-message -p -t "$target" '#{pane_pid}' 2>/dev/null)
+  pane_pid=$(tcmd display-message -p -t "$target" '#{pane_pid}' 2>/dev/null)
 fi
 case "$pane_pid" in ''|*[!0-9]*) printf 'ERR\tno_process\n'; exit 0;; esac
 fg=$(sed 's/.*) //' "/proc/$pane_pid/stat" 2>/dev/null | cut -d' ' -f6)
@@ -776,10 +790,15 @@ printf 'OK\t%s\t%s\n' "$pid" "$comm"
 head -c 262144 "/proc/$pid/environ" 2>/dev/null`
 
 func tmuxPaneEnvironCommand(tmuxSession, tmuxSessionID, pane string) string {
+	return tmuxPaneEnvironCommandWithSocket(tmuxSession, tmuxSessionID, pane, "")
+}
+
+func tmuxPaneEnvironCommandWithSocket(tmuxSession, tmuxSessionID, pane, sock string) string {
 	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
 		tmuxSessionID = ""
 	}
-	return "sh -c " + sshx.QuoteShell(tmuxPaneEnvironScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID)
+	sock = sanitizeTmuxSocketArg(sock)
+	return "sh -c " + sshx.QuoteShell(tmuxPaneEnvironScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID) + " " + sshx.QuoteShell(sock)
 }
 
 func parseEnvExecOutput(out []byte) (sessionID string, pid int, procName string, vars []rawEnvVar, reason string, truncated bool) {
@@ -850,7 +869,7 @@ func (s *Server) readPaneEnviron(ctx context.Context, sess *term.Session, pane s
 			return 0, "", nil, "bad_pane", false, nil
 		}
 		boundID := sess.CurrentTmuxSessionID()
-		res, execErr := sshx.Exec(ctx, sess.Client(), tmuxPaneEnvironCommand(sess.CurrentTmuxSession(), boundID, pane), paneEnvReadMax+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, execErr := sshx.Exec(ctx, sess.Client(), tmuxPaneEnvironCommandWithSocket(sess.CurrentTmuxSession(), boundID, pane, tmuxSocketOf(sess)), paneEnvReadMax+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if execErr != nil {
 			return 0, "", nil, "", false, execErr
 		}

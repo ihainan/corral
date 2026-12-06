@@ -1,15 +1,47 @@
 // Pure session naming, validation, and key-migration helpers (tested in web/scripts).
 
-// Matches backend tmuxNameRE: tmux rewrites '.' and ':' in session names, and
-// Corral validates both tmux and herdr session names against this safe subset.
+// Matches backend herdrNameRE: herdr session names stay restricted to this safe subset.
 export const MUX_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+export const TMUX_NAME_MAX_BYTES = 256
+export const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
+export const TMUX_SOCKET_PATH_MAX_BYTES = 256
+
+const utf8ByteLength = (s: string): number => new TextEncoder().encode(s).length
 
 export type SessionNameError = '' | 'empty' | 'too_long' | 'invalid_chars'
 
+// validateMuxSessionName validates herdr session names (1..64 [A-Za-z0-9_-]).
 export function validateMuxSessionName(raw: string): SessionNameError {
   if (!raw) return 'empty'
   if (raw.length > 64) return 'too_long'
   if (!MUX_NAME_RE.test(raw)) return 'invalid_chars'
+  return ''
+}
+
+// validateTmuxSessionName validates arbitrary tmux session names:
+// 1..256 UTF-8 bytes, no control characters (spaces, '.', ':', non-ASCII allowed).
+export function validateTmuxSessionName(raw: string): SessionNameError {
+  if (!raw) return 'empty'
+  if (utf8ByteLength(raw) > TMUX_NAME_MAX_BYTES) return 'too_long'
+  if (/[\x00-\x1f\x7f-\x9f]/.test(raw)) return 'invalid_chars'
+  return ''
+}
+
+// validateTmuxSocket validates an optional per-host tmux socket setting:
+// empty = default socket; starting with '/' = absolute path (<=256 bytes, no control chars);
+// otherwise socket name ([A-Za-z0-9_.-]{1,64}, not starting with '-', not '.' or '..').
+export function validateTmuxSocket(raw: string): '' | 'invalid' {
+  const s = raw.trim()
+  if (!s) return ''
+  if (s.startsWith('/')) {
+    if (utf8ByteLength(s) > TMUX_SOCKET_PATH_MAX_BYTES) return 'invalid'
+    if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return 'invalid'
+    return ''
+  }
+  if (s === '.' || s === '..' || s.startsWith('-') || !TMUX_SOCKET_NAME_RE.test(s)) {
+    return 'invalid'
+  }
   return ''
 }
 
@@ -27,8 +59,16 @@ export function normalizeMuxName(kind: 'tmux' | 'herdr', name: string): string {
   return kind === 'herdr' && (!name || name === 'default') ? '' : name
 }
 
+export function normalizeTmuxName(name: string): string {
+  return name.replace(/[.:]/g, '_')
+}
+
 export function isDuplicateMuxName(kind: 'tmux' | 'herdr', name: string, existing: readonly string[]): boolean {
   const target = normalizeMuxName(kind, name)
+  if (kind === 'tmux') {
+    const norm = normalizeTmuxName(target)
+    return existing.some((x) => x === target || x === norm)
+  }
   return existing.some((x) => normalizeMuxName(kind, x) === target)
 }
 

@@ -27,6 +27,7 @@ import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
+import { createTmuxPrefixRefresher, type TmuxPrefixRefresher, type TmuxPrefixResponse } from '../terminal/tmuxPrefixRefresh'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
 import { buildTerminalContextMenuPlan, COPY_HINT_KEY, handleTerminalCopyShortcut, shouldShowCopyShortcutHint } from '../terminal/copyShortcut'
@@ -2158,6 +2159,55 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // The shortcut panel, over the key bar.
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), [])
+  // Refresh the effective tmux prefix when the shortcut panel opens or when
+  // the terminal regains focus (throttled to at most once every 30s).
+  const isLiveTmux = !watch && info?.persistence === 'tmux' && status === 'open'
+  const prefixRefresherRef = useRef<TmuxPrefixRefresher | null>(null)
+  useEffect(() => {
+    if (!isLiveTmux) {
+      prefixRefresherRef.current?.dispose()
+      prefixRefresherRef.current = null
+      return
+    }
+    const r = createTmuxPrefixRefresher({
+      fetchPrefix: () => api<TmuxPrefixResponse>('GET', `/api/sessions/${encodeURIComponent(id)}/tmux-prefix`),
+      onPrefix: (next) => {
+        setInfo((cur) => (cur && cur.tmux_prefix !== next ? { ...cur, tmux_prefix: next } : cur))
+      },
+    })
+    prefixRefresherRef.current = r
+    return () => {
+      r.dispose()
+      if (prefixRefresherRef.current === r) prefixRefresherRef.current = null
+    }
+  }, [id, isLiveTmux])
+  useEffect(() => {
+    if (shortcutsOpen && active && isLiveTmux) {
+      void prefixRefresherRef.current?.trigger('panel')
+    }
+  }, [shortcutsOpen, active, isLiveTmux])
+  useEffect(() => {
+    if (!active || !isLiveTmux) return
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void prefixRefresherRef.current?.trigger('focus')
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+  }, [active, isLiveTmux])
+  const prevActiveForPrefix = useRef(active)
+  useEffect(() => {
+    const was = prevActiveForPrefix.current
+    prevActiveForPrefix.current = active
+    if (!was && active && isLiveTmux) {
+      void prefixRefresherRef.current?.trigger('focus')
+    }
+  }, [active, isLiveTmux])
   // Closing a pane is asked first, for the pane focused when it was picked.
   const [closingPane, setClosingPane] = useState<string | null>(null)
   const herdrFailed = (e: unknown) => (e instanceof ApiError && e.code === 'herdr_busy' ? t('herdr.busy') : t('sc.herdrFailed'))

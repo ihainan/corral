@@ -37,6 +37,7 @@ func fakeTmuxRenameHost(t *testing.T, h *harness, admin *client, initial []strin
 	script := `#!/bin/sh
 STATE="` + stateFile + `"
 if [ "$1" = "-u" ]; then shift; fi
+if [ "$1" = "-L" ] || [ "$1" = "-S" ]; then shift 2; fi
 cmd="$1"; shift
 resolve_name() {
   want="${1#=}"
@@ -50,9 +51,22 @@ resolve_name() {
   return 1
 }
 case "$cmd" in
-  list-sessions)
+  list-sessions|ls)
+    fmt=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -F) fmt="$2"; shift 2;;
+        *) shift;;
+      esac
+    done
+    us=$(printf '\037')
     while IFS='	' read -r sid n; do
-      [ -n "$n" ] && printf '%s|1|1\n' "$n"
+      [ -n "$n" ] || continue
+      case "$fmt" in
+        *'#{session_windows}'*) printf '%s%s1%s1%s%s\n' "$sid" "$us" "$us" "$us" "$n" ;;
+        *'#{session_id}'*) printf '%s%s%s\n' "$sid" "$us" "$n" ;;
+        *) printf '%s|1|1\n' "$n" ;;
+      esac
     done < "$STATE"
     exit 0
     ;;
@@ -68,15 +82,26 @@ case "$cmd" in
     done
     want="${target#=}"
     want="${want%:*}"
-    if [ "$fmt" = '#{session_id}' ]; then
-      while IFS='	' read -r sid sname; do
-        if [ "$sid" = "$want" ] || [ "$sname" = "$want" ]; then
-          printf '%s\n' "$sid"
-          exit 0
-        fi
-      done < "$STATE"
-      exit 1
-    fi
+    case "$fmt" in
+      '#{session_id}')
+        while IFS='	' read -r sid sname; do
+          if [ "$sid" = "$want" ] || [ "$sname" = "$want" ]; then
+            printf '%s\n' "$sid"
+            exit 0
+          fi
+        done < "$STATE"
+        exit 1
+        ;;
+      '#{session_name}')
+        resolve_name "$target" && exit 0
+        exit 1
+        ;;
+      *'#{pid}'*)
+        resolve_name "$target" >/dev/null || exit 1
+        printf '1234 /tmp/tmux-1000/default\n'
+        exit 0
+        ;;
+    esac
     exit 0
     ;;
   has-session)
@@ -170,8 +195,8 @@ func TestRenameTmuxSession(t *testing.T) {
 	anon := &client{h: h}
 	mustStatus(t, anon.do("PUT", "/api/sessions/"+sid+"/name", map[string]any{"name": "anon"}), 401, "unauthenticated")
 
-	// Invalid tmux names ('.', ':', spaces, empty, >64) rejected with 400.
-	for _, bad := range []string{"", "a.b", "a:b", "two words", strings.Repeat("x", 65)} {
+	// Invalid tmux names (empty, control chars, >256 bytes) rejected with 400.
+	for _, bad := range []string{"", "bad\nname", "bad\x1bname", "bad\x00name", strings.Repeat("x", 257)} {
 		r = admin.do("PUT", "/api/sessions/"+sid+"/name", map[string]any{"name": bad})
 		if r.Status != 400 || r.code() != "invalid_session_name" {
 			t.Fatalf("bad name %q: %d %s", bad, r.Status, r.Body)
@@ -328,6 +353,7 @@ func fakeTmuxRenameServer(t *testing.T, h *harness, initial []string) (int, stri
 	script := `#!/bin/sh
 STATE="` + stateFile + `"
 if [ "$1" = "-u" ]; then shift; fi
+if [ "$1" = "-L" ] || [ "$1" = "-S" ]; then shift 2; fi
 cmd="$1"; shift
 resolve_name() {
   want="${1#=}"
@@ -341,9 +367,22 @@ resolve_name() {
   return 1
 }
 case "$cmd" in
-  list-sessions)
+  list-sessions|ls)
+    fmt=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -F) fmt="$2"; shift 2;;
+        *) shift;;
+      esac
+    done
+    us=$(printf '\037')
     while IFS='	' read -r sid n; do
-      [ -n "$n" ] && printf '%s|1|1\n' "$n"
+      [ -n "$n" ] || continue
+      case "$fmt" in
+        *'#{session_windows}'*) printf '%s%s1%s1%s%s\n' "$sid" "$us" "$us" "$us" "$n" ;;
+        *'#{session_id}'*) printf '%s%s%s\n' "$sid" "$us" "$n" ;;
+        *) printf '%s|1|1\n' "$n" ;;
+      esac
     done < "$STATE"
     exit 0
     ;;
@@ -359,15 +398,26 @@ case "$cmd" in
     done
     want="${target#=}"
     want="${want%:*}"
-    if [ "$fmt" = '#{session_id}' ]; then
-      while IFS='	' read -r sid sname; do
-        if [ "$sid" = "$want" ] || [ "$sname" = "$want" ]; then
-          printf '%s\n' "$sid"
-          exit 0
-        fi
-      done < "$STATE"
-      exit 1
-    fi
+    case "$fmt" in
+      '#{session_id}')
+        while IFS='	' read -r sid sname; do
+          if [ "$sid" = "$want" ] || [ "$sname" = "$want" ]; then
+            printf '%s\n' "$sid"
+            exit 0
+          fi
+        done < "$STATE"
+        exit 1
+        ;;
+      '#{session_name}')
+        resolve_name "$target" && exit 0
+        exit 1
+        ;;
+      *'#{pid}'*)
+        resolve_name "$target" >/dev/null || exit 1
+        printf '1234 /tmp/tmux-1000/default\n'
+        exit 0
+        ;;
+    esac
     exit 0
     ;;
   has-session)

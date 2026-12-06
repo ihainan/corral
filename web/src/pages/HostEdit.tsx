@@ -36,6 +36,7 @@ export function HostEditPage({ id }: { id?: number }) {
   const [keys, setKeys] = useState<KeyCred[]>([])
   const [keysFailed, setKeysFailed] = useState(false)
   const [jumpId, setJumpId] = useState<number | null>(null)
+  const [tmuxSocket, setTmuxSocket] = useState('')
   const [hosts, setHosts] = useState<Host[] | null>(null) // null until loaded
   const [hostsFailed, setHostsFailed] = useState(false)
   const [hasRunningAgents, setHasRunningAgents] = useState(false)
@@ -96,7 +97,8 @@ export function HostEditPage({ id }: { id?: number }) {
     setHadPassword(h.auth === 'password' && !h.credential_unreadable)
     setCredentialId(h.auth === 'key' ? h.credential_id : null)
     setJumpId(h.jump_host_id ?? null)
-    if (h.jump_host_id) setAdvOpen(true)
+    setTmuxSocket(h.tmux_socket ?? '')
+    if (h.jump_host_id || h.tmux_socket) setAdvOpen(true)
     setVersion(h.version)
     setSharedAccount(!!h.shared_account)
     setCredentialUnreadable(!!h.credential_unreadable)
@@ -192,8 +194,8 @@ export function HostEditPage({ id }: { id?: number }) {
   // Focus to a field by its name as the server says it (one with no list
   // to choose from, a key: the button beside its message).
   const focusField = (f: string) => {
-    if (f === 'jump_host_id') setAdvOpen(true)
-    const id: Record<string, string> = { name: 'h-name', address: 'h-addr', port: 'h-port', username: 'h-user', password: 'h-pass', credential_id: 'h-key', jump_host_id: 'h-jump' }
+    if (f === 'jump_host_id' || f === 'tmux_socket') setAdvOpen(true)
+    const id: Record<string, string> = { name: 'h-name', address: 'h-addr', port: 'h-port', username: 'h-user', password: 'h-pass', credential_id: 'h-key', jump_host_id: 'h-jump', tmux_socket: 'h-tmux-socket' }
     const el = (id[f] && document.getElementById(id[f])) || (f === 'credential_id' ? document.getElementById('h-key-new') : f === 'auth' ? document.querySelector<HTMLElement>('[aria-labelledby="auth-label"] button') : null)
     el?.focus()
   }
@@ -208,11 +210,12 @@ export function HostEditPage({ id }: { id?: number }) {
     password: auth === 'password' ? password : '',
     credential_id: auth === 'key' ? credentialId : null,
     jump_host_id: jumpId,
+    tmux_socket: tmuxSocket.trim(),
   })
   // Checked here as the server would first, every field at fault marked at
   // once, the focus on the first; false where any is.
   const checkFields = (a: { address: string; username: string; port: string }) => {
-    const found = hostFormErrors({ name, address: a.address, port: a.port, username: a.username, auth, credentialId, password, hadPassword })
+    const found = hostFormErrors({ name, address: a.address, port: a.port, username: a.username, auth, credentialId, password, hadPassword, tmuxSocket })
     if (found.length === 0) return true
     setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
     focusField(found[0][0])
@@ -665,6 +668,24 @@ export function HostEditPage({ id }: { id?: number }) {
                   </button>
                 </p>
               )}
+            </Field>
+            <Field label={t('host.tmuxSocket')} htmlFor="h-tmux-socket" hint={t('host.tmuxSocketHint')} error={fe('tmux_socket')}>
+              <input
+                id="h-tmux-socket"
+                className="input"
+                type="text"
+                maxLength={256}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={t('host.tmuxSocketPlaceholder')}
+                value={tmuxSocket}
+                onChange={(e) => {
+                  setTmuxSocket(e.target.value)
+                  clearErr('tmux_socket')
+                }}
+                aria-invalid={!!fe('tmux_socket')}
+                aria-describedby="h-tmux-socket-desc"
+              />
             </Field>
           </div>
         </details>

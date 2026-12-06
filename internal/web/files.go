@@ -797,15 +797,24 @@ func tmuxCwdCommand(name string) string {
 
 func tmuxCwdCommandWithIdentity(name string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
-	if id.SessionID == "" && id.SocketPath == "" {
-		return tmuxCwdCommand(name)
-	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
 name=$1 sid=$2 tsock=$3
-tgt="=$name:"
-if [ -n "$sid" ]; then tgt="$sid:"; fi
-if [ -n "$tsock" ]; then exec tmux -u -S "$tsock" display-message -p -t "$tgt" '#{pane_current_path}'; else exec tmux -u display-message -p -t "$tgt" '#{pane_current_path}'; fi`
+` + tmuxCmdHelperSh + `
+if [ -z "$sid" ] && [ -n "$name" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { sid="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { sid="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
+[ -n "$sid" ] || exit 0
+tcmd display-message -p -t "$sid:" '#{pane_current_path}'`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
@@ -822,20 +831,28 @@ func tmuxPaneCwdCommand(name, pane string) string {
 
 func tmuxPaneCwdCommandWithIdentity(name, pane string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
-	if id.SessionID == "" && id.SocketPath == "" {
-		return tmuxPaneCwdCommand(name, pane)
-	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
 name=$1 pane=$2 sid=$3 pidwant=$4 tsock=$5
-tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+` + tmuxCmdHelperSh + `
 if [ -n "$pidwant" ]; then
   gpid=$(tcmd display-message -p -t "$pane" '#{pid}' 2>/dev/null | head -c 32 | tr -d '\n')
   [ "$gpid" = "$pidwant" ] || exit 0
 fi
-tgt="=$name"
-if [ -n "$sid" ]; then tgt="$sid"; fi
-tcmd list-panes -s -t "$tgt" -F '#{pane_id}' 2>/dev/null | grep -qxF -- "$pane" && tcmd display-message -p -t "$pane" '#{pane_current_path}'
+if [ -z "$sid" ] && [ -n "$name" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { sid="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { sid="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
+[ -n "$sid" ] || exit 0
+tcmd list-panes -s -t "$sid" -F '#{pane_id}' 2>/dev/null | grep -qxF -- "$pane" && tcmd display-message -p -t "$pane" '#{pane_current_path}'
 exit 0`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
@@ -1419,16 +1436,24 @@ printf '%s\n%s\n' "$title" "$args" | head -c 3000`
 
 func tmuxForegroundCommandWithIdentity(name string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
-	if id.SessionID == "" && id.SocketPath == "" {
-		return tmuxForegroundCommand(name)
-	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
 name=$1 sid=$2 tsock=$3
-tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
-tgt="=$name:"
-if [ -n "$sid" ]; then tgt="$sid:"; fi
-out=$(tcmd display-message -p -t "$tgt" '#{pane_pid} #{pane_title}') || exit 1
+` + tmuxCmdHelperSh + `
+if [ -z "$sid" ] && [ -n "$name" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { sid="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { sid="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
+[ -n "$sid" ] || exit 1
+out=$(tcmd display-message -p -t "$sid:" '#{pane_pid} #{pane_title}') || exit 1
 pid=${out%% *}; title=${out#* }
 case $pid in ''|*[!0-9]*) exit 1;; esac
 fg=$(ps -o tpgid= -p "$pid" 2>/dev/null | tr -d ' ')

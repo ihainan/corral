@@ -126,6 +126,7 @@ const MinTmuxVersion = "3.0"
 // banners or profile output cannot confuse parsing. Contains no single quotes
 // or backslashes so it runs identically under sh, bash, zsh, dash, and fish.
 const hostCapsScript = `N=$1
+tsock=$2
 ` + agentExtraPathSh + `
 say() { echo; echo "$N $1=$2"; }
 os=$(uname -s 2>/dev/null)
@@ -212,7 +213,13 @@ if command -v tmux >/dev/null 2>&1; then
   say tmux installed
   tv=$(tmux -V 2>/dev/null | head -n 1)
   [ -n "$tv" ] && say tmux_ver "$tv"
-  if tmux -u ls >/dev/null 2>&1; then
+  tls_ok=0
+  case "$tsock" in
+    "") tmux -u ls >/dev/null 2>&1 && tls_ok=1 ;;
+    /*) tmux -u -S "$tsock" ls >/dev/null 2>&1 && tls_ok=1 ;;
+    *) tmux -u -L "$tsock" ls >/dev/null 2>&1 && tls_ok=1 ;;
+  esac
+  if [ "$tls_ok" = 1 ]; then
     say tmux_sessions yes
   else
     say tmux_sessions no
@@ -252,22 +259,33 @@ exit 0
 `
 
 // hostCapsCommand returns the exact remote command executed during a host
-// capability check.
+// capability check on the default tmux socket.
 func hostCapsCommand(nonce string) string {
-	return "sh -c " + sshx.QuoteShell(hostCapsScript) + " corral " + sshx.QuoteShell(nonce)
+	return hostCapsCommandWithSocket(nonce, "")
+}
+
+// hostCapsCommandWithSocket returns the remote capability check command
+// probing tmux_sessions on the optional tmux socket (-L name or -S /abs/path).
+func hostCapsCommandWithSocket(nonce, tmuxSocket string) string {
+	tmuxSocket = sanitizeTmuxSocketArg(tmuxSocket)
+	return "sh -c " + sshx.QuoteShell(hostCapsScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmuxSocket)
 }
 
 // probeHostCapabilities checks tmux/herdr presence & versions and OS/arch over
 // an existing authenticated SSH client, without opening any extra long-lived
 // connection. On timeout or error, unreadable items stay CapUnknown / "".
-func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64) *store.HostCapabilities {
+func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64, tmuxSocket ...string) *store.HostCapabilities {
 	if checkedAt == 0 {
 		checkedAt = time.Now().Unix()
+	}
+	sock := ""
+	if len(tmuxSocket) > 0 {
+		sock = tmuxSocket[0]
 	}
 	nonce := installNonce()
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	out, err := sshx.Exec(pctx, c, hostCapsCommand(nonce), 16<<10, sshx.ExecOptions{
+	out, err := sshx.Exec(pctx, c, hostCapsCommandWithSocket(nonce, sock), 16<<10, sshx.ExecOptions{
 		Interactive: true,
 		AwaitSlot:   2 * time.Second,
 	})

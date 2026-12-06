@@ -146,9 +146,19 @@ func TestTmuxPrefixReadOnOpenAndFallbacks(t *testing.T) {
 PIDS="` + pidsFile + `"
 printf '%s\n' "$$" >> "$PIDS"
 if [ "$1" = "-u" ]; then shift; fi
+if [ "$1" = "-L" ] || [ "$1" = "-S" ]; then shift 2; fi
 case "$1" in
-  list-sessions)
-    printf 'work\t1\t0\t1700000000\t1700000000\tbash\n'
+  list-sessions|ls)
+    shift
+    fmt=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-F" ]; then fmt="$2"; shift 2; continue; fi
+      shift
+    done
+    case "$fmt" in
+      *'#{session_id}'*) printf '$1\037work\n' ;;
+      *) printf 'work\t1\t0\t1700000000\t1700000000\tbash\n' ;;
+    esac
     exit 0
     ;;
   display-message)

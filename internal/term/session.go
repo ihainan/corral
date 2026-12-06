@@ -176,6 +176,7 @@ type Session struct {
 	TmuxSessionID  string
 	TmuxServerPID  string
 	TmuxSocketPath string
+	TmuxSocket     string // configured host tmux socket (-L name or -S /abs/path; "" = default)
 	TmuxPrefix     string
 	HerdrSession   string
 	DisplayName    string
@@ -594,6 +595,7 @@ func (s *Session) pump(r io.Reader) {
 					s.TmuxSessionID = ""
 					s.TmuxServerPID = ""
 					s.TmuxSocketPath = ""
+					s.TmuxSocket = ""
 					s.TmuxPrefix = ""
 					s.HerdrSession = ""
 					s.NoMux = true
@@ -1306,6 +1308,13 @@ func (s *Session) SetTmuxSessionID(id string) bool {
 	}
 	s.TmuxSessionID = id
 	return true
+}
+
+// CurrentTmuxSocket returns the configured host tmux socket (-L name or -S path), or "".
+func (s *Session) CurrentTmuxSocket() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TmuxSocket
 }
 
 // CurrentTmuxServerIdentity returns the bound tmux server PID and socket path,

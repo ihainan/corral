@@ -848,7 +848,7 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 		if rs.HostConfig == cfg && rs.Client() != nil {
 			triedOpenSession = true
 			startedAt := time.Now()
-			caps := probeHostCapabilities(ctx, rs.Client(), startedAt.Unix())
+			caps := probeHostCapabilities(ctx, rs.Client(), startedAt.Unix(), h.TmuxSocket)
 			if caps != nil && !isUncheckedCaps(caps) {
 				s.maybeCacheHostCapabilities(ctx, u.ID, h.ID, h, caps, startedAt)
 				refreshed, err := s.store.Host(ctx, u.ID, h.ID)

@@ -158,7 +158,11 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	cfg := hostConfig(h)
 	var choice *openChoice
 	if b.Open != nil {
-		if (b.Open.Kind == openTmuxNew || b.Open.Kind == openHerdrNew) && b.Open.Name != "" && !tmuxNameRE.MatchString(b.Open.Name) {
+		if b.Open.Kind == openTmuxNew && b.Open.Name != "" && !validTmuxSessionName(b.Open.Name) {
+			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name must be 1–256 bytes with no control characters")
+			return
+		}
+		if b.Open.Kind == openHerdrNew && b.Open.Name != "" && !herdrNameRE.MatchString(b.Open.Name) {
 			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name may only contain letters, digits, dashes and underscores (1–64 characters)")
 			return
 		}
@@ -177,7 +181,15 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	// list: no new connection is made and nothing is sent to the host.)
 	if choice != nil && (choice.Kind == openTmux || choice.Kind == openHerdr) {
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && sessionKind(rs.CurrentPersistence()) == choice.Kind && sameMux(choice.Kind, rs.Info().MuxSession, choice.Name) {
+			matched := false
+			if rs.HostConfig == cfg && sessionKind(rs.CurrentPersistence()) == choice.Kind {
+				if choice.Kind == openTmux && choice.SessionID != "" && rs.CurrentTmuxSessionID() != "" {
+					matched = rs.CurrentTmuxSessionID() == choice.SessionID
+				} else {
+					matched = sameMux(choice.Kind, rs.Info().MuxSession, choice.Name)
+				}
+			}
+			if matched {
 				if s.corrald != nil && rs.Client() != nil {
 					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
@@ -210,7 +222,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	if choice == nil {
 		// What the host has. Nothing to choose from: a plain shell.
 		probeStartedAt := time.Now()
-		hc := probeHost(ctx, client)
+		hc := probeHost(ctx, client, h.TmuxSocket)
 		if ctx.Err() != nil {
 			client.Close()
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
@@ -272,14 +284,14 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	switch choice.Kind {
 	case openTmux:
-		opts.Persistence, opts.TmuxSession = store.PersistTmux, choice.Name
+		opts.Persistence, opts.TmuxSession, opts.TmuxSessionID, opts.TmuxSocket = store.PersistTmux, choice.Name, choice.SessionID, h.TmuxSocket
 	case openTmuxNew:
 		// Named after all the sessions there are: a name taken would attach
 		// to that session instead of starting a new one. Do not downgrade
 		// based on this non-PTY aux probe: the PTY itself decides whether
 		// tmux runs or falls back to a plain shell.
 		lctx, lcancel := context.WithTimeout(ctx, probeTimeout)
-		_, taken, err := tmuxSessions(lctx, client)
+		_, taken, err := tmuxSessions(lctx, client, h.TmuxSocket)
 		lcancel()
 		if err != nil {
 			client.Close()
@@ -293,8 +305,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		name := choice.Name
 		if name != "" {
+			norm := tmuxNormalizedName(name)
 			for _, t := range taken {
-				if t.Name == name {
+				if t.Name == name || t.Name == norm {
 					extra := map[string]any{}
 					if tok := keepForRetry(); tok != "" {
 						extra["pending"] = tok
@@ -307,7 +320,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			name = newTmuxName(u.Username, taken)
 		}
 		// (Started as new: one of that name made meanwhile is not attached.)
-		opts.Persistence, opts.TmuxSession, opts.TmuxNew = store.PersistTmux, name, true
+		opts.Persistence, opts.TmuxSession, opts.TmuxSocket, opts.TmuxNew = store.PersistTmux, name, h.TmuxSocket, true
 	case openHerdr:
 		opts.Persistence, opts.HerdrSession = store.PersistHerdr, choice.Name
 		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(choice.Name)); err == nil {
@@ -656,20 +669,39 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// tmuxSocketOf returns the resolved runtime socket path for sess if bound,
+// otherwise the host's configured tmux socket spec (-L name or -S path).
+func tmuxSocketOf(sess *term.Session) string {
+	if sess == nil {
+		return ""
+	}
+	if cfg := sess.CurrentTmuxSocket(); isValidTmuxSocket(cfg) {
+		return cfg
+	}
+	return ""
+}
+
 // bindTmuxSessionIDOnAttach resolves and CAS-binds tmux's immutable session_id
-// (e.g. "$7") right after attaching or creating a tmux session so subsequent
-// end/rename operations always verify against the original session even if no
-// inspect/env call happened first. Failures are logged and never fail attach.
+// (e.g. "$7") and server identity right after attaching or creating a tmux
+// session so subsequent end/rename/inspect/prefix operations always verify
+// against the original session. Failures are logged and never fail attach.
 func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Session) {
 	if sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
 		return
 	}
-	if sess.CurrentTmuxSessionID() != "" {
+	boundID := sess.CurrentTmuxSessionID()
+	srvPID, sockPath := sess.CurrentTmuxServerIdentity()
+	if boundID != "" && srvPID != "" && sockPath != "" {
 		return
 	}
 	name := sess.CurrentTmuxSession()
-	if !tmuxNameRE.MatchString(name) {
+	if boundID == "" && !validTmuxSessionName(name) {
 		return
+	}
+	sock := tmuxSocketOf(sess)
+	cmd := tmuxResolveSessionIDCommandWithSocket(name, sock)
+	if boundID != "" && tmuxSessionIDRE.MatchString(boundID) {
+		cmd = tmuxResolveSessionByIDCommandWithSocket(boundID, sock)
 	}
 	// Retry briefly if a newly spawned tmux session is still registering.
 	backoffs := [...]time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond}
@@ -680,12 +712,14 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			case <-ctx.Done():
 				return
 			}
-			if sess.State() != term.StateRunning || sess.Client() == nil || sess.CurrentTmuxSessionID() != "" {
+			curID := sess.CurrentTmuxSessionID()
+			curSrv, curSock := sess.CurrentTmuxServerIdentity()
+			if sess.State() != term.StateRunning || sess.Client() == nil || (curID != "" && curSrv != "" && curSock != "") {
 				return
 			}
 		}
 		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
-		res, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommand(name), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(rctx, sess.Client(), cmd, 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		rcancel()
 		if err != nil {
 			var xe *sshx.ExitError
@@ -702,9 +736,17 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			s.log.Debug("tmux attach: could not resolve session_id", "session", sess.ID, "name", name, "err", err)
 			return
 		}
-		resolvedID, serverPID, socketPath := parseTmuxSessionIdentity(string(res.Out))
+		resolvedID, serverPID, socketPath, actualName := parseTmuxSessionIdentityWithName(string(res.Out))
 		if resolvedID != "" {
 			sess.SetTmuxIdentity(resolvedID, serverPID, socketPath)
+			if actualName != "" && actualName != sess.CurrentTmuxSession() {
+				sess.SetTmuxSession(actualName)
+				if s.store != nil {
+					tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+					_ = s.store.RenameTab(tctx, sess.OwnerID, sess.ID, actualName)
+					tcancel()
+				}
+			}
 		}
 		return
 	}
@@ -714,63 +756,137 @@ var tmuxPrefixTimeout = 3 * time.Second
 
 // readTmuxPrefixOnAttach reads the effective tmux prefix for sess (session
 // option first, then global prefix) and stores it if it passes strict
-// validation. Failures, timeouts, and unsupported prefixes leave TmuxPrefix
-// empty so the shortcut panel falls back to C-b.
+// validation. Failures, timeouts, and unsupported prefixes leave the previous
+// TmuxPrefix value intact (empty on initial attach so the shortcut panel falls
+// back to C-b).
 func (s *Server) readTmuxPrefixOnAttach(ctx context.Context, sess *term.Session) {
-	if sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
-		return
-	}
-	name := sess.CurrentTmuxSession()
-	if !tmuxNameRE.MatchString(name) {
-		name = ""
-	}
-	rctx, rcancel := context.WithTimeout(ctx, tmuxPrefixTimeout)
-	res, err := sshx.Exec(rctx, sess.Client(), tmuxPrefixCommand(name), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	rcancel()
-	if err != nil {
-		s.log.Debug("tmux attach: could not read prefix", "session", sess.ID, "name", name, "err", err)
-		return
-	}
-	if prefix, ok := parseTmuxPrefix(string(res.Out)); ok {
-		sess.SetTmuxPrefix(prefix)
-	}
+	_, _ = s.refreshTmuxPrefix(ctx, sess)
 }
 
-// tmuxVerifySessionCommand performs a read-only check on the host verifying
-// that tmux session name ($1) still resolves to boundID ($2, must match
-// tmuxSessionIDRE) and that boundID exists.
-// Exit codes: 0 ("ok"), 11 ("missing"), 12 ("mismatch").
+// refreshTmuxPrefix re-reads the effective tmux prefix for a running tmux
+// session (targeting bound #{session_id} on the session's socket). On failure
+// or unparseable output it preserves the previously stored prefix.
+func (s *Server) refreshTmuxPrefix(ctx context.Context, sess *term.Session) (prefix string, refreshed bool) {
+	if sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
+		if sess != nil {
+			return sess.CurrentTmuxPrefix(), false
+		}
+		return "", false
+	}
+	target := sess.CurrentTmuxSessionID()
+	if target == "" {
+		name := sess.CurrentTmuxSession()
+		if validTmuxSessionName(name) {
+			target = name
+		}
+	}
+	sock := tmuxSocketOf(sess)
+	rctx, rcancel := context.WithTimeout(ctx, tmuxPrefixTimeout)
+	res, err := sshx.Exec(rctx, sess.Client(), tmuxPrefixCommandWithTarget(target, sock), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	rcancel()
+	if err != nil {
+		s.log.Debug("tmux prefix: could not read prefix", "session", sess.ID, "target", target, "err", err)
+		return sess.CurrentTmuxPrefix(), false
+	}
+	if p, ok := parseTmuxPrefix(string(res.Out)); ok {
+		sess.SetTmuxPrefix(p)
+		return p, true
+	}
+	return sess.CurrentTmuxPrefix(), false
+}
+
+// GET /api/sessions/{id}/tmux-prefix
+// Re-reads the effective tmux prefix key for the owner's running tmux session
+// and returns the latest known value (preserving the previous value if reading
+// fails or times out).
+func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return
+	}
+	if sess.State() != term.StateRunning {
+		writeError(w, http.StatusConflict, "ended", "the session has ended")
+		return
+	}
+	if sess.CurrentPersistence() != store.PersistTmux {
+		writeError(w, http.StatusBadRequest, "not_tmux", "tmux prefix is only available for tmux sessions")
+		return
+	}
+	prefix, refreshed := s.refreshTmuxPrefix(r.Context(), sess)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tmux_prefix": prefix,
+		"refreshed":   refreshed,
+	})
+}
+
+// tmuxVerifySessionCommand performs a read-only check on the default socket.
 func tmuxVerifySessionCommand(name, boundID string) string {
+	return tmuxVerifySessionCommandWithSocket(name, boundID, "")
+}
+
+// tmuxVerifySessionCommandWithSocket performs a read-only check on the host
+// verifying that boundID ($2, must match tmuxSessionIDRE) still exists on sock
+// and carries session name ($1). Never constructs a name-based -t target.
+// Exit codes: 0 ("ok"), 11 ("missing"), 12 ("mismatch").
+func tmuxVerifySessionCommandWithSocket(name, boundID, sock string) string {
 	if !tmuxSessionIDRE.MatchString(boundID) {
 		boundID = ""
 	}
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$3"; ` +
+		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }; ` +
 		`[ -n "$2" ] || { echo missing; exit 11; }; ` +
-		`cur_id=$(tmux -u display-message -p -t "=$1:" '#{session_id}' 2>/dev/null); ` +
-		`case "$cur_id" in '$'[0-9]*) case "${cur_id#\$}" in ''|*[!0-9]*) cur_id="" ;; esac;; *) cur_id="" ;; esac; ` +
-		`if [ "$cur_id" != "$2" ]; then ` +
-		`if [ -n "$cur_id" ] || tmux -u has-session -t "$2" >/dev/null 2>&1; then echo mismatch; exit 12; fi; ` +
+		`us=$(printf '\037'); ` +
+		`esc="$1"; case "$esc" in *\\*) r="$1"; esc=""; while :; do case "$r" in *\\*) esc="${esc}${r%%\\*}\\\\"; r="${r#*\\}" ;; *) esc="${esc}${r}"; break ;; esac; done ;; esac; ` +
+		`found_bound=""; bound_name=""; other_same=0; ` +
+		`while IFS= read -r line; do ` +
+		`case "$line" in ` +
+		`*"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; ` +
+		`if [ "$id" = "$2" ]; then found_bound=1; bound_name="$nm"; elif [ "$nm" = "$1" ]; then other_same=1; fi ;; ` +
+		`*'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; ` +
+		`if [ "$id" = "$2" ]; then found_bound=1; bound_name="$nm"; elif [ "$nm" = "$esc" ]; then other_same=1; fi ;; ` +
+		`esac; ` +
+		`done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+` +
+		`if [ -z "$found_bound" ]; then ` +
+		`if [ "$other_same" = 1 ]; then echo mismatch; exit 12; fi; ` +
 		`echo missing; exit 11; ` +
 		`fi; ` +
-		`tmux -u has-session -t "$2" >/dev/null 2>&1 || { echo missing; exit 11; }; ` +
+		`if [ "$bound_name" != "$1" ] && [ "$bound_name" != "$esc" ]; then echo mismatch; exit 12; fi; ` +
 		`echo ok`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(boundID)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(boundID) + " " + sshx.QuoteShell(sock)
 }
 
 // tmuxKillSessionCommand terminates a tmux session strictly by its immutable
-// session_id ($1, must match tmuxSessionIDRE) in a detached delayed subshell
-// so ending the currently attached session does not tear down this SSH exec
-// channel before returning. Fixed script; boundID is shell-quoted as $1.
+// session_id ($1, must match tmuxSessionIDRE) on the default socket.
 func tmuxKillSessionCommand(boundID string) string {
+	return tmuxKillSessionCommandWithSocket(boundID, "")
+}
+
+// tmuxKillSessionCommandWithSocket terminates a tmux session strictly by its
+// immutable session_id ($1, must match tmuxSessionIDRE) on sock in a detached
+// delayed subshell so ending the currently attached session does not tear down
+// this SSH exec channel before returning.
+func tmuxKillSessionCommandWithSocket(boundID, sock string) string {
 	if !tmuxSessionIDRE.MatchString(boundID) {
 		boundID = ""
 	}
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$2"; ` +
+		`exec_tmux() { case "$tsock" in '') exec tmux -u "$@" ;; /*) exec tmux -u -S "$tsock" "$@" ;; *) exec tmux -u -L "$tsock" "$@" ;; esac; }; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
 		`[ -n "$1" ] || exit 11; ` +
-		`(trap '' HUP; sleep 0.5; exec tmux -u kill-session -t "$1" >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(boundID)
+		`(trap '' HUP; sleep 0.5; exec_tmux kill-session -t "$1" >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(boundID) + " " + sshx.QuoteShell(sock)
 }
 
 // herdrStopSessionCommand stops a herdr session on the host (default session
@@ -930,17 +1046,18 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 				return
 			}
 			muxName := sess.CurrentTmuxSession()
-			if !tmuxNameRE.MatchString(muxName) {
+			if !validTmuxSessionName(muxName) {
 				writeError(w, http.StatusBadRequest, "invalid_session_name", "invalid tmux session name")
 				return
 			}
 			auditEnd(muxName, "requested", "")
 
+			sock := tmuxSocketOf(sess)
 			boundID := sess.CurrentTmuxSessionID()
 			if boundID == "" {
 				// Step 1a (read-only): resolve session_id and CAS-bind before mutating.
 				rctx, rcancel := context.WithTimeout(ctx, probeTimeout)
-				idRes, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommand(muxName), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+				idRes, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommandWithSocket(muxName, sock), 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				rcancel()
 				if err != nil {
 					var xe *sshx.ExitError
@@ -979,7 +1096,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 			}
 			// Step 1b (read-only): verify muxName still maps to boundID and boundID exists.
 			vctx, vcancel := context.WithTimeout(ctx, probeTimeout)
-			vRes, err := sshx.Exec(vctx, sess.Client(), tmuxVerifySessionCommand(muxName, boundID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			vRes, err := sshx.Exec(vctx, sess.Client(), tmuxVerifySessionCommandWithSocket(muxName, boundID, sock), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			vcancel()
 			if err != nil {
 				var xe *sshx.ExitError
@@ -1014,7 +1131,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 			// Step 2: schedule detached kill strictly by bound session_id so the
 			// attached terminal disconnect does not abort this SSH exec.
 			ectx, ecancel := context.WithTimeout(ctx, 10*time.Second)
-			kRes, err := sshx.Exec(ectx, sess.Client(), tmuxKillSessionCommand(boundID), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			kRes, err := sshx.Exec(ectx, sess.Client(), tmuxKillSessionCommandWithSocket(boundID, sock), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			ecancel()
 			if err != nil {
 				if errors.Is(err, sshx.ErrBusy) {
@@ -1224,8 +1341,8 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 	switch sess.CurrentPersistence() {
 	case store.PersistTmux:
 		name := b.Name
-		if !tmuxNameRE.MatchString(name) {
-			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name may only contain letters, digits, dashes and underscores (1–64 characters)")
+		if !validTmuxSessionName(name) {
+			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name must be 1–256 bytes with no control characters")
 			return
 		}
 		expiry, err := s.auth.LoginExpiry(r.Context(), loginHash(r))
@@ -1264,11 +1381,12 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			sock := tmuxSocketOf(sess)
 			boundID := sess.CurrentTmuxSessionID()
 			if boundID == "" {
 				// Step 1 (read-only): resolve session ID and CAS-bind locally BEFORE mutating anything remotely.
 				rctx, rcancel := context.WithTimeout(ctx, probeTimeout)
-				idRes, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommand(oldName), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+				idRes, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommandWithSocket(oldName, sock), 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				rcancel()
 				if err != nil {
 					var xe *sshx.ExitError
@@ -1296,10 +1414,11 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				boundID = resolvedID
+				sock = tmuxSocketOf(sess)
 			}
 			// Step 2: rename strictly targeting the bound session ID (never by name).
 			rctx, rcancel := context.WithTimeout(ctx, probeTimeout)
-			res, err := sshx.Exec(rctx, sess.Client(), tmuxRenameCommand(oldName, name, boundID), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(rctx, sess.Client(), tmuxRenameCommandWithSocket(oldName, name, boundID, sock), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			rcancel()
 			if err != nil {
 				var xe *sshx.ExitError
@@ -1324,13 +1443,28 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, "rename_failed", "could not rename the tmux session on the host")
 				return
 			}
-			renamedID := strings.TrimSpace(string(res.Out))
+			rawOut := strings.TrimRight(string(res.Out), "\r\n")
+			renamedID := rawOut
+			finalName := name
+			if idx := strings.IndexByte(rawOut, '\n'); idx >= 0 {
+				renamedID = strings.TrimSpace(rawOut[:idx])
+				if rest := strings.TrimSuffix(rawOut[idx+1:], "\r"); rest != "" {
+					if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+						rest = rest[:nl]
+					}
+					if actual := unescapeTmuxField(rest); validTmuxSessionName(actual) {
+						finalName = actual
+					}
+				}
+			} else {
+				renamedID = strings.TrimSpace(rawOut)
+			}
 			if renamedID != boundID || !sess.SetTmuxSessionID(boundID) {
 				writeError(w, http.StatusConflict, "session_mismatch", "the tmux session was renamed or replaced outside Corral")
 				return
 			}
-			sess.SetTmuxSession(name)
-			if err := s.store.RenameTab(ctx, u.ID, sess.ID, name); err != nil {
+			sess.SetTmuxSession(finalName)
+			if err := s.store.RenameTab(ctx, u.ID, sess.ID, finalName); err != nil {
 				s.log.Warn("open tabs: rename not recorded", "session", sess.ID, "err", err)
 			}
 			for _, rs := range s.terms.Running(u.ID, sess.HostID) {
@@ -1338,17 +1472,17 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 					if peerID := rs.CurrentTmuxSessionID(); peerID != "" && renamedID != "" && peerID != renamedID {
 						continue
 					}
-					rs.SetTmuxSession(name)
+					rs.SetTmuxSession(finalName)
 					if renamedID != "" {
 						rs.SetTmuxSessionID(renamedID)
 					}
-					if err := s.store.RenameTab(ctx, u.ID, rs.ID, name); err != nil {
+					if err := s.store.RenameTab(ctx, u.ID, rs.ID, finalName); err != nil {
 						s.log.Warn("open tabs: peer rename not recorded", "session", rs.ID, "err", err)
 					}
 				}
 			}
 			s.audit(r, "session.rename", sess.HostName, map[string]any{
-				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldName, "to": name, "remote": true,
+				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldName, "to": finalName, "remote": true,
 			})
 			writeJSON(w, http.StatusOK, sess.Info())
 		})
@@ -1528,14 +1662,32 @@ func (s *Server) apiGetPreview(w http.ResponseWriter, r *http.Request) {
 const tmuxScrollbackMaxBytes = 1 << 20
 
 // tmuxScrollbackCommand reads up to 3000 lines of scrollback history from the
-// active pane of the exact tmux session without modifying any tmux state.
-// Fixed script; validated session name is shell-quoted as $1.
+// active pane of the exact tmux session on the default socket.
 func tmuxScrollbackCommand(name string) string {
+	return tmuxScrollbackCommandWithTarget(name, "", "")
+}
+
+// tmuxScrollbackCommandWithTarget reads up to 3000 lines of scrollback history
+// from the active pane of the tmux session targeted by immutable #{session_id}
+// (preferred) or exact name lookup on sock without modifying any tmux state.
+func tmuxScrollbackCommandWithTarget(name, boundID, sock string) string {
+	if !tmuxSessionIDRE.MatchString(boundID) {
+		boundID = ""
+	}
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`unset TMUX TMUX_PANE; ` +
+		`tid="$2"; tsock="$3"; ` +
+		tmuxCmdHelperSh + `; ` +
+		`exec_tmux() { case "$tsock" in '') exec tmux -u "$@" ;; /*) exec tmux -u -S "$tsock" "$@" ;; *) exec tmux -u -L "$tsock" "$@" ;; esac; }; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
-		`exec tmux -u capture-pane -p -J -S -3000 -t "=$1:"`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`if [ -z "$tid" ]; then ` +
+		tmuxFindSessionByNameSh +
+		`tid="$cur_id"; ` +
+		`fi; ` +
+		`[ -n "$tid" ] || exit 1; ` +
+		`exec_tmux capture-pane -p -J -S -3000 -t "$tid:"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(boundID) + " " + sshx.QuoteShell(sock)
 }
 
 // GET /api/sessions/{id}/scrollback
@@ -1553,13 +1705,13 @@ func (s *Server) apiSessionScrollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	persistence, muxName := sess.MuxSnapshot()
-	if persistence != store.PersistTmux || !tmuxNameRE.MatchString(muxName) {
+	if persistence != store.PersistTmux || !validTmuxSessionName(muxName) {
 		writeError(w, http.StatusBadRequest, "not_tmux", "scrollback capture is only available for tmux sessions")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), tmuxScrollbackCommand(muxName), tmuxScrollbackMaxBytes, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), tmuxScrollbackCommandWithTarget(muxName, sess.CurrentTmuxSessionID(), tmuxSocketOf(sess)), tmuxScrollbackMaxBytes, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	truncated := false
 	if err != nil {
 		if errors.Is(err, sshx.ErrOutputTooLarge) {
@@ -2277,7 +2429,12 @@ func hostConfig(h *store.Host) string {
 	if h.CredentialID != nil {
 		cred = *h.CredentialID
 	}
-	// (What a terminal runs in is chosen when it is opened, not a setting.)
+	// (What a terminal runs in is chosen when it is opened, not a setting;
+	// custom tmux socket is appended only when set so existing open_tabs and
+	// session_names rows for default-socket hosts stay forward-compatible.)
+	if h.TmuxSocket != "" {
+		return fmt.Sprintf("%d|%s|%d|%s|%s|%d|tmux:%s", h.ConnVersion, h.Address, h.Port, h.Username, h.Auth, cred, h.TmuxSocket)
+	}
 	return fmt.Sprintf("%d|%s|%d|%s|%s|%d", h.ConnVersion, h.Address, h.Port, h.Username, h.Auth, cred)
 }
 

@@ -4,7 +4,7 @@ import { api, ApiError, choiceOf, errorText, type SessionInfo } from '../api'
 import { t } from '../i18n'
 import { local } from '../storage'
 import { Dialog, Field, useToast } from '../components/ui'
-import { notifySessionRenamed, validateDisplaySessionName, validateMuxSessionName } from './sessionRenamePolicy'
+import { notifySessionRenamed, validateDisplaySessionName, validateTmuxSessionName } from './sessionRenamePolicy'
 
 function initialNameOf(s: SessionInfo): string {
   if (s.persistence === 'tmux') return s.mux_session ?? ''
@@ -30,11 +30,11 @@ export function RenameSessionDialog({
   const [error, setError] = useState('')
 
   const validate = (raw: string): string => {
-    const err = isTmux ? validateMuxSessionName(raw) : validateDisplaySessionName(raw)
+    const err = isTmux ? validateTmuxSessionName(raw) : validateDisplaySessionName(raw)
     if (!err) return ''
     if (err === 'empty') return t('sessionRename.empty')
-    if (err === 'too_long') return t('sessionRename.tooLong')
-    return t(isTmux ? 'sessionRename.invalidMux' : 'sessionRename.invalidDisplay')
+    if (err === 'too_long') return t(isTmux ? 'sessionRename.tooLongTmux' : 'sessionRename.tooLong')
+    return t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay')
   }
 
   const submit = async (e: FormEvent) => {
@@ -78,7 +78,7 @@ export function RenameSessionDialog({
       onClose()
     } catch (err) {
       if (err instanceof ApiError && err.code === 'session_name_taken') setError(t('error.session_name_taken'))
-      else if (err instanceof ApiError && err.code === 'invalid_session_name') setError(t(isTmux ? 'sessionRename.invalidMux' : 'sessionRename.invalidDisplay'))
+      else if (err instanceof ApiError && err.code === 'invalid_session_name') setError(t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay'))
       else if (err instanceof ApiError && err.code === 'session_not_found') setError(t('error.session_not_found'))
       else setError(errorText(err))
       setBusy(false)
@@ -92,14 +92,14 @@ export function RenameSessionDialog({
         <Field
           label={t('sessionRename.label')}
           htmlFor="session-rename-input"
-          hint={isTmux ? t('sessionRename.muxHint') : undefined}
+          hint={isTmux ? t('sessionRename.tmuxHint') : undefined}
           error={error}
         >
           <input
             id="session-rename-input"
             className="input"
             type="text"
-            maxLength={64}
+            maxLength={isTmux ? 256 : 64}
             autoComplete="off"
             spellCheck={false}
             autoFocus

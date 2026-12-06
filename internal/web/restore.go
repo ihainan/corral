@@ -222,7 +222,9 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	t, out.t = cur, cur
 	// (Names as an open takes them: the command quotes them, but a record
 	// is read back, not asked for.)
-	if !tmuxNameRE.MatchString(t.Name) || (t.Kind != store.PersistTmux && t.Kind != store.PersistHerdr) {
+	validRec := (t.Kind == store.PersistTmux && validTmuxSessionName(t.Name)) ||
+		(t.Kind == store.PersistHerdr && herdrNameRE.MatchString(t.Name))
+	if !validRec {
 		drop("skipped:bad_record")
 		return
 	}
@@ -355,7 +357,8 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 
 	// Still there?
 	opts := term.StartOptions{Cols: t.Cols, Rows: t.Rows, Persistence: t.Kind, HostConfig: t.HostConfig, AttachOnly: true, IdleSince: idle}
-	switch there, err := muxRunning(ctx, client, t); {
+	there, tmuxID, err := muxRunning(ctx, client, h.TmuxSocket, t)
+	switch {
 	case ctx.Err() != nil:
 		keep(gone())
 		return
@@ -372,6 +375,8 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	switch t.Kind {
 	case store.PersistTmux:
 		opts.TmuxSession = t.Name
+		opts.TmuxSessionID = tmuxID
+		opts.TmuxSocket = h.TmuxSocket
 	case store.PersistHerdr:
 		if !t.HerdrDefault {
 			opts.HerdrSession = t.Name
@@ -497,29 +502,35 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 }
 
 // muxRunning: the record's tmux or herdr session is still at the host.
-func muxRunning(ctx context.Context, c *ssh.Client, t *store.OpenTab) (bool, error) {
+// For tmux, also returns the matched session's immutable #{session_id} ($N).
+func muxRunning(ctx context.Context, c *ssh.Client, tmuxSocket string, t *store.OpenTab) (bool, string, error) {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	switch t.Kind {
 	case store.PersistTmux:
-		installed, list, err := tmuxSessions(pctx, c)
+		installed, list, err := tmuxSessions(pctx, c, tmuxSocket)
 		if err != nil || !installed {
-			return false, err
+			return false, "", err
 		}
-		return slices.ContainsFunc(list, func(m tmuxSession) bool { return m.Name == t.Name }), nil
+		for _, m := range list {
+			if m.Name == t.Name {
+				return true, m.ID, nil
+			}
+		}
+		return false, "", nil
 	case store.PersistHerdr:
 		list, err := herdr.Discover(pctx, c)
 		if errors.Is(err, herdr.ErrNotInstalled) {
-			return false, nil
+			return false, "", nil
 		}
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		return slices.ContainsFunc(list, func(m herdr.SessionInfo) bool {
 			return m.Running && (t.HerdrDefault && m.Default || !t.HerdrDefault && !m.Default && m.Name == t.Name)
-		}), nil
+		}), "", nil
 	}
-	return false, nil
+	return false, "", nil
 }
 
 // dbOr: a database error, unless ctx ended (then why).

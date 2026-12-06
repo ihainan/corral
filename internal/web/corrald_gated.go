@@ -312,11 +312,19 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// would check mutable session_name instead. Fall back to SSH (which
 	// enforces atomic #{pid}+#{session_id}+#{pane_id}) rather than skipping
 	// ownership verification.
+	tmuxSockParam := ""
 	if req.Mode == "tmux" {
-		if !isDefaultTmuxSocketPath(tmuxTarget.SocketPath) {
-			return sshFallback()
-		}
 		hello := cl.LastHello()
+		customSock := (tmuxTarget.SocketPath != "" && !isDefaultTmuxSocketPath(tmuxTarget.SocketPath)) || sess.CurrentTmuxSocket() != ""
+		if customSock {
+			if hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
+				return sshFallback()
+			}
+			tmuxSockParam = tmuxTarget.SocketPath
+			if tmuxSockParam == "" {
+				tmuxSockParam = sess.CurrentTmuxSocket()
+			}
+		}
 		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
 			return sshFallback()
 		}
@@ -326,12 +334,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	params := proto.PaneSendParams{
-		OpID:      gw.NewWriteOpID(),
-		Mode:      req.Mode,
-		Session:   req.Session,
-		SessionID: tmuxTarget.SessionID,
-		ServerPID: tmuxTarget.ServerPID,
-		Pane:      req.Pane,
+		OpID:       gw.NewWriteOpID(),
+		Mode:       req.Mode,
+		Session:    req.Session,
+		SessionID:  tmuxTarget.SessionID,
+		ServerPID:  tmuxTarget.ServerPID,
+		TmuxSocket: tmuxSockParam,
+		Pane:       req.Pane,
 		Socket:    req.Socket,
 		PID:       req.PID,
 		Start:     req.Start,

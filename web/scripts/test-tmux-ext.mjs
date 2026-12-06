@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+const transpile = (code) =>
+  ts.transpileModule(code, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+const toDataUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+
+const openPickerUrl = toDataUrl(transpile(readSrc('../src/terminal/openPickerLogic.ts')))
+const renamePolicyUrl = toDataUrl(transpile(readSrc('../src/terminal/sessionRenamePolicy.ts')))
+const prefixRefreshUrl = toDataUrl(transpile(readSrc('../src/terminal/tmuxPrefixRefresh.ts')))
+
+const {
+  PICKER_PAGE_SIZE,
+  PICKER_SEARCH_THRESHOLD,
+  paginatePickerSessions,
+  filterUnopenedPickerSessions,
+} = await import(openPickerUrl)
+
+const {
+  validateTmuxSessionName,
+  validateTmuxSocket,
+  validateMuxSessionName,
+  isDuplicateMuxName,
+} = await import(renamePolicyUrl)
+
+const {
+  TMUX_PREFIX_FOCUS_THROTTLE_MS,
+  createTmuxPrefixRefresher,
+} = await import(prefixRefreshUrl)
+
+// 1. Picker pagination (>100 sessions not truncated, search + Show more 100 at a time)
+const many = Array.from({ length: 245 }, (_, i) => ({
+  id: `$${i}`,
+  name: i === 180 ? 'special space:中文' : `work-${String(i).padStart(3, '0')}`,
+  windows: 1,
+  attached: false,
+}))
+
+assert.equal(PICKER_PAGE_SIZE, 100)
+assert.equal(PICKER_SEARCH_THRESHOLD, 10)
+
+const p1 = paginatePickerSessions(many, '', PICKER_PAGE_SIZE)
+assert.equal(p1.total, 245)
+assert.equal(p1.filteredTotal, 245)
+assert.equal(p1.visible.length, 100)
+assert.equal(p1.hasMore, true)
+assert.equal(p1.remaining, 145)
+assert.equal(p1.nextStep, 100)
+
+const p2 = paginatePickerSessions(many, '', PICKER_PAGE_SIZE * 2)
+assert.equal(p2.visible.length, 200)
+assert.equal(p2.hasMore, true)
+assert.equal(p2.remaining, 45)
+assert.equal(p2.nextStep, 45)
+
+const p3 = paginatePickerSessions(many, '', PICKER_PAGE_SIZE * 3)
+assert.equal(p3.visible.length, 245)
+assert.equal(p3.hasMore, false)
+assert.equal(p3.remaining, 0)
+
+// Search filters across ALL 245 sessions (even ones beyond the first 100).
+const qMatch = paginatePickerSessions(many, '中文', PICKER_PAGE_SIZE)
+assert.equal(qMatch.total, 245)
+assert.equal(qMatch.filteredTotal, 1)
+assert.equal(qMatch.visible[0].id, '$180')
+assert.equal(qMatch.visible[0].name, 'special space:中文')
+assert.equal(qMatch.hasMore, false)
+
+const qNone = paginatePickerSessions(many, 'does-not-exist', PICKER_PAGE_SIZE)
+assert.equal(qNone.filteredTotal, 0)
+assert.equal(qNone.visible.length, 0)
+assert.equal(qNone.hasMore, false)
+
+// filterUnopenedPickerSessions preserves id field on tmux sessions.
+const unopened = filterUnopenedPickerSessions({
+  choose: {
+    tmux: true,
+    tmux_sessions: [
+      { id: '$0', name: 'open-one', windows: 1, attached: true },
+      { id: '$1', name: 'my space:name', windows: 2, attached: false },
+    ],
+    herdr: false,
+    herdr_sessions: [],
+  },
+  running: [{ id: 's1', kind: 'tmux', name: 'open-one', title: '', created_at: 1 }],
+  pending: 'tok',
+})
+assert.equal(unopened.tmux.length, 1)
+assert.equal(unopened.tmux[0].id, '$1')
+assert.equal(unopened.tmux[0].name, 'my space:name')
+
+// 2. Arbitrary tmux session name & tmux socket validation
+assert.equal(validateTmuxSessionName('hello world'), '')
+assert.equal(validateTmuxSessionName('proj.v1:dev'), '')
+assert.equal(validateTmuxSessionName('中文 会话'), '')
+assert.equal(validateTmuxSessionName('-dash'), '')
+assert.equal(validateTmuxSessionName('a'.repeat(256)), '')
+assert.equal(validateTmuxSessionName(''), 'empty')
+assert.equal(validateTmuxSessionName('a'.repeat(257)), 'too_long')
+assert.equal(validateTmuxSessionName('中'.repeat(86)), 'too_long') // 258 bytes
+assert.equal(validateTmuxSessionName('bad\nname'), 'invalid_chars')
+assert.equal(validateTmuxSessionName('bad\x1bname'), 'invalid_chars')
+assert.equal(validateTmuxSessionName('bad\x00name'), 'invalid_chars')
+// herdr validation remains strict
+assert.equal(validateMuxSessionName('bad.name'), 'invalid_chars')
+// tmux duplicate detection accounts for '.'/':' -> '_' normalization
+assert.equal(isDuplicateMuxName('tmux', 'a.b:c', ['a_b_c']), true)
+
+assert.equal(validateTmuxSocket(''), '')
+assert.equal(validateTmuxSocket('work_1.sock-a'), '')
+assert.equal(validateTmuxSocket('/tmp/my.sock'), '')
+assert.equal(validateTmuxSocket('/' + 'a'.repeat(255)), '')
+assert.equal(validateTmuxSocket('-f'), 'invalid')
+assert.equal(validateTmuxSocket('..'), 'invalid')
+assert.equal(validateTmuxSocket('a;id'), 'invalid')
+assert.equal(validateTmuxSocket('$(whoami)'), 'invalid')
+assert.equal(validateTmuxSocket('a\nb'), 'invalid')
+assert.equal(validateTmuxSocket('/tmp/bad\npath'), 'invalid')
+assert.equal(validateTmuxSocket('/' + 'a'.repeat(256)), 'invalid')
+
+// 3. Prefix key refresh controller: panel always refreshes, focus throttled to 30s,
+// preserves previous value on error/empty, updates immediately on change.
+assert.equal(TMUX_PREFIX_FOCUS_THROTTLE_MS, 30_000)
+
+let clock = 1_000_000
+let fetchCount = 0
+let nextResp = { tmux_prefix: 'C-a', refreshed: true }
+let shouldFail = false
+let currentPrefix = 'C-b'
+
+const refresher = createTmuxPrefixRefresher({
+  now: () => clock,
+  fetchPrefix: async () => {
+    fetchCount++
+    if (shouldFail) throw new Error('network error')
+    return nextResp
+  },
+  onPrefix: (p) => {
+    currentPrefix = p
+  },
+})
+
+// Focus triggers first refresh and updates prefix C-b -> C-a.
+assert.equal(await refresher.trigger('focus'), true)
+assert.equal(fetchCount, 1)
+assert.equal(currentPrefix, 'C-a')
+
+// Focus again within 30s is throttled (no extra fetch).
+clock += 15_000
+assert.equal(await refresher.trigger('focus'), false)
+assert.equal(fetchCount, 1)
+
+// Opening shortcut panel bypasses the 30s focus throttle and updates immediately.
+nextResp = { tmux_prefix: 'M-a', refreshed: true }
+assert.equal(await refresher.trigger('panel'), true)
+assert.equal(fetchCount, 2)
+assert.equal(currentPrefix, 'M-a')
+
+// Focus after 30s runs again; on failure, previous prefix M-a is preserved.
+clock += 30_000
+shouldFail = true
+assert.equal(await refresher.trigger('focus'), false)
+assert.equal(fetchCount, 3)
+assert.equal(currentPrefix, 'M-a')
+
+// Empty response also preserves previous prefix M-a.
+shouldFail = false
+nextResp = { tmux_prefix: '', refreshed: false }
+assert.equal(await refresher.trigger('panel'), false)
+assert.equal(fetchCount, 4)
+assert.equal(currentPrefix, 'M-a')
+
+// Dispose suppresses late updates.
+refresher.dispose()
+nextResp = { tmux_prefix: 'C-z', refreshed: true }
+assert.equal(await refresher.trigger('panel'), false)
+assert.equal(currentPrefix, 'M-a')
+
+// 4. Static wiring checks
+const hostEditSrc = readSrc('../src/pages/HostEdit.tsx')
+assert.match(hostEditSrc, /id="h-tmux-socket"/)
+assert.match(hostEditSrc, /tmux_socket:\s*tmuxSocket\.trim\(\)/)
+
+const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
+assert.match(openPickerSrc, /pick-search-input/)
+assert.match(openPickerSrc, /pick-more/)
+assert.match(openPickerSrc, /session_id:\s*s\.id/)
+
+const termSrc = readSrc('../src/pages/Terminal.tsx')
+assert.match(termSrc, /createTmuxPrefixRefresher/)
+assert.match(termSrc, /\/tmux-prefix/)
+
+console.log('tmux-ext: all tests passed')

@@ -33,7 +33,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Added PWA keyboard shortcuts (`⌘T` / `Ctrl+Shift+T`, `⌘1`–`⌘9`, `⌘⇧[` / `⌘⇧]`) and expanded the Ctrl shortcut panel (`herdr` workspace/pane actions, `Ctrl+\`, Claude Code and Codex shortcuts).
 - Added multi-domain support (`CORRAL_EXTRA_URLS`) for accessing the same gateway over additional origins.
 - Added `Ctrl+Shift+C` to copy the terminal selection on Linux and Windows (`Ctrl+C` still sends an interrupt).
-- The `tmux` shortcut panel now sends the session's actual prefix key (for example `C-a`), falling back to `C-b` when it cannot be read.
+- The `tmux` shortcut panel now sends the session's actual prefix key (for example `C-a`), falling back to `C-b` when it cannot be read, and refreshes the active prefix automatically when the shortcut panel opens or when the terminal regains focus (at most once every 30 seconds), preserving the last known value if a refresh fails.
+- Added optional per-host custom `tmux` socket configuration (**Edit host → Advanced → tmux socket**, accepting `-L` socket names or `-S` absolute paths) applied consistently across session listing, attach/create/rename/end, per-pane watching, conversation reads and sends, `corrald`, and restart restoration.
+- Added support for arbitrary `tmux` session names up to 256 UTF-8 bytes without control characters (including spaces, `.`, `:`, `-`-prefixed names, and non-ASCII text), targeting sessions internally by immutable `#{session_id}` (`$N`).
+- Removed the 100-session truncation cap for `tmux` sessions in the host open picker, adding search filtering and **Show more** pagination (100 sessions per page) on both desktop and mobile.
 
 #### Voice input
 - Added server-side speech-to-text voice dictation in both the agent conversation composer and terminal composer (`/api/speech/transcribe`), supporting 16 kHz mono PCM16 WAV uploads up to 120 seconds / 4 MiB.

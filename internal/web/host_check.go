@@ -80,6 +80,10 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		if b.Persistence == "" {
 			b.Persistence, b.TmuxSession, b.HerdrSession = h.Persistence, h.TmuxSession, h.HerdrSession
 		}
+		if b.TmuxSocket == nil {
+			cur := h.TmuxSocket
+			b.TmuxSocket = &cur
+		}
 	}
 	if err := s.validateHost(ctx, u, b.ID, &b.hostBody); err != nil {
 		if !writeFieldError(w, err) {
@@ -127,8 +131,12 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			return t, nil, false
 		}
 	}
+	tmuxSocket := ""
+	if b.TmuxSocket != nil {
+		tmuxSocket = *b.TmuxSocket
+	}
 	// (A host of its own to ask the store about: what the form says, the user's.)
-	form := &store.Host{OwnerID: u.ID, Name: b.Name, Address: b.Address, Port: b.Port, Username: b.Username, Auth: b.Auth, JumpHostID: b.JumpHostID}
+	form := &store.Host{OwnerID: u.ID, Name: b.Name, Address: b.Address, Port: b.Port, Username: b.Username, Auth: b.Auth, TmuxSocket: tmuxSocket, JumpHostID: b.JumpHostID}
 	if h != nil {
 		form.ID = h.ID
 	}
@@ -191,7 +199,7 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 			// probe started before a herdr install succeeded cannot later wipe
 			// the succeeded install state.
 			probeStartedAt = time.Now()
-			caps = probeHostCapabilities(ctx, res.Client, probeStartedAt.Unix())
+			caps = probeHostCapabilities(ctx, res.Client, probeStartedAt.Unix(), form.TmuxSocket)
 		}
 		res.Client.Close()
 	}
@@ -492,6 +500,10 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 		if b.Persistence == "" {
 			b.Persistence, b.TmuxSession, b.HerdrSession = h.Persistence, h.TmuxSession, h.HerdrSession
 		}
+		if b.TmuxSocket == nil {
+			cur := h.TmuxSocket
+			b.TmuxSocket = &cur
+		}
 		if err := s.validateHost(r.Context(), u, h.ID, b); err != nil {
 			errResp = true
 			if !writeFieldError(gw, err) {
@@ -517,6 +529,9 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 		oldCred := h.CredentialID
 		oldAuth := h.Auth
 		h.Name, h.Address, h.Port, h.Username, h.Persistence, h.TmuxSession = b.Name, b.Address, b.Port, b.Username, b.Persistence, b.TmuxSession
+		if b.TmuxSocket != nil {
+			h.TmuxSocket = *b.TmuxSocket
+		}
 		h.HerdrSession = b.HerdrSession
 		h.Auth = store.AuthKey
 		h.CredentialID = b.CredentialID

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
@@ -108,11 +109,11 @@ func sanitizeTmuxText(s string, maxRunes int) string {
 }
 
 func isValidTmuxSocketPath(s string) bool {
-	if s == "" || len(s) > 256 || !strings.HasPrefix(s, "/") {
+	if s == "" || len(s) > 256 || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
 			return false
 		}
 	}
@@ -2540,6 +2541,10 @@ func (w *tmuxHostWatcher) pickClientAndSocket() (*ssh.Client, *term.Session, str
 			_, s := ws.sess.CurrentTmuxServerIdentity()
 			if s != "" {
 				sock = s
+			} else if cfgSock := ws.sess.CurrentTmuxSocket(); cfgSock != "" {
+				sock = cfgSock
+			} else if ws.host != nil && ws.host.TmuxSocket != "" {
+				sock = ws.host.TmuxSocket
 			}
 		}
 	}
@@ -2785,9 +2790,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				sess.SetTmuxIdentity(it.boundID, it.boundServerPID, it.boundSocketPath)
 			}
 			// Reflect external `tmux rename-session` in gateway display state
-			// (read-only: never mutates user tmux). Only persist names matching
-			// tmuxNameRE so restore.go keeps accepting the tab on restart.
-			if it.resolvedName != "" && tmuxNameRE.MatchString(it.resolvedName) && it.resolvedName != sess.CurrentTmuxSession() {
+			// (read-only: never mutates user tmux). Only persist valid names so
+			// restore.go keeps accepting the tab on restart.
+			if it.resolvedName != "" && validTmuxSessionName(it.resolvedName) && it.resolvedName != sess.CurrentTmuxSession() {
 				sess.SetTmuxSession(it.resolvedName)
 				nameUpdated = true
 				if w.mgr != nil && w.mgr.s != nil && w.mgr.s.store != nil {

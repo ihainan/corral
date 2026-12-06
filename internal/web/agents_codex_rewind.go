@@ -42,9 +42,10 @@ type rewindPane interface {
 // first found: each key pressed only while the pane is still that one,
 // that process alive in it (review fork2-1).
 type tmuxRewindPane struct {
-	sess    *term.Session
-	pane    string // (%N)
-	panePID string
+	sess     *term.Session
+	tmuxSock string
+	pane     string // (%N)
+	panePID  string
 	// (Its Codex: the pane's process itself — its login shell exec's it — or,
 	// where that is npm's node, which keeps itself and starts Codex under it
 	// on a Node without execve, its one child named codex: by pid and start,
@@ -100,7 +101,7 @@ func tmuxMadePane(sess *term.Session, out string) (tmuxRewindPane, bool) {
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) == 3 && f[0] == "pane" && tmuxPane.MatchString(f[1]) && isDigits(f[2]) {
-			return tmuxRewindPane{sess: sess, pane: f[1], panePID: f[2]}, true
+			return tmuxRewindPane{sess: sess, tmuxSock: tmuxSocketOf(sess), pane: f[1], panePID: f[2]}, true
 		}
 	}
 	return tmuxRewindPane{}, false
@@ -109,7 +110,8 @@ func tmuxMadePane(sess *term.Session, out string) (tmuxRewindPane, bool) {
 // tmuxRewindCheck: the pane is still the one found, its process alive in it.
 // (Run by sh, whatever the account's shell: zsh does not split words — review fork4b-4.)
 func (p tmuxRewindPane) check() string {
-	c := `[ "$(tmux display-message -p -t ` + sshx.QuoteShell(p.pane) + ` '#{pane_pid} #{pane_dead}' 2>/dev/null)" = ` + sshx.QuoteShell(p.panePID+" 0") + ` ] || exit 3; `
+	sock := sanitizeTmuxSocketArg(p.tmuxSock)
+	c := `tsock=` + sshx.QuoteShell(sock) + `; ` + tmuxCmdHelperSh + `; [ "$(tcmd display-message -p -t ` + sshx.QuoteShell(p.pane) + ` '#{pane_pid} #{pane_dead}' 2>/dev/null)" = ` + sshx.QuoteShell(p.panePID+" 0") + ` ] || exit 3; `
 	if p.cxPID != "" {
 		// (And its Codex still that one: its start — review fork7-2.)
 		// (And in front on its terminal: a key the pane takes goes to what is
@@ -125,22 +127,22 @@ func (p tmuxRewindPane) press(ctx context.Context, key string) error {
 	if key == "ctrl+c" {
 		k = "C-c"
 	}
-	_, err := rewindSend(ctx, p.sess, p.check()+"tmux send-keys -t "+sshx.QuoteShell(p.pane)+" "+sshx.QuoteShell(k), 1<<10)
+	_, err := rewindSend(ctx, p.sess, p.check()+"tcmd send-keys -t "+sshx.QuoteShell(p.pane)+" "+sshx.QuoteShell(k), 1<<10)
 	return notSent(err)
 }
 
 func (p tmuxRewindPane) typeText(ctx context.Context, text string) error {
-	_, err := rewindSend(ctx, p.sess, p.check()+"tmux send-keys -l -t "+sshx.QuoteShell(p.pane)+" -- "+sshx.QuoteShell(text), 1<<10)
+	_, err := rewindSend(ctx, p.sess, p.check()+"tcmd send-keys -l -t "+sshx.QuoteShell(p.pane)+" -- "+sshx.QuoteShell(text), 1<<10)
 	return notSent(err)
 }
 
 func (p tmuxRewindPane) title(ctx context.Context) (string, error) {
-	out, err := rewindExec(ctx, p.sess, p.check()+"tmux -u display-message -p -t "+sshx.QuoteShell(p.pane)+" '#{pane_title}'", 4<<10)
+	out, err := rewindExec(ctx, p.sess, p.check()+"tcmd display-message -p -t "+sshx.QuoteShell(p.pane)+" '#{pane_title}'", 4<<10)
 	return strings.TrimRight(string(out), "\n"), err
 }
 
 func (p tmuxRewindPane) screen(ctx context.Context) (string, error) {
-	out, err := rewindExec(ctx, p.sess, p.check()+"tmux -u capture-pane -p -t "+sshx.QuoteShell(p.pane), 256<<10)
+	out, err := rewindExec(ctx, p.sess, p.check()+"tcmd capture-pane -p -t "+sshx.QuoteShell(p.pane), 256<<10)
 	return string(out), err
 }
 

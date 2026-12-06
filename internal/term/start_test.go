@@ -343,8 +343,8 @@ func TestTmuxStartCommandsEnableSessionMouse(t *testing.T) {
 		cmd  string
 		want string
 	}{
-		{"attach_or_create", TmuxCommand("work"), `new-session -A -s "$1" \; set-option -t "=$1:" -q mouse on`},
-		{"new_only", TmuxNewCommand("work"), `new-session -s "$1" \; set-option -t "=$1:" -q mouse on`},
+		{"attach_or_create", TmuxCommand("work"), `new-session -A -s "$1" \; set-option -q mouse on`},
+		{"new_only", TmuxNewCommand("work"), `new-session -s "$1" \; set-option -q mouse on`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

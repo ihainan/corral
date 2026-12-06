@@ -218,7 +218,7 @@ func sanitizeTmuxTarget(id tmuxTargetID) tmuxTargetID {
 	if !isDigits(id.ServerPID) {
 		id.ServerPID = ""
 	}
-	if !isValidTmuxSocketPath(id.SocketPath) {
+	if !isValidTmuxSocket(id.SocketPath) {
 		id.SocketPath = ""
 	}
 	return id
@@ -229,6 +229,9 @@ func tmuxTargetOf(sess *term.Session) tmuxTargetID {
 		return tmuxTargetID{}
 	}
 	srv, sock := sess.CurrentTmuxServerIdentity()
+	if sock == "" {
+		sock = sess.CurrentTmuxSocket()
+	}
 	return sanitizeTmuxTarget(tmuxTargetID{
 		SessionID:  sess.CurrentTmuxSessionID(),
 		ServerPID:  srv,
@@ -252,7 +255,7 @@ func (s *Server) ensureTmuxTarget(ctx context.Context, sess *term.Session) tmuxT
 // Verifies #{pid} (when pidwant is non-empty), #{session_id} == sidwant, and
 // #{pane_id} == pane on the bound tmux socket without mutating tmux state.
 const tmuxCheckPaneSh = `unset TMUX TMUX_PANE
-tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+` + tmuxCmdHelperSh + `
 check_tmux_pane() {
   [ -n "$sidwant" ] || return 1
   _ti=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id}' 2>/dev/null 9>&- | head -c 160 | tr -d '\n')
@@ -300,7 +303,7 @@ func convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, tmuxServerPID, tmuxSoc
 	if !isDigits(tmuxServerPID) {
 		tmuxServerPID = ""
 	}
-	if !isValidTmuxSocketPath(tmuxSocketPath) {
+	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
 	return convoLocateWithSession("tmux", tmuxName, tmuxPane, "", "", tmuxSessionID, tmuxServerPID, tmuxSocketPath)
@@ -311,7 +314,7 @@ func convoLocateTmuxAllCommand() string {
 }
 
 func convoLocateTmuxAllWithSocket(tmuxSocketPath string) string {
-	if !isValidTmuxSocketPath(tmuxSocketPath) {
+	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
 	return convoLocateWithSession("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath)
@@ -320,7 +323,7 @@ func convoLocateTmuxAllWithSocket(tmuxSocketPath string) string {
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
 // pane's server PID, session ID, TTY, and title without scanning /proc.
 func tmuxCheckPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
-	if !isValidTmuxSocketPath(socketPath) {
+	if !isValidTmuxSocket(socketPath) {
 		socketPath = ""
 	}
 	if !tmuxSessionIDRE.MatchString(boundID) {
@@ -334,12 +337,21 @@ func tmuxCheckPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane st
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
-sock=$1 name=$2 sidwant=$3 pidwant=$4 pane=$5
+tsock=$1 name=$2 sidwant=$3 pidwant=$4 pane=$5
 [ -n "$pane" ] || { printf 'panemissing=1\0'; exit 0; }
-tcmd() { if [ -n "$sock" ]; then tmux -u -S "$sock" "$@"; else tmux -u "$@"; fi; }
+` + tmuxCmdHelperSh + `
 want=$sidwant
 if [ -z "$want" ] && [ -n "$name" ]; then
-  want=$(tcmd display-message -p -t "=$name:" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
+  us=$(printf '\037')
+  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { want="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { want="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
 fi
 info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
 [ -n "$info" ] || { printf 'panemissing=1\0'; exit 0; }
@@ -417,7 +429,7 @@ func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
 func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
-tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+` + tmuxCmdHelperSh + `
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
@@ -432,15 +444,25 @@ if [ "$mode" = tmux_all ]; then
   fi
 elif [ "$mode" = tmux ]; then
   unset TMUX TMUX_PANE
-  sess_tgt="=$2:"
-  if [ -n "$sidwant" ]; then sess_tgt="$sidwant:"; fi
-  t=$(tcmd display-message -p -t "$sess_tgt" '#{pane_id} #{pid} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
+  want=$sidwant
+  if [ -z "$want" ] && [ -n "$2" ]; then
+    us=$(printf '\037')
+    esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g')
+    while IFS= read -r line; do
+      case "$line" in
+        *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$2" ] && { want="$id"; break; } ;;
+        *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { want="$id"; break; } ;;
+      esac
+    done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+  fi
+  t=
+  if [ -n "$want" ]; then
+    t=$(tcmd display-message -p -t "$want:" '#{pane_id} #{pid} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
+  fi
   printf 'tmux=%s\0' "$t"
   if [ -n "$3" ]; then
-    want=$sidwant
-    if [ -z "$want" ]; then
-      want=$(tcmd display-message -p -t "=$2:" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
-    fi
     got_info=$(tcmd display-message -p -t "$3" '#{pid} #{session_id}' 2>/dev/null | head -c 96 | tr -d '\n')
     got_pid=${got_info%% *}
     got=${got_info#* }
@@ -5414,7 +5436,7 @@ shift 9
 gate=$1
 shift
 if [ "$mode" = tmux ]; then unset TMUX TMUX_PANE; fi
-tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+` + tmuxCmdHelperSh + `
 _tmux_live_pid=
 check_tmux_pane() {
   [ "$mode" = tmux ] || return 0
@@ -5932,8 +5954,7 @@ gate_enter() {
       printf '%s\n' "$os" | awk 'PALETTEAWK'; then
       if [ "$mode" = tmux ]; then
         check_tmux_pane || exit 22
-        if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Escape 9>&- || exit 6
-        else tmux send-keys -t "$p" Escape 9>&- || exit 6; fi
+        case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
       sleep 0.3
     fi
@@ -6023,8 +6044,7 @@ taken() {
     gate_enter
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
-      if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Enter 9>&- || exit 18
-      else tmux send-keys -t "$p" Enter 9>&- || exit 18; fi
+      tcmd send-keys -t "$p" Enter 9>&- || exit 18
     else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" enter >/dev/null 2>&1 9>&- || exit 18; fi
   done
 }
@@ -6201,8 +6221,7 @@ if [ "$mode" = tmux ]; then
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
         check_tmux_pane || exit 22
-        if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" "$k" 9>&- || exit 6
-        else tmux send-keys -t "$p" "$k" 9>&- || exit 6; fi
+        tcmd send-keys -t "$p" "$k" 9>&- || exit 6
         dv_moved=1
       fi
     done
@@ -6235,14 +6254,11 @@ if [ "$mode" = tmux ]; then
   gate_enter
   check_tmux_pane || exit 22
   if [ -n "$tabsend" ]; then
-    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Tab 9>&- || exit 5
-    else tmux send-keys -t "$p" Tab 9>&- || exit 5; fi
+    tcmd send-keys -t "$p" Tab 9>&- || exit 5
   elif [ -n "$altmsend" ]; then
-    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" M-m 9>&- || exit 5
-    else tmux send-keys -t "$p" M-m 9>&- || exit 5; fi
+    tcmd send-keys -t "$p" M-m 9>&- || exit 5
   else
-    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Enter 9>&- || exit 5
-    else tmux send-keys -t "$p" Enter 9>&- || exit 5; fi
+    tcmd send-keys -t "$p" Enter 9>&- || exit 5
   fi
   taken
   screen
@@ -8865,7 +8881,7 @@ func codexPaneStillFresh(panes map[string]codexPane, pane string, pid, start int
 func (s *Server) codexStillFresh(ctx context.Context, sess *term.Session, socket, pane string, pid, start int64, interactive bool) (bool, error) {
 	switch {
 	case sess.CurrentPersistence() == "tmux":
-		socket = "tmux" // (codexPanesCommand: the user's tmux server)
+		socket = codexTmuxSocketArg(tmuxSocketOf(sess)) // (codexPanesCommand: the session's tmux server)
 	case sess.CurrentPersistence() != "herdr" || socket == "":
 		return false, nil
 	}

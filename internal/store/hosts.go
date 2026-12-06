@@ -111,6 +111,7 @@ type Host struct {
 	JumpHostID      *int64 `json:"jump_host_id"` // reached through this host of the same owner
 	Persistence     string `json:"persistence"`
 	TmuxSession     string `json:"tmux_session"`
+	TmuxSocket      string `json:"tmux_socket,omitempty"`
 	HerdrSession    string `json:"herdr_session"`
 	CreatedAt       int64  `json:"created_at"`
 	UpdatedAt       int64  `json:"updated_at"`
@@ -131,7 +132,7 @@ type Host struct {
 	Diagnostics          *HostDiagnostics `json:"diagnostics,omitempty"`
 }
 
-const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
+const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
 
 func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	h := &Host{}
@@ -140,7 +141,7 @@ func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	var capsCheckedAt int64
 	var hintsMuted int
 	err := row.Scan(&h.ID, &h.OwnerID, &h.Name, &h.Address, &h.Port, &h.Username, &h.Auth, &cred,
-		&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump,
+		&h.Persistence, &h.TmuxSession, &h.TmuxSocket, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump,
 		&capsJSON, &capsCheckedAt, &hintsMuted)
 	if err != nil {
 		return nil, notFound(err)
@@ -226,9 +227,9 @@ func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, jump_host_id)
-		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
-		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, now, now, h.JumpHostID}, args...)...)
+		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, jump_host_id)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
+		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, now, now, h.JumpHostID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +269,7 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 	}
 	defer tx.Rollback()
 	cond, args := jumpOK(h.OwnerID, h.ID, h.JumpHostID, h.Auth)
-	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, h.JumpHostID, s.unix(), bump,
+	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, h.JumpHostID, s.unix(), bump,
 		h.OwnerID, h.ID, h.Version}, args...)
 	credCond := ""
 	if h.Auth == AuthKey {
@@ -280,7 +281,7 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
 	}
 	res, err := tx.ExecContext(ctx,
-		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?,
+		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?, tmux_socket = ?,
 		   herdr_session = ?, jump_host_id = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
 		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond+policyCond,
 		queryArgs...)

@@ -455,7 +455,7 @@ func (s *Server) runHerdrInstallJob(
 	s.updateHerdrJob(key, job, func(st *herdrInstallStatus) {
 		st.Step = "refreshing"
 	})
-	caps := probeHostCapabilities(ctx, dialed.Client, time.Now().Unix())
+	caps := probeHostCapabilities(ctx, dialed.Client, time.Now().Unix(), h.TmuxSocket)
 	if caps == nil {
 		caps = &store.HostCapabilities{CheckedAt: time.Now().Unix()}
 	}

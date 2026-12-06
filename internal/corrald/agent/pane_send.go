@@ -352,6 +352,7 @@ func isLowerHex(s string) bool {
 // boxBefore, pasted, taken, readFinalScreen) mirror the script cleanly.
 type gatedRun struct {
 	ps        *PaneSender
+	tmux      *TmuxExecutor
 	ctx       context.Context
 	p         proto.PaneSendParams
 	pg        parsedGate
@@ -404,7 +405,7 @@ func (r *gatedRun) verifyTmuxOwnership() (string, bool) {
 		r.paneMoved = true
 		return "", false
 	}
-	gotPID, gotSID, gotPane, err := r.ps.tmux.QueryPaneIdentity(r.ctx, r.p.Pane)
+	gotPID, gotSID, gotPane, err := r.tmux.QueryPaneIdentity(r.ctx, r.p.Pane)
 	if err != nil || gotSID != wantSID || gotPane != r.p.Pane || (r.p.ServerPID != "" && gotPID != r.p.ServerPID) {
 		r.paneMoved = true
 		return "", false
@@ -449,8 +450,18 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 	}
 	defer release()
 
+	tmuxExec := ps.tmux
+	if p.Mode == "tmux" && p.TmuxSocket != "" {
+		var err error
+		tmuxExec, err = ps.tmux.WithSocket(p.TmuxSocket)
+		if err != nil {
+			return proto.PaneSendResult{Exit: 4}
+		}
+	}
+
 	r := &gatedRun{
 		ps:        ps,
+		tmux:      tmuxExec,
 		ctx:       ctx,
 		p:         p,
 		pg:        pg,
@@ -525,7 +536,7 @@ func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
 		if _, ok := r.verifyTmuxOwnership(); !ok {
 			return nil, false
 		}
-		b, err := r.ps.tmux.CapturePane(r.ctx, r.p.Pane, false)
+		b, err := r.tmux.CapturePane(r.ctx, r.p.Pane, false)
 		if err != nil {
 			return nil, false
 		}
@@ -551,7 +562,7 @@ func (r *gatedRun) readANSIScreen(agyRecent bool) ([]byte, bool) {
 		if _, ok := r.verifyTmuxOwnership(); !ok {
 			return nil, false
 		}
-		b, err := r.ps.tmux.CapturePane(r.ctx, r.p.Pane, true)
+		b, err := r.tmux.CapturePane(r.ctx, r.p.Pane, true)
 		if err != nil {
 			return nil, false
 		}
@@ -828,7 +839,7 @@ func (r *gatedRun) front() bool {
 	}
 
 	if r.p.Mode == "tmux" {
-		rawTTY, err := r.ps.tmux.QueryPaneTTY(r.ctx, r.p.Pane)
+		rawTTY, err := r.tmux.QueryPaneTTY(r.ctx, r.p.Pane)
 		if err != nil {
 			return false
 		}
@@ -962,7 +973,7 @@ func (r *gatedRun) waiting() {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return
 			}
-			raw, err := r.ps.tmux.QueryPaneTitle(r.ctx, r.p.Pane)
+			raw, err := r.tmux.QueryPaneTitle(r.ctx, r.p.Pane)
 			if err != nil {
 				return
 			}
@@ -1205,7 +1216,7 @@ func (r *gatedRun) gateEnter() int {
 				if _, ok := r.verifyTmuxOwnership(); !ok {
 					return exitTmuxPaneMoved
 				}
-				if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {
+				if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {
 					return 6
 				}
 			} else {
@@ -1288,7 +1299,7 @@ func (r *gatedRun) taken() int {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return exitTmuxPaneMoved
 			}
-			if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Enter"); err != nil {
+			if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Enter"); err != nil {
 				return 18
 			}
 		} else {
@@ -1409,14 +1420,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 					if _, ok := r.verifyTmuxOwnership(); !ok {
 						return errMenuPaneMoved
 					}
-					return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
+					return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
 				}); code != 0 {
 					return proto.PaneSendResult{Exit: code}
 				}
 				moved = true
 				continue
 			}
-			if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {
+			if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
 			moved = true
@@ -1430,7 +1441,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	defer func() {
 		if bufLoaded {
 			delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = r.ps.tmux.DeleteBuffer(delCtx, r.actionCap, bufName)
+			_ = r.tmux.DeleteBuffer(delCtx, r.actionCap, bufName)
 			cancel()
 		}
 	}()
@@ -1447,14 +1458,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 			}
-			if err := r.ps.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, part); err != nil {
+			if err := r.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, part); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
 			bufLoaded = true
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 			}
-			if err := r.ps.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
+			if err := r.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
 			bufLoaded = false
@@ -1463,7 +1474,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			}
 		}
 	} else {
-		if err := r.ps.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, r.p.Text); err != nil {
+		if err := r.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, r.p.Text); err != nil {
 			return proto.PaneSendResult{Exit: 4}
 		}
 		bufLoaded = true
@@ -1481,7 +1492,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 		}
 		r.typing = true
-		if err := r.ps.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
+		if err := r.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
 			return proto.PaneSendResult{Exit: 6}
 		}
 		bufLoaded = false
@@ -1512,7 +1523,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	} else if r.ls.altmsend {
 		submitKey = "M-m"
 	}
-	if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, submitKey); err != nil {
+	if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, submitKey); err != nil {
 		return proto.PaneSendResult{Exit: 5}
 	}
 
