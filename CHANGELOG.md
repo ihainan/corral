@@ -5,15 +5,17 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
-### Added
+### Changed
+- Answer cards for Claude Code questions (single-question, multi-tab, multi-select, Review page) and tool permission prompts now verify prompt identity by combining the pending `tool_use` instance ID from the session JSONL log with a shared semantic prompt fingerprint (`sem:` gate negotiated via `corrald` capability `reply_semantic_gate`), so live status bars, timers, background tasks, tips, and unknown footer lines no longer trigger false `screen_changed` refusals. Hosts without `corrald` or running older `corrald` binaries keep the existing `reply:` / `replycd:` path unchanged.
+- Step-by-step closed-loop verification on `sem:` key sequences confirms every arrow, tab, and checkbox transition against the live prompt state and pending `tool_use` instance before pressing Enter, allows at most one automatic retry only when zero keys were sent and both instance and semantics are unchanged, and halts with `partial_sent` without replaying if keys were already sent.
+- Answer card refusals now show specific bilingual explanations (already answered or new prompt, pane busy, unverifiable/unreadable prompt with an **Answer in terminal** action, or partial keys sent with step details).
+- The `tmux` shortcut panel re-reads the session's prefix key when it opens or the terminal regains focus (at most every 30 seconds) and keeps the last value if the read fails.
 
+### Added
+- Added in-memory answer-card refusal evidence recording (up to 200 entries, 24-hour retention, storing only the prompt region and structured parse summary) exposed to administrators via `GET /api/admin/reply-refusals` and the **Audit log → Answer card refusals** tab, plus per-reason `reply.refused` counts in `GET /api/admin/perf`.
 - Hosts can name a custom `tmux` socket (**Edit host → Advanced → tmux socket**): a socket name (`-L`) or an absolute path (`-S`, up to 100 bytes, no control characters, `\`, or `,`). Every `tmux` operation for that host uses it, including the open picker, per-pane watching, conversations, `corrald` and restart restoration.
 - `tmux` sessions with any name up to 256 UTF-8 bytes without control characters (spaces, `$`, `%`, `-`-prefixed and non-ASCII names) can be listed, opened, renamed and restored. Corral addresses sessions by `#{session_id}`, rejects `#` and trailing `;` when creating or renaming sessions, and normalizes `.` and `:` to `_` before sending to `tmux` (with a live preview hint in the UI).
 - The host open picker lists every `tmux` session instead of the first 100, with a search box and **Show more** (100 per page).
-
-### Changed
-
-- The `tmux` shortcut panel re-reads the session's prefix key when it opens or the terminal regains focus (at most every 30 seconds) and keeps the last value if the read fails.
 
 ### Fixed
 

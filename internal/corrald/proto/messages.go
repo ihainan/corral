@@ -74,11 +74,16 @@ const (
 	// FeatureTmuxCustomSocket indicates the daemon supports per-request
 	// tmux_socket (-L name or -S /abs/path) and arbitrary tmux session names.
 	FeatureTmuxCustomSocket = "tmux_custom_socket"
+	// FeatureReplySemanticGate indicates the daemon supports host-side
+	// sem:<contentHash>:<stateHash>:<hexInstanceID>[:<hexTarget>] semantic +
+	// instance prompt gates with closed-loop step verification and structured
+	// refusal evidence in PaneSendResult.
+	FeatureReplySemanticGate = "reply_semantic_gate"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
@@ -428,28 +433,41 @@ type AgentStatusEventData struct {
 // Text is base64-encoded in JSON ([]byte) so arbitrary input bytes survive
 // wire framing verbatim.
 type PaneSendParams struct {
-	OpID      string   `json:"op_id"`
-	Mode      string   `json:"mode"`
-	Session   string   `json:"session,omitempty"`
+	OpID       string   `json:"op_id"`
+	Mode       string   `json:"mode"`
+	Session    string   `json:"session,omitempty"`
 	SessionID  string   `json:"session_id,omitempty"`
 	ServerPID  string   `json:"server_pid,omitempty"`
 	TmuxSocket string   `json:"tmux_socket,omitempty"`
 	Pane       string   `json:"pane"`
-	Socket    string   `json:"socket,omitempty"`
-	PID       int64    `json:"pid"`
-	Start     int64    `json:"start"`
-	SID       string   `json:"sid"`
-	LenSpec   string   `json:"len_spec"`
-	Keys      []string `json:"keys,omitempty"`
-	Read      int      `json:"read,omitempty"`
-	Gate      string   `json:"gate,omitempty"`
-	Text      []byte   `json:"text,omitempty"`
+	Socket     string   `json:"socket,omitempty"`
+	PID        int64    `json:"pid"`
+	Start      int64    `json:"start"`
+	SID        string   `json:"sid"`
+	LenSpec    string   `json:"len_spec"`
+	Keys       []string `json:"keys,omitempty"`
+	Read       int      `json:"read,omitempty"`
+	Gate       string   `json:"gate,omitempty"`
+	Text       []byte   `json:"text,omitempty"`
+	LogPath    string   `json:"log_path,omitempty"`
+	PromptKind string   `json:"prompt_kind,omitempty"`
+	PromptTool string   `json:"prompt_tool,omitempty"`
 }
 
 // PaneSendResult is returned by pane.send.
-// Exit matches convoGated's shell exit codes (0-19) and Out holds the exact
-// stdout bytes (base64-encoded in JSON).
+// Exit matches convoGated's shell exit codes (0-24) and Out holds the exact
+// stdout bytes (base64-encoded in JSON). Refusal evidence fields are populated
+// on gate/step refusals so the gateway can record structured evidence without
+// storing full-screen text.
 type PaneSendResult struct {
-	Exit int    `json:"exit"`
-	Out  []byte `json:"out,omitempty"`
+	Exit          int    `json:"exit"`
+	Out           []byte `json:"out,omitempty"`
+	Stage         string `json:"stage,omitempty"`
+	KeyIndex      int    `json:"key_index,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	KeysSent      int    `json:"keys_sent,omitempty"`
+	PromptRegion  string `json:"prompt_region,omitempty"`
+	ParserVersion int    `json:"parser_version,omitempty"`
+	PromptSummary string `json:"prompt_summary,omitempty"`
+	Retried       bool   `json:"retried,omitempty"`
 }
