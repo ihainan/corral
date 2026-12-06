@@ -587,7 +587,7 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       if (told) return
       if (document.visibilityState !== 'visible') return void (pending = true)
       told = true
-      toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloadPage() })
+      toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloadPage() }, { sticky: true })
     }
     const seen = (v: string) => {
       if (loaded && v && v !== loaded) tell()

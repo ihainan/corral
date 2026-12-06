@@ -855,6 +855,12 @@ export interface ToastAction {
   run: () => void
 }
 
+export interface ToastOptions {
+  // Sticky toasts stay visible until the user runs the action or clicks close,
+  // and are not evicted by subsequent transient toasts.
+  sticky?: boolean
+}
+
 // Top-right corner notice variant (desktop-style notification with app icon,
 // two-line title + body, optional action button, and close button).
 export interface ToastNotice {
@@ -867,7 +873,7 @@ export interface ToastNotice {
 }
 
 export type ToastFn = {
-  (text: string, error?: boolean, action?: ToastAction): void
+  (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): void
   notice: (n: ToastNotice) => void
 }
 
@@ -879,30 +885,40 @@ interface ToastItem {
   corner?: boolean
   error?: boolean
   action?: ToastAction
+  sticky?: boolean
 }
 
-const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction) => void, {
+function appendNormalToast(xs: ToastItem[], next: ToastItem): ToastItem[] {
+  const corners = xs.filter((x) => x.corner)
+  const normal = xs.filter((x) => !x.corner)
+  if (next.sticky) return [...corners, ...normal, next]
+  const ephemeral = normal.filter((x) => !x.sticky)
+  const keep = new Set(ephemeral.slice(-2).map((x) => x.id))
+  return [...corners, ...normal.filter((x) => x.sticky || keep.has(x.id)), next]
+}
+
+const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
   notice: () => {},
 })
 const ToastCtx = createContext<ToastFn>(noopToast)
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
+  const nextId = useRef(1)
   const drop = useCallback((id: number) => setItems((xs) => xs.filter((x) => x.id !== id)), [])
   const push = useCallback<ToastFn>(
     Object.assign(
-      (text: string, error?: boolean, action?: ToastAction) => {
-        const id = Date.now() + Math.random()
-        setItems((xs) => {
-          const corners = xs.filter((x) => x.corner)
-          const normal = xs.filter((x) => !x.corner).slice(-2)
-          return [...corners, ...normal, { id, text, error, action }]
-        })
-        setTimeout(() => drop(id), action ? 12000 : error ? 5000 : 2600)
+      (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => {
+        const id = nextId.current++
+        const sticky = !!opts?.sticky
+        setItems((xs) => appendNormalToast(xs, { id, text, error, action, sticky }))
+        if (!sticky) {
+          setTimeout(() => drop(id), action ? 12000 : error ? 5000 : 2600)
+        }
       },
       {
         notice: (n: ToastNotice) => {
-          const id = Date.now() + Math.random()
+          const id = nextId.current++
           setItems((xs) => {
             const normal = xs.filter((x) => !x.corner)
             const corners = xs.filter((x) => x.corner).slice(-4)
@@ -1005,7 +1021,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div className="toasts" aria-live="polite">
         {normal.map((i) => (
-          <div key={i.id} className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '')} role={i.error ? 'alert' : 'status'}>
+          <div key={i.id} className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.sticky ? ' is-sticky' : '')} role={i.error ? 'alert' : 'status'}>
             {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
             <span>{i.text}</span>
             {i.action && (
@@ -1018,6 +1034,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 }}
               >
                 {i.action.label}
+              </button>
+            )}
+            {i.sticky && (
+              <button
+                type="button"
+                className="icon-btn toast-close"
+                onClick={() => drop(i.id)}
+                aria-label={t('common.close')}
+                title={t('common.close')}
+              >
+                <X size={16} />
               </button>
             )}
           </div>
