@@ -989,6 +989,27 @@ await run('narrow333-answerOption2AndOffscreenOption3', async () => {
     assert.equal(end.digest, 'd3')
   }
 
+  // One answer keeps the instance it began on: after the cursor move the
+  // screen reads as another prompt (toolu_B) that looks the same; the Enter
+  // is still sent for toolu_A, so the gateway refuses it rather than
+  // answering B.
+  {
+    const sent = []
+    let cur = { text: narrow333Term, digest: 'd1', instance_id: 'toolu_A' }
+    const target = {
+      key: 'test-pin',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push([b.keys.join(','), b.instance_id])
+        if (b.keys?.join(',') === 'down') cur = { text: afterDownTo2, digest: 'd2', instance_id: 'toolu_B' }
+        else if (b.keys?.join(',') === 'enter') cur = { text: afterAnswered, digest: 'd3' }
+      },
+    }
+    await pickWithEnter(target, cur, s0, 2, log)
+    assert.deepEqual(sent, [['down', 'toolu_A'], ['enter', 'toolu_A']], `every key of one answer for the instance it began on: ${JSON.stringify(sent)}`)
+  }
+
   // Answer option 3 (NOT on initial screen!): cursor 1 -> down,down -> list scrolls so
   // option 1 leaves viewport and options 2, ❯ 3, 4. Type something. appear -> enter -> done.
   const scrolledTo3 = [

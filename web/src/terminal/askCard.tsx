@@ -21,7 +21,14 @@ import { withAlive } from './steadyReply'
 // gateway checks that, on the host), each read again after until it shows
 // what the key was to do. A key whose fate is not known stops it all.
 
-type Screen = { text: string; digest: string; cut?: boolean }
+type Screen = {
+  text: string
+  digest: string
+  cut?: boolean
+  instance_id?: string
+  instance_status?: string
+  prompt_kind?: string
+}
 type Q = Extract<AskScreen, { kind: 'question' }>
 type AskLog = { call: ConvoTool; index: number }
 
@@ -168,9 +175,13 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // Keys, then the screen read again (now and then, for some three seconds
 // in all) until it shows what they were to do; the screen it then shows.
 // Not shown by then, or not read: not known what they did.
-async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean): Promise<Screen> {
+// pin: the prompt instance this answer began on. Every key of one answer is
+// sent for it, so if another prompt (even one that reads the same) has taken
+// its place between two keys, the gateway refuses instead of pressing on.
+async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string): Promise<Screen> {
+  const inst = pin || from.instance_id
   try {
-    await target.reply({ digest: from.digest, keys })
+    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys })
   } catch (e) {
     if (isCorraldUnknownResult(e) || refused(e)) throw e
     throw new Unsure()
@@ -197,14 +208,36 @@ export interface AskSubmitGuard {
   reset?: () => void
 }
 
-// Map a pre-send refusal ApiError to its specific user-facing message.
-// Only a genuine `screen_changed` refusal shows `reply.changed`; every other
-// error code (menu_unreadable, menu_changed, already_answered, not_waiting,
-// cannot_verify, busy, pane ownership, etc.) keeps its own message.
+// Whether a refusal code warrants showing a prominent "Answer in terminal"
+// action because Corral cannot confirm prompt identity, cannot read the menu,
+// or already sent partial keys/unknown outcome.
+export function refusalNeedsTerminal(code: string): boolean {
+  switch (code) {
+    case 'cannot_verify':
+    case 'menu_unreadable':
+    case 'partial_sent':
+    case 'typed_not_sent':
+    case 'corrald_unknown_result':
+    case 'not_waiting':
+      return true
+    default:
+      return false
+  }
+}
+
+// Map a pre-send or mid-sequence refusal ApiError to its specific user-facing
+// message. Only a genuine `screen_changed` refusal shows `reply.changed`; every
+// other error code explains specifically what happened and what the user can do.
 export function askRefusalText(e: ApiError): string {
   switch (e.code) {
     case 'screen_changed':
       return t('reply.changed')
+    case 'prompt_changed':
+      return t('reply.promptChanged')
+    case 'instance_changed':
+      return t('reply.instanceChanged')
+    case 'state_changed':
+      return t('reply.stateChanged')
     case 'menu_unreadable':
       return t('error.menu_unreadable')
     case 'menu_changed':
@@ -213,8 +246,27 @@ export function askRefusalText(e: ApiError): string {
       return t('reply.answered')
     case 'not_waiting':
       return t('reply.notWaiting')
-    case 'cannot_verify':
+    case 'cannot_verify': {
+      const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
+      if (detail === 'multiple_candidates') return t('reply.cannotVerifyMultiple')
+      if (detail === 'log_unreadable') return t('reply.cannotVerifyLogUnreadable')
+      if (detail === 'instance_not_found') return t('reply.cannotVerifyNoInstance')
       return t('error.cannot_verify')
+    }
+    case 'partial_sent': {
+      const n = typeof e.extra?.keys_sent === 'number' && e.extra.keys_sent > 0 ? e.extra.keys_sent : 1
+      const rawStage = typeof e.extra?.stage === 'string' ? e.extra.stage : ''
+      const keyIdx = typeof e.extra?.key_index === 'number' && e.extra.key_index > 0 ? e.extra.key_index : n
+      let stage = t('reply.stage.pre_submit')
+      if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
+      else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
+      else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
+      return t('reply.partialSent', { n, stage })
+    }
+    case 'typed_not_sent':
+      return t('reply.typedNotSent')
+    case 'corrald_unknown_result':
+      return t('corrald.unknownResult')
     case 'herdr_busy':
     case 'busy':
       return t('herdr.busy')
@@ -239,6 +291,7 @@ export function useDrive(
   const [error, setError] = useState('')
   // (For the call it was not known on: a later one is answered here again.)
   const [unsureOn, setUnsureOn] = useState('')
+  const [refusalCode, setRefusalCode] = useState('')
   const unsure = !!unsureOn && unsureOn === callId
   const inFlightRef = useRef(false)
   const startRef = useRef(onStart)
@@ -253,6 +306,7 @@ export function useDrive(
     startRef.current?.()
     setBusy(true)
     setError('')
+    setRefusalCode('')
     void Promise.resolve()
       .then(() => run(screen))
       .then((s) => (s && readAskScreen(s.text).kind !== 'unknown' ? set(s) : onDone()))
@@ -260,11 +314,20 @@ export function useDrive(
         optsRef.current?.guard?.reset?.()
         if (isCorraldUnknownResult(e)) {
           setUnsureOn(callId || '?')
+          setRefusalCode('corrald_unknown_result')
           setError(t('corrald.unknownResult'))
           void reload()
           return
         }
+        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
+          setUnsureOn(callId || '?')
+          setRefusalCode(e.code)
+          setError(askRefusalText(e))
+          void reload()
+          return
+        }
         if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setRefusalCode(e.code)
           setError(errorText(e))
           void reload()
           return
@@ -272,27 +335,32 @@ export function useDrive(
         // (The person's own words: refused before anything was typed, read
         // anew; typed, or Enter perhaps gone, said so and not tried again.)
         if (e instanceof NotAsShown) {
+          setRefusalCode('screen_changed')
           setError(t('reply.changed'))
           void reload()
           return
         }
         if (e instanceof Filled || e instanceof MaybeSent) {
           setUnsureOn(callId || '?')
+          setRefusalCode('partial_sent')
           setError(t(e instanceof Filled ? 'own.filled' : 'own.maybeSent'))
           void reload()
           return
         }
         if (e instanceof ApiError && e.code === 'not_waiting' && optsRef.current?.onNotWaiting) {
+          setRefusalCode('not_waiting')
           optsRef.current.onNotWaiting()
           return
         }
         if (!refused(e)) {
           setUnsureOn(callId || '?')
+          setRefusalCode('partial_sent')
           void reload()
         } else {
           if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
             optsRef.current?.onPaneOwnership?.()
           }
+          setRefusalCode(e instanceof ApiError ? e.code : '')
           setError(e instanceof ApiError ? askRefusalText(e) : t('error.internal'))
           void reload()
         }
@@ -302,7 +370,7 @@ export function useDrive(
         setBusy(false)
       })
   }
-  return { busy, error, unsure, drive, inFlight: () => inFlightRef.current }
+  return { busy, error, refusalCode, unsure, drive, inFlight: () => inFlightRef.current }
 }
 
 const at = (s: Screen) => readAskScreen(s.text)
@@ -316,6 +384,7 @@ const MAX_REFLOW_RETRIES = 3
 // same question, re-locates the cursor on the reflowed layout, and continues;
 // if the question actually changed or cannot be identified, refuses immediately.
 export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog, directDigit = false): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   let moves = 0
@@ -338,7 +407,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (!sameQ(q, q0, log)) throw new Unsure()
     if (directDigit && !q.partial && q.tabs.length === 0 && !q.beside) {
       try {
-        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log))
+        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -348,7 +417,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -359,7 +428,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want)
+      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want, pin)
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -372,6 +441,7 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
 // first when partial) and waits until the terminal screen reflects the flipped
 // tick while all other choices remain unchanged.
 export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   let moves = 0
@@ -403,7 +473,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
       const targetN = cur + (d > 0 ? keys.length : -keys.length)
       try {
-        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
+        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
@@ -425,6 +495,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
           (q.partial || x.partial
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
             : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
+        pin,
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -435,6 +506,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
 
 // Navigates to the Submit row of a multi-select question and presses Enter.
 export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?: AskLog): Promise<Screen> {
+  const pin = now.instance_id
   let s = now
   let reflows = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -459,7 +531,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     if (!sameQ(q, q0, log)) throw new Unsure()
     if (q.submit?.cursor) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -474,7 +546,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     const stepN = Math.min(4, left)
     const last = stepN === left
     try {
-      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor))
+      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor), pin)
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -743,6 +815,7 @@ const sameReview = (x: AskScreen, r0: R): x is R =>
 // digit shortcuts do not auto-submit on tabbed AskUserQuestion dialogs.
 // Re-verifies that answers and option labels stay unchanged before every step.
 export async function pickReview(target: ReplyTarget, now: Screen, n: number, expected?: R): Promise<Screen> {
+  const pin = now.instance_id
   const initial = at(now)
   const r0 = expected ?? (initial.kind === 'review' ? initial : null)
   if (!r0 || !sameReview(initial, r0)) throw new Unsure()
@@ -770,7 +843,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
       try {
-        return await step(target, s, ['enter'], (x) => !sameReview(x, r0))
+        return await step(target, s, ['enter'], (x) => !sameReview(x, r0), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -781,7 +854,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want)
+      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want, pin)
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue

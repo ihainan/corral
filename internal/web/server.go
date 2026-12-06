@@ -79,6 +79,8 @@ type Server struct {
 	herdrTimes             herdrServers     // when each herdr server's agents last changed (shared by its watchers)
 	replies                paneReplies      // answers to agents in herdr panes
 	countdowns             screenCountdowns // remembered countdown prompt digests for host-side replycd gate
+	semScreens             semScreenStore   // remembered semantic prompt + tool_use instance per screen digest
+	replyRefusals          replyRefusalStore // bounded in-memory answer-card refusal evidence (admin only)
 	rewinds                rewindStore      // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed              sync.Map         // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap          sync.Map         // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
@@ -512,6 +514,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/audit", AdminOnly, s.apiAdminAudit)
 	s.handle("GET /api/admin/audit/export", AdminOnly, s.apiAdminAuditExport)
 	s.handle("GET /api/admin/perf", AdminOnly, s.apiAdminPerf)
+	s.handle("GET /api/admin/reply-refusals", AdminOnly, s.apiAdminReplyRefusals)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)

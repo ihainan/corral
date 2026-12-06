@@ -1141,9 +1141,9 @@ type convoProc struct {
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
 	// tells herdr, as the pane that began it), not taken.
-	ocService   bool
-	piAmbiguous bool  // (pi) multiple pi processes share the same session directory
-	piMtime     int64 // (pi) latest session file mtime in unix ms (for comparison with started)
+	ocService     bool
+	piAmbiguous   bool  // (pi) multiple pi processes share the same session directory
+	piMtime       int64 // (pi) latest session file mtime in unix ms (for comparison with started)
 	herdrPane     string
 	herdrSocket   string
 	tmuxSocket    string // (TMUX is "<socket>,<server pid>,<session index>")
@@ -2664,24 +2664,24 @@ type convoState struct {
 	// named: bound by its conversation's name, its pane's title showing it
 	// (tmux, codexTmuxNamed): vouching for a press only with its title read
 	// anew then — it may have gone to another since (/new, /resume).
-	named        bool
-	more         bool   // the last read stopped before the end
-	status       string // (tmux) the process's own word: "busy", "idle", or "" when not known
-	skipping     bool   // in a line too long to keep, until its end
-	long         []byte // a line longer than a read, so far, its images' data left out (nil when not in one)
-	strip        b64Strip
-	ocCursor     int64 // (OpenCode) rows written since this are read next (unix ms)
-	ocCursorK    int   // (OpenCode) and, stopped within its millisecond, the last row read in it
-	ocCursorID   string
-	noReaderAt   time.Time // (OpenCode, Devin) when reading found no python3
-	dvTip              int64 // (Devin) the node its line was at when last read: what is after it is read next
-	dvLastLiveCanceled bool  // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
-	sub          bool      // a subagent's own log (see apiConversationSubagent)
-	sidechain    bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
-	rewindTarget string    // active pending rewind target message ID overlaid for this state's gen
-	runningSig   string    // last Running() id signature observed (nudges cmdProber on change)
-	freshMetaAt           time.Time    // cached fresh (no_log) model/effort
-	freshMetaFor          string       // agent:pid:start:session cache key
+	named                 bool
+	more                  bool   // the last read stopped before the end
+	status                string // (tmux) the process's own word: "busy", "idle", or "" when not known
+	skipping              bool   // in a line too long to keep, until its end
+	long                  []byte // a line longer than a read, so far, its images' data left out (nil when not in one)
+	strip                 b64Strip
+	ocCursor              int64 // (OpenCode) rows written since this are read next (unix ms)
+	ocCursorK             int   // (OpenCode) and, stopped within its millisecond, the last row read in it
+	ocCursorID            string
+	noReaderAt            time.Time // (OpenCode, Devin) when reading found no python3
+	dvTip                 int64     // (Devin) the node its line was at when last read: what is after it is read next
+	dvLastLiveCanceled    bool      // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
+	sub                   bool      // a subagent's own log (see apiConversationSubagent)
+	sidechain             bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
+	rewindTarget          string    // active pending rewind target message ID overlaid for this state's gen
+	runningSig            string    // last Running() id signature observed (nudges cmdProber on change)
+	freshMetaAt           time.Time // cached fresh (no_log) model/effort
+	freshMetaFor          string    // agent:pid:start:session cache key
 	freshMeta             *convo.Meta
 	freshMetaInvalidAfter atomic.Int64 // unix ns; invalidated immediately on Corral model/effort switch
 	freshMetaPID          atomic.Int64
@@ -6325,11 +6325,11 @@ fi`
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
-	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)     // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)              // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)             // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)                 // (see convo_opencode_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk) // (see convo_view.go)
+	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk)             // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", claudeBoxSqueezeAwk)
@@ -6665,14 +6665,15 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Start   int64  `json:"start"`
 		Session string `json:"session"`
 		Text    string `json:"text"`   // (send)
-		Model  string `json:"model"`  // (model: as the picker names it)
-		Effort string `json:"effort"` // (effort: a level of effortLevels)
+		Model   string `json:"model"`  // (model: as the picker names it)
+		Effort  string `json:"effort"` // (effort: a level of effortLevels)
 		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
 		// (reply: the screen answered, as screen gave it, and the keys
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
-		Digest string   `json:"digest"`
-		Keys   []string `json:"keys"`
-		Choice string   `json:"choice"`
+		Digest     string   `json:"digest"`
+		Keys       []string `json:"keys"`
+		Choice     string   `json:"choice"`
+		InstanceID string   `json:"instance_id"`
 		// (reply, Claude Code's: the text pasted into the row its prompt
 		// lets the person write in — a question's "Type something.", a
 		// permission's amend, a plan's "Tell Claude what to change" — and
@@ -6786,8 +6787,31 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	perfStart := time.Now()
 	modelsFastKept := false
 	outcome, reason := "refused", ""
+	replyGateForLog := ""
+	replyStage := "pre_submit"
+	replyKeyIndex := 0
+	replyKeysSent := 0
+	replyPromptRegion := ""
+	var replyPromptStruct *convo.PromptSemantic
+	replyAgentName := ""
 	defer func() {
 		s.perfRecordPress(what, perfStart, outcome, reason, modelsFastKept, sess.HostID)
+		if what == "reply" && outcome != "typed" && reason != "" && reason != "signed_out" && reason != "bad_request" {
+			s.recordReplyRefusal(ReplyRefusalRecord{
+				HostID:        sess.HostID,
+				HostName:      sess.HostName,
+				Pane:          b.Pane,
+				Agent:         replyAgentName,
+				GateType:      gateTypeOf(replyGateForLog),
+				Stage:         replyStage,
+				KeyIndex:      replyKeyIndex,
+				Reason:        reason,
+				ParserVersion: convo.PromptSemanticVersion,
+				KeysSent:      replyKeysSent,
+				PromptStruct:  replyPromptStruct,
+				PromptRegion:  replyPromptRegion,
+			})
+		}
 		// (Another process found in the pane, by whichever check — this
 		// one's, or a mode's, model's or effort's own on the host: the
 		// conversation looked for again before its next answer. Made before
@@ -6901,7 +6925,26 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		var once sync.Once
 		unlockAnswer = func() { once.Do(func() { s.replies.unlock(lock) }) }
 		if what == "reply" {
-			if lock.digest == b.Digest && time.Since(lock.at) < answeredFor {
+			// Dedup by prompt instance ID when known so consecutive
+			// identical-text prompts with distinct tool_use IDs never collide,
+			// while double-clicking the same prompt is still blocked.
+			// One prompt is answered in several replies (a cursor move, then
+			// Enter; one per tab of a multi-question prompt; the review's
+			// Submit), all with the same instance: a repeat is the same
+			// instance answered again from the same state, not merely the
+			// same instance.
+			wantInst := strings.TrimSpace(b.InstanceID)
+			wantState := ""
+			if se, ok := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); ok {
+				if wantInst == "" {
+					wantInst = se.instanceID
+				}
+				if se.sem != nil {
+					wantState = se.sem.FullHash
+				}
+			}
+			dupAnswered := time.Since(lock.at) < answeredFor && lock.repeats(b.Digest, wantInst, wantState)
+			if dupAnswered {
 				reason = "already_answered"
 				writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
 				return
@@ -7201,6 +7244,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
 		return
 	}
+	replyAgentName = front.agent
 	// (Claude Code's own keys and picker: not for Codex or OpenCode. A
 	// Codex in tmux is answered here, its screen read: in herdr, by herdr.)
 	codexAnswer := front.agent == "codex" && sess.CurrentPersistence() == "tmux" && (what == "screen" || what == "reply")
@@ -7362,7 +7406,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}
 	if what == "sent_missing" {
 		release := turn
-		turn = func() {}        // (the screen read gives it back, once it has ended on the host)
+		turn = func() {}                   // (the screen read gives it back, once it has ended on the host)
 		key := convoStateKey(sess, b.Pane) // (the conversation read for it: see apiConversationSubagent)
 		s.sentMissing(w, ctx, sess, b.Pane, socket, front.agent, text, key, b.Session, b.Ago, b.Only == "log", &outcome, &reason, release)
 		return
@@ -7381,7 +7425,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	if what == "screen" {
 		release := turn
 		turn = func() {} // (the screen read gives it back, once it has ended on the host)
-		s.convoScreen(w, ctx, sess, b.Pane, socket, &outcome, &reason, release)
+		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, &outcome, &reason, release)
 		return
 	}
 	if what == "panel_screen" {
@@ -7445,66 +7489,139 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	ended.Add(1)
 	gate := ""
 	menuWant := ""
+	semLogPath := ""
+	semPromptKind := ""
+	semPromptTool := ""
+	semInstanceID := ""
+	var semExpected *convo.PromptSemantic
 	switch {
 	case what == "reply":
-		gate = "reply:" + b.Digest
-		if front.agent == "claude" {
-			if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
-				gate = cdGate
+		useSem := false
+		if front.agent == "claude" && !b.Fill && text == "" && len(b.Keys) > 0 && s.corraldSupportsSemanticGate(sess) {
+			if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
+				useSem = true
+				semExpected = semEntry.sem
+				replyGateForLog = "sem"
+				replyPromptStruct = semEntry.sem
+				replyPromptRegion = semEntry.sem.RegionText
+				logPath := front.log
+				if logPath == "" {
+					logPath = semEntry.logPath
+				}
+				instID := semEntry.instanceID
+				instStatus := semEntry.instanceStatus
+				// If screen-time instance resolution was missing/unreadable/ambiguous,
+				// try one fresh log read before deciding to fail closed.
+				if instStatus != convo.InstanceOK || instID == "" {
+					fresh := s.resolveClaudePromptInstance(ctx, sess, logPath, semEntry.sem)
+					instID = fresh.ID
+					instStatus = fresh.Status
+				}
+				wantInst := strings.TrimSpace(b.InstanceID)
+				if wantInst != "" && instID != "" && wantInst != instID {
+					ended.Done()
+					reason = "instance_changed"
+					writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+					return
+				}
+				if instStatus != convo.InstanceOK || instID == "" {
+					ended.Done()
+					detail := string(instStatus)
+					switch instStatus {
+					case convo.InstanceAmbiguous:
+						detail = "multiple_candidates"
+					case convo.InstanceLogUnreadable:
+						detail = "log_unreadable"
+					default:
+						detail = "instance_not_found"
+					}
+					reason = detail
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
+					return
+				}
+				if keysHasEnter(b.Keys) {
+					wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
+					if rerr != nil || wantTarget == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
+					menuWant = wantTarget
+				}
+				semInstanceID = instID
+				semLogPath = logPath
+				semPromptKind = string(semEntry.sem.Kind)
+				semPromptTool = semEntry.sem.ToolName
+				gate = "sem:" + semEntry.sem.ContentHash + ":" + semEntry.sem.StateHash + ":" + hex.EncodeToString([]byte(instID))
+				if menuWant != "" {
+					gate += ":" + hex.EncodeToString([]byte(menuWant))
+				}
 			}
-		} else if front.agent == "codex" {
-			gate = "c" + gate // (its title says it waits)
-			if s.codexPlanAsked(ctx, sess, b.Pane, socket, b.Digest) {
-				gate = "p" + gate[1:] // (but not for "Implement this plan?": its screen does — codexPlanAsked)
-			}
-		} else if front.agent == "agy" {
-			gate = "a" + gate // (its input box is absent while it waits for an answer)
-		} else if front.agent == "devin" {
-			if len(b.Keys) == 0 {
-				ended.Done()
-				reason = "bad_request"
-				writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
-				return
-			}
-			gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 		}
-		// Any approval/choice-menu Enter reply (and every Devin reply) resolves
-		// the exact expected target (name + scope) from the live screen so every
-		// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-		if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
-			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-			res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-			scancel()
-			if isPaneMovedExit(err) {
-				ended.Done()
-				reason = "pane_moved"
-				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-				return
+		if !useSem {
+			gate = "reply:" + b.Digest
+			if front.agent == "claude" {
+				if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
+					gate = cdGate
+				}
+			} else if front.agent == "codex" {
+				gate = "c" + gate // (its title says it waits)
+				if s.codexPlanAsked(ctx, sess, b.Pane, socket, b.Digest) {
+					gate = "p" + gate[1:] // (but not for "Implement this plan?": its screen does — codexPlanAsked)
+				}
+			} else if front.agent == "agy" {
+				gate = "a" + gate // (its input box is absent while it waits for an answer)
+			} else if front.agent == "devin" {
+				if len(b.Keys) == 0 {
+					ended.Done()
+					reason = "bad_request"
+					writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
+					return
+				}
+				gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 			}
-			if errors.Is(err, sshx.ErrBusy) {
-				ended.Done()
-				reason = "busy"
-				writeSSHChannelsBusy(w)
-				return
-			}
-			if err != nil {
-				ended.Done()
-				reason = "no_screen"
-				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-				return
-			}
-			wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
-			if !ok {
-				ended.Done()
-				reason = code
-				writeError(w, http.StatusConflict, code, msg)
-				return
-			}
-			if wantTarget != "" {
-				menuWant = wantTarget
-				gate += ":" + hex.EncodeToString([]byte(wantTarget))
+			replyGateForLog = gate
+			// Any approval/choice-menu Enter reply (and every Devin reply) resolves
+			// the exact expected target (name + scope) from the live screen so every
+			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
+			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
+				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+				scancel()
+				if isPaneMovedExit(err) {
+					ended.Done()
+					reason = "pane_moved"
+					writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+					return
+				}
+				if errors.Is(err, sshx.ErrBusy) {
+					ended.Done()
+					reason = "busy"
+					writeSSHChannelsBusy(w)
+					return
+				}
+				if err != nil {
+					ended.Done()
+					reason = "no_screen"
+					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+					return
+				}
+				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
+				if !ok {
+					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
+					ended.Done()
+					reason = code
+					writeError(w, http.StatusConflict, code, msg)
+					return
+				}
+				if wantTarget != "" {
+					menuWant = wantTarget
+					gate += ":" + hex.EncodeToString([]byte(wantTarget))
+				}
 			}
 		}
+		replyGateForLog = gate
 	case front.agent == "devin" && what == "send":
 		// (Devin CLI: verify its input box is present, idle (not working), and
 		// empty before typing so messages never land on a draft, working spinner,
@@ -7872,26 +7989,81 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		in = "" // (Enter only: nothing pasted)
 	}
 	roundBeforePress := s.paneRound(sess.ID, b.Pane)
-	outBytes, err := s.runGated(ctx, sess, gatedReq{
-		Gate:      gate,
-		Mode:      sess.CurrentPersistence(),
-		Session:   sess.CurrentTmuxSession(),
-		Pane:      b.Pane,
-		Socket:    socket,
-		PID:       b.PID,
-		Start:     b.Start,
-		SID:       b.Session,
-		LenSpec:   lenSpec,
-		Keys:      press,
-		Read:      modeLines(what),
-		Text:      in,
-		MaxOut:    sendOut,
-		Release:   done,
-		AwaitSlot: pressSlotWait(what),
-		What:      what,
-		Agent:     front.agent,
-		MenuWant:  menuWant,
-	})
+	var refusalMeta *gatedRefusalMeta
+	var outBytes []byte
+	runOnce := func(rel func()) ([]byte, error) {
+		refusalMeta = nil
+		return s.runGated(ctx, sess, gatedReq{
+			Gate:       gate,
+			Mode:       sess.CurrentPersistence(),
+			Session:    sess.CurrentTmuxSession(),
+			Pane:       b.Pane,
+			Socket:     socket,
+			PID:        b.PID,
+			Start:      b.Start,
+			SID:        b.Session,
+			LenSpec:    lenSpec,
+			Keys:       press,
+			Read:       modeLines(what),
+			Text:       in,
+			MaxOut:     sendOut,
+			Release:    rel,
+			AwaitSlot:  pressSlotWait(what),
+			What:       what,
+			Agent:      front.agent,
+			MenuWant:   menuWant,
+			LogPath:    semLogPath,
+			PromptKind: semPromptKind,
+			PromptTool: semPromptTool,
+			RefusalOut: &refusalMeta,
+		})
+	}
+	if strings.HasPrefix(gate, "sem:") {
+		// Defer lock release until after any single allowed 0-key retry.
+		outBytes, err = runOnce(nil)
+		var firstExit *sshx.ExitError
+		canRetry := err != nil && !errors.Is(err, gw.ErrUnknownResult) &&
+			(refusalMeta == nil || (refusalMeta.KeysSent == 0 && !refusalMeta.Retried)) &&
+			errors.As(err, &firstExit) && (firstExit.Status == 10 || firstExit.Status == 21) &&
+			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
+		if canRetry && semExpected != nil && semInstanceID != "" {
+			// Re-verify instance + semantic state before retrying ONCE (strictly 0 keys sent).
+			instMatch := s.resolveClaudePromptInstance(ctx, sess, semLogPath, semExpected)
+			if instMatch.Status == convo.InstanceOK && instMatch.ID == semInstanceID {
+				var retryScreen []byte
+				{
+					sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+					res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+					scancel()
+					if err == nil {
+						retryScreen = res.Out
+					}
+				}
+				if len(retryScreen) > 0 {
+					if liveSem, ok := convo.ParseClaudePromptSemantic(string(retryScreen)); ok &&
+						liveSem.ContentHash == semExpected.ContentHash && liveSem.StateHash == semExpected.StateHash {
+						outBytes, err = runOnce(nil)
+					}
+				}
+			}
+		}
+		done()
+	} else {
+		outBytes, err = runOnce(done)
+	}
+	if refusalMeta != nil {
+		if refusalMeta.Stage != "" {
+			replyStage = refusalMeta.Stage
+		}
+		replyKeyIndex = refusalMeta.KeyIndex
+		replyKeysSent = refusalMeta.KeysSent
+		if refusalMeta.PromptRegion != "" {
+			replyPromptRegion = refusalMeta.PromptRegion
+		}
+		if ps := parsePromptStructFromSummary(refusalMeta.PromptSummary); ps != nil {
+			replyPromptStruct = ps
+		}
+	}
 	var exitErr *sshx.ExitError
 	switch {
 	case err == nil:
@@ -7928,6 +8100,19 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		reason = "corrald_unknown_result"
 	case errors.Is(err, sshx.ErrBusy):
 		reason = "ssh_channels_busy" // (not started: nothing was typed)
+	case errors.As(err, &exitErr) && exitErr.Status == exitPartialSent:
+		reason = "partial_sent"
+		detail := ""
+		if refusalMeta != nil && refusalMeta.Reason != "" {
+			detail = refusalMeta.Reason
+		}
+		writeErrorExtra(w, http.StatusConflict, "partial_sent", "some keys were already sent before the prompt changed; check the terminal", map[string]any{
+			"keys_sent": replyKeysSent,
+			"stage":     replyStage,
+			"key_index": replyKeyIndex,
+			"detail":    detail,
+		})
+		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
 		reason = "pane_moved"
 		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
@@ -7967,6 +8152,26 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		writeError(w, http.StatusConflict, "draft", "its input changed since it was seen empty (words typed there?): nothing typed")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 10:
+		if refusalMeta != nil && what == "reply" {
+			switch refusalMeta.Reason {
+			case "already_answered":
+				reason = "already_answered"
+				writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+				return
+			case "instance_changed":
+				reason = "instance_changed"
+				writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+				return
+			case "prompt_changed":
+				reason = "prompt_changed"
+				writeError(w, http.StatusConflict, "prompt_changed", "the prompt changed; look again before answering")
+				return
+			case "state_changed":
+				reason = "state_changed"
+				writeError(w, http.StatusConflict, "state_changed", "the selection state changed; choose again")
+				return
+			}
+		}
 		reason = "screen_changed"
 		writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
 		return
@@ -7991,9 +8196,21 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		writeError(w, http.StatusConflict, "agent_busy", "it is not idle: a command waits until it is")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 11:
-		reason = "cannot_verify"
+		detail := ""
+		if refusalMeta != nil && refusalMeta.Reason != "" {
+			detail = refusalMeta.Reason
+		}
+		if detail != "" {
+			reason = detail
+		} else {
+			reason = "cannot_verify"
+		}
 		if gate == "cfree" {
 			writeError(w, http.StatusConflict, "cannot_verify", "whether Codex waits for an answer cannot be told (its title not read): send it in the terminal")
+			return
+		}
+		if detail != "" {
+			writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 			return
 		}
 		writeError(w, http.StatusConflict, "cannot_verify", "the host cannot check the screen (no sha256sum): answer in the terminal")
@@ -8002,7 +8219,11 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		outcome = "unknown" // (typed in part, or all of it but Enter, or it is not known)
 	}
 	if answer != nil && outcome != "refused" {
-		answer.digest, answer.at = b.Digest, time.Now()
+		answer.digest, answer.instanceID, answer.at = b.Digest, semInstanceID, time.Now()
+		answer.stateHash = ""
+		if semExpected != nil && semInstanceID != "" {
+			answer.stateHash = semExpected.FullHash
+		}
 	}
 	switch {
 	case outcome == "typed" && what == "mode":

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry } from '../api'
+import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminReplyRefusalsResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord } from '../api'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { formatDateTime, formatParen, joinLabel, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
@@ -1394,8 +1394,52 @@ function auditQueryParams(f: AuditFilter, before?: number): URLSearchParams {
   return q
 }
 
+type AdminAuditTab = 'audit' | 'refusals'
+
+function initialAdminAuditTab(): AdminAuditTab {
+  try {
+    if (new URLSearchParams(location.search).get('tab') === 'refusals') return 'refusals'
+  } catch {
+    // ignore
+  }
+  return 'audit'
+}
+
+function formatRefusalStage(r: ReplyRefusalRecord): string {
+  switch (r.stage) {
+    case 'before_key':
+      return t('admin.refusals.stage.before_key', { n: r.key_index || 1 })
+    case 'after_key':
+      return t('admin.refusals.stage.after_key', { n: r.key_index || 1 })
+    case 'before_enter':
+      return t('admin.refusals.stage.before_enter')
+    default:
+      return t('admin.refusals.stage.pre_submit')
+  }
+}
+
 export function AdminAuditPage() {
   const toast = useToast()
+  const [auditTab, setAuditTab] = useState<AdminAuditTab>(initialAdminAuditTab)
+  const [refusals, setRefusals] = useState<AdminReplyRefusalsResponse | null>(null)
+  const [refusalsFailed, setRefusalsFailed] = useState(false)
+  const [refusalsLoading, setRefusalsLoading] = useState(false)
+  const [selRefusal, setSelRefusal] = useState<number | null>(null)
+  const loadRefusals = async () => {
+    setRefusalsLoading(true)
+    try {
+      const res = await api<AdminReplyRefusalsResponse>('GET', '/api/admin/reply-refusals')
+      setRefusals(res)
+      setRefusalsFailed(false)
+    } catch {
+      setRefusalsFailed(true)
+    } finally {
+      setRefusalsLoading(false)
+    }
+  }
+  useEffect(() => {
+    if (auditTab === 'refusals') void loadRefusals()
+  }, [auditTab])
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [more, setMore] = useState(true)
@@ -1498,6 +1542,51 @@ export function AdminAuditPage() {
   const desk = useDeskPages()
   const [sel, setSel] = useState<number | null>(null)
   const pageEl = useRef<HTMLElement>(null)
+  const auditTabsBar = (isDesk: boolean) => (
+    <div className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'} role="tablist" aria-label={t('admin.audit')}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={auditTab === 'audit'}
+        className={'admin-users-tab' + (auditTab === 'audit' ? ' is-active' : '')}
+        onClick={() => setAuditTab('audit')}
+      >
+        <span>{t('admin.auditTabLog')}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={auditTab === 'refusals'}
+        className={'admin-users-tab' + (auditTab === 'refusals' ? ' is-active' : '')}
+        onClick={() => setAuditTab('refusals')}
+      >
+        <span>{t('admin.auditTabRefusals')}</span>
+        {refusals && <span className="admin-users-tab-n tnum">{refusals.records.length}</span>}
+      </button>
+    </div>
+  )
+  const refusalMetaList = (r: ReplyRefusalRecord): [string, string][] => [
+    [t('audit.time'), formatDateTime(Date.parse(r.at))],
+    [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
+    [t('admin.refusals.pane'), r.pane || '—'],
+    [t('admin.refusals.agent'), r.agent || '—'],
+    [t('admin.refusals.gate'), r.gate_type || '—'],
+    [t('admin.refusals.stage'), formatRefusalStage(r)],
+    [t('admin.refusals.reason'), r.reason || '—'],
+    [t('admin.refusals.keysSent'), String(r.keys_sent ?? 0)],
+    [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`],
+  ]
+  const refusalReasonChips = refusals && Object.keys(refusals.by_reason).length > 0 && (
+    <div className="page-tools">
+      {Object.entries(refusals.by_reason)
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => (
+          <span key={k} className="admin-sys-badge tnum">
+            {k}: {n}
+          </span>
+        ))}
+    </div>
+  )
   const filters = (
     <>
         <select className="select" value={filter.user} onChange={(e) => narrow({ ...filter, user: Number(e.target.value) })} aria-label={t('audit.byUser')}>
@@ -1531,6 +1620,105 @@ export function AdminAuditPage() {
   // A desktop's (UI 12): the filters in the toolbar, one line an entry — its details a column of their own, cut
   // short, all of it beside the table for the one chosen (a click, ↑↓); the header and each day's row kept in sight.
   if (desk) {
+    if (auditTab === 'refusals') {
+      const recs = refusals?.records ?? []
+      const chosenRef = recs.find((x) => x.id === selRefusal) ?? null
+      return (
+        <main className="page page-desk" ref={pageEl}>
+          <div className="desk-bar audit-desk-bar">
+            <h1>{t('admin.auditTabRefusals')}</h1>
+            <div className="spacer" />
+            <button type="button" className="btn desk-btn" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
+              <RotateCw size={15} />
+              {t('admin.refusals.refresh')}
+            </button>
+          </div>
+          {auditTabsBar(true)}
+          <div className="desk-body">
+            {refusals && (
+              <p className="hint">
+                {t('admin.refusals.hint', { max: refusals.max_records, hours: refusals.retention_hours })}
+              </p>
+            )}
+            {refusalReasonChips}
+            {refusals === null && refusalsFailed ? (
+              <LoadError onRetry={() => void loadRefusals()} />
+            ) : refusals === null ? (
+              <p className="loading">{t('common.loading')}</p>
+            ) : recs.length === 0 ? (
+              <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
+            ) : null}
+          </div>
+          {recs.length > 0 && (
+            <div className="desk-split">
+              <div className="desk-split-main">
+                <table className="desk-table desk-audit">
+                  <thead>
+                    <tr>
+                      <th className="desk-col-time">{t('audit.time')}</th>
+                      <th>{t('admin.refusals.host')}</th>
+                      <th>{t('admin.refusals.pane')}</th>
+                      <th>{t('admin.refusals.agent')}</th>
+                      <th>{t('admin.refusals.gate')}</th>
+                      <th>{t('admin.refusals.stage')}</th>
+                      <th>{t('admin.refusals.reason')}</th>
+                      <th>{t('admin.refusals.keysSent')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recs.map((r) => {
+                      const on = r.id === selRefusal
+                      return (
+                        <tr key={r.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={0} onClick={() => setSelRefusal(r.id)}>
+                          <td className="tnum desk-dim">{formatDateTime(Date.parse(r.at))}</td>
+                          <td>{r.host_name || `#${r.host_id}`}</td>
+                          <td className="mono">{r.pane || '—'}</td>
+                          <td>{r.agent || '—'}</td>
+                          <td className="mono">{r.gate_type}</td>
+                          <td>{formatRefusalStage(r)}</td>
+                          <td className="mono">{r.reason}</td>
+                          <td className="tnum">{r.keys_sent}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {chosenRef && (
+                <aside className="desk-aside" aria-label={t('admin.refusals.entry')}>
+                  <div className="desk-aside-head">
+                    <h2>{chosenRef.reason}</h2>
+                    <button type="button" className="icon-btn" onClick={() => setSelRefusal(null)} aria-label={t('common.close')} title={t('common.close')}>
+                      <X size={16} />
+                    </button>
+                  </div>
+                  <dl className="desk-aside-list">
+                    {refusalMetaList(chosenRef).map(([k, v]) => (
+                      <div key={k}>
+                        <dt>{k}</dt>
+                        <dd>{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {chosenRef.prompt_region && (
+                    <details className="audit-raw" open>
+                      <summary>{t('admin.refusals.promptRegion')}</summary>
+                      <pre className="mono">{chosenRef.prompt_region}</pre>
+                    </details>
+                  )}
+                  {chosenRef.prompt_struct && (
+                    <details className="audit-raw">
+                      <summary>{t('admin.refusals.promptStruct')}</summary>
+                      <pre className="mono">{JSON.stringify(chosenRef.prompt_struct, null, 2)}</pre>
+                    </details>
+                  )}
+                </aside>
+              )}
+            </div>
+          )}
+        </main>
+      )
+    }
     const flat = entries ?? []
     const at = flat.findIndex((e) => e.id === sel)
     const chosen = at >= 0 ? flat[at] : null
@@ -1562,6 +1750,7 @@ export function AdminAuditPage() {
             {exporting ? t('audit.exporting') : t('audit.export')}
           </button>
         </div>
+        {auditTabsBar(true)}
         <div className="desk-body">
           {entries === null && failed ? (
             <LoadError onRetry={() => load()} />
@@ -1660,6 +1849,75 @@ export function AdminAuditPage() {
       </main>
     )
   }
+  if (auditTab === 'refusals') {
+    const recs = refusals?.records ?? []
+    return (
+      <main className="page">
+        <div className="page-head">
+          <PhoneBack />
+          <h1>{t('admin.auditTabRefusals')}</h1>
+          <div className="spacer" />
+          <button type="button" className="btn" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
+            <RotateCw size={16} />
+            {t('admin.refusals.refresh')}
+          </button>
+        </div>
+        {auditTabsBar(false)}
+        {refusals && (
+          <p className="hint">
+            {t('admin.refusals.hint', { max: refusals.max_records, hours: refusals.retention_hours })}
+          </p>
+        )}
+        {refusalReasonChips}
+        {refusals === null && refusalsFailed ? (
+          <LoadError onRetry={() => void loadRefusals()} />
+        ) : refusals === null ? (
+          <p className="loading">{t('common.loading')}</p>
+        ) : recs.length === 0 ? (
+          <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
+        ) : (
+          <div className="audit-list">
+            {recs.map((r) => (
+              <details className="audit-item" key={r.id}>
+                <summary>
+                  <span className="top">
+                    <span className="action">{r.reason}</span>
+                    <span className="row-meta tnum">{formatDateTime(Date.parse(r.at))}</span>
+                    <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
+                  </span>
+                  <span className="hint">
+                    {(r.host_name || `#${r.host_id}`) + ' · ' + (r.pane || '—') + ' · ' + (r.agent || '—') + ' · ' + formatRefusalStage(r)}
+                  </span>
+                </summary>
+                <div className="audit-item-body">
+                  <dl className="audit-mobile-dl">
+                    {refusalMetaList(r).map(([k, v]) => (
+                      <div key={k}>
+                        <dt>{k}</dt>
+                        <dd>{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {r.prompt_region && (
+                    <details className="audit-raw" open>
+                      <summary>{t('admin.refusals.promptRegion')}</summary>
+                      <pre className="mono">{r.prompt_region}</pre>
+                    </details>
+                  )}
+                  {r.prompt_struct && (
+                    <details className="audit-raw">
+                      <summary>{t('admin.refusals.promptStruct')}</summary>
+                      <pre className="mono">{JSON.stringify(r.prompt_struct, null, 2)}</pre>
+                    </details>
+                  )}
+                </div>
+              </details>
+            ))}
+          </div>
+        )}
+      </main>
+    )
+  }
   return (
     <main className="page">
       <div className="page-head">
@@ -1671,6 +1929,7 @@ export function AdminAuditPage() {
           {exporting ? t('audit.exporting') : t('audit.export')}
         </button>
       </div>
+      {auditTabsBar(false)}
       <div className="page-tools audit-tools">{filters}</div>
       {entries === null && failed ? (
         <LoadError onRetry={() => load()} />
