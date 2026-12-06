@@ -19,6 +19,7 @@ const {
   PICKER_SEARCH_THRESHOLD,
   paginatePickerSessions,
   filterUnopenedPickerSessions,
+  openAnotherTabChoice,
 } = await import(openPickerUrl)
 
 const {
@@ -26,6 +27,7 @@ const {
   validateTmuxSocket,
   validateMuxSessionName,
   isDuplicateMuxName,
+  tmuxNormalizedPreview,
 } = await import(renamePolicyUrl)
 
 const {
@@ -76,29 +78,42 @@ assert.equal(qNone.filteredTotal, 0)
 assert.equal(qNone.visible.length, 0)
 assert.equal(qNone.hasMore, false)
 
-// filterUnopenedPickerSessions preserves id field on tmux sessions.
+// filterUnopenedPickerSessions preserves id field and scopes tmux deduplication by socket (#12).
 const unopened = filterUnopenedPickerSessions({
   choose: {
     tmux: true,
+    tmux_socket: 'sockB',
     tmux_sessions: [
       { id: '$0', name: 'open-one', windows: 1, attached: true },
-      { id: '$1', name: 'my space:name', windows: 2, attached: false },
+      { id: '$1', name: 'work', windows: 1, attached: false },
+      { id: '$2', name: 'my space:name', windows: 2, attached: false },
     ],
     herdr: false,
     herdr_sessions: [],
   },
-  running: [{ id: 's1', kind: 'tmux', name: 'open-one', title: '', created_at: 1 }],
+  running: [
+    { id: 's1', kind: 'tmux', name: 'open-one', tmux_socket: 'sockB', title: '', created_at: 1 },
+    // Old terminal running on sockA must NOT hide "work" on sockB.
+    { id: 's2', kind: 'tmux', name: 'work', session_id: '$7', tmux_socket: 'sockA', title: '', created_at: 2 },
+  ],
   pending: 'tok',
 })
-assert.equal(unopened.tmux.length, 1)
+assert.equal(unopened.tmux.length, 2)
 assert.equal(unopened.tmux[0].id, '$1')
-assert.equal(unopened.tmux[0].name, 'my space:name')
+assert.equal(unopened.tmux[0].name, 'work')
+assert.equal(unopened.tmux[1].id, '$2')
+assert.equal(unopened.tmux[1].name, 'my space:name')
+assert.deepEqual(
+  openAnotherTabChoice({ id: 's2', kind: 'tmux', name: 'work', session_id: '$7', tmux_socket: 'sockA', title: '', created_at: 2 }),
+  { kind: 'tmux', name: 'work', session_id: '$7', tmux_socket: 'sockA' },
+)
 
-// 2. Arbitrary tmux session name & tmux socket validation
+// 2. Tmux session name (#3, #4, #5) & tmux socket (#9, #10, #19) validation
 assert.equal(validateTmuxSessionName('hello world'), '')
 assert.equal(validateTmuxSessionName('proj.v1:dev'), '')
 assert.equal(validateTmuxSessionName('中文 会话'), '')
 assert.equal(validateTmuxSessionName('-dash'), '')
+assert.equal(validateTmuxSessionName('a;b'), '') // semicolon in middle is allowed
 assert.equal(validateTmuxSessionName('a'.repeat(256)), '')
 assert.equal(validateTmuxSessionName(''), 'empty')
 assert.equal(validateTmuxSessionName('a'.repeat(257)), 'too_long')
@@ -106,6 +121,16 @@ assert.equal(validateTmuxSessionName('中'.repeat(86)), 'too_long') // 258 bytes
 assert.equal(validateTmuxSessionName('bad\nname'), 'invalid_chars')
 assert.equal(validateTmuxSessionName('bad\x1bname'), 'invalid_chars')
 assert.equal(validateTmuxSessionName('bad\x00name'), 'invalid_chars')
+// #3: reject '#' (tmux format expansion)
+assert.equal(validateTmuxSessionName('#{host}'), 'has_hash')
+assert.equal(validateTmuxSessionName('#(id)'), 'has_hash')
+assert.equal(validateTmuxSessionName('foo#bar'), 'has_hash')
+// #4: reject trailing ';'
+assert.equal(validateTmuxSessionName('work;'), 'trailing_semicolon')
+assert.equal(validateTmuxSessionName(';'), 'trailing_semicolon')
+// #5: '.' and ':' preview hint
+assert.equal(tmuxNormalizedPreview('app.v1:dev'), 'app_v1_dev')
+assert.equal(tmuxNormalizedPreview('plain-name'), null)
 // herdr validation remains strict
 assert.equal(validateMuxSessionName('bad.name'), 'invalid_chars')
 // tmux duplicate detection accounts for '.'/':' -> '_' normalization
@@ -114,14 +139,16 @@ assert.equal(isDuplicateMuxName('tmux', 'a.b:c', ['a_b_c']), true)
 assert.equal(validateTmuxSocket(''), '')
 assert.equal(validateTmuxSocket('work_1.sock-a'), '')
 assert.equal(validateTmuxSocket('/tmp/my.sock'), '')
-assert.equal(validateTmuxSocket('/' + 'a'.repeat(255)), '')
+assert.equal(validateTmuxSocket('/' + 'a'.repeat(99)), '')
 assert.equal(validateTmuxSocket('-f'), 'invalid')
 assert.equal(validateTmuxSocket('..'), 'invalid')
 assert.equal(validateTmuxSocket('a;id'), 'invalid')
 assert.equal(validateTmuxSocket('$(whoami)'), 'invalid')
 assert.equal(validateTmuxSocket('a\nb'), 'invalid')
 assert.equal(validateTmuxSocket('/tmp/bad\npath'), 'invalid')
-assert.equal(validateTmuxSocket('/' + 'a'.repeat(256)), 'invalid')
+assert.equal(validateTmuxSocket('/tmp/\\141.sock'), 'invalid')
+assert.equal(validateTmuxSocket('/tmp/team,dev.sock'), 'invalid')
+assert.equal(validateTmuxSocket('/' + 'a'.repeat(100)), 'invalid')
 
 // 3. Prefix key refresh controller: panel always refreshes, focus throttled to 30s,
 // preserves previous value on error/empty, updates immediately on change.
@@ -190,6 +217,22 @@ const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
 assert.match(openPickerSrc, /pick-search-input/)
 assert.match(openPickerSrc, /pick-more/)
 assert.match(openPickerSrc, /session_id:\s*s\.id/)
+assert.match(openPickerSrc, /sessionRename\.willSaveAs/)
+assert.match(openPickerSrc, /pick-banner-err/)
+
+const connectSrc = readSrc('../src/connect.tsx')
+assert.match(connectSrc, /session_list_changed/)
+
+const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
+assert.match(newAgentSrc, /tmux_session_id/)
+assert.match(newAgentSrc, /tmux_socket/)
+
+// #18: Consecutive spaces preserved while maintaining ellipsis truncation.
+const appCss = readSrc('../src/styles/app.css')
+assert.match(appCss, /\.pick-title\s*\{[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*pre;/)
+const termCss = readSrc('../src/styles/terminal.css')
+assert.match(termCss, /\.term-host-name\s*\{[^}]*white-space:\s*pre;/)
+assert.match(termCss, /\.term-tab-which\s*\{[^}]*white-space:\s*pre;/)
 
 const termSrc = readSrc('../src/pages/Terminal.tsx')
 assert.match(termSrc, /createTmuxPrefixRefresher/)

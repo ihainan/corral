@@ -348,7 +348,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		} else if kind == "claude" && claudeCfgDir != "" {
 			home = claudeCfgDir
 		}
-		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSocketOf(sess)), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		tmuxSock := tmuxSocketOf(sess)
+		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
@@ -383,7 +384,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 			return
 		}
-		out2 := map[string]any{"tmux": name}
+		out2 := map[string]any{"tmux": name, "tmux_socket": tmuxSock}
+		if sid := tmuxMadeSessionID(string(out)); sid != "" {
+			out2["tmux_session_id"] = sid
+		}
 		if kind == "codex" && how.fork {
 			tp, ok := tmuxMadePane(sess, string(out))
 			// (Its Codex, started as the copy — review fork6-1, fork7-2.)
@@ -654,9 +658,22 @@ tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
 # (The pane it was made with, as tmux said on making it: the one the agent
 # runs in, whichever is active there later. Not split by the shell: zsh
 # does not split words — review fork4b-4.)
+case $sid in '$'[0-9]*) echo "session $sid";; esac
 case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 	return "/bin/sh -c " + q(outer)
+}
+
+// tmuxMadeSessionID extracts the immutable tmux #{session_id} ("$N") printed by
+// agentTmuxCmdWithSocket ("session $N").
+func tmuxMadeSessionID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "session" && tmuxSessionIDRE.MatchString(f[1]) {
+			return f[1]
+		}
+	}
+	return ""
 }
 
 // isHerdrPaneShellNotReady reports whether herdr rejected `agent start --pane`

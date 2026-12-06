@@ -16,7 +16,7 @@ import {
   openAnotherTabChoice,
   paginatePickerSessions,
 } from '../terminal/openPickerLogic'
-import { isDuplicateMuxName, validateMuxSessionName, validateTmuxSessionName } from '../terminal/sessionRenamePolicy'
+import { isDuplicateMuxName, tmuxNormalizedPreview, validateMuxSessionName, validateTmuxSessionName } from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -47,6 +47,7 @@ export function OpenPicker(props: {
   syncSeq?: number
   busy: boolean
   error?: string
+  bannerError?: string
   onClearError?: () => void
   onHerdrInstalled?: (st: HerdrInstallStatus) => void
   onOpenHerdr?: () => void
@@ -71,6 +72,7 @@ export function OpenPicker(props: {
     setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
   }, [host.id, host.install_hints_muted, syncSeq])
   const nameErr = localErr || props.error || ''
+  const tmuxSavePreview = !nameErr && (c.tmux || c.unknown) ? tmuxNormalizedPreview(newName) : null
 
   const tmuxState = c.tmux ? 'installed' : c.unknown ? 'unknown' : 'missing'
   const herdrState = c.herdr ? 'installed' : c.unknown ? 'unknown' : 'missing'
@@ -137,7 +139,10 @@ export function OpenPicker(props: {
         const bad = isTmuxNew ? validateTmuxSessionName(want) : validateMuxSessionName(want)
         if (bad) {
           if (isTmuxNew) {
-            setLocalErr(bad === 'too_long' ? t('sessionRename.tooLongTmux') : t('sessionRename.invalidTmux'))
+            if (bad === 'too_long') setLocalErr(t('sessionRename.tooLongTmux'))
+            else if (bad === 'has_hash') setLocalErr(t('sessionRename.tmuxNoHash'))
+            else if (bad === 'trailing_semicolon') setLocalErr(t('sessionRename.tmuxNoTrailingSemicolon'))
+            else setLocalErr(t('sessionRename.invalidTmux'))
           } else {
             setLocalErr(bad === 'too_long' ? t('sessionRename.tooLong') : t('sessionRename.invalidMux'))
           }
@@ -145,7 +150,12 @@ export function OpenPicker(props: {
         }
         const existing =
           choice.kind === 'tmux_new'
-            ? [...c.tmux_sessions.map((s) => s.name), ...found.running.filter((r) => r.kind === 'tmux').map((r) => r.name)]
+            ? [
+                ...c.tmux_sessions.map((s) => s.name),
+                ...found.running
+                  .filter((r) => r.kind === 'tmux' && (r.tmux_socket ?? '') === (c.tmux_socket ?? ''))
+                  .map((r) => r.name),
+              ]
             : [...c.herdr_sessions.map((s) => s.name), ...found.running.filter((r) => r.kind === 'herdr').map((r) => r.name)]
         if (isDuplicateMuxName(choice.kind === 'tmux_new' ? 'tmux' : 'herdr', want, existing)) {
           setLocalErr(t('error.session_name_taken'))
@@ -213,6 +223,11 @@ export function OpenPicker(props: {
           <X size={18} />
         </button>
       </div>
+      {props.bannerError && (
+        <p className="err pick-banner-err" role="alert">
+          {props.bannerError}
+        </p>
+      )}
       {tierOpen && (
         <div className="pick-tier-panel">
           <AccessTierDetails
@@ -391,6 +406,7 @@ export function OpenPicker(props: {
               }}
             />
             {nameErr && <p className="err">{nameErr}</p>}
+            {tmuxSavePreview && <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxSavePreview })}</p>}
           </div>
         )}
         <ul className="pick-list">

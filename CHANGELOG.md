@@ -7,13 +7,19 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Added
 
-- Hosts can name a custom `tmux` socket (**Edit host → Advanced → tmux socket**): a socket name (`-L`) or an absolute path (`-S`). Every `tmux` operation for that host uses it, including the open picker, per-pane watching, conversations, `corrald` and restart restoration.
-- `tmux` sessions with any name up to 256 UTF-8 bytes without control characters (spaces, `$`, `%`, `-`-prefixed and non-ASCII names) can be listed, opened, renamed and restored. Corral addresses sessions by `#{session_id}`; `tmux` itself still turns `.` and `:` into `_`.
+- Hosts can name a custom `tmux` socket (**Edit host → Advanced → tmux socket**): a socket name (`-L`) or an absolute path (`-S`, up to 100 bytes, no control characters, `\`, or `,`). Every `tmux` operation for that host uses it, including the open picker, per-pane watching, conversations, `corrald` and restart restoration.
+- `tmux` sessions with any name up to 256 UTF-8 bytes without control characters (spaces, `$`, `%`, `-`-prefixed and non-ASCII names) can be listed, opened, renamed and restored. Corral addresses sessions by `#{session_id}`, rejects `#` and trailing `;` when creating or renaming sessions, and normalizes `.` and `:` to `_` before sending to `tmux` (with a live preview hint in the UI).
 - The host open picker lists every `tmux` session instead of the first 100, with a search box and **Show more** (100 per page).
 
 ### Changed
 
 - The `tmux` shortcut panel re-reads the session's prefix key when it opens or the terminal regains focus (at most every 30 seconds) and keeps the last value if the read fails.
+
+### Fixed
+
+- Stale session picker entries now verify the target `#{session_id}` still matches the displayed session name before attaching, refreshing the picker list on mismatch instead of opening the wrong session.
+- Preserved full untruncated `tmux` session names (129+ characters) in watcher identity and `open_tabs` while truncating only for display; preserved consecutive spaces in picker titles and session name labels.
+- Scoped per-pane send locks, picker running-session deduplication, new-agent launching, SSH fallback location, and host capability cache matching to the active `tmux` socket; prevented `tmux` socket edits from invalidating `herdr` tabs; cleared inherited remote `TMUX`/`TMUX_PANE` in PTY attach/new commands; and resolved unbound session names by listing sessions during prefix refresh instead of mistaking names like `$0` for IDs.
 
 ## [0.3.0] - 2026-12-06
 

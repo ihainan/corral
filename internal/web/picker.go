@@ -37,20 +37,24 @@ const (
 )
 
 type openChoice struct {
-	Kind      string `json:"kind"`
-	Name      string `json:"name"`
-	SessionID string `json:"session_id,omitempty"`
+	Kind       string  `json:"kind"`
+	Name       string  `json:"name"`
+	SessionID  string  `json:"session_id,omitempty"`
+	TmuxSocket *string `json:"tmux_socket,omitempty"`
 }
 
 func (c *openChoice) valid() bool {
 	switch c.Kind {
 	case openShell:
-		return c.Name == "" && c.SessionID == ""
+		return c.Name == "" && c.SessionID == "" && c.TmuxSocket == nil
 	case openTmuxNew:
-		return c.SessionID == "" && (c.Name == "" || validTmuxSessionName(c.Name))
+		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || validTmuxCreateName(c.Name))
 	case openHerdrNew:
-		return c.SessionID == "" && (c.Name == "" || herdrNameRE.MatchString(c.Name))
+		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	case openTmux:
+		if c.TmuxSocket != nil && !isValidTmuxSocket(*c.TmuxSocket) {
+			return false
+		}
 		if c.SessionID != "" && !tmuxSessionIDRE.MatchString(c.SessionID) {
 			return false
 		}
@@ -59,7 +63,7 @@ func (c *openChoice) valid() bool {
 		}
 		return c.SessionID != ""
 	case openHerdr:
-		return c.SessionID == "" && (c.Name == "" || herdrNameRE.MatchString(c.Name))
+		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	}
 	return false
 }
@@ -215,9 +219,8 @@ func parseTmuxSessionIdentityWithName(raw string) (sessionID, serverPID, socketP
 		}
 	}
 	if len(parts) == 3 {
-		sock := unescapeTmuxField(parts[2])
-		if isValidTmuxSocketPath(sock) {
-			socketPath = sock
+		if isValidTmuxSocketPath(parts[2]) {
+			socketPath = parts[2]
 		}
 	}
 	if rest != "" {
@@ -229,34 +232,50 @@ func parseTmuxSessionIdentityWithName(raw string) (sessionID, serverPID, socketP
 	return sessionID, serverPID, socketPath, actualName
 }
 
-// tmuxPrefixCommand reads the effective tmux prefix key for target (session ID
-// or name) on the default socket.
+// tmuxPrefixCommand reads the effective tmux prefix key for session name on
+// the default socket (always resolving name via list-sessions, never treating
+// a name like "$0" as a session ID).
 func tmuxPrefixCommand(name string) string {
-	return tmuxPrefixCommandWithTarget(name, "")
+	return tmuxPrefixCommandWithSession(name, "", "")
 }
 
 // tmuxPrefixCommandWithTarget reads the effective tmux prefix key for target
-// (immutable #{session_id} "$N" preferred, or session name fallback) on sock,
-// checking the session option first and falling back to the global prefix.
-// Output is a single line containing the raw tmux key name (e.g. "C-b", "C-a",
-// "M-a"), or empty if unavailable. Exit code 13 indicates tmux is not found.
+// (immutable #{session_id} "$N" if it matches tmuxSessionIDRE, otherwise
+// session name) on sock. Prefer tmuxPrefixCommandWithSession when the caller
+// knows whether it holds a bound session ID or only a session name.
 func tmuxPrefixCommandWithTarget(target, sock string) string {
+	if tmuxSessionIDRE.MatchString(target) {
+		return tmuxPrefixCommandWithSession("", target, sock)
+	}
+	return tmuxPrefixCommandWithSession(target, "", sock)
+}
+
+// tmuxPrefixCommandWithSession reads the effective tmux prefix key for a tmux
+// session on sock. When sessionID is a bound immutable #{session_id} ("$N"),
+// it is targeted directly; otherwise name is resolved to its #{session_id} via
+// list-sessions so a literal session name such as "$0" is never mistaken for
+// session ID "$0". Checks the session option first and falls back to the global
+// prefix. Output is a single line containing the raw tmux key name (e.g. "C-b",
+// "C-a", "M-a"), or empty if unavailable. Exit code 13 indicates tmux is not found.
+func tmuxPrefixCommandWithSession(name, sessionID, sock string) string {
+	if !tmuxSessionIDRE.MatchString(sessionID) {
+		sessionID = ""
+	}
 	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`unset TMUX TMUX_PANE; ` +
-		`tsock="$2"; ` +
+		`tsock="$2"; tid="$3"; ` +
 		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 13; ` +
-		`p=""; tid=""; ` +
-		`case "$1" in '$'[0-9]*) case "${1#\$}" in ''|*[!0-9]*) ;; *) tid="$1" ;; esac;; esac; ` +
+		`p=""; ` +
 		`if [ -z "$tid" ] && [ -n "$1" ]; then ` +
 		tmuxFindSessionByNameSh +
-		`tid="$cur_id"; ` +
+		`tid="$cur_id"; [ -n "$tid" ] || tid="$fb_id"; ` +
 		`fi; ` +
 		`if [ -n "$tid" ]; then p=$(tcmd show-options -v -t "$tid" prefix 2>/dev/null || true); fi; ` +
 		`if [ -z "$p" ]; then p=$(tcmd show-options -gv prefix 2>/dev/null || true); fi; ` +
 		`printf '%s\n' "$p"`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(target) + " " + sshx.QuoteShell(sock)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(sessionID)
 }
 
 const defaultTmuxPrefix = "C-b"
@@ -415,10 +434,11 @@ type herdrChoice struct {
 }
 
 type hostChoices struct {
-	Tmux      bool          `json:"tmux"` // installed
-	TmuxList  []tmuxSession `json:"tmux_sessions"`
-	Herdr     bool          `json:"herdr"`
-	HerdrList []herdrChoice `json:"herdr_sessions"`
+	Tmux       bool          `json:"tmux"` // installed
+	TmuxSocket string        `json:"tmux_socket,omitempty"`
+	TmuxList   []tmuxSession `json:"tmux_sessions"`
+	Herdr      bool          `json:"herdr"`
+	HerdrList  []herdrChoice `json:"herdr_sessions"`
 	// The host could not be asked (it took too long, or failed): a new tmux
 	// session and a plain shell are offered.
 	Unknown bool `json:"unknown,omitempty"`
@@ -547,10 +567,10 @@ const maxListed = 100
 func probeHost(ctx context.Context, c *ssh.Client, tmuxSocket string) hostChoices {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	out := hostChoices{TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}}
+	out := hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}}
 	var err error
 	if out.Tmux, out.TmuxList, err = tmuxSessions(ctx, c, tmuxSocket); err != nil {
-		return hostChoices{TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}, Unknown: true}
+		return hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}, Unknown: true}
 	}
 	if out.TmuxList == nil {
 		out.TmuxList = []tmuxSession{}
@@ -778,6 +798,8 @@ type runningChoice struct {
 	ID          string `json:"id"`
 	Kind        string `json:"kind"` // what it runs in: shell, tmux or herdr
 	Name        string `json:"name"`
+	SessionID   string `json:"session_id,omitempty"`
+	TmuxSocket  string `json:"tmux_socket,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
 	Title       string `json:"title"`
 	CreatedAt   int64  `json:"created_at"`

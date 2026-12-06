@@ -66,8 +66,10 @@ func TestAgentTmuxCmd(t *testing.T) {
 	// (tmux: its last argument, the shell command, run as tmux runs it — sh -c.)
 	// (new-session: its shell command, the argument before ";", run as tmux runs it — sh -c; its pane alive.)
 	write("tmux", `printf 'tmux:%s\n' "$@" >>"$LOG"
+[ "$1" = -u ] && shift
+if [ "$1" = -L ] || [ "$1" = -S ]; then shift 2; fi
 case $1 in
-new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; sh -c "$prev"; echo '%42 12345' ;;
+new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; sh -c "$prev"; echo '$7 %42 12345' ;;
 list-panes) echo 0 ;;
 esac`)
 	write("fakeshell", `printf 'shell:%s\n' "$@" >>"$LOG"; [ "$1" = -lc ] && exec sh -c "$2"`)
@@ -93,7 +95,7 @@ esac`)
 	}
 	b, _ := os.ReadFile(logf)
 	got := string(b)
-	for _, want := range []string{"tmux:new-session\ntmux:-d\ntmux:-P\ntmux:-F\ntmux:#{pane_id} #{pane_pid}\ntmux:-s\ntmux:fix-tests-abcde\ntmux:-c\ntmux:" + dir + "\n", "shell:-lc\n", "codex:resume\ncodex:01a1df42-8f07-7d43-b8b7-c6bad45f5528\n", "tmux:remain-on-exit\n", "home:/w/codex home\n"} {
+	for _, want := range []string{"tmux:-u\ntmux:new-session\ntmux:-d\ntmux:-P\ntmux:-F\ntmux:#{session_id} #{pane_id} #{pane_pid}\ntmux:-s\ntmux:fix-tests-abcde\ntmux:-c\ntmux:" + dir + "\n", "shell:-lc\n", "codex:resume\ncodex:01a1df42-8f07-7d43-b8b7-c6bad45f5528\n", "tmux:remain-on-exit\n", "home:/w/codex home\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q not in:\n%s", want, got)
 		}

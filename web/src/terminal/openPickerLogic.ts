@@ -13,13 +13,14 @@ export function isSessionAlreadyOpen(
   kind: 'herdr' | 'tmux',
   name: string,
   isDefault = false,
+  tmuxSocket = '',
 ): boolean {
   return running.some(
     (r) =>
       r.kind === kind &&
       (kind === 'herdr'
         ? plainHerdrName(r.name) === plainHerdrName(name, isDefault)
-        : (r.name ?? '') === name),
+        : (r.name ?? '') === name && (r.tmux_socket ?? '') === tmuxSocket),
   )
 }
 
@@ -27,14 +28,22 @@ export function filterUnopenedPickerSessions(found: HostChoices): {
   herdr: HerdrChoiceSession[]
   tmux: TmuxChoiceSession[]
 } {
+  const targetSocket = found.choose.tmux_socket ?? ''
   return {
     herdr: found.choose.herdr_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'herdr', s.name, s.default)),
-    tmux: found.choose.tmux_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'tmux', s.name)),
+    tmux: found.choose.tmux_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'tmux', s.name, false, targetSocket)),
   }
 }
 
 export function openAnotherTabChoice(r: RunningSession): OpenChoice | null {
-  if (r.kind === 'tmux' && r.name) return { kind: 'tmux', name: r.name }
+  if (r.kind === 'tmux' && r.name) {
+    return {
+      kind: 'tmux',
+      name: r.name,
+      ...(r.session_id ? { session_id: r.session_id } : {}),
+      ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+    }
+  }
   if (r.kind === 'herdr') return { kind: 'herdr', name: r.name || 'default' }
   return null
 }

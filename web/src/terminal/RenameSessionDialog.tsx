@@ -4,7 +4,7 @@ import { api, ApiError, choiceOf, errorText, type SessionInfo } from '../api'
 import { t } from '../i18n'
 import { local } from '../storage'
 import { Dialog, Field, useToast } from '../components/ui'
-import { notifySessionRenamed, validateDisplaySessionName, validateTmuxSessionName } from './sessionRenamePolicy'
+import { notifySessionRenamed, tmuxNormalizedPreview, validateDisplaySessionName, validateTmuxSessionName } from './sessionRenamePolicy'
 
 function initialNameOf(s: SessionInfo): string {
   if (s.persistence === 'tmux') return s.mux_session ?? ''
@@ -34,8 +34,11 @@ export function RenameSessionDialog({
     if (!err) return ''
     if (err === 'empty') return t('sessionRename.empty')
     if (err === 'too_long') return t(isTmux ? 'sessionRename.tooLongTmux' : 'sessionRename.tooLong')
+    if (err === 'has_hash') return t('sessionRename.tmuxNoHash')
+    if (err === 'trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
     return t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay')
   }
+  const savePreview = isTmux && !error ? tmuxNormalizedPreview(name) : null
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -78,8 +81,11 @@ export function RenameSessionDialog({
       onClose()
     } catch (err) {
       if (err instanceof ApiError && err.code === 'session_name_taken') setError(t('error.session_name_taken'))
-      else if (err instanceof ApiError && err.code === 'invalid_session_name') setError(t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay'))
-      else if (err instanceof ApiError && err.code === 'session_not_found') setError(t('error.session_not_found'))
+      else if (err instanceof ApiError && err.code === 'invalid_session_name') {
+        if (err.extra.reason === 'tmux_hash') setError(t('sessionRename.tmuxNoHash'))
+        else if (err.extra.reason === 'tmux_trailing_semicolon') setError(t('sessionRename.tmuxNoTrailingSemicolon'))
+        else setError(t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay'))
+      } else if (err instanceof ApiError && err.code === 'session_not_found') setError(t('error.session_not_found'))
       else setError(errorText(err))
       setBusy(false)
     }
@@ -92,7 +98,7 @@ export function RenameSessionDialog({
         <Field
           label={t('sessionRename.label')}
           htmlFor="session-rename-input"
-          hint={isTmux ? t('sessionRename.tmuxHint') : undefined}
+          hint={savePreview ? t('sessionRename.willSaveAs', { name: savePreview }) : isTmux ? t('sessionRename.tmuxHint') : undefined}
           error={error}
         >
           <input

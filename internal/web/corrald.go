@@ -27,7 +27,7 @@ func (p *webSSHProvider) AcquireSSH(ctx context.Context, ownerID, hostID int64) 
 	cfg := hostConfig(h)
 	// Reuse an open terminal SSH connection for this host if its settings still match.
 	for _, rs := range p.s.terms.Running(ownerID, hostID) {
-		if rs.HostConfig == cfg && rs.Client() != nil {
+		if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
 			fp := ""
 			if k, kerr := p.s.store.HostKey(ctx, ownerID, hostID); kerr == nil {
 				fp = k.Fingerprint

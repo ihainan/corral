@@ -5,13 +5,20 @@ import { formatList, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import type { HostCapabilities, HostDiagnostics } from '../api'
 
 const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
-function isValidHostTmuxSocket(raw: string): boolean {
+const TMUX_SOCKET_PATH_MAX_BYTES = 100
+function hostTmuxSocketErrorKey(raw: string): I18nKey | null {
   const s = raw.trim()
-  if (!s) return true
+  if (!s) return null
   if (s.startsWith('/')) {
-    return new TextEncoder().encode(s).length <= 256 && !/[\x00-\x1f\x7f-\x9f]/.test(s)
+    if (new TextEncoder().encode(s).length > TMUX_SOCKET_PATH_MAX_BYTES) return 'hostField.tmux_socket_too_long'
+    if (/[\\,]/.test(s)) return 'hostField.tmux_socket_chars'
+    if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return 'hostField.tmux_socket'
+    return null
   }
-  return s !== '.' && s !== '..' && !s.startsWith('-') && TMUX_SOCKET_NAME_RE.test(s)
+  if (s === '.' || s === '..' || s.startsWith('-') || !TMUX_SOCKET_NAME_RE.test(s)) {
+    return 'hostField.tmux_socket'
+  }
+  return null
 }
 
 // The host form, as the server checks it (internal/web/api_hosts.go
@@ -35,7 +42,10 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   if (v.auth === 'key' && v.credentialId === null) out.push(['credential_id', 'hostField.credential_id'])
   // (A password to save, none kept before: one must be given — review.)
   if (v.auth === 'password' && v.password !== undefined && !v.password && !v.hadPassword) out.push(['password', 'hostField.password'])
-  if (v.tmuxSocket && !isValidHostTmuxSocket(v.tmuxSocket)) out.push(['tmux_socket', 'hostField.tmux_socket'])
+  if (v.tmuxSocket) {
+    const sockErr = hostTmuxSocketErrorKey(v.tmuxSocket)
+    if (sockErr) out.push(['tmux_socket', sockErr])
+  }
   return out
 }
 

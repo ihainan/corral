@@ -336,12 +336,16 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 		tmuxName := sess.CurrentTmuxSession()
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		if boundSock == "" {
+			boundSock = tmuxSocketOf(sess)
+		}
 		params := proto.AgentLocateParams{
 			Mode:          sess.CurrentPersistence(),
 			TmuxName:      tmuxName,
 			TmuxPane:      tmuxTarget,
 			TmuxSessionID: boundID,
 			TmuxServerPID: boundSrv,
+			TmuxSocket:    boundSock,
 		}
 		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
 		if sess.CurrentPersistence() == "tmux" {

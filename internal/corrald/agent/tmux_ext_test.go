@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -21,7 +22,7 @@ func TestTmuxExecutorValidateArgsSocketAndInjection(t *testing.T) {
 		"team.sock_1-a",
 		"/tmp/tmux-custom.sock",
 		"/run/user/1000/my tmux.sock",
-		"/" + strings.Repeat("x", 255),
+		"/" + strings.Repeat("x", 99),
 	}
 	for _, s := range validSockets {
 		if !ValidTmuxSocket(s) {
@@ -46,8 +47,11 @@ func TestTmuxExecutorValidateArgsSocketAndInjection(t *testing.T) {
 		"/tmp/bad\x00path",
 		"/tmp/bad\x1bpath",
 		"/tmp/bad\x7fpath",
+		`/tmp/back\slash.sock`,
+		`/tmp/\141.sock`,
+		"/tmp/team,dev.sock",
 		strings.Repeat("a", 65),
-		"/" + strings.Repeat("a", 256),
+		"/" + strings.Repeat("a", 100),
 	}
 	for _, s := range invalidSockets {
 		if ValidTmuxSocket(s) {
@@ -229,5 +233,50 @@ func TestTmuxExecutorRealTmuxCustomSocketAndArbitrarySessionName(t *testing.T) {
 	}
 	if strings.Contains(locOut, "paneother=1") || strings.Contains(locOut, "panemissing=1") {
 		t.Fatalf("Locate reported unexpected pane mismatch: %q", locOut)
+	}
+}
+
+func TestPaneLockFilenameAndLockIsolationAcrossSockets(t *testing.T) {
+	defEmpty := PaneLockFilenameWithSocket("tmux", "%0", "")
+	defStd := PaneLockFilenameWithSocket("tmux", "%0", "/tmp/tmux-1000/default")
+	if defEmpty != PaneLockFilename("tmux", "%0") {
+		t.Fatalf("default empty socket filename = %q, want %q", defEmpty, PaneLockFilename("tmux", "%0"))
+	}
+	if defEmpty != defStd {
+		t.Fatalf("default socket path must share lock with empty socket: %q vs %q", defEmpty, defStd)
+	}
+
+	sockA := PaneLockFilenameWithSocket("tmux", "%0", "/tmp/tmux-1000/sockA")
+	sockB := PaneLockFilenameWithSocket("tmux", "%0", "/tmp/tmux-1000/sockB")
+	if sockA == defEmpty || sockB == defEmpty || sockA == sockB {
+		t.Fatalf("custom sockets must get distinct lock filenames: default=%q A=%q B=%q", defEmpty, sockA, sockB)
+	}
+	// herdr ignores tmux socket parameter.
+	if got := PaneLockFilenameWithSocket("herdr", "w1:p1", "/tmp/tmux-1000/sockA"); got != PaneLockFilename("herdr", "w1:p1") {
+		t.Fatalf("herdr lock filename affected by tmux socket: %q", got)
+	}
+
+	// Concurrent locks on "%0" across different tmux sockets must not block each other,
+	// while the same socket + pane still serializes.
+	runDir := t.TempDir()
+	ps := NewPaneSender(nil, nil, nil, nil)
+	ps.SetRuntimeDirForTest(runDir)
+	ps.SetLockTimeoutForTest(150 * time.Millisecond)
+
+	relA, okA := ps.acquirePaneLockWithSocket(context.Background(), "tmux", "%0", "/tmp/tmux-1000/sockA")
+	if !okA {
+		t.Fatal("acquire sockA failed")
+	}
+	defer relA()
+
+	relB, okB := ps.acquirePaneLockWithSocket(context.Background(), "tmux", "%0", "/tmp/tmux-1000/sockB")
+	if !okB {
+		t.Fatal("acquire sockB blocked by sockA on same pane %0")
+	}
+	defer relB()
+
+	if relDup, okDup := ps.acquirePaneLockWithSocket(context.Background(), "tmux", "%0", "/tmp/tmux-1000/sockA"); okDup {
+		relDup()
+		t.Fatal("same socket + pane unexpectedly acquired concurrently")
 	}
 }

@@ -5,11 +5,11 @@ export const MUX_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
 
 export const TMUX_NAME_MAX_BYTES = 256
 export const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
-export const TMUX_SOCKET_PATH_MAX_BYTES = 256
+export const TMUX_SOCKET_PATH_MAX_BYTES = 100
 
 const utf8ByteLength = (s: string): number => new TextEncoder().encode(s).length
 
-export type SessionNameError = '' | 'empty' | 'too_long' | 'invalid_chars'
+export type SessionNameError = '' | 'empty' | 'too_long' | 'invalid_chars' | 'has_hash' | 'trailing_semicolon'
 
 // validateMuxSessionName validates herdr session names (1..64 [A-Za-z0-9_-]).
 export function validateMuxSessionName(raw: string): SessionNameError {
@@ -19,24 +19,28 @@ export function validateMuxSessionName(raw: string): SessionNameError {
   return ''
 }
 
-// validateTmuxSessionName validates arbitrary tmux session names:
-// 1..256 UTF-8 bytes, no control characters (spaces, '.', ':', non-ASCII allowed).
+// validateTmuxSessionName validates tmux session names when creating or renaming:
+// 1..256 UTF-8 bytes, no control characters, no '#' (tmux format expansion),
+// and cannot end with ';' (stripped by tmux's command parser).
 export function validateTmuxSessionName(raw: string): SessionNameError {
   if (!raw) return 'empty'
   if (utf8ByteLength(raw) > TMUX_NAME_MAX_BYTES) return 'too_long'
   if (/[\x00-\x1f\x7f-\x9f]/.test(raw)) return 'invalid_chars'
+  if (raw.includes('#')) return 'has_hash'
+  if (raw.endsWith(';')) return 'trailing_semicolon'
   return ''
 }
 
 // validateTmuxSocket validates an optional per-host tmux socket setting:
-// empty = default socket; starting with '/' = absolute path (<=256 bytes, no control chars);
-// otherwise socket name ([A-Za-z0-9_.-]{1,64}, not starting with '-', not '.' or '..').
+// empty = default socket; starting with '/' = absolute path (<=100 bytes for
+// Unix sockaddr_un.sun_path, no control chars, '\', or ','); otherwise socket
+// name ([A-Za-z0-9_.-]{1,64}, not starting with '-', not '.' or '..').
 export function validateTmuxSocket(raw: string): '' | 'invalid' {
   const s = raw.trim()
   if (!s) return ''
   if (s.startsWith('/')) {
     if (utf8ByteLength(s) > TMUX_SOCKET_PATH_MAX_BYTES) return 'invalid'
-    if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return 'invalid'
+    if (/[\x00-\x1f\x7f-\x9f\\,]/.test(s)) return 'invalid'
     return ''
   }
   if (s === '.' || s === '..' || s.startsWith('-') || !TMUX_SOCKET_NAME_RE.test(s)) {
@@ -61,6 +65,12 @@ export function normalizeMuxName(kind: 'tmux' | 'herdr', name: string): string {
 
 export function normalizeTmuxName(name: string): string {
   return name.replace(/[.:]/g, '_')
+}
+
+// Returns the normalized name when '.' or ':' will be rewritten to '_', else null.
+export function tmuxNormalizedPreview(name: string): string | null {
+  if (!name || (!name.includes('.') && !name.includes(':'))) return null
+  return normalizeTmuxName(name)
 }
 
 export function isDuplicateMuxName(kind: 'tmux' | 'herdr', name: string, existing: readonly string[]): boolean {

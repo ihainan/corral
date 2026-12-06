@@ -155,15 +155,26 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		writeError(w, http.StatusNotFound, "not_found", "no such host")
 		return
 	}
-	cfg := hostConfig(h)
+	sshCfg := hostConfig(h)
+	pickerCfg := hostConfigFor(h, store.PersistTmux, h.TmuxSocket)
 	var choice *openChoice
 	if b.Open != nil {
-		if b.Open.Kind == openTmuxNew && b.Open.Name != "" && !validTmuxSessionName(b.Open.Name) {
-			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name must be 1–256 bytes with no control characters")
-			return
+		if b.Open.Kind == openTmuxNew && b.Open.Name != "" {
+			if !validTmuxSessionName(b.Open.Name) {
+				writeError(w, http.StatusBadRequest, "invalid_session_name", "session name must be 1–256 bytes with no control characters")
+				return
+			}
+			if reason, msg := tmuxCreateNameReason(b.Open.Name); reason != "" {
+				writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_session_name", msg, map[string]any{"field": "name", "reason": reason})
+				return
+			}
 		}
 		if b.Open.Kind == openHerdrNew && b.Open.Name != "" && !herdrNameRE.MatchString(b.Open.Name) {
 			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name may only contain letters, digits, dashes and underscores (1–64 characters)")
+			return
+		}
+		if b.Open.Kind == openTmux && b.Open.TmuxSocket != nil && !isValidTmuxSocket(*b.Open.TmuxSocket) {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", tmuxSocketError(*b.Open.TmuxSocket), map[string]string{"field": "tmux_socket"})
 			return
 		}
 		if !b.Open.valid() {
@@ -171,6 +182,16 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			return
 		}
 		choice = b.Open
+	}
+	targetSock := h.TmuxSocket
+	explicitSock := false
+	if choice != nil && choice.Kind == openTmux && choice.TmuxSocket != nil {
+		targetSock = *choice.TmuxSocket
+		explicitSock = true
+	}
+	sessionCfg := sshCfg
+	if choice != nil && (choice.Kind == openTmux || choice.Kind == openTmuxNew) {
+		sessionCfg = withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
 	}
 
 	// Every gateway terminal attached to one tmux or herdr session would
@@ -182,9 +203,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	if choice != nil && (choice.Kind == openTmux || choice.Kind == openHerdr) {
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
 			matched := false
-			if rs.HostConfig == cfg && sessionKind(rs.CurrentPersistence()) == choice.Kind {
+			if rs.HostConfig == sessionCfg && sessionKind(rs.CurrentPersistence()) == choice.Kind {
 				if choice.Kind == openTmux && choice.SessionID != "" && rs.CurrentTmuxSessionID() != "" {
-					matched = rs.CurrentTmuxSessionID() == choice.SessionID
+					matched = rs.CurrentTmuxSessionID() == choice.SessionID && (choice.Name == "" || rs.CurrentTmuxSession() == choice.Name)
 				} else {
 					matched = sameMux(choice.Kind, rs.Info().MuxSession, choice.Name)
 				}
@@ -211,12 +232,51 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	defer s.opening.release(u.ID)
 	// The connection made when the host was asked what it has, if still
 	// kept for this pick; otherwise a new one.
-	client := s.picks.take(b.Pending, u.ID, h.ID, cfg, loginHash(r))
+	client := s.picks.take(b.Pending, u.ID, h.ID, pickerCfg, loginHash(r))
 	if client == nil {
 		var ok bool
-		if client, cfg, ok = s.dialForOpen(ctx, w, r, h, b, cfg); !ok {
+		if client, sshCfg, ok = s.dialForOpen(ctx, w, r, h, b, sshCfg); !ok {
 			return
 		}
+		pickerCfg = withTmuxConfig(sshCfg, store.PersistTmux, h.TmuxSocket)
+		if choice != nil && (choice.Kind == openTmux || choice.Kind == openTmuxNew) {
+			sessionCfg = withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
+		} else {
+			sessionCfg = sshCfg
+		}
+	}
+	buildPicker := func(hc hostChoices) (running []runningChoice, token string, ok bool) {
+		if aliases, err := s.store.ListSessionDisplayNames(ctx, u.ID, h.ID, sshCfg, store.PersistHerdr); err == nil && len(aliases) > 0 {
+			for i := range hc.HerdrList {
+				key := herdrDisplayKey(hc.HerdrList[i].Name)
+				if hc.HerdrList[i].Default {
+					key = "default"
+				}
+				if dn := aliases[key]; dn != "" {
+					hc.HerdrList[i].DisplayName = dn
+				}
+			}
+		}
+		running = []runningChoice{}
+		for _, rs := range s.terms.Running(u.ID, h.ID) {
+			in := rs.Info()
+			rc := runningChoice{ID: in.ID, Kind: sessionKind(in.Persistence), Name: in.MuxSession, DisplayName: in.DisplayName, Title: in.Title, CreatedAt: in.CreatedAt}
+			if in.Persistence == store.PersistTmux {
+				rc.SessionID = rs.CurrentTmuxSessionID()
+				rc.TmuxSocket = rs.CurrentTmuxSocket()
+			}
+			running = append(running, rc)
+		}
+		token = s.picks.put(u.ID, h.ID, pickerCfg, loginHash(r), client)
+		// Signed out meanwhile (the drop on sign-out may have run before
+		// the put): nothing is kept for it.
+		if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
+			if c := s.picks.take(token, u.ID, h.ID, pickerCfg, loginHash(r)); c != nil {
+				c.Close()
+			}
+			return nil, "", false
+		}
+		return running, token, true
 	}
 	noMux := false
 	if choice == nil {
@@ -241,29 +301,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			choice = &openChoice{Kind: openShell}
 			noMux = true
 		} else {
-			if aliases, err := s.store.ListSessionDisplayNames(ctx, u.ID, h.ID, cfg, store.PersistHerdr); err == nil && len(aliases) > 0 {
-				for i := range hc.HerdrList {
-					key := herdrDisplayKey(hc.HerdrList[i].Name)
-					if hc.HerdrList[i].Default {
-						key = "default"
-					}
-					if dn := aliases[key]; dn != "" {
-						hc.HerdrList[i].DisplayName = dn
-					}
-				}
-			}
-			running := []runningChoice{}
-			for _, rs := range s.terms.Running(u.ID, h.ID) {
-				in := rs.Info()
-				running = append(running, runningChoice{ID: in.ID, Kind: sessionKind(in.Persistence), Name: in.MuxSession, DisplayName: in.DisplayName, Title: in.Title, CreatedAt: in.CreatedAt})
-			}
-			token := s.picks.put(u.ID, h.ID, cfg, loginHash(r), client)
-			// Signed out meanwhile (the drop on sign-out may have run before
-			// the put): nothing is kept for it.
-			if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
-				if c := s.picks.take(token, u.ID, h.ID, cfg, loginHash(r)); c != nil {
-					c.Close()
-				}
+			running, token, ok := buildPicker(hc)
+			if !ok {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 				return
 			}
@@ -271,11 +310,11 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			return
 		}
 	}
-	opts := term.StartOptions{Cols: b.Cols, Rows: b.Rows, Persistence: store.PersistNone, HostConfig: cfg, NoMux: noMux}
+	opts := term.StartOptions{Cols: b.Cols, Rows: b.Rows, Persistence: store.PersistNone, HostConfig: sessionCfg, NoMux: noMux}
 	keepForRetry := func() string {
-		tok := s.picks.put(u.ID, h.ID, cfg, loginHash(r), client)
+		tok := s.picks.put(u.ID, h.ID, pickerCfg, loginHash(r), client)
 		if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
-			if c := s.picks.take(tok, u.ID, h.ID, cfg, loginHash(r)); c != nil {
+			if c := s.picks.take(tok, u.ID, h.ID, pickerCfg, loginHash(r)); c != nil {
 				c.Close()
 			}
 			return ""
@@ -284,7 +323,55 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	switch choice.Kind {
 	case openTmux:
-		opts.Persistence, opts.TmuxSession, opts.TmuxSessionID, opts.TmuxSocket = store.PersistTmux, choice.Name, choice.SessionID, h.TmuxSocket
+		if choice.SessionID != "" && choice.Name != "" {
+			// Verify the session ID still refers to the exact session name shown
+			// in the picker (prevents stale picker entries from attaching to a
+			// reused $N after server restart or socket change).
+			vctx, vcancel := context.WithTimeout(ctx, probeTimeout)
+			vRes, vErr := sshx.Exec(vctx, client, tmuxResolveSessionByIDCommandWithSocket(choice.SessionID, targetSock), 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			vcancel()
+			if errors.Is(vErr, sshx.ErrBusy) {
+				client.Close()
+				writeError(w, http.StatusTooManyRequests, "busy", "the host is busy; try again in a moment")
+				return
+			}
+			if ctx.Err() != nil {
+				client.Close()
+				if r.Context().Err() == nil {
+					writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+				}
+				return
+			}
+			resolvedID, _, _, actualName := parseTmuxSessionIdentityWithName(string(vRes.Out))
+			if vErr != nil || resolvedID != choice.SessionID || actualName != choice.Name {
+				extra := map[string]any{}
+				if !explicitSock {
+					probeStartedAt := time.Now()
+					hc := probeHost(ctx, client, h.TmuxSocket)
+					if ctx.Err() == nil && hc.any() {
+						if !hc.Unknown && !hc.Herdr {
+							s.clearStaleSucceededHerdrInstall(u.ID, h.ID, probeStartedAt)
+						}
+						liveCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
+						corraldRunning := s.corraldRunningHosts(ctx, u.ID)[h.ID]
+						hc.CorraldRunning = corraldRunning
+						hc.ExperienceLevel = HostExperienceLevel(h.Auth, false, liveCaps, corraldRunning)
+						if running, token, ok := buildPicker(hc); ok {
+							extra["choose"] = hc
+							extra["running"] = running
+							extra["pending"] = token
+						}
+					} else {
+						client.Close()
+					}
+				} else {
+					client.Close()
+				}
+				writeErrorExtra(w, http.StatusConflict, "session_list_changed", "the tmux session list has changed; please pick again", extra)
+				return
+			}
+		}
+		opts.Persistence, opts.TmuxSession, opts.TmuxSessionID, opts.TmuxSocket = store.PersistTmux, choice.Name, choice.SessionID, targetSock
 	case openTmuxNew:
 		// Named after all the sessions there are: a name taken would attach
 		// to that session instead of starting a new one. Do not downgrade
@@ -299,15 +386,15 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			return
 		}
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && rs.CurrentPersistence() == store.PersistTmux {
+			if rs.HostConfig == sessionCfg && rs.CurrentPersistence() == store.PersistTmux {
 				taken = append(taken, tmuxSession{Name: rs.CurrentTmuxSession()})
 			}
 		}
 		name := choice.Name
 		if name != "" {
-			norm := tmuxNormalizedName(name)
+			name = tmuxNormalizedName(name)
 			for _, t := range taken {
-				if t.Name == name || t.Name == norm {
+				if t.Name == name {
 					extra := map[string]any{}
 					if tok := keepForRetry(); tok != "" {
 						extra["pending"] = tok
@@ -323,7 +410,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		opts.Persistence, opts.TmuxSession, opts.TmuxSocket, opts.TmuxNew = store.PersistTmux, name, h.TmuxSocket, true
 	case openHerdr:
 		opts.Persistence, opts.HerdrSession = store.PersistHerdr, choice.Name
-		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(choice.Name)); err == nil {
+		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, sshCfg, store.PersistHerdr, herdrDisplayKey(choice.Name)); err == nil {
 			opts.DisplayName = dn
 		}
 	case openHerdrNew:
@@ -341,7 +428,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		// Also the names of this host's terminals here: one just started may
 		// not be in herdr's list yet.
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && rs.CurrentPersistence() == store.PersistHerdr {
+			if rs.HostConfig == sshCfg && rs.CurrentPersistence() == store.PersistHerdr {
 				taken = append(taken, herdr.SessionInfo{Name: rs.Info().MuxSession})
 			}
 		}
@@ -361,7 +448,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			name = newHerdrName(u.Username, taken)
 		}
 		opts.Persistence, opts.HerdrSession = store.PersistHerdr, name
-		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(name)); err == nil {
+		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, sshCfg, store.PersistHerdr, herdrDisplayKey(name)); err == nil {
 			opts.DisplayName = dn
 		}
 	}
@@ -379,7 +466,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	defer res.Release() // no-op once Start took it
 	if opts.Persistence != store.PersistNone {
 		// Kept, to be opened again after a restart (see tabs.go).
-		opts.Register = s.registerOpened(u.ID, h.ID, cfg, loginHash(r))
+		opts.Register = s.registerOpened(u.ID, h.ID, sessionCfg, loginHash(r), explicitSock)
 		opts.OnFallback = s.onSessionFallback
 	}
 	// Last check before anything runs on the host.
@@ -773,19 +860,19 @@ func (s *Server) refreshTmuxPrefix(ctx context.Context, sess *term.Session) (pre
 		}
 		return "", false
 	}
-	target := sess.CurrentTmuxSessionID()
-	if target == "" {
-		name := sess.CurrentTmuxSession()
-		if validTmuxSessionName(name) {
-			target = name
+	boundID := sess.CurrentTmuxSessionID()
+	name := ""
+	if boundID == "" {
+		if n := sess.CurrentTmuxSession(); validTmuxSessionName(n) {
+			name = n
 		}
 	}
 	sock := tmuxSocketOf(sess)
 	rctx, rcancel := context.WithTimeout(ctx, tmuxPrefixTimeout)
-	res, err := sshx.Exec(rctx, sess.Client(), tmuxPrefixCommandWithTarget(target, sock), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(rctx, sess.Client(), tmuxPrefixCommandWithSession(name, boundID, sock), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	rcancel()
 	if err != nil {
-		s.log.Debug("tmux prefix: could not read prefix", "session", sess.ID, "target", target, "err", err)
+		s.log.Debug("tmux prefix: could not read prefix", "session", sess.ID, "id", boundID, "name", name, "err", err)
 		return sess.CurrentTmuxPrefix(), false
 	}
 	if p, ok := parseTmuxPrefix(string(res.Out)); ok {
@@ -1340,9 +1427,13 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 	}
 	switch sess.CurrentPersistence() {
 	case store.PersistTmux:
-		name := b.Name
-		if !validTmuxSessionName(name) {
+		rawName := b.Name
+		if !validTmuxSessionName(rawName) {
 			writeError(w, http.StatusBadRequest, "invalid_session_name", "session name must be 1–256 bytes with no control characters")
+			return
+		}
+		if reason, msg := tmuxCreateNameReason(rawName); reason != "" {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_session_name", msg, map[string]any{"field": "name", "reason": reason})
 			return
 		}
 		expiry, err := s.auth.LoginExpiry(r.Context(), loginHash(r))
@@ -1363,13 +1454,14 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 			}
 			if sess.CurrentPersistence() != store.PersistTmux {
 				oldDisplay := sess.CurrentDisplayName()
-				sess.SetDisplayName(name)
+				sess.SetDisplayName(rawName)
 				s.audit(r, "session.rename", sess.HostName, map[string]any{
-					"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
+					"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": rawName, "remote": false,
 				})
 				writeJSON(w, http.StatusOK, sess.Info())
 				return
 			}
+			name := tmuxNormalizedName(rawName)
 			oldName := sess.CurrentTmuxSession()
 			if name == oldName {
 				writeJSON(w, http.StatusOK, sess.Info())
@@ -2423,19 +2515,40 @@ func (s *Server) removeFileLater(c *sftp.Client, sess *term.Session, full string
 	}()
 }
 
-// hostConfig fingerprints the settings a connection is made with.
+// hostConfig fingerprints the SSH connection settings a host is reached with
+// (independent of per-host tmux socket so herdr sessions, display names,
+// forwards, and SSH connection reuse are unaffected by tmux socket edits).
 func hostConfig(h *store.Host) string {
 	cred := int64(0)
 	if h.CredentialID != nil {
 		cred = *h.CredentialID
 	}
-	// (What a terminal runs in is chosen when it is opened, not a setting;
-	// custom tmux socket is appended only when set so existing open_tabs and
-	// session_names rows for default-socket hosts stay forward-compatible.)
-	if h.TmuxSocket != "" {
-		return fmt.Sprintf("%d|%s|%d|%s|%s|%d|tmux:%s", h.ConnVersion, h.Address, h.Port, h.Username, h.Auth, cred, h.TmuxSocket)
-	}
 	return fmt.Sprintf("%d|%s|%d|%s|%s|%d", h.ConnVersion, h.Address, h.Port, h.Username, h.Auth, cred)
+}
+
+// withTmuxConfig appends the custom tmux socket tag to base SSH hostConfig
+// only for tmux sessions using a non-default socket.
+func withTmuxConfig(base, persistence, tmuxSocket string) string {
+	if persistence == store.PersistTmux && tmuxSocket != "" {
+		return base + "|tmux:" + tmuxSocket
+	}
+	return base
+}
+
+// hostConfigFor returns the session-scoped host configuration fingerprint:
+// tmux sessions include any custom tmux socket; herdr and plain shells use
+// only the base SSH connection fingerprint.
+func hostConfigFor(h *store.Host, persistence, tmuxSocket string) string {
+	return withTmuxConfig(hostConfig(h), persistence, tmuxSocket)
+}
+
+// baseHostConfig strips any "|tmux:..." suffix from a session's HostConfig to
+// obtain the underlying SSH connection fingerprint.
+func baseHostConfig(cfg string) string {
+	if idx := strings.Index(cfg, "|tmux:"); idx >= 0 {
+		return cfg[:idx]
+	}
+	return cfg
 }
 
 // underHostGate runs f with the host's turn held, collecting its response;

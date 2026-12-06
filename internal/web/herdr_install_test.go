@@ -1053,7 +1053,7 @@ func TestHerdrInstallEarlierMissingProbeDoesNotClearSucceeded(t *testing.T) {
 	h.srv.herdrInstall.mu.Lock()
 	completedAt2 := h.srv.herdrInstall.jobs[[2]int64{aliceID, hostID}].completedAt
 	h.srv.herdrInstall.mu.Unlock()
-	if _, err := h.store.SaveHostCapabilitiesIfMatch(context.Background(), aliceID, hostID, hostRec.Address, hostRec.Port, hostRec.Username, hostRec.JumpHostID, &store.HostCapabilities{
+	if _, err := h.store.SaveHostCapabilitiesIfMatch(context.Background(), aliceID, hostID, hostRec.Address, hostRec.Port, hostRec.Username, hostRec.JumpHostID, hostRec.TmuxSocket, &store.HostCapabilities{
 		Herdr:     store.CapMissing,
 		CheckedAt: completedAt2.Unix() + 2,
 	}); err != nil {

@@ -269,7 +269,7 @@ func (a *askHooks) take(key [2]int64) (release func(), ok bool) {
 func (s *Server) askHookClient(h *store.Host) *ssh.Client {
 	cfg := hostConfig(h)
 	for _, sess := range s.terms.Running(h.OwnerID, h.ID) {
-		if sess.HostConfig == cfg {
+		if baseHostConfig(sess.HostConfig) == cfg {
 			if c := sess.Client(); c != nil {
 				return c
 			}
@@ -384,7 +384,7 @@ func (s *Server) hostConvoClaudeVersions(h *store.Host) []string {
 	cfg := hostConfig(h)
 	sessIDs := map[string]bool{}
 	for _, sess := range s.terms.Running(h.OwnerID, h.ID) {
-		if sess.HostConfig == cfg {
+		if baseHostConfig(sess.HostConfig) == cfg {
 			sessIDs[sess.ID] = true
 		}
 	}

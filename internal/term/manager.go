@@ -585,8 +585,11 @@ var (
 	tmuxSessionIDRE  = regexp.MustCompile(`^\$[0-9]+$`)
 )
 
+const maxTmuxSocketPathBytes = 100
+
 // sanitizeTmuxSocket validates a tmux socket specification ("" = default,
-// absolute path without control chars up to 256 bytes for -S, or socket name
+// absolute path without control chars, '\', or ',' up to 100 bytes for -S
+// to stay within sockaddr_un.sun_path on Linux/macOS, or socket name
 // matching [A-Za-z0-9_.-]{1,64} without leading '-' or '.'/'..' for -L).
 // Invalid values are cleared to "" as a defense-in-depth guard.
 func sanitizeTmuxSocket(s string) string {
@@ -594,11 +597,11 @@ func sanitizeTmuxSocket(s string) string {
 		return ""
 	}
 	if strings.HasPrefix(s, "/") {
-		if len(s) > 256 || !utf8.ValidString(s) {
+		if len(s) > maxTmuxSocketPathBytes || !utf8.ValidString(s) {
 			return ""
 		}
 		for _, r := range s {
-			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
 				return ""
 			}
 		}
@@ -654,17 +657,21 @@ func tmuxStartCommand(name, sessionID, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; tid="$4"; ` +
 		tmuxExecHelperSh +
 		`if command -v tmux >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
-		`if [ -n "$tid" ] && tcmd has-session -t "$tid" >/dev/null 2>&1; then ` +
+		`if [ -n "$tid" ]; then ` +
+		`if [ -n "$1" ]; then cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || exit 1; [ "$cur_nm" = "$1" ] || exit 1; fi; ` +
+		`tcmd has-session -t "$tid" >/dev/null 2>&1 || exit 1; ` +
 		`tcmd set-option -t "$tid" -q mouse on; exec_tmux attach-session -t "$tid"; ` +
 		`fi; ` +
 		tmuxFindByNameSh +
 		`if [ -n "$cur_id" ]; then ` +
 		`tcmd set-option -t "$cur_id" -q mouse on; exec_tmux attach-session -t "$cur_id"; ` +
 		`fi; ` +
+		`case "$1" in *'#'*|*';') exit 1 ;; esac; ` +
 		`exec_tmux new-session -A -s "$1" \; set-option -q mouse on; ` +
 		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
@@ -693,10 +700,13 @@ func tmuxAttachStartCommand(name, sessionID, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; tid="$3"; ` +
 		tmuxExecHelperSh +
 		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
-		`if [ -n "$tid" ]; then exec_tmux attach-session -t "$tid"; fi; ` +
+		`if [ -n "$tid" ]; then ` +
+		`if [ -n "$1" ]; then cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || exit 1; [ "$cur_nm" = "$1" ] || exit 1; fi; ` +
+		`exec_tmux attach-session -t "$tid"; fi; ` +
 		tmuxFindByNameSh +
 		`[ -n "$cur_id" ] || exit 1; ` +
 		`exec_tmux attach-session -t "$cur_id"`
@@ -725,6 +735,7 @@ func TmuxNewCommandWithSocket(name, sock string) string {
 func tmuxNewStartCommand(name, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; ` +
 		tmuxExecHelperSh +
 		`if command -v tmux >/dev/null 2>&1; then ` +

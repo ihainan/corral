@@ -213,12 +213,14 @@ export interface OpenChoice {
   kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new'
   name?: string
   session_id?: string
+  tmux_socket?: string
 }
 
 // What a host has to open, as the gateway found it.
 export interface HostChoices {
   choose: {
     tmux: boolean
+    tmux_socket?: string
     tmux_sessions: { id?: string; name: string; windows: number; attached: boolean }[]
     herdr: boolean
     herdr_sessions: { name: string; display_name?: string; default: boolean; running: boolean }[]
@@ -226,7 +228,7 @@ export interface HostChoices {
     corrald_running?: boolean
     experience_level?: ExperienceLevel
   }
-  running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; display_name?: string; title: string; created_at: number }[]
+  running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; session_id?: string; tmux_socket?: string; display_name?: string; title: string; created_at: number }[]
   pending: string
 }
 
@@ -433,6 +435,10 @@ export class ApiError extends Error {
     }
     if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
       return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
+    }
+    if (this.code === 'invalid_session_name') {
+      if (this.extra.reason === 'tmux_hash') return t('sessionRename.tmuxNoHash')
+      if (this.extra.reason === 'tmux_trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
     }
     const key = 'error.' + this.code
     if (hasKey(key)) return t(key)

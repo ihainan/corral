@@ -286,7 +286,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		return
 	}
 	out.host = h
-	if hostConfig(h) != t.HostConfig {
+	if hostConfigFor(h, t.Kind, h.TmuxSocket) != t.HostConfig {
 		drop("skipped:host_changed")
 		return
 	}
@@ -410,7 +410,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 			return fmt.Errorf("%w: %v", errRestoreDB, err)
 		case err != nil:
 			return ctx.Err()
-		case hostConfig(nh) != t.HostConfig:
+		case hostConfigFor(nh, t.Kind, nh.TmuxSocket) != t.HostConfig:
 			return errHostChanged
 		}
 		return nil
@@ -420,7 +420,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		rec := tabOf(sess, t.OwnerID, t.HostID, t.HostConfig)
 		rec.Name, rec.HerdrDefault = t.Name, t.HerdrDefault // (as recorded: not told again from the name. review526-5)
 		err := s.store.ReplaceTab(ctx, t.SessionID, rec, s.auth.LoginRule(),
-			func(nh *store.Host) bool { return hostConfig(nh) == t.HostConfig })
+			func(nh *store.Host) bool { return hostConfigFor(nh, t.Kind, nh.TmuxSocket) == t.HostConfig })
 		switch {
 		case err == nil:
 			committed = true
@@ -474,7 +474,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		out.outcome = "cancelled:stopping"
 		return
 	}
-	if err != nil || !ok || herr != nil || hostConfig(nh) != t.HostConfig {
+	if err != nil || !ok || herr != nil || hostConfigFor(nh, t.Kind, nh.TmuxSocket) != t.HostConfig {
 		sess.Close("access revoked")
 		out.outcome = "cancelled:revoked"
 		return

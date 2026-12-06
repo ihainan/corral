@@ -652,8 +652,9 @@ func (s *Store) SaveHostCapabilities(ctx context.Context, ownerID, hostID int64,
 }
 
 // SaveHostCapabilitiesIfMatch atomically caches capability probe results on a
-// host record only when its endpoint and username still match what was probed,
-// eliminating TOCTOU races with concurrent host edits.
+// host record only when its endpoint, username, jump host, and tmux socket
+// still match what was probed, eliminating TOCTOU races with concurrent edits
+// or unsaved form checks against a different socket.
 func (s *Store) SaveHostCapabilitiesIfMatch(
 	ctx context.Context,
 	ownerID, hostID int64,
@@ -661,6 +662,7 @@ func (s *Store) SaveHostCapabilitiesIfMatch(
 	port int,
 	username string,
 	jumpHostID *int64,
+	tmuxSocket string,
 	caps *HostCapabilities,
 ) (bool, error) {
 	if caps == nil {
@@ -681,8 +683,9 @@ func (s *Store) SaveHostCapabilitiesIfMatch(
 		 SET capabilities_json = ?, capabilities_checked_at = ?
 		 WHERE owner_id = ? AND id = ?
 		   AND address = ? AND port = ? AND username = ?
-		   AND jump_host_id IS ?`,
-		string(b), cp.CheckedAt, ownerID, hostID, address, port, username, jumpHostID)
+		   AND jump_host_id IS ?
+		   AND tmux_socket = ?`,
+		string(b), cp.CheckedAt, ownerID, hostID, address, port, username, jumpHostID, tmuxSocket)
 	if err != nil {
 		return false, err
 	}

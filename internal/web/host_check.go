@@ -272,12 +272,13 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 }
 
 // maybeCacheHostCapabilities atomically persists probed capabilities on a saved
-// host only if its endpoint and username still match what was just checked.
+// host only if its endpoint, username, jump host, and tmux socket still match
+// what was just checked.
 func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID int64, form *store.Host, caps *store.HostCapabilities, probeStartedAt time.Time) {
 	if caps == nil || hostID == 0 {
 		return
 	}
-	if updated, err := s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, caps); err == nil && updated && caps.Herdr == store.CapMissing {
+	if updated, err := s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, form.TmuxSocket, caps); err == nil && updated && caps.Herdr == store.CapMissing {
 		s.clearStaleSucceededHerdrInstall(ownerID, hostID, probeStartedAt)
 	}
 }

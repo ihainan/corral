@@ -4,8 +4,11 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,16 +27,37 @@ type lockDevIno struct {
 	ino uint64
 }
 
-// PaneLockFilename builds the exact per-pane flock filename shared with
-// Corral's convoGated SSH shell script:
+var defaultTmuxSocketPathRE = regexp.MustCompile(`^/(?:private/)?tmp/tmux-[0-9]+/default$`)
+
+// tmuxPaneLockSocketTag returns "-<12hex>" for a custom tmux socket (so panes
+// with the same "%N" ID on different tmux servers never share a send lock) and
+// "" for non-tmux modes or the default tmux socket. Mirrors
+// internal/web/conversation.go tmuxPaneLockSocketTag byte-for-byte.
+func tmuxPaneLockSocketTag(mode, tmuxSocket string) string {
+	if mode != "tmux" || tmuxSocket == "" || defaultTmuxSocketPathRE.MatchString(tmuxSocket) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tmuxSocket))
+	return "-" + hex.EncodeToString(sum[:6])
+}
+
+// PaneLockFilename builds the exact per-pane flock filename for the default
+// tmux socket (or herdr), shared with Corral's convoGated SSH shell script:
 //
 //	corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)
 //
 // Every byte outside ASCII [A-Za-z0-9-] is replaced with '_'.
 func PaneLockFilename(mode, pane string) string {
+	return PaneLockFilenameWithSocket(mode, pane, "")
+}
+
+// PaneLockFilenameWithSocket builds the per-pane flock filename scoped to
+// tmuxSocket when mode == "tmux" and tmuxSocket is non-default.
+func PaneLockFilenameWithSocket(mode, pane, tmuxSocket string) string {
 	raw := mode + "-" + pane
+	tag := tmuxPaneLockSocketTag(mode, tmuxSocket)
 	var b strings.Builder
-	b.Grow(len("corral-send-") + len(raw))
+	b.Grow(len("corral-send-") + len(raw) + len(tag))
 	b.WriteString("corral-send-")
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
@@ -43,6 +67,7 @@ func PaneLockFilename(mode, pane string) string {
 			b.WriteByte('_')
 		}
 	}
+	b.WriteString(tag)
 	return b.String()
 }
 
@@ -229,6 +254,10 @@ func (ps *PaneSender) acquireOneDirPaneLock(
 // ~/.local/state/corral/run is concurrently uninstalled. Falls back to an
 // in-process per-pane channel lock only when neither directory is usable.
 func (ps *PaneSender) acquirePaneLock(ctx context.Context, mode, pane string) (release func(), ok bool) {
+	return ps.acquirePaneLockWithSocket(ctx, mode, pane, "")
+}
+
+func (ps *PaneSender) acquirePaneLockWithSocket(ctx context.Context, mode, pane, tmuxSocket string) (release func(), ok bool) {
 	timeout := ps.lockTimeout
 	if timeout <= 0 {
 		timeout = defaultPaneLockTimeout
@@ -238,7 +267,7 @@ func (ps *PaneSender) acquirePaneLock(ctx context.Context, mode, pane string) (r
 	if systemDir == "" && !ps.lockDirsOverridden {
 		systemDir = fmt.Sprintf("/run/user/%d", ps.uid)
 	}
-	filename := PaneLockFilename(mode, pane)
+	filename := PaneLockFilenameWithSocket(mode, pane, tmuxSocket)
 	deadline := time.Now().Add(timeout)
 
 	var heldFDs []int
@@ -288,7 +317,7 @@ func (ps *PaneSender) acquirePaneLock(ctx context.Context, mode, pane string) (r
 		}, true
 	}
 
-	return ps.acquireInProcessPaneLock(ctx, mode+"\x00"+pane, timeout)
+	return ps.acquireInProcessPaneLock(ctx, mode+"\x00"+pane+tmuxPaneLockSocketTag(mode, tmuxSocket), timeout)
 }
 
 func (ps *PaneSender) acquireInProcessPaneLock(ctx context.Context, key string, timeout time.Duration) (release func(), ok bool) {

@@ -605,7 +605,7 @@ export function NewAgentDialog({
         ...(useModel ? { model: useModel } : {}),
         ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
       }
-      const r = await api<{ pane?: string; tmux?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
       keepDir(useDir)
       keepLastSession(sess.id)
       writeLastKindForHost(local, sess.host_id, useKind)
@@ -616,7 +616,17 @@ export function NewAgentDialog({
       if (r.tmux) {
         let opened: SessionInfo
         try {
-          opened = await api<SessionInfo>('POST', '/api/sessions', { host_id: sess.host_id, cols: 160, rows: 50, open: { kind: 'tmux', name: r.tmux } })
+          opened = await api<SessionInfo>('POST', '/api/sessions', {
+            host_id: sess.host_id,
+            cols: 160,
+            rows: 50,
+            open: {
+              kind: 'tmux',
+              name: r.tmux,
+              ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
+              ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+            },
+          })
         } catch (e) {
           setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
           setBusy(false)

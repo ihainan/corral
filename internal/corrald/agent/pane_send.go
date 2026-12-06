@@ -441,7 +441,7 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 
 	// Acquire per-pane host lock (shared flock in /run/user/<uid>, fallback
 	// in-process; 10s timeout -> exit 7).
-	release, locked := ps.acquirePaneLock(ctx, p.Mode, p.Pane)
+	release, locked := ps.acquirePaneLockWithSocket(ctx, p.Mode, p.Pane, p.TmuxSocket)
 	if !locked {
 		if ctx.Err() != nil {
 			return proto.PaneSendResult{Exit: 4}

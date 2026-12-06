@@ -108,12 +108,14 @@ func sanitizeTmuxText(s string, maxRunes int) string {
 	return truncate(cleaned, maxRunes)
 }
 
+const maxTmuxSocketPathBytes = 100
+
 func isValidTmuxSocketPath(s string) bool {
-	if s == "" || len(s) > 256 || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
+	if s == "" || len(s) > maxTmuxSocketPathBytes || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
 			return false
 		}
 	}
@@ -379,11 +381,17 @@ func parseTmuxListPanes(raw string) []tmuxPaneRecord {
 			continue
 		}
 
+		// Keep full exact session name as identity (never truncate to display length).
+		sessionName := f[3]
+		if !validTmuxSessionName(sessionName) {
+			sessionName = ""
+		}
+
 		out = append(out, tmuxPaneRecord{
-			SocketPath:          sanitizeTmuxText(sock, 256),
+			SocketPath:          sock,
 			ServerPID:           serverPID,
 			SessionID:           sessionID,
-			SessionName:         sanitizeTmuxText(f[3], 128),
+			SessionName:         sessionName,
 			Attached:            attached,
 			WindowID:            windowID,
 			WindowIndex:         winIdx,
@@ -906,7 +914,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 
 			sum := tmuxSummary{
 				T:          "tmux",
-				Session:    sessionName,
+				Session:    sanitizeTmuxText(sessionName, 128),
 				Workspaces: []herdrWorkspace{},
 				Lost:       true,
 				LostAt:     now.UnixMilli(),
@@ -1374,7 +1382,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 	}
 	sum := tmuxSummary{
 		T:             "tmux",
-		Session:       resolvedName,
+		Session:       sanitizeTmuxText(resolvedName, 128),
 		SessionID:     tr.sessionID,
 		ServerPID:     tr.serverPID,
 		SocketPath:    tr.socketPath,

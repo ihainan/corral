@@ -58,7 +58,7 @@ func (s *Server) corraldMatchesSession(ctx context.Context, sess *term.Session) 
 	if err != nil || h == nil {
 		return false
 	}
-	if sess.HostConfig != "" && hostConfig(h) != sess.HostConfig {
+	if sess.HostConfig != "" && hostConfig(h) != baseHostConfig(sess.HostConfig) {
 		return false
 	}
 	if ch, err := s.store.CorraldHostByID(ctx, sess.HostID); err == nil && ch != nil {

@@ -79,14 +79,17 @@ func IsValidTmuxSocketName(s string) bool {
 	return tmuxSocketNameRe.MatchString(s)
 }
 
+const maxTmuxSocketPathBytes = 100
+
 // IsValidTmuxSocketPath reports whether s is a safe tmux -S absolute socket path:
-// starts with '/', length <= 256 bytes, valid UTF-8, and contains no control characters.
+// starts with '/', length <= 100 bytes (stays within sockaddr_un.sun_path on
+// Linux/macOS), valid UTF-8, and contains no control characters, '\', or ','.
 func IsValidTmuxSocketPath(s string) bool {
-	if s == "" || len(s) > 256 || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
+	if s == "" || len(s) > maxTmuxSocketPathBytes || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
 			return false
 		}
 	}

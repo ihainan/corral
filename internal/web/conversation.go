@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -2414,7 +2415,10 @@ func (s *Server) refreshCodexClaims(sess *term.Session) {
 		tmuxName := sess.CurrentTmuxSession()
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-		locParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv}
+		if boundSock == "" {
+			boundSock = tmuxSocketOf(sess)
+		}
+		locParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv, TmuxSocket: boundSock}
 		locCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
 		if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
 			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, "")
@@ -4145,10 +4149,13 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		tmuxPaneArg := ""
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		if boundSock == "" {
+			boundSock = tmuxSocketOf(sess)
+		}
 		if sess.CurrentPersistence() == "tmux" && pane != "" {
 			tmuxPaneArg = pane
 		}
-		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxPaneArg, TmuxSessionID: boundID, TmuxServerPID: boundSrv}
+		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxPaneArg, TmuxSessionID: boundID, TmuxServerPID: boundSrv, TmuxSocket: boundSock}
 		params := fullParams
 		fullCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
 		if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
@@ -5424,11 +5431,24 @@ func convoGated(gate, mode, session, pane, socket string, pid, start int64, sid,
 	return convoGatedWithTmux(gate, mode, session, pane, socket, pid, start, sid, n, keys, read, id)
 }
 
+// tmuxPaneLockSocketTag returns "-<12hex>" for a custom tmux socket (so panes
+// sharing "%N" across different tmux servers do not share a send lock) and ""
+// for non-tmux modes or the default tmux socket. Mirrors
+// internal/corrald/agent/pane_lock.go tmuxPaneLockSocketTag byte-for-byte.
+func tmuxPaneLockSocketTag(mode, sock string) string {
+	if mode != "tmux" || isDefaultTmuxSocketPath(sock) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(sock))
+	return "-" + hex.EncodeToString(sum[:6])
+}
+
 func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
 	if mode == "tmux" && id.SessionID == "" && tmuxSessionIDRE.MatchString(session) {
 		id.SessionID = session
 	}
+	lockSockTag := tmuxPaneLockSocketTag(mode, id.SocketPath)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 tsessid=` + sshx.QuoteShell(id.SessionID) + ` tsrvpid=` + sshx.QuoteShell(id.ServerPID) + ` tsock=` + sshx.QuoteShell(id.SocketPath) + `
 mode=$1 sess=$2 p=$3 pid=$4 start=$5 len=$6 sock=$7 sid=$8 rd=$9
@@ -5606,7 +5626,7 @@ f=$(mktemp) || exit 4
 trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "${lk2:-}" ] && rm -f "$lk2"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tcmd delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
 trap '[ "$typing" = 1 ] && exit 6; exit 4' HUP INT TERM
 if [ "$len" != keys ]; then cat >"$f" || exit 4; fi
-_lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)"
+_lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)` + lockSockTag + `"
 _u=$(id -u 2>/dev/null)
 _d1= _d2=
 if [ -n "$_u" ]; then _d1="` + convoSystemRunBase + `/$_u"; fi
@@ -7010,12 +7030,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			tmuxName := sess.CurrentTmuxSession()
 			boundID := sess.CurrentTmuxSessionID()
 			boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+			if boundSock == "" {
+				boundSock = tmuxSocketOf(sess)
+			}
 			params := proto.AgentLocateParams{
 				Mode:          sess.CurrentPersistence(),
 				TmuxName:      tmuxName,
 				TmuxPane:      tmuxTarget,
 				TmuxSessionID: boundID,
 				TmuxServerPID: boundSrv,
+				TmuxSocket:    boundSock,
 			}
 			cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
 			if sess.CurrentPersistence() == "tmux" && (tmuxTarget != "" || boundID != "" || boundSrv != "" || boundSock != "") {
@@ -7027,7 +7051,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 					params = proto.AgentLocateParams{Mode: "herdr", ShellPID: plan.shellPID, PIDs: plan.pids}
 					cmd = convoLocatePidsCommand(plan.shellPID, plan.pids)
 				} else {
-					params = proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv, Only: "opencode"}
+					params = proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv, TmuxSocket: boundSock, Only: "opencode"}
 					if sess.CurrentPersistence() == "tmux" && (boundID != "" || boundSrv != "" || boundSock != "") {
 						cmd = convoLocateWithSession("tmux", tmuxName, "", "", "opencode", boundID, boundSrv, boundSock)
 					} else {

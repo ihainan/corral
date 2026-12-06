@@ -674,7 +674,7 @@ export function HostEditPage({ id }: { id?: number }) {
                 id="h-tmux-socket"
                 className="input"
                 type="text"
-                maxLength={256}
+                maxLength={100}
                 autoComplete="off"
                 spellCheck={false}
                 placeholder={t('host.tmuxSocketPlaceholder')}
@@ -1087,6 +1087,8 @@ const fieldMessages: Record<string, Parameters<typeof t>[0]> = {
   'that host needs a saved password or key to be a jump host': 'hostField.jumpNoCred',
   'other hosts are reached through this one, so it cannot use a jump host itself': 'hostField.jumpHasDependents',
   'other hosts are reached through this one: it needs a saved password or key': 'hostField.authJumpNeeds',
+  'absolute socket path must be at most 100 bytes (Unix domain socket sun_path limit)': 'hostField.tmux_socket_too_long',
+  "socket path cannot contain '\\' or ','": 'hostField.tmux_socket_chars',
 }
 
 function fieldMessage(field: string | undefined, fallback: string): string {
