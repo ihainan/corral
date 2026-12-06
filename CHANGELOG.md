@@ -58,6 +58,15 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Changed
 
+#### Security hardening (key storage, external requests, and deployment)
+- Updated CI and release workflows to install the latest Go `1.26.x` patch release (`check-latest: true`) rather than pinning to `go.mod`, and added a blocking `govulncheck ./...` gate before building release binaries.
+- Hardened GitHub Actions workflows with top-level `permissions: contents: read`, `persist-credentials: false`, third-party actions pinned to commit SHAs (with Dependabot updates), and SLSA build provenance attestations (`actions/attest-build-provenance`) for release tarballs and `SHA256SUMS`.
+- Tightened `Dockerfile` `/data` creation to mode `0700`, added process umask `0077` and startup permission tightening (with warning logs) for `CORRAL_DATA_DIR` (`0700`) and SQLite database, WAL/SHM sidecar, and backup files (`0600`), and staged `corral backup` inside a `0700` temporary directory so backup files are never exposed with wider permissions.
+- Envelope-encrypted Web Push VAPID private keys (stored in `system_secrets`) and per-device push subscription keys (`p256dh`/`auth` in `push_subscriptions`) with `internal/vault` and `corral rekey` support, with backward-compatible startup migration and `VACUUM` cleanup of legacy plaintext rows.
+- Added per-user organization auxiliary model quotas (`CORRAL_AUX_LLM_RATE_LIMIT_RPM` defaulting to `30` and `CORRAL_AUX_LLM_DAILY_CHARS` defaulting to `500000`, configurable in **Admin → System Settings**, `0` for unlimited), strict per-item and per-batch thought-translation size caps, and localized quota/rate-limit notices in the conversation UI.
+- Sanitized personal auxiliary LLM and speech connection test/model-list error responses to return classified categories only (DNS lookup failure, connection refused, timeout, TLS error, policy-blocked address, or upstream HTTP status) without echoing raw transport errors or upstream response bodies; redacted details are logged server-side.
+- Added external-model data disclosure next to thinking-translation settings (showing the destination hostname) and a dismissible one-time conversation notice when thinking translation is enabled by administrator default.
+
 #### Terminal and hosts
 - Named session tabs and mobile session rows after the host and multiplexer session (`tmux` session name, `herdr` session name, or plain shell), keeping tab positions stable across restarts and reconnects and raising tab width up to 320 px.
 - Improved trackpad and touch scrolling inside mouse-tracking terminal applications (Claude Code fullscreen, `herdr`, `tmux`, `vim`) to report per line rather than throttled fractions, with iOS-style touch deceleration directed to the pane under the finger.

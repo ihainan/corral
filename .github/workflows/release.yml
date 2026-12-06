@@ -21,7 +21,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { persist-credentials: false }
       - name: Version and notes
         env:
@@ -33,11 +33,15 @@ jobs:
           awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no notes for $v"; exit 1; }
           echo "$v" > version.txt
-      - uses: actions/setup-go@v6
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with: { go-version: '1.26.x', check-latest: true }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: { node-version: 22 }
       - run: corepack enable # pnpm at the version in web/package.json
+      - name: Vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
       - run: make check
       - name: Binaries
         run: |
@@ -58,7 +62,7 @@ jobs:
           done
           (cd dist && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS)
           mkdir out && mv dist/*.tar.gz dist/SHA256SUMS notes.md version.txt out/
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: release, path: out/, if-no-files-found: error, retention-days: 7 }
 
   publish:
@@ -67,10 +71,12 @@ jobs:
     permissions:
       contents: write # the release
       packages: write # the image
+      id-token: write # build provenance attestation
+      attestations: write # build provenance attestation
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { persist-credentials: false, fetch-depth: 0 } # (all tags, to find the highest)
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: release, path: out }
       - name: Draft release
         env:
@@ -105,6 +111,13 @@ jobs:
           docker buildx build --platform linux/amd64,linux/arm64 \
             --build-arg VERSION="$v" --build-arg RELEASE="$rel" --build-arg COMMIT="$commit" \
             -t "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/corral:$v" --push .
+      - name: Attest build provenance
+        if: env.PUBLISHED != '1'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            out/*.tar.gz
+            out/SHA256SUMS
       - name: Publish release
         if: env.PUBLISHED != '1'
         env:

@@ -1,15 +1,18 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with: { go-version: '1.26.x', check-latest: true }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: { node-version: 22 }
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: { python-version: '3.12' }
       - run: corepack enable # pnpm at the version in web/package.json
       - run: make check
@@ -18,7 +21,7 @@ jobs:
       - run: python3 -m pip install -r test/browser/requirements.txt
       - run: python3 -m playwright install --with-deps chromium firefox webkit
       - run: python3 -B scripts/codex_browser.py --output "$RUNNER_TEMP/codex-browser"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: codex-browser
@@ -27,16 +30,18 @@ jobs:
   vulncheck:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with: { go-version-file: go.mod }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with: { go-version: '1.26.x', check-latest: true }
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
       - run: govulncheck ./...
 
   race:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with: { go-version-file: go.mod }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with: { go-version: '1.26.x', check-latest: true }
       - run: go test -race -timeout 10m ./internal/term ./internal/sshx ./internal/herdr/... ./internal/notify/... ./internal/store ./internal/record ./internal/auth

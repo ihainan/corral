@@ -40,16 +40,19 @@ func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
 // Push subscriptions -----------------------------------------------------
 
 type PushSubscription struct {
-	ID        int64  `json:"id"`
-	UserID    int64  `json:"-"`
-	LoginHash string `json:"-"` // the browser login it belongs to; deleting that login deletes it
-	Version   int64  `json:"-"` // registration sequence: changes whenever the endpoint is registered again
-	Endpoint  string `json:"-"`
-	P256dh    string `json:"-"`
-	Auth      string `json:"-"`
-	UserAgent string `json:"user_agent"`
-	CreatedAt int64  `json:"created_at"`
-	LastOKAt  int64  `json:"last_ok_at"`
+	ID             int64  `json:"id"`
+	UserID         int64  `json:"-"`
+	LoginHash      string `json:"-"` // the browser login it belongs to; deleting that login deletes it
+	Version        int64  `json:"-"` // registration sequence: changes whenever the endpoint is registered again
+	Endpoint       string `json:"-"`
+	P256dh         string `json:"-"` // legacy plaintext column; empty once vault-sealed
+	Auth           string `json:"-"` // legacy plaintext column; empty once vault-sealed
+	KeysCiphertext []byte `json:"-"`
+	KeysWrappedKey []byte `json:"-"`
+	KeysKeyID      string `json:"-"`
+	UserAgent      string `json:"user_agent"`
+	CreatedAt      int64  `json:"created_at"`
+	LastOKAt       int64  `json:"last_ok_at"`
 }
 
 // SavePushSubscription upserts by endpoint. An endpoint moving to another user
@@ -75,13 +78,20 @@ func (s *Store) SavePushSubscription(ctx context.Context, p *PushSubscription, k
 	if _, err := tx.ExecContext(ctx, `DELETE FROM push_registration_seq WHERE id = ?`, seq); err != nil {
 		return 0, err
 	}
+	p256dh, auth := p.P256dh, p.Auth
+	if len(p.KeysCiphertext) > 0 {
+		// Never store plaintext alongside vault-sealed keys.
+		p256dh, auth = "", ""
+	}
 	if err := affectedOrNotFound(tx.ExecContext(ctx,
-		`INSERT INTO push_subscriptions (user_id, login_hash, endpoint, p256dh, auth, user_agent, created_at, registered)
-		 SELECT user_id, token_hash, ?, ?, ?, ?, ?, ? FROM login_sessions WHERE token_hash = ? AND user_id = ?
+		`INSERT INTO push_subscriptions (user_id, login_hash, endpoint, p256dh, auth, keys_ciphertext, keys_wrapped_key, keys_key_id, user_agent, created_at, registered)
+		 SELECT user_id, token_hash, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM login_sessions WHERE token_hash = ? AND user_id = ?
 		 ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, login_hash = excluded.login_hash,
-		   p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, failures = 0,
+		   p256dh = excluded.p256dh, auth = excluded.auth,
+		   keys_ciphertext = excluded.keys_ciphertext, keys_wrapped_key = excluded.keys_wrapped_key, keys_key_id = excluded.keys_key_id,
+		   user_agent = excluded.user_agent, failures = 0,
 		   registered = excluded.registered`,
-		p.Endpoint, p.P256dh, p.Auth, p.UserAgent, s.unix(), seq, p.LoginHash, p.UserID)); err != nil {
+		p.Endpoint, p256dh, auth, p.KeysCiphertext, p.KeysWrappedKey, p.KeysKeyID, p.UserAgent, s.unix(), seq, p.LoginHash, p.UserID)); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -95,8 +105,32 @@ func (s *Store) SavePushSubscription(ctx context.Context, p *PushSubscription, k
 
 func (s *Store) PushSubscriptions(ctx context.Context, userID int64) ([]*PushSubscription, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, user_id, COALESCE(login_hash, ''), registered, endpoint, p256dh, auth, user_agent, created_at, last_ok_at
+		`SELECT id, user_id, COALESCE(login_hash, ''), registered, endpoint, p256dh, auth, keys_ciphertext, keys_wrapped_key, keys_key_id, user_agent, created_at, last_ok_at
 		 FROM push_subscriptions WHERE user_id = ? ORDER BY id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*PushSubscription{}
+	for rows.Next() {
+		p := &PushSubscription{}
+		if err := rows.Scan(&p.ID, &p.UserID, &p.LoginHash, &p.Version, &p.Endpoint, &p.P256dh, &p.Auth, &p.KeysCiphertext, &p.KeysWrappedKey, &p.KeysKeyID, &p.UserAgent, &p.CreatedAt, &p.LastOKAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListPlaintextPushSubscriptions returns all push_subscriptions rows whose
+// p256dh/auth keys are still stored in plaintext (for startup encryption migration).
+func (s *Store) ListPlaintextPushSubscriptions(ctx context.Context) ([]*PushSubscription, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, user_id, COALESCE(login_hash, ''), registered, endpoint, p256dh, auth, user_agent, created_at, last_ok_at
+		 FROM push_subscriptions
+		 WHERE (keys_ciphertext IS NULL OR length(keys_ciphertext) = 0)
+		   AND (p256dh != '' OR auth != '')
+		 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +144,24 @@ func (s *Store) PushSubscriptions(ctx context.Context, userID int64) ([]*PushSub
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// SealPushSubscriptionKeys replaces a legacy plaintext push subscription's
+// p256dh/auth columns with vault-sealed blobs, guarded by registration version.
+func (s *Store) SealPushSubscriptionKeys(ctx context.Context, id, version int64, ct, wk []byte, keyID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE push_subscriptions
+		 SET p256dh = '', auth = '', keys_ciphertext = ?, keys_wrapped_key = ?, keys_key_id = ?
+		 WHERE id = ? AND registered = ? AND (keys_ciphertext IS NULL OR length(keys_ciphertext) = 0)`,
+		ct, wk, keyID, id, version)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func (s *Store) DeletePushSubscription(ctx context.Context, userID int64, endpoint string) error {

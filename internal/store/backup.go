@@ -72,15 +72,37 @@ func Backup(ctx context.Context, dataDir, destPath string) (int64, error) {
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, absDest); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			return 0, fmt.Errorf("%w: %s (refusing to overwrite)", ErrBackupDestExists, destPath)
-		}
-		_ = os.Remove(absDest)
+	// Write the backup inside a private 0700 staging directory in parent so the
+	// destination file is never exposed with a wider mode (e.g. 0644 under umask
+	// 0022) while SQLite is executing VACUUM INTO.
+	tmpDir, err := os.MkdirTemp(parent, ".corral-backup-*")
+	if err != nil {
+		return 0, fmt.Errorf("create backup staging dir in %s: %w", parent, err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return 0, fmt.Errorf("chmod backup staging dir: %w", err)
+	}
+	tmpDest := filepath.Join(tmpDir, "backup.db")
+
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, tmpDest); err != nil {
 		return 0, fmt.Errorf("sqlite backup failed: %w", err)
 	}
-	if err := os.Chmod(absDest, 0o600); err != nil {
+	if err := os.Chmod(tmpDest, 0o600); err != nil {
 		return 0, fmt.Errorf("chmod backup %s: %w", destPath, err)
+	}
+	// Link atomically so a concurrently created destination is never overwritten.
+	if err := os.Link(tmpDest, absDest); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return 0, fmt.Errorf("%w: %s (refusing to overwrite)", ErrBackupDestExists, destPath)
+		}
+		// Fallback for filesystems without hard-link support after re-checking existence.
+		if _, lerr := os.Lstat(absDest); lerr == nil {
+			return 0, fmt.Errorf("%w: %s (refusing to overwrite)", ErrBackupDestExists, destPath)
+		}
+		if rerr := os.Rename(tmpDest, absDest); rerr != nil {
+			return 0, fmt.Errorf("place backup %s: %w", destPath, rerr)
+		}
 	}
 	info, err := os.Stat(absDest)
 	if err != nil {

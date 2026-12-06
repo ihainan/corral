@@ -72,6 +72,8 @@ const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
     'aux_llm_thought_default_enabled',
     'aux_llm_thought_default_mode',
     'aux_llm_thought_default_lang',
+    'aux_llm_rate_limit_rpm',
+    'aux_llm_daily_chars',
   ],
   speech: [
     'speech_base_url',
@@ -113,6 +115,8 @@ export function normalizeSettingGroup(item: Pick<AdminSettingItem, 'group' | 'ke
 // All values match the backend's exact storage units (int days/MB/sessions,
 // or seconds for durations) and stay strictly within backend validation bounds.
 export const SETTING_PRESETS: Record<string, readonly number[]> = {
+  aux_llm_rate_limit_rpm: [0, 15, 30, 60],
+  aux_llm_daily_chars: [0, 200000, 500000, 1000000],
   speech_daily_minutes: [0, 30, 60, 120],
   recording_days: [7, 30, 90, 180, 365],
   recording_max_mb: [50, 200, 500, 1024],
@@ -142,9 +146,19 @@ export function formatPresetChipLabel(
     if (value === 0) return t('admin.sysSettings.speechDailyUnlimited')
     return t('admin.sysSettings.unitVal.minutes', { n: value })
   }
+  if (item.key === 'aux_llm_rate_limit_rpm') {
+    if (value === 0) return t('admin.sysSettings.speechDailyUnlimited')
+    return t('admin.sysSettings.unitVal.rpm', { n: value })
+  }
+  if (item.key === 'aux_llm_daily_chars') {
+    if (value === 0) return t('admin.sysSettings.speechDailyUnlimited')
+    return t('admin.sysSettings.unitVal.chars', { n: value })
+  }
   if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: value })
   if (item.unit === 'mb') return t('admin.sysSettings.unitVal.mb', { n: value })
   if (item.unit === 'minutes') return t('admin.sysSettings.unitVal.minutes', { n: value })
+  if (item.unit === 'rpm') return t('admin.sysSettings.unitVal.rpm', { n: value })
+  if (item.unit === 'chars') return t('admin.sysSettings.unitVal.chars', { n: value })
   return String(value)
 }
 
@@ -555,13 +569,18 @@ export function formatSettingValue(item: AdminSettingItem, rawVal: unknown = ite
     return s || t('admin.sysSettings.unset')
   }
   const num = String(rawVal ?? '')
-  if (item.key === 'speech_daily_minutes' && Number(rawVal) === 0) {
+  if (
+    (item.key === 'speech_daily_minutes' || item.key === 'aux_llm_rate_limit_rpm' || item.key === 'aux_llm_daily_chars') &&
+    Number(rawVal) === 0
+  ) {
     return t('admin.sysSettings.speechDailyUnlimited')
   }
   if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: num })
   if (item.unit === 'mb') return t('admin.sysSettings.unitVal.mb', { n: num })
   if (item.unit === 'minutes') return t('admin.sysSettings.unitVal.minutes', { n: num })
   if (item.unit === 'sessions') return t('admin.sysSettings.unitVal.sessions', { n: num })
+  if (item.unit === 'rpm') return t('admin.sysSettings.unitVal.rpm', { n: num })
+  if (item.unit === 'chars') return t('admin.sysSettings.unitVal.chars', { n: num })
   return num
 }
 
@@ -571,6 +590,8 @@ export function formatSettingRange(item: AdminSettingItem): string {
     if (item.unit === 'mb') return t('admin.sysSettings.range.mb', { min: item.min, max: item.max })
     if (item.unit === 'minutes') return t('admin.sysSettings.range.minutes', { min: item.min, max: item.max })
     if (item.unit === 'sessions') return t('admin.sysSettings.range.sessions', { min: item.min, max: item.max })
+    if (item.unit === 'rpm') return t('admin.sysSettings.range.rpm', { min: item.min, max: item.max })
+    if (item.unit === 'chars') return t('admin.sysSettings.range.chars', { min: item.min, max: item.max })
     return t('admin.sysSettings.range.int', { min: item.min, max: item.max })
   }
   if (item.type === 'duration' && item.min !== undefined && item.max !== undefined) {

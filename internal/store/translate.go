@@ -220,3 +220,60 @@ func (s *Store) PutThoughtTranslation(ctx context.Context, userID int64, textHas
 		 )`, userID, userID, maxCachedTranslations)
 	return nil
 }
+
+// GetOrgAuxUsedChars returns the organization auxiliary-LLM input characters
+// already consumed by userID on usageDate (YYYY-MM-DD in server local timezone).
+func (s *Store) GetOrgAuxUsedChars(ctx context.Context, userID int64, usageDate string) (int, error) {
+	var used int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT org_chars FROM aux_llm_usage WHERE user_id = ? AND usage_date = ?`,
+		userID, usageDate).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return used, nil
+}
+
+// ConsumeOrgAuxQuota atomically checks whether adding addChars stays within
+// limitChars (when limitChars > 0; 0 means unlimited) and, if so, records the
+// characters and request count in aux_llm_usage. Returns (usedAfter, allowed, err).
+func (s *Store) ConsumeOrgAuxQuota(ctx context.Context, userID int64, usageDate string, addChars, limitChars int) (int, bool, error) {
+	if addChars < 0 {
+		addChars = 0
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	var current int
+	err = tx.QueryRowContext(ctx,
+		`SELECT org_chars FROM aux_llm_usage WHERE user_id = ? AND usage_date = ?`,
+		userID, usageDate).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, err
+	}
+
+	if limitChars > 0 && current+addChars > limitChars {
+		return current, false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO aux_llm_usage (user_id, usage_date, org_chars, org_requests)
+		 VALUES (?, ?, ?, 1)
+		 ON CONFLICT(user_id, usage_date) DO UPDATE SET
+		   org_chars = org_chars + excluded.org_chars,
+		   org_requests = org_requests + 1`,
+		userID, usageDate, addChars); err != nil {
+		return 0, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return current + addChars, true, nil
+}

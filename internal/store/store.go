@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -41,9 +43,101 @@ type Store struct {
 }
 
 func Open(dataDir string) (*Store, error) {
-	dsn := "file:" + filepath.Join(dataDir, "corral.db") +
+	dbPath := filepath.Join(dataDir, "corral.db")
+	// Pre-create a brand-new database file with 0600 so SQLite never leaves a
+	// 0644 window under a default 0022 umask.
+	if f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		_ = f.Close()
+	}
+	dsn := "file:" + dbPath +
 		"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
-	return open(dsn, true)
+	s, err := open(dsn, true)
+	if err != nil {
+		return nil, err
+	}
+	tightenSQLiteFilesSilent(dbPath)
+	return s, nil
+}
+
+// tightenSQLiteFilesSilent ensures corral.db and its WAL/SHM sidecars are not
+// accessible by group or other users after opening.
+func tightenSQLiteFilesSilent(dbPath string) {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Mode().Perm()&^0o600 != 0 {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
+}
+
+func isSensitiveDBFile(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "corral.db", "corral.db-wal", "corral.db-shm", "corral.db-journal":
+		return true
+	}
+	if strings.HasPrefix(lower, "corral.db.") || strings.HasPrefix(lower, "corral-backup") {
+		return true
+	}
+	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".bak", ".backup"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// TightenDataDirPermissions checks dataDir and any database, WAL/SHM sidecar,
+// or backup files inside it. If any permission is wider than 0700 (for the
+// directory) or 0600 (for files), it tightens the mode and logs a message.
+func TightenDataDirPermissions(dataDir string, log *slog.Logger) {
+	if dataDir == "" {
+		return
+	}
+	if info, err := os.Stat(dataDir); err == nil && info.IsDir() {
+		perm := info.Mode().Perm()
+		if perm&^0o700 != 0 {
+			if err := os.Chmod(dataDir, 0o700); err != nil {
+				if log != nil {
+					log.Warn("failed to tighten overly permissive data directory permissions",
+						"path", dataDir, "mode", fmt.Sprintf("%04o", perm), "err", err)
+				}
+			} else if log != nil {
+				log.Warn("tightened overly permissive data directory permissions",
+					"path", dataDir, "from", fmt.Sprintf("%04o", perm), "to", "0700")
+			}
+		}
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isSensitiveDBFile(name) {
+			continue
+		}
+		p := filepath.Join(dataDir, name)
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		perm := info.Mode().Perm()
+		if perm&^0o600 != 0 {
+			if err := os.Chmod(p, 0o600); err != nil {
+				if log != nil {
+					log.Warn("failed to tighten overly permissive database file permissions",
+						"path", p, "mode", fmt.Sprintf("%04o", perm), "err", err)
+				}
+			} else if log != nil {
+				log.Warn("tightened overly permissive database file permissions",
+					"path", p, "from", fmt.Sprintf("%04o", perm), "to", "0600")
+			}
+		}
+	}
 }
 
 // OpenMemory opens a private in-memory database, for tests.

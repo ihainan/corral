@@ -132,7 +132,7 @@ import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
-import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionSavePatch,
@@ -421,6 +421,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const ui = resolveTranslateUiState(config, auxSource)
   const personalConfigured = hasPersonalConnectionConfigured(config)
   const usableConnection = hasUsableTranslateConnection(config, auxSource)
+  const disclosureHost = translateDisclosureHost(config, ui.selectedSource)
   const personalSummary = describeLlmConnection({
     baseUrl: config?.base_url,
     model: config?.model,
@@ -500,6 +501,18 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
           disabled={!usableConnection && !enabled}
           onChange={toggleEnabled}
         />
+        {enabled && (
+          <div className="sm-aux-note" role="note" data-translate-disclosure="">
+            <Info size={14} aria-hidden="true" />
+            <div className="sm-aux-note-body">
+              <p className="sm-aux-note-desc">
+                {disclosureHost
+                  ? t('settings.translateDataDisclosureHost', { host: disclosureHost })
+                  : t('settings.translateDataDisclosureGeneric')}
+              </p>
+            </div>
+          </div>
+        )}
         <Setting
           label={t('settings.translateMode')}
           hint={t(mode === 'summarize' ? 'settings.translateModeSummarizeHint' : 'settings.translateModeTranslateHint')}

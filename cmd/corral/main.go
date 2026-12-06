@@ -49,6 +49,7 @@ func main() {
 			fmt.Println(version)
 			return
 		case "rekey":
+			syscall.Umask(0o077)
 			log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 			if err := runRekey(context.Background(), os.Stdout, log); err != nil {
 				log.Error("rekey failed", "err", err)
@@ -56,6 +57,7 @@ func main() {
 			}
 			return
 		case "backup":
+			syscall.Umask(0o077)
 			if err := runBackup(context.Background(), os.Args[2:], os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
@@ -67,6 +69,7 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	syscall.Umask(0o077)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if err := run(log); err != nil {
 		log.Error("corral stopped", "err", err)
@@ -85,6 +88,7 @@ func run(log *slog.Logger) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
 	}
+	store.TightenDataDirPermissions(cfg.DataDir, log)
 	unlock, err := acquireServerLock(cfg.DataDir)
 	if err != nil {
 		return err
@@ -95,6 +99,7 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer st.Close()
+	store.TightenDataDirPermissions(cfg.DataDir, log)
 
 	v, err := newVault(cfg.MasterKey, cfg.PreviousMasterKey)
 	if err != nil {
@@ -103,6 +108,9 @@ func run(log *slog.Logger) error {
 	auditSecretsAtStartup(context.Background(), st, v, log)
 	if err := notify.MigrateWebhookConfigs(context.Background(), st, v, log); err != nil {
 		return fmt.Errorf("migrate webhook configs: %w", err)
+	}
+	if err := notify.MigratePushSecrets(context.Background(), st, v, log); err != nil {
+		return fmt.Errorf("migrate push secrets: %w", err)
 	}
 	authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
 	terms := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)

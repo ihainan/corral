@@ -69,11 +69,13 @@ volumes:
 
 Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.2.0`) if you want explicit upgrades.
 
-If you use a host bind mount (`./data:/data`) instead of a named volume, make the directory writable by uid `10001`:
+If you use a host bind mount (`./data:/data`) instead of a named volume, create it with mode `0700` and make it writable by uid `10001`:
 
 ```sh
-mkdir data && sudo chown 10001 data
+mkdir -m 0700 data && sudo chown 10001 data
 ```
+
+The container image creates `/data` with mode `0700`, and `corral serve` automatically tightens overly permissive data directory (`0700`) and SQLite database/backup file (`0600`) permissions on startup with a warning log.
 
 ## Building the container image
 

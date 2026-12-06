@@ -622,6 +622,11 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 	}
 	flightKey := strconv.FormatInt(userID, 10) + ":" + cacheLang + ":" + cacheKey
 	out, err := s.translateFlight.do(flightKey, func() (string, error) {
+		if target.Source == store.AuxSourceOrg {
+			if _, qerr := s.checkAndConsumeOrgAuxQuota(ctx, userID, len([]rune(prompt))); qerr != nil {
+				return "", qerr
+			}
+		}
 		sem := s.translateFlight.sem(userID)
 		select {
 		case sem <- struct{}{}:

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,5 +168,122 @@ func TestBackupOnlineAndRefusesOverwrite(t *testing.T) {
 	}
 	if !bytes.Equal(after, sentinel) {
 		t.Fatal("existing destination file was modified")
+	}
+}
+
+func TestTightenDataDirPermissionsAndNewFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Create database + WAL/SHM sidecars + a backup file, then deliberately widen
+	// permissions to 0755/0644 to simulate an existing misconfigured deployment.
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.SetAppSetting(ctx, "perm_probe", "v1"); err != nil {
+		s.Close()
+		t.Fatalf("SetAppSetting: %v", err)
+	}
+
+	dbPath := filepath.Join(dir, "corral.db")
+	walPath := dbPath + "-wal"
+	shmPath := dbPath + "-shm"
+	bakPath := filepath.Join(dir, "corral-backup-2026.db")
+
+	if _, err := Backup(ctx, dir, bakPath); err != nil {
+		s.Close()
+		t.Fatalf("Backup: %v", err)
+	}
+	// Ensure -wal/-shm exist (WAL mode creates them on write, fallback touch if needed).
+	for _, p := range []string{walPath, shmPath} {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if err := os.Chmod(dir, 0o755); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	for _, p := range []string{dbPath, walPath, shmPath, bakPath} {
+		if err := os.Chmod(p, 0o644); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	TightenDataDirPermissions(dir, logger)
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		s.Close()
+		t.Fatalf("data dir mode = %#o, want 0700", perm)
+	}
+	for _, p := range []string{dbPath, walPath, shmPath, bakPath} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			s.Close()
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			s.Close()
+			t.Fatalf("%s mode = %#o, want 0600", filepath.Base(p), perm)
+		}
+	}
+	_ = s.Close()
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "tightened overly permissive data directory permissions") {
+		t.Errorf("expected directory tighten log, got:\n%s", logOut)
+	}
+	if !strings.Contains(logOut, "tightened overly permissive database file permissions") {
+		t.Errorf("expected file tighten log, got:\n%s", logOut)
+	}
+
+	// Brand-new database opened in a fresh directory must be created with 0600,
+	// and backup must leave 0600 with no staging directories left behind.
+	freshDir := t.TempDir()
+	s2, err := Open(freshDir)
+	if err != nil {
+		t.Fatalf("Open fresh: %v", err)
+	}
+	if err := s2.SetAppSetting(ctx, "k", "v"); err != nil {
+		s2.Close()
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		p := filepath.Join(freshDir, "corral.db"+suffix)
+		if fi, err := os.Stat(p); err == nil {
+			if perm := fi.Mode().Perm(); perm&^0o600 != 0 {
+				s2.Close()
+				t.Fatalf("new %s mode = %#o, want <= 0600", filepath.Base(p), perm)
+			}
+		}
+	}
+	outDir := t.TempDir()
+	dest := filepath.Join(outDir, "fresh-backup.db")
+	if _, err := Backup(ctx, freshDir, dest); err != nil {
+		s2.Close()
+		t.Fatal(err)
+	}
+	s2.Close()
+	if fi, err := os.Stat(dest); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("fresh backup mode = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "fresh-backup.db" {
+		t.Fatalf("unexpected leftover files in backup dir: %v", entries)
 	}
 }

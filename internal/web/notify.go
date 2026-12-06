@@ -2339,9 +2339,24 @@ func (s *Server) apiPushSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Bound to this browser login: signing out (or any end of the login)
 	// removes it, so a shared or handed-on device stops receiving.
-	version, err := s.store.SavePushSubscription(r.Context(), &store.PushSubscription{
-		UserID: currentUser(r).ID, LoginHash: loginHash(r), Endpoint: b.Endpoint, P256dh: b.Keys.P256dh, Auth: b.Keys.Auth, UserAgent: ua,
-	}, maxPushSubscriptionsPerUser)
+	uid := currentUser(r).ID
+	sub := &store.PushSubscription{
+		UserID: uid, LoginHash: loginHash(r), Endpoint: b.Endpoint, UserAgent: ua,
+	}
+	if s.vault != nil {
+		sealed, err := notify.SealPushSubscriptionKeys(s.vault, uid, b.Endpoint, b.Keys.P256dh, b.Keys.Auth)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		sub.KeysCiphertext = sealed.Ciphertext
+		sub.KeysWrappedKey = sealed.WrappedKey
+		sub.KeysKeyID = sealed.KeyID
+	} else {
+		sub.P256dh = b.Keys.P256dh
+		sub.Auth = b.Keys.Auth
+	}
+	version, err := s.store.SavePushSubscription(r.Context(), sub, maxPushSubscriptionsPerUser)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return

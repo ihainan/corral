@@ -243,6 +243,71 @@ func validateUserSpeechURLAddress(rawNormURL string) error {
 	return nil
 }
 
+// formatSpeechUserTestError returns a classified error category for personal
+// speech connection tests without echoing raw underlying transport errors or
+// upstream response bodies.
+func formatSpeechUserTestError(err error) string {
+	if errors.Is(err, errAuxAddrBlocked) {
+		return "destination address is blocked by policy"
+	}
+	if errors.Is(err, errAuxRedirectBlocked) {
+		return "redirect is not allowed"
+	}
+	var ce *speech.CallError
+	if errors.As(err, &ce) {
+		switch ce.Kind {
+		case "timeout":
+			return "connection timed out"
+		case "dns":
+			return "could not resolve hostname"
+		case "conn_refused":
+			return "connection refused by remote host"
+		case "tls":
+			return "TLS handshake or certificate verification failed"
+		case "upstream_status":
+			if ce.UpstreamStatus > 0 {
+				return fmt.Sprintf("speech service returned %d: %s", ce.UpstreamStatus, auxStatusCategory(ce.UpstreamStatus))
+			}
+			return "speech service rejected the request"
+		case "invalid_response":
+			return "unexpected speech service response format"
+		case "network":
+			return "network connection failed"
+		}
+		return ce.UserMessage()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "connection timed out"
+	}
+	return "speech recognition connection test failed"
+}
+
+func (s *Server) logPersonalSpeechTestError(userID int64, err error, secretToRedact string) {
+	if s.log == nil || err == nil {
+		return
+	}
+	kind := "unknown"
+	rawDetail := err.Error()
+	var ce *speech.CallError
+	if errors.As(err, &ce) {
+		kind = ce.Kind
+		if ce.Detail != "" {
+			rawDetail = ce.Detail
+		}
+	}
+	if errors.Is(err, errAuxAddrBlocked) {
+		kind = "blocked"
+	} else if errors.Is(err, errAuxRedirectBlocked) {
+		kind = "redirect"
+	}
+	s.log.Warn("personal connection test failed",
+		"endpoint", "speech_test",
+		"user_id", userID,
+		"kind", kind,
+		"detail", redactAuxDetail(rawDetail, secretToRedact),
+	)
+}
+
 func formatSpeechTestError(err error, secretToRedact string) string {
 	var ce *speech.CallError
 	if errors.As(err, &ce) {
@@ -262,7 +327,7 @@ func formatSpeechTestError(err error, secretToRedact string) string {
 			}
 			return fmt.Sprintf("speech service returned %d: %s", ce.UpstreamStatus, auxStatusCategory(ce.UpstreamStatus))
 		}
-		if ce.Kind == "network" && detail != "" {
+		if (ce.Kind == "network" || ce.Kind == "dns" || ce.Kind == "conn_refused" || ce.Kind == "tls") && detail != "" {
 			if strings.Contains(detail, errAuxAddrBlocked.Error()) {
 				return "target address is blocked by policy"
 			}
@@ -884,7 +949,8 @@ func (s *Server) apiTestSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 		Language:   store.SpeechLangAuto,
 	})
 	if callErr != nil {
-		writeSpeechError(w, http.StatusBadGateway, speech.CodeUpstreamError, formatSpeechTestError(callErr, apiKey))
+		s.logPersonalSpeechTestError(uid, callErr, apiKey)
+		writeSpeechError(w, http.StatusBadGateway, speech.CodeUpstreamError, formatSpeechUserTestError(callErr))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -953,7 +1019,8 @@ func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	models, err := s.fetchAuxModels(tctx, baseURL, apiKey, false)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForAdminOrSelfTest(err, apiKey))
+		s.logPersonalConnectionTestError("speech_models", uid, err, apiKey)
+		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForUser(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
