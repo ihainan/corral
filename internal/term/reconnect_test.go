@@ -5,7 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,6 +68,7 @@ func TestSessionReconnectingAndReattach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.SetTmuxSessionID("$0")
 
 	sub, _, _, _, ev, err := sess.Attach(0, false)
 	if err != nil || ev != nil {
@@ -229,6 +234,7 @@ func TestReattachKeepsNonNilClientWhileReconnecting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.SetTmuxSessionID("$0")
 
 	srv.DropConnections()
 	<-entered
@@ -289,6 +295,7 @@ func TestReattachAndReserveNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.SetTmuxSessionID("$0")
 
 	srv.DropConnections()
 	<-entered
@@ -465,7 +472,7 @@ func (b *blockingWriteCloser) Close() error { return nil }
 
 func TestWriteAndWriterIsolatedAcrossGenerations(t *testing.T) {
 	oldStop := make(chan struct{})
-	oldInput := make(chan []byte, 1)
+	oldInput := make(chan *inputItem, 1)
 	oldStdin := &blockingWriteCloser{started: make(chan struct{}), unblock: make(chan struct{})}
 
 	s := &Session{
@@ -520,7 +527,7 @@ func TestWriteAndWriterIsolatedAcrossGenerations(t *testing.T) {
 	}
 
 	newStop := make(chan struct{})
-	newInput := make(chan []byte, inputQueue)
+	newInput := make(chan *inputItem, inputQueue)
 	var newBuf bytes.Buffer
 	var newMu sync.Mutex
 	newGot := make(chan struct{}, 4)
@@ -675,6 +682,7 @@ func TestResizeConfirmedDuringReconnectingAppliedOnReattach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.SetTmuxSessionID("$0")
 	sub, _, _, _, _, err := sess.AttachAs("win1", 0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -742,6 +750,7 @@ func TestReattachImmediateExitNotPublishedRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.SetTmuxSessionID("$0")
 	sub, _, _, _, _, err := sess.Attach(0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -809,5 +818,386 @@ func TestFailReconnectReturnsFalseWhenAlreadyClosed(t *testing.T) {
 	}
 	if sess.State() != StateClosed {
 		t.Fatalf("state = %q, want closed", sess.State())
+	}
+}
+
+func TestMultiChunkWritePinnedToSingleGeneration(t *testing.T) {
+	oldStop := make(chan struct{})
+	oldInput := make(chan *inputItem, 1)
+	oldStdin := &blockingWriteCloser{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	s := &Session{
+		ID:       "multi-chunk-gen",
+		state:    StateRunning,
+		connGen:  1,
+		connStop: oldStop,
+		input:    oldInput,
+		stdin:    oldStdin,
+		buf:      newRing(ringSize),
+		subs:     map[*Sub]struct{}{},
+		finished: make(chan struct{}),
+	}
+	oldWriterDone := make(chan struct{})
+	go func() {
+		defer close(oldWriterDone)
+		s.writer(oldStdin, oldInput, oldStop)
+	}()
+
+	// Block old writer inside oldStdin.Write so oldInput (cap 1) accepts chunk 1
+	// and blocks on chunk 2.
+	if err := s.Write(context.Background(), []byte("hold")); err != nil {
+		t.Fatalf("hold Write: %v", err)
+	}
+	<-oldStdin.started
+
+	payload := make([]byte, inputChunk+128)
+	for i := range inputChunk {
+		payload[i] = 'A'
+	}
+	copy(payload[inputChunk:], "SECOND-CHUNK-MUST-NOT-LEAK")
+
+	type res struct {
+		sent int
+		err  error
+	}
+	writeDone := make(chan res, 1)
+	go func() {
+		n, err := s.WriteFrom(context.Background(), nil, 1, payload)
+		writeDone <- res{sent: n, err: err}
+	}()
+
+	// Wait until chunk 1 is queued in oldInput (cap 1) and chunk 2 is blocked.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(oldInput) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("chunk 1 did not enqueue into oldInput")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Transition through reconnecting directly to gen 2 BEFORE chunk 2 can enqueue.
+	if !s.EnterReconnecting(time.Now(), 1, time.Now().Add(time.Second).UnixMilli()) {
+		t.Fatal("EnterReconnecting failed")
+	}
+	newStop := make(chan struct{})
+	newInput := make(chan *inputItem, inputQueue)
+	var newMu sync.Mutex
+	var newBuf bytes.Buffer
+	newStdin := &recordingWriteCloser{
+		onWrite: func(p []byte) {
+			newMu.Lock()
+			newBuf.Write(p)
+			newMu.Unlock()
+		},
+	}
+	s.mu.Lock()
+	s.connGen = 2
+	s.connStop = newStop
+	s.input = newInput
+	s.stdin = newStdin
+	s.state = StateRunning
+	s.mu.Unlock()
+	newWriterDone := make(chan struct{})
+	go func() {
+		defer close(newWriterDone)
+		s.writer(newStdin, newInput, newStop)
+	}()
+
+	select {
+	case r := <-writeDone:
+		if !errors.Is(r.err, ErrStaleGeneration) && !errors.Is(r.err, ErrReconnecting) {
+			t.Fatalf("WriteFrom err = %v, want ErrStaleGeneration or ErrReconnecting", r.err)
+		}
+		if r.sent != inputChunk {
+			t.Fatalf("WriteFrom sent = %d, want %d", r.sent, inputChunk)
+		}
+		unsent := payload[r.sent:]
+		if !bytes.HasPrefix(unsent, []byte("SECOND-CHUNK-MUST-NOT-LEAK")) {
+			t.Fatalf("unexpected unsent suffix: %q", string(unsent))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WriteFrom did not unblock on generation change")
+	}
+
+	// Gen 2 must have received zero bytes from the gen-1 multi-chunk message.
+	time.Sleep(30 * time.Millisecond)
+	newMu.Lock()
+	gotNew := newBuf.String()
+	newMu.Unlock()
+	if gotNew != "" {
+		t.Fatalf("gen 2 received leaked bytes from gen 1 message: %q", gotNew)
+	}
+
+	close(oldStdin.unblock)
+	<-oldWriterDone
+	close(newStop)
+	<-newWriterDone
+}
+
+type failingWriteCloser struct {
+	mu      sync.Mutex
+	failErr error
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (f *failingWriteCloser) Write(p []byte) (int, error) {
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+	<-f.unblock
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return 0, f.failErr
+}
+func (f *failingWriteCloser) Close() error { return nil }
+
+func TestQueuedAndFailedStdinWriteEmitInputRejected(t *testing.T) {
+	t.Run("queued_input_discarded_on_enter_reconnecting", func(t *testing.T) {
+		oldStop := make(chan struct{})
+		oldInput := make(chan *inputItem, 4)
+		oldStdin := &blockingWriteCloser{
+			started: make(chan struct{}),
+			unblock: make(chan struct{}),
+		}
+		s := &Session{
+			ID:       "queued-drop",
+			state:    StateRunning,
+			connGen:  1,
+			connStop: oldStop,
+			input:    oldInput,
+			stdin:    oldStdin,
+			buf:      newRing(ringSize),
+			subs:     map[*Sub]struct{}{},
+			finished: make(chan struct{}),
+		}
+		sub, _, _, _, _, err := s.Attach(0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Detach(sub)
+
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			s.writer(oldStdin, oldInput, oldStop)
+		}()
+
+		// First write enters stdin.Write and blocks; second write succeeds (returns nil / "sent")
+		// while sitting in oldInput.
+		if _, err := s.WriteFrom(context.Background(), sub, 1, []byte("inflight")); err != nil {
+			t.Fatal(err)
+		}
+		<-oldStdin.started
+		if _, err := s.WriteFrom(context.Background(), sub, 1, []byte("rm -rf /tmp/queued\r")); err != nil {
+			t.Fatal(err)
+		}
+
+		if !s.EnterReconnecting(time.Now(), 1, time.Now().Add(time.Second).UnixMilli()) {
+			t.Fatal("EnterReconnecting failed")
+		}
+
+		select {
+		case rej := <-sub.InputRejected:
+			if rej.Reason != "reconnecting" {
+				t.Fatalf("reason = %q, want reconnecting", rej.Reason)
+			}
+			if string(rej.Unsent) != "rm -rf /tmp/queued\r" || rej.Bytes != len("rm -rf /tmp/queued\r") {
+				t.Fatalf("unsent = %q (%d bytes), want %q", string(rej.Unsent), rej.Bytes, "rm -rf /tmp/queued\r")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected InputRejected for queued input discarded on EnterReconnecting")
+		}
+
+		close(oldStdin.unblock)
+		<-writerDone
+	})
+
+	t.Run("stdin_write_failure_notifies_sender", func(t *testing.T) {
+		stop := make(chan struct{})
+		in := make(chan *inputItem, 4)
+		fstdin := &failingWriteCloser{
+			failErr: io.ErrClosedPipe,
+			started: make(chan struct{}, 2),
+			unblock: make(chan struct{}),
+		}
+		s := &Session{
+			ID:       "stdin-fail",
+			state:    StateRunning,
+			connGen:  1,
+			connStop: stop,
+			input:    in,
+			stdin:    fstdin,
+			buf:      newRing(ringSize),
+			subs:     map[*Sub]struct{}{},
+			finished: make(chan struct{}),
+		}
+		sub, _, _, _, _, err := s.Attach(0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Detach(sub)
+
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			s.writer(fstdin, in, stop)
+		}()
+
+		// Both writes succeed into the queue ("sent"), then stdin.Write fails on the first.
+		if _, err := s.WriteFrom(context.Background(), sub, 1, []byte("cmd-one\r")); err != nil {
+			t.Fatal(err)
+		}
+		<-fstdin.started
+		if _, err := s.WriteFrom(context.Background(), sub, 1, []byte("cmd-two\r")); err != nil {
+			t.Fatal(err)
+		}
+		close(fstdin.unblock)
+		<-writerDone
+
+		var got []byte
+		deadline := time.After(2 * time.Second)
+		for len(got) < len("cmd-one\rcmd-two\r") {
+			select {
+			case rej := <-sub.InputRejected:
+				if rej.Reason != "write_failed" {
+					t.Fatalf("reason = %q, want write_failed", rej.Reason)
+				}
+				got = append(got, rej.Unsent...)
+			case <-deadline:
+				t.Fatalf("timed out waiting for InputRejected; got %q", string(got))
+			}
+		}
+		if string(got) != "cmd-one\rcmd-two\r" {
+			t.Fatalf("rejected bytes = %q, want %q", string(got), "cmd-one\rcmd-two\r")
+		}
+	})
+}
+
+func TestReattachRejectsExpiredDeadlineBeforeInstall(t *testing.T) {
+	srv := testutil.StartSSHServer(t, "u", "p", t.TempDir())
+	m := NewManager(time.Hour, 5)
+	defer m.Shutdown()
+
+	entered := make(chan struct{}, 1)
+	m.OnLost = func(s *Session, _ *ssh.Client) bool {
+		if !s.EnterReconnecting(time.Now(), 1, time.Now().Add(time.Second).UnixMilli()) {
+			return false
+		}
+		entered <- struct{}{}
+		return true
+	}
+
+	res, err := m.Reserve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := m.Start(context.Background(), res, 1, 10, "box", dialTestSSH(t, srv), StartOptions{
+		Cols: 80, Rows: 24, Persistence: "tmux", TmuxSession: "work", AttachOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetTmuxSessionID("$0")
+
+	srv.DropConnections()
+	<-entered
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	sess.SetReconnectDeadline(curNow.Add(5 * time.Minute))
+
+	atInstall := make(chan struct{})
+	proceedInstall := make(chan struct{})
+	m.beforeReattachInstall = func() {
+		close(atInstall)
+		<-proceedInstall
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- m.Reattach(context.Background(), sess, dialTestSSH(t, srv), ReattachOptions{
+			Now: func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			},
+		})
+	}()
+
+	<-atInstall
+	// Advance clock past deadline AFTER dial/exec and RIGHT BEFORE install.
+	clockMu.Lock()
+	curNow = curNow.Add(6 * time.Minute)
+	clockMu.Unlock()
+	close(proceedInstall)
+
+	if err := <-done; !errors.Is(err, ErrReconnectExpired) {
+		t.Fatalf("Reattach err = %v, want ErrReconnectExpired", err)
+	}
+	if sess.State() != StateReconnecting {
+		t.Fatalf("state = %q, want reconnecting (must not publish running)", sess.State())
+	}
+}
+
+func TestHerdrAttachByIdentityCommandRefusesExitedInstance(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spawnMarker := filepath.Join(dir, "spawned")
+	// Fake herdr: `workspace list` fails (server exited), while bare attach would touch spawnMarker.
+	fakeHerdr := "#!/bin/sh\n" +
+		"if [ \"$1\" = workspace ] && [ \"$2\" = list ]; then exit 1; fi\n" +
+		"touch " + spawnMarker + "\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "herdr"), []byte(fakeHerdr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: socket file was removed when herdr exited.
+	missingSock := filepath.Join(dir, "missing.sock")
+	cmd := exec.Command("sh", "-c", HerdrAttachByIdentityCommand("dev", missingSock, dir))
+	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin"}
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != tmuxAttachIdentityExit {
+		t.Fatalf("missing socket exit = %v, want exit 11", err)
+	}
+	if _, statErr := os.Stat(spawnMarker); statErr == nil {
+		t.Fatal("HerdrAttachByIdentityCommand spawned a new herdr session when socket was missing")
+	}
+
+	// Case 2: socket file exists on disk, but server is not responding to `herdr workspace list`.
+	// Use a short prefix in TempDir (avoiding the long test name from t.TempDir)
+	// so the Unix socket path stays well below Linux's 108-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("", "hr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	staleSock := filepath.Join(sockDir, "s.sock")
+	ln, err := net.Listen("unix", staleSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cmd2 := exec.Command("sh", "-c", HerdrAttachByIdentityCommand("dev", staleSock, dir))
+	cmd2.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin"}
+	err = cmd2.Run()
+	if !errors.As(err, &ee) || ee.ExitCode() != tmuxAttachIdentityExit {
+		t.Fatalf("dead server exit = %v, want exit 11", err)
+	}
+	if _, statErr := os.Stat(spawnMarker); statErr == nil {
+		t.Fatal("HerdrAttachByIdentityCommand spawned a new herdr session when server exited")
 	}
 }

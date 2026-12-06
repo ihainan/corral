@@ -3,6 +3,48 @@ import { RotateCw } from 'lucide-react'
 import { t } from '../i18n'
 import { reconnectBannerModel } from './reconnectBanner'
 
+export function formatUnsentPreview(raw?: string): string {
+  if (!raw) return ''
+  // Strip ANSI escape sequences and non-printable control chars, collapse whitespace.
+  const cleaned = raw
+    .replace(/\x1b\[[\x20-\x3f]*[\x40-\x7e]|\x1b./g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return ''
+  const chars = Array.from(cleaned)
+  if (chars.length <= 80) return cleaned
+  return chars.slice(0, 80).join('') + '…'
+}
+
+export interface InputRejectedNoticeProps {
+  unsent?: string
+  unsentBytes?: number
+  onDismiss: () => void
+}
+
+export function InputRejectedNotice({ unsent, unsentBytes, onDismiss }: InputRejectedNoticeProps) {
+  const preview = formatUnsentPreview(unsent)
+  const text = preview
+    ? t('term.inputNotSentPreview', { preview })
+    : unsentBytes && unsentBytes > 0
+      ? t('term.inputNotSentBytes', { bytes: unsentBytes })
+      : t('term.inputNotSent')
+  return (
+    <div className="host-input-rejected-banner" role="alert">
+      <span className="host-input-rejected-msg">{text}</span>
+      <button
+        type="button"
+        className="btn btn-ghost host-reconnect-btn host-input-rejected-close"
+        onClick={onDismiss}
+      >
+        {t('common.close')}
+      </button>
+    </div>
+  )
+}
+
 export interface ReconnectBannerProps {
   attempt: number
   nextRetryAt: number

@@ -103,17 +103,23 @@ func (s *Server) apiAdminEndSession(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.Close(term.ReasonAdminEnded)
 		detail := map[string]any{
-			"kind":     persistence,
-			"result":   "ok",
-			"state":    term.StateReconnecting,
-			"owner":    ownerName,
-			"owner_id": sess.OwnerID,
+			"kind":           persistence,
+			"result":         "local_closed",
+			"remote_stopped": false,
+			"state":          term.StateReconnecting,
+			"owner":          ownerName,
+			"owner_id":       sess.OwnerID,
 		}
 		if muxName != "" {
 			detail["name"] = muxName
 		}
 		s.audit(r, "session.admin_end", sess.ID, detail)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"status":         "local_closed",
+			"remote_stopped": false,
+			"persistence":    persistence,
+		})
 		return
 	}
 	s.endSession(w, r, sess, endSessionOpts{
@@ -254,7 +260,13 @@ func (s *Server) apiAdminLogoutUser(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
+	s.loginRevokeMu.Lock()
 	revoked, err := s.auth.LogoutAll(ctx, target.ID)
+	var pendingReconnects []*reconnectEntry
+	if err == nil {
+		pendingReconnects = s.detachReconnectsNoLogin(target.ID)
+	}
+	s.loginRevokeMu.Unlock()
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -264,7 +276,9 @@ func (s *Server) apiAdminLogoutUser(w http.ResponseWriter, r *http.Request) {
 	// closing running terminal sessions in s.terms so the user can reattach
 	// after signing in.
 	s.closeSockets(target.ID, "")
-	s.cancelReconnectsNoLogin(target.ID)
+	for _, e := range pendingReconnects {
+		s.failReconnectEntry(e, nil, nil, "signed out", ReconnectReasonNoLogin)
+	}
 	s.endForwardOtherLogins(target.ID, "")
 	if s.notifier != nil {
 		s.notifier.Revoke(target.ID)

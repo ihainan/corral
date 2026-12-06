@@ -30,6 +30,7 @@ export type EndedTextKey =
   | 'term.ended.reconnectAuthFailed'
   | 'term.ended.reconnectHostKey'
   | 'term.ended.reconnectSessionGone'
+  | 'term.ended.reconnectIdentityUnbound'
   | 'term.ended.reconnectWindowExceeded'
   | 'term.ended.reconnectHostChanged'
   | 'term.ended.reconnectStopped'
@@ -127,6 +128,8 @@ export function endedBannerModel(input: EndedBannerInput): EndedBannerModel {
           return { textKey: 'term.ended.reconnectHostKey', actionKey: 'term.reopen' }
         case 'session_not_found':
           return { textKey: 'term.ended.reconnectSessionGone', actionKey: newSessionActionFor(persistence, muxName) }
+        case 'identity_unbound':
+          return { textKey: 'term.ended.reconnectIdentityUnbound', actionKey: 'term.reopen' }
         case 'window_exceeded':
           return { textKey: 'term.ended.reconnectWindowExceeded', actionKey: isMux ? 'term.reopen' : 'term.newTerminal' }
         case 'host_changed':

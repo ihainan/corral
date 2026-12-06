@@ -38,6 +38,8 @@ const (
 	ReconnectReasonAuthFailed       = "auth_failed"
 	ReconnectReasonHostKeyMismatch  = "host_key_mismatch"
 	ReconnectReasonSessionNotFound  = "session_not_found"
+	ReconnectReasonIdentityUnbound  = "identity_unbound"
+	ReconnectReasonAttachExited     = "attach_exited"
 	ReconnectReasonWindowExceeded   = "window_exceeded"
 	ReconnectReasonHostGone         = "host_gone"
 	ReconnectReasonHostChanged      = "host_changed"
@@ -48,6 +50,8 @@ const (
 	ReconnectReasonNoLogin          = "no_login"
 	ReconnectReasonNetworkForbidden = "network_forbidden"
 )
+
+const defaultReconnectAuditStableWait = 2 * time.Second
 
 var defaultReconnectBackoffs = []time.Duration{
 	2 * time.Second,
@@ -60,6 +64,8 @@ var defaultReconnectBackoffs = []time.Duration{
 var (
 	errReconnectNoLogin      = errors.New("signed out")
 	errReconnectUserDisabled = errors.New("account is disabled")
+	errReconnectHostChanged  = errors.New("host configuration changed")
+	errReconnectHostGone     = errors.New("host was deleted")
 )
 
 type reconnectManager struct {
@@ -74,9 +80,12 @@ type reconnectManager struct {
 	backoffs             []time.Duration
 	jitterFn             func(time.Duration) time.Duration
 	nowFn                func() time.Time
+	auditStableWait      time.Duration
 	onLoopNew            func(ownerID, hostID int64)
 	beforeAcquireGate    func(ownerID, hostID int64)
+	afterDial            func(ownerID, hostID int64)
 	beforeReattach       func(sess *term.Session)
+	beforeInstall        func(sess *term.Session)
 	afterReattachSuccess func(sess *term.Session)
 	beforeLoopExit       func(hr *hostReconnect)
 }
@@ -93,12 +102,25 @@ type hostReconnect struct {
 }
 
 type reconnectEntry struct {
-	sess           *term.Session
-	connGen        uint64 // session connGen at disconnect; scopes removal & failure
-	disconnectedAt time.Time
-	deadline       time.Time
-	attempts       int
-	jumpConfig     string // hostConfig of jump host at disconnect, if any
+	sess            *term.Session
+	connGen         uint64 // session connGen at disconnect; scopes removal & failure
+	disconnectedAt  time.Time
+	deadline        time.Time
+	attempts        int
+	jumpConfig      string // hostConfig of jump host at disconnect, if any
+	connVersion     int64  // target host ConnVersion at disconnect (bumped on target or jump edits)
+	herdrSocketPath string // discovered herdr socket path for identity-bound attach
+	herdrSessionDir string // discovered herdr session directory for identity-bound attach
+}
+
+func (rm *reconnectManager) stableWait() time.Duration {
+	rm.mu.Lock()
+	d := rm.auditStableWait
+	rm.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultReconnectAuditStableWait
 }
 
 func (rm *reconnectManager) now() time.Time {
@@ -187,11 +209,10 @@ func (s *Server) cancelReconnects(owner, host int64) {
 	rm.mu.Unlock()
 }
 
-// cancelReconnectsNoLogin cancels all reconnect loops for a user whose last
-// active login just ended (logout or admin sign-out-all) and terminates any
-// waiting StateReconnecting sessions with ReconnectReasonNoLogin. Running
-// sessions are untouched.
-func (s *Server) cancelReconnectsNoLogin(owner int64) {
+// detachReconnectsNoLogin cancels and detaches all reconnect loops for owner
+// and returns the waiting entries so callers can fail them after releasing any
+// outer login-revocation lock.
+func (s *Server) detachReconnectsNoLogin(owner int64) []*reconnectEntry {
 	rm := &s.reconnects
 	var pending []*reconnectEntry
 	rm.mu.Lock()
@@ -207,7 +228,15 @@ func (s *Server) cancelReconnectsNoLogin(owner int64) {
 		}
 	}
 	rm.mu.Unlock()
-	for _, e := range pending {
+	return pending
+}
+
+// cancelReconnectsNoLogin cancels all reconnect loops for a user whose last
+// active login just ended (logout or admin sign-out-all) and terminates any
+// waiting StateReconnecting sessions with ReconnectReasonNoLogin. Running
+// sessions are untouched.
+func (s *Server) cancelReconnectsNoLogin(owner int64) {
+	for _, e := range s.detachReconnectsNoLogin(owner) {
 		s.failReconnectEntry(e, nil, nil, "signed out", ReconnectReasonNoLogin)
 	}
 }
@@ -282,51 +311,55 @@ func (s *Server) broadcastSessionState(sess *term.Session) {
 }
 
 // canAutoReconnect checks restore.go-equivalent preconditions for a dropped
-// session and returns the jump host's current hostConfig (if any).
-func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (bool, string) {
+// session and returns the jump host's current hostConfig (if any), the target
+// host's ConnVersion, and whether a tmux session was ineligible solely because
+// its remote session identity was never bound.
+func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (eligible bool, jumpCfg string, connVersion int64, unboundTmux bool) {
 	if s.closed.Load() || s.terms.Closing() {
-		return false, ""
+		return false, "", 0, false
 	}
 	if s.cfg.EffectiveReconnectWindow() <= 0 {
-		return false, ""
+		return false, "", 0, false
 	}
 	persistence, muxName := sess.MuxSnapshot()
 	if persistence != store.PersistTmux && persistence != store.PersistHerdr {
-		return false, ""
+		return false, "", 0, false
 	}
 	if persistence == store.PersistTmux && !tmuxNameRE.MatchString(muxName) {
-		return false, ""
+		return false, "", 0, false
 	}
 	u, err := s.store.UserByID(ctx, sess.OwnerID)
 	if err != nil || u.Disabled || u.MustChangePassword {
-		return false, ""
+		return false, "", 0, false
 	}
 	ok, err := s.auth.HasLogin(ctx, sess.OwnerID)
 	if err != nil || !ok {
-		return false, ""
+		return false, "", 0, false
 	}
 	h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID)
 	if err != nil || hostConfig(h) != sess.HostConfig {
-		return false, ""
+		return false, "", 0, false
 	}
 	if h.Auth == store.AuthAsk || h.CredentialID == nil {
-		return false, ""
+		return false, "", 0, false
 	}
 	if _, err := s.store.HostKey(ctx, sess.OwnerID, sess.HostID); err != nil {
-		return false, ""
+		return false, "", 0, false
 	}
-	var jumpCfg string
 	if h.JumpHostID != nil {
 		jh, err := s.store.Host(ctx, sess.OwnerID, *h.JumpHostID)
 		if err != nil || jh.JumpHostID != nil || jh.Auth == store.AuthAsk || jh.CredentialID == nil {
-			return false, ""
+			return false, "", 0, false
 		}
 		if _, err := s.store.HostKey(ctx, sess.OwnerID, jh.ID); err != nil {
-			return false, ""
+			return false, "", 0, false
 		}
 		jumpCfg = hostConfig(jh)
 	}
-	return true, jumpCfg
+	if persistence == store.PersistTmux && !tmuxSessionIDRE.MatchString(sess.CurrentTmuxSessionID()) {
+		return false, "", 0, true
+	}
+	return true, jumpCfg, h.ConnVersion, false
 }
 
 // onSessionLost is wired to term.Manager.OnLost. When a recoverable tmux/herdr
@@ -334,8 +367,13 @@ func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (bool
 // the session to StateReconnecting and joins (or starts) the per-host loop.
 func (s *Server) onSessionLost(sess *term.Session, oldClient *ssh.Client) bool {
 	pctx, cancel := context.WithTimeout(s.reconnects.ctx, reconnectPrecheckTime)
-	eligible, jumpCfg := s.canAutoReconnect(pctx, sess)
+	eligible, jumpCfg, connVer, unboundTmux := s.canAutoReconnect(pctx, sess)
 	cancel()
+	if unboundTmux {
+		sess.FailLost("cannot verify remote session identity", ReconnectReasonIdentityUnbound)
+		s.broadcastSessionState(sess)
+		return true
+	}
 	if !eligible {
 		return false
 	}
@@ -390,6 +428,7 @@ func (s *Server) onSessionLost(sess *term.Session, oldClient *ssh.Client) bool {
 		disconnectedAt: now,
 		deadline:       deadline,
 		jumpConfig:     jumpCfg,
+		connVersion:    connVer,
 	}
 	if starting {
 		hctx, hcancel := context.WithCancel(rm.ctx)
@@ -661,6 +700,20 @@ func (s *Server) checkReconnectLogin(ctx context.Context, ownerID int64) (*store
 	return u, nil
 }
 
+func (s *Server) checkReconnectHostVersion(ctx context.Context, ownerID, hostID, wantConnVersion int64, wantCfg string) error {
+	cur, err := s.store.Host(ctx, ownerID, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		return errReconnectHostGone
+	}
+	if err != nil {
+		return err
+	}
+	if cur.ConnVersion != wantConnVersion || hostConfig(cur) != wantCfg {
+		return errReconnectHostChanged
+	}
+	return nil
+}
+
 func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEntry, _ int) {
 	ownerID, hostID := hr.key[0], hr.key[1]
 	ctx, cancel := context.WithTimeout(hr.ctx, reconnectAttemptTimeout)
@@ -668,7 +721,9 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 
 	s.reconnects.mu.Lock()
 	beforeGate := s.reconnects.beforeAcquireGate
+	afterDial := s.reconnects.afterDial
 	beforeReattach := s.reconnects.beforeReattach
+	beforeInstall := s.reconnects.beforeInstall
 	afterReattach := s.reconnects.afterReattachSuccess
 	s.reconnects.mu.Unlock()
 	if beforeGate != nil {
@@ -706,9 +761,10 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 		return
 	}
 	curCfg := hostConfig(h)
+	dialConnVer := h.ConnVersion
 	var matching []*reconnectEntry
 	for _, e := range entries {
-		if e.sess.HostConfig != curCfg {
+		if e.sess.HostConfig != curCfg || (e.connVersion > 0 && dialConnVer != e.connVersion) {
 			s.removeEntryFromHost(hr, e)
 			s.failReconnectEntry(e, u, h, "host configuration changed", ReconnectReasonHostChanged)
 			continue
@@ -787,6 +843,38 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 		}
 	}()
 
+	if afterDial != nil {
+		afterDial(ownerID, hostID)
+	}
+
+	// Re-verify target host ConnVersion after dial (a jump host edit commits
+	// under the jump host's gate and increments the target host's ConnVersion).
+	if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+		switch {
+		case errors.Is(verr, errReconnectHostGone):
+			s.failAllEntries(hr, entries, u, nil, "host was deleted", ReconnectReasonHostGone)
+		case errors.Is(verr, errReconnectHostChanged):
+			s.failAllEntries(hr, entries, u, h, "host configuration changed", ReconnectReasonHostChanged)
+		}
+		return
+	}
+
+	// Drop any entries whose reconnect window expired while dialing.
+	nowAfterDial := s.reconnects.now()
+	var liveEntries []*reconnectEntry
+	for _, e := range entries {
+		if !nowAfterDial.Before(e.deadline) {
+			s.removeEntryFromHost(hr, e)
+			s.failReconnectEntry(e, u, h, "reconnect window exceeded", ReconnectReasonWindowExceeded)
+			continue
+		}
+		liveEntries = append(liveEntries, e)
+	}
+	entries = liveEntries
+	if len(entries) == 0 {
+		return
+	}
+
 	// 4. Probe remote tmux / herdr sessions once per multiplexer kind on probeClient.
 	needTmux, needHerdr := false, false
 	for _, e := range entries {
@@ -842,15 +930,18 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 				boundID := e.sess.CurrentTmuxSessionID()
 				boundPID, boundSock := e.sess.CurrentTmuxServerIdentity()
 				switch {
-				case boundID != "" && tmuxListHasIDs:
+				case !tmuxSessionIDRE.MatchString(boundID):
+					// Unbound tmux sessions must never fall back to name-only matching.
+					exists = false
+				case tmuxListHasIDs:
 					for _, m := range tmuxList {
 						if m.ID != boundID {
 							continue
 						}
-						if boundPID != "" && m.ServerPID != "" && m.ServerPID != boundPID {
+						if boundPID != "" && m.ServerPID != boundPID {
 							continue
 						}
-						if boundSock != "" && m.SocketPath != "" && m.SocketPath != boundSock {
+						if boundSock != "" && m.SocketPath != boundSock {
 							continue
 						}
 						exists = true
@@ -859,7 +950,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 						}
 						break
 					}
-				case boundID != "":
+				default:
 					// Legacy/mock list-sessions without IDs: if the name is present,
 					// verify its #{session_id} explicitly before reattaching.
 					if slices.ContainsFunc(tmuxList, func(m tmuxSession) bool { return m.Name == muxName }) {
@@ -877,30 +968,35 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 						} else {
 							rid, rpid, rsock := parseTmuxSessionIdentity(string(idRes.Out))
 							exists = rid == boundID &&
-								(boundPID == "" || rpid == "" || rpid == boundPID) &&
-								(boundSock == "" || rsock == "" || rsock == boundSock)
+								(boundPID == "" || rpid == boundPID) &&
+								(boundSock == "" || rsock == boundSock)
 						}
 					}
-				default:
-					exists = slices.ContainsFunc(tmuxList, func(m tmuxSession) bool { return m.Name == muxName })
 				}
 			}
 		case store.PersistHerdr:
 			if herdrInstalled {
 				isDef := muxName == "" || muxName == "default"
 				boundSock, boundDir := e.sess.CurrentHerdrIdentity()
-				exists = slices.ContainsFunc(herdrList, func(m herdr.SessionInfo) bool {
+				for _, m := range herdrList {
 					if !m.Running || !((isDef && m.Default) || (!isDef && !m.Default && m.Name == muxName)) {
-						return false
+						continue
 					}
-					if boundSock != "" && m.SocketPath != "" && m.SocketPath != boundSock {
-						return false
+					if m.SocketPath == "" {
+						continue
 					}
-					if boundDir != "" && m.SessionDir != "" && m.SessionDir != boundDir {
-						return false
+					// Any bound field missing from the new probe is treated as a mismatch.
+					if boundSock != "" && m.SocketPath != boundSock {
+						continue
 					}
-					return true
-				})
+					if boundDir != "" && m.SessionDir != boundDir {
+						continue
+					}
+					e.herdrSocketPath = m.SocketPath
+					e.herdrSessionDir = m.SessionDir
+					exists = true
+					break
+				}
 			}
 		}
 		if !exists {
@@ -924,17 +1020,31 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 			s.removeEntryFromHost(hr, e)
 			continue
 		}
+		if !s.reconnects.now().Before(e.deadline) {
+			s.removeEntryFromHost(hr, e)
+			s.failReconnectEntry(e, u, h, "reconnect window exceeded", ReconnectReasonWindowExceeded)
+			continue
+		}
 		if beforeReattach != nil {
 			beforeReattach(e.sess)
 		}
-		// Re-check login & account status right before dialing/reattaching so a
-		// concurrent last-login logout or admin logout-all cannot be bypassed.
+		// Re-check login, account status, and host ConnVersion right before
+		// dialing/reattaching.
 		if u2, lerr := s.checkReconnectLogin(ctx, ownerID); lerr != nil {
 			switch {
 			case errors.Is(lerr, errReconnectUserDisabled):
 				s.failAllEntries(hr, present[i:], u2, h, "account is disabled", ReconnectReasonUserDisabled)
 			case errors.Is(lerr, errReconnectNoLogin):
 				s.failAllEntries(hr, present[i:], u2, h, "signed out", ReconnectReasonNoLogin)
+			}
+			return
+		}
+		if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+			switch {
+			case errors.Is(verr, errReconnectHostGone):
+				s.failAllEntries(hr, present[i:], u, nil, "host was deleted", ReconnectReasonHostGone)
+			case errors.Is(verr, errReconnectHostChanged):
+				s.failAllEntries(hr, present[i:], u, h, "host configuration changed", ReconnectReasonHostChanged)
 			}
 			return
 		}
@@ -957,14 +1067,48 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 				return
 			}
 			client = nextDial.Client
+			if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+				client.Close()
+				switch {
+				case errors.Is(verr, errReconnectHostGone):
+					s.failAllEntries(hr, present[i:], u, nil, "host was deleted", ReconnectReasonHostGone)
+				case errors.Is(verr, errReconnectHostChanged):
+					s.failAllEntries(hr, present[i:], u, h, "host configuration changed", ReconnectReasonHostChanged)
+				}
+				return
+			}
 		}
 
 		s.observeSSHBusy(client, hostID)
 		rctx, rcancel := context.WithTimeout(hr.ctx, reconnectAttemptTimeout)
 		rerr := s.terms.Reattach(rctx, e.sess, client, term.ReattachOptions{
+			HerdrSocketPath: e.herdrSocketPath,
+			HerdrSessionDir: e.herdrSessionDir,
+			Now:             s.reconnects.now,
 			PreExec: func(pctx context.Context) error {
-				_, err := s.checkReconnectLogin(pctx, ownerID)
-				return err
+				if _, err := s.checkReconnectLogin(pctx, ownerID); err != nil {
+					return err
+				}
+				return s.checkReconnectHostVersion(pctx, ownerID, hostID, dialConnVer, curCfg)
+			},
+			BeforeInstall: func(ictx context.Context) (func(), error) {
+				if beforeInstall != nil {
+					beforeInstall(e.sess)
+				}
+				s.loginRevokeMu.RLock()
+				if _, err := s.checkReconnectLogin(ictx, ownerID); err != nil {
+					s.loginRevokeMu.RUnlock()
+					return nil, err
+				}
+				if err := s.checkReconnectHostVersion(ictx, ownerID, hostID, dialConnVer, curCfg); err != nil {
+					s.loginRevokeMu.RUnlock()
+					return nil, err
+				}
+				if hr.ctx.Err() != nil {
+					s.loginRevokeMu.RUnlock()
+					return nil, hr.ctx.Err()
+				}
+				return s.loginRevokeMu.RUnlock, nil
 			},
 		})
 		rcancel()
@@ -977,6 +1121,16 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 			case errors.Is(rerr, errReconnectUserDisabled):
 				s.failAllEntries(hr, present[i:], u, h, "account is disabled", ReconnectReasonUserDisabled)
 				return
+			case errors.Is(rerr, errReconnectHostChanged):
+				s.failAllEntries(hr, present[i:], u, h, "host configuration changed", ReconnectReasonHostChanged)
+				return
+			case errors.Is(rerr, errReconnectHostGone):
+				s.failAllEntries(hr, present[i:], u, nil, "host was deleted", ReconnectReasonHostGone)
+				return
+			case errors.Is(rerr, term.ErrReconnectExpired):
+				s.removeEntryFromHost(hr, e)
+				s.failReconnectEntry(e, u, h, "reconnect window exceeded", ReconnectReasonWindowExceeded)
+				continue
 			case errors.Is(rerr, term.ErrRemoteSessionGone):
 				s.removeEntryFromHost(hr, e)
 				s.failReconnectEntry(e, u, h, "session no longer exists on host", ReconnectReasonSessionNotFound)
@@ -988,6 +1142,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 			return // transient attach error or immediate exit; keep remaining sessions in loop
 		}
 
+		newGen := e.sess.ConnGen()
 		if afterReattach != nil {
 			afterReattach(e.sess)
 		}
@@ -1023,8 +1178,55 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 		}})
 		kcancel()
 
-		s.auditReconnectSuccess(e, u, h)
+		s.scheduleReconnectAudit(e, newGen, u, h)
 	}
+}
+
+// scheduleReconnectAudit defers session.reconnect until the newly attached
+// process runs stably for stableWait (default 2s). If the process exits early
+// (delayed failure after the 200ms pre-publish check), it audits
+// session.reconnect_failed instead of session.reconnect.
+func (s *Server) scheduleReconnectAudit(e *reconnectEntry, newGen uint64, u *store.User, h *store.Host) {
+	rm := &s.reconnects
+	stableWait := rm.stableWait()
+	stopCh := e.sess.ConnStop(newGen)
+	rm.wg.Add(1)
+	go func() {
+		defer rm.wg.Done()
+		timer := time.NewTimer(stableWait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			if e.sess.State() == term.StateRunning && e.sess.ConnGen() == newGen {
+				s.auditReconnectSuccess(e, u, h)
+			}
+		case <-stopCh:
+			ev := e.sess.StateEvent()
+			if ev.State == term.StateExited || ev.State == term.StateLost {
+				reason := ev.Reason
+				code := ev.ReasonCode
+				if ev.State == term.StateExited {
+					if ev.ExitCode == 11 || ev.ExitCode == 127 {
+						reason = "session no longer exists on host"
+						code = ReconnectReasonSessionNotFound
+					} else {
+						reason = fmt.Sprintf("remote attach exited with status %d", ev.ExitCode)
+						code = ReconnectReasonAttachExited
+					}
+				} else {
+					if reason == "" {
+						reason = "connection lost"
+					}
+					if code == "" {
+						code = "connection_lost"
+					}
+				}
+				s.auditReconnectFailed(e, u, h, reason, code)
+			}
+		case <-rm.ctx.Done():
+			return
+		}
+	}()
 }
 
 func classifyReconnectDialError(err error) (reason, code string, permanent bool) {

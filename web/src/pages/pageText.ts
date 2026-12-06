@@ -337,11 +337,24 @@ export function adminEndSessionCopy(s: {
   host_name: string
   persistence: string
   mux_session?: string
+  state?: string
 }): { title: string; body: string; confirmLabel: string } {
   const user = s.user_display_name || s.username
   const host = s.host_name
   const mux = (s.mux_session ?? '').trim()
+  const reconnecting = s.state === 'reconnecting'
   if (s.persistence === 'tmux') {
+    if (reconnecting) {
+      return {
+        title: mux
+          ? t('admin.sessions.endConfirmTitleReconnectingTmux', { name: mux })
+          : t('admin.sessions.endConfirmTitleReconnectingTmuxUnnamed'),
+        body: mux
+          ? t('admin.sessions.endConfirmBodyReconnectingTmux', { user, host, name: mux })
+          : t('admin.sessions.endConfirmBodyReconnectingTmuxUnnamed', { user, host }),
+        confirmLabel: t('admin.sessions.closeCorralOnly'),
+      }
+    }
     if (mux) {
       return {
         title: t('admin.sessions.endConfirmTitleTmux', { name: mux }),
@@ -356,6 +369,18 @@ export function adminEndSessionCopy(s: {
     }
   }
   if (s.persistence === 'herdr') {
+    if (reconnecting) {
+      const named = mux && mux !== 'default'
+      return {
+        title: named
+          ? t('admin.sessions.endConfirmTitleReconnectingHerdr', { name: mux })
+          : t('admin.sessions.endConfirmTitleReconnectingHerdrDefault'),
+        body: named
+          ? t('admin.sessions.endConfirmBodyReconnectingHerdr', { user, host, name: mux })
+          : t('admin.sessions.endConfirmBodyReconnectingHerdrDefault', { user, host }),
+        confirmLabel: t('admin.sessions.closeCorralOnly'),
+      }
+    }
     if (!mux || mux === 'default') {
       return {
         title: t('admin.sessions.endConfirmTitleHerdrDefault'),

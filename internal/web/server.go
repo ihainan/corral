@@ -154,6 +154,7 @@ type Server struct {
 
 	restores            restorer         // sessions open before the restart, being opened again (restore.go)
 	reconnects          reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
+	loginRevokeMu       sync.RWMutex     // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
 	corrald             *gw.Manager

@@ -1796,6 +1796,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	}
 	sendState := func(e term.Event) bool {
 		msg := map[string]any{"t": "state", "state": e.State, "code": e.ExitCode, "reason": e.Reason, "offset": e.Offset}
+		if e.ConnGen > 0 {
+			msg["conn_gen"] = e.ConnGen
+		}
 		if e.ReasonCode != "" {
 			msg["reason_code"] = e.ReasonCode
 		}
@@ -1810,6 +1813,20 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		}
 		return false
 	}
+	sendInputRejected := func(rej term.InputRejection) error {
+		reason := rej.Reason
+		if reason == "" {
+			reason = "reconnecting"
+		}
+		msg := map[string]any{"t": "input_rejected", "reason": reason}
+		if rej.Bytes > 0 {
+			msg["unsent_bytes"] = rej.Bytes
+		}
+		if len(rej.Unsent) > 0 {
+			msg["unsent"] = strings.ToValidUTF8(string(rej.Unsent), "")
+		}
+		return writeText(msg)
+	}
 	// drain forwards output already queued for this viewer, keeping order.
 	drain := func() error {
 		for {
@@ -1823,9 +1840,21 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			}
 		}
 	}
+	drainRejected := func() error {
+		for {
+			select {
+			case rej := <-sub.InputRejected:
+				if err := sendInputRejected(rej); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
+	}
 
-	ev0 := sess.StateEvent()
-	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "version": Version, "instance": instance}
+	ev0 := sub.InitEvent
+	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "conn_gen": ev0.ConnGen, "version": Version, "instance": instance}
 	if ev0.State == term.StateReconnecting {
 		hello["attempt"] = ev0.Attempt
 		hello["next_retry_at"] = ev0.NextRetryAt
@@ -1857,9 +1886,11 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	}
 
 	pongs := make(chan int64, 4)
-	inputNotSent := make(chan struct{}, 1)
+	inputNotSent := make(chan term.InputRejection, 16)
+	initialGen := ev0.ConnGen
 	go func() {
 		defer cancel()
+		clientGen := initialGen
 		for {
 			typ, data, err := c.Read(ctx)
 			if err != nil {
@@ -1869,15 +1900,30 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				if watcher != 0 {
 					continue // read-only
 				}
-				if err := sess.Write(ctx, data); err != nil {
-					if errors.Is(err, term.ErrReconnecting) {
+				sent, werr := sess.WriteFrom(ctx, sub, clientGen, data)
+				if werr != nil {
+					if errors.Is(werr, term.ErrReconnecting) || errors.Is(werr, term.ErrStaleGeneration) {
+						reason := "reconnecting"
+						if errors.Is(werr, term.ErrStaleGeneration) {
+							reason = "stale_generation"
+						}
+						rem := data
+						if sent > 0 && sent <= len(data) {
+							rem = data[sent:]
+						}
+						previewLen := min(len(rem), 512)
+						rej := term.InputRejection{
+							Reason: reason,
+							Unsent: append([]byte(nil), rem[:previewLen]...),
+							Bytes:  len(rem),
+						}
 						select {
-						case inputNotSent <- struct{}{}:
+						case inputNotSent <- rej:
 						default:
 						}
 						continue
 					}
-					if errors.Is(err, term.ErrInputBusy) {
+					if errors.Is(werr, term.ErrInputBusy) {
 						c.Close(websocket.StatusTryAgainLater, "the host is not reading input")
 					}
 					return
@@ -1895,6 +1941,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				Take    bool   `json:"take"`
 				TS      int64  `json:"ts"`
 				Visible bool   `json:"v"`
+				Gen     uint64 `json:"gen"`
 			}
 			if json.Unmarshal(data, &m) != nil {
 				continue
@@ -1912,6 +1959,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				}
 			case "visible":
 				s.vis.set(sess.ID, me, m.Visible)
+			case "gen":
+				if m.Gen > clientGen {
+					clientGen = m.Gen
+				}
 			}
 		}
 	}()
@@ -1944,6 +1995,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			if drain() != nil {
 				return
 			}
+			if drainRejected() != nil {
+				return
+			}
 			if sendState(e) {
 				return
 			}
@@ -1953,6 +2007,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				return
 			}
 			if drain() != nil {
+				return
+			}
+			if drainRejected() != nil {
 				return
 			}
 			select {
@@ -1970,8 +2027,12 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			if err := writeText(map[string]any{"t": "pong", "ts": ts}); err != nil {
 				return
 			}
-		case <-inputNotSent:
-			if err := writeText(map[string]any{"t": "input_rejected", "reason": "reconnecting"}); err != nil {
+		case rej := <-inputNotSent:
+			if err := sendInputRejected(rej); err != nil {
+				return
+			}
+		case rej := <-sub.InputRejected:
+			if err := sendInputRejected(rej); err != nil {
 				return
 			}
 		case m := <-sub.Meta:

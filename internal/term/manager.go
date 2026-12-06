@@ -25,6 +25,9 @@ var (
 	// ErrRemoteSessionGone: Reattach verified that the bound remote tmux/herdr
 	// session no longer exists (e.g. identity mismatch or missing multiplexer).
 	ErrRemoteSessionGone = errors.New("remote session no longer exists")
+	// ErrReconnectExpired: the session's reconnect deadline elapsed before
+	// Reattach could install the new transport.
+	ErrReconnectExpired = errors.New("reconnect window exceeded")
 )
 
 // AttachExitError indicates that a remote attach command exited immediately
@@ -42,6 +45,19 @@ type ReattachOptions struct {
 	// PreExec, when set, is called right before starting the remote attach
 	// command (after PTY setup); an error aborts reattach without running it.
 	PreExec func(ctx context.Context) error
+	// BeforeInstall, when set, is called right before acquiring Session.sizeMu
+	// and Session.mu to install the new client and publish StateRunning. The
+	// caller may acquire its own lock (ordered before Session.sizeMu) and
+	// re-verify login/config state; release (if non-nil) is invoked immediately
+	// after Session.mu is released.
+	BeforeInstall func(ctx context.Context) (release func(), err error)
+	// HerdrSocketPath and HerdrSessionDir carry the probed herdr instance
+	// identity for identity-bound attach (falling back to s.CurrentHerdrIdentity
+	// when empty).
+	HerdrSocketPath string
+	HerdrSessionDir string
+	// Now overrides time.Now for deadline checks (tests).
+	Now func() time.Time
 }
 
 // reattachVerifyWait is how long Reattach waits after starting the remote
@@ -369,7 +385,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		s        *Session
 		pumps    *sync.WaitGroup
 		stdin    io.WriteCloser
-		input    chan []byte
+		input    chan *inputItem
 		connStop chan struct{}
 		err      error
 	}
@@ -449,7 +465,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			return
 		}
 		connStop := make(chan struct{})
-		input := make(chan []byte, inputQueue)
+		input := make(chan *inputItem, inputQueue)
 		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
@@ -688,9 +704,21 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	m.mu.Unlock()
 	defer m.ops.Done()
 
-	if s.State() != StateReconnecting {
+	nowFn := opt.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	s.mu.Lock()
+	state, deadline := s.state, s.reconnectDeadline
+	s.mu.Unlock()
+	if state != StateReconnecting {
 		client.Close()
 		return ErrClosed
+	}
+	if !deadline.IsZero() && !nowFn().Before(deadline) {
+		client.Close()
+		return ErrReconnectExpired
 	}
 	persistence, muxName := s.MuxSnapshot()
 	if persistence != "tmux" && persistence != "herdr" {
@@ -701,6 +729,18 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	boundPID, boundSock := s.CurrentTmuxServerIdentity()
 	if !isPositiveDigits(boundPID) {
 		boundPID = ""
+	}
+	herdrSock, herdrDir := opt.HerdrSocketPath, opt.HerdrSessionDir
+	if herdrSock == "" && herdrDir == "" {
+		herdrSock, herdrDir = s.CurrentHerdrIdentity()
+	}
+	if persistence == "tmux" && !isTmuxSessionID(boundID) {
+		client.Close()
+		return ErrRemoteSessionGone
+	}
+	if persistence == "herdr" && herdrSock == "" {
+		client.Close()
+		return ErrRemoteSessionGone
 	}
 	cols, rows := s.Size()
 	cols, rows = clamp(cols, 20, 1000, 80), clamp(rows, 5, 500, 24)
@@ -767,13 +807,9 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 		}
 		switch persistence {
 		case "tmux":
-			if isTmuxSessionID(boundID) {
-				err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock))
-			} else {
-				err = sess.Start(TmuxAttachCommand(muxName))
-			}
+			err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock))
 		case "herdr":
-			err = sess.Start(HerdrAttachCommand(muxName))
+			err = sess.Start(HerdrAttachByIdentityCommand(muxName, herdrSock, herdrDir))
 		}
 		if err != nil {
 			fail(fmt.Errorf("cannot start shell: %w", err))
@@ -856,6 +892,17 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 		hook()
 	}
 
+	var releaseInstall func()
+	if opt.BeforeInstall != nil {
+		var ierr error
+		releaseInstall, ierr = opt.BeforeInstall(ctx)
+		if ierr != nil {
+			client.Close()
+			st.sess.Close()
+			return ierr
+		}
+	}
+
 	// Acquire only Session.sizeMu -> Session.mu (never Manager.mu; Closing() is lock-free).
 	s.sizeMu.Lock()
 	s.mu.Lock()
@@ -863,18 +910,28 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	case werr := <-waitDone:
 		s.mu.Unlock()
 		s.sizeMu.Unlock()
+		if releaseInstall != nil {
+			releaseInstall()
+		}
 		client.Close()
 		return classifyAttachExit(werr)
 	default:
 	}
 	closing := m.closing.Load()
-	if s.state != StateReconnecting || closing || ctx.Err() != nil {
+	expired := !s.reconnectDeadline.IsZero() && !nowFn().Before(s.reconnectDeadline)
+	if s.state != StateReconnecting || closing || expired || ctx.Err() != nil {
 		s.mu.Unlock()
 		s.sizeMu.Unlock()
+		if releaseInstall != nil {
+			releaseInstall()
+		}
 		client.Close()
 		st.sess.Close()
 		if closing {
 			return ErrClosing
+		}
+		if expired {
+			return ErrReconnectExpired
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -885,7 +942,7 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	gen := s.connGen
 	s.lostHandling = false
 	connStop := make(chan struct{})
-	input := make(chan []byte, inputQueue)
+	input := make(chan *inputItem, inputQueue)
 	s.connStop = connStop
 	s.input = input
 	s.client = client
@@ -906,8 +963,11 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	pumps.Add(2)
 	go s.pumpWG(st.stdout, pumps, gen)
 	go s.pumpWG(st.stderr, pumps, gen)
-	s.broadcastEventLocked(Event{State: StateRunning, Offset: s.buf.end()}, false)
+	s.broadcastEventLocked(Event{State: StateRunning, Offset: s.buf.end(), ConnGen: gen}, false)
 	s.mu.Unlock()
+	if releaseInstall != nil {
+		releaseInstall()
+	}
 
 	// Re-apply the latest confirmed terminal size (or active Roomy override)
 	// while still holding sizeMu so any resize confirmed during StateReconnecting
@@ -992,6 +1052,21 @@ func HerdrAttachCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`command -v herdr >/dev/null 2>&1 || exit 127; if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// HerdrAttachByIdentityCommand verifies that the discovered herdr server is
+// still listening on socketPath (and sessionDir still exists when known) before
+// exec'ing herdr bound to HERDR_SOCKET_PATH. If the original instance exited
+// between discovery and attach, it exits 11 instead of starting a new session.
+func HerdrAttachByIdentityCommand(name, socketPath, sessionDir string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`command -v herdr >/dev/null 2>&1 || exit 127; ` +
+		`[ -n "$2" ] && [ -S "$2" ] || exit 11; ` +
+		`if [ -n "$3" ]; then [ -d "$3" ] || exit 11; fi; ` +
+		`HERDR_SOCKET_PATH="$2" herdr workspace list >/dev/null 2>&1 || exit 11; ` +
+		`export HERDR_SOCKET_PATH="$2"; ` +
+		`if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(socketPath) + " " + sshx.QuoteShell(sessionDir)
 }
 
 // TmuxNewCommand starts a new tmux session of that name, and fails (saying

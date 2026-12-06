@@ -250,6 +250,9 @@ func TestReconnectStopsWhenRemoteSessionGone(t *testing.T) {
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "open tmux")
 	sid := r.json()["id"].(string)
+	if sess, err := h.srv.terms.Get(h.userID(admin), sid); err == nil {
+		sess.SetTmuxSessionID("$0")
+	}
 
 	// Remote tmux session "work" disappears while disconnected (e.g. host rebooted).
 	_ = os.WriteFile(tmuxBin, []byte("#!/bin/sh\nprintf 'other|1|0\\n'\n"), 0o755)

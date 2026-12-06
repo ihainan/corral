@@ -321,8 +321,8 @@ const admin2Src = readSrc('../src/pages/AdminPhase2.tsx')
   assert.equal(adminEndSessionToastKey('dispatched'), 'admin.sessions.endDispatched')
   assert.equal(adminEndSessionToastKey('ended'), 'admin.sessions.endDone')
   assert.match(endConfirmSrc, /res\?\.status === 'dispatched' \? keys\.dispatchedKey : keys\.doneKey/)
-  assert.match(adminSrc, /adminEndSessionToastKey\(res\?\.status\)/)
-  assert.match(admin2Src, /adminEndSessionToastKey\(res\?\.status\)/)
+  assert.match(adminSrc, /adminEndSessionToastKey\(res\?\.status\b/)
+  assert.match(admin2Src, /adminEndSessionToastKey\(res\?\.status\b/)
 }
 
 // Verify all newly introduced i18n keys exist in BOTH zh and en

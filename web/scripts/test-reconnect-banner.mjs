@@ -61,7 +61,16 @@ const compUrl = loadTs(
   },
   true,
 )
-const { ReconnectBanner } = await import(compUrl)
+const { InputRejectedNotice, ReconnectBanner } = await import(compUrl)
+const endPolicyUrl = loadTs('../src/terminal/endSessionPolicy.ts', {
+  './sessionName': `data:text/javascript;base64,${Buffer.from('export const sessionWhich = () => ""\n').toString('base64')}`,
+})
+const { adminEndSessionToastKey } = await import(endPolicyUrl)
+const pageTextUrl = loadTs('../src/pages/pageText.ts', {
+  '../i18n': i18nUrl,
+  '../format': `data:text/javascript;base64,${Buffer.from('export const relTime = () => ""\n').toString('base64')}`,
+})
+const { adminEndSessionCopy } = await import(pageTextUrl)
 
 // 1. Pure countdown and banner model formatting.
 {
@@ -168,6 +177,14 @@ const { ReconnectBanner } = await import(compUrl)
     endedBannerModel({ ...base, end: { state: 'lost', code: -1, reason: 'host configuration changed', reasonCode: 'host_changed' } }),
     { textKey: 'term.ended.reconnectHostChanged', actionKey: 'term.reopen' },
   )
+  assert.deepEqual(
+    endedBannerModel({ ...base, end: { state: 'lost', code: -1, reason: 'cannot verify remote session identity', reasonCode: 'identity_unbound' } }),
+    { textKey: 'term.ended.reconnectIdentityUnbound', actionKey: 'term.reopen' },
+  )
+  i18n.setLang('zh-CN')
+  assert.ok(i18n.t('term.ended.reconnectIdentityUnbound').includes('无法确认远端会话身份'))
+  i18n.setLang('en')
+  assert.ok(i18n.t('term.ended.reconnectIdentityUnbound').includes('identity'))
 }
 
 // 3b. ReconnectBanner shows the input-not-sent hint beneath the banner in zh-CN & en.
@@ -358,6 +375,212 @@ const { ReconnectBanner } = await import(compUrl)
   assert.equal(byKind.get('working').workingCount, 1)
   assert.deepEqual(byKind.get('todo').rows.map((r) => r.key), ['reconnBlocked'])
   assert.equal(byKind.get('todo').blockedCount, 0)
+}
+
+// 6. Round-3 #1 & #5: offline queue cleared with notice on reconnecting, never
+//    replayed when browser misses the entire reconnecting state (conn_gen changed
+//    with unchanged offset), gen ack sent on running, and late input_rejected
+//    after running renders standalone InputRejectedNotice in zh-CN & en.
+{
+  const sentFrames = []
+  const instances = []
+  class FakeWebSocket {
+    static OPEN = 1
+    static CONNECTING = 0
+    static CLOSED = 3
+    readyState = FakeWebSocket.OPEN
+    binaryType = 'arraybuffer'
+    onmessage = null
+    onclose = null
+    onerror = null
+    constructor(url) {
+      this.url = url
+      instances.push(this)
+    }
+    send(d) {
+      sentFrames.push(d)
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED
+    }
+  }
+  const origWS = globalThis.WebSocket
+  const origWin = globalThis.window
+  const origLoc = globalThis.location
+  const origDoc = globalThis.document
+  globalThis.WebSocket = FakeWebSocket
+  globalThis.location = { protocol: 'https:', host: 'example.test', pathname: '/sessions/s2', search: '' }
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  globalThis.document = {
+    documentElement: { lang: 'en' },
+    visibilityState: 'visible',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  try {
+    const leaveStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const allowLeave = () => {}\nexport const isActiveTerminalStatus = () => false\nexport const setLeaveGuardTerminal = () => {}\n`,
+    ).toString('base64')}`
+    const storageStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const clearUserStorage = async () => {}\nexport const setStorageUser = () => {}\n`,
+    ).toString('base64')}`
+    const connUrl = loadTs('../src/terminal/connection.ts', {
+      '../leaveGuard': leaveStubUrl,
+      '../storage': storageStubUrl,
+    })
+    const { TermConnection } = await import(connUrl)
+
+    const rejections = []
+    let droppedCount = 0
+    let hostState = null
+    const conn = new TermConnection('s2', {
+      onReset: () => true,
+      onData: () => true,
+      onStatus: () => {},
+      onEnd: () => {},
+      onLatency: () => {},
+      onHostReconnect: (s) => {
+        hostState = s
+      },
+      onDropped: () => {
+        droppedCount++
+      },
+      onInputRejected: (reason, detail) => {
+        rejections.push({ reason, detail })
+      },
+    })
+
+    // 6a. Initial connect on conn_gen=1 at offset=10.
+    const ws1 = instances.at(-1)
+    ws1.onmessage({ data: JSON.stringify({ t: 'hello', offset: 10, reset: false, state: 'running', conn_gen: 1, version: '1', instance: 'a' }) })
+    ws1.onmessage({ data: JSON.stringify({ t: 'live' }) })
+    sentFrames.length = 0
+
+    // Browser WS drops while user types offline input; host reconnects from gen 1 -> gen 2
+    // BEFORE browser reconnects (browser misses the entire 'reconnecting' state, offset stays 10!).
+    ws1.onclose({ code: 1006 })
+    assert.equal(conn.send('rm -rf /tmp/offline-miss\r'), 'queued')
+    assert.equal(sentFrames.length, 0)
+
+    // Reconnect WS: hello reports state='running', SAME offset=10, but NEW conn_gen=2!
+    conn.open()
+    const ws2 = instances.at(-1)
+    ws2.onmessage({ data: JSON.stringify({ t: 'hello', offset: 10, reset: false, state: 'running', conn_gen: 2, version: '1', instance: 'a' }) })
+    ws2.onmessage({ data: JSON.stringify({ t: 'live' }) })
+
+    // Offline queued input MUST NOT be replayed onto gen 2, and user must be notified what was not sent.
+    const binarySent = sentFrames.filter((f) => typeof f !== 'string')
+    assert.equal(binarySent.length, 0, 'offline queue must not replay after missed host reconnect')
+    assert.ok(droppedCount >= 1, 'onDropped must be called')
+    assert.equal(rejections.length, 1)
+    assert.equal(rejections[0].reason, 'stale_generation')
+    assert.equal(rejections[0].detail?.unsent, 'rm -rf /tmp/offline-miss\r')
+
+    // 6b. Local offline queue cleared & reported when 'reconnecting' arrives.
+    ws2.onclose({ code: 1006 })
+    assert.equal(conn.send('echo pending-before-reconn\r'), 'queued')
+    conn.open()
+    const ws3 = instances.at(-1)
+    ws3.onmessage({ data: JSON.stringify({ t: 'hello', offset: 10, reset: false, state: 'reconnecting', conn_gen: 2, attempt: 1, next_retry_at: Date.now() + 5000, version: '1', instance: 'a' }) })
+    assert.equal(rejections.length, 2)
+    assert.equal(rejections[1].reason, 'reconnecting')
+    assert.equal(rejections[1].detail?.unsent, 'echo pending-before-reconn\r')
+
+    // 6c. When state='running' with conn_gen=3 arrives, browser sends {"t":"gen","gen":3},
+    //     unmounts ReconnectBanner (hostState === null), and a LATE input_rejected arriving
+    //     AFTER running still triggers onInputRejected and renders standalone InputRejectedNotice!
+    sentFrames.length = 0
+    ws3.onmessage({ data: JSON.stringify({ t: 'state', state: 'running', conn_gen: 3 }) })
+    assert.equal(hostState, null, 'ReconnectBanner unmounted when running arrives')
+    assert.ok(
+      sentFrames.some((f) => typeof f === 'string' && JSON.parse(f).t === 'gen' && JSON.parse(f).gen === 3),
+      `expected {"t":"gen","gen":3} frame, got: ${JSON.stringify(sentFrames)}`,
+    )
+
+    // Late input_rejected arrives AFTER state='running' (banner already gone).
+    ws3.onmessage({ data: JSON.stringify({ t: 'input_rejected', reason: 'stale_generation', unsent: 'late-unsent-cmd\r', unsent_bytes: 16 }) })
+    assert.equal(rejections.length, 3)
+    assert.equal(rejections[2].reason, 'stale_generation')
+    assert.equal(rejections[2].detail?.unsent, 'late-unsent-cmd\r')
+
+    // Standalone InputRejectedNotice renders in zh-CN & en independently of ReconnectBanner.
+    i18n.setLang('zh-CN')
+    const noticeZh = renderToStaticMarkup(
+      React.createElement(InputRejectedNotice, {
+        unsent: rejections[2].detail.unsent,
+        unsentBytes: rejections[2].detail.unsentBytes,
+        onDismiss: () => {},
+      }),
+    )
+    assert.ok(noticeZh.includes('late-unsent-cmd'), `zh notice preview: ${noticeZh}`)
+    assert.ok(noticeZh.includes('未能发送'), `zh notice text: ${noticeZh}`)
+    assert.ok(noticeZh.includes('关闭'), `zh notice close btn: ${noticeZh}`)
+
+    i18n.setLang('en')
+    const noticeEn = renderToStaticMarkup(
+      React.createElement(InputRejectedNotice, {
+        unsent: rejections[2].detail.unsent,
+        unsentBytes: rejections[2].detail.unsentBytes,
+        onDismiss: () => {},
+      }),
+    )
+    assert.ok(noticeEn.includes('late-unsent-cmd'), `en notice preview: ${noticeEn}`)
+    assert.ok(noticeEn.includes('not sent'), `en notice text: ${noticeEn}`)
+    assert.ok(noticeEn.includes('Close'), `en notice close btn: ${noticeEn}`)
+
+    conn.dispose()
+  } finally {
+    globalThis.WebSocket = origWS
+    globalThis.window = origWin
+    globalThis.location = origLoc
+    globalThis.document = origDoc
+  }
+}
+
+// 7. Round-3 #7: Admin end-session copy and toast for reconnecting tmux/herdr
+//    truthfully state only the Corral session is closed and remote keeps running.
+{
+  i18n.setLang('zh-CN')
+  const tmuxCopyZh = adminEndSessionCopy({
+    username: 'carol',
+    host_name: 'prod-1',
+    persistence: 'tmux',
+    mux_session: 'work',
+    state: 'reconnecting',
+  })
+  assert.ok(tmuxCopyZh.body.includes('只关闭 Corral 会话') && tmuxCopyZh.body.includes('仍在运行'), `zh tmux copy: ${tmuxCopyZh.body}`)
+  assert.equal(adminEndSessionToastKey('local_closed', 'tmux'), 'admin.sessions.endLocalClosedTmux')
+  assert.equal(i18n.t(adminEndSessionToastKey('local_closed', 'tmux')), '已关闭 Corral 会话，远端 tmux 会话仍在运行')
+
+  const herdrCopyZh = adminEndSessionCopy({
+    username: 'carol',
+    host_name: 'prod-1',
+    persistence: 'herdr',
+    mux_session: 'dev',
+    state: 'reconnecting',
+  })
+  assert.ok(herdrCopyZh.body.includes('只关闭 Corral 会话') && herdrCopyZh.body.includes('仍在运行'), `zh herdr copy: ${herdrCopyZh.body}`)
+  assert.equal(adminEndSessionToastKey('local_closed', 'herdr'), 'admin.sessions.endLocalClosedHerdr')
+  assert.equal(i18n.t(adminEndSessionToastKey('local_closed', 'herdr')), '已关闭 Corral 会话，远端 herdr 会话仍在运行')
+
+  i18n.setLang('en')
+  const tmuxCopyEn = adminEndSessionCopy({
+    username: 'carol',
+    host_name: 'prod-1',
+    persistence: 'tmux',
+    mux_session: 'work',
+    state: 'reconnecting',
+  })
+  assert.ok(tmuxCopyEn.body.includes('only closes the Corral session') && tmuxCopyEn.body.includes('keep running'), `en tmux copy: ${tmuxCopyEn.body}`)
+  assert.ok(i18n.t(adminEndSessionToastKey('local_closed', 'tmux')).includes('remote tmux session is still running'))
+  assert.ok(i18n.t(adminEndSessionToastKey('local_closed', 'herdr')).includes('remote herdr session is still running'))
 }
 
 console.log('reconnectBanner: all tests passed')

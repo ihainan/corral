@@ -30,7 +30,35 @@ func pickerHost(t *testing.T, h *harness, admin *client, withTmux bool, auth str
 	if withTmux {
 		bin := filepath.Join(home, ".local", "bin")
 		os.MkdirAll(bin, 0o755)
-		os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf 'work|2|1\\nother|1|0\\nbad.name|1|0\\n'\n"), 0o755)
+		os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    list-sessions)
+      printf 'work|2|1|$0|1001|/tmp/tmux-picker/default\nother|1|0|$1|1001|/tmp/tmux-picker/default\nbad.name|1|0|$2|1001|/tmp/tmux-picker/default\n'
+      exit 0
+      ;;
+    display-message)
+      tgt=""
+      prev=""
+      for b in "$@"; do
+        if [ "$prev" = "-t" ]; then tgt="$b"; fi
+        prev="$b"
+      done
+      id='$0'
+      case "$tgt" in *=other:*|'$1'*) id='$1' ;; esac
+      for b in "$@"; do
+        case "$b" in
+          *'#{session_id}'*'#{pid}'*) printf '%s|1001\n' "$id"; exit 0 ;;
+          *'#{session_id}'*) printf '%s\n' "$id"; exit 0 ;;
+          *'#{pid}'*) printf '1001 /tmp/tmux-picker/default\n'; exit 0 ;;
+        esac
+      done
+      exit 0
+      ;;
+  esac
+done
+printf 'work|2|1|$0|1001|/tmp/tmux-picker/default\nother|1|0|$1|1001|/tmp/tmux-picker/default\nbad.name|1|0|$2|1001|/tmp/tmux-picker/default\n'
+`), 0o755)
 	}
 	if len(herdrList) > 0 {
 		bin := filepath.Join(home, ".local", "bin")
@@ -44,7 +72,7 @@ func pickerHost(t *testing.T, h *harness, admin *client, withTmux bool, auth str
 		os.Symlink(sh, filepath.Join(sys, "sh"))
 	}
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "herdr")
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
 	}, "PATH="+sys))
 	body := map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": auth}
 	if auth == "password" {

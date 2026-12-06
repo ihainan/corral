@@ -23,6 +23,14 @@ export interface EndInfo {
   reasonCode?: string
 }
 
+export type InputRejectedReason = 'reconnecting' | 'stale_generation' | 'write_failed'
+
+export interface InputRejectedDetail {
+  reason: InputRejectedReason
+  unsent?: string
+  unsentBytes?: number
+}
+
 export interface Handlers {
   // modes: output to write after clearing, before the backlog (the terminal
   // modes set by output the backlog no longer holds).
@@ -42,7 +50,7 @@ export interface Handlers {
   onLive?(): void // the replayed backlog has been delivered
   onHello?(version: string, instance: string): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
   onDropped?(): void // input typed while disconnected was discarded (too much, or too old)
-  onInputRejected?(reason: 'reconnecting'): void // input was not sent because the host transport is reconnecting
+  onInputRejected?(reason: InputRejectedReason, detail?: InputRejectedDetail): void // input was not sent because the host transport dropped, switched generations, or failed
 }
 
 export type SendResult = 'sent' | 'queued' | 'dropped' | 'reconnecting'
@@ -69,8 +77,9 @@ export class TermConnection {
   private closed = false
   private ended = false
   private hostReconnecting = false
-  // Input typed while disconnected, with the output position it was typed at.
-  private queue: { at: number; data: Uint8Array; offset: number | null }[] = []
+  private connGen: number | null = null // SSH transport generation last seen from the gateway
+  // Input typed while disconnected, with the output position and SSH generation it was typed at.
+  private queue: { at: number; data: Uint8Array; offset: number | null; connGen: number | null }[] = []
   private size: { cols: number; rows: number } | null = null
   private backlog = false
   private full = false
@@ -132,6 +141,29 @@ export class TermConnection {
     return !this.watch && !this.full && !this.hostReconnecting && this.isOpen() && this.queue.length === 0
   }
 
+  private previewBytes(chunks: Uint8Array[]): { unsent: string; unsentBytes: number } {
+    let total = 0
+    for (const c of chunks) total += c.length
+    const cap = Math.min(total, 512)
+    const buf = new Uint8Array(cap)
+    let off = 0
+    for (const c of chunks) {
+      if (off >= cap) break
+      const take = Math.min(c.length, cap - off)
+      buf.set(c.subarray(0, take), off)
+      off += take
+    }
+    return { unsent: new TextDecoder().decode(buf), unsentBytes: total }
+  }
+
+  private discardQueueForReconnect(reason: InputRejectedReason) {
+    if (this.queue.length === 0) return
+    const { unsent, unsentBytes } = this.previewBytes(this.queue.map((q) => q.data))
+    this.queue = []
+    this.h.onDropped?.()
+    this.h.onInputRejected?.(reason, { reason, unsent, unsentBytes })
+  }
+
   // send delivers keyboard input. While the browser-to-gateway socket is
   // reconnecting, a little input is held for a few seconds; while the gateway
   // is reconnecting to the host, input is rejected immediately (never queued
@@ -140,7 +172,8 @@ export class TermConnection {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
     if (this.watch) return 'dropped'
     if (this.hostReconnecting) {
-      this.h.onInputRejected?.('reconnecting')
+      const { unsent, unsentBytes } = this.previewBytes([bytes])
+      this.h.onInputRejected?.('reconnecting', { reason: 'reconnecting', unsent, unsentBytes })
       return 'reconnecting'
     }
     if (typeof data === 'string') this.noteText(data)
@@ -162,7 +195,7 @@ export class TermConnection {
       this.h.onDropped?.()
       return 'dropped'
     }
-    this.queue.push({ at: now, data: bytes, offset: this.offset })
+    this.queue.push({ at: now, data: bytes, offset: this.offset, connGen: this.connGen })
     return 'queued'
   }
 
@@ -170,7 +203,9 @@ export class TermConnection {
   // usable now or earlier input still waits; nothing is queued.
   sendNow(data: string): boolean {
     if (this.hostReconnecting) {
-      this.h.onInputRejected?.('reconnecting')
+      const bytes = new TextEncoder().encode(data)
+      const { unsent, unsentBytes } = this.previewBytes([bytes])
+      this.h.onInputRejected?.('reconnecting', { reason: 'reconnecting', unsent, unsentBytes })
       return false
     }
     if (this.watch || !this.isOpen() || this.queue.length > 0) return false
@@ -280,9 +315,12 @@ export class TermConnection {
           }
           this.offset = m.offset
           this.setStatus('open')
+          const serverGen = typeof m.conn_gen === 'number' && m.conn_gen > 0 ? m.conn_gen : null
+          const genChanged = this.connGen !== null && serverGen !== null && serverGen !== this.connGen
           if (m.state === 'reconnecting') {
             this.hostReconnecting = true
-            this.queue = []
+            if (serverGen !== null) this.connGen = serverGen
+            this.discardQueueForReconnect('reconnecting')
             this.h.onHostReconnect?.({
               attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
               nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
@@ -290,7 +328,11 @@ export class TermConnection {
             })
           } else if (m.state === 'running') {
             this.hostReconnecting = false
+            if (genChanged) this.discardQueueForReconnect('stale_generation')
+            if (serverGen !== null) this.connGen = serverGen
             this.h.onHostReconnect?.(null)
+          } else if (serverGen !== null) {
+            this.connGen = serverGen
           }
           // Report this window's size without claiming control on open or
           // reconnect: if no viewer is currently in charge, the gateway
@@ -305,9 +347,11 @@ export class TermConnection {
           if (!this.watch) ws.send(JSON.stringify({ t: 'visible', v: this.looking() }))
           this.startPing(ws, gen)
         } else if (m.t === 'state') {
+          const serverGen = typeof m.conn_gen === 'number' && m.conn_gen > 0 ? m.conn_gen : null
           if (m.state === 'reconnecting') {
             this.hostReconnecting = true
-            this.queue = []
+            if (serverGen !== null) this.connGen = serverGen
+            this.discardQueueForReconnect('reconnecting')
             this.h.onHostReconnect?.({
               attempt: typeof m.attempt === 'number' && m.attempt > 0 ? m.attempt : 1,
               nextRetryAt: typeof m.next_retry_at === 'number' && m.next_retry_at > 0 ? m.next_retry_at : 0,
@@ -316,7 +360,15 @@ export class TermConnection {
             return
           }
           if (m.state === 'running') {
+            const genChanged = this.connGen !== null && serverGen !== null && serverGen !== this.connGen
             this.hostReconnecting = false
+            if (genChanged) this.discardQueueForReconnect('stale_generation')
+            if (serverGen !== null) {
+              this.connGen = serverGen
+              if (!this.watch && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ t: 'gen', gen: serverGen }))
+              }
+            }
             this.h.onHostReconnect?.(null)
             return
           }
@@ -327,8 +379,15 @@ export class TermConnection {
           this.drop()
           this.setStatus('ended')
           this.h.onEnd({ state: m.state, code: m.code, reason: m.reason, reasonCode: typeof m.reason_code === 'string' ? m.reason_code : undefined })
-        } else if (m.t === 'input_rejected' && m.reason === 'reconnecting') {
-          this.h.onInputRejected?.('reconnecting')
+        } else if (m.t === 'input_rejected') {
+          const reason: InputRejectedReason =
+            m.reason === 'stale_generation' || m.reason === 'write_failed' ? m.reason : 'reconnecting'
+          const detail: InputRejectedDetail = {
+            reason,
+            unsent: typeof m.unsent === 'string' ? m.unsent : undefined,
+            unsentBytes: typeof m.unsent_bytes === 'number' ? m.unsent_bytes : undefined,
+          }
+          this.h.onInputRejected?.(reason, detail)
         } else if (m.t === 'live') {
           this.backlog = false
           this.flushQueue(ws) // caught up: now it can be told whether the screen changed
@@ -451,9 +510,18 @@ export class TermConnection {
   private flushQueue(ws: WebSocket) {
     const now = Date.now()
     // Input typed while away is sent only if nothing was output since it was
-    // typed; otherwise it could land somewhere else than intended (another
-    // device may have quit the program or switched panes meanwhile).
+    // typed AND the SSH transport did not go through a reconnection; otherwise
+    // it could land somewhere else than intended.
     if (this.queue.length === 0) return
+    if (this.hostReconnecting) {
+      this.discardQueueForReconnect('reconnecting')
+      return
+    }
+    const staleGen = this.connGen !== null && this.queue.some((q) => q.connGen !== null && q.connGen !== this.connGen)
+    if (staleGen) {
+      this.discardQueueForReconnect('stale_generation')
+      return
+    }
     const unchanged = this.queue[0].offset !== null && this.queue[0].offset === this.offset
     const fresh = this.queue.filter((q) => now - q.at < QUEUE_MAX_AGE)
     if (!unchanged || fresh.length < this.queue.length) this.h.onDropped?.()

@@ -705,7 +705,7 @@ func TestReconnectAuditAccuracyOnImmediateExitAndUserClose(t *testing.T) {
 		srv := h.sshServer(home)
 		bin := filepath.Join(home, ".local", "bin")
 		_ = os.MkdirAll(bin, 0o755)
-		_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf 'work|1|1\\n'\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf 'work|1|1|$0|1001|/tmp/tmux-r2/default\\n'\n"), 0o755)
 
 		var failAttach atomic.Bool
 		shellExec := testutil.ShellExec(home, func(cmd string) bool {
@@ -737,6 +737,9 @@ func TestReconnectAuditAccuracyOnImmediateExitAndUserClose(t *testing.T) {
 		})
 		mustStatus(t, r, 201, "open tmux")
 		sid := r.json()["id"].(string)
+		if sess, err := h.srv.terms.Get(h.userID(admin), sid); err == nil {
+			sess.SetTmuxSessionID("$0")
+		}
 
 		// Probe still reports "work", but attach-session exits 1 immediately.
 		failAttach.Store(true)

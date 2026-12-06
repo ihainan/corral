@@ -210,15 +210,23 @@ func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
 	// (Asked before it ends: a login single sign-on made signs out at the provider too, where so set.)
 	next := s.ssoLogoutURL(ctx, r, hash)
 	uid := currentUser(r).ID
+	s.loginRevokeMu.Lock()
 	err := s.auth.Logout(ctx, hash)
+	var pendingReconnects []*reconnectEntry
+	if err == nil {
+		if ok, lerr := s.auth.HasLogin(ctx, uid); lerr == nil && !ok {
+			pendingReconnects = s.detachReconnectsNoLogin(uid)
+		}
+	}
+	s.loginRevokeMu.Unlock()
 	s.closeSockets(uid, hash) // what is open ends either way
 	if err != nil {
 		s.log.Error("sign-out failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "logout_failed", "could not sign out; try again")
 		return
 	}
-	if ok, lerr := s.auth.HasLogin(ctx, uid); lerr == nil && !ok {
-		s.cancelReconnectsNoLogin(uid)
+	for _, e := range pendingReconnects {
+		s.failReconnectEntry(e, nil, nil, "signed out", ReconnectReasonNoLogin)
 	}
 	s.audit(r, "logout", "", nil)
 	s.clearSessionCookie(w)

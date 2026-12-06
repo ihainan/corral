@@ -831,8 +831,8 @@ export function AdminUserDetailPage({ id }: { id: number }) {
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
-          const res = await api<{ ok?: boolean; status?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
-          toast(t(adminEndSessionToastKey(res?.status)))
+          const res = await api<{ ok?: boolean; status?: string; persistence?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t(adminEndSessionToastKey(res?.status, res?.persistence ?? s.persistence)))
           load()
         }}
       />,

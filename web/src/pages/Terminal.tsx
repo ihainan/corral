@@ -16,7 +16,7 @@ import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
 import { clampSize, TermConnection, type EndInfo, type HostReconnectState, type Status } from '../terminal/connection'
-import { ReconnectBanner } from '../terminal/ReconnectBanner'
+import { InputRejectedNotice, ReconnectBanner } from '../terminal/ReconnectBanner'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
 import { KeyBar, type ModState } from '../terminal/KeyBar'
 import { macroBytes, parseMacro, type Step } from '../terminal/macro'
@@ -273,7 +273,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
   const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
-  const [reconnectInputWarn, setReconnectInputWarn] = useState(false)
+  const [inputRejectedNotice, setInputRejectedNotice] = useState<{ unsent: string; unsentBytes: number } | null>(null)
   const [ctrl, setCtrl] = useState<ModState>('off')
   const [alt, setAlt] = useState<ModState>('off')
   const [fn, setFn] = useState(false)
@@ -1115,9 +1115,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       onEnd: setEnd,
       onHostReconnect: (hr) => {
         setHostReconnect(hr)
-        if (!hr) setReconnectInputWarn(false)
       },
-      onInputRejected: () => setReconnectInputWarn(true),
+      onInputRejected: (_reason, detail) => {
+        setInputRejectedNotice((prev) => {
+          const nextText = detail?.unsent ?? ''
+          const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
+          if (!prev) {
+            return { unsent: nextText, unsentBytes: nextBytes }
+          }
+          const combined = nextText
+            ? prev.unsent
+              ? (prev.unsent + ' ' + nextText).slice(-512)
+              : nextText
+            : prev.unsent
+          return { unsent: combined, unsentBytes: prev.unsentBytes + nextBytes }
+        })
+      },
       onLatency: setLatency,
       onSize: (cols, rows, own) => {
         // (Only a change: claims of the same size do not redraw anything.)
@@ -3525,7 +3538,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           attempt={hostReconnect.attempt}
           nextRetryAt={hostReconnect.nextRetryAt}
           watch={watch}
-          inputNotSent={reconnectInputWarn}
           onRetryNow={async () => {
             try {
               await api('POST', `/api/sessions/${id}/reconnect`)
@@ -3540,6 +3552,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               toast(errorText(e), true)
             }
           }}
+        />
+      )}
+      {inputRejectedNotice && !watch && (
+        <InputRejectedNotice
+          unsent={inputRejectedNotice.unsent}
+          unsentBytes={inputRejectedNotice.unsentBytes}
+          onDismiss={() => setInputRejectedNotice(null)}
         />
       )}
       {status === 'full' && (
