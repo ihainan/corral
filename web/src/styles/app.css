@@ -1264,6 +1264,12 @@ details.adv > .form { margin-top: 16px; }
 .reply-choice:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
 .reply-choice:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
 .reply-choice:disabled { opacity: 0.55; cursor: default; }
+.reply-dialog[aria-busy='true'] { cursor: progress; }
+.reply-dialog[aria-busy='true'] .reply-choice:disabled,
+.reply-dialog[aria-busy='true'] .reply-keys .btn:disabled,
+.reply-dialog[aria-busy='true'] .reply-text .btn:disabled { opacity: 0.5; cursor: progress; }
+.reply-dialog[aria-busy='true'] .reply-choice:disabled { color: var(--fg-3); }
+.reply-dialog[aria-busy='true'] .reply-text .input:disabled { opacity: 0.6; cursor: progress; }
 .reply-key {
   display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--r-sm); background: var(--bg-active);
   font: 600 12px/1 var(--font-mono); color: var(--fg-2);

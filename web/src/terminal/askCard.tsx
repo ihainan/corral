@@ -189,11 +189,12 @@ async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s:
   throw new Unsure()
 }
 
-type Drive = (run: (now: Screen) => Promise<Screen | null>) => void
+type Drive = (run: (now: Screen) => Promise<Screen | null>, opts?: { skipCooldown?: boolean }) => void
 
 export interface AskSubmitGuard {
   canSubmit: () => boolean
   markSubmit: () => void
+  reset?: () => void
 }
 
 // Map a pre-send refusal ApiError to its specific user-facing message.
@@ -232,21 +233,23 @@ export function useDrive(
   onDone: () => void,
   callId: string,
   onStart?: () => void,
-  opts?: { onNotWaiting?: () => void; onPaneOwnership?: () => void; guard?: AskSubmitGuard },
+  opts?: { onNotWaiting?: () => void; onPaneOwnership?: () => void; guard?: AskSubmitGuard; isBusy?: () => boolean },
 ) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // (For the call it was not known on: a later one is answered here again.)
   const [unsureOn, setUnsureOn] = useState('')
   const unsure = !!unsureOn && unsureOn === callId
+  const inFlightRef = useRef(false)
   const startRef = useRef(onStart)
   startRef.current = onStart
   const optsRef = useRef(opts)
   optsRef.current = opts
-  const drive: Drive = (run) => {
-    if (!screen || busy || unsure) return
-    if (optsRef.current?.guard && !optsRef.current.guard.canSubmit()) return
-    optsRef.current?.guard?.markSubmit()
+  const drive: Drive = (run, runOpts) => {
+    if (!screen || inFlightRef.current || busy || unsure || optsRef.current?.isBusy?.()) return
+    if (!runOpts?.skipCooldown && optsRef.current?.guard && !optsRef.current.guard.canSubmit()) return
+    if (!runOpts?.skipCooldown) optsRef.current?.guard?.markSubmit()
+    inFlightRef.current = true
     startRef.current?.()
     setBusy(true)
     setError('')
@@ -254,6 +257,7 @@ export function useDrive(
       .then(() => run(screen))
       .then((s) => (s && readAskScreen(s.text).kind !== 'unknown' ? set(s) : onDone()))
       .catch((e) => {
+        optsRef.current?.guard?.reset?.()
         if (isCorraldUnknownResult(e)) {
           setUnsureOn(callId || '?')
           setError(t('corrald.unknownResult'))
@@ -293,9 +297,12 @@ export function useDrive(
           void reload()
         }
       })
-      .finally(() => setBusy(false))
+      .finally(() => {
+        inFlightRef.current = false
+        setBusy(false)
+      })
   }
-  return { busy, error, unsure, drive }
+  return { busy, error, unsure, drive, inFlight: () => inFlightRef.current }
 }
 
 const at = (s: Screen) => readAskScreen(s.text)
@@ -361,8 +368,73 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
   }
 }
 
-// Ticks as wanted (a digit each, read again after each), then the Submit line, Enter.
-async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<number>, log?: AskLog): Promise<Screen> {
+// Toggles a single multi-select option n on the terminal (scrolling into view
+// first when partial) and waits until the terminal screen reflects the flipped
+// tick while all other choices remain unchanged.
+export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
+  let s = now
+  let reflows = 0
+  let moves = 0
+  const initOpt = q0.options.find((p) => p.n === n)
+  let wantTicked: boolean | undefined = initOpt ? !initOpt.ticked : undefined
+  const rereadOnReflow = async (e: unknown): Promise<boolean> => {
+    if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
+    reflows++
+    await sleep(150)
+    let fresh: Screen
+    try {
+      fresh = await target.screen()
+    } catch {
+      throw new Unsure()
+    }
+    if (!sameQ(at(fresh), q0, log)) return false
+    s = fresh
+    return true
+  }
+  for (;;) {
+    const q = at(s)
+    if (!sameQ(q, q0, log)) throw new Unsure()
+    const was = q.options.find((p) => p.n === n)
+    if (!was) {
+      if (!log || moves >= 4) throw new Unsure()
+      const cur = q.options.find((o) => o.cursor)?.n
+      if (cur === undefined || cur === n) throw new Unsure()
+      const d = n - cur
+      const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
+      const targetN = cur + (d > 0 ? keys.length : -keys.length)
+      try {
+        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
+        moves++
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+      continue
+    }
+    if (wantTicked === undefined) wantTicked = !was.ticked
+    if (!!was.ticked === wantTicked) return s
+    // (That tick turned, the others as they were.)
+    const prevOpts = q.options
+    try {
+      return await step(
+        target,
+        s,
+        [String(n)],
+        (x) =>
+          sameQ(x, q0, log) &&
+          (q.partial || x.partial
+            ? x.options.find((p) => p.n === n)?.ticked === wantTicked
+            : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
+      )
+    } catch (e) {
+      if (await rereadOnReflow(e)) continue
+      throw e
+    }
+  }
+}
+
+// Navigates to the Submit row of a multi-select question and presses Enter.
+export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?: AskLog): Promise<Screen> {
   let s = now
   let reflows = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -380,50 +452,6 @@ async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<numb
     return true
   }
   const total = log ? log.call.asks![log.index].options.length : 0
-  const nums = total > 0 ? Array.from({ length: total }, (_, i) => i + 1) : q0.options.filter((o) => o.n !== q0.own).map((o) => o.n)
-  for (const n of nums) {
-    let moves = 0
-    for (;;) {
-      const q = at(s)
-      if (!sameQ(q, q0, log)) throw new Unsure()
-      const was = q.options.find((p) => p.n === n)
-      if (!was) {
-        if (!log || moves >= 4) throw new Unsure()
-        const cur = q.options.find((o) => o.cursor)?.n
-        if (cur === undefined || cur === n) throw new Unsure()
-        const d = n - cur
-        const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
-        const targetN = cur + (d > 0 ? keys.length : -keys.length)
-        try {
-          s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
-          moves++
-        } catch (e) {
-          if (await rereadOnReflow(e)) continue
-          throw e
-        }
-        continue
-      }
-      if (want.has(n) === !!was.ticked) break
-      // (That tick turned, the others as they were.)
-      const prevOpts = q.options
-      try {
-        s = await step(
-          target,
-          s,
-          [String(n)],
-          (x) =>
-            sameQ(x, q0, log) &&
-            (q.partial || x.partial
-              ? x.options.find((p) => p.n === n)?.ticked === want.has(n)
-              : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? want.has(n) : !!prevOpts[i]?.ticked))),
-        )
-        break
-      } catch (e) {
-        if (await rereadOnReflow(e)) continue
-        throw e
-      }
-    }
-  }
   // (Submit: the line after the last choice; the cursor on it already, or on a choice.)
   let subMoves = 0
   for (;;) {
@@ -446,7 +474,7 @@ async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<numb
     const stepN = Math.min(4, left)
     const last = stepN === left
     try {
-      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : true))
+      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor))
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -458,27 +486,22 @@ async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<numb
 // lead: what it said before asking, where only its screen shows it (see screenCall).
 export function AskPanel({ call, index, shown, target, drive, busy, alive, lead, onTyped, onAct }: { call: ConvoTool; index: number; shown: Q; target: ReplyTarget; drive: Drive; busy: boolean; alive: () => boolean; lead?: string[]; onTyped?: () => void; onAct?: () => void }) {
   const ask = call.asks![index]
-  // (Ticks not sent yet: kept for the card, as its typed words are.)
-  const tickKey = call.id ? `${target.key} ${call.id} ${index}` : undefined
-  const [ticks, setTicksNow] = useState<Set<number> | null>(() => (tickKey && cardTicks.has(tickKey) ? new Set(cardTicks.get(tickKey)) : null))
-  const setTicks = (v: Set<number> | null | ((x: Set<number> | null) => Set<number> | null)) =>
-    setTicksNow((cur) => {
-      const next = typeof v === 'function' ? v(cur) : v
-      keepDraft(cardTicks, tickKey, next ? [...next] : undefined)
-      return next
-    })
-  const ticked = ticks ?? new Set(shown.options.filter((o) => o.ticked).map((o) => o.n))
+  // (Ticked state always comes directly from what the terminal screen reports so
+  // the card never displays an unsent or stale selection.)
+  const ticked = new Set(shown.options.filter((o) => o.ticked).map((o) => o.n))
   const [preview, setPreview] = useState(-1)
   const logRef = call.id?.startsWith('screen:') ? undefined : { call, index }
   // (A lone question shown whole with nothing beside: a digit answers it at once.
   // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices
   // scroll into view and are verified on screen before confirming.)
-  const pick = (n: number) =>
+  const pick = (n: number) => {
+    if (busy) return
     drive((now) => {
       if (!sameQ(at(now), shown, logRef)) throw new Unsure()
       const direct = !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside
       return pickWithEnter(withAlive(target, alive), now, shown, n, logRef, direct)
     })
+  }
   return (
     <div className="convo-ask-structured">
       {!!lead?.length && <div className="convo-ask-lead">{lead.join('\n')}</div>}
@@ -508,12 +531,10 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
                 disabled={busy}
                 aria-pressed={ask.multi ? ticked.has(n) : undefined}
                 onClick={() => {
+                  if (busy) return
                   if (!ask.multi) return pick(n)
                   onAct?.()
-                  const next = new Set(ticked)
-                  if (next.has(n)) next.delete(n)
-                  else next.add(n)
-                  setTicks(next)
+                  drive((now) => toggleTick(withAlive(target, alive), now, shown, n, logRef), { skipCooldown: true })
                 }}
               >
                 {/* (A number is a key to press: not shown on a touch screen, see CSS. A tick is what is chosen.) */}
@@ -534,7 +555,15 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
         })}
       </div>
       {ask.multi && (
-        <button type="button" className="btn btn-primary convo-ask-go" disabled={busy} onClick={() => drive((now) => tickAndGo(withAlive(target, alive), now, shown, ticked, logRef))}>
+        <button
+          type="button"
+          className="btn btn-primary convo-ask-go"
+          disabled={busy}
+          onClick={() => {
+            if (busy) return
+            drive((now) => submitMulti(withAlive(target, alive), now, shown, logRef), { skipCooldown: true })
+          }}
+        >
           {t('ask.goOn')}
         </button>
       )}
@@ -607,6 +636,7 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: stri
       <input
         className="input"
         value={text}
+        disabled={busy}
         placeholder={label}
         aria-label={label}
         autoCapitalize="none"
@@ -665,6 +695,7 @@ export function AmendBox({
       <input
         className="input"
         value={text}
+        disabled={busy}
         placeholder={t('own.amendPlaceholder')}
         aria-label={t('own.amendPlaceholder')}
         autoCapitalize="none"
@@ -837,6 +868,7 @@ function Choices({ digest, options, busy, onPick, onAct }: { digest: string; opt
             className={'convo-ask-opt' + (asked === o.n ? ' is-confirm' : '')}
             disabled={busy}
             onClick={() => {
+              if (busy) return
               onAct?.()
               if (lasts && asked !== o.n) return setAsked(o.n)
               setAsked(-1)

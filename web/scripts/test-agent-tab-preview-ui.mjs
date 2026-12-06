@@ -411,6 +411,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   assert.equal(switched.tabs.some((x) => x.key === 'A'), true, 'A must survive switching to B while reply is in flight')
   assert.equal(switched.tabs.some((x) => x.key === 'B' && x.preview), true, 'B opens in a new preview tab')
   resolveReply()
+  await Promise.resolve()
+  await Promise.resolve()
 
   // 2b. Clicking a lasting choice ("2. Yes, always") on first tap pins immediately too.
   tabs = [{ id: 't1', key: 'A', s: 's1', preview: true }]
