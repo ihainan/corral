@@ -71,6 +71,9 @@ const (
 	// FeatureReplyCountdownGate indicates the daemon supports host-side
 	// replycd:<masked>:<min>:<max>[:<hexTarget>] countdown prompt gates.
 	FeatureReplyCountdownGate = "reply_countdown_gate"
+	// FeatureTmuxCustomSocket indicates the daemon supports per-request
+	// tmux_socket (-L name or -S /abs/path) and arbitrary tmux session names.
+	FeatureTmuxCustomSocket = "tmux_custom_socket"
 	// FeatureReplySemanticGate indicates the daemon supports host-side
 	// sem:<contentHash>:<stateHash>:<hexInstanceID>[:<hexTarget>] semantic +
 	// instance prompt gates with closed-loop step verification and structured
@@ -80,7 +83,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureReplySemanticGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
@@ -340,6 +343,7 @@ type AgentLocateParams struct {
 	TmuxPane      string `json:"tmux_pane,omitempty"`
 	TmuxSessionID string `json:"tmux_session_id,omitempty"`
 	TmuxServerPID string `json:"tmux_server_pid,omitempty"`
+	TmuxSocket    string `json:"tmux_socket,omitempty"`
 	Times         bool   `json:"times,omitempty"`
 	Only          string `json:"only,omitempty"`
 	ShellPID      int    `json:"shell_pid,omitempty"`
@@ -434,6 +438,7 @@ type PaneSendParams struct {
 	Session    string   `json:"session,omitempty"`
 	SessionID  string   `json:"session_id,omitempty"`
 	ServerPID  string   `json:"server_pid,omitempty"`
+	TmuxSocket string   `json:"tmux_socket,omitempty"`
 	Pane       string   `json:"pane"`
 	Socket     string   `json:"socket,omitempty"`
 	PID        int64    `json:"pid"`

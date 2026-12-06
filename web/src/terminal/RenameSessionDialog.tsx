@@ -4,7 +4,7 @@ import { api, ApiError, choiceOf, errorText, type SessionInfo } from '../api'
 import { t } from '../i18n'
 import { local } from '../storage'
 import { Dialog, Field, useToast } from '../components/ui'
-import { notifySessionRenamed, validateDisplaySessionName, validateMuxSessionName } from './sessionRenamePolicy'
+import { notifySessionRenamed, tmuxNormalizedPreview, validateDisplaySessionName, validateTmuxSessionName } from './sessionRenamePolicy'
 
 function initialNameOf(s: SessionInfo): string {
   if (s.persistence === 'tmux') return s.mux_session ?? ''
@@ -30,12 +30,15 @@ export function RenameSessionDialog({
   const [error, setError] = useState('')
 
   const validate = (raw: string): string => {
-    const err = isTmux ? validateMuxSessionName(raw) : validateDisplaySessionName(raw)
+    const err = isTmux ? validateTmuxSessionName(raw) : validateDisplaySessionName(raw)
     if (!err) return ''
     if (err === 'empty') return t('sessionRename.empty')
-    if (err === 'too_long') return t('sessionRename.tooLong')
-    return t(isTmux ? 'sessionRename.invalidMux' : 'sessionRename.invalidDisplay')
+    if (err === 'too_long') return t(isTmux ? 'sessionRename.tooLongTmux' : 'sessionRename.tooLong')
+    if (err === 'has_hash') return t('sessionRename.tmuxNoHash')
+    if (err === 'trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
+    return t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay')
   }
+  const savePreview = isTmux && !error ? tmuxNormalizedPreview(name) : null
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -52,12 +55,23 @@ export function RenameSessionDialog({
       const updated = await api<SessionInfo>('PUT', `/api/sessions/${encodeURIComponent(session.id)}/name`, { name: value })
       const c = choiceOf(updated)
       if (c) local.set('corral.sessOpen.' + updated.id, JSON.stringify(c))
+      const tmuxSocket = updated.tmux_socket ?? session.tmux_socket
+      const tmuxSessionId =
+        updated.tmux_session_id ||
+        (updated.meta?.t === 'tmux' ? updated.meta.session_id : '') ||
+        session.tmux_session_id ||
+        (session.meta?.t === 'tmux' ? session.meta.session_id : '') ||
+        ''
       // Update OpenPicker's remembered choice if it pointed at the old tmux session.
       if (isTmux && session.mux_session && updated.mux_session && session.mux_session !== updated.mux_session) {
         const lastKey = 'corral.lastOpen.' + session.host_id
         try {
-          const prev = JSON.parse(local.get(lastKey) ?? 'null') as { kind?: string; name?: string } | null
-          if (prev?.kind === 'tmux' && prev.name === session.mux_session) {
+          const prev = JSON.parse(local.get(lastKey) ?? 'null') as { kind?: string; name?: string; tmux_socket?: string } | null
+          if (
+            prev?.kind === 'tmux' &&
+            prev.name === session.mux_session &&
+            (prev.tmux_socket === undefined || prev.tmux_socket === (tmuxSocket ?? ''))
+          ) {
             local.set(lastKey, JSON.stringify({ kind: 'tmux', name: updated.mux_session }))
           }
         } catch {
@@ -68,6 +82,8 @@ export function RenameSessionDialog({
         id: updated.id,
         host_id: updated.host_id,
         persistence: updated.persistence,
+        ...(tmuxSocket !== undefined ? { tmuxSocket } : {}),
+        ...(tmuxSessionId ? { tmuxSessionId } : {}),
         oldMuxSession: session.mux_session ?? '',
         newMuxSession: updated.mux_session ?? '',
         oldDisplayName: session.display_name ?? '',
@@ -78,8 +94,11 @@ export function RenameSessionDialog({
       onClose()
     } catch (err) {
       if (err instanceof ApiError && err.code === 'session_name_taken') setError(t('error.session_name_taken'))
-      else if (err instanceof ApiError && err.code === 'invalid_session_name') setError(t(isTmux ? 'sessionRename.invalidMux' : 'sessionRename.invalidDisplay'))
-      else if (err instanceof ApiError && err.code === 'session_not_found') setError(t('error.session_not_found'))
+      else if (err instanceof ApiError && err.code === 'invalid_session_name') {
+        if (err.extra.reason === 'tmux_hash') setError(t('sessionRename.tmuxNoHash'))
+        else if (err.extra.reason === 'tmux_trailing_semicolon') setError(t('sessionRename.tmuxNoTrailingSemicolon'))
+        else setError(t(isTmux ? 'sessionRename.invalidTmux' : 'sessionRename.invalidDisplay'))
+      } else if (err instanceof ApiError && err.code === 'session_not_found') setError(t('error.session_not_found'))
       else setError(errorText(err))
       setBusy(false)
     }
@@ -92,14 +111,14 @@ export function RenameSessionDialog({
         <Field
           label={t('sessionRename.label')}
           htmlFor="session-rename-input"
-          hint={isTmux ? t('sessionRename.muxHint') : undefined}
+          hint={savePreview ? t('sessionRename.willSaveAs', { name: savePreview }) : isTmux ? t('sessionRename.tmuxHint') : undefined}
           error={error}
         >
           <input
             id="session-rename-input"
             className="input"
             type="text"
-            maxLength={64}
+            maxLength={isTmux ? 256 : 64}
             autoComplete="off"
             spellCheck={false}
             autoFocus

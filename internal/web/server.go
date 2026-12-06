@@ -384,6 +384,7 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/sessions/{id}/preview", SignedIn, s.apiPutPreview)
 	s.handle("GET /api/sessions/{id}/preview", SignedIn, s.apiGetPreview)
 	s.handle("GET /api/sessions/{id}/scrollback", SignedIn, s.apiSessionScrollback)
+	s.handle("GET /api/sessions/{id}/tmux-prefix", SignedIn, s.apiSessionTmuxPrefix)
 	s.handle("POST /api/sessions/{id}/upload", SignedIn, s.apiUpload)
 	s.handle("POST /api/sessions/{id}/herdr", SignedIn, s.apiHerdrAction)
 	s.handle("POST /api/sessions/{id}/herdr/lineage", SignedIn, s.apiHerdrLineage)

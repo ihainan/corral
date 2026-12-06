@@ -117,15 +117,15 @@ func (l *Locator) Locate(ctx context.Context, p proto.AgentLocateParams) []byte 
 		}
 		onlyStr = "tree:" + strconv.Itoa(p.ShellPID) + ":" + strings.Join(parts, ",")
 	}
-	return l.locateWithIdentity(ctx, p.Mode, p.TmuxName, p.TmuxPane, p.TmuxSessionID, p.TmuxServerPID, timesStr, onlyStr)
+	return l.locateWithIdentity(ctx, p.Mode, p.TmuxName, p.TmuxPane, p.TmuxSessionID, p.TmuxServerPID, p.TmuxSocket, timesStr, onlyStr)
 }
 
 // LocateWith mirrors convoLocateWith(mode, tmuxName, tmuxPane, times, only).
 func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, times, only string) []byte {
-	return l.locateWithIdentity(ctx, mode, tmuxName, tmuxPane, "", "", times, only)
+	return l.locateWithIdentity(ctx, mode, tmuxName, tmuxPane, "", "", "", times, only)
 }
 
-func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPane, tmuxSessionID, tmuxServerPID, times, only string) []byte {
+func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPane, tmuxSessionID, tmuxServerPID, tmuxSocket, times, only string) []byte {
 	var out bytes.Buffer
 	var discoveredLogs []string
 	var discoveredClaudeDirs []string
@@ -155,19 +155,29 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 	// 1. Tmux pane info (only when mode == "tmux").
 	if mode == "tmux" {
 		t := ""
-		sessTarget := tmuxName
-		if tmuxSessionIDRe.MatchString(tmuxSessionID) {
-			sessTarget = tmuxSessionID
-		}
-		rawSess, sessErr := l.tmux.QuerySessionPane(ctx, sessTarget)
-		if sessErr == nil {
-			t = trimTmuxOutput(rawSess, 800)
+		tm, sockErr := l.tmux.WithSocket(tmuxSocket)
+		var sessErr error
+		if sockErr != nil {
+			sessErr = sockErr
+		} else {
+			sessTarget := tmuxName
+			if tmuxSessionIDRe.MatchString(tmuxSessionID) {
+				sessTarget = tmuxSessionID
+			}
+			var rawSess []byte
+			rawSess, sessErr = tm.QuerySessionPane(ctx, sessTarget)
+			if sessErr == nil {
+				t = trimTmuxOutput(rawSess, 800)
+			}
 		}
 		out.WriteString("tmux=")
 		out.WriteString(t)
 		out.WriteByte(0)
 		if tmuxPane != "" {
-			if errors.Is(sessErr, errTmuxBinaryUnavailable) {
+			if sockErr != nil {
+				out.WriteString("paneother=1")
+				out.WriteByte(0)
+			} else if errors.Is(sessErr, errTmuxBinaryUnavailable) {
 				// Untrusted or missing tmux binary: degrade cleanly to empty
 				// panetty= so the gateway falls back to SSH instead of
 				// misreporting paneother=1 / panemissing=1.
@@ -177,7 +187,7 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 				// Fail closed when targeting a specific pane without a valid session ID.
 				out.WriteString("paneother=1")
 				out.WriteByte(0)
-			} else if liveSrv, liveSess, livePane, err := l.tmux.QueryPaneIdentity(ctx, tmuxPane); err != nil {
+			} else if liveSrv, liveSess, livePane, err := tm.QueryPaneIdentity(ctx, tmuxPane); err != nil {
 				if errors.Is(err, errTmuxBinaryUnavailable) {
 					out.WriteString("panetty=")
 					out.WriteByte(0)
@@ -188,11 +198,11 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 			} else if liveSess != tmuxSessionID || livePane != tmuxPane || (tmuxServerPID != "" && liveSrv != tmuxServerPID) {
 				out.WriteString("paneother=1")
 				out.WriteByte(0)
-			} else if raw, err := l.tmux.QueryPaneTTY(ctx, tmuxPane); err == nil {
+			} else if raw, err := tm.QueryPaneTTY(ctx, tmuxPane); err == nil {
 				out.WriteString("panetty=")
 				out.WriteString(trimTmuxOutput(raw, 200))
 				out.WriteByte(0)
-				if rawTitle, terr := l.tmux.QueryPaneTitle(ctx, tmuxPane); terr == nil {
+				if rawTitle, terr := tm.QueryPaneTitle(ctx, tmuxPane); terr == nil {
 					out.WriteString("panetitle=")
 					out.WriteString(trimTmuxOutput(rawTitle, 400))
 					out.WriteByte(0)

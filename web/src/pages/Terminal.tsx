@@ -27,6 +27,7 @@ import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
+import { createTmuxPrefixRefresher, type TmuxPrefixRefresher, type TmuxPrefixResponse } from '../terminal/tmuxPrefixRefresh'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
 import { buildTerminalContextMenuPlan, COPY_HINT_KEY, handleTerminalCopyShortcut, shouldShowCopyShortcutHint } from '../terminal/copyShortcut'
@@ -48,7 +49,7 @@ import { agentKey, sessionWhich } from '../terminal/sessionName'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
-import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
+import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { countSummaryAgents, noteSessions, paneName, sessionAgents, waitingAgents } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
@@ -618,7 +619,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (!cur) return cur
         const match =
           cur.id === d.id ||
-          (d.persistence === 'tmux' && cur.host_id === d.host_id && cur.persistence === 'tmux' && cur.mux_session === d.oldMuxSession) ||
+          matchesRenamedTmuxSession(cur, d) ||
           (d.persistence === 'herdr' &&
             cur.host_id === d.host_id &&
             cur.persistence === 'herdr' &&
@@ -2158,6 +2159,55 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // The shortcut panel, over the key bar.
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), [])
+  // Refresh the effective tmux prefix when the shortcut panel opens or when
+  // the terminal regains focus (throttled to at most once every 30s).
+  const isLiveTmux = !watch && info?.persistence === 'tmux' && status === 'open'
+  const prefixRefresherRef = useRef<TmuxPrefixRefresher | null>(null)
+  useEffect(() => {
+    if (!isLiveTmux) {
+      prefixRefresherRef.current?.dispose()
+      prefixRefresherRef.current = null
+      return
+    }
+    const r = createTmuxPrefixRefresher({
+      fetchPrefix: () => api<TmuxPrefixResponse>('GET', `/api/sessions/${encodeURIComponent(id)}/tmux-prefix`),
+      onPrefix: (next) => {
+        setInfo((cur) => (cur && cur.tmux_prefix !== next ? { ...cur, tmux_prefix: next } : cur))
+      },
+    })
+    prefixRefresherRef.current = r
+    return () => {
+      r.dispose()
+      if (prefixRefresherRef.current === r) prefixRefresherRef.current = null
+    }
+  }, [id, isLiveTmux])
+  useEffect(() => {
+    if (shortcutsOpen && active && isLiveTmux) {
+      void prefixRefresherRef.current?.trigger('panel')
+    }
+  }, [shortcutsOpen, active, isLiveTmux])
+  useEffect(() => {
+    if (!active || !isLiveTmux) return
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void prefixRefresherRef.current?.trigger('focus')
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+  }, [active, isLiveTmux])
+  const prevActiveForPrefix = useRef(active)
+  useEffect(() => {
+    const was = prevActiveForPrefix.current
+    prevActiveForPrefix.current = active
+    if (!was && active && isLiveTmux) {
+      void prefixRefresherRef.current?.trigger('focus')
+    }
+  }, [active, isLiveTmux])
   // Closing a pane is asked first, for the pane focused when it was picked.
   const [closingPane, setClosingPane] = useState<string | null>(null)
   const herdrFailed = (e: unknown) => (e instanceof ApiError && e.code === 'herdr_busy' ? t('herdr.busy') : t('sc.herdrFailed'))
@@ -2726,6 +2776,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         const extra = usefulSessionTitle(x.title, { which: w, hostName: x.host_name, hostShort })
         return {
           label: `${x.host_name} · ${w}${extra ? ' · ' + extra : ''}`,
+          labelClassName: 'mux-name',
           icon: x.id === id ? <Check size={16} /> : <span className="menu-icon-space" />,
           hint: agentsLine(x),
           onSelect: () => x.id !== id && navigate('/t/' + x.id),
@@ -3265,7 +3316,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               }}
             >
               <span className="term-host">
-                <span className="term-host-name">{info ? `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}` : ''}</span>
+                <span className="term-host-name mux-name">{info ? `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}` : ''}</span>
                 <ChevronDown size={12} strokeWidth={2.25} aria-hidden="true" />
               </span>
               <span className={'term-status ' + statusClass} aria-live="polite">
@@ -3782,7 +3833,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {wbOn && (
         <StatusBar>
           <StatusItem mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'} title={statusText}>
-            {info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}
+            <span className="mux-name">{info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}</span>
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && !paused && <span>{statusText}</span>}

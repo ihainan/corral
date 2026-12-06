@@ -18,7 +18,7 @@ export function estimateSize() {
 type Pending =
   | { kind: 'password'; host: Host; accept?: string; keepCorrald?: boolean; choice?: OpenChoice }
   | { kind: 'hostkey'; host: Host; expected: string; got: string; corraldEnabled?: boolean; password?: string; choice?: OpenChoice }
-  | { kind: 'choose'; host: Host; found: HostChoices; hintSeq: number; error?: string }
+  | { kind: 'choose'; host: Host; found: HostChoices; hintSeq: number; error?: string; bannerError?: string }
   | null
 
 // useConnect opens a session to a host and resolves the interactive cases
@@ -121,9 +121,28 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           const nextPending = typeof e.extra.pending === 'string' && e.extra.pending ? e.extra.pending : undefined
           setPending((cur) =>
             cur?.kind === 'choose'
-              ? { ...cur, found: nextPending ? { ...cur.found, pending: nextPending } : cur.found, error: e.human }
+              ? { ...cur, found: nextPending ? { ...cur.found, pending: nextPending } : cur.found, error: e.human, bannerError: undefined }
               : null,
           )
+          return 'done'
+        }
+        if (e.code === 'session_list_changed') {
+          if (e.extra.choose && typeof e.extra.choose === 'object') {
+            const refreshed: HostChoices = {
+              choose: e.extra.choose as HostChoices['choose'],
+              running: Array.isArray(e.extra.running) ? (e.extra.running as HostChoices['running']) : [],
+              pending: typeof e.extra.pending === 'string' ? e.extra.pending : '',
+            }
+            setPending({ kind: 'choose', host: h, found: refreshed, hintSeq, bannerError: e.human })
+            return 'done'
+          }
+          toast(e.human, true)
+          if (h.auth === 'ask') {
+            setPending({ kind: 'password', host: h, accept, keepCorrald: keepCorraldOpt })
+          } else {
+            inflight.current = false
+            void open(h, password, accept, undefined, undefined, keepCorraldOpt)
+          }
           return 'done'
         }
         const key = 'connect.reason.' + String(e.extra.reason ?? '')
@@ -209,7 +228,10 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
         syncSeq={p.hintSeq}
         busy={busyHost === p.host.id}
         error={p.error}
-        onClearError={() => setPending((cur) => (cur?.kind === 'choose' && cur.error ? { ...cur, error: undefined } : cur))}
+        bannerError={p.bannerError}
+        onClearError={() =>
+          setPending((cur) => (cur?.kind === 'choose' && (cur.error || cur.bannerError) ? { ...cur, error: undefined, bannerError: undefined } : cur))
+        }
         onHerdrInstalled={(st) => {
           const updatedHost = st.host ?? p.host
           // Update picker choices immediately so herdr appears even before re-probing.

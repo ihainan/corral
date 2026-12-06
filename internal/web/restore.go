@@ -222,7 +222,9 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	t, out.t = cur, cur
 	// (Names as an open takes them: the command quotes them, but a record
 	// is read back, not asked for.)
-	if !tmuxNameRE.MatchString(t.Name) || (t.Kind != store.PersistTmux && t.Kind != store.PersistHerdr) {
+	validRec := (t.Kind == store.PersistTmux && validTmuxSessionName(t.Name)) ||
+		(t.Kind == store.PersistHerdr && herdrNameRE.MatchString(t.Name))
+	if !validRec {
 		drop("skipped:bad_record")
 		return
 	}
@@ -284,7 +286,15 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		return
 	}
 	out.host = h
-	if hostConfig(h) != t.HostConfig {
+	tabSock := ""
+	if t.Kind == store.PersistTmux {
+		tabSock = tmuxSocketFromHostConfig(t.HostConfig)
+		if !isValidTmuxSocket(tabSock) {
+			drop("skipped:bad_record")
+			return
+		}
+	}
+	if hostConfigFor(h, t.Kind, tabSock) != t.HostConfig {
 		drop("skipped:host_changed")
 		return
 	}
@@ -355,7 +365,8 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 
 	// Still there?
 	opts := term.StartOptions{Cols: t.Cols, Rows: t.Rows, Persistence: t.Kind, HostConfig: t.HostConfig, AttachOnly: true, IdleSince: idle}
-	switch there, err := muxRunning(ctx, client, t); {
+	there, tmuxID, err := muxRunning(ctx, client, tabSock, t)
+	switch {
 	case ctx.Err() != nil:
 		keep(gone())
 		return
@@ -372,6 +383,8 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	switch t.Kind {
 	case store.PersistTmux:
 		opts.TmuxSession = t.Name
+		opts.TmuxSessionID = tmuxID
+		opts.TmuxSocket = tabSock
 	case store.PersistHerdr:
 		if !t.HerdrDefault {
 			opts.HerdrSession = t.Name
@@ -405,7 +418,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 			return fmt.Errorf("%w: %v", errRestoreDB, err)
 		case err != nil:
 			return ctx.Err()
-		case hostConfig(nh) != t.HostConfig:
+		case hostConfigFor(nh, t.Kind, tabSock) != t.HostConfig:
 			return errHostChanged
 		}
 		return nil
@@ -415,7 +428,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		rec := tabOf(sess, t.OwnerID, t.HostID, t.HostConfig)
 		rec.Name, rec.HerdrDefault = t.Name, t.HerdrDefault // (as recorded: not told again from the name. review526-5)
 		err := s.store.ReplaceTab(ctx, t.SessionID, rec, s.auth.LoginRule(),
-			func(nh *store.Host) bool { return hostConfig(nh) == t.HostConfig })
+			func(nh *store.Host) bool { return hostConfigFor(nh, t.Kind, tabSock) == t.HostConfig })
 		switch {
 		case err == nil:
 			committed = true
@@ -469,7 +482,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		out.outcome = "cancelled:stopping"
 		return
 	}
-	if err != nil || !ok || herr != nil || hostConfig(nh) != t.HostConfig {
+	if err != nil || !ok || herr != nil || hostConfigFor(nh, t.Kind, tabSock) != t.HostConfig {
 		sess.Close("access revoked")
 		out.outcome = "cancelled:revoked"
 		return
@@ -497,29 +510,35 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 }
 
 // muxRunning: the record's tmux or herdr session is still at the host.
-func muxRunning(ctx context.Context, c *ssh.Client, t *store.OpenTab) (bool, error) {
+// For tmux, also returns the matched session's immutable #{session_id} ($N).
+func muxRunning(ctx context.Context, c *ssh.Client, tmuxSocket string, t *store.OpenTab) (bool, string, error) {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	switch t.Kind {
 	case store.PersistTmux:
-		installed, list, err := tmuxSessions(pctx, c)
+		installed, list, err := tmuxSessions(pctx, c, tmuxSocket)
 		if err != nil || !installed {
-			return false, err
+			return false, "", err
 		}
-		return slices.ContainsFunc(list, func(m tmuxSession) bool { return m.Name == t.Name }), nil
+		for _, m := range list {
+			if m.Name == t.Name {
+				return true, m.ID, nil
+			}
+		}
+		return false, "", nil
 	case store.PersistHerdr:
 		list, err := herdr.Discover(pctx, c)
 		if errors.Is(err, herdr.ErrNotInstalled) {
-			return false, nil
+			return false, "", nil
 		}
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		return slices.ContainsFunc(list, func(m herdr.SessionInfo) bool {
 			return m.Running && (t.HerdrDefault && m.Default || !t.HerdrDefault && !m.Default && m.Name == t.Name)
-		}), nil
+		}), "", nil
 	}
-	return false, nil
+	return false, "", nil
 }
 
 // dbOr: a database error, unless ctx ended (then why).

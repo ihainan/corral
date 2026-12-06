@@ -7,7 +7,7 @@ import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '.
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { sessionWhich } from '../terminal/sessionName'
-import { renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
+import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
@@ -561,7 +561,7 @@ export function TerminalTabs({ current }: { current: string }) {
         list
           ? list.map((s) => {
               if (s.id === d.id) return { ...s, mux_session: d.newMuxSession, display_name: d.newDisplayName || undefined }
-              if (d.persistence === 'tmux' && s.host_id === d.host_id && s.persistence === 'tmux' && s.mux_session === d.oldMuxSession) {
+              if (matchesRenamedTmuxSession(s, d)) {
                 return { ...s, mux_session: d.newMuxSession }
               }
               if (
@@ -756,7 +756,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
         const name = s.host_name ? (
           <>
             <span className="term-tab-host">{s.host_name}</span>
-            <span className="term-tab-which">{which(s)}</span>
+            <span className="term-tab-which mux-name">{which(s)}</span>
           </>
         ) : (
           t('term.connecting')

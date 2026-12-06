@@ -37,20 +37,40 @@ const (
 )
 
 type openChoice struct {
-	Kind string `json:"kind"`
-	Name string `json:"name"`
+	Kind         string  `json:"kind"`
+	Name         string  `json:"name"`
+	SessionID    string  `json:"session_id,omitempty"`
+	TmuxSocket   *string `json:"tmux_socket,omitempty"`
+	ListedSocket *string `json:"listed_socket,omitempty"`
 }
 
 func (c *openChoice) valid() bool {
 	switch c.Kind {
 	case openShell:
-		return c.Name == ""
-	case openTmuxNew, openHerdrNew:
-		return c.Name == "" || tmuxNameRE.MatchString(c.Name)
+		return c.Name == "" && c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil
+	case openTmuxNew:
+		if c.ListedSocket != nil && !isValidTmuxSocket(*c.ListedSocket) {
+			return false
+		}
+		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || validTmuxCreateName(c.Name))
+	case openHerdrNew:
+		return c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	case openTmux:
-		return tmuxNameRE.MatchString(c.Name)
+		if c.TmuxSocket != nil && !isValidTmuxSocket(*c.TmuxSocket) {
+			return false
+		}
+		if c.ListedSocket != nil && !isValidTmuxSocket(*c.ListedSocket) {
+			return false
+		}
+		if c.SessionID != "" && !tmuxSessionIDRE.MatchString(c.SessionID) {
+			return false
+		}
+		if c.Name != "" {
+			return validTmuxSessionName(c.Name)
+		}
+		return c.SessionID != ""
 	case openHerdr:
-		return c.Name == "" || tmuxNameRE.MatchString(c.Name)
+		return c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	}
 	return false
 }
@@ -86,36 +106,118 @@ func herdrDisplayKey(name string) string {
 
 var tmuxSessionIDRE = regexp.MustCompile(`^\$[0-9]+$`)
 
-// tmuxResolveSessionIDCommand resolves oldName (validated against tmuxNameRE)
-// to its immutable tmux #{session_id} along with server #{pid} and #{socket_path}
-// without mutating anything.
+// tmuxCmdHelperSh defines tcmd() dispatching to the default socket, -S for
+// absolute paths, or -L for validated socket names, reading $tsock.
+const tmuxCmdHelperSh = `tcmd() { case "$tsock" in '') tmux -u "$@" ;; /*) tmux -u -S "$tsock" "$@" ;; *) tmux -u -L "$tsock" "$@" ;; esac; }`
+
+// tmuxFindSessionByNameSh resolves $1 (an exact session name, or optional
+// '.'/':' -> '_' fallback in $fb_id) to $cur_id using list-sessions instead
+// of constructing a "=$1:" target. Requires tcmd() in scope.
+const tmuxFindSessionByNameSh = `us=$(printf '\037'); ` +
+	`esc="$1"; case "$esc" in *\\*) r="$1"; esc=""; while :; do case "$r" in *\\*) esc="${esc}${r%%\\*}\\\\"; r="${r#*\\}" ;; *) esc="${esc}${r}"; break ;; esac; done ;; esac; ` +
+	`alt="$1"; case "$alt" in *[.:]*) r="$alt"; alt=""; while :; do case "$r" in *[.:]*) p="${r%%[.:]*}"; alt="${alt}${p}_"; r="${r#"$p"}"; r="${r#?}" ;; *) alt="${alt}${r}"; break ;; esac; done ;; esac; ` +
+	`alt_esc="$alt"; case "$alt_esc" in *\\*) r="$alt"; alt_esc=""; while :; do case "$r" in *\\*) alt_esc="${alt_esc}${r%%\\*}\\\\"; r="${r#*\\}" ;; *) alt_esc="${alt_esc}${r}"; break ;; esac; done ;; esac; ` +
+	`cur_id=""; fb_id=""; ` +
+	`while IFS= read -r line; do ` +
+	`case "$line" in ` +
+	`*"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; ` +
+	`if [ "$nm" = "$1" ]; then cur_id="$id"; break; fi; ` +
+	`if [ -z "$fb_id" ] && [ "$nm" = "$alt" ]; then fb_id="$id"; fi ;; ` +
+	`*'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; ` +
+	`if [ "$nm" = "$esc" ]; then cur_id="$id"; break; fi; ` +
+	`if [ -z "$fb_id" ] && [ "$nm" = "$alt_esc" ]; then fb_id="$id"; fi ;; ` +
+	`esac; ` +
+	`done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+`
+
+func sanitizeTmuxSocketArg(sock string) string {
+	if !isValidTmuxSocket(sock) {
+		return ""
+	}
+	return sock
+}
+
+// tmuxResolveSessionIDCommand resolves name to its immutable tmux #{session_id}
+// along with server #{pid}, #{socket_path}, and actual #{session_name} on the
+// default tmux socket without mutating anything.
+func tmuxResolveSessionIDCommand(name string) string {
+	return tmuxResolveSessionIDCommandWithSocket(name, "")
+}
+
+// tmuxResolveSessionIDCommandWithSocket is tmuxResolveSessionIDCommand targeting
+// an optional tmux socket (-L name or -S /abs/path).
 // Exit code 13 ("no_tmux") indicates tmux is not installed; exit code 11
 // ("missing") indicates the session was not found.
-func tmuxResolveSessionIDCommand(name string) string {
+func tmuxResolveSessionIDCommandWithSocket(name, sock string) string {
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`unset TMUX TMUX_PANE; ` +
+		`tsock="$2"; ` +
+		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
-		`cur_id=$(tmux -u display-message -p -t "=$1:" '#{session_id}' 2>/dev/null); ` +
+		tmuxFindSessionByNameSh +
+		`[ -n "$cur_id" ] || cur_id="$fb_id"; ` +
 		`case "$cur_id" in '$'[0-9]*) case "${cur_id#\$}" in ''|*[!0-9]*) cur_id="" ;; esac;; *) cur_id="" ;; esac; ` +
 		`[ -n "$cur_id" ] || { echo missing; exit 11; }; ` +
-		`srv=$(tmux -u display-message -p -t "$cur_id:" '#{pid} #{socket_path}' 2>/dev/null || true); ` +
-		`if [ -n "$srv" ]; then printf '%s %s\n' "$cur_id" "$srv"; else printf '%s\n' "$cur_id"; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`srv=$(tcmd display-message -p -t "$cur_id" '#{pid} #{socket_path}' 2>/dev/null || true); ` +
+		`actual=$(tcmd display-message -p -t "$cur_id" '#{session_name}' 2>/dev/null || true); ` +
+		`if [ -n "$srv" ]; then printf '%s %s\n' "$cur_id" "$srv"; else printf '%s\n' "$cur_id"; fi; ` +
+		`[ -n "$actual" ] && printf '%s\n' "$actual"; exit 0`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(sock)
+}
+
+// tmuxResolveSessionByIDCommandWithSocket verifies an already-known immutable
+// #{session_id} ($N) on sock and returns its server identity and current name.
+func tmuxResolveSessionByIDCommandWithSocket(sessionID, sock string) string {
+	if !tmuxSessionIDRE.MatchString(sessionID) {
+		sessionID = ""
+	}
+	sock = sanitizeTmuxSocketArg(sock)
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$2"; ` +
+		tmuxCmdHelperSh + `; ` +
+		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
+		`[ -n "$1" ] || { echo missing; exit 11; }; ` +
+		`cur_id=$(tcmd display-message -p -t "$1" '#{session_id}' 2>/dev/null); ` +
+		`[ "$cur_id" = "$1" ] || { echo missing; exit 11; }; ` +
+		`srv=$(tcmd display-message -p -t "$cur_id" '#{pid} #{socket_path}' 2>/dev/null || true); ` +
+		`actual=$(tcmd display-message -p -t "$cur_id" '#{session_name}' 2>/dev/null || true); ` +
+		`if [ -n "$srv" ]; then printf '%s %s\n' "$cur_id" "$srv"; else printf '%s\n' "$cur_id"; fi; ` +
+		`[ -n "$actual" ] && printf '%s\n' "$actual"; exit 0`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(sock)
 }
 
 // parseTmuxSessionIdentity parses the output of tmuxResolveSessionIDCommand:
 // either "<session_id> <server_pid> <socket_path>" or legacy "<session_id>".
 func parseTmuxSessionIdentity(raw string) (sessionID, serverPID, socketPath string) {
-	line := strings.TrimSpace(raw)
-	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
-		line = strings.TrimSpace(line[:idx])
+	sessionID, serverPID, socketPath, _ = parseTmuxSessionIdentityWithName(raw)
+	return sessionID, serverPID, socketPath
+}
+
+// parseTmuxSessionIdentityWithName parses the identity line plus optional
+// second line containing the session's current #{session_name}.
+func parseTmuxSessionIdentityWithName(raw string) (sessionID, serverPID, socketPath, actualName string) {
+	trimmed := strings.TrimRight(raw, "\r\n")
+	line := trimmed
+	rest := ""
+	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+		line = trimmed[:idx]
+		rest = trimmed[idx+1:]
+		if idx2 := strings.IndexByte(rest, '\n'); idx2 >= 0 {
+			rest = rest[:idx2]
+		}
+		rest = strings.TrimSuffix(rest, "\r")
 	}
+	line = strings.TrimSpace(line)
 	if line == "" {
-		return "", "", ""
+		return "", "", "", ""
 	}
 	parts := strings.SplitN(line, " ", 3)
 	if !tmuxSessionIDRE.MatchString(parts[0]) {
-		return "", "", ""
+		return "", "", "", ""
 	}
 	sessionID = parts[0]
 	if len(parts) >= 2 && isDigits(parts[1]) {
@@ -124,26 +226,63 @@ func parseTmuxSessionIdentity(raw string) (sessionID, serverPID, socketPath stri
 		}
 	}
 	if len(parts) == 3 {
-		sock := unescapeTmuxField(parts[2])
-		if isValidTmuxSocketPath(sock) {
-			socketPath = sock
+		if isValidReportedTmuxSocketPath(parts[2]) {
+			socketPath = parts[2]
 		}
 	}
-	return sessionID, serverPID, socketPath
+	if rest != "" {
+		nm := unescapeTmuxField(rest)
+		if validTmuxSessionName(nm) {
+			actualName = nm
+		}
+	}
+	return sessionID, serverPID, socketPath, actualName
 }
 
-// tmuxPrefixCommand reads the effective tmux prefix key for the named session
-// (checking the session option first, then falling back to the global prefix).
-// Output is a single line containing the raw tmux key name (e.g. "C-b", "C-a",
-// "M-a"), or empty if unavailable. Exit code 13 indicates tmux is not found.
+// tmuxPrefixCommand reads the effective tmux prefix key for session name on
+// the default socket (always resolving name via list-sessions, never treating
+// a name like "$0" as a session ID).
 func tmuxPrefixCommand(name string) string {
+	return tmuxPrefixCommandWithSession(name, "", "")
+}
+
+// tmuxPrefixCommandWithTarget reads the effective tmux prefix key for target
+// (immutable #{session_id} "$N" if it matches tmuxSessionIDRE, otherwise
+// session name) on sock. Prefer tmuxPrefixCommandWithSession when the caller
+// knows whether it holds a bound session ID or only a session name.
+func tmuxPrefixCommandWithTarget(target, sock string) string {
+	if tmuxSessionIDRE.MatchString(target) {
+		return tmuxPrefixCommandWithSession("", target, sock)
+	}
+	return tmuxPrefixCommandWithSession(target, "", sock)
+}
+
+// tmuxPrefixCommandWithSession reads the effective tmux prefix key for a tmux
+// session on sock. When sessionID is a bound immutable #{session_id} ("$N"),
+// it is targeted directly; otherwise name is resolved to its #{session_id} via
+// list-sessions so a literal session name such as "$0" is never mistaken for
+// session ID "$0". Checks the session option first and falls back to the global
+// prefix. Output is a single line containing the raw tmux key name (e.g. "C-b",
+// "C-a", "M-a"), or empty if unavailable. Exit code 13 indicates tmux is not found.
+func tmuxPrefixCommandWithSession(name, sessionID, sock string) string {
+	if !tmuxSessionIDRE.MatchString(sessionID) {
+		sessionID = ""
+	}
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$2"; tid="$3"; ` +
+		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || exit 13; ` +
 		`p=""; ` +
-		`if [ -n "$1" ]; then p=$(tmux -u show-options -v -t "=$1:" prefix 2>/dev/null || true); fi; ` +
-		`if [ -z "$p" ]; then p=$(tmux -u show-options -gv prefix 2>/dev/null || true); fi; ` +
+		`if [ -z "$tid" ] && [ -n "$1" ]; then ` +
+		tmuxFindSessionByNameSh +
+		`tid="$cur_id"; [ -n "$tid" ] || tid="$fb_id"; ` +
+		`fi; ` +
+		`if [ -n "$tid" ]; then p=$(tcmd show-options -v -t "$tid" prefix 2>/dev/null || true); fi; ` +
+		`if [ -z "$p" ]; then p=$(tcmd show-options -gv prefix 2>/dev/null || true); fi; ` +
 		`printf '%s\n' "$p"`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(sessionID)
 }
 
 const defaultTmuxPrefix = "C-b"
@@ -225,33 +364,70 @@ func parseTmuxPrefix(raw string) (string, bool) {
 	return "", false
 }
 
-// tmuxRenameCommand renames an existing tmux session identified by boundID
-// (must match tmuxSessionIDRE) from oldName to newName after verifying
-// oldName still resolves to boundID and newName does not already exist.
-// Never falls back to renaming by name when boundID is empty or missing.
-// Exit codes: 10 ("duplicate"), 11 ("missing"), 12 ("mismatch").
+// tmuxRenameCommand renames an existing tmux session on the default socket.
 func tmuxRenameCommand(oldName, newName, boundID string) string {
+	return tmuxRenameCommandWithSocket(oldName, newName, boundID, "")
+}
+
+// tmuxRenameCommandWithSocket renames an existing tmux session identified by
+// boundID (must match tmuxSessionIDRE) from oldName to newName on sock after
+// verifying boundID still carries oldName and newName does not already exist.
+// Never constructs a name-based -t target and never falls back to renaming by
+// name when boundID is empty or missing.
+// Exit codes: 10 ("duplicate"), 11 ("missing"), 12 ("mismatch").
+func tmuxRenameCommandWithSocket(oldName, newName, boundID, sock string) string {
 	if !tmuxSessionIDRE.MatchString(boundID) {
 		boundID = ""
 	}
+	sock = sanitizeTmuxSocketArg(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$4"; ` +
+		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }; ` +
 		`[ -n "$3" ] || { echo missing; exit 11; }; ` +
-		`cur_id=$(tmux -u display-message -p -t "=$1:" '#{session_id}' 2>/dev/null); ` +
-		`case "$cur_id" in '$'[0-9]*) case "${cur_id#\$}" in ''|*[!0-9]*) cur_id="" ;; esac;; *) cur_id="" ;; esac; ` +
-		`if [ "$cur_id" != "$3" ]; then ` +
-		`if [ -n "$cur_id" ] || tmux -u has-session -t "$3" >/dev/null 2>&1; then echo mismatch; exit 12; fi; ` +
+		`us=$(printf '\037'); ` +
+		`old_esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g'); ` +
+		`new_esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g'); ` +
+		`new_alt=$(printf '%s' "$2" | tr '.:' '__'); ` +
+		`new_alt_esc=$(printf '%s' "$new_alt" | sed 's/\\/\\\\/g'); ` +
+		`found_bound=""; bound_name=""; other_old=0; dup=0; ` +
+		`while IFS= read -r line; do ` +
+		`case "$line" in ` +
+		`*"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; ` +
+		`if [ "$id" = "$3" ]; then found_bound=1; bound_name="$nm"; ` +
+		`else ` +
+		`[ "$nm" = "$1" ] && other_old=1; ` +
+		`if [ "$nm" = "$2" ] || [ "$nm" = "$new_alt" ]; then dup=1; fi; ` +
+		`fi ;; ` +
+		`*'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; ` +
+		`if [ "$id" = "$3" ]; then found_bound=1; bound_name="$nm"; ` +
+		`else ` +
+		`[ "$nm" = "$old_esc" ] && other_old=1; ` +
+		`if [ "$nm" = "$new_esc" ] || [ "$nm" = "$new_alt_esc" ]; then dup=1; fi; ` +
+		`fi ;; ` +
+		`esac; ` +
+		`done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+` +
+		`if [ -z "$found_bound" ]; then ` +
+		`if [ "$other_old" = 1 ]; then echo mismatch; exit 12; fi; ` +
 		`echo missing; exit 11; ` +
 		`fi; ` +
-		`tmux -u has-session -t "=$2" >/dev/null 2>&1 && { echo duplicate; exit 10; }; ` +
-		`out=$(tmux -u rename-session -t "$3:" -- "$2" 2>&1) && { printf '%s\n' "$3"; exit 0; }; ` +
+		`if [ "$bound_name" != "$1" ] && [ "$bound_name" != "$old_esc" ]; then echo mismatch; exit 12; fi; ` +
+		`if [ "$dup" = 1 ]; then echo duplicate; exit 10; fi; ` +
+		`out=$(tcmd rename-session -t "$3" -- "$2" 2>&1) && { ` +
+		`actual=$(tcmd display-message -p -t "$3" '#{session_name}' 2>/dev/null || true); ` +
+		`printf '%s\n' "$3"; [ -n "$actual" ] && printf '%s\n' "$actual"; exit 0; }; ` +
 		`case "$out" in *"duplicate session"*) echo duplicate; exit 10;; *"can't find session"*|*"no server running"*) echo missing; exit 11;; esac; ` +
 		`printf "%s\n" "$out" >&2; exit 1`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(oldName) + " " + sshx.QuoteShell(newName) + " " + sshx.QuoteShell(boundID)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(oldName) + " " + sshx.QuoteShell(newName) + " " + sshx.QuoteShell(boundID) + " " + sshx.QuoteShell(sock)
 }
 
 // What a host has to choose from.
 type tmuxSession struct {
+	ID       string `json:"id,omitempty"`
 	Name     string `json:"name"`
 	Windows  int    `json:"windows"`
 	Attached bool   `json:"attached"` // a client is attached (elsewhere, or a Corral terminal)
@@ -265,10 +441,11 @@ type herdrChoice struct {
 }
 
 type hostChoices struct {
-	Tmux      bool          `json:"tmux"` // installed
-	TmuxList  []tmuxSession `json:"tmux_sessions"`
-	Herdr     bool          `json:"herdr"`
-	HerdrList []herdrChoice `json:"herdr_sessions"`
+	Tmux       bool          `json:"tmux"` // installed
+	TmuxSocket string        `json:"tmux_socket"`
+	TmuxList   []tmuxSession `json:"tmux_sessions"`
+	Herdr      bool          `json:"herdr"`
+	HerdrList  []herdrChoice `json:"herdr_sessions"`
 	// The host could not be asked (it took too long, or failed): a new tmux
 	// session and a plain shell are offered.
 	Unknown bool `json:"unknown,omitempty"`
@@ -279,14 +456,23 @@ type hostChoices struct {
 
 const probeTimeout = 6 * time.Second
 
-// tmuxListCommand lists the tmux sessions of the user ("name|windows|
-// attached"), after a line "tmux" if tmux is installed. No tmux server
-// running is no sessions; any other failure fails the command. Fixed text.
-const tmuxListCommand = `sh -c 'PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-	`command -v tmux >/dev/null 2>&1 || exit 0; echo tmux; ` +
-	`out=$(tmux -u list-sessions -F "#{session_name}|#{session_windows}|#{session_attached}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
-	`case "$out" in *"no server running"*|*"(No such file or directory)"*) exit 0;; esac; ` +
-	`printf "%s\n" "$out" >&2; exit 1'`
+// tmuxListCommandForSocket lists the tmux sessions on sock
+// ("session_id\x1fwindows\x1fattached\x1fsession_name"), after a line "tmux"
+// if tmux is installed. No tmux server running is no sessions; any other
+// failure fails the command. Fixed script; sock is validated and shell-quoted.
+func tmuxListCommandForSocket(sock string) string {
+	sock = sanitizeTmuxSocketArg(sock)
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$1"; ` +
+		tmuxCmdHelperSh + `; ` +
+		`command -v tmux >/dev/null 2>&1 || exit 0; echo tmux; ` +
+		`us=$(printf '\037'); ` +
+		`out=$(tcmd list-sessions -F "#{session_id}${us}#{session_windows}${us}#{session_attached}${us}#{session_name}" 2>&1) && { printf "%s\n" "$out"; exit 0; }; ` +
+		`case "$out" in *"no server running"*|*"(No such file or directory)"*) exit 0;; esac; ` +
+		`printf "%s\n" "$out" >&2; exit 1`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sock)
+}
 
 type tmuxProbeState int
 
@@ -296,52 +482,105 @@ const (
 	tmuxProbeInstalled
 )
 
-func probeTmux(ctx context.Context, c *ssh.Client) (state tmuxProbeState, list []tmuxSession, err error) {
-	out, err := sshx.Output(ctx, c, tmuxListCommand, 256<<10)
+// splitUnescapeTmuxN decodes a tmux list-sessions line delimited by raw 0x1F
+// or tmux 3.5a+ `\037` into at most cols fields, unescaping `\\` and `\ooo`
+// byte-for-byte.
+func splitUnescapeTmuxN(line string, cols int) []string {
+	fields := make([]string, 0, cols)
+	buf := make([]byte, 0, 64)
+	for i := 0; i < len(line); {
+		inLast := len(fields) == cols-1
+		if line[i] == 0x1f && !inLast {
+			fields = append(fields, string(buf))
+			buf = buf[:0]
+			i++
+			continue
+		}
+		if line[i] == '\\' {
+			if i+1 < len(line) && line[i+1] == '\\' {
+				buf = append(buf, '\\')
+				i += 2
+				continue
+			}
+			if i+3 < len(line) && isOctalDigit(line[i+1]) && isOctalDigit(line[i+2]) && isOctalDigit(line[i+3]) {
+				v := int(line[i+1]-'0')*64 + int(line[i+2]-'0')*8 + int(line[i+3]-'0')
+				if v <= 255 {
+					if v == 0x1f && !inLast {
+						fields = append(fields, string(buf))
+						buf = buf[:0]
+					} else {
+						buf = append(buf, byte(v))
+					}
+					i += 4
+					continue
+				}
+			}
+		}
+		buf = append(buf, line[i])
+		i++
+	}
+	fields = append(fields, string(buf))
+	return fields
+}
+
+func parseTmuxListOutput(raw string) (state tmuxProbeState, list []tmuxSession) {
+	if strings.TrimSpace(raw) == "" {
+		return tmuxProbeMissing, nil
+	}
+	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "tmux" {
+		return tmuxProbeUnknown, nil
+	}
+	for _, rawLine := range lines[1:] {
+		l := strings.TrimSuffix(rawLine, "\r")
+		if l == "" {
+			continue
+		}
+		if f := splitUnescapeTmuxN(l, 4); len(f) == 4 && tmuxSessionIDRE.MatchString(f[0]) && validTmuxSessionName(f[3]) {
+			n, _ := strconv.Atoi(f[1])
+			a, _ := strconv.Atoi(f[2])
+			list = append(list, tmuxSession{ID: f[0], Name: f[3], Windows: n, Attached: a > 0})
+			continue
+		}
+		// Legacy 3-column "name|windows|attached" format (used by minimal stand-in mocks).
+		if f := strings.Split(l, "|"); len(f) == 3 && validTmuxSessionName(f[0]) {
+			n, _ := strconv.Atoi(f[1])
+			a, _ := strconv.Atoi(f[2])
+			list = append(list, tmuxSession{Name: f[0], Windows: n, Attached: a > 0})
+		}
+	}
+	return tmuxProbeInstalled, list
+}
+
+func probeTmux(ctx context.Context, c *ssh.Client, sock string) (state tmuxProbeState, list []tmuxSession, err error) {
+	out, err := sshx.Output(ctx, c, tmuxListCommandForSocket(sock), 512<<10)
 	if err != nil {
 		return tmuxProbeUnknown, nil, err
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		return tmuxProbeMissing, nil, nil
-	}
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-	if len(lines) == 0 || lines[0] != "tmux" {
-		return tmuxProbeUnknown, nil, nil
-	}
-	for _, l := range lines[1:] {
-		f := strings.Split(l, "|")
-		if len(f) != 3 || !tmuxNameRE.MatchString(f[0]) {
-			continue // (a name Corral could not attach by: not offered)
-		}
-		n, _ := strconv.Atoi(f[1])
-		a, _ := strconv.Atoi(f[2])
-		list = append(list, tmuxSession{Name: f[0], Windows: n, Attached: a > 0})
-	}
-	return tmuxProbeInstalled, list, nil
+	st, parsed := parseTmuxListOutput(string(out))
+	return st, parsed, nil
 }
 
-func tmuxSessions(ctx context.Context, c *ssh.Client) (installed bool, list []tmuxSession, err error) {
-	state, list, err := probeTmux(ctx, c)
+func tmuxSessions(ctx context.Context, c *ssh.Client, sock string) (installed bool, list []tmuxSession, err error) {
+	state, list, err := probeTmux(ctx, c, sock)
 	return state == tmuxProbeInstalled, list, err
 }
 
-// maxListed bounds the sessions offered (not those known when naming one).
+// maxListed bounds the herdr sessions offered in the picker. tmux sessions are
+// returned in full and paginated client-side with search + "Show more".
 const maxListed = 100
 
 // probeHost asks the host what it has.
-func probeHost(ctx context.Context, c *ssh.Client) hostChoices {
+func probeHost(ctx context.Context, c *ssh.Client, tmuxSocket string) hostChoices {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	out := hostChoices{TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}}
+	out := hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}}
 	var err error
-	if out.Tmux, out.TmuxList, err = tmuxSessions(ctx, c); err != nil {
-		return hostChoices{TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}, Unknown: true}
+	if out.Tmux, out.TmuxList, err = tmuxSessions(ctx, c, tmuxSocket); err != nil {
+		return hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}, Unknown: true}
 	}
 	if out.TmuxList == nil {
 		out.TmuxList = []tmuxSession{}
-	}
-	if len(out.TmuxList) > maxListed {
-		out.TmuxList = out.TmuxList[:maxListed]
 	}
 	list, err := herdr.Discover(ctx, c)
 	switch {
@@ -350,7 +589,7 @@ func probeHost(ctx context.Context, c *ssh.Client) hostChoices {
 		// Running ones first (herdr's own order within each).
 		for _, running := range []bool{true, false} {
 			for _, si := range list {
-				if si.Running == running && tmuxNameRE.MatchString(si.Name) && len(out.HerdrList) < maxListed {
+				if si.Running == running && herdrNameRE.MatchString(si.Name) && len(out.HerdrList) < maxListed {
 					out.HerdrList = append(out.HerdrList, herdrChoice{Name: si.Name, Default: si.Default, Running: si.Running})
 				}
 			}
@@ -563,12 +802,14 @@ func (o *openSlots) release(user int64) {
 
 // runningChoice is a Corral terminal of the host that is running now.
 type runningChoice struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"` // what it runs in: shell, tmux or herdr
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name,omitempty"`
-	Title       string `json:"title"`
-	CreatedAt   int64  `json:"created_at"`
+	ID          string  `json:"id"`
+	Kind        string  `json:"kind"` // what it runs in: shell, tmux or herdr
+	Name        string  `json:"name"`
+	SessionID   string  `json:"session_id,omitempty"`
+	TmuxSocket  *string `json:"tmux_socket,omitempty"`
+	DisplayName string  `json:"display_name,omitempty"`
+	Title       string  `json:"title"`
+	CreatedAt   int64   `json:"created_at"`
 }
 
 // sameMux is true for two names of one tmux or herdr session: for herdr, ""

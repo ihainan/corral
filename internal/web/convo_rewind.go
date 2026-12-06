@@ -342,7 +342,7 @@ func claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID string, pid
 		b.WriteString("unset TMUX TMUX_PANE\n")
 		b.WriteString("tpp=" + q(tmuxPanePID) + " sidwant=" + q(tmuxID.SessionID) + " pidwant=" + q(tmuxID.ServerPID) + " tsock=" + q(tmuxID.SocketPath) + "\n")
 		b.WriteString("tcmd() {\n")
-		b.WriteString(`  if [ -n "$tsock" ]; then tmux -S "$tsock" "$@"; else tmux "$@"; fi` + "\n")
+		b.WriteString(`  case "$tsock" in '') tmux "$@" ;; /*) tmux -S "$tsock" "$@" ;; *) tmux -L "$tsock" "$@" ;; esac` + "\n")
 		b.WriteString("}\n")
 	} else {
 		b.WriteString("sock=" + q(socket) + "\n")
@@ -421,7 +421,7 @@ func claudeRewindPressShWithTmux(mode, pane, socket, tmuxPanePID string, pid, st
 		}
 		b.WriteString("check_id\n")
 		if mode == "tmux" {
-			b.WriteString(`if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$pane" ` + q(tk) + ` 9>&-; else tmux send-keys -t "$pane" ` + q(tk) + ` 9>&-; fi || exit 6` + "\n")
+			b.WriteString(`tcmd send-keys -t "$pane" ` + q(tk) + ` 9>&- || exit 6` + "\n")
 		} else {
 			b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" ` + q(k) + ` >/dev/null 2>&1 9>&- || exit 6` + "\n")
 		}
@@ -839,7 +839,7 @@ func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, 
 		b.WriteString("ts=$(date -u +%s 2>/dev/null || true)\n")
 	}
 	if mode == "tmux" {
-		b.WriteString(`if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$pane" 'Enter' 9>&-; else tmux send-keys -t "$pane" 'Enter' 9>&-; fi || exit 6` + "\n")
+		b.WriteString(`tcmd send-keys -t "$pane" 'Enter' 9>&- || exit 6` + "\n")
 	} else {
 		b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" 'enter' >/dev/null 2>&1 9>&- || exit 6` + "\n")
 	}
@@ -965,7 +965,7 @@ func claudeRewindTmuxPaneShWithIdentity(pane string, id tmuxTargetID) string {
 	b.WriteString("unset TMUX TMUX_PANE\n")
 	b.WriteString("pane=" + q(pane) + " sidwant=" + q(id.SessionID) + " pidwant=" + q(id.ServerPID) + " tsock=" + q(id.SocketPath) + "\n")
 	b.WriteString("tcmd() {\n")
-	b.WriteString(`  if [ -n "$tsock" ]; then tmux -S "$tsock" "$@"; else tmux "$@"; fi` + "\n")
+	b.WriteString(`  case "$tsock" in '') tmux "$@" ;; /*) tmux -S "$tsock" "$@" ;; *) tmux -L "$tsock" "$@" ;; esac` + "\n")
 	b.WriteString("}\n")
 	b.WriteString(`[ -n "$sidwant" ] || exit 38` + "\n")
 	b.WriteString(`tmeta=$(tcmd -u display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_dead} #{pane_tty}' 2>/dev/null 9>&-) || exit 38` + "\n")

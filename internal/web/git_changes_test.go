@@ -335,9 +335,9 @@ func TestGitChangesEndpoint(t *testing.T) {
 	srv := h.sshServer(home)
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
-	os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$5\" = \"=work:\" ] && echo '"+repo+"'\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n[ \"$2\" = list-sessions ] && { printf '$0\\037work\\n'; exit 0; }\n[ \"$5\" = '$0:' ] && echo '"+repo+"'\n"), 0o755)
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "display-message") || strings.Contains(cmd, "GIT_LITERAL_PATHSPECS")
+		return !isTmuxSessionStart(cmd) && (strings.Contains(cmd, "display-message") || strings.Contains(cmd, "GIT_LITERAL_PATHSPECS"))
 	}, "GIT_CONFIG_GLOBAL=/dev/null"))
 	r := admin.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
 		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux", "tmux_session": "work"})

@@ -180,6 +180,9 @@ func (s *Service) handlePaneSend(ctx context.Context, _ *daemon.Conn, raw json.R
 	if p.Mode != "tmux" && p.Mode != "herdr" {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid mode"}
 	}
+	if p.Mode == "tmux" && !ValidTmuxSocket(p.TmuxSocket) {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid tmux socket"}
+	}
 	if p.Pane == "" {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing pane"}
 	}
@@ -198,6 +201,9 @@ func (s *Service) handleLocate(ctx context.Context, _ *daemon.Conn, raw json.Raw
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 		}
+	}
+	if p.Mode == "tmux" && !ValidTmuxSocket(p.TmuxSocket) {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid tmux socket"}
 	}
 	out := s.locator.Locate(ctx, p)
 	return proto.AgentLocateResult{Out: out}, nil

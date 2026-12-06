@@ -467,7 +467,7 @@ func (s *Server) forwardConn(ctx context.Context, f *store.Forward) (*fwdConn, e
 		if f.Kind == store.KindCode {
 			break
 		}
-		if sess.HostConfig == cfg {
+		if baseHostConfig(sess.HostConfig) == cfg {
 			return s.fwd.borrow(sess.Client())
 		}
 	}
