@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/deployment.md)
+
 # Deployment
 
 This document covers deploying Corral with Docker, Docker Compose, or standalone binaries, configuring a reverse proxy, enabling forwarded ports and VS Code, and preparing target hosts.

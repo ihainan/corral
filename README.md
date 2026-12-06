@@ -4,6 +4,20 @@
 
 <h1 align="center">Corral</h1>
 
+<div align="center">
+
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
+
+<p align="center">
+  <a href="https://github.com/ihainan/corral/actions/workflows/ci.yml"><img src="https://github.com/ihainan/corral/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/ihainan/corral/releases"><img src="https://img.shields.io/github/v/release/ihainan/corral?sort=semver" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ihainan/corral" alt="License"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/ihainan/corral" alt="Go version"></a>
+  <a href="https://github.com/ihainan/corral/pkgs/container/corral"><img src="https://img.shields.io/badge/ghcr.io-ihainan%2Fcorral-blue?logo=docker" alt="Container image"></a>
+</p>
+
 <p align="center">
   A self-hosted SSH gateway and coding-agent workbench for running Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi (read-only) on your own servers — monitor, reply to, and continue sessions from desktop, tablet, or phone browsers.
 </p>
@@ -26,9 +40,9 @@ Corral holds persistent SSH connections on a gateway you control and serves both
 
 ### Agent Workbench
 
-- **Live agent list and tree (`herdr`)** — Collects running agents across open `herdr` panes on Linux hosts (supporting Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and read-only Pi) with waiting-first grouping, pinning, filtering, parent–child subagent nesting, and background command tracking. Open `tmux` sessions appear under **Others** without background status polling, and conversation views inspect only the active `tmux` pane; see [Host Requirements and Capabilities](docs/hosts.md).
+- **Live agent list and tree (`herdr` and `tmux`)** — Collects running agents across all panes of open `herdr` and `tmux` sessions on Linux hosts (supporting Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and read-only Pi) with waiting-first grouping, pinning, filtering, parent–child subagent nesting (`herdr`), and background command tracking. For `tmux`, only sessions currently open in Corral are scanned, and open sessions with no detected agents appear under **Others**; see [Host Requirements and Capabilities](docs/hosts.md).
 - **Structured conversations** — Reads each agent's native session log over SSH (or via the optional `corrald` host helper) and renders turns with formatted answers, collapsed tool calls, per-turn file-change summaries and inline diffs, turn navigation, in-thread search, and Markdown export. Supports multiple agent tabs and side-by-side or top–bottom split views.
-- **Direct interaction without stealing terminal focus** — Send prompts, queue messages ("send now"), stop a running turn, or answer permission and question cards directly to a `herdr` pane without changing what another terminal tab displays.
+- **Direct interaction without stealing terminal focus** — Send prompts, queue messages ("Interrupt and send"), stop a running turn, or answer permission and question cards directly to a `herdr` or `tmux` pane without changing what another terminal tab displays.
 - **Composer, voice input, and agent actions** — Complete `@` files, `/` commands, and `$` skills; attach images, PDFs, or text files; dictate with configurable server-side speech-to-text (`CORRAL_SPEECH_*` or user settings); switch models, reasoning effort, and permission modes; ask side questions (`/btw` on Claude Code); fork or rewind conversations; and launch or resume agents (including git worktrees) from the browser.
 - **Session dock and workbench tools** — Inspect git branch, working-tree and base-branch diffs, pull request status, pane processes, environment variables, task lists, context usage, cost, files, and a live pane terminal alongside the conversation. Includes icon-rail navigation, a command palette (`⌘K` / `Ctrl+K`), global waiting/working status bar, optional AI translation or summarization of thinking blocks (`CORRAL_AUX_LLM_*`), and Web Push or webhook alerts with quick-reply actions.
 
@@ -138,6 +152,7 @@ See [Configuration](docs/configuration.md) for the complete reference.
 - [Single Sign-On](docs/single-sign-on.md) — OpenID Connect setup, account linking, group mapping, back-channel logout, and a Keycloak example.
 - [One-Click `herdr` Installation](docs/herdr-install.md) — Bundled `herdr` versions, SHA-256 verification, install paths, and uninstallation.
 - [Development](docs/development.md) — Local test environment, build targets, and verification suites.
+- [Changelog](CHANGELOG.md) — Release notes and version history.
 
 ## Security
 

@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/single-sign-on.md)
+
 # Single sign-on
 
 This document explains how to configure OpenID Connect (OIDC) single sign-on in Corral, how identities, groups, and logout behave, and how to set up Keycloak as a provider.
