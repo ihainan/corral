@@ -194,6 +194,8 @@ export interface SessionInfo {
   meta?: HerdrSummary | TmuxSummary | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
+  tmux_session_id?: string // immutable tmux #{session_id} ($N)
+  tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
@@ -214,6 +216,7 @@ export interface OpenChoice {
   name?: string
   session_id?: string
   tmux_socket?: string
+  listed_socket?: string
 }
 
 // What a host has to open, as the gateway found it.
@@ -234,7 +237,15 @@ export interface HostChoices {
 
 // choiceOf is what a running terminal was opened as.
 export function choiceOf(s: SessionInfo): OpenChoice | undefined {
-  if (s.persistence === 'tmux') return { kind: 'tmux', name: s.mux_session ?? '' }
+  if (s.persistence === 'tmux') {
+    const sessionId = s.tmux_session_id || (s.meta?.t === 'tmux' ? s.meta.session_id : undefined)
+    return {
+      kind: 'tmux',
+      name: s.mux_session ?? '',
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(s.tmux_socket !== undefined ? { tmux_socket: s.tmux_socket } : {}),
+    }
+  }
   if (s.persistence === 'herdr') return { kind: 'herdr', name: s.mux_session ?? '' }
   if (s.persistence === 'none') return { kind: 'shell' }
   return undefined

@@ -1416,3 +1416,706 @@ exit 0
 		t.Fatalf("got %s, want tmux_prefix=C-a (resolved name $0 -> ID $1, NOT ID $0 -> C-x)", r.Body)
 	}
 }
+
+// R3 #1: Stale picker across socket switch must return 409 session_list_changed
+// (with refreshed list) even when both servers have identical "$0 / work" and
+// even when a terminal on the target server is already running (checked before reuse).
+func TestTmuxStalePickerAcrossSocketSwitchReturns409(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidsFile := filepath.Join(home, "all.pids")
+	attachLog := filepath.Join(home, "attach.log")
+	// Both sockA and sockB (and default) have "$0 / work"; sockB also has "$1 / only-b".
+	fakeTmux := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$$" >> %q
+sock="default"
+prev=""
+for x in "$@"; do
+  if [ "$prev" = "-L" ] || [ "$prev" = "-S" ]; then sock="$x"; fi
+  prev="$x"
+done
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      printf '$0\0371\0370\037work\n'
+      if [ "$sock" = "sockB" ]; then
+        printf '$1\0371\0370\037only-b\n'
+      fi
+      exit 0 ;;
+    display-message)
+      case "$*" in
+        *'#{session_id}'*) printf '$0\n'; exit 0 ;;
+        *'#{pid}'*)
+          if [ "$sock" = "sockB" ]; then printf '2002 /tmp/tmux-1000/sockB\n'; else printf '1001 /tmp/tmux-1000/%%s\n' "$sock"; fi
+          exit 0 ;;
+        *'#{session_name}'*) printf 'work\n'; exit 0 ;;
+      esac ;;
+    has-session|set-option) exit 0 ;;
+    attach-session)
+      printf 'ATTACH %%s\n' "$sock" >> %q
+      while sleep 1; do :; done ;;
+  esac
+done
+exit 0
+`, pidsFile, attachLog)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "tmux")
+	}, "PATH="+bin+":/usr/bin:/bin", "SHELL=/bin/false"))
+	t.Cleanup(func() {
+		srv.Close()
+		killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+	})
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name":        "stale-switch-host",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"password":    "alice-pass",
+		"tmux_socket": "sockA",
+	})
+	mustStatus(t, r, 201, "create host sockA")
+	hostID := int64(r.json()["id"].(float64))
+
+	// Step 1: Open picker on sockA -> choose.tmux_socket == "sockA".
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": nil})
+	mustStatus(t, r, 200, "picker sockA")
+	chooseA, _ := r.json()["choose"].(map[string]any)
+	if chooseA["tmux_socket"] != "sockA" {
+		t.Fatalf("chooseA.tmux_socket = %v, want sockA", chooseA["tmux_socket"])
+	}
+	pendingA, _ := r.json()["pending"].(string)
+
+	// Step 2: Switch host to sockB (and open a running terminal on sockB for "$0 / work"
+	// to prove the stale check fires BEFORE any reuse branch).
+	r = admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name":        "stale-switch-host",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"tmux_socket": "sockB",
+	})
+	mustStatus(t, r, 200, "switch host to sockB")
+
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "listed_socket": "sockB"},
+	})
+	mustStatus(t, r, 201, "open fresh sockB session")
+
+	// Step 3: Click stale sockA picker entry for "$0 / work" -> MUST return 409 session_list_changed
+	// with refreshed sockB list (NOT reuse sockB terminal, NOT attach).
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"pending": pendingA,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "listed_socket": "sockA"},
+	})
+	mustStatus(t, r, 409, "stale sockA picker entry rejected")
+	if r.code() != "session_list_changed" {
+		t.Fatalf("error code = %q, want session_list_changed (%s)", r.code(), r.Body)
+	}
+	refreshedExtra, _ := r.json()["extra"].(map[string]any)
+	refreshedChoose, _ := refreshedExtra["choose"].(map[string]any)
+	if refreshedChoose == nil || refreshedChoose["tmux_socket"] != "sockB" {
+		t.Fatalf("refreshed choose = %v, want tmux_socket=sockB (%s)", refreshedChoose, r.Body)
+	}
+	refreshedList, _ := refreshedChoose["tmux_sessions"].([]any)
+	if len(refreshedList) != 2 {
+		t.Fatalf("refreshed tmux_sessions = %v, want 2 sessions from sockB", refreshedList)
+	}
+
+	// Step 4: Same check for default socket "" -> "sockB" stale picker.
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "listed_socket": ""},
+	})
+	mustStatus(t, r, 409, "stale default picker entry rejected")
+	if r.code() != "session_list_changed" {
+		t.Fatalf("default stale error code = %q, want session_list_changed (%s)", r.code(), r.Body)
+	}
+}
+
+// R3 #2 (review #3): A terminal opened on the default socket must explicitly
+// record "" everywhere so switching the host to sockB keeps the old terminal's
+// watcher (even when unbound), conversation reads, and "Open another tab"
+// pointing to the default server instead of falling back to sockB.
+func TestTmuxDefaultSocketTerminalStaysIsolatedAfterSwitchToB(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidsFile := filepath.Join(home, "all.pids")
+	sockLog := filepath.Join(home, "sock.log")
+	failResolveFlag := filepath.Join(home, "fail_resolve")
+	fakeTmux := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$$" >> %q
+sock="default"
+prev=""
+for x in "$@"; do
+  if [ "$prev" = "-L" ] || [ "$prev" = "-S" ]; then sock="$x"; fi
+  prev="$x"
+done
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      printf '$0\0371\0370\037work\n'
+      exit 0 ;;
+    display-message)
+      if [ -f %q ]; then
+        exit 1
+      fi
+      case "$*" in
+        *'#{session_id}'*) printf '$0\n'; exit 0 ;;
+        *'#{pid}'*)
+          if [ "$sock" = "sockB" ]; then
+            printf '2002 /tmp/tmux-1000/sockB\n'
+          else
+            printf '1001 /tmp/tmux-1000/default\n'
+          fi
+          exit 0 ;;
+        *'#{session_name}'*) printf 'work\n'; exit 0 ;;
+      esac ;;
+    has-session|set-option) exit 0 ;;
+    attach-session)
+      printf 'ATTACH %%s\n' "$sock" >> %q
+      while sleep 1; do :; done ;;
+  esac
+done
+exit 0
+`, pidsFile, failResolveFlag, sockLog)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "tmux")
+	}, "PATH="+bin+":/usr/bin:/bin", "SHELL=/bin/false"))
+	t.Cleanup(func() {
+		srv.Close()
+		killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+	})
+
+	// Host starts on default socket ("").
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name":     "default-to-b-host",
+		"address":  "127.0.0.1",
+		"port":     srv.Addr.Port,
+		"username": "alice",
+		"auth":     "password",
+		"password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create default host")
+	hostID := int64(r.json()["id"].(float64))
+
+	// Open terminal T1 on default socket.
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0"},
+	})
+	mustStatus(t, r, 201, "open work on default socket")
+	t1ID := r.json()["id"].(string)
+	// Explicit default socket "" MUST be present in term.Info JSON (not omitted).
+	rawSock, hasSock := r.json()["tmux_socket"]
+	if !hasSock || rawSock != "" {
+		t.Fatalf("term.Info tmux_socket = (%v, present=%v), want (\"\", true)", rawSock, hasSock)
+	}
+
+	// Switch host to sockB.
+	r = admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name":        "default-to-b-host",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"tmux_socket": "sockB",
+	})
+	mustStatus(t, r, 200, "switch host to sockB")
+
+	// Picker on sockB must explicitly report running[0].tmux_socket == "" (not omitted!).
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": nil})
+	mustStatus(t, r, 200, "probe sockB picker")
+	running, _ := r.json()["running"].([]any)
+	if len(running) != 1 {
+		t.Fatalf("running = %v, want 1", running)
+	}
+	r0 := running[0].(map[string]any)
+	r0Sock, r0HasSock := r0["tmux_socket"]
+	if !r0HasSock || r0Sock != "" {
+		t.Fatalf("running[0].tmux_socket = (%v, present=%v), want (\"\", true)", r0Sock, r0HasSock)
+	}
+
+	// "Open another tab" from T1 carries explicit tmux_socket="" and stays on default server
+	// (reusing T1 rather than opening a new terminal on sockB).
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "tmux_socket": ""},
+	})
+	mustStatus(t, r, 200, "open another tab reuses default terminal")
+	if r.json()["id"] != t1ID || r.json()["reused"] != true {
+		t.Fatalf("open another tab returned %s, want reused id=%s", r.Body, t1ID)
+	}
+
+	// Now verify watcher & conversation locate for an UNBOUND default-socket session
+	// even when ws.host.TmuxSocket is "sockB".
+	u, _ := h.store.UserByName(context.Background(), "root")
+	t1, err := h.srv.terms.Get(u.ID, t1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1.ClearTmuxIdentity()
+	hostNow, err := h.store.Host(context.Background(), u.ID, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostNow.TmuxSocket != "sockB" {
+		t.Fatalf("hostNow.TmuxSocket = %q, want sockB", hostNow.TmuxSocket)
+	}
+	w := &tmuxHostWatcher{
+		key: tmuxHostKey{ownerID: u.ID, hostID: hostID, hostConfig: t1.HostConfig},
+		sessions: map[string]*tmuxWatchedSession{
+			t1.ID: {sess: t1, host: hostNow, tracker: newTmuxSessionTracker()},
+		},
+	}
+	_, _, pickedSock := w.pickClientAndSocket()
+	if pickedSock != "" {
+		t.Fatalf("watcher pickClientAndSocket() = %q, want \"\" (default), must NEVER fall back to host sockB", pickedSock)
+	}
+	// Conversation target & locate command must also target default socket "".
+	if got := tmuxTargetOf(t1).SocketPath; got != "" {
+		t.Fatalf("tmuxTargetOf(t1).SocketPath = %q, want \"\" (default)", got)
+	}
+	if cmd := convoLocateTmuxAllWithSocket(tmuxSocketOf(t1)); strings.Contains(cmd, "sockB") {
+		t.Fatalf("convo locate command leaked host sockB: %s", cmd)
+	}
+
+	// Close T1, then re-open with explicit tmux_socket="" (as reconnect / open-another-tab after end).
+	r = admin.do("DELETE", "/api/sessions/"+t1ID, nil)
+	mustStatus(t, r, 200, "close T1")
+	if err := os.WriteFile(sockLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "tmux_socket": ""},
+	})
+	mustStatus(t, r, 201, "reopen default terminal with explicit empty socket")
+	rawLog, _ := os.ReadFile(sockLog)
+	if !strings.Contains(string(rawLog), "ATTACH default") || strings.Contains(string(rawLog), "ATTACH sockB") {
+		t.Fatalf("reopen attached wrong socket: %q", string(rawLog))
+	}
+}
+
+// R3 #3 (review #6): Tabs opened on an old socket (sockA or default) must restore
+// onto their recorded socket after the host's tmux_socket is changed to sockB.
+func TestTmuxOldSocketTabRestoresAfterHostSocketChange(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidsFile := filepath.Join(home, "all.pids")
+	attachLog := filepath.Join(home, "attach.log")
+	fakeTmux := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$$" >> %q
+sock="default"
+prev=""
+for x in "$@"; do
+  if [ "$prev" = "-L" ] || [ "$prev" = "-S" ]; then sock="$x"; fi
+  prev="$x"
+done
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      if [ "$sock" = "sockA" ]; then
+        printf '$0\0371\0370\037work\n'
+      elif [ "$sock" = "sockB" ]; then
+        printf '$0\0371\0370\037work\n'
+      fi
+      exit 0 ;;
+    display-message)
+      case "$*" in
+        *'#{session_id}'*) printf '$0\n'; exit 0 ;;
+        *'#{pid}'*) printf '3003 /tmp/tmux-1000/%%s\n' "$sock"; exit 0 ;;
+        *'#{session_name}'*) printf 'work\n'; exit 0 ;;
+      esac ;;
+    has-session|set-option) exit 0 ;;
+    attach-session)
+      printf 'ATTACH %%s\n' "$sock" >> %q
+      while sleep 1; do :; done ;;
+  esac
+done
+exit 0
+`, pidsFile, attachLog)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "tmux")
+	}, "PATH="+bin+":/usr/bin:/bin", "SHELL=/bin/false"))
+	t.Cleanup(func() {
+		srv.Close()
+		killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+	})
+
+	// Create host on sockA and open a tab.
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name":        "restore-sock-host",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"password":    "alice-pass",
+		"tmux_socket": "sockA",
+	})
+	mustStatus(t, r, 201, "create host sockA")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0"},
+	})
+	mustStatus(t, r, 201, "open work on sockA")
+
+	// Change host socket to sockB.
+	r = admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name":        "restore-sock-host",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"tmux_socket": "sockB",
+	})
+	mustStatus(t, r, 200, "switch host to sockB")
+
+	// Clear attach log, simulate gateway restart, and restore kept tabs.
+	if err := os.WriteFile(attachLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	kept := h.kept()
+	if len(kept) != 1 || kept[0].Kind != store.PersistTmux {
+		t.Fatalf("expected 1 kept tmux tab, got %+v", kept)
+	}
+	h.restoreNow(kept)
+
+	// Restored session must still be attached to sockA (NOT dropped and NOT attached to sockB).
+	r = admin.do("GET", "/api/sessions", nil)
+	mustStatus(t, r, 200, "list sessions after restore")
+	var list []map[string]any
+	if err := json.Unmarshal(r.Body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0]["persistence"] != "tmux" || list[0]["tmux_socket"] != "sockA" || list[0]["mux_session"] != "work" {
+		t.Fatalf("restored sessions = %s, want 1 tmux session on sockA named work", r.Body)
+	}
+	rawLog, _ := os.ReadFile(attachLog)
+	if !strings.Contains(string(rawLog), "ATTACH sockA") || strings.Contains(string(rawLog), "ATTACH sockB") {
+		t.Fatalf("restore attached wrong socket: %q", string(rawLog))
+	}
+}
+
+// R3 #4 (review #2 second half): The 100-byte absolute path limit applies only to
+// user-configured -S paths; tmux's own reported #{socket_path} (e.g. a -L socket
+// expanded under a long TMUX_TMPDIR) must NOT be dropped by watcher or identity parsing.
+func TestTmuxWatcherKeepsLongSocketPathFromDashL(t *testing.T) {
+	longPath := "/tmp/" + strings.Repeat("longdir/", 13) + "tmux-1000/work"
+	if len(longPath) <= maxTmuxSocketPathBytes {
+		t.Fatalf("test path len = %d, want > %d", len(longPath), maxTmuxSocketPathBytes)
+	}
+	// User-configured -S path > 100 bytes is still rejected.
+	if isValidTmuxSocket(longPath) {
+		t.Fatalf("isValidTmuxSocket(%q) = true, want false (>100 bytes)", longPath)
+	}
+	// Runtime #{socket_path} reported by tmux is preserved by identity parser and watcher.
+	sid, pid, sockPath, name := parseTmuxSessionIdentityWithName("$0 4242 " + longPath + "\nwork\n")
+	if sid != "$0" || pid != "4242" || sockPath != longPath || name != "work" {
+		t.Fatalf("parseTmuxSessionIdentityWithName = (%q, %q, %q, %q), want ($0, 4242, %q, work)", sid, pid, sockPath, name, longPath)
+	}
+
+	line := strings.Join([]string{
+		longPath, "4242", "$0", "work", "1", "@0", "0", "main", "1", "0", "0",
+		"%0", "0", "9001", "/dev/pts/3", "claude", "/srv/app", "1", "0", "0", "devbox", "claude",
+	}, "\x1f")
+	panes := parseTmuxListPanes(line + "\n")
+	if len(panes) != 1 || panes[0].SocketPath != longPath || panes[0].PaneID != "%0" {
+		t.Fatalf("parseTmuxListPanes dropped or corrupted long -L socket path: %+v", panes)
+	}
+
+	// Command socket selection falls back to the configured -L name ("work") when
+	// runtime #{socket_path} exceeds 100 bytes instead of clearing to default "".
+	sess := &term.Session{
+		Persistence:    store.PersistTmux,
+		TmuxSession:    "work",
+		TmuxSessionID:  "$0",
+		TmuxServerPID:  "4242",
+		TmuxSocketPath: longPath,
+		TmuxSocket:     "work",
+	}
+	if got := tmuxTargetOf(sess).SocketPath; got != "work" {
+		t.Fatalf("tmuxTargetOf(sess).SocketPath = %q, want -L name \"work\"", got)
+	}
+}
+
+// R3 #5 (review #4 first half): Gateway convoReplyKey / s.replies lock and
+// already_answered tracking must be scoped by tmuxPaneLockSocketTag so "%0" on
+// two different sockets runs in parallel and never shares already_answered.
+func TestGatewayConvoReplyLockAndAlreadyAnsweredScopedBySocket(t *testing.T) {
+	srv := &Server{}
+	sessDefUnbound := &term.Session{OwnerID: 1, HostID: 10, Persistence: store.PersistTmux, TmuxSocket: ""}
+	sessDefBound := &term.Session{OwnerID: 1, HostID: 10, Persistence: store.PersistTmux, TmuxSocket: "", TmuxSocketPath: "/tmp/tmux-1000/default"}
+	sessA := &term.Session{OwnerID: 1, HostID: 10, Persistence: store.PersistTmux, TmuxSocket: "sockA"}
+	sessB := &term.Session{OwnerID: 1, HostID: 10, Persistence: store.PersistTmux, TmuxSocket: "sockB"}
+
+	keyDefUnbound := srv.convoReplyKey(sessDefUnbound, "%0")
+	keyDefBound := srv.convoReplyKey(sessDefBound, "%0")
+	if keyDefUnbound != keyDefBound {
+		t.Fatalf("default socket unbound vs bound keys differ: %q vs %q", keyDefUnbound, keyDefBound)
+	}
+	keyA := srv.convoReplyKey(sessA, "%0")
+	keyB := srv.convoReplyKey(sessB, "%0")
+	if keyA == keyB || keyA == keyDefUnbound || keyB == keyDefUnbound {
+		t.Fatalf("socket keys collided: default=%q A=%q B=%q", keyDefUnbound, keyA, keyB)
+	}
+	wantTagA := tmuxPaneLockSocketTag("tmux", "sockA")
+	wantTagB := tmuxPaneLockSocketTag("tmux", "sockB")
+	if !strings.HasSuffix(keyA, "%0"+wantTagA) || !strings.HasSuffix(keyB, "%0"+wantTagB) {
+		t.Fatalf("keys did not reuse tmuxPaneLockSocketTag: A=%q (want suffix %q), B=%q (want suffix %q)", keyA, "%0"+wantTagA, keyB, "%0"+wantTagB)
+	}
+
+	// Lock %0 on sockA; %0 on sockB must acquire IMMEDIATELY in parallel.
+	lockA, err := srv.replies.lock(context.Background(), keyA)
+	if err != nil {
+		t.Fatalf("lockA: %v", err)
+	}
+	ctxB, cancelB := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelB()
+	lockB, err := srv.replies.lock(ctxB, keyB)
+	if err != nil {
+		srv.replies.unlock(lockA)
+		t.Fatalf("lockB blocked by sockA lock on %%0: %v", err)
+	}
+
+	// Mark digest answered on sockA; sockB must NOT see already_answered for that digest.
+	lockA.digest = "0123456789abcdef"
+	lockA.at = time.Now()
+	srv.replies.unlock(lockA)
+	if lockB.digest == "0123456789abcdef" {
+		srv.replies.unlock(lockB)
+		t.Fatal("already_answered digest leaked from sockA to sockB")
+	}
+	srv.replies.unlock(lockB)
+
+	// Re-acquiring sockA sees the recorded digest, while re-acquiring sockB does not.
+	lockA2, err := srv.replies.lock(context.Background(), keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockA2.digest != "0123456789abcdef" {
+		srv.replies.unlock(lockA2)
+		t.Fatalf("sockA digest lost: %q", lockA2.digest)
+	}
+	srv.replies.unlock(lockA2)
+
+	lockB2, err := srv.replies.lock(context.Background(), keyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockB2.digest != "" {
+		srv.replies.unlock(lockB2)
+		t.Fatalf("sockB unexpectedly saw digest %q", lockB2.digest)
+	}
+	srv.replies.unlock(lockB2)
+}
+
+// R3 #6 (review #7): Saving a host with a changed tmux_socket must clear cached
+// server-specific tmux_sessions capability state while preserving host-level fields.
+func TestHostUpdateTmuxSocketClearsCachedTmuxSessions(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name":        "cap-clear-host",
+		"address":     "127.0.0.1",
+		"port":        22,
+		"username":    "alice",
+		"auth":        "ask",
+		"tmux_socket": "sockA",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	u, err := h.store.UserByName(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SaveHostCapabilities(ctx, u.ID, hostID, &store.HostCapabilities{
+		Tmux:         store.CapInstalled,
+		TmuxVersion:  "3.5a",
+		TmuxSessions: store.TriYes,
+		Herdr:        store.CapMissing,
+		OS:           "linux",
+		ProcStat:     store.ProcReadable,
+		ProcEnviron:  store.ProcReadable,
+		Python3:      store.CapInstalled,
+		InContainer:  store.TriNo,
+		IsWSL:        store.TriNo,
+		CheckedAt:    time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing only the display name keeps cached tmux_sessions intact.
+	r = admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name":        "cap-clear-host-renamed",
+		"address":     "127.0.0.1",
+		"port":        22,
+		"username":    "alice",
+		"auth":        "ask",
+		"tmux_socket": "sockA",
+	})
+	mustStatus(t, r, 200, "rename only")
+	caps1, _ := r.json()["capabilities"].(map[string]any)
+	if caps1["tmux_sessions"] != store.TriYes {
+		t.Fatalf("rename-only unexpectedly cleared tmux_sessions: %v", caps1)
+	}
+
+	// Saving a different tmux_socket clears tmux_sessions and marks diagnostics needs_probe.
+	r = admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name":        "cap-clear-host-renamed",
+		"address":     "127.0.0.1",
+		"port":        22,
+		"username":    "alice",
+		"auth":        "ask",
+		"tmux_socket": "sockB",
+	})
+	mustStatus(t, r, 200, "update tmux_socket to sockB")
+	caps2, _ := r.json()["capabilities"].(map[string]any)
+	if ts, exists := caps2["tmux_sessions"]; exists && ts != "" {
+		t.Fatalf("tmux_sessions not cleared after socket switch: %v", caps2)
+	}
+	if caps2["os"] != "linux" || caps2["tmux"] != store.CapInstalled {
+		t.Fatalf("host-level capabilities unexpectedly dropped: %v", caps2)
+	}
+	diag, _ := r.json()["diagnostics"].(map[string]any)
+	if diag["needs_probe"] != true {
+		t.Fatalf("diagnostics.needs_probe = %v, want true after socket change", diag)
+	}
+}
+
+// R3 #8 (concurrency window): When pre-check passes for "$0 / work" but "$0" is
+// renamed before the PTY's own verification runs, POST /api/sessions must return
+// 409 session_list_changed (NOT 201) and leave no session or open_tab behind.
+func TestTmuxOpenPTYNameMismatchReturns409(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidsFile := filepath.Join(home, "all.pids")
+	stateFile := filepath.Join(home, "name.txt")
+	if err := os.WriteFile(stateFile, []byte("work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// First display-message '#{session_name}' (pre-check) returns "work" and flips
+	// stateFile to "renamed-elsewhere" so the PTY's own name check fails.
+	fakeTmux := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$$" >> %q
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      nm=$(cat %q)
+      printf '$0\0371\0370\037%%s\n' "$nm"
+      exit 0 ;;
+    display-message)
+      case "$*" in
+        *'#{session_id}'*) printf '$0\n'; exit 0 ;;
+        *'#{pid}'*) printf '5005 /tmp/tmux-1000/default\n'; exit 0 ;;
+        *'#{session_name}'*)
+          nm=$(cat %q)
+          printf '%%s\n' "$nm"
+          if [ "$nm" = "work" ]; then
+            printf 'renamed-elsewhere\n' > %q
+          fi
+          exit 0 ;;
+      esac ;;
+    has-session|set-option) exit 0 ;;
+    attach-session)
+      while sleep 1; do :; done ;;
+  esac
+done
+exit 0
+`, pidsFile, stateFile, stateFile, stateFile)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "tmux")
+	}, "PATH="+bin+":/usr/bin:/bin", "SHELL=/bin/false"))
+	t.Cleanup(func() {
+		srv.Close()
+		killAndWaitPIDs(readPIDFiles(pidsFile), 2*time.Second)
+	})
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name":     "pty-race-host",
+		"address":  "127.0.0.1",
+		"port":     srv.Addr.Port,
+		"username": "alice",
+		"auth":     "password",
+		"password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work", "session_id": "$0", "listed_socket": ""},
+	})
+	mustStatus(t, r, 409, "PTY mismatch returns 409 instead of 201")
+	if r.code() != "session_list_changed" {
+		t.Fatalf("error code = %q, want session_list_changed (%s)", r.code(), r.Body)
+	}
+	extra, _ := r.json()["extra"].(map[string]any)
+	choose, _ := extra["choose"].(map[string]any)
+	list, _ := choose["tmux_sessions"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["name"] != "renamed-elsewhere" {
+		t.Fatalf("expected refreshed list with renamed-elsewhere, got %s", r.Body)
+	}
+	// Verify no running session or open_tab was left behind.
+	r = admin.do("GET", "/api/sessions", nil)
+	mustStatus(t, r, 200, "list sessions")
+	var sessions []any
+	if err := json.Unmarshal(r.Body, &sessions); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 running sessions after PTY mismatch, got %d: %s", len(sessions), r.Body)
+	}
+	if tabs := h.kept(); len(tabs) != 0 {
+		t.Fatalf("expected 0 open_tabs after PTY mismatch, got %+v", tabs)
+	}
+}

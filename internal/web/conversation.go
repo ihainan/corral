@@ -230,7 +230,7 @@ func tmuxTargetOf(sess *term.Session) tmuxTargetID {
 		return tmuxTargetID{}
 	}
 	srv, sock := sess.CurrentTmuxServerIdentity()
-	if sock == "" {
+	if sock == "" || !isValidTmuxSocket(sock) {
 		sock = sess.CurrentTmuxSocket()
 	}
 	return sanitizeTmuxTarget(tmuxTargetID{
@@ -2415,7 +2415,7 @@ func (s *Server) refreshCodexClaims(sess *term.Session) {
 		tmuxName := sess.CurrentTmuxSession()
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-		if boundSock == "" {
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
 			boundSock = tmuxSocketOf(sess)
 		}
 		locParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxSessionID: boundID, TmuxServerPID: boundSrv, TmuxSocket: boundSock}
@@ -4149,7 +4149,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		tmuxPaneArg := ""
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-		if boundSock == "" {
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
 			boundSock = tmuxSocketOf(sess)
 		}
 		if sess.CurrentPersistence() == "tmux" && pane != "" {
@@ -7030,7 +7030,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			tmuxName := sess.CurrentTmuxSession()
 			boundID := sess.CurrentTmuxSessionID()
 			boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-			if boundSock == "" {
+			if boundSock == "" || !isValidTmuxSocket(boundSock) {
 				boundSock = tmuxSocketOf(sess)
 			}
 			params := proto.AgentLocateParams{

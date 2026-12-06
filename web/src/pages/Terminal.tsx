@@ -49,7 +49,7 @@ import { agentKey, sessionWhich } from '../terminal/sessionName'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
-import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
+import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { countSummaryAgents, noteSessions, paneName, sessionAgents, waitingAgents } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
@@ -619,7 +619,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (!cur) return cur
         const match =
           cur.id === d.id ||
-          (d.persistence === 'tmux' && cur.host_id === d.host_id && cur.persistence === 'tmux' && cur.mux_session === d.oldMuxSession) ||
+          matchesRenamedTmuxSession(cur, d) ||
           (d.persistence === 'herdr' &&
             cur.host_id === d.host_id &&
             cur.persistence === 'herdr' &&
@@ -2776,6 +2776,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         const extra = usefulSessionTitle(x.title, { which: w, hostName: x.host_name, hostShort })
         return {
           label: `${x.host_name} · ${w}${extra ? ' · ' + extra : ''}`,
+          labelClassName: 'mux-name',
           icon: x.id === id ? <Check size={16} /> : <span className="menu-icon-space" />,
           hint: agentsLine(x),
           onSelect: () => x.id !== id && navigate('/t/' + x.id),
@@ -3315,7 +3316,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               }}
             >
               <span className="term-host">
-                <span className="term-host-name">{info ? `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}` : ''}</span>
+                <span className="term-host-name mux-name">{info ? `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}` : ''}</span>
                 <ChevronDown size={12} strokeWidth={2.25} aria-hidden="true" />
               </span>
               <span className={'term-status ' + statusClass} aria-live="polite">
@@ -3832,7 +3833,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {wbOn && (
         <StatusBar>
           <StatusItem mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'} title={statusText}>
-            {info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}
+            <span className="mux-name">{info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}</span>
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && !paused && <span>{statusText}</span>}

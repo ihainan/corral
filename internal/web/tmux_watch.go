@@ -108,10 +108,29 @@ func sanitizeTmuxText(s string, maxRunes int) string {
 	return truncate(cleaned, maxRunes)
 }
 
-const maxTmuxSocketPathBytes = 100
+const (
+	maxTmuxSocketPathBytes         = 100
+	maxReportedTmuxSocketPathBytes = 1024
+)
 
 func isValidTmuxSocketPath(s string) bool {
 	if s == "" || len(s) > maxTmuxSocketPathBytes || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidReportedTmuxSocketPath validates a runtime #{socket_path} reported by
+// tmux itself. Unlike user-configured -S paths (capped at 100 bytes for
+// sockaddr_un.sun_path), tmux's own reported path (e.g. a -L socket under a
+// long TMUX_TMPDIR) is not dropped or truncated at 100 bytes.
+func isValidReportedTmuxSocketPath(s string) bool {
+	if s == "" || len(s) > maxReportedTmuxSocketPathBytes || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
@@ -336,7 +355,7 @@ func parseTmuxListPanes(raw string) []tmuxPaneRecord {
 		}
 
 		// Strict validation of every structural field; any failure drops the whole line.
-		if !isValidTmuxSocketPath(sock) {
+		if !isValidReportedTmuxSocketPath(sock) {
 			continue
 		}
 		if !isDigits(serverPID) || !tmuxSessionIDRE.MatchString(sessionID) || !isDigits(attachedStr) {
@@ -2532,7 +2551,7 @@ func (w *tmuxHostWatcher) pickClientAndSocket() (*ssh.Client, *term.Session, str
 	sort.Strings(ids)
 	var pickedClient *ssh.Client
 	var pickedSess *term.Session
-	var sock string
+	var runtimeSock string
 	for _, id := range ids {
 		ws := w.sessions[id]
 		if ws.sess == nil || !sessRunning(ws.sess) {
@@ -2545,16 +2564,18 @@ func (w *tmuxHostWatcher) pickClientAndSocket() (*ssh.Client, *term.Session, str
 			pickedClient = ws.sess.Client()
 			pickedSess = ws.sess
 		}
-		if sock == "" {
+		if runtimeSock == "" {
 			_, s := ws.sess.CurrentTmuxServerIdentity()
-			if s != "" {
-				sock = s
-			} else if cfgSock := ws.sess.CurrentTmuxSocket(); cfgSock != "" {
-				sock = cfgSock
-			} else if ws.host != nil && ws.host.TmuxSocket != "" {
-				sock = ws.host.TmuxSocket
+			if s != "" && isValidTmuxSocket(s) {
+				runtimeSock = s
 			}
 		}
+	}
+	// Always use the watched sessions' own recorded socket ("" = default);
+	// never fall back to ws.host.TmuxSocket, which may have been edited later.
+	sock := runtimeSock
+	if sock == "" && pickedSess != nil {
+		sock = pickedSess.CurrentTmuxSocket()
 	}
 	return pickedClient, pickedSess, sock
 }
@@ -2616,8 +2637,8 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	// Share the valid full-host scan with conversation locate callers on this host.
 	if w.mgr != nil && w.mgr.s != nil && sampleSess != nil {
 		w.mgr.s.convoScans.seed(sampleSess, cmd, out, now, began)
-		if sock != "" {
-			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllCommand(), out, now, began)
+		if cfgSock := sampleSess.CurrentTmuxSocket(); cfgSock != sock {
+			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocket(cfgSock), out, now, began)
 		}
 	}
 

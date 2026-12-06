@@ -177,11 +177,45 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", tmuxSocketError(*b.Open.TmuxSocket), map[string]string{"field": "tmux_socket"})
 			return
 		}
+		if (b.Open.Kind == openTmux || b.Open.Kind == openTmuxNew) && b.Open.ListedSocket != nil && !isValidTmuxSocket(*b.Open.ListedSocket) {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", tmuxSocketError(*b.Open.ListedSocket), map[string]string{"field": "tmux_socket"})
+			return
+		}
 		if !b.Open.valid() {
 			writeError(w, http.StatusBadRequest, "bad_request", "unknown choice of what to open")
 			return
 		}
 		choice = b.Open
+	}
+	// Stale picker check: before reusing any running terminal or opening anything,
+	// verify that a picker choice's listed socket still matches the host's current
+	// tmux_socket. Prevents a stale picker from opening (or reusing) a same-ID /
+	// same-name session on a different tmux server after the host socket changed.
+	if choice != nil && (choice.Kind == openTmux || choice.Kind == openTmuxNew) && choice.ListedSocket != nil && *choice.ListedSocket != h.TmuxSocket {
+		extra := map[string]any{}
+		if s.opening.acquire(u.ID) {
+			defer s.opening.release(u.ID)
+			client := s.picks.take(b.Pending, u.ID, h.ID, pickerCfg, loginHash(r))
+			if client == nil && (h.Auth != store.AuthAsk || b.Password != "") {
+				var ok bool
+				if client, sshCfg, ok = s.dialForOpen(ctx, w, r, h, b, sshCfg); !ok {
+					return
+				}
+				pickerCfg = withTmuxConfig(sshCfg, store.PersistTmux, h.TmuxSocket)
+			}
+			if client != nil {
+				refreshed, authOK := s.probeRefreshedPicker(ctx, r, u.ID, h, sshCfg, pickerCfg, client)
+				if !authOK {
+					writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+					return
+				}
+				if refreshed != nil {
+					extra = refreshed
+				}
+			}
+		}
+		writeErrorExtra(w, http.StatusConflict, "session_list_changed", "the tmux session list has changed; please pick again", extra)
+		return
 	}
 	targetSock := h.TmuxSocket
 	explicitSock := false
@@ -263,7 +297,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			rc := runningChoice{ID: in.ID, Kind: sessionKind(in.Persistence), Name: in.MuxSession, DisplayName: in.DisplayName, Title: in.Title, CreatedAt: in.CreatedAt}
 			if in.Persistence == store.PersistTmux {
 				rc.SessionID = rs.CurrentTmuxSessionID()
-				rc.TmuxSocket = rs.CurrentTmuxSocket()
+				sock := rs.CurrentTmuxSocket()
+				rc.TmuxSocket = &sock
 			}
 			running = append(running, rc)
 		}
@@ -489,6 +524,26 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		if errors.Is(err, store.ErrHostChanged) {
 			writeError(w, http.StatusConflict, "host_changed", "the host was changed meanwhile; open it again")
+			return
+		}
+		if errors.Is(err, term.ErrTmuxSessionMismatch) {
+			extra := map[string]any{}
+			if !explicitSock && (h.Auth != store.AuthAsk || b.Password != "") {
+				if rc, rSSH, ok := s.dialForOpen(ctx, w, r, h, b, sshCfg); ok {
+					rPickerCfg := withTmuxConfig(rSSH, store.PersistTmux, h.TmuxSocket)
+					refreshed, authOK := s.probeRefreshedPicker(ctx, r, u.ID, h, rSSH, rPickerCfg, rc)
+					if !authOK {
+						writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+						return
+					}
+					if refreshed != nil {
+						extra = refreshed
+					}
+				} else {
+					return
+				}
+			}
+			writeErrorExtra(w, http.StatusConflict, "session_list_changed", "the tmux session list has changed; please pick again", extra)
 			return
 		}
 		writeError(w, http.StatusBadGateway, "start_failed", "connected, but could not start a shell")
@@ -2549,6 +2604,69 @@ func baseHostConfig(cfg string) string {
 		return cfg[:idx]
 	}
 	return cfg
+}
+
+// tmuxSocketFromHostConfig returns the tmux socket recorded in a session's
+// HostConfig ("" for the default socket or non-tmux sessions).
+func tmuxSocketFromHostConfig(cfg string) string {
+	if _, sock, ok := strings.Cut(cfg, "|tmux:"); ok {
+		return sock
+	}
+	return ""
+}
+
+// probeRefreshedPicker probes h with its current tmux_socket using client and
+// builds a picker payload (choose/running/pending) suitable for a 409
+// session_list_changed response. Always takes ownership of client (either stores
+// it in s.picks or closes it). Returns authOK=false if the login was revoked.
+func (s *Server) probeRefreshedPicker(ctx context.Context, r *http.Request, userID int64, h *store.Host, sshCfg, pickerCfg string, client *ssh.Client) (map[string]any, bool) {
+	probeStartedAt := time.Now()
+	hc := probeHost(ctx, client, h.TmuxSocket)
+	if ctx.Err() != nil {
+		client.Close()
+		return nil, false
+	}
+	if !hc.any() {
+		client.Close()
+		return nil, true
+	}
+	if !hc.Unknown && !hc.Herdr {
+		s.clearStaleSucceededHerdrInstall(userID, h.ID, probeStartedAt)
+	}
+	liveCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
+	corraldRunning := s.corraldRunningHosts(ctx, userID)[h.ID]
+	hc.CorraldRunning = corraldRunning
+	hc.ExperienceLevel = HostExperienceLevel(h.Auth, false, liveCaps, corraldRunning)
+	if aliases, err := s.store.ListSessionDisplayNames(ctx, userID, h.ID, sshCfg, store.PersistHerdr); err == nil && len(aliases) > 0 {
+		for i := range hc.HerdrList {
+			key := herdrDisplayKey(hc.HerdrList[i].Name)
+			if hc.HerdrList[i].Default {
+				key = "default"
+			}
+			if dn := aliases[key]; dn != "" {
+				hc.HerdrList[i].DisplayName = dn
+			}
+		}
+	}
+	running := []runningChoice{}
+	for _, rs := range s.terms.Running(userID, h.ID) {
+		in := rs.Info()
+		rc := runningChoice{ID: in.ID, Kind: sessionKind(in.Persistence), Name: in.MuxSession, DisplayName: in.DisplayName, Title: in.Title, CreatedAt: in.CreatedAt}
+		if in.Persistence == store.PersistTmux {
+			rc.SessionID = rs.CurrentTmuxSessionID()
+			sock := rs.CurrentTmuxSocket()
+			rc.TmuxSocket = &sock
+		}
+		running = append(running, rc)
+	}
+	token := s.picks.put(userID, h.ID, pickerCfg, loginHash(r), client)
+	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
+		if c := s.picks.take(token, userID, h.ID, pickerCfg, loginHash(r)); c != nil {
+			c.Close()
+		}
+		return nil, false
+	}
+	return map[string]any{"choose": hc, "running": running, "pending": token}, true
 }
 
 // underHostGate runs f with the host's turn held, collecting its response;

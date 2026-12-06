@@ -189,11 +189,12 @@ func replyPress(mode string, keys []string) []string {
 
 // convoReplyKey: what answers to a pane take turns by — the pane itself,
 // whichever of the person's connections to it they come by: a tmux pane's
-// id is its server's, of that user on that host; a herdr pane's, its
-// server's (its socket on that host).
+// id is its server's (scoped by socket tag via tmuxPaneLockSocketTag), of that
+// user on that host; a herdr pane's, its server's (its socket on that host).
 func (s *Server) convoReplyKey(sess *term.Session, pane string) string {
 	if sess.CurrentPersistence() == "tmux" {
-		return fmt.Sprintf("tmux\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, pane)
+		sockTag := tmuxPaneLockSocketTag("tmux", tmuxTargetOf(sess).SocketPath)
+		return fmt.Sprintf("tmux\x00%d\x00%d\x00%s%s", sess.OwnerID, sess.HostID, pane, sockTag)
 	}
 	return fmt.Sprintf("herdr\x00%d\x00%d\x00%s\x00%s", sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), pane)
 }

@@ -460,14 +460,21 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	}
 	s := st.s
 	earlyFallback := false
+	tmuxMismatch := false
 	if s.mux != nil {
+		wait := fallbackWait
+		if opt.Persistence == "tmux" && opt.TmuxSessionID != "" && wait < 2*time.Second {
+			wait = 2 * time.Second
+		}
 		select {
 		case <-s.mux.ch:
-		case <-time.After(fallbackWait):
+		case <-time.After(wait):
 		case <-ctx.Done():
 		}
 		s.mu.Lock()
-		if s.Persistence == "none" && s.NoMux {
+		if s.mux.mismatch {
+			tmuxMismatch = true
+		} else if s.Persistence == "none" && s.NoMux {
 			earlyFallback = true
 		} else if !s.mux.done {
 			// Timeout only releases Start so output streams to the user; keep
@@ -479,6 +486,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			}
 		}
 		s.mu.Unlock()
+	}
+	if tmuxMismatch {
+		client.Close()
+		abandon(st)
+		return nil, ErrTmuxSessionMismatch
 	}
 	s.onEnd = func(s *Session) {
 		m.trimEnded(s.OwnerID)
@@ -661,12 +673,16 @@ func tmuxStartCommand(name, sessionID, nonce, sock string) string {
 		`tsock="$3"; tid="$4"; ` +
 		tmuxExecHelperSh +
 		`if command -v tmux >/dev/null 2>&1; then ` +
-		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
 		`if [ -n "$tid" ]; then ` +
-		`if [ -n "$1" ]; then cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || exit 1; [ "$cur_nm" = "$1" ] || exit 1; fi; ` +
-		`tcmd has-session -t "$tid" >/dev/null 2>&1 || exit 1; ` +
+		`if [ -n "$1" ]; then ` +
+		`cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
+		`[ "$cur_nm" = "$1" ] || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
+		`fi; ` +
+		`tcmd has-session -t "$tid" >/dev/null 2>&1 || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
 		`tcmd set-option -t "$tid" -q mouse on; exec_tmux attach-session -t "$tid"; ` +
 		`fi; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
 		tmuxFindByNameSh +
 		`if [ -n "$cur_id" ]; then ` +
 		`tcmd set-option -t "$cur_id" -q mouse on; exec_tmux attach-session -t "$cur_id"; ` +

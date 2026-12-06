@@ -122,10 +122,35 @@ export type SessionRenamedPayload = {
   id: string
   host_id: number
   persistence?: 'none' | 'tmux' | 'herdr'
+  tmuxSocket?: string
+  tmuxSessionId?: string
   oldMuxSession: string
   newMuxSession: string
   oldDisplayName: string
   newDisplayName: string
+}
+
+// Match a live tmux terminal against a rename event by (host, socket, session_id),
+// falling back to oldMuxSession only when session_id is unknown (still scoped by socket).
+export function matchesRenamedTmuxSession(
+  s: {
+    id: string
+    host_id: number
+    persistence?: 'none' | 'tmux' | 'herdr'
+    mux_session?: string
+    tmux_socket?: string
+    tmux_session_id?: string
+    meta?: { t?: string; session_id?: string }
+  },
+  d: Pick<SessionRenamedPayload, 'id' | 'host_id' | 'persistence' | 'tmuxSocket' | 'tmuxSessionId' | 'oldMuxSession'>,
+): boolean {
+  if (s.id === d.id) return true
+  if (d.persistence !== 'tmux' || s.persistence !== 'tmux' || s.host_id !== d.host_id) return false
+  if ((s.tmux_socket ?? '') !== (d.tmuxSocket ?? '')) return false
+  const sId = s.tmux_session_id || (s.meta?.t === 'tmux' ? s.meta.session_id : '') || ''
+  const dId = d.tmuxSessionId || ''
+  if (sId && dId) return sId === dId
+  return s.mux_session === d.oldMuxSession
 }
 
 export function notifySessionRenamed(detail: SessionRenamedPayload) {

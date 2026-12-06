@@ -336,7 +336,7 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 		tmuxName := sess.CurrentTmuxSession()
 		boundID := sess.CurrentTmuxSessionID()
 		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-		if boundSock == "" {
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
 			boundSock = tmuxSocketOf(sess)
 		}
 		params := proto.AgentLocateParams{

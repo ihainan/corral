@@ -2879,7 +2879,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-list-group.is-tree { gap: 2px; margin-bottom: 6px; }
 .convo-list-gic { flex: none; color: var(--term-fg-3); }
-.convo-list-head.is-tree > .convo-list-gname { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; color: inherit; }
+.convo-list-head.is-tree > .convo-list-gname { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: pre; text-overflow: ellipsis; font-weight: 600; color: inherit; }
 .convo-list-head > .convo-list-gcount { flex: none; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400; color: var(--term-fg-3); }
 .convo-list-head > .convo-list-gend { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
 .convo-list-chev { flex: none; color: var(--term-fg-3); }
@@ -3217,7 +3217,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    are quicker to run the eye down. */
 .convo-list-title {
   flex: 0 1 auto; min-width: 0; font-size: var(--fs-ui); font-weight: 500; line-height: var(--lh-ui);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; white-space: pre;
 }
 .convo-list-mux {
   flex: none; display: inline-flex; align-items: center;
@@ -3338,6 +3338,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-row-tip-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-row-tip-row svg { flex: none; width: 18px; opacity: 0.8; }
 .convo-row-tip-val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-row-tip-val.mux-name { white-space: pre; }
 .convo-row-tip-val.is-mono { font-family: var(--font-mono); color: var(--term-fg-2); }
 .convo-row-tip-time { flex: none; font-variant-numeric: tabular-nums; color: var(--term-fg-3); white-space: nowrap; }
 .convo-row-tip-cmds { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--term-line); }

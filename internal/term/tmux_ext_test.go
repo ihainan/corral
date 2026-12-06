@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTmuxSocketSanitization(t *testing.T) {
@@ -165,5 +166,37 @@ exit 0
 		if err == nil {
 			t.Fatalf("%s unexpectedly attached when $5 name mismatched: %q", label, out)
 		}
+	}
+}
+
+func TestMuxProbeDetectsTmuxMismatch(t *testing.T) {
+	now := time.Now()
+	p := newMuxProbe("deadbeef01234567", now)
+	input := "pre\x1b]777;corral-mux-mismatch;deadbeef01234567\x07post"
+	var got []byte
+	var sawFB bool
+	for i := 0; i < len(input); i++ {
+		out, fb := p.filter([]byte{input[i]}, now.Add(time.Millisecond))
+		got = append(got, out...)
+		if fb {
+			sawFB = true
+		}
+	}
+	if string(got) != "prepost" {
+		t.Fatalf("filtered = %q, want prepost", string(got))
+	}
+	if sawFB {
+		t.Fatal("mismatch must not trigger plain-shell fallback")
+	}
+	if !p.mismatch || !p.done {
+		t.Fatalf("mismatch=%v done=%v, want true/true", p.mismatch, p.done)
+	}
+	select {
+	case fb := <-p.ch:
+		if fb {
+			t.Fatal("mismatch channel signal should be false (not fallback)")
+		}
+	default:
+		t.Fatal("mismatch marker was not signaled on p.ch")
 	}
 }

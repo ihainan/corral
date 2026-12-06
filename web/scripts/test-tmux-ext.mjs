@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
 
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
-const transpile = (code) =>
+const transpile = (code, jsx = false) =>
   ts.transpileModule(code, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      ...(jsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
   }).outputText
 const toDataUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+
+globalThis.__TEST_REACT__ = React
 
 const openPickerUrl = toDataUrl(transpile(readSrc('../src/terminal/openPickerLogic.ts')))
 const renamePolicyUrl = toDataUrl(transpile(readSrc('../src/terminal/sessionRenamePolicy.ts')))
@@ -28,6 +36,7 @@ const {
   validateMuxSessionName,
   isDuplicateMuxName,
   tmuxNormalizedPreview,
+  matchesRenamedTmuxSession,
 } = await import(renamePolicyUrl)
 
 const {
@@ -106,6 +115,95 @@ assert.equal(unopened.tmux[1].name, 'my space:name')
 assert.deepEqual(
   openAnotherTabChoice({ id: 's2', kind: 'tmux', name: 'work', session_id: '$7', tmux_socket: 'sockA', title: '', created_at: 2 }),
   { kind: 'tmux', name: 'work', session_id: '$7', tmux_socket: 'sockA' },
+)
+// R3 #2: Default socket "" must also be explicitly preserved for "Open another tab".
+assert.deepEqual(
+  openAnotherTabChoice({ id: 's3', kind: 'tmux', name: 'work', session_id: '$0', tmux_socket: '', title: '', created_at: 3 }),
+  { kind: 'tmux', name: 'work', session_id: '$0', tmux_socket: '' },
+)
+
+// R3 #3: choiceOf preserves socket (including default "") and session_id for reconnect,
+// and rename synchronization matches by (host, socket, session_id) so same-name tabs
+// on another socket are untouched.
+const stubMod = (body) => toDataUrl(body)
+const apiSrc = readSrc('../src/api.ts')
+  .replaceAll("'./i18n'", `'${stubMod('export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");')}'`)
+  .replaceAll("'./storage'", `'${stubMod('export const local = { get: () => null, set: () => {}, remove: () => {} };')}'`)
+  .replaceAll("'./events'", `'${stubMod('export const emitAuthExpired = () => {};')}'`)
+const { choiceOf } = await import(toDataUrl(transpile(apiSrc)))
+
+assert.deepEqual(
+  choiceOf({
+    id: 't1',
+    host_id: 1,
+    host_name: 'box',
+    state: 'running',
+    created_at: 1,
+    viewers: 1,
+    cols: 80,
+    rows: 24,
+    title: '',
+    persistence: 'tmux',
+    mux_session: 'work',
+    tmux_session_id: '$0',
+    tmux_socket: '',
+  }),
+  { kind: 'tmux', name: 'work', session_id: '$0', tmux_socket: '' },
+)
+assert.deepEqual(
+  choiceOf({
+    id: 't2',
+    host_id: 1,
+    host_name: 'box',
+    state: 'running',
+    created_at: 2,
+    viewers: 1,
+    cols: 80,
+    rows: 24,
+    title: '',
+    persistence: 'tmux',
+    mux_session: 'work',
+    tmux_session_id: '$9',
+    tmux_socket: 'sockA',
+  }),
+  { kind: 'tmux', name: 'work', session_id: '$9', tmux_socket: 'sockA' },
+)
+
+const renameEvtA = {
+  id: 'tabA1',
+  host_id: 7,
+  persistence: 'tmux',
+  tmuxSocket: 'sockA',
+  tmuxSessionId: '$0',
+  oldMuxSession: 'work',
+}
+assert.equal(
+  matchesRenamedTmuxSession(
+    { id: 'tabA2', host_id: 7, persistence: 'tmux', mux_session: 'work', tmux_socket: 'sockA', tmux_session_id: '$0' },
+    renameEvtA,
+  ),
+  true,
+)
+assert.equal(
+  matchesRenamedTmuxSession(
+    { id: 'tabB1', host_id: 7, persistence: 'tmux', mux_session: 'work', tmux_socket: 'sockB', tmux_session_id: '$0' },
+    renameEvtA,
+  ),
+  false,
+)
+assert.equal(
+  matchesRenamedTmuxSession(
+    { id: 'tabDef', host_id: 7, persistence: 'tmux', mux_session: 'work', tmux_socket: '', tmux_session_id: '$0' },
+    renameEvtA,
+  ),
+  false,
+)
+assert.equal(
+  matchesRenamedTmuxSession(
+    { id: 'tabAOther', host_id: 7, persistence: 'tmux', mux_session: 'work', tmux_socket: 'sockA', tmux_session_id: '$1' },
+    renameEvtA,
+  ),
+  false,
 )
 
 // 2. Tmux session name (#3, #4, #5) & tmux socket (#9, #10, #19) validation
@@ -217,8 +315,10 @@ const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
 assert.match(openPickerSrc, /pick-search-input/)
 assert.match(openPickerSrc, /pick-more/)
 assert.match(openPickerSrc, /session_id:\s*s\.id/)
+assert.match(openPickerSrc, /listed_socket:\s*c\.tmux_socket\s*\?\?\s*''/)
 assert.match(openPickerSrc, /sessionRename\.willSaveAs/)
 assert.match(openPickerSrc, /pick-banner-err/)
+assert.match(openPickerSrc, /pick-title mux-name/)
 
 const connectSrc = readSrc('../src/connect.tsx')
 assert.match(connectSrc, /session_list_changed/)
@@ -227,8 +327,10 @@ const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
 assert.match(newAgentSrc, /tmux_session_id/)
 assert.match(newAgentSrc, /tmux_socket/)
 
-// #18: Consecutive spaces preserved while maintaining ellipsis truncation.
+// R3 #7 (#18): Unified .mux-name class preserves consecutive spaces with ellipsis truncation
+// across all tmux session name locations, verified on actual rendered MenuEntry output.
 const appCss = readSrc('../src/styles/app.css')
+assert.match(appCss, /\.mux-name\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*pre;/)
 assert.match(appCss, /\.pick-title\s*\{[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*pre;/)
 const termCss = readSrc('../src/styles/terminal.css')
 assert.match(termCss, /\.term-host-name\s*\{[^}]*white-space:\s*pre;/)
@@ -237,5 +339,65 @@ assert.match(termCss, /\.term-tab-which\s*\{[^}]*white-space:\s*pre;/)
 const termSrc = readSrc('../src/pages/Terminal.tsx')
 assert.match(termSrc, /createTmuxPrefixRefresher/)
 assert.match(termSrc, /\/tmux-prefix/)
+assert.match(termSrc, /labelClassName:\s*'mux-name'/)
+assert.match(termSrc, /term-host-name mux-name/)
+assert.match(termSrc, /matchesRenamedTmuxSession/)
+
+const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+assert.match(tabsSrc, /term-tab-which mux-name/)
+assert.match(tabsSrc, /matchesRenamedTmuxSession/)
+
+const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+assert.match(hostsSrc, /hosts-row-title mux-name/)
+
+const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+assert.match(convoSrc, /convo-list-title mux-name/)
+assert.match(convoSrc, /convo-list-gname mux-name/)
+assert.match(convoSrc, /convo-row-tip-val mux-name/)
+
+// Render MenuEntry (used by the mobile terminal switcher menu) and assert the rendered
+// element carries .mux-name and preserves consecutive spaces in the tmux session name.
+const reactStub = stubMod(
+  'const R = globalThis.__TEST_REACT__; export default R; export const { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } = R;',
+)
+const reactDomStub = stubMod('export const createPortal = (c) => c;')
+const lucideStub = stubMod(
+  'const R = globalThis.__TEST_REACT__; const I = () => R.createElement("span"); export const Check = I, ChevronLeft = I, ChevronRight = I, CircleAlert = I, CircleCheck = I, CircleHelp = I, Copy = I, Info = I, TriangleAlert = I, X = I;',
+)
+const uiSrc = readSrc('../src/components/ui.tsx')
+  .replaceAll("'react'", `'${reactStub}'`)
+  .replaceAll("'react-dom'", `'${reactDomStub}'`)
+  .replaceAll("'lucide-react'", `'${lucideStub}'`)
+  .replaceAll("'../api'", `'${stubMod('export const errorText = (e) => String(e);')}'`)
+  .replaceAll("'../i18n'", `'${stubMod('export const t = (k) => k;')}'`)
+  .replaceAll("'../linkPolicy'", `'${stubMod('export const isPlainPrimaryClick = () => true;')}'`)
+  .replaceAll("'../prefs'", `'${stubMod('export const refreshChromeColor = () => {};')}'`)
+  .replaceAll("'./AppLink'", `'${stubMod('const R = globalThis.__TEST_REACT__; export const AppLink = ({ children, ...p }) => R.createElement("a", p, children);')}'`)
+const { MenuEntry } = await import(toDataUrl(`const React = globalThis.__TEST_REACT__\n` + transpile(uiSrc, true)))
+
+const renderedWithHint = renderToStaticMarkup(
+  React.createElement(MenuEntry, {
+    item: {
+      label: 'box · work  a',
+      labelClassName: 'mux-name',
+      hint: '1 working',
+      onSelect: () => {},
+    },
+    close: () => {},
+  }),
+)
+assert.match(renderedWithHint, /<span class="menu-item-label mux-name">box · work  a<\/span>/)
+
+const renderedNoHint = renderToStaticMarkup(
+  React.createElement(MenuEntry, {
+    item: {
+      label: 'box · work   b',
+      labelClassName: 'mux-name',
+      onSelect: () => {},
+    },
+    close: () => {},
+  }),
+)
+assert.match(renderedNoHint, /<span class="menu-item-label mux-name">box · work   b<\/span>/)
 
 console.log('tmux-ext: all tests passed')

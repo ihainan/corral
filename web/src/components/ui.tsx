@@ -550,6 +550,7 @@ export function Alert(props: {
 
 export interface MenuItem {
   label: string
+  labelClassName?: string
   icon?: ReactNode
   onSelect?: () => void
   href?: string
@@ -651,21 +652,22 @@ export function MenuLayer(props: { label: string; heading?: string; anchor: DOMR
   )
 }
 
-function MenuEntry({ item, close, onSub }: { item: MenuItem; close: () => void; onSub?: (label: string, items: MenuItem[]) => void }) {
+export function MenuEntry({ item, close, onSub }: { item: MenuItem; close: () => void; onSub?: (label: string, items: MenuItem[]) => void }) {
   const subItems = item.submenu ? (item.submenu.filter(Boolean) as MenuItem[]) : []
   const hasSub = subItems.length > 0
   const cls = 'menu-item' + (item.danger ? ' danger' : '')
   const trail = item.trail ?? (hasSub ? <ChevronRight size={15} /> : undefined)
+  const labelCls = item.labelClassName ? 'menu-item-label ' + item.labelClassName : 'menu-item-label'
   const body = (
     <>
       {item.icon}
       {item.hint ? (
         <span className="menu-item-text">
-          <span>{item.label}</span>
+          <span className={labelCls}>{item.label}</span>
           <span className="menu-hint">{item.hint}</span>
         </span>
       ) : (
-        <span>{item.label}</span>
+        <span className={labelCls}>{item.label}</span>
       )}
       {item.keys?.length ? (
         <span className="menu-keys" aria-hidden="true">

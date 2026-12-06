@@ -17,9 +17,9 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
-- Stale session picker entries now verify the target `#{session_id}` still matches the displayed session name before attaching, refreshing the picker list on mismatch instead of opening the wrong session.
-- Preserved full untruncated `tmux` session names (129+ characters) in watcher identity and `open_tabs` while truncating only for display; preserved consecutive spaces in picker titles and session name labels.
-- Scoped per-pane send locks, picker running-session deduplication, new-agent launching, SSH fallback location, and host capability cache matching to the active `tmux` socket; prevented `tmux` socket edits from invalidating `herdr` tabs; cleared inherited remote `TMUX`/`TMUX_PANE` in PTY attach/new commands; and resolved unbound session names by listing sessions during prefix refresh instead of mistaking names like `$0` for IDs.
+- Stale session picker entries now carry the listed `tmux` socket and verify it against the host's current socket before reusing or attaching (and map PTY-stage session name mismatches to HTTP `409 session_list_changed` instead of `201`), refreshing the picker list on mismatch instead of opening the wrong session.
+- Preserved full untruncated `tmux` session names (129+ characters) in watcher identity and `open_tabs` while truncating only for display; unified `tmux` session name rendering (including the mobile terminal switcher menu) under a shared `.mux-name` style to preserve consecutive spaces with ellipsis truncation.
+- Recorded each `tmux` terminal's actual socket explicitly (including the default socket) across session info, watcher scanning, restart restoration, browser reconnect, rename sync, **Open another tab**, and new-agent launching so editing a host's `tmux` socket only affects newly opened sessions; allowed runtime `#{socket_path}` values longer than 100 bytes (for `-L` under long `TMUX_TMPDIR`); scoped gateway reply/send locks and `already_answered` state by socket tag; invalidated cached `tmux_sessions` capability state when a host's `tmux` socket changes; prevented `tmux` socket edits from invalidating `herdr` tabs; cleared inherited remote `TMUX`/`TMUX_PANE` in PTY attach/new commands; and resolved unbound session names by listing sessions during prefix refresh instead of mistaking names like `$0` for IDs.
 
 ## [0.3.0] - 2026-12-06
 

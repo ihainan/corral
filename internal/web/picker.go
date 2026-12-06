@@ -37,22 +37,29 @@ const (
 )
 
 type openChoice struct {
-	Kind       string  `json:"kind"`
-	Name       string  `json:"name"`
-	SessionID  string  `json:"session_id,omitempty"`
-	TmuxSocket *string `json:"tmux_socket,omitempty"`
+	Kind         string  `json:"kind"`
+	Name         string  `json:"name"`
+	SessionID    string  `json:"session_id,omitempty"`
+	TmuxSocket   *string `json:"tmux_socket,omitempty"`
+	ListedSocket *string `json:"listed_socket,omitempty"`
 }
 
 func (c *openChoice) valid() bool {
 	switch c.Kind {
 	case openShell:
-		return c.Name == "" && c.SessionID == "" && c.TmuxSocket == nil
+		return c.Name == "" && c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil
 	case openTmuxNew:
+		if c.ListedSocket != nil && !isValidTmuxSocket(*c.ListedSocket) {
+			return false
+		}
 		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || validTmuxCreateName(c.Name))
 	case openHerdrNew:
-		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
+		return c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	case openTmux:
 		if c.TmuxSocket != nil && !isValidTmuxSocket(*c.TmuxSocket) {
+			return false
+		}
+		if c.ListedSocket != nil && !isValidTmuxSocket(*c.ListedSocket) {
 			return false
 		}
 		if c.SessionID != "" && !tmuxSessionIDRE.MatchString(c.SessionID) {
@@ -63,7 +70,7 @@ func (c *openChoice) valid() bool {
 		}
 		return c.SessionID != ""
 	case openHerdr:
-		return c.SessionID == "" && c.TmuxSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
+		return c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil && (c.Name == "" || herdrNameRE.MatchString(c.Name))
 	}
 	return false
 }
@@ -219,7 +226,7 @@ func parseTmuxSessionIdentityWithName(raw string) (sessionID, serverPID, socketP
 		}
 	}
 	if len(parts) == 3 {
-		if isValidTmuxSocketPath(parts[2]) {
+		if isValidReportedTmuxSocketPath(parts[2]) {
 			socketPath = parts[2]
 		}
 	}
@@ -435,7 +442,7 @@ type herdrChoice struct {
 
 type hostChoices struct {
 	Tmux       bool          `json:"tmux"` // installed
-	TmuxSocket string        `json:"tmux_socket,omitempty"`
+	TmuxSocket string        `json:"tmux_socket"`
 	TmuxList   []tmuxSession `json:"tmux_sessions"`
 	Herdr      bool          `json:"herdr"`
 	HerdrList  []herdrChoice `json:"herdr_sessions"`
@@ -795,14 +802,14 @@ func (o *openSlots) release(user int64) {
 
 // runningChoice is a Corral terminal of the host that is running now.
 type runningChoice struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"` // what it runs in: shell, tmux or herdr
-	Name        string `json:"name"`
-	SessionID   string `json:"session_id,omitempty"`
-	TmuxSocket  string `json:"tmux_socket,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
-	Title       string `json:"title"`
-	CreatedAt   int64  `json:"created_at"`
+	ID          string  `json:"id"`
+	Kind        string  `json:"kind"` // what it runs in: shell, tmux or herdr
+	Name        string  `json:"name"`
+	SessionID   string  `json:"session_id,omitempty"`
+	TmuxSocket  *string `json:"tmux_socket,omitempty"`
+	DisplayName string  `json:"display_name,omitempty"`
+	Title       string  `json:"title"`
+	CreatedAt   int64   `json:"created_at"`
 }
 
 // sameMux is true for two names of one tmux or herdr session: for herdr, ""

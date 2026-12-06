@@ -912,7 +912,9 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 }
 .menu-item svg { color: var(--fg-3); flex: none; }
 .menu-item:disabled { color: var(--fg-3); cursor: default; }
-.menu-item-text { display: flex; flex-direction: column; min-width: 0; }
+.menu-item-text { display: flex; flex-direction: column; flex: 0 1 auto; min-width: 0; }
+.menu-item-label { flex: 0 1 auto; min-width: 0; }
+.mux-name { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .menu-hint { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); font-weight: 400; }
 /* A menu item's key, as the page's list of keys draws one (terminal.css .page-keys kbd): at its end; none where there are no keys. */
 .menu-keys { margin-left: auto; padding-left: 12px; display: inline-flex; gap: 4px; }

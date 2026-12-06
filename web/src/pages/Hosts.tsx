@@ -910,8 +910,8 @@ function SessionRow(props: {
           )}
         </span>
         <span className="hosts-row-body">
-          <span className="hosts-row-title">{model.title}</span>
-          <span className="hosts-row-sub" id={'sd-' + s.id}>
+          <span className="hosts-row-title mux-name">{model.title}</span>
+          <span className="hosts-row-sub mux-name" id={'sd-' + s.id}>
             {model.subtitle}
           </span>
         </span>

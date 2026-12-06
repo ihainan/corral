@@ -268,6 +268,8 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	var prevSocket, prevCapsJSON string
+	_ = tx.QueryRowContext(ctx, `SELECT tmux_socket, capabilities_json FROM hosts WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID).Scan(&prevSocket, &prevCapsJSON)
 	cond, args := jumpOK(h.OwnerID, h.ID, h.JumpHostID, h.Auth)
 	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, h.JumpHostID, s.unix(), bump,
 		h.OwnerID, h.ID, h.Version}, args...)
@@ -309,6 +311,23 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 			}
 		}
 		return ErrJumpConflict
+	}
+	if prevSocket != h.TmuxSocket && prevCapsJSON != "" {
+		var caps HostCapabilities
+		if uerr := json.Unmarshal([]byte(prevCapsJSON), &caps); uerr == nil {
+			if caps.TmuxSessions != "" {
+				caps.TmuxSessions = ""
+				if b, merr := json.Marshal(&caps); merr == nil {
+					if _, err := tx.ExecContext(ctx, `UPDATE hosts SET capabilities_json = ? WHERE owner_id = ? AND id = ?`, string(b), h.OwnerID, h.ID); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET capabilities_json = '', capabilities_checked_at = 0 WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID); err != nil {
+				return err
+			}
+		}
 	}
 	if newConn {
 		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET conn_version = conn_version + 1 WHERE owner_id = ? AND jump_host_id = ?`, h.OwnerID, h.ID); err != nil {

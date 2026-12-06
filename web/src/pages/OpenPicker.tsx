@@ -163,7 +163,10 @@ export function OpenPicker(props: {
         }
         setLocalErr('')
         props.onClearError?.()
-        const named: OpenChoice = { kind: choice.kind, name: want }
+        const named: OpenChoice =
+          choice.kind === 'tmux_new' && choice.listed_socket !== undefined
+            ? { kind: choice.kind, name: want, listed_socket: choice.listed_socket }
+            : { kind: choice.kind, name: want }
         setPicked(named)
         props.onPick(named)
         return
@@ -192,7 +195,7 @@ export function OpenPicker(props: {
         >
           <span className="pick-icon">{icon}</span>
           <span className="pick-main">
-            <span className="pick-title">{title}</span>
+            <span className="pick-title mux-name">{title}</span>
             {sub && <span className="pick-sub">{sub}</span>}
           </span>
           {right && <span className="pick-meta">{right}</span>}
@@ -268,7 +271,7 @@ export function OpenPicker(props: {
                       <CornerDownRight size={16} />
                     </span>
                     <span className="pick-main">
-                      <span className="pick-title">{r.title || what}</span>
+                      <span className="pick-title mux-name">{r.title || what}</span>
                       {r.title && <span className="pick-sub">{what}</span>}
                     </span>
                     <span className="pick-meta">{when}</span>
@@ -357,7 +360,7 @@ export function OpenPicker(props: {
             <ul className="pick-list">
               {tmuxPage.visible.map((s, idx) =>
                 item(
-                  { kind: 'tmux', name: s.name, session_id: s.id },
+                  { kind: 'tmux', name: s.name, session_id: s.id, listed_socket: c.tmux_socket ?? '' },
                   <Layers size={16} />,
                   s.name,
                   t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
@@ -410,7 +413,7 @@ export function OpenPicker(props: {
           </div>
         )}
         <ul className="pick-list">
-          {(c.tmux || c.unknown) && item({ kind: 'tmux_new' }, <Plus size={16} />, t('picker.tmuxNew'), undefined, t('picker.tmuxNewHint'))}
+          {(c.tmux || c.unknown) && item({ kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' }, <Plus size={16} />, t('picker.tmuxNew'), undefined, t('picker.tmuxNewHint'))}
           {c.herdr && item({ kind: 'herdr_new' }, <Plus size={16} />, t('picker.herdrNew'), undefined, t('picker.herdrNewHint'))}
           {item({ kind: 'shell' }, <SquareTerminal size={16} />, t('picker.shell'), undefined, t('picker.shellHint'))}
         </ul>
