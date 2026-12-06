@@ -1858,3 +1858,75 @@ func convoReadTrigger(raw string) string {
 		return "other"
 	}
 }
+
+// WakeConvoForPermission immediately pushes a "convo" hint to active browser
+// subscribers for the exact (ownerID, hostID, sessionID, pane) conversation
+// identified by a PermissionRequest's launch token.
+func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, pane string) {
+	h.wakeConvoForPermission(ownerID, hostID, sessionID, pane, false)
+}
+
+// WakeConvoForTmuxPermission wakes active browser subscribers for a tmux web
+// session, matching both whole-session (empty-pane) views and pane-specific
+// views that match pane (when non-empty).
+func (h *eventHub) WakeConvoForTmuxPermission(ownerID, hostID int64, sessionID, pane string) {
+	h.wakeConvoForPermission(ownerID, hostID, sessionID, pane, true)
+}
+
+func (h *eventHub) wakeConvoForPermission(ownerID, hostID int64, sessionID, pane string, allowEmptyPane bool) {
+	if h == nil || ownerID <= 0 || hostID <= 0 || sessionID == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	seen := make(map[coalesceKey]struct{})
+	var keys []coalesceKey
+	for _, b := range h.bindings {
+		if b.ownerID != ownerID || b.hostID != hostID || b.sessionID != sessionID {
+			continue
+		}
+		if pane != "" && b.pane != pane && b.bindPane != pane {
+			if !allowEmptyPane || b.pane != "" || b.bindPane != "" {
+				continue
+			}
+		}
+		k := coalesceKey{
+			kind:      "convo",
+			userID:    b.ownerID,
+			hostID:    b.hostID,
+			sessionID: b.sessionID,
+			pane:      b.bindPane,
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		keys = append(keys, coalesceKey{
+			kind:      "convo",
+			userID:    ownerID,
+			hostID:    hostID,
+			sessionID: sessionID,
+			pane:      pane,
+		})
+		if allowEmptyPane && pane != "" {
+			keys = append(keys, coalesceKey{
+				kind:      "convo",
+				userID:    ownerID,
+				hostID:    hostID,
+				sessionID: sessionID,
+				pane:      "",
+			})
+		}
+	}
+	h.mu.Unlock()
+
+	for _, k := range keys {
+		h.deliverHint(k)
+	}
+}

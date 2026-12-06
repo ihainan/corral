@@ -245,6 +245,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				}
 			}
 			if matched {
+				if rs.CurrentPersistence() == store.PersistTmux {
+					s.bindTmuxPermissionLaunches(rs)
+				}
 				if rs.State() == term.StateReconnecting {
 					s.retryReconnectNow(u.ID, h.ID)
 				} else if s.corrald != nil && rs.Client() != nil {
@@ -580,6 +583,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(ctx, sess)
+		s.bindTmuxPermissionLaunches(sess)
 		s.readTmuxPrefixOnAttach(ctx, sess)
 		s.startTmuxWatch(sess, h)
 	}

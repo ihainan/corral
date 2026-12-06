@@ -58,6 +58,14 @@ func (b *EventBus) CurrentSeq() uint64 {
 // Emit appends a new event to the ring buffer and delivers it to all active
 // subscribers in sequence order.
 func (b *EventBus) Emit(eventName string, data any) (proto.Event, error) {
+	ev, _, err := b.EmitWithDelivered(eventName, data)
+	return ev, err
+}
+
+// EmitWithDelivered appends a new event to the ring buffer, delivers it to all
+// active subscribers, and returns the event together with the set of
+// subscribers that already received it.
+func (b *EventBus) EmitWithDelivered(eventName string, data any) (proto.Event, map[EventSubscriber]struct{}, error) {
 	var raw json.RawMessage
 	switch v := data.(type) {
 	case nil:
@@ -68,7 +76,7 @@ func (b *EventBus) Emit(eventName string, data any) (proto.Event, error) {
 	default:
 		encoded, err := json.Marshal(v)
 		if err != nil {
-			return proto.Event{}, err
+			return proto.Event{}, nil, err
 		}
 		raw = encoded
 	}
@@ -87,13 +95,16 @@ func (b *EventBus) Emit(eventName string, data any) (proto.Event, error) {
 	} else {
 		b.ring = append(b.ring, ev)
 	}
+	delivered := make(map[EventSubscriber]struct{}, len(b.subs))
 	for sub := range b.subs {
 		if !sub.DeliverEvent(ev) {
 			delete(b.subs, sub)
+		} else {
+			delivered[sub] = struct{}{}
 		}
 	}
 	b.mu.Unlock()
-	return ev, nil
+	return ev, delivered, nil
 }
 
 // RotateEpoch switches the bus to a fresh random epoch, clears the replay

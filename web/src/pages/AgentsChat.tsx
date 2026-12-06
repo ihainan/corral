@@ -31,6 +31,8 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
+import { outcomeTextFor, StructuredPermissionCard } from '../terminal/structuredPermCard'
+import { isFallbackOutcome, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
@@ -4485,7 +4487,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       gone.abort()
     }
   }, [lookPlan, bindKey, sid])
-  const waits = waitsFor || (lookPlan && planAsked)
+  const structuredPerm = convo.permissionRequest
+  const suppressScreenCard = shouldSuppressScreenCard(structuredPerm)
+  const permOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
+  const waits = waitsFor || (lookPlan && planAsked) || suppressScreenCard
   liveUiNow.current = { waits, panelOpen }
   endSeqNow.current = endSeq
   agentStatusNow.current = agent?.status
@@ -5987,38 +5992,66 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       reviewing={reviewing}
       pending={panelOpen ? shownSent.map((p) => (p.state === 'waiting' && isCommand(p.text) ? { ...p, opened: true } : p)) : shownSent}
       ask={
-        waits && replyTo ? (
-          // (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.)
-          <InlineReply
-            key={replyTo.key}
-            target={replyTo}
-            resizedAt={0}
-            active={kActive}
-            held={() => false}
-            call={asked}
-            pending={pendingCall}
-            agentVersion={convo.meta?.version}
-            onTyped={onInteract}
+        suppressScreenCard && structuredPerm ? (
+          <StructuredPermissionCard
+            key={structuredPerm.id}
+            sessionId={sid}
+            pane={cur.pane}
+            request={structuredPerm}
             onAct={onInteract}
-            onRefreshStatus={() => {
+            onDone={(resolvedBy) => {
+              if (resolvedBy === 'corral' || resolvedBy === 'terminal') {
+                setAnswered(true)
+                const pane = cur.pane
+                if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              }
               readSessionsNow()
               convo.refresh()
             }}
-            onNotWaiting={() => {
-              setAnswered(true)
-              const pane = cur.pane
-              if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-              readSessionsNow()
-              convo.refresh()
-            }}
-            onAnswered={(yes) => {
-              setAnswered(yes)
-              // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
-              const pane = cur.pane
-              if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-            }}
-            waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
           />
+        ) : waits && replyTo ? (
+          <>
+            {permOutcome && isFallbackOutcome(permOutcome) && (
+              <p className="reply-changed" role="status">
+                {outcomeTextFor(permOutcome)}
+              </p>
+            )}
+            {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
+            <InlineReply
+              key={replyTo.key}
+              target={replyTo}
+              resizedAt={0}
+              active={kActive}
+              held={() => false}
+              call={asked}
+              pending={pendingCall}
+              agentVersion={convo.meta?.version}
+              onTyped={onInteract}
+              onAct={onInteract}
+              onRefreshStatus={() => {
+                readSessionsNow()
+                convo.refresh()
+              }}
+              onNotWaiting={() => {
+                setAnswered(true)
+                const pane = cur.pane
+                if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+                readSessionsNow()
+                convo.refresh()
+              }}
+              onAnswered={(yes) => {
+                setAnswered(yes)
+                // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
+                const pane = cur.pane
+                if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              }}
+              waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
+            />
+          </>
+        ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
+          <p className="convo-ask-sent" role="status">
+            {outcomeTextFor(permOutcome)}
+          </p>
         ) : undefined
       }
       // (The top bar's stop is only shown when the composer itself is hidden

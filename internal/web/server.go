@@ -80,6 +80,7 @@ type Server struct {
 	replies                paneReplies      // answers to agents in herdr panes
 	countdowns             screenCountdowns // remembered countdown prompt digests for host-side replycd gate
 	semScreens             semScreenStore   // remembered semantic prompt + tool_use instance per screen digest
+	permHooks              permHookStore    // pending & recently resolved Claude Code PermissionRequest hooks
 	replyRefusals          replyRefusalStore // bounded in-memory answer-card refusal evidence (admin only)
 	rewinds                rewindStore      // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed              sync.Map         // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
@@ -202,6 +203,7 @@ func New(d Deps) *Server {
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
 		loginExpiryCh: make(chan struct{})}
 	s.tmuxWatch.s = s
+	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
 	initSnap := s.sysSettings.snapshot()
@@ -274,6 +276,7 @@ func New(d Deps) *Server {
 		s.forgetUserCode(userID)
 		s.forgetUserHerdrInstall(userID)
 		s.corraldHints.forgetUser(userID)
+		s.permHooks.forgetUser(userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
@@ -428,6 +431,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/conversation/suggestion", SignedIn, s.apiConversationSuggestion)
 	s.handle("POST /api/sessions/{id}/conversation/screen", SignedIn, s.apiConversationScreen)
 	s.handle("POST /api/sessions/{id}/conversation/reply", SignedIn, s.apiConversationReply)
+	s.handle("POST /api/sessions/{id}/conversation/permission", SignedIn, s.apiConversationPermission)
 	s.handle("POST /api/sessions/{id}/conversation/send", SignedIn, s.apiConversationSend)
 	s.handle("POST /api/sessions/{id}/conversation/rewind", SignedIn, s.apiConversationRewind)
 	s.handle("POST /api/sessions/{id}/conversation/command", SignedIn, s.apiConversationCommand)

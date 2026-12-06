@@ -1,0 +1,404 @@
+import { useEffect, useState } from 'react'
+import { api, ApiError, errorText } from '../api'
+import { t } from '../i18n'
+import { OwnBox } from './askCard'
+import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
+import { normalizeInlineText } from './sendText'
+import {
+  areAllQuestionsAnswered,
+  buildQuestionAnswersPayload,
+  classifyPermissionOutcome,
+  createQuestionDrafts,
+  formatToolApprovalView,
+  getQuestionDraft,
+  isQuestionAnswered,
+  parseStructuredAskQuestions,
+  setQuestionDraft,
+  type QuestionAnswerDraft,
+} from './structuredPermLogic'
+
+interface PermissionDecideResponse {
+  ok: boolean
+  id: string
+  resolved_by?: string
+  behavior?: string
+}
+
+export function outcomeTextFor(outcome: ConvoPermissionOutcome): string {
+  const kind = classifyPermissionOutcome(outcome)
+  switch (kind) {
+    case 'answered_here':
+      return t('permHook.answeredHere')
+    case 'answered_terminal':
+      return t('permHook.answeredTerminal')
+    case 'fallback_timeout':
+      return t('permHook.fallbackTimeout')
+    case 'fallback_disconnected':
+      return t('permHook.fallbackDisconnected')
+    case 'fallback_released':
+    default:
+      return t('permHook.fallbackReleased')
+  }
+}
+
+export function StructuredPermissionCard({
+  sessionId,
+  pane,
+  request,
+  onAct,
+  onDone,
+}: {
+  sessionId: string
+  pane?: string
+  request: ConvoPermissionRequest
+  onAct?: () => void
+  onDone?: (resolvedBy?: string) => void
+}) {
+  const questions = parseStructuredAskQuestions(request)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [resolvedStatus, setResolvedStatus] = useState('')
+  const [tab, setTab] = useState(0)
+  const [preview, setPreview] = useState(-1)
+  const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
+  const [expandedFields, setExpandedFields] = useState<Set<number>>(() => new Set())
+  const [denyNote, setDenyNote] = useState('')
+
+  // Reset local card state whenever a new request id arrives.
+  useEffect(() => {
+    setBusy(false)
+    setError('')
+    setResolvedStatus('')
+    setTab(0)
+    setPreview(-1)
+    setDrafts(createQuestionDrafts())
+    setExpandedFields(new Set())
+    setDenyNote('')
+  }, [request.id])
+
+  const submitDecision = async (body: {
+    behavior: 'allow' | 'deny'
+    message?: string
+    answers?: ReturnType<typeof buildQuestionAnswersPayload>
+  }) => {
+    if (busy) return
+    onAct?.()
+    setBusy(true)
+    setError('')
+    try {
+      const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${sessionId}/conversation/permission`, {
+        request_id: request.id,
+        ...(pane ? { pane } : {}),
+        ...body,
+      })
+      setResolvedStatus(t('permHook.answeredHere'))
+      onDone?.(res.resolved_by ?? 'corral')
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'already_resolved') {
+        const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
+        if (by === 'terminal') {
+          setResolvedStatus(t('permHook.alreadyTerminal'))
+        } else if (by === 'corral') {
+          setResolvedStatus(t('permHook.alreadyHere'))
+        } else if (by === 'timeout') {
+          setError(t('permHook.fallbackTimeout'))
+        } else {
+          setError(t('permHook.fallbackReleased'))
+        }
+        onDone?.(by || 'closed')
+      } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
+        setError(t('permHook.unavailable'))
+        onDone?.('disconnected')
+      } else {
+        setError(errorText(e))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (resolvedStatus) {
+    return (
+      <p className="convo-ask-sent" role="status">
+        {resolvedStatus}
+      </p>
+    )
+  }
+
+  if (questions) {
+    const safeIdx = Math.min(tab, questions.length - 1)
+    const curQ = questions[safeIdx]
+    const curDraft = getQuestionDraft(drafts, safeIdx)
+    const multiQuestion = questions.length > 1
+    const allReady = areAllQuestionsAnswered(questions, drafts)
+
+    const updateDraft = (index: number, next: QuestionAnswerDraft) => {
+      setDrafts((prev) => setQuestionDraft(prev, index, next))
+    }
+
+    const pickSingle = (label: string) => {
+      if (busy) return
+      const nextDrafts = setQuestionDraft(drafts, safeIdx, { selected: [label], text: '' })
+      setDrafts(nextDrafts)
+      if (!multiQuestion) {
+        void submitDecision({
+          behavior: 'allow',
+          answers: buildQuestionAnswersPayload(questions, nextDrafts),
+        })
+        return
+      }
+      const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
+      if (nextUnanswered >= 0) {
+        setTab(nextUnanswered)
+        setPreview(-1)
+      }
+    }
+
+    const toggleMulti = (label: string) => {
+      if (busy) return
+      onAct?.()
+      const has = curDraft.selected.includes(label)
+      const selected = has ? curDraft.selected.filter((x) => x !== label) : [...curDraft.selected, label]
+      updateDraft(safeIdx, { ...curDraft, selected })
+    }
+
+    const submitOwn = (text: string) => {
+      if (busy) return
+      const nextDrafts = setQuestionDraft(
+        drafts,
+        safeIdx,
+        curQ.multiSelect ? { ...curDraft, text } : { selected: [], text },
+      )
+      setDrafts(nextDrafts)
+      if (!multiQuestion && !curQ.multiSelect) {
+        void submitDecision({
+          behavior: 'allow',
+          answers: buildQuestionAnswersPayload(questions, nextDrafts),
+        })
+        return
+      }
+      if (multiQuestion) {
+        const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
+        if (nextUnanswered >= 0) {
+          setTab(nextUnanswered)
+          setPreview(-1)
+        }
+      }
+    }
+
+    return (
+      <div className="convo-ask is-new" role="group" aria-label={t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
+        {error && (
+          <p className="err convo-ask-err-top" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="convo-ask-structured">
+          {multiQuestion && (
+            <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
+              {questions.map((q, i) => {
+                const done = isQuestionAnswered(q, drafts.get(i))
+                return (
+                  <li key={i} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => {
+                        setTab(i)
+                        setPreview(-1)
+                      }}
+                    >
+                      {q.header || t('ask.nth', { n: i + 1 })}
+                      {done && <span className="sr-only">{' · ' + t('ask.answered')}</span>}
+                    </button>
+                  </li>
+                )
+              })}
+            </ol>
+          )}
+          <div className="convo-ask-q">{curQ.question}</div>
+          {curQ.multiSelect && <p className="convo-ask-hint">{t('ask.many')}</p>}
+          <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
+            {curQ.options.map((o, i) => {
+              const n = i + 1
+              const selected = curDraft.selected.includes(o.label)
+              return (
+                <div key={i} className="convo-ask-opt-wrap">
+                  <button
+                    type="button"
+                    className={'convo-ask-opt' + (selected ? ' is-ticked' : '')}
+                    disabled={busy}
+                    aria-pressed={curQ.multiSelect || multiQuestion ? selected : undefined}
+                    onClick={() => (curQ.multiSelect ? toggleMulti(o.label) : pickSingle(o.label))}
+                  >
+                    <span className={'convo-ask-key' + (curQ.multiSelect ? '' : ' is-num')} aria-hidden={curQ.multiSelect ? undefined : true}>
+                      {curQ.multiSelect ? (selected ? '✓' : '') : n}
+                    </span>
+                    <span className="convo-ask-what">
+                      <span className="convo-ask-label">{o.label}</span>
+                      {o.description && <span className="convo-ask-desc">{o.description}</span>}
+                    </span>
+                  </button>
+                  {o.preview && (
+                    <button type="button" className="link-btn convo-ask-preview-btn" aria-expanded={preview === n} onClick={() => setPreview(preview === n ? -1 : n)}>
+                      {t(preview === n ? 'ask.hidePreview' : 'ask.preview')}
+                    </button>
+                  )}
+                  {o.preview && preview === n && <pre className="convo-pre convo-ask-preview">{o.preview}</pre>}
+                </div>
+              )
+            })}
+          </div>
+          <OwnBox
+            label={t('own.answer')}
+            busy={busy}
+            onTyped={onAct}
+            onGo={submitOwn}
+          />
+        </div>
+        <div className="convo-ask-more">
+          {(curQ.multiSelect || multiQuestion) && (
+            <button
+              type="button"
+              className="btn btn-primary convo-ask-go"
+              disabled={busy || !allReady}
+              onClick={() => {
+                if (!busy && allReady) {
+                  void submitDecision({
+                    behavior: 'allow',
+                    answers: buildQuestionAnswersPayload(questions, drafts),
+                  })
+                }
+              }}
+            >
+              {multiQuestion ? t('permHook.submitAnswers') : t('ask.goOn')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm convo-ask-act"
+            disabled={busy}
+            onClick={() => void submitDecision({ behavior: 'deny' })}
+          >
+            {t('permHook.cancel')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // Ordinary tool approval card (allow / deny with optional message).
+  const view = formatToolApprovalView(request, t)
+  const cleanNote = normalizeInlineText(denyNote).trim()
+  const toggleFieldExpanded = (idx: number) => {
+    setExpandedFields((prev) => {
+      const next = new Set(prev)
+      if (next.has(idx)) {
+        next.delete(idx)
+      } else {
+        next.add(idx)
+      }
+      return next
+    })
+  }
+
+  return (
+    <div className="convo-ask is-new" role="group" aria-label={t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
+      {error && (
+        <p className="err convo-ask-err-top" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="convo-ask-q">{t('permHook.toolApproval', { tool: view.heading })}</div>
+      {(view.description || view.fields.length > 0) && (
+        <div className="convo-ask-asked">
+          {view.description && <p className="convo-ask-desc">{view.description}</p>}
+          {view.fields.length > 0 && (
+            <div className="convo-ask-fields">
+              {view.fields.map((field, idx) => {
+                const expanded = expandedFields.has(idx)
+                const shownText = field.collapsible && !expanded ? field.preview : field.value
+                return (
+                  <div key={idx} className="convo-ask-field">
+                    <div className="convo-ask-field-head">
+                      <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                      {field.collapsible && (
+                        <button
+                          type="button"
+                          className="link-btn convo-ask-expand-btn"
+                          aria-expanded={expanded}
+                          onClick={() => toggleFieldExpanded(idx)}
+                        >
+                          {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                        </button>
+                      )}
+                    </div>
+                    {field.code ? (
+                      <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                    ) : (
+                      <p className="convo-ask-desc">{shownText}</p>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
+        <button
+          type="button"
+          className="convo-ask-opt"
+          disabled={busy}
+          onClick={() => void submitDecision({ behavior: 'allow' })}
+        >
+          <span className="convo-ask-key is-num" aria-hidden="true">1</span>
+          <span className="convo-ask-what">
+            <span className="convo-ask-label">{t('permHook.allow')}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="convo-ask-opt"
+          disabled={busy}
+          onClick={() => void submitDecision({ behavior: 'deny', ...(cleanNote ? { message: cleanNote } : {}) })}
+        >
+          <span className="convo-ask-key is-num" aria-hidden="true">2</span>
+          <span className="convo-ask-what">
+            <span className="convo-ask-label">{t('permHook.deny')}</span>
+          </span>
+        </button>
+      </div>
+      <form
+        className="convo-ask-text convo-ask-own convo-ask-amend"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!busy && cleanNote) {
+            void submitDecision({ behavior: 'deny', message: cleanNote })
+          }
+        }}
+      >
+        <input
+          className="input"
+          value={denyNote}
+          maxLength={2000}
+          disabled={busy}
+          placeholder={t('permHook.denyNotePlaceholder')}
+          aria-label={t('permHook.denyNotePlaceholder')}
+          autoCapitalize="none"
+          autoCorrect="off"
+          onChange={(e) => {
+            const v = normalizeInlineText(e.target.value)
+            setDenyNote(v)
+            if (v.trim()) onAct?.()
+          }}
+        />
+        <div className="convo-ask-amend-acts">
+          <button type="submit" className="btn" disabled={busy || !cleanNote}>
+            {t('permHook.denyWithNote')}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}

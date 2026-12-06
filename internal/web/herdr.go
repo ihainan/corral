@@ -1031,6 +1031,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	if !s.herdrSocks.setIfWatching(sess.ID, wh, socket) {
 		return
 	}
+	s.bindHerdrPermissionLaunches(sess)
 	name := sess.CurrentHerdrSession()
 	if name == "" {
 		name = "default"

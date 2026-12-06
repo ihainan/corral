@@ -280,3 +280,29 @@ func TestBell(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineSettings(t *testing.T) {
+	if got := InlineSettings(false, "", 660); got != "" {
+		t.Fatalf("empty InlineSettings = %q, want empty", got)
+	}
+	if got := InlineSettings(true, "", 660); got != Inline() {
+		t.Fatalf("ask-only InlineSettings = %q, want %q", got, Inline())
+	}
+	merged := InlineSettings(true, `'/home/u/.local/lib/corral/corrald' hook permission-request --socket '/tmp/s.sock'`, 660)
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(merged), &doc); err != nil {
+		t.Fatalf("merged InlineSettings invalid JSON: %v\n%s", err, merged)
+	}
+	hooks, ok := doc["hooks"].(map[string]any)
+	if !ok || hooks["PreToolUse"] == nil || hooks["PermissionRequest"] == nil {
+		t.Fatalf("merged InlineSettings missing both hooks: %s", merged)
+	}
+	permOnly := InlineSettings(false, `'/bin/corrald' hook permission-request --socket '/s'`, 660)
+	if err := json.Unmarshal([]byte(permOnly), &doc); err != nil {
+		t.Fatalf("permOnly invalid JSON: %v", err)
+	}
+	hooks = doc["hooks"].(map[string]any)
+	if hooks["PreToolUse"] != nil || hooks["PermissionRequest"] == nil {
+		t.Fatalf("permOnly unexpected hooks: %s", permOnly)
+	}
+}

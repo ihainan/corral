@@ -134,3 +134,50 @@ func TestFingerprintDomainSeparationAndRotation(t *testing.T) {
 		t.Fatalf("rotated fingerprint invalid: fp2=%q fp1=%q", fp2, fp1)
 	}
 }
+
+func TestSignVerifyMACDomainSeparationAndRotation(t *testing.T) {
+	mk1 := bytes.Repeat([]byte{0x31}, 32)
+	mk2 := bytes.Repeat([]byte{0x42}, 32)
+	v1, err := New(mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("payload-bytes")
+	tag, err := v1.SignMAC("permission-launch-token-v1", data)
+	if err != nil || len(tag) != 32 {
+		t.Fatalf("SignMAC = (len=%d, %v), want 32-byte tag", len(tag), err)
+	}
+	if !v1.VerifyMAC("permission-launch-token-v1", data, tag) {
+		t.Fatal("VerifyMAC failed for valid tag")
+	}
+	if v1.VerifyMAC("other-purpose", data, tag) {
+		t.Fatal("VerifyMAC accepted wrong purpose")
+	}
+	if v1.VerifyMAC("permission-launch-token-v1", []byte("tampered"), tag) {
+		t.Fatal("VerifyMAC accepted tampered payload")
+	}
+	badTag := append([]byte(nil), tag...)
+	badTag[0] ^= 0xff
+	if v1.VerifyMAC("permission-launch-token-v1", data, badTag) {
+		t.Fatal("VerifyMAC accepted tampered tag")
+	}
+	// Subkey is domain-separated from Fingerprint's purpose key.
+	fp := v1.Fingerprint("permission-launch-token-v1", data)
+	if strings.HasSuffix(fp, ":"+string(tag)) {
+		t.Fatal("SignMAC must use a distinct derived subkey from Fingerprint")
+	}
+	v2Only, err := New(mk2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2Only.VerifyMAC("permission-launch-token-v1", data, tag) {
+		t.Fatal("VerifyMAC accepted tag under unrelated master key")
+	}
+	rotated, err := New(mk2, mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.VerifyMAC("permission-launch-token-v1", data, tag) {
+		t.Fatal("rotated vault failed to verify tag signed by previous master key")
+	}
+}

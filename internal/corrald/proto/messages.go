@@ -22,16 +22,21 @@ const (
 	MethodConvoMessageTails = "convo.message_tails"
 	MethodConvoSubscribe    = "convo.subscribe"
 	MethodConvoUnsubscribe  = "convo.unsubscribe"
-	MethodPaneSend          = "pane.send"
-	MethodPaneAnswer        = "pane.answer"
+	MethodPaneSend           = "pane.send"
+	MethodPaneAnswer         = "pane.answer"
+	MethodPermissionRegister = "permission.register"
+	MethodPermissionList     = "permission.list"
+	MethodPermissionDecide   = "permission.decide"
 )
 
 // Server-pushed event names.
 const (
-	EventDaemonReconnect = "daemon.reconnect"
-	EventAgentStatus     = "agent.status"
-	EventAgentChanged    = "agent.changed"
-	EventConvoDelta      = "convo.delta"
+	EventDaemonReconnect    = "daemon.reconnect"
+	EventAgentStatus        = "agent.status"
+	EventAgentChanged       = "agent.changed"
+	EventConvoDelta         = "convo.delta"
+	EventPermissionRequest  = "permission.request"
+	EventPermissionResolved = "permission.resolved"
 )
 
 // Structured RPC error codes.
@@ -53,8 +58,11 @@ const (
 	ErrUnauthorized      = "unauthorized"
 	ErrNotSupported      = "not_supported"
 	ErrPaneNotLocated    = "pane_not_located"
-	ErrOtherGateways     = "other_gateways"
-	ErrShuttingDown      = "shutting_down"
+	ErrOtherGateways   = "other_gateways"
+	ErrShuttingDown    = "shutting_down"
+	ErrAlreadyResolved = "already_resolved"
+	ErrNotFound        = "not_found"
+	ErrCapacityFull    = "capacity_full"
 )
 
 // Feature flags advertised in HelloResult.Features so gateways can safely
@@ -79,11 +87,16 @@ const (
 	// instance prompt gates with closed-loop step verification and structured
 	// refusal evidence in PaneSendResult.
 	FeatureReplySemanticGate = "reply_semantic_gate"
+	// FeaturePermissionHook indicates the daemon supports structured Claude Code
+	// PermissionRequest hooks (`corrald hook permission-request`,
+	// permission.register / permission.list / permission.decide, and
+	// permission.request / permission.resolved events).
+	FeaturePermissionHook = "permission_hook"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

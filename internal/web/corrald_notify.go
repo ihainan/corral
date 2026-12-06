@@ -817,7 +817,11 @@ func (s *Server) onCorraldHostRemoved(ctx context.Context, userID int64, acct ho
 // detached/paused last host alias on that account. Never sends any push
 // notification.
 func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
-	if s == nil || s.corraldNotify.isClosed() {
+	if s == nil {
+		return
+	}
+	s.onCorraldPermissionHostDisconnected(refs)
+	if s.corraldNotify.isClosed() {
 		return
 	}
 	connLostByUA := make(map[corraldUserAcct]bool, len(refs))

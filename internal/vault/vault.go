@@ -179,6 +179,52 @@ func derivePurposeKey(masterKey []byte, purpose string) []byte {
 	return mac.Sum(nil)
 }
 
+func deriveSubkey(masterKey []byte, purpose string) []byte {
+	mac := hmac.New(sha256.New, masterKey)
+	_, _ = mac.Write([]byte("corral-vault-subkey-v1:" + purpose))
+	return mac.Sum(nil)
+}
+
+// SignMAC returns a 32-byte HMAC-SHA256 tag over data using a dedicated subkey
+// derived from the current master key for purpose.
+func (v *Vault) SignMAC(purpose string, data []byte) ([]byte, error) {
+	if v == nil || v.current == "" || purpose == "" {
+		return nil, errors.New("vault: signing key unavailable")
+	}
+	mk := v.keys[v.current]
+	if len(mk) == 0 {
+		return nil, errors.New("vault: signing key unavailable")
+	}
+	sub := deriveSubkey(mk, purpose)
+	defer clear(sub)
+	mac := hmac.New(sha256.New, sub)
+	_, _ = mac.Write(data)
+	return mac.Sum(nil), nil
+}
+
+// VerifyMAC reports whether tag is a valid 32-byte HMAC-SHA256 of data under
+// the dedicated subkey derived for purpose from any configured master key
+// (current or previous).
+func (v *Vault) VerifyMAC(purpose string, data, tag []byte) bool {
+	if v == nil || purpose == "" || len(tag) != sha256.Size {
+		return false
+	}
+	for _, entry := range v.order {
+		if len(entry.key) == 0 {
+			continue
+		}
+		sub := deriveSubkey(entry.key, purpose)
+		mac := hmac.New(sha256.New, sub)
+		_, _ = mac.Write(data)
+		sum := mac.Sum(nil)
+		clear(sub)
+		if subtle.ConstantTimeCompare(sum, tag) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // Fingerprint computes a keyed HMAC-SHA256 fingerprint for data under a
 // domain-separated key derived from the current master key. The returned token
 // embeds the key ID ("v1:<keyID>:<hex>") so VerifyFingerprint continues to

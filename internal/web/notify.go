@@ -1717,6 +1717,7 @@ var (
 )
 
 func maskSecrets(s string) string {
+	s = redactPermLaunchTokens(s)
 	s = bareURL.ReplaceAllStringFunc(s, func(u string) string {
 		scheme, rest, _ := strings.Cut(u, "://")
 		if at := strings.LastIndex(strings.SplitN(rest, "/", 2)[0], "@"); at >= 0 {

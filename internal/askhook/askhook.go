@@ -59,6 +59,42 @@ var (
 // Inline is the question hook as Claude Code's --settings takes it inline.
 func Inline() string { return Ask.Inline() }
 
+// InlineSettings builds the single inline --settings JSON value for a Claude
+// Code session started by Corral, merging the PreToolUse AskUserQuestion hook
+// (when includeAsk is true) and/or the PermissionRequest hook (when permCmd is
+// non-empty). Returns "" when neither hook is included.
+func InlineSettings(includeAsk bool, permCmd string, permTimeoutSec int) string {
+	if !includeAsk && permCmd == "" {
+		return ""
+	}
+	if includeAsk && permCmd == "" {
+		return Ask.Inline()
+	}
+	hooks := object{}
+	if includeAsk {
+		hooks = hooks.set(Ask.Event, array([]json.RawMessage{json.RawMessage(Ask.entry())}))
+	}
+	if permCmd != "" {
+		var cmdBuf bytes.Buffer
+		enc := json.NewEncoder(&cmdBuf)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(permCmd)
+		cmdJSON := bytes.TrimRight(cmdBuf.Bytes(), "\n")
+		var entry bytes.Buffer
+		entry.WriteString(`{"matcher":"*","hooks":[{"type":"command","command":`)
+		entry.Write(cmdJSON)
+		if permTimeoutSec > 0 {
+			entry.WriteString(`,"timeout":`)
+			b, _ := json.Marshal(permTimeoutSec)
+			entry.Write(b)
+		}
+		entry.WriteString(`}]}`)
+		hooks = hooks.set("PermissionRequest", array([]json.RawMessage{json.RawMessage(entry.Bytes())}))
+	}
+	top := object{}.set("hooks", hooks.bytes())
+	return string(top.bytes())
+}
+
 // Inline is the hook as Claude Code's --settings takes it inline.
 func (h Hook) Inline() string {
 	return `{"hooks":{"` + h.Event + `":[` + h.entry() + `]}}`

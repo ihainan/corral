@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,55 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 )
+
+var (
+	// launchFlagTokenRE redacts the launch token value after any spelling
+	// accepted by Go's flag parser (-launch, --launch, -launch=..., --launch=...,
+	// bare, single/double-quoted flag or value, JSON-escaped, or shell-escaped
+	// inside --settings JSON), replacing it with "…".
+	launchFlagTokenRE = regexp.MustCompile(`((?:^|[\s'"\\,;(&|])--?launch(?:=|(?:\\*['"])*[ \t]+)(?:\\*['"])*)([^\s'"\\,}\]]+)`)
+	launchJSONTokenRE = regexp.MustCompile(`("(?:launch_token|launchToken)"\s*:\s*")([^"]*)`)
+)
+
+// redactPermLaunchTokens masks Corral permission launch tokens in process
+// command lines (both direct `-launch`/`--launch <token>` hook argv and
+// `--settings` JSON containing the inline PermissionRequest hook command)
+// before returning them to the browser or logs.
+func redactPermLaunchTokens(s string) string {
+	if s == "" {
+		return s
+	}
+	if strings.Contains(s, "-launch") {
+		s = launchFlagTokenRE.ReplaceAllString(s, "${1}…")
+	}
+	if strings.Contains(s, "launch_token") || strings.Contains(s, "launchToken") {
+		s = launchJSONTokenRE.ReplaceAllString(s, "${1}…")
+	}
+	return s
+}
+
+func formatHerdrInspectProcs(procs []herdr.ProcessEntry) []paneInspectProc {
+	if len(procs) == 0 {
+		return nil
+	}
+	out := make([]paneInspectProc, 0, min(len(procs), 16))
+	for _, pr := range procs {
+		cmd := strings.TrimSpace(pr.Cmdline)
+		if cmd == "" && len(pr.Argv) > 0 {
+			cmd = strings.Join(pr.Argv, " ")
+		}
+		out = append(out, paneInspectProc{
+			PID:     pr.PID,
+			Name:    truncate(pr.Name, 64),
+			Cmdline: truncate(redactPermLaunchTokens(cmd), 240),
+			Cwd:     truncate(pr.Cwd, 200),
+		})
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
 
 // GET /api/sessions/{id}/pane-inspect?pane=<pane>
 // Returns live foreground process information, Herdr agent detection rationale
@@ -227,7 +277,7 @@ func parseTmuxPaneInspectWithID(out []byte) (paneInspectResponse, string) {
 			res.Processes = append(res.Processes, paneInspectProc{
 				PID:     pid,
 				Name:    truncate(name, 64),
-				Cmdline: truncate(cmdline, 240),
+				Cmdline: truncate(redactPermLaunchTokens(cmdline), 240),
 			})
 			if len(res.Processes) >= 16 {
 				return res, sessionID
@@ -280,21 +330,7 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			out.ShellPID = pi.ShellPID
-			for _, pr := range pi.ForegroundProcesses {
-				cmd := strings.TrimSpace(pr.Cmdline)
-				if cmd == "" && len(pr.Argv) > 0 {
-					cmd = strings.Join(pr.Argv, " ")
-				}
-				out.Processes = append(out.Processes, paneInspectProc{
-					PID:     pr.PID,
-					Name:    truncate(pr.Name, 64),
-					Cmdline: truncate(cmd, 240),
-					Cwd:     truncate(pr.Cwd, 200),
-				})
-				if len(out.Processes) >= 16 {
-					break
-				}
-			}
+			out.Processes = formatHerdrInspectProcs(pi.ForegroundProcesses)
 			return nil
 		})
 
