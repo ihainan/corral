@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:8d4107801da6 -->
+<!-- i18n-source: docs/operations.md sha256:6d3fa93f7936 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -159,6 +159,7 @@ docker start corral
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
 - **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。
+- **已知限制**：子智能体发起的批准请求暂不显示为卡片，对话页会改为显示终端视图，用方向键和回车作答。内容完全相同的两个连续提示（例如同一条命令连续申请两次批准）只能靠日志区分；如果第一个恰好同时在终端里被答掉，卡片上的选择可能落到第二个上。`corrald` 早于 `reply_semantic_gate` 的主机，在升级前仍沿用原来的屏幕比对。
 
 ### 未收到推送通知或 Webhook
 
