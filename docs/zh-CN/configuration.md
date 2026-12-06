@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:bb27bdae63ac -->
+<!-- i18n-source: docs/configuration.md sha256:b17018d5e9b3 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -70,6 +70,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 | `CORRAL_LOGIN_IDLE_TIMEOUT` | `168h`（7 天） | 浏览器空闲登录态失效前的正数 Go 时长。管理界面范围：`5m`–`8760h`（`365d`）。 | 是（`login_idle_timeout`） |
 | `CORRAL_LOGIN_MAX_AGE` | `720h`（30 天） | 无论是否活跃，浏览器登录态的最长有效期（正数 Go 时长）。管理界面范围：`5m`–`8760h`（`365d`）。 | 是（`login_max_age`） |
 | `CORRAL_RESTORE_SESSIONS` | `on` | 设为 `off` 可禁用网关启动时自动重连已打开的 `tmux` 与 `herdr` 会话（并在启动时清空先前记录的已打开标签）。除 `off` 外的任何值均保持启用。详见[部署指南](deployment.md#重启与会话恢复)。 | 否 |
+| `CORRAL_RECONNECT_WINDOW` | `12h` | 主机休眠、断网或 SSH 保活超时后，网关持续尝试重连已断开的 `tmux` 与 `herdr` 会话的时长（Go 时长格式）。设为 `0` 关闭自动重连，断开的会话立即进入 `lost` 状态。详见[运维](operations.md#主机断线与自动重连)。 | 否 |
 
 ## 辅助模型
 
