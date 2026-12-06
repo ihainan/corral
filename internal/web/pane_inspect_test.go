@@ -117,4 +117,56 @@ func TestPaneInspectRedactsLaunchTokens(t *testing.T) {
 	if masked := maskSecrets("exited: --launch '" + tok + "'"); strings.Contains(masked, "SECRET_LAUNCH_TOKEN") {
 		t.Fatalf("maskSecrets leaked token: %q", masked)
 	}
+
+	// 4. All Go flag.FlagSet spellings (-launch, -launch=, --launch, --launch=, quoted flag/value,
+	// leading-dash tokens) are redacted while unrelated flags/words are left untouched.
+	dashTok := "-SECRET_DASH_TOKEN_0123456789"
+	redactedCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"single-dash space", "corrald hook permission-request -launch " + tok + " --timeout 60", "corrald hook permission-request -launch … --timeout 60"},
+		{"single-dash equals", "corrald hook permission-request -launch=" + tok + " --timeout 60", "corrald hook permission-request -launch=… --timeout 60"},
+		{"single-dash at start", "-launch " + tok, "-launch …"},
+		{"single-dash equals at start", "-launch=" + tok, "-launch=…"},
+		{"single-dash quoted value", "corrald -launch '" + tok + "'", "corrald -launch '…'"},
+		{"single-dash equals quoted value", `corrald -launch="` + tok + `"`, `corrald -launch="…"`},
+		{"quoted single-dash flag and value", `corrald "-launch" "` + tok + `"`, `corrald "-launch" "…"`},
+		{"quoted double-dash flag and value", `corrald '--launch' '` + tok + `'`, `corrald '--launch' '…'`},
+		{"quoted single-dash equals", `corrald '-launch=` + tok + `'`, `corrald '-launch=…'`},
+		{"single-dash leading-dash token", "corrald -launch " + dashTok, "corrald -launch …"},
+		{"single-dash nested shell quotes", `sh -c 'corrald -launch '\''` + tok + `'\'''`, `sh -c 'corrald -launch '\''…'\'''`},
+	}
+	for _, tc := range redactedCases {
+		got := redactPermLaunchTokens(tc.in)
+		if strings.Contains(got, "SECRET_") {
+			t.Errorf("%s leaked token: %q", tc.name, got)
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// Herdr Argv with single-dash -launch / -launch= spellings.
+	herdrSingleDash := formatHerdrInspectProcs([]herdr.ProcessEntry{
+		{PID: 4001, Name: "corrald", Argv: []string{"/bin/corrald", "hook", "permission-request", "-socket", "/tmp/c.sock", "-launch", tok}},
+		{PID: 4002, Name: "corrald", Argv: []string{"/bin/corrald", "hook", "permission-request", "-launch=" + tok}},
+	})
+	for _, p := range herdrSingleDash {
+		if strings.Contains(p.Cmdline, "SECRET_LAUNCH_TOKEN") || !strings.Contains(p.Cmdline, "…") {
+			t.Fatalf("herdr single-dash inspect leaked or missed redaction in pid %d: %q", p.PID, p.Cmdline)
+		}
+	}
+	// Unrelated words and flags containing "-launch" must remain unchanged.
+	for _, unchanged := range []string{
+		"app --launch-mode prod",
+		"app -launch-mode prod",
+		"script pre-launch foo",
+		"script auto-launch=true",
+		"app ---launch foo",
+	} {
+		if got := redactPermLaunchTokens(unchanged); got != unchanged {
+			t.Errorf("unrelated string %q was altered to %q", unchanged, got)
+		}
+	}
 }

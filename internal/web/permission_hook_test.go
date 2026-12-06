@@ -26,13 +26,15 @@ func testPermVault(t *testing.T, seed byte) *vault.Vault {
 	return v
 }
 
-func herdrPermCtx(ownerID, hostID int64, webSessionID, pane string) permSessionCtx {
+func herdrPermCtx(ownerID, hostID int64, webSessionID, herdrSocket, herdrWorkspace, pane string) permSessionCtx {
 	return permSessionCtx{
-		OwnerID:      ownerID,
-		HostID:       hostID,
-		WebSessionID: webSessionID,
-		Persistence:  store.PersistHerdr,
-		Pane:         pane,
+		OwnerID:        ownerID,
+		HostID:         hostID,
+		WebSessionID:   webSessionID,
+		Persistence:    store.PersistHerdr,
+		HerdrSocket:    herdrSocket,
+		HerdrWorkspace: herdrWorkspace,
+		Pane:           pane,
 	}
 }
 
@@ -51,11 +53,14 @@ func tmuxPermCtx(ownerID, hostID int64, webSessionID, tmuxName, tmuxID, tmuxSock
 
 func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	srv := &Server{permHooks: permHookStore{signer: testPermVault(t, 0x51)}}
+	const herdrSock1 = "/run/user/1000/herdr/default.sock"
+	const herdrSock2 = "/run/user/1000/herdr/other.sock"
 	tokAliceH1, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
-		OwnerID:   10,
-		HostID:    100,
-		SessionID: "sess-a1",
-		Pane:      "w1:p1",
+		OwnerID:        10,
+		HostID:         100,
+		HerdrSocket:    herdrSock1,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
 	})
 	if err != nil || len(tokAliceH1) < 22 || len(tokAliceH1) >= 200 || !proto.ValidPermissionLaunchToken(tokAliceH1) {
 		t.Fatalf("mintLaunchToken() = (%q (len=%d), %v), want URL-safe <200 char token", tokAliceH1, len(tokAliceH1), err)
@@ -77,20 +82,26 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
 	}
 
-	// Deliver over shared daemon: ONLY (10, 100, sess-a1, w1:p1) receives it.
+	// Deliver over shared daemon: ONLY (10, 100, herdrSock1, w1, w1:p1) receives it.
 	srv.onCorraldPermissionRequest(sharedRefs, req)
 
-	// Exact owner, host, session, pane -> matches.
-	got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p1"), "claude")
+	// Exact owner, host, herdr socket, workspace, pane -> matches.
+	got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", herdrSock1, "w1", "w1:p1"), "claude")
 	if got == nil || got.ID != "req-1" {
-		t.Fatalf("matching owner/host/session/pane: got %v, want req-1", got)
+		t.Fatalf("matching owner/host/herdr/pane: got %v, want req-1", got)
+	}
+
+	// Another web session of the SAME owner on the SAME host attached to the SAME herdr pane -> ALSO matches.
+	got2, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a2-restored", herdrSock1, "w1", "w1:p1"), "claude")
+	if got2 == nil || got2.ID != "req-1" {
+		t.Fatalf("second web session on same herdr pane: got %v, want req-1", got2)
 	}
 
 	// Different owner on shared daemon -> MUST NOT see it.
 	if _, found := srv.permHooks.lookup(11, 200, "req-1"); found {
 		t.Fatal("shared daemon leaked request to another Corral user")
 	}
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(11, 200, "sess-a1", "w1:p1"), "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(11, 200, "sess-a1", herdrSock1, "w1", "w1:p1"), "claude"); got != nil {
 		t.Fatalf("different owner leaked request: %v", got)
 	}
 
@@ -99,21 +110,29 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 		t.Fatal("shared daemon leaked request to host alias")
 	}
 
-	// Different web session for same owner/host -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a2", "w1:p1"), "claude"); got != nil {
-		t.Fatalf("different web session leaked request: %v", got)
+	// Different herdr server socket on same host (even with same pane id) -> MUST NOT match.
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a2", herdrSock2, "w1", "w1:p1"), "claude"); got != nil {
+		t.Fatalf("different herdr socket leaked request: %v", got)
+	}
+	// Unbound herdr socket -> MUST NOT match.
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a2", "", "w1", "w1:p1"), "claude"); got != nil {
+		t.Fatalf("unbound herdr socket matched request: %v", got)
+	}
+	// Different herdr workspace reported by snapshot -> MUST NOT match.
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", herdrSock1, "w2", "w1:p1"), "claude"); got != nil {
+		t.Fatalf("different herdr workspace leaked request: %v", got)
 	}
 
-	// Different pane or empty pane for same web session -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p2"), "claude"); got != nil {
+	// Different pane or empty pane for same herdr server -> MUST NOT match.
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", herdrSock1, "w1", "w1:p2"), "claude"); got != nil {
 		t.Fatalf("different pane leaked request: %v", got)
 	}
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", ""), "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", herdrSock1, "w1", ""), "claude"); got != nil {
 		t.Fatalf("empty pane matched pane-scoped request: %v", got)
 	}
 
 	// Non-claude agent -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p1"), "codex"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", herdrSock1, "w1", "w1:p1"), "codex"); got != nil {
 		t.Fatalf("non-claude agent leaked request: %v", got)
 	}
 
@@ -206,8 +225,8 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-other-sock", "claude-proj", "$7", "/tmp/other.sock", ""), "claude"); got != nil {
 		t.Fatalf("tmux launch leaked across tmux sockets: %v", got)
 	}
-	// Non-tmux web session -> refused!
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-herdr", ""), "claude"); got != nil {
+	// Non-tmux web session -> refused (does not match tmux req-tmux-1)!
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-herdr", herdrSock2, "w1", "w1:p9"), "claude"); got != nil {
 		t.Fatalf("tmux launch leaked to non-tmux web session: %v", got)
 	}
 	// Different owner on same host -> refused!
@@ -244,11 +263,13 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 
 func TestPermissionReconnectSyncKeepsPendingAndIgnoresStaleSnapshot(t *testing.T) {
 	srv := &Server{permHooks: permHookStore{signer: testPermVault(t, 0x52)}}
+	const herdrSock = "/run/user/1000/herdr/rec.sock"
 	tok, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
-		OwnerID:   10,
-		HostID:    100,
-		SessionID: "sess-rec",
-		Pane:      "w1:p1",
+		OwnerID:        10,
+		HostID:         100,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -277,14 +298,14 @@ func TestPermissionReconnectSyncKeepsPendingAndIgnoresStaleSnapshot(t *testing.T
 	// 1. Request arrives, then SSH disconnects -> marked disconnected.
 	srv.onCorraldPermissionRequest(refs, req1)
 	srv.onCorraldPermissionHostDisconnected(refs)
-	if got, out := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", "w1:p1"), "claude"); got != nil || out == nil || out.Reason != proto.PermissionReasonDisconnected {
+	if got, out := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", herdrSock, "w1", "w1:p1"), "claude"); got != nil || out == nil || out.Reason != proto.PermissionReasonDisconnected {
 		t.Fatalf("after disconnect: got=(%v, %v), want disconnected outcome", got, out)
 	}
 
 	// 2. SSH reconnects and permission.list reports req1 still pending -> MUST be shown again!
 	syncSeq1 := srv.permHooks.currentSeq()
 	srv.onCorraldPermissionSync(refs, []proto.PermissionRequestInfo{req1}, syncSeq1)
-	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", "w1:p1"), "claude"); got == nil || got.ID != "req-survive" {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", herdrSock, "w1", "w1:p1"), "claude"); got == nil || got.ID != "req-survive" {
 		t.Fatalf("after reconnect sync: got %v, want req-survive restored to pending", got)
 	}
 
@@ -557,14 +578,39 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 		t.Fatalf("expected two distinct sessions, both got %q", sess1ID)
 	}
 
+	r = alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "open session 3")
+	sess3ID := r.json()["id"].(string)
+
 	me := alice.do("GET", "/api/me", nil).json()
 	aliceID := int64(me["id"].(float64))
 
+	// Bind sess1 and sess3 to the SAME herdr server; bind sess2 to a DIFFERENT herdr server.
+	const herdrSock1 = "/tmp/herdr-audit-1.sock"
+	const herdrSock2 = "/tmp/herdr-audit-2.sock"
+	for _, pair := range []struct {
+		sid  string
+		sock string
+	}{
+		{sess1ID, herdrSock1},
+		{sess2ID, herdrSock2},
+		{sess3ID, herdrSock1},
+	} {
+		s, err := h.srv.terms.Get(aliceID, pair.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Persistence = store.PersistHerdr
+		s.SetHerdrIdentity(pair.sock, "/tmp/herdr-dir")
+		h.srv.herdrSocks.set(pair.sid, pair.sock)
+	}
+
 	target := permLaunchTarget{
-		OwnerID:   aliceID,
-		HostID:    hostID,
-		SessionID: sess1ID,
-		Pane:      "w1:p1",
+		OwnerID:        aliceID,
+		HostID:         hostID,
+		HerdrSocket:    herdrSock1,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
 	}
 	launchTok, err := h.srv.permHooks.mintLaunchToken(target)
 	if err != nil {
@@ -594,15 +640,15 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 	})
 	mustStatus(t, r, http.StatusNotFound, "non-owner cannot decide")
 
-	// 2. Alice's OTHER session (with NO conversation binding) fails closed (404)!
+	// 2. Alice's OTHER herdr server session (different herdr socket) fails closed (404)!
 	r = alice.do("POST", "/api/sessions/"+sess2ID+"/conversation/permission", map[string]any{
 		"request_id": "perm-audit-1",
 		"pane":       "w1:p1",
 		"behavior":   "deny",
 	})
-	mustStatus(t, r, http.StatusNotFound, "different session without binding must fail closed")
+	mustStatus(t, r, http.StatusNotFound, "different herdr server must fail closed")
 
-	// 3. Alice's SAME session with missing or wrong pane fails closed (404)!
+	// 3. Alice's SAME herdr server with missing or wrong pane fails closed (404)!
 	r = alice.do("POST", "/api/sessions/"+sess1ID+"/conversation/permission", map[string]any{
 		"request_id": "perm-audit-1",
 		"behavior":   "deny",
@@ -624,26 +670,28 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 	})
 	mustStatus(t, r, http.StatusBadRequest, "invalid behavior rejected before audit")
 
-	// 5. Alice on exact matching (owner, host, session, pane) gets 409 already_resolved with clear terminal message.
-	r = alice.do("POST", "/api/sessions/"+sess1ID+"/conversation/permission", map[string]any{
-		"request_id": "perm-audit-1",
-		"pane":       "w1:p1",
-		"behavior":   "deny",
-		"message":    "SECRET_DENY_CONTENT_XYZ",
-	})
-	mustStatus(t, r, http.StatusConflict, "already resolved")
-	body := r.json()
-	extra, _ := body["extra"].(map[string]any)
-	if body["error"] != "already_resolved" || extra["resolved_by"] != "terminal" || body["message"] != "already answered in the terminal" {
-		t.Fatalf("unexpected conflict body: %v", body)
+	// 5. Alice on BOTH web sessions attached to the SAME herdr server+pane gets 409 already_resolved (authorized).
+	for _, sid := range []string{sess1ID, sess3ID} {
+		r = alice.do("POST", "/api/sessions/"+sid+"/conversation/permission", map[string]any{
+			"request_id": "perm-audit-1",
+			"pane":       "w1:p1",
+			"behavior":   "deny",
+			"message":    "SECRET_DENY_CONTENT_XYZ",
+		})
+		mustStatus(t, r, http.StatusConflict, "already resolved on "+sid)
+		body := r.json()
+		extra, _ := body["extra"].(map[string]any)
+		if body["error"] != "already_resolved" || extra["resolved_by"] != "terminal" || body["message"] != "already answered in the terminal" {
+			t.Fatalf("unexpected conflict body on %s: %v", sid, body)
+		}
 	}
 
-	// 6. Verify audit entry recorded under target.SessionID with tool & validated decision,
+	// 6. Verify audit entry recorded under each answering web session with tool & validated decision,
 	// and NEVER the tool_input, deny message, launch_token, or bogus behavior.
 	auditResp := admin.do("GET", "/api/admin/audit?action=session.permission_answer", nil)
 	mustStatus(t, auditResp, 200, "list audit")
 	rawAudit := string(auditResp.Body)
-	if !strings.Contains(rawAudit, `"session.permission_answer"`) || !strings.Contains(rawAudit, `"Bash"`) || !strings.Contains(rawAudit, `"deny"`) || !strings.Contains(rawAudit, sess1ID) {
+	if !strings.Contains(rawAudit, `"session.permission_answer"`) || !strings.Contains(rawAudit, `"Bash"`) || !strings.Contains(rawAudit, `"deny"`) || !strings.Contains(rawAudit, sess1ID) || !strings.Contains(rawAudit, sess3ID) {
 		t.Fatalf("audit missing expected fields: %s", rawAudit)
 	}
 	if strings.Contains(rawAudit, "SECRET_CMD_DO_NOT_AUDIT") ||
@@ -867,11 +915,13 @@ func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint tmux-name token: %v", err)
 	}
+	const herdrSock = "/run/user/1000/herdr/default.sock"
 	herdrTok, err := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
-		OwnerID:   10,
-		HostID:    100,
-		SessionID: "0123456789abcdef0123456789abcdef",
-		Pane:      "w1:p2",
+		OwnerID:        10,
+		HostID:         100,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p2",
 	})
 	if err != nil {
 		t.Fatalf("mint herdr token: %v", err)
@@ -928,7 +978,7 @@ func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
 		t.Fatalf("tmux-name token matched wrong session name after restart: %+v", got)
 	}
 
-	// 3. Herdr token routes after restart and still verifies after master-key rotation (previous key).
+	// 3. Herdr token routes after restart (under a brand-new web session ID) and still verifies after master-key rotation (previous key).
 	rotSrv := &Server{permHooks: permHookStore{signer: vRotated}}
 	rotSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
 		ID:          "req-restart-herdr",
@@ -939,8 +989,69 @@ func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
 		CreatedAtMs: time.Now().UnixMilli(),
 		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
 	})
-	if got, _ := rotSrv.permHooks.matchForConversation(herdrPermCtx(10, 100, "0123456789abcdef0123456789abcdef", "w1:p2"), "claude"); got == nil || got.ID != "req-restart-herdr" {
-		t.Fatalf("herdr token failed after restart with rotated key: got %+v", got)
+	if got, _ := rotSrv.permHooks.matchForConversation(herdrPermCtx(10, 100, "brand-new-restored-web-session-id", herdrSock, "w1", "w1:p2"), "claude"); got == nil || got.ID != "req-restart-herdr" {
+		t.Fatalf("herdr token failed after restart with new web session id and rotated key: got %+v", got)
+	}
+	if got, _ := rotSrv.permHooks.matchForConversation(herdrPermCtx(10, 100, "brand-new-restored-web-session-id", "/run/user/1000/herdr/other.sock", "w1", "w1:p2"), "claude"); got != nil {
+		t.Fatalf("herdr token matched wrong herdr socket after restart: got %+v", got)
+	}
+	if got, _ := rotSrv.permHooks.matchForConversation(herdrPermCtx(10, 100, "brand-new-restored-web-session-id", herdrSock, "w2", "w1:p2"), "claude"); got != nil {
+		t.Fatalf("herdr token matched wrong herdr workspace after restart: got %+v", got)
+	}
+
+	// 3b. Non-canonical base64url encoding (trailing unused bits set in final character) MUST be rejected by Strict().
+	// Pick/mint a valid token whose raw byte length is not a multiple of 3 so its last base64 char has unused low bits.
+	strictTok := herdrTok
+	strictRaw, err := base64.RawURLEncoding.Strict().DecodeString(strictTok)
+	if err != nil {
+		t.Fatalf("strict decode of minted token failed: %v", err)
+	}
+	if len(strictRaw)%3 == 0 {
+		strictTok, err = oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+			OwnerID:        10,
+			HostID:         100,
+			HerdrSocket:    herdrSock,
+			HerdrWorkspace: "w1",
+			Pane:           "w1:p22",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		strictRaw, err = base64.RawURLEncoding.Strict().DecodeString(strictTok)
+		if err != nil || len(strictRaw)%3 == 0 {
+			t.Fatalf("failed to obtain non-multiple-of-3 token: len=%d err=%v", len(strictRaw), err)
+		}
+	}
+	const rawURLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIdx := strings.IndexByte(rawURLAlphabet, strictTok[len(strictTok)-1])
+	if lastIdx < 0 {
+		t.Fatalf("unexpected base64 char %q", strictTok[len(strictTok)-1])
+	}
+	nonCanonicalTok := strictTok[:len(strictTok)-1] + string(rawURLAlphabet[lastIdx^1])
+	if nonCanonicalTok == strictTok {
+		t.Fatal("failed to construct distinct non-canonical token")
+	}
+	// Sanity check: non-strict decoder accepts it as the exact same bytes, proving Strict() is what rejects it.
+	if decNonStrict, derr := base64.RawURLEncoding.DecodeString(nonCanonicalTok); derr != nil || !bytes.Equal(decNonStrict, strictRaw) {
+		t.Fatalf("expected non-strict decoder to accept %q as same bytes, got err=%v", nonCanonicalTok, derr)
+	}
+	if _, ok := newSrv.permHooks.verifyLaunchToken(nonCanonicalTok); ok {
+		t.Fatalf("verifyLaunchToken accepted non-canonical base64 encoding %q", nonCanonicalTok)
+	}
+	if _, ok := newSrv.permHooks.lookupLaunch(nonCanonicalTok); ok {
+		t.Fatalf("lookupLaunch accepted non-canonical base64 encoding %q", nonCanonicalTok)
+	}
+	newSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-bad-non-canonical-b64",
+		LaunchToken: nonCanonicalTok,
+		SessionID:   "44444444-4444-4444-4444-444444444444",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	if _, found := newSrv.permHooks.lookup(10, 100, "req-bad-non-canonical-b64"); found {
+		t.Fatal("non-canonical base64 token was accepted instead of ignored")
 	}
 
 	// 4. Tampered payload, tampered MAC, unknown version (even with valid MAC), and wrong secret are all ignored.
@@ -1025,4 +1136,109 @@ func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
 			t.Fatalf("%s token stored for unattached ref (10, 999)", name)
 		}
 	}
+}
+
+func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	const herdrSock = "/tmp/herdr-restore-default.sock"
+	const herdrDir = "/tmp/herdr-restore-default"
+	list := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + herdrSock + `","session_dir":"` + herdrDir + `"}]}`
+	_, rawHostID := pickerHost(t, h, admin, false, "password", list)
+	hostID := int64(rawHostID)
+
+	openResp := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "herdr", "name": ""},
+	})
+	mustStatus(t, openResp, 201, "open herdr session")
+	oldSessID := openResp.json()["id"].(string)
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Mint the signed Herdr launch token before gateway restart (bound to herdr socket + workspace + pane, NOT oldSessID).
+	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:        adminID,
+		HostID:         hostID,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p2",
+	})
+	if err != nil {
+		t.Fatalf("mintLaunchToken: %v", err)
+	}
+
+	// Simulate full gateway restart + tab restoration: restored Herdr tab gets a brand-new Corral web session ID.
+	h.restart()
+	h.restoreNow(h.kept())
+	if got := h.restored()["default"]; got != "restored" {
+		t.Fatalf("herdr restore outcome = %q, want restored", got)
+	}
+	tabs := h.tabs()
+	if len(tabs) != 1 {
+		t.Fatalf("expected 1 restored tab, got %+v", tabs)
+	}
+	newSessID := tabs[0].SessionID
+	if newSessID == "" || newSessID == oldSessID {
+		t.Fatalf("expected restored herdr tab to get a new web session id, old=%q new=%q", oldSessID, newSessID)
+	}
+	restoredSess, err := h.srv.terms.Get(adminID, newSessID)
+	if err != nil {
+		t.Fatalf("terms.Get restored session %q: %v", newSessID, err)
+	}
+	// Wait for watchHerdr to bind the restored session's herdr identity (socket_path) from discovery.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sock, _ := restoredSess.CurrentHerdrIdentity()
+		if sock == herdrSock || h.srv.herdrSocks.get(newSessID) == herdrSock {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sock, _ := restoredSess.CurrentHerdrIdentity(); sock != herdrSock && h.srv.herdrSocks.get(newSessID) != herdrSock {
+		t.Fatalf("restored herdr session did not bind socket %q (identity=%q, herdrSocks=%q)", herdrSock, sock, h.srv.herdrSocks.get(newSessID))
+	}
+
+	// Deliver a PermissionRequest carrying the pre-restart token on the NEW gateway instance (empty launches cache).
+	refs := []gw.HostUserRef{{UserID: adminID, HostID: hostID}}
+	req := proto.PermissionRequestInfo{
+		ID:          "req-herdr-restored-1",
+		LaunchToken: launchTok,
+		SessionID:   "66666666-6666-6666-6666-666666666666",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"echo restored"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	}
+	h.srv.onCorraldPermissionRequest(refs, req)
+
+	// Card MUST route to the restored tab (under newSessID) for pane w1:p2, and NOT for wrong pane w1:p3.
+	var ans convoAnswer
+	h.srv.attachConversationPermission(restoredSess, "w1:p2", &convoState{agent: "claude"}, &ans)
+	if ans.PermissionRequest == nil || ans.PermissionRequest.ID != "req-herdr-restored-1" {
+		t.Fatalf("restored herdr tab (%s) did not receive card: %+v", newSessID, ans.PermissionRequest)
+	}
+	var ansWrongPane convoAnswer
+	h.srv.attachConversationPermission(restoredSess, "w1:p3", &convoState{agent: "claude"}, &ansWrongPane)
+	if ansWrongPane.PermissionRequest != nil {
+		t.Fatalf("restored herdr tab leaked card to wrong pane w1:p3: %+v", ansWrongPane.PermissionRequest)
+	}
+
+	// Authorization check via HTTP endpoint on newSessID passes (returns 409 hook_unavailable since test harness
+	// has no corrald attached, proving authorization succeeded instead of 404 not_found).
+	resp := admin.do("POST", "/api/sessions/"+newSessID+"/conversation/permission", map[string]any{
+		"request_id": "req-herdr-restored-1",
+		"pane":       "w1:p2",
+		"behavior":   "allow",
+	})
+	mustStatus(t, resp, http.StatusConflict, "restored herdr tab authorized to answer")
+	if gotErr := resp.json()["error"]; gotErr != "hook_unavailable" {
+		t.Fatalf("expected hook_unavailable after authorization on restored tab, got %v", resp.json())
+	}
+	// Wrong pane on the restored tab still fails closed with 404.
+	respWrong := admin.do("POST", "/api/sessions/"+newSessID+"/conversation/permission", map[string]any{
+		"request_id": "req-herdr-restored-1",
+		"pane":       "w1:p3",
+		"behavior":   "allow",
+	})
+	mustStatus(t, respWrong, http.StatusNotFound, "wrong pane on restored herdr tab refused")
 }

@@ -675,8 +675,8 @@ func (t *ClaudePermissionTracker) InitExcluding(jsonlData []byte, claimedIDs map
 	if t.MatchedID != "" {
 		return
 	}
-	// Pass 1: exact canonical JSON input match.
-	for i := len(st.Tools) - 1; i >= 0; i-- {
+	// Pass 1: exact canonical JSON input match (oldest unanswered, unclaimed call first).
+	for i := 0; i < len(st.Tools); i++ {
 		item := st.Tools[i]
 		if item.Answered || claimedIDs[item.ID] {
 			continue
@@ -773,8 +773,8 @@ func (t *ClaudePermissionTracker) CheckResolvedExcluding(jsonlData []byte, claim
 		return false
 	}
 
-	// Pass 1: exact canonical JSON input match.
-	for i := len(st.Tools) - 1; i >= 0; i-- {
+	// Pass 1: exact canonical JSON input match (oldest non-pre-answered, unclaimed call first).
+	for i := 0; i < len(st.Tools); i++ {
 		item := st.Tools[i]
 		if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] {
 			continue

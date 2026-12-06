@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:647bb7c87447 -->
+<!-- i18n-source: docs/operations.md sha256:e788e1285b71 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -163,6 +163,8 @@ docker start corral
   - 当终端与网页卡片在同一瞬间作答时，最终以哪一方为准由 Claude Code 决定。
   - 如果智能体所在窗口被移到另一个 `tmux` 会话，它的卡片仍留在原 `tmux` 会话中。
   - 题干完全相同的多个问题会共用同一个答案，因为 Claude Code 以题干文本作为答案的键。
+  - 同一轮次中并行发起的两条完全相同的命令，它们的卡片可能会互相错位。
+  - 主密钥轮换完成并移除旧密钥后，轮换前启动的智能体会继续正常运行，但它们的提问会改为显示基于终端屏幕的卡片，直到重启这些智能体为止。
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
 - **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。

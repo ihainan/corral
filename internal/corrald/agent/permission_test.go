@@ -1179,6 +1179,113 @@ func TestPermissionRegistryTerminalReleaseReal21334Transcripts(t *testing.T) {
 			t.Fatal("remaining identical request did not receive web decision")
 		}
 	})
+
+	t.Run("real 2.1.334 sequence: A approved from web, A result written, B tool_use written, B registers -> B stays pending, answerable, then B rejection releases it", func(t *testing.T) {
+		runSeq := func(t *testing.T, sid string, cmdA, cmdB string, hookInputB json.RawMessage, answerBFromWeb bool) {
+			t.Helper()
+			logPath := filepath.Join(projDir, sid+".jsonl")
+			userRow := `{"type":"user","uuid":"us1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"run A then B"}}` + "\n"
+			toolARow := `{"type":"assistant","uuid":"as1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01SeqA","name":"Bash","input":{"command":"` + cmdA + `"}}]}}` + "\n"
+			resARow := `{"type":"user","uuid":"us2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01SeqA","content":"ok-A","is_error":false}]},"toolUseResult":{"stdout":"ok-A\n","stderr":"","interrupted":false,"isImage":false}}` + "\n"
+			toolBRow := `{"type":"assistant","uuid":"as2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01SeqB","name":"Bash","input":{"command":"` + cmdB + `"}}]}}` + "\n"
+			resBRejectRow := `{"type":"user","uuid":"us3","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01SeqB","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]},"toolUseResult":"User rejected tool use"}` + "\n"
+
+			// 1. tool_use Bash A is already in transcript when hook A registers.
+			if err := os.WriteFile(logPath, []byte(userRow+toolARow), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			resACh := make(chan proto.PermissionRegisterResult, 1)
+			go func() {
+				res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+					LaunchToken:    "tok_seq_A_1234567890abcdef123",
+					SessionID:      sid,
+					TranscriptPath: logPath,
+					ToolName:       "Bash",
+					ToolInput:      json.RawMessage(`{"command":"` + cmdA + `"}`),
+				})
+				resACh <- res
+			}()
+			idA := waitPendingID(t, 1)
+
+			// 2. A is decided (web, allow).
+			if decRes, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
+				ID:       idA,
+				Behavior: proto.PermissionBehaviorAllow,
+			}); rpcErr != nil || decRes == nil || !decRes.OK {
+				t.Fatalf("Decide(A) = (%+v, %+v), want OK", decRes, rpcErr)
+			}
+			select {
+			case resA := <-resACh:
+				if resA.Action != proto.PermissionActionDecision || resA.Reason != proto.PermissionReasonCorral {
+					t.Fatalf("A got (%q, %q), want (decision, corral)", resA.Action, resA.Reason)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("A did not receive web allow decision")
+			}
+
+			// 3. A's tool_result is written, then B's tool_use is written, then B registers.
+			appendLine(t, logPath, resARow+toolBRow)
+			resBCh := make(chan proto.PermissionRegisterResult, 1)
+			go func() {
+				res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+					LaunchToken:    "tok_seq_B_1234567890abcdef123",
+					SessionID:      sid,
+					TranscriptPath: logPath,
+					ToolName:       "Bash",
+					ToolInput:      hookInputB,
+				})
+				resBCh <- res
+			}()
+			idB := waitPendingID(t, 1)
+
+			// 4. B MUST stay pending across multiple poll cycles (never released by A's result).
+			select {
+			case resB := <-resBCh:
+				t.Fatalf("B was falsely released before its own decision/result: %+v", resB)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if list := svc.Permissions().List(); len(list) != 1 || list[0].ID != idB {
+				t.Fatalf("expected B (%s) to remain pending, got %+v", idB, list)
+			}
+
+			if answerBFromWeb {
+				if decRes, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
+					ID:       idB,
+					Behavior: proto.PermissionBehaviorAllow,
+				}); rpcErr != nil || decRes == nil || !decRes.OK {
+					t.Fatalf("Decide(B) = (%+v, %+v), want OK", decRes, rpcErr)
+				}
+				select {
+				case resB := <-resBCh:
+					if resB.Action != proto.PermissionActionDecision || resB.Reason != proto.PermissionReasonCorral {
+						t.Fatalf("B got (%q, %q), want (decision, corral)", resB.Action, resB.Reason)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("B did not receive web decision")
+				}
+				return
+			}
+
+			// 5. B's rejection tool_result releases B promptly as terminal.
+			appendLine(t, logPath, resBRejectRow)
+			select {
+			case resB := <-resBCh:
+				if resB.Action != proto.PermissionActionRelease || resB.Reason != proto.PermissionReasonTerminal {
+					t.Fatalf("B got (%q, %q), want (release, terminal)", resB.Action, resB.Reason)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("B was not released after B's rejection tool_result")
+			}
+		}
+
+		// B rejected in terminal (exact input match).
+		runSeq(t, "dddd3333-3333-3333-3333-333333333333", "echo A", "echo B", json.RawMessage(`{"command":"echo B"}`), false)
+		// B answered from web (identical command as A + extra defaulted hook field -> Pass 2 unique unanswered match).
+		runSeq(t, "dddd4444-4444-4444-4444-444444444444", "echo same", "echo same", json.RawMessage(`{"command":"echo same","timeout":120000}`), true)
+	})
 }
 
 func TestPermissionTranscriptFallbackScanCachedPerRequest(t *testing.T) {
@@ -1333,6 +1440,130 @@ func TestPermissionTranscriptFallbackScanCachedPerRequest(t *testing.T) {
 		}
 		if got := reg.fallbackScans.Load(); got != 1 {
 			t.Fatalf("fallbackScans after exact path became readable = %d, want 1", got)
+		}
+	})
+
+	t.Run("session_id-only negative fallback retries at most every 5s and starts polling once found", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 7, 5, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		clkReg := NewPermissionRegistry(PermissionRegistryOptions{
+			Validator:    val,
+			Reader:       newCapReader(""),
+			HoldTimeout:  5 * time.Second,
+			PollInterval: 15 * time.Millisecond,
+			NowFn:        nowFn,
+		})
+		defer clkReg.Close()
+
+		sid := "eeee4444-4444-4444-4444-444444444444"
+		logPath := filepath.Join(projDir, sid+".jsonl") // absent at registration
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := clkReg.Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_cache_retry_1234567890abc",
+				SessionID:      sid,
+				TranscriptPath: "",
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"uname"}`),
+			})
+			resCh <- res
+		}()
+
+		// Wait until pending.
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if len(clkReg.List()) == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if len(clkReg.List()) != 1 {
+			t.Fatal("request did not become pending")
+		}
+
+		// Initial negative scan ran once at registration.
+		if got := clkReg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("initial fallbackScans = %d, want 1", got)
+		}
+
+		// Advancing < 5s across many poll ticks must NOT rescan.
+		advance(4*time.Second + 900*time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
+		if got := clkReg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("fallbackScans before 5s cooldown elapsed = %d, want 1", got)
+		}
+
+		// Crossing 5s with file still absent triggers exactly one retry scan.
+		advance(200 * time.Millisecond)
+		dl = time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) && clkReg.fallbackScans.Load() < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := clkReg.fallbackScans.Load(); got != 2 {
+			t.Fatalf("fallbackScans after 5s retry = %d, want 2", got)
+		}
+
+		// Stay within the next 5s window: no third scan.
+		advance(3 * time.Second)
+		time.Sleep(80 * time.Millisecond)
+		if got := clkReg.fallbackScans.Load(); got != 2 {
+			t.Fatalf("fallbackScans during second 5s cooldown = %d, want 2", got)
+		}
+
+		// Create the transcript with unanswered tool_use, then cross the 5s cooldown.
+		u := `{"type":"user","uuid":"ue4","message":{"role":"user","content":"uname"}}` + "\n"
+		a := `{"type":"assistant","uuid":"ae4","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_e4","name":"Bash","input":{"command":"uname"}}]}}` + "\n"
+		r := `{"type":"user","uuid":"re4","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_e4","content":"Linux"}]}}` + "\n"
+		if err := os.WriteFile(logPath, []byte(u+a), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		advance(2*time.Second + 100*time.Millisecond)
+		dl = time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) && clkReg.fallbackScans.Load() < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := clkReg.fallbackScans.Load(); got != 3 {
+			t.Fatalf("fallbackScans when transcript appeared = %d, want 3", got)
+		}
+
+		// Request stays pending while unanswered, and polling now reads cached fallbackPath directly (no more scans).
+		select {
+		case res := <-resCh:
+			t.Fatalf("request falsely released before tool_result: %+v", res)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Append tool_result WITHOUT advancing clock: active polling resolves it promptly with zero extra scans!
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(r)
+		_ = f.Close()
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("request was not released after transcript was found and tool_result arrived")
+		}
+		if got := clkReg.fallbackScans.Load(); got != 3 {
+			t.Fatalf("fallbackScans after cached polling resolved = %d, want 3", got)
 		}
 	})
 }

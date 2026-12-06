@@ -15,22 +15,23 @@ import (
 )
 
 var (
-	// launchFlagTokenRE redacts the launch token value after --launch (bare,
-	// --launch=..., single/double-quoted, JSON-escaped, or shell-escaped inside
-	// --settings JSON), replacing it with "…".
-	launchFlagTokenRE = regexp.MustCompile(`(--launch(?:=|[ \t]+)(?:\\*['"])*)([^\s'"\\,}\]]+)`)
+	// launchFlagTokenRE redacts the launch token value after any spelling
+	// accepted by Go's flag parser (-launch, --launch, -launch=..., --launch=...,
+	// bare, single/double-quoted flag or value, JSON-escaped, or shell-escaped
+	// inside --settings JSON), replacing it with "…".
+	launchFlagTokenRE = regexp.MustCompile(`((?:^|[\s'"\\,;(&|])--?launch(?:=|(?:\\*['"])*[ \t]+)(?:\\*['"])*)([^\s'"\\,}\]]+)`)
 	launchJSONTokenRE = regexp.MustCompile(`("(?:launch_token|launchToken)"\s*:\s*")([^"]*)`)
 )
 
 // redactPermLaunchTokens masks Corral permission launch tokens in process
-// command lines (both direct `--launch <token>` hook argv and `--settings` JSON
-// containing the inline PermissionRequest hook command) before returning them
-// to the browser or logs.
+// command lines (both direct `-launch`/`--launch <token>` hook argv and
+// `--settings` JSON containing the inline PermissionRequest hook command)
+// before returning them to the browser or logs.
 func redactPermLaunchTokens(s string) string {
 	if s == "" {
 		return s
 	}
-	if strings.Contains(s, "--launch") {
+	if strings.Contains(s, "-launch") {
 		s = launchFlagTokenRE.ReplaceAllString(s, "${1}…")
 	}
 	if strings.Contains(s, "launch_token") || strings.Contains(s, "launchToken") {

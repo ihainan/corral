@@ -19,6 +19,7 @@ import (
 
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -63,42 +64,66 @@ type permScopeKey struct {
 }
 
 // permLaunchTarget maps one gateway-minted Claude Code launch token to the
-// exact Corral owner, host, and target (either a herdr web session + pane, or
-// a tmux socket + immutable tmux session ID [+ pane when known]).
+// exact Corral owner, host, and remote target (either a herdr server socket +
+// workspace + pane, or a tmux socket + immutable tmux session ID [+ pane when
+// known]). Tokens never bind to a Corral web session ID so restored tabs and
+// additional tabs of the same owner attached to the same pane continue routing.
 type permLaunchTarget struct {
-	OwnerID       int64
-	HostID        int64
-	SessionID     string
-	Pane          string // herdr pane ID (required match when non-empty)
-	TmuxSession   string // newly created tmux session name (tmux launches; fallback only when TmuxSessionID is empty)
-	TmuxSessionID string // immutable tmux $N session ID set at creation (never changed by later opens)
-	TmuxSocket    string // tmux socket (tmux launches)
-	TmuxPane      string // initial tmux %N pane ID (tmux launches)
-	CreatedAt     time.Time
+	OwnerID         int64
+	HostID          int64
+	HerdrSocket     string   // herdr server socket path (hashed into token as HerdrSocketHash)
+	HerdrSocketHash [16]byte // SHA-256("corral-herdr-socket-v1:" + HerdrSocket)[:16]
+	HerdrWorkspace  string   // herdr workspace ID (optional; matched when snapshot reports one)
+	Pane            string   // herdr pane ID (required match for herdr launches)
+	TmuxSession     string   // newly created tmux session name (tmux launches; fallback only when TmuxSessionID is empty)
+	TmuxSessionID   string   // immutable tmux $N session ID set at creation (never changed by later opens)
+	TmuxSocket      string   // tmux socket (tmux launches)
+	TmuxPane        string   // initial tmux %N pane ID (tmux launches)
+	CreatedAt       time.Time
+}
+
+func herdrSocketHash(socket string) [16]byte {
+	var out [16]byte
+	if socket == "" {
+		return out
+	}
+	sum := sha256.Sum256([]byte("corral-herdr-socket-v1:" + socket))
+	copy(out[:], sum[:16])
+	return out
+}
+
+func (t permLaunchTarget) herdrSocketHash() [16]byte {
+	if t.HerdrSocketHash != ([16]byte{}) {
+		return t.HerdrSocketHash
+	}
+	return herdrSocketHash(t.HerdrSocket)
 }
 
 func (t permLaunchTarget) isTmux() bool {
-	return t.Pane == "" && (t.TmuxSessionID != "" || t.TmuxSession != "")
+	return t.Pane == "" && t.HerdrSocket == "" && t.HerdrSocketHash == ([16]byte{}) && (t.TmuxSessionID != "" || t.TmuxSession != "")
 }
 
-// permSessionCtx identifies the caller's web session and bound tmux identity
-// when checking visibility or authorization for a PermissionRequest.
+// permSessionCtx identifies the caller's web session and bound mux identity
+// (herdr server socket/workspace/pane or tmux socket/session id/pane) when
+// checking visibility or authorization for a PermissionRequest.
 type permSessionCtx struct {
-	OwnerID       int64
-	HostID        int64
-	WebSessionID  string
-	Persistence   string
-	TmuxSession   string
-	TmuxSessionID string
-	TmuxSocket    string
-	Pane          string
+	OwnerID        int64
+	HostID         int64
+	WebSessionID   string
+	Persistence    string
+	HerdrSocket    string
+	HerdrWorkspace string
+	TmuxSession    string
+	TmuxSessionID  string
+	TmuxSocket     string
+	Pane           string
 }
 
 func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 	if sess == nil {
 		return permSessionCtx{}
 	}
-	return permSessionCtx{
+	ctx := permSessionCtx{
 		OwnerID:       sess.OwnerID,
 		HostID:        sess.HostID,
 		WebSessionID:  sess.ID,
@@ -108,6 +133,26 @@ func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 		TmuxSocket:    sess.CurrentTmuxSocket(),
 		Pane:          pane,
 	}
+	if ctx.Persistence == store.PersistHerdr {
+		ctx.HerdrSocket, _ = sess.CurrentHerdrIdentity()
+	}
+	return ctx
+}
+
+func (s *Server) permSessionCtx(sess *term.Session, pane string) permSessionCtx {
+	ctx := permSessionCtxFromSession(sess, pane)
+	if s == nil || sess == nil || ctx.Persistence != store.PersistHerdr {
+		return ctx
+	}
+	if sock := s.herdrSocks.get(sess.ID); sock != "" {
+		ctx.HerdrSocket = sock
+	}
+	if pane != "" {
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.WorkspaceID != "" {
+			ctx.HerdrWorkspace = hp.WorkspaceID
+		}
+	}
+	return ctx
 }
 
 type permPendingEntry struct {
@@ -206,14 +251,22 @@ func encodePermLaunchPayload(target permLaunchTarget) ([]byte, error) {
 		buf = appendLenString(buf, target.TmuxPane)
 		return buf, nil
 	}
-	if target.SessionID == "" {
-		return nil, errors.New("herdr launch token requires session id")
+	sockHash := target.herdrSocketHash()
+	if sockHash == ([16]byte{}) {
+		return nil, errors.New("herdr launch token requires herdr socket")
+	}
+	if target.Pane == "" || !herdrPaneID.MatchString(target.Pane) {
+		return nil, errors.New("herdr launch token requires valid pane id")
+	}
+	if target.HerdrWorkspace != "" && !herdrPaneID.MatchString(target.HerdrWorkspace) {
+		return nil, errors.New("invalid herdr workspace id")
 	}
 	buf = append(buf, permLaunchKindHerdr)
 	buf = binary.AppendUvarint(buf, uint64(target.OwnerID))
 	buf = binary.AppendUvarint(buf, uint64(target.HostID))
 	buf = binary.AppendUvarint(buf, uint64(issuedAt))
-	buf = appendLenString(buf, target.SessionID)
+	buf = append(buf, sockHash[:]...)
+	buf = appendLenString(buf, target.HerdrWorkspace)
 	buf = appendLenString(buf, target.Pane)
 	return buf, nil
 }
@@ -243,15 +296,26 @@ func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
 	}
 	switch kind {
 	case permLaunchKindHerdr:
-		sid, rem, ok := readLenString(rem)
-		if !ok || sid == "" {
+		if len(rem) < len(tgt.HerdrSocketHash) {
+			return permLaunchTarget{}, false
+		}
+		copy(tgt.HerdrSocketHash[:], rem[:len(tgt.HerdrSocketHash)])
+		rem = rem[len(tgt.HerdrSocketHash):]
+		if tgt.HerdrSocketHash == ([16]byte{}) {
+			return permLaunchTarget{}, false
+		}
+		ws, rem, ok := readLenString(rem)
+		if !ok {
+			return permLaunchTarget{}, false
+		}
+		if ws != "" && !herdrPaneID.MatchString(ws) {
 			return permLaunchTarget{}, false
 		}
 		pane, rem, ok := readLenString(rem)
-		if !ok || len(rem) != 0 {
+		if !ok || len(rem) != 0 || pane == "" || !herdrPaneID.MatchString(pane) {
 			return permLaunchTarget{}, false
 		}
-		tgt.SessionID = sid
+		tgt.HerdrWorkspace = ws
 		tgt.Pane = pane
 		return tgt, true
 	case permLaunchKindTmux:
@@ -329,6 +393,9 @@ func (p *permHookStore) mintLaunchToken(target permLaunchTarget) (string, error)
 	if target.CreatedAt.IsZero() {
 		target.CreatedAt = p.now()
 	}
+	if !target.isTmux() && target.HerdrSocketHash == ([16]byte{}) && target.HerdrSocket != "" {
+		target.HerdrSocketHash = herdrSocketHash(target.HerdrSocket)
+	}
 	body, err := encodePermLaunchPayload(target)
 	if err != nil {
 		return "", err
@@ -359,7 +426,7 @@ func (p *permHookStore) verifyLaunchToken(token string) (permLaunchTarget, bool)
 	if signer == nil {
 		return permLaunchTarget{}, false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(token)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || len(raw) < 2+sha256.Size {
 		return permLaunchTarget{}, false
 	}
@@ -501,6 +568,47 @@ func (p *permHookStore) matchingTmuxPanes(ctx permSessionCtx) []string {
 		if _, dup := seen[tgt.TmuxPane]; !dup {
 			seen[tgt.TmuxPane] = struct{}{}
 			panes = append(panes, tgt.TmuxPane)
+		}
+	}
+	for _, ent := range b.pending {
+		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
+			continue
+		}
+		record(p.targetForEntryLocked(ent.req.LaunchToken, ent.target))
+	}
+	for _, rec := range b.resolved {
+		if now.Sub(rec.at) > permOutcomeTTL {
+			continue
+		}
+		record(p.targetForEntryLocked(rec.req.LaunchToken, rec.target))
+	}
+	return panes
+}
+
+// matchingHerdrPanes returns the deduplicated herdr pane IDs for any pending
+// or recently resolved herdr PermissionRequests matching ctx's owner, host,
+// and herdr socket. It never mutates any launch target.
+func (p *permHookStore) matchingHerdrPanes(ctx permSessionCtx) []string {
+	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" || ctx.Persistence != store.PersistHerdr || ctx.HerdrSocket == "" {
+		return nil
+	}
+	ctxHash := herdrSocketHash(ctx.HerdrSocket)
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
+	if b == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var panes []string
+	record := func(tgt permLaunchTarget) {
+		if tgt.isTmux() || tgt.Pane == "" || tgt.herdrSocketHash() != ctxHash {
+			return
+		}
+		if _, dup := seen[tgt.Pane]; !dup {
+			seen[tgt.Pane] = struct{}{}
+			panes = append(panes, tgt.Pane)
 		}
 	}
 	for _, ent := range b.pending {
@@ -835,11 +943,18 @@ func matchesLaunchTarget(ctx permSessionCtx, tgt permLaunchTarget) bool {
 		}
 		return true
 	}
-	if tgt.SessionID == "" || tgt.SessionID != ctx.WebSessionID {
+	if ctx.Persistence != store.PersistHerdr || ctx.HerdrSocket == "" {
 		return false
 	}
-	if tgt.Pane != "" {
-		return ctx.Pane == tgt.Pane
+	tgtHash := tgt.herdrSocketHash()
+	if tgtHash == ([16]byte{}) || herdrSocketHash(ctx.HerdrSocket) != tgtHash {
+		return false
+	}
+	if tgt.Pane == "" || ctx.Pane != tgt.Pane {
+		return false
+	}
+	if tgt.HerdrWorkspace != "" && ctx.HerdrWorkspace != "" && ctx.HerdrWorkspace != tgt.HerdrWorkspace {
+		return false
 	}
 	return true
 }
@@ -950,23 +1065,28 @@ func hasHostUserRef(refs []gw.HostUserRef, ownerID, hostID int64) bool {
 }
 
 func (s *Server) wakeMatchingPermissionSessions(tgt permLaunchTarget) {
-	if s == nil || s.events == nil {
+	if s == nil || s.events == nil || s.terms == nil {
 		return
 	}
 	if !tgt.isTmux() {
-		if tgt.SessionID != "" {
-			s.events.WakeConvoForPermission(tgt.OwnerID, tgt.HostID, tgt.SessionID, tgt.Pane)
+		if tgt.Pane == "" {
+			return
 		}
-		return
-	}
-	if s.terms == nil {
+		for _, sess := range s.terms.Active(tgt.OwnerID, tgt.HostID) {
+			if sess == nil {
+				continue
+			}
+			if matchesLaunchTarget(s.permSessionCtx(sess, tgt.Pane), tgt) {
+				s.events.WakeConvoForPermission(tgt.OwnerID, tgt.HostID, sess.ID, tgt.Pane)
+			}
+		}
 		return
 	}
 	for _, sess := range s.terms.Active(tgt.OwnerID, tgt.HostID) {
 		if sess == nil {
 			continue
 		}
-		if matchesLaunchTarget(permSessionCtxFromSession(sess, ""), tgt) {
+		if matchesLaunchTarget(s.permSessionCtx(sess, ""), tgt) {
 			s.events.WakeConvoForTmuxPermission(tgt.OwnerID, tgt.HostID, sess.ID, tgt.TmuxPane)
 		}
 	}
@@ -1047,9 +1167,19 @@ func (s *Server) bindTmuxPermissionLaunches(sess *term.Session) {
 	if s == nil || sess == nil || s.events == nil || sess.CurrentPersistence() != "tmux" {
 		return
 	}
-	panes := s.permHooks.matchingTmuxPanes(permSessionCtxFromSession(sess, ""))
+	panes := s.permHooks.matchingTmuxPanes(s.permSessionCtx(sess, ""))
 	for _, pane := range panes {
 		s.events.WakeConvoForTmuxPermission(sess.OwnerID, sess.HostID, sess.ID, pane)
+	}
+}
+
+func (s *Server) bindHerdrPermissionLaunches(sess *term.Session) {
+	if s == nil || sess == nil || s.events == nil || sess.CurrentPersistence() != store.PersistHerdr {
+		return
+	}
+	panes := s.permHooks.matchingHerdrPanes(s.permSessionCtx(sess, ""))
+	for _, pane := range panes {
+		s.events.WakeConvoForPermission(sess.OwnerID, sess.HostID, sess.ID, pane)
 	}
 }
 
@@ -1064,7 +1194,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	if agent != "" && agent != "claude" {
 		return
 	}
-	req, outcome := s.permHooks.matchForConversation(permSessionCtxFromSession(sess, pane), agent)
+	req, outcome := s.permHooks.matchForConversation(s.permSessionCtx(sess, pane), agent)
 	ans.PermissionRequest = req
 	ans.PermissionOutcome = outcome
 }
@@ -1274,10 +1404,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Fail closed: the request's launch token MUST exist and match this caller's
-	// owner, host, and either herdr session+pane or bound tmux session id+socket
-	// (and pane when the request has one).
+	// owner, host, and either herdr server+pane (and workspace when known) or
+	// bound tmux session id+socket (and pane when the request has one).
 	target, tokOK := s.permHooks.lookupLaunch(lookup.req.LaunchToken)
-	if !tokOK || !matchesLaunchTarget(permSessionCtxFromSession(sess, pane), target) {
+	if !tokOK || !matchesLaunchTarget(s.permSessionCtx(sess, pane), target) {
 		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 		return
 	}

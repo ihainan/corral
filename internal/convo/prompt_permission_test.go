@@ -404,4 +404,44 @@ func TestClaudePermissionTrackerReal21334Shapes(t *testing.T) {
 			t.Fatal("tr2 should resolve after second result arrives")
 		}
 	})
+
+	t.Run("real 2.1.334 sequence: A approved, A result written, B tool_use written, B registers and binds to B", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-seq","version":"2.1.334","message":{"role":"user","content":"run A then B"}}` + "\n"
+		toolA := `{"type":"assistant","uuid":"a-seq-1","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01SeqA","name":"Bash","input":{"command":"echo A","description":"first"}}]}}` + "\n"
+		resA := `{"type":"user","uuid":"r-seq-1","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01SeqA","content":"A","is_error":false}]},"toolUseResult":{"stdout":"A\n","stderr":"","interrupted":false,"isImage":false}}` + "\n"
+		toolB := `{"type":"assistant","uuid":"a-seq-2","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01SeqB","name":"Bash","input":{"command":"echo B","description":"second"}}]}}` + "\n"
+		resBReject := `{"type":"user","uuid":"r-seq-2","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01SeqB","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]},"toolUseResult":"User rejected tool use"}` + "\n"
+
+		// A registers when tool_use A is already in transcript.
+		trA := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"echo A","description":"first"}`)}
+		trA.Init([]byte(u + toolA))
+		if trA.MatchedID != "toolu_01SeqA" {
+			t.Fatalf("trA.MatchedID = %q, want toolu_01SeqA", trA.MatchedID)
+		}
+
+		// After A is decided and resA + toolB are written, B registers (including with an extra normalized hook field
+		// so Pass 2 identifying field binds uniquely among calls without a result).
+		trB := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"echo B","description":"second","timeout":120000}`)}
+		trB.Init([]byte(u + toolA + resA + toolB))
+		if trB.MatchedID != "toolu_01SeqB" {
+			t.Fatalf("trB.MatchedID = %q, want toolu_01SeqB", trB.MatchedID)
+		}
+		if trB.CheckResolved([]byte(u + toolA + resA + toolB)) {
+			t.Fatal("B must stay pending before its own result")
+		}
+		if !trB.CheckResolved([]byte(u + toolA + resA + toolB + resBReject)) {
+			t.Fatal("B must resolve when its rejection tool_result arrives")
+		}
+
+		// Also verify repeated identical command: A already has a result, so B binds only to unanswered tool_use B.
+		toolBSame := `{"type":"assistant","uuid":"a-seq-3","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01SeqBSame","name":"Bash","input":{"command":"echo A","description":"first"}}]}}` + "\n"
+		trBSame := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"echo A","description":"first","timeout":120000}`)}
+		trBSame.Init([]byte(u + toolA + resA + toolBSame))
+		if trBSame.MatchedID != "toolu_01SeqBSame" {
+			t.Fatalf("trBSame.MatchedID = %q, want toolu_01SeqBSame (answered A must never be a candidate)", trBSame.MatchedID)
+		}
+		if trBSame.CheckResolved([]byte(u + toolA + resA + toolBSame)) {
+			t.Fatal("trBSame must stay pending while only A has a result")
+		}
+	})
 }

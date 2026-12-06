@@ -500,10 +500,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	}
 	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
 		if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
-			OwnerID:   sess.OwnerID,
-			HostID:    sess.HostID,
-			SessionID: sess.ID,
-			Pane:      pane,
+			OwnerID:        sess.OwnerID,
+			HostID:         sess.HostID,
+			HerdrSocket:    socket,
+			HerdrWorkspace: ws,
+			Pane:           pane,
 		}); terr == nil {
 			how.permHookLaunch = tok
 		}

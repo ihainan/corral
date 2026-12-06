@@ -33,35 +33,31 @@ const (
 	// session transcript for terminal resolution of pending PermissionRequests.
 	DefaultPermissionPollInterval = 400 * time.Millisecond
 
+	// DefaultPermissionFallbackScanInterval bounds how often a negative
+	// session_id fallback transcript scan may be retried for a single request.
+	DefaultPermissionFallbackScanInterval = 5 * time.Second
+
 	maxResolvedHistory   = 256
 	maxPermMetadataBytes = 4096
 )
 
 // PermissionRegistryOptions configures a PermissionRegistry (mainly for tests).
 type PermissionRegistryOptions struct {
-	Validator    *PathValidator
-	Reader       *capReader
-	Emit         func(eventName string, data any) (proto.Event, error)
-	Logger       *slog.Logger
-	MaxPending   int
-	HoldTimeout  time.Duration
-	PollInterval time.Duration
-	NowFn        func() time.Time
+	Validator            *PathValidator
+	Reader               *capReader
+	Emit                 func(eventName string, data any) (proto.Event, error)
+	Logger               *slog.Logger
+	MaxPending           int
+	HoldTimeout          time.Duration
+	PollInterval         time.Duration
+	FallbackScanInterval time.Duration
+	NowFn                func() time.Time
 }
 
 type permTranscriptCache struct {
 	mu           sync.Mutex
-	scanned      bool
-	fallbackPath string // "" when scanned=true caches a negative scan result
-}
-
-func (c *permTranscriptCache) hasFallbackOrUnscanned() bool {
-	if c == nil {
-		return true
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return !c.scanned || c.fallbackPath != ""
+	fallbackPath string    // non-empty once a fallback transcript path was found
+	lastScanAt   time.Time // timestamp of the most recent fallback scan attempt
 }
 
 type pendingPermEntry struct {
@@ -93,14 +89,15 @@ type permAdmission struct {
 // first-decision-wins answers, and releases hooks when answered in the
 // terminal, when the hook connection closes, or when the hold deadline expires.
 type PermissionRegistry struct {
-	val          *PathValidator
-	rd           *capReader
-	emit         func(eventName string, data any) (proto.Event, error)
-	log          *slog.Logger
-	maxPending   int
-	holdTimeout  time.Duration
-	pollInterval time.Duration
-	nowFn        func() time.Time
+	val                  *PathValidator
+	rd                   *capReader
+	emit                 func(eventName string, data any) (proto.Event, error)
+	log                  *slog.Logger
+	maxPending           int
+	holdTimeout          time.Duration
+	pollInterval         time.Duration
+	fallbackScanInterval time.Duration
+	nowFn                func() time.Time
 
 	mu            sync.Mutex
 	closed        bool
@@ -125,21 +122,26 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 	if pollInterval <= 0 {
 		pollInterval = DefaultPermissionPollInterval
 	}
+	fallbackScanInterval := opts.FallbackScanInterval
+	if fallbackScanInterval <= 0 {
+		fallbackScanInterval = DefaultPermissionFallbackScanInterval
+	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &PermissionRegistry{
-		val:          opts.Validator,
-		rd:           opts.Reader,
-		emit:         opts.Emit,
-		log:          opts.Logger,
-		maxPending:   maxPending,
-		holdTimeout:  holdTimeout,
-		pollInterval: pollInterval,
-		nowFn:        nowFn,
-		pending:      make(map[string]*pendingPermEntry),
-		resolved:     make(map[string]resolvedPermRecord),
+		val:                  opts.Validator,
+		rd:                   opts.Reader,
+		emit:                 opts.Emit,
+		log:                  opts.Logger,
+		maxPending:           maxPending,
+		holdTimeout:          holdTimeout,
+		pollInterval:         pollInterval,
+		fallbackScanInterval: fallbackScanInterval,
+		nowFn:                nowFn,
+		pending:              make(map[string]*pendingPermEntry),
+		resolved:             make(map[string]resolvedPermRecord),
 	}
 }
 
@@ -364,7 +366,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 
 	var pollC <-chan time.Time
 	var ticker *time.Ticker
-	if info.TranscriptPath != "" || (info.SessionID != "" && txCache.hasFallbackOrUnscanned()) {
+	if info.TranscriptPath != "" || isSafeSessionLogID(info.SessionID) {
 		ticker = time.NewTicker(r.pollInterval)
 		defer ticker.Stop()
 		pollC = ticker.C
@@ -853,16 +855,21 @@ func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID 
 				return tail, ok
 			}
 			cache.mu.Lock()
-			if cache.scanned {
+			if cache.fallbackPath != "" {
 				cachedPath := cache.fallbackPath
 				cache.mu.Unlock()
-				if cachedPath == "" {
-					return nil, false
-				}
 				return r.readValidatedClaudeTail(cachedPath)
 			}
+			now := r.nowFn()
+			if !cache.lastScanAt.IsZero() {
+				elapsed := now.Sub(cache.lastScanAt)
+				if elapsed >= 0 && elapsed < r.fallbackScanInterval {
+					cache.mu.Unlock()
+					return nil, false
+				}
+			}
 			foundPath, tail, ok := r.scanFallbackTranscript(sid)
-			cache.scanned = true
+			cache.lastScanAt = r.nowFn()
 			if ok {
 				cache.fallbackPath = foundPath
 			}
