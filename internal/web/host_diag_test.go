@@ -846,8 +846,7 @@ func TestHostProbeEndpointAndDiagnosticsResponse(t *testing.T) {
 		if !strings.Contains(cmd, "proc_stat") {
 			return nil
 		}
-		parts := strings.Split(cmd, " ")
-		nonce := strings.Trim(parts[len(parts)-1], "'")
+		nonce := hostCapsNonce(cmd)
 		return func(ch ssh.Channel) {
 			fmt.Fprintf(ch, "%s os=Linux\n%s machine=x86_64\n%s distro=alpine\n%s proc_stat=readable\n%s proc_environ=readable\n%s python3=installed\n%s python3_ver=Python 3.12.2\n%s python3_sqlite3=missing\n%s in_container=yes\n%s is_wsl=no\n%s tmux=installed\n%s tmux_ver=tmux 3.4\n%s tmux_sessions=no\n%s herdr=missing\n",
 				nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce, nonce)

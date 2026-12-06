@@ -44,16 +44,16 @@ func TestRemoteSessionAlreadyGone(t *testing.T) {
 
 func TestEndSessionCommands(t *testing.T) {
 	vc := tmuxVerifySessionCommand("work-1", "$7")
-	if !strings.Contains(vc, `display-message -p -t "=$1:"`) || !strings.Contains(vc, `#{session_id}`) || !strings.Contains(vc, `has-session -t "$2"`) || !strings.HasSuffix(vc, ` 'work-1' '$7'`) {
+	if !strings.Contains(vc, `list-sessions -F "#{session_id}${us}#{session_name}"`) || !strings.HasSuffix(vc, ` 'work-1' '$7' ''`) {
 		t.Fatalf("unexpected tmuxVerifySessionCommand: %s", vc)
 	}
 	// Invalid session IDs are stripped so kill-session never targets by name.
 	kcBad := tmuxKillSessionCommand("work-1")
-	if !strings.HasSuffix(kcBad, ` ''`) {
+	if !strings.HasSuffix(kcBad, ` '' ''`) {
 		t.Fatalf("expected non-$id target to be rejected, got: %s", kcBad)
 	}
 	tc := tmuxKillSessionCommand("$7")
-	if !strings.Contains(tc, `sleep 0.5; exec tmux -u kill-session -t "$1"`) || !strings.HasSuffix(tc, ` '$7'`) {
+	if !strings.Contains(tc, `sleep 0.5; exec_tmux kill-session -t "$1"`) || !strings.HasSuffix(tc, ` '$7' ''`) {
 		t.Fatalf("unexpected tmuxKillSessionCommand: %s", tc)
 	}
 	hcNamed := herdrStopSessionCommand("dev-2")
@@ -120,26 +120,43 @@ LOG="` + logFile + `"
 MAP="` + tmuxMap + `"
 ATT="` + attachedDir + `"
 if [ "$1" = "-u" ]; then shift; fi
+if [ "$1" = "-L" ] || [ "$1" = "-S" ]; then shift 2; fi
 cmd="$1"; shift
 case "$cmd" in
-  list-sessions)
+  list-sessions|ls)
+    fmt=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-F" ]; then fmt="$2"; shift 2; continue; fi
+      shift
+    done
+    us=$(printf '\037')
     while read -r nm sid; do
-      [ -n "$nm" ] && printf '%s|1|1\n' "$nm"
+      [ -n "$nm" ] || continue
+      case "$fmt" in
+        *'#{session_windows}'*) printf '%s%s1%s1%s%s\n' "$sid" "$us" "$us" "$us" "$nm" ;;
+        *'#{session_id}'*) printf '%s%s%s\n' "$sid" "$us" "$nm" ;;
+        *) printf '%s|1|1\n' "$nm" ;;
+      esac
     done < "$MAP"
     exit 0
     ;;
   display-message)
-    # display-message -p -t "=name:" '#{session_id}'
     targ=""
+    fmt=""
     while [ $# -gt 0 ]; do
       if [ "$1" = "-t" ]; then targ="$2"; shift 2; continue; fi
+      if [ "$1" != "-p" ]; then fmt="$1"; fi
       shift
     done
     nm="${targ#=}"
     nm="${nm%:}"
     while read -r n sid; do
-      if [ "$n" = "$nm" ]; then
-        printf '%s\n' "$sid"
+      if [ "$n" = "$nm" ] || [ "$sid" = "$nm" ]; then
+        case "$fmt" in
+          *'#{session_name}'*) printf '%s\n' "$n" ;;
+          *'#{pid}'*) printf '1234 /tmp/tmux-1000/default\n' ;;
+          *) printf '%s\n' "$sid" ;;
+        esac
         exit 0
       fi
     done < "$MAP"
@@ -717,7 +734,7 @@ func TestEndSessionUserTmuxAndHerdrWSReason(t *testing.T) {
 // history for the session owner and rejects non-owners and non-tmux sessions.
 func TestSessionScrollbackEndpoint(t *testing.T) {
 	cmd := tmuxScrollbackCommand("work")
-	if !strings.Contains(cmd, `capture-pane -p -J -S -3000 -t "=$1:"`) {
+	if !strings.Contains(cmd, `capture-pane -p -J -S -3000 -t "$tid:"`) {
 		t.Fatalf("unexpected tmuxScrollbackCommand: %s", cmd)
 	}
 	if _, err := exec.LookPath("sh"); err != nil {

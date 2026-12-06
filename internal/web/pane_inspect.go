@@ -106,9 +106,23 @@ func parseHerdrExplain(raw json.RawMessage) *paneInspectExplain {
 }
 
 const tmuxPaneInspectScript = `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-sess=$1 pane=$2 sess_id=$3
-[ -n "$sess" ] || exit 0
-cur_id=$(tmux -u display-message -p -t "=$sess:" '#{session_id}' 2>/dev/null)
+unset TMUX TMUX_PANE
+sess=$1 pane=$2 sess_id=$3 tsock=$4
+` + tmuxCmdHelperSh + `
+[ -n "$sess" ] || [ -n "$sess_id" ] || exit 0
+cur_id=""
+if [ -n "$sess" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$sess" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$sess" ] && { cur_id="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { cur_id="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
 case "$cur_id" in
   '$'[0-9]*)
     case "${cur_id#\$}" in
@@ -126,7 +140,7 @@ else
   target="$cur_id:"
 fi
 if [ -n "$pane" ]; then
-  panes=$(tmux -u list-panes -s -t "$target" -F '#{pane_id}' 2>/dev/null) || exit 0
+  panes=$(tcmd list-panes -s -t "$target" -F '#{pane_id}' 2>/dev/null) || exit 0
   in_sess=0
   while IFS= read -r p; do
     if [ "$p" = "$pane" ]; then
@@ -137,9 +151,9 @@ if [ -n "$pane" ]; then
 $panes
 EOF
   [ "$in_sess" = 1 ] || exit 0
-  line=$(tmux -u display-message -p -t "$pane" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{window_zoomed_flag}' 2>/dev/null)
+  line=$(tcmd display-message -p -t "$pane" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{window_zoomed_flag}' 2>/dev/null)
 else
-  line=$(tmux -u display-message -p -t "$target" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{window_zoomed_flag}' 2>/dev/null)
+  line=$(tcmd display-message -p -t "$target" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{window_zoomed_flag}' 2>/dev/null)
 fi
 [ -n "$line" ] || exit 0
 printf 'pane\t%s\n' "$line"
@@ -151,10 +165,15 @@ ps -t "$tdev" -o pid=,comm=,args= 2>/dev/null | head -n 16 | while IFS= read -r 
 done`
 
 func tmuxPaneInspectCommand(tmuxSession, tmuxSessionID, pane string) string {
+	return tmuxPaneInspectCommandWithSocket(tmuxSession, tmuxSessionID, pane, "")
+}
+
+func tmuxPaneInspectCommandWithSocket(tmuxSession, tmuxSessionID, pane, sock string) string {
 	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
 		tmuxSessionID = ""
 	}
-	return "sh -c " + sshx.QuoteShell(tmuxPaneInspectScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID)
+	sock = sanitizeTmuxSocketArg(sock)
+	return "sh -c " + sshx.QuoteShell(tmuxPaneInspectScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID) + " " + sshx.QuoteShell(sock)
 }
 
 func parseTmuxPaneInspect(out []byte) paneInspectResponse {
@@ -319,7 +338,7 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		boundID := sess.CurrentTmuxSessionID()
-		res, err := sshx.Exec(ctx, sess.Client(), tmuxPaneInspectCommand(sess.CurrentTmuxSession(), boundID, pane), 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(ctx, sess.Client(), tmuxPaneInspectCommandWithSocket(sess.CurrentTmuxSession(), boundID, pane, tmuxSocketOf(sess)), 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if errors.Is(err, sshx.ErrBusy) {
 			writeSSHChannelsBusy(w)
 			return

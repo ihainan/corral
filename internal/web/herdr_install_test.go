@@ -548,8 +548,7 @@ func TestHerdrInstallSanitizesRemoteOutputInAuditAndStatus(t *testing.T) {
 		if !strings.Contains(cmd, "uname -s") {
 			return nil
 		}
-		parts := strings.Split(cmd, " ")
-		nonce := strings.Trim(parts[len(parts)-1], "'")
+		nonce := hostCapsNonce(cmd)
 		return func(ch ssh.Channel) {
 			fmt.Fprintf(ch, "%s os=%s\n%s machine=%s\n%s home=%s\n%s uid=1000\n%s home_writable=1\n%s bin_state=missing\n",
 				nonce, hostileOS, nonce, hostileMach, nonce, home, nonce, nonce, nonce)
@@ -1053,7 +1052,7 @@ func TestHerdrInstallEarlierMissingProbeDoesNotClearSucceeded(t *testing.T) {
 	h.srv.herdrInstall.mu.Lock()
 	completedAt2 := h.srv.herdrInstall.jobs[[2]int64{aliceID, hostID}].completedAt
 	h.srv.herdrInstall.mu.Unlock()
-	if _, err := h.store.SaveHostCapabilitiesIfMatch(context.Background(), aliceID, hostID, hostRec.Address, hostRec.Port, hostRec.Username, hostRec.JumpHostID, &store.HostCapabilities{
+	if _, err := h.store.SaveHostCapabilitiesIfMatch(context.Background(), aliceID, hostID, hostRec.Address, hostRec.Port, hostRec.Username, hostRec.JumpHostID, hostRec.TmuxSocket, &store.HostCapabilities{
 		Herdr:     store.CapMissing,
 		CheckedAt: completedAt2.Unix() + 2,
 	}); err != nil {

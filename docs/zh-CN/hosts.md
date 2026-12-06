@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:2c4cba20246b -->
+<!-- i18n-source: docs/hosts.md sha256:af948983394d -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -77,9 +77,14 @@ Linux 主机上支持的编程智能体包括：**Claude Code**（`claude`）、
 - **仅扫描已打开的会话**：逐窗格智能体发现与后台状态轮询仅针对当前已在 Corral 中打开的 `tmux` 会话（且须位于带可读 `/proc` 的 Linux 主机上）。主机上未在 Corral 中打开的 `tmux` 会话不会在后台轮询；已打开但未检测到智能体的 `tmux` 会话显示在**其他**分组下。
 - **无单窗格直连 WebSocket PTY**：在对话侧栏与内嵌终端面板中，`tmux` 窗格使用轮询 ANSI 屏幕快照（`tmux capture-pane`）与逐键发送（`tmux send-keys`），而非实时流式 PTY（`/api/sessions/{id}/pane-ws` 对非 `herdr` 会话返回 HTTP `409`）。需要完整交互式终端时请点击**打开完整终端**。
 - **无跨窗格子智能体树与推送快捷回复按钮**：跨窗格父子子智能体嵌套以及 Web Push 快捷回复按钮仅支持 `herdr`；`tmux` 会话仍支持逐窗格状态、结构化对话、审批卡片与 Web Push/Webhook 提醒。
-- **仅支持默认服务器套接字**：不支持自定义 `tmux` 套接字（`-L <socket-name>` 与 `-S <socket-path>`）。Corral 始终针对当前用户的默认 `tmux` 服务器套接字运行 `tmux -u`。
-- **会话名称限制**：仅列出或允许接入名称匹配 `^[A-Za-z0-9_-]{1,64}$` 的 `tmux` 会话。名称包含空格、`.`、`:`、非 ASCII 字符或超过 64 个字符的会话会被跳过，因为 `tmux` 在目标语法中会转义或改写 `.` 与 `:`。
-- **会话列表数量上限**：主机打开选择器中最多展示 **100** 个 `tmux` 会话（`herdr` 会话上限同样为 **100** 个）。
+- **自定义服务器套接字**：每台主机可在**编辑主机 → 高级 → tmux 套接字**中配置自定义 `tmux` 套接字：可以填套接字名称（以 `-L <name>` 传入，须匹配 `[A-Za-z0-9_.-]{1,64}` 且不以 `-` 开头），也可以填绝对路径（以 `-S <path>` 传入，以 `/` 开头，最长 100 字节，不得包含控制字符、`\` 或 `,`；上限来自 `sockaddr_un.sun_path`，Linux 为 108 字节、macOS 为 104 字节，均含结尾的 NUL）。留空则使用当前用户的默认 `tmux` 服务器。每个已打开的 `tmux` 终端都会记录其打开时实际使用的套接字（包括默认套接字），此后修改主机的 `tmux` 套接字只影响新打开的会话，已打开终端及其监视器、对话读取与发送、重启恢复、**再开一个标签**以及从该终端新建的智能体仍沿用各自记录的套接字；`herdr` 会话及其别名不受 `tmux` 套接字变化影响。
+- **任意会话名称**：主机上已有的 `tmux` 会话，只要名称是不含控制字符、不超过 256 字节的 UTF-8 文本（包括空格、`$`、`%`、`#`、结尾的 `;`、以 `-` 开头的名称和非 ASCII 字符），都可以列出、接入和恢复。Corral 内部用不可变的 `#{session_id}`（`$N`）定位会话，不拼接基于名称的目标。在 Corral 中新建或重命名会话时，含 `#` 的名称（`tmux` 会把它当作格式串展开）和以 `;` 结尾的名称（`tmux` 命令解析会丢掉它）会被拒绝；`.` 和 `:` 会先替换为 `_` 再交给 `tmux`（与 `tmux 3.1+` 的行为一致，并兼容 `tmux 3.0a`）。
+- **会话列表分页**：主机打开选择器不再只显示前 100 个 `tmux` 会话。未打开的 `tmux` 会话超过 10 个时，选择器显示搜索框，并可通过**显示更多**每次再加载 **100** 个（`herdr` 会话仍以 100 个为上限）。
+- **已知的 `tmux` 套接字与版本限制**：
+  - **符号链接套接字被改指向**：如果 `-S` 套接字路径是符号链接，并且在终端打开后被改为指向另一个 `tmux` 服务器，结束或重命名该会话时可能作用于新的服务器。
+  - **`tmux <= 3.0` 中名称含换行**：在 `tmux` 3.0 及更早版本中，名称包含换行符的会话显示时会被截断。
+  - **共享套接字的访问**：绝对路径 `-S` 套接字能否连接，取决于 Unix 文件权限和 `tmux` 的 `server-access` 控制；指向共享的 `tmux` 服务器时，Corral 以所连接的 SSH 用户身份操作它。
+  - **`-L` 名称与 `-S` 路径锁名不同**：同一个 `tmux` 服务器若分别以 `-L` 套接字名称和其展开后的 `-S` 绝对路径表示，生成的窗格发送锁名称不同。
 
 ## 不支持的场景
 
@@ -96,7 +101,7 @@ Corral 会执行一次只读 SSH 能力探测（在测试主机连接、点击 `
 | 功能 | 依赖要求 | 常见问题与修复方法 |
 |---|---|---|
 | **智能体列表与对话视图** | Linux 主机、可读 `/proc/self/stat`、SSH 账户可读取同账户进程的 `/proc/<pid>/environ`，以及 `herdr` 或 `tmux` 会话 | - **非 Linux 主机（macOS / BSD）**：智能体发现与结构化对话依赖 Linux `/proc`；终端、SFTP 与端口转发仍可正常使用。<br>- **`/proc/self/stat` 不可读**：检查 procfs 是否挂载于 `/proc`，以及容器/沙箱策略是否允许读取 `/proc/self/stat`。<br>- **`/proc/<pid>/environ` 不可读（`hidepid` / LSM）**：检查 `/proc` 挂载选项（`hidepid`）或 Yama/LSM 策略，确保 SSH 账户能读取自身进程的 `/proc/<pid>/environ`。<br>- **仅普通 shell**：安装 `herdr`（可在主机设置中一键安装）或 `tmux`，并使用复用器会话重新打开主机。 |
-| **`tmux` 逐窗格检测** | Linux 主机（可读 `/proc/self/stat` 与 `/proc/<pid>/environ`），`PATH` 中包含 `tmux`（推荐 **`tmux >= 3.0`**） | - **缺少 `tmux`**：通过包管理器安装（`sudo apt install tmux`、`sudo dnf install tmux`、`apk add tmux`、`sudo pacman -S tmux`、`sudo zypper install tmux` 或 `brew install tmux`）。如安装在自定义路径，请软链接至 `~/.local/bin` 或 `/usr/local/bin`。<br>- **`tmux` 低于 3.0**：将 `tmux` 升级至 `3.0` 及以上，以确保格式变量（`#{session_id}`、`#{pid}`、`#{socket_path}`、选项条件表达式）与窗格抓屏行为一致。<br>- **无运行中会话 / 自定义套接字 / 嵌套**：请在同一 SSH 账户的默认套接字上启动 `tmux`（`tmux -u ls`），并避免在 `tmux` 内嵌套 `tmux`。 |
+| **`tmux` 逐窗格检测** | Linux 主机（可读 `/proc/self/stat` 与 `/proc/<pid>/environ`），`PATH` 中包含 `tmux`（推荐 **`tmux >= 3.0`**） | - **缺少 `tmux`**：通过包管理器安装（`sudo apt install tmux`、`sudo dnf install tmux`、`apk add tmux`、`sudo pacman -S tmux`、`sudo zypper install tmux` 或 `brew install tmux`）。如安装在自定义路径，请软链接至 `~/.local/bin` 或 `/usr/local/bin`。<br>- **`tmux` 低于 3.0**：将 `tmux` 升级至 `3.0` 及以上，以确保格式变量（`#{session_id}`、`#{pid}`、`#{socket_path}`、选项条件表达式）与窗格抓屏行为一致。<br>- **无运行中会话 / 自定义套接字 / 嵌套**：请用同一个 SSH 账户启动 `tmux`（使用非默认套接字时，在**编辑主机 → 高级 → tmux 套接字**中填写与之相同的 `-L` 名称或 `-S` 路径），并避免在 `tmux` 内嵌套 `tmux`。 |
 | **`herdr` 工作台** | `PATH` 中包含 `herdr >= 0.9.5`（窗格内智能体检测需 Linux 主机） | - **缺少 `herdr` 或版本低于 `0.9.5`**：在主机设置中使用**安装 herdr** / **升级 herdr** 将其部署至 `~/.local/bin/herdr`，无需 root 权限或主机联网。 |
 | **OpenCode / Devin 对话** | Linux 主机（可读 `/proc`）、`PATH` 中包含 `python3` 及 Python 标准库 `sqlite3` 模块（`python3 -I -c "import sqlite3"`） | - **缺少 `python3`**：安装 `python3`（Debian/Ubuntu 执行 `sudo apt install python3`，Alpine 执行 `apk add python3 py3-sqlite3`，RHEL/Fedora 执行 `sudo dnf install python3`，Arch 执行 `sudo pacman -S python`）。<br>- **缺少 `sqlite3` 模块**：Debian/Ubuntu 安装 `python3` 时默认包含 `sqlite3`；Alpine 执行 `apk add py3-sqlite3`；源码编译的 Python 需安装 `libsqlite3-dev` / `sqlite-devel` 后重新编译。 |
 | **实时推送与降低 SSH 通道占用（`corrald`）** *（可选）* | Linux `amd64` 或 `arm64`、已保存且可读的凭据、网关已启用 `corrald`，且 `corrald` 已安装并运行 | - **未启用 / 未安装**：该组件为可选增强项，未启用时标准 SSH 轮询仍可正常工作。可在主机设置的**辅助进程**区块授权并安装 `corrald`（无需 root 权限）。<br>- **已暂停 / 已停止 / 出错**：在主机设置中恢复、重连或重试；`corrald` 未激活时 Corral 会自动回退为标准 SSH。<br>- **每次输入密码**：改用密钥认证（或已保存密码）即可启用 `corrald`。 |

@@ -4,11 +4,28 @@
 import { formatList, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import type { HostCapabilities, HostDiagnostics } from '../api'
 
+const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
+const TMUX_SOCKET_PATH_MAX_BYTES = 100
+function hostTmuxSocketErrorKey(raw: string): I18nKey | null {
+  const s = raw.trim()
+  if (!s) return null
+  if (s.startsWith('/')) {
+    if (new TextEncoder().encode(s).length > TMUX_SOCKET_PATH_MAX_BYTES) return 'hostField.tmux_socket_too_long'
+    if (/[\\,]/.test(s)) return 'hostField.tmux_socket_chars'
+    if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return 'hostField.tmux_socket'
+    return null
+  }
+  if (s === '.' || s === '..' || s.startsWith('-') || !TMUX_SOCKET_NAME_RE.test(s)) {
+    return 'hostField.tmux_socket'
+  }
+  return null
+}
+
 // The host form, as the server checks it (internal/web/api_hosts.go
 // validateHost), in the form's order: every field at fault at once, each
 // with its message's key. The server's own answer stays the last word (a
 // key that is no longer there, a jump host that cannot be one).
-export type HostFormValues = { name: string; address: string; port: string; username: string; auth: string; credentialId: number | null; password?: string; hadPassword?: boolean }
+export type HostFormValues = { name: string; address: string; port: string; username: string; auth: string; credentialId: number | null; password?: string; hadPassword?: boolean; tmuxSocket?: string }
 const HOSTNAME = /^[A-Za-z0-9_]([A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?$/
 export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey][] {
   const out: [string, I18nKey][] = []
@@ -25,6 +42,10 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   if (v.auth === 'key' && v.credentialId === null) out.push(['credential_id', 'hostField.credential_id'])
   // (A password to save, none kept before: one must be given — review.)
   if (v.auth === 'password' && v.password !== undefined && !v.password && !v.hadPassword) out.push(['password', 'hostField.password'])
+  if (v.tmuxSocket) {
+    const sockErr = hostTmuxSocketErrorKey(v.tmuxSocket)
+    if (sockErr) out.push(['tmux_socket', sockErr])
+  }
   return out
 }
 

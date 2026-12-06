@@ -6767,7 +6767,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   have no extra subtitle. Full details live in the hover card.) */}
               <span className="convo-list-text">
                 <span className="convo-list-line">
-                  <span className="convo-list-title">{r.title}</span>
+                  <span className="convo-list-title mux-name">{r.title}</span>
                   {r.mux === 'tmux' && <span className="convo-list-mux">tmux</span>}
                   {r.reconnecting && (
                     <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
@@ -7070,7 +7070,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 ) : (
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
-                <span className="convo-list-gname">{label}</span>
+                <span className="convo-list-gname mux-name">{label}</span>
                 <span className="convo-list-gcount">{g.headerCount}</span>
                 <span className="convo-list-gend">
                   {collapsedDot && <span className={'convo-list-gdot is-' + collapsedDot} aria-hidden="true" />}
@@ -7272,7 +7272,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 {(tipRow.sessionGroup || tipSince) && (
                   <div className="convo-row-tip-row">
                     <Server size={12} aria-hidden="true" />
-                    <span className="convo-row-tip-val">{tipRow.sessionGroup || tipRow.program}</span>
+                    <span className="convo-row-tip-val mux-name">{tipRow.sessionGroup || tipRow.program}</span>
                     {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
                   </div>
                 )}

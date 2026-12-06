@@ -42,13 +42,19 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 // and while the host is as it was dialed (changed: refused too).
 // The database failing otherwise: opened all the same, not kept (it is not
 // opened again after a restart; the browser still does).
-func (s *Server) registerOpened(owner, host int64, cfg, login string) func(context.Context, *term.Session) error {
+func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSocket bool) func(context.Context, *term.Session) error {
 	return func(ctx context.Context, sess *term.Session) error {
-		if p := sess.CurrentPersistence(); p != store.PersistTmux && p != store.PersistHerdr {
+		p := sess.CurrentPersistence()
+		if p != store.PersistTmux && p != store.PersistHerdr {
 			return nil
 		}
 		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, cfg), login, s.auth.LoginRule(),
-			func(h *store.Host) bool { return hostConfig(h) == cfg })
+			func(h *store.Host) bool {
+				if explicitSocket && p == store.PersistTmux {
+					return hostConfig(h) == baseHostConfig(cfg)
+				}
+				return hostConfigFor(h, p, h.TmuxSocket) == cfg
+			})
 		switch {
 		case errors.Is(err, store.ErrNoLogin), errors.Is(err, store.ErrHostChanged):
 			return err

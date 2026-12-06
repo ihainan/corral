@@ -13,13 +13,14 @@ export function isSessionAlreadyOpen(
   kind: 'herdr' | 'tmux',
   name: string,
   isDefault = false,
+  tmuxSocket = '',
 ): boolean {
   return running.some(
     (r) =>
       r.kind === kind &&
       (kind === 'herdr'
         ? plainHerdrName(r.name) === plainHerdrName(name, isDefault)
-        : (r.name ?? '') === name),
+        : (r.name ?? '') === name && (r.tmux_socket ?? '') === tmuxSocket),
   )
 }
 
@@ -27,14 +28,61 @@ export function filterUnopenedPickerSessions(found: HostChoices): {
   herdr: HerdrChoiceSession[]
   tmux: TmuxChoiceSession[]
 } {
+  const targetSocket = found.choose.tmux_socket ?? ''
   return {
     herdr: found.choose.herdr_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'herdr', s.name, s.default)),
-    tmux: found.choose.tmux_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'tmux', s.name)),
+    tmux: found.choose.tmux_sessions.filter((s) => !isSessionAlreadyOpen(found.running, 'tmux', s.name, false, targetSocket)),
   }
 }
 
 export function openAnotherTabChoice(r: RunningSession): OpenChoice | null {
-  if (r.kind === 'tmux' && r.name) return { kind: 'tmux', name: r.name }
+  if (r.kind === 'tmux' && r.name) {
+    return {
+      kind: 'tmux',
+      name: r.name,
+      ...(r.session_id ? { session_id: r.session_id } : {}),
+      ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+    }
+  }
   if (r.kind === 'herdr') return { kind: 'herdr', name: r.name || 'default' }
   return null
+}
+
+// Page size for "Show more" pagination in the host open picker.
+export const PICKER_PAGE_SIZE = 100
+
+// Show the tmux session search box once the unopened list exceeds this threshold.
+export const PICKER_SEARCH_THRESHOLD = 10
+
+export interface PaginatedPickerSessions<T> {
+  total: number
+  filteredTotal: number
+  visible: T[]
+  hasMore: boolean
+  remaining: number
+  nextStep: number
+}
+
+// Filters sessions by case-insensitive substring on name (or display_name) and
+// slices up to `limit` items (in increments of PICKER_PAGE_SIZE).
+export function paginatePickerSessions<T extends { name: string; display_name?: string }>(
+  items: readonly T[],
+  query: string,
+  limit = PICKER_PAGE_SIZE,
+): PaginatedPickerSessions<T> {
+  const safeLimit = Math.max(PICKER_PAGE_SIZE, limit)
+  const needle = query.trim().toLowerCase()
+  const filtered = needle
+    ? items.filter((s) => s.name.toLowerCase().includes(needle) || (s.display_name ? s.display_name.toLowerCase().includes(needle) : false))
+    : [...items]
+  const visible = filtered.slice(0, safeLimit)
+  const remaining = Math.max(0, filtered.length - visible.length)
+  return {
+    total: items.length,
+    filteredTotal: filtered.length,
+    visible,
+    hasMore: remaining > 0,
+    remaining,
+    nextStep: Math.min(PICKER_PAGE_SIZE, remaining),
+  }
 }

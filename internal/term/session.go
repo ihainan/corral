@@ -54,11 +54,12 @@ const (
 )
 
 var (
-	ErrClosed          = errors.New("session closed")
-	ErrReconnecting    = errors.New("session reconnecting")
-	ErrStaleGeneration = errors.New("input belongs to a previous connection generation")
-	ErrInputBusy       = errors.New("the host is not reading input")
-	ErrTooManyViewers  = errors.New("too many open windows for this session")
+	ErrClosed              = errors.New("session closed")
+	ErrReconnecting        = errors.New("session reconnecting")
+	ErrStaleGeneration     = errors.New("input belongs to a previous connection generation")
+	ErrInputBusy           = errors.New("the host is not reading input")
+	ErrTooManyViewers      = errors.New("too many open windows for this session")
+	ErrTmuxSessionMismatch = errors.New("tmux session changed before attach")
 )
 
 const maxInputRejectPreview = 512
@@ -189,6 +190,10 @@ type Info struct {
 	// tmux or herdr session it is attached to ("" for herdr's default).
 	Persistence string `json:"persistence"`
 	MuxSession  string `json:"mux_session"`
+	// Immutable tmux #{session_id} ($N) when bound, and the actual tmux socket
+	// recorded for this terminal (always explicit for tmux, including "" for default).
+	TmuxSessionID string  `json:"tmux_session_id,omitempty"`
+	TmuxSocket    *string `json:"tmux_socket,omitempty"`
 	// NoMux is true when a plain shell was opened because tmux/herdr is
 	// missing on the host (rather than chosen on a host that has them).
 	NoMux bool `json:"no_mux,omitempty"`
@@ -230,11 +235,12 @@ type Session struct {
 	HostConfig string
 	// What the shell runs in, as in StartOptions; TmuxSession, TmuxSessionID,
 	// and DisplayName may be updated under mu when the session binds or renames.
-	Persistence    string
-	TmuxSession    string
-	TmuxSessionID  string
-	TmuxServerPID  string
+	Persistence     string
+	TmuxSession     string
+	TmuxSessionID   string
+	TmuxServerPID   string
 	TmuxSocketPath  string
+	TmuxSocket      string // configured host tmux socket (-L name or -S /abs/path; "" = default)
 	TmuxPrefix      string
 	HerdrSession    string
 	HerdrSocketPath string
@@ -328,8 +334,10 @@ func (s *Session) touchActivity() {
 type muxProbe struct {
 	okMarker []byte
 	fbMarker []byte
+	mmMarker []byte
 	hold     []byte
 	done     bool
+	mismatch bool
 	seen     int
 	maxBytes int
 	deadline time.Time
@@ -344,6 +352,7 @@ func newMuxProbe(nonce string, now time.Time) *muxProbe {
 	return &muxProbe{
 		okMarker: []byte("\x1b]777;corral-mux-ok;" + nonce + "\x07"),
 		fbMarker: []byte("\x1b]777;corral-fallback;" + nonce + "\x07"),
+		mmMarker: []byte("\x1b]777;corral-mux-mismatch;" + nonce + "\x07"),
 		maxBytes: fallbackLateMaxBytes,
 		deadline: now.Add(fallbackLateWindow),
 		ch:       make(chan bool, 1),
@@ -357,10 +366,10 @@ func (p *muxProbe) stopTimer() {
 	}
 }
 
-// filter strips the per-session mux/fallback marker from in while detection is
-// active, holding back only a trailing partial prefix of a marker across read
-// boundaries. It returns the bytes to forward and whether a fallback marker was
-// matched. Called with Session.mu held.
+// filter strips the per-session mux/fallback/mismatch marker from in while
+// detection is active, holding back only a trailing partial prefix of a marker
+// across read boundaries. It returns the bytes to forward and whether a
+// fallback marker was matched. Called with Session.mu held.
 func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 	if p == nil || p.done || len(in) == 0 {
 		return in, false
@@ -371,6 +380,19 @@ func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 		buf = append(buf, p.hold...)
 		buf = append(buf, in...)
 		p.hold = nil
+	}
+	if idx := bytes.Index(buf, p.mmMarker); idx >= 0 {
+		out := make([]byte, 0, len(buf)-len(p.mmMarker))
+		out = append(out, buf[:idx]...)
+		out = append(out, buf[idx+len(p.mmMarker):]...)
+		p.done = true
+		p.mismatch = true
+		p.stopTimer()
+		select {
+		case p.ch <- false:
+		default:
+		}
+		return out, false
 	}
 	if idx := bytes.Index(buf, p.fbMarker); idx >= 0 {
 		out := make([]byte, 0, len(buf)-len(p.fbMarker))
@@ -406,16 +428,16 @@ func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 		}
 		return buf, false
 	}
-	// Hold back a trailing partial match of either marker (always starts with ESC).
+	// Hold back a trailing partial match of any marker (always starts with ESC).
 	keep := 0
-	maxPre := max(len(p.okMarker), len(p.fbMarker)) - 1
+	maxPre := max(len(p.okMarker), max(len(p.fbMarker), len(p.mmMarker))) - 1
 	start := max(0, len(buf)-maxPre)
 	for i := start; i < len(buf); i++ {
 		if buf[i] != 0x1b {
 			continue
 		}
 		tail := buf[i:]
-		if bytes.HasPrefix(p.okMarker, tail) || bytes.HasPrefix(p.fbMarker, tail) {
+		if bytes.HasPrefix(p.okMarker, tail) || bytes.HasPrefix(p.fbMarker, tail) || bytes.HasPrefix(p.mmMarker, tail) {
 			keep = len(tail)
 			break
 		}
@@ -561,11 +583,17 @@ func (s *Session) Info() Info {
 			watching++
 		}
 	}
-	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
+	info := Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
 		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
 		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
 		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
+	if s.Persistence == "tmux" {
+		info.TmuxSessionID = s.TmuxSessionID
+		sock := s.TmuxSocket
+		info.TmuxSocket = &sock
+	}
+	return info
 }
 
 type winSeq struct {
@@ -723,6 +751,7 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 					s.TmuxSessionID = ""
 					s.TmuxServerPID = ""
 					s.TmuxSocketPath = ""
+					s.TmuxSocket = ""
 					s.TmuxPrefix = ""
 					s.HerdrSession = ""
 					s.HerdrSocketPath = ""
@@ -1921,16 +1950,14 @@ func (s *Session) CurrentTmuxSessionID() string {
 // session only if no ID is bound yet. It never replaces an already-bound ID
 // and reports whether the session is now bound to id.
 func (s *Session) SetTmuxSessionID(id string) bool {
-	if id == "" {
-		return false
-	}
+	return s.SetTmuxIdentity(id, "", "")
+}
+
+// CurrentTmuxSocket returns the configured host tmux socket (-L name or -S path), or "".
+func (s *Session) CurrentTmuxSocket() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.TmuxSessionID != "" {
-		return s.TmuxSessionID == id
-	}
-	s.TmuxSessionID = id
-	return true
+	return s.TmuxSocket
 }
 
 // CurrentTmuxServerIdentity returns the bound tmux server PID and socket path,

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -41,8 +42,13 @@ func reconnectHost(t *testing.T, h *harness, owner *client, auth string) (*testu
 	script := `#!/bin/sh
 for a in "$@"; do
   case "$a" in
-    list-sessions)
-      printf 'work|2|1|$0|1001|/tmp/tmux-reconnect/default\nother|1|0|$1|1001|/tmp/tmux-reconnect/default\nbad.name|1|0|$2|1001|/tmp/tmux-reconnect/default\n'
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*)
+          printf '$0\0372\0371\0371001\037/tmp/tmux-reconnect/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-reconnect/default\037other\n' ;;
+        *)
+          printf '$0\037work\n$1\037other\n' ;;
+      esac
       exit 0
       ;;
     display-message)
@@ -53,23 +59,25 @@ for a in "$@"; do
         prev="$b"
       done
       id='$0'
-      case "$tgt" in *=other:*|'$1'*) id='$1' ;; esac
+      nm='work'
+      case "$tgt" in '$1'*) id='$1'; nm='other' ;; esac
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '%s|1001\n' "$id"; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '%s\0371001\037/tmp/tmux-reconnect/default\n' "$id"; exit 0 ;;
           *'#{session_id}'*) printf '%s\n' "$id"; exit 0 ;;
           *'#{pid}'*) printf '1001 /tmp/tmux-reconnect/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf '%s\n' "$nm"; exit 0 ;;
         esac
       done
       exit 0
       ;;
-    attach-session)
+    attach-session|new-session)
       while IFS= read -r _line; do :; done
       exit 0
       ;;
   esac
 done
-printf 'work|2|1|$0|1001|/tmp/tmux-reconnect/default\nother|1|0|$1|1001|/tmp/tmux-reconnect/default\nbad.name|1|0|$2|1001|/tmp/tmux-reconnect/default\n'
+printf '$0\0372\0371\0371001\037/tmp/tmux-reconnect/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-reconnect/default\037other\n'
 `
 	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -325,7 +333,7 @@ func TestReconnectStopsWhenRemoteSessionGone(t *testing.T) {
 	bin := filepath.Join(home, ".local", "bin")
 	_ = os.MkdirAll(bin, 0o755)
 	tmuxBin := filepath.Join(bin, "tmux")
-	_ = os.WriteFile(tmuxBin, []byte("#!/bin/sh\nprintf 'work|1|1\\n'\n"), 0o755)
+	_ = os.WriteFile(tmuxBin, []byte("#!/bin/sh\nprintf '$0\\0371\\0371\\0371001\\037/tmp/tmux-gone/default\\037work\\n'\n"), 0o755)
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, "list-sessions")
 	}))
@@ -341,7 +349,7 @@ func TestReconnectStopsWhenRemoteSessionGone(t *testing.T) {
 	}
 
 	// Remote tmux session "work" disappears while disconnected (e.g. host rebooted).
-	_ = os.WriteFile(tmuxBin, []byte("#!/bin/sh\nprintf 'other|1|0\\n'\n"), 0o755)
+	_ = os.WriteFile(tmuxBin, []byte("#!/bin/sh\nprintf '$1\\0371\\0370\\0371001\\037/tmp/tmux-gone/default\\037other\\n'\n"), 0o755)
 	srv.DropConnections()
 
 	info := waitSessionState(t, admin, sid, term.StateLost, 5*time.Second)
@@ -520,4 +528,174 @@ func TestReconnectDisabledOrUnrecoverableUnchanged(t *testing.T) {
 		srv.DropConnections()
 		waitSessionState(t, admin, sid, term.StateLost, 3*time.Second)
 	})
+}
+
+func TestReconnectCustomTmuxSocketL(t *testing.T) {
+	h := newHarness(t)
+	setFastReconnect(h, []time.Duration{25 * time.Millisecond})
+	h.srv.reconnects.mu.Lock()
+	h.srv.reconnects.auditStableWait = 50 * time.Millisecond
+	h.srv.reconnects.mu.Unlock()
+	admin := h.admin()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argLog := filepath.Join(home, "tmux_args.log")
+	const sockName = "lab-sock"
+	const sockPath = "/tmp/tmux-custom/lab-sock"
+	const sessName = "my work | 中文"
+
+	fakeTmux := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+got_sock=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then got_sock="$a"; fi
+  prev="$a"
+done
+if [ "$got_sock" != %q ]; then
+  echo "wrong socket: $*" >&2
+  exit 99
+fi
+for a in "$@"; do
+  case "$a" in
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*)
+          printf '$0\0372\0371\0372042\037%s\037%s\n' ;;
+        *)
+          printf '$0\037%s\n' ;;
+      esac
+      exit 0
+      ;;
+    display-message)
+      for b in "$@"; do
+        case "$b" in
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '$0\0372042\037%s\n'; exit 0 ;;
+          *'#{session_id}'*) printf '$0\n'; exit 0 ;;
+          *'#{pid}'*) printf '2042 %s\n'; exit 0 ;;
+          *'#{session_name}'*) printf '%s\n'; exit 0 ;;
+        esac
+      done
+      exit 0
+      ;;
+    has-session|set-option)
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
+      exit 0
+      ;;
+  esac
+done
+exit 0
+`, argLog, sockName, sockPath, sessName, sessName, sockPath, sockPath, sessName)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sys := filepath.Join(t.TempDir(), "sys")
+	if err := os.MkdirAll(sys, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sh, err := exec.LookPath("sh"); err == nil {
+		if err := os.Symlink(sh, filepath.Join(sys, "sh")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "attach-session")
+	}, "PATH="+sys))
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name":        "custom-sock-box",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"password":    "alice-pass",
+		"tmux_socket": sockName,
+	})
+	mustStatus(t, hr, 201, "create host")
+	hostID := hr.json()["id"].(float64)
+
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": sessName, "session_id": "$0"},
+	})
+	mustStatus(t, r, 201, "open tmux on custom -L socket")
+	sid := r.json()["id"].(string)
+	if r.json()["tmux_socket"] != sockName || r.json()["tmux_session_id"] != "$0" {
+		t.Fatalf("unexpected opened info: %s", r.Body)
+	}
+
+	sess, err := h.srv.terms.Get(h.userID(admin), sid)
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
+	}
+	if srvPID, sp := sess.CurrentTmuxServerIdentity(); srvPID != "2042" || sp != sockPath {
+		t.Fatalf("bound server identity = (%q, %q), want (2042, %q)", srvPID, sp, sockPath)
+	}
+
+	// Clear the log before disconnect so we inspect only reconnect commands.
+	if err := os.WriteFile(argLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.DropConnections()
+	waitSessionState(t, admin, sid, term.StateReconnecting, 3*time.Second)
+	waitSessionState(t, admin, sid, term.StateRunning, 5*time.Second)
+
+	if sess.ConnGen() != 2 {
+		t.Fatalf("connGen = %d, want 2 after reconnect", sess.ConnGen())
+	}
+	findAuditByAction(t, h, "session.reconnect")
+
+	logBytes, err := os.ReadFile(argLog)
+	if err != nil {
+		t.Fatalf("read argLog: %v", err)
+	}
+	logText := string(logBytes)
+	var sawProbe, sawVerify, sawAttach bool
+	for _, line := range strings.Split(logText, "\n") {
+		if !strings.Contains(line, "-L "+sockName) {
+			continue
+		}
+		if strings.Contains(line, "list-sessions") {
+			sawProbe = true
+		}
+		if strings.Contains(line, "display-message") && strings.Contains(line, "-t $0") {
+			sawVerify = true
+		}
+		if strings.Contains(line, "attach-session") && strings.Contains(line, "-t $0") {
+			sawAttach = true
+		}
+	}
+	if !sawProbe || !sawVerify || !sawAttach {
+		t.Fatalf("reconnect did not use -L %s for probe/verify/attach (probe=%v verify=%v attach=%v):\n%s",
+			sockName, sawProbe, sawVerify, sawAttach, logText)
+	}
+
+	// Changing the host's tmux_socket while reconnecting stops reconnect with host_changed.
+	srv.SetRejectDials(true)
+	srv.DropConnections()
+	waitSessionState(t, admin, sid, term.StateReconnecting, 3*time.Second)
+
+	ur := admin.do("PUT", fmt.Sprintf("/api/hosts/%d", int64(hostID)), map[string]any{
+		"name":        "custom-sock-box",
+		"address":     "127.0.0.1",
+		"port":        srv.Addr.Port,
+		"username":    "alice",
+		"auth":        "password",
+		"tmux_socket": "other-sock",
+	})
+	mustStatus(t, ur, 200, "update host tmux_socket")
+
+	info := waitSessionState(t, admin, sid, term.StateLost, 5*time.Second)
+	if info["reason_code"] != ReconnectReasonHostChanged {
+		t.Fatalf("reason_code = %v, want %q (info=%+v)", info["reason_code"], ReconnectReasonHostChanged, info)
+	}
 }

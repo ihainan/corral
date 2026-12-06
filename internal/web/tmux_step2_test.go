@@ -657,9 +657,15 @@ func TestTmuxStep2CorraldProtocolCompat(t *testing.T) {
 		}
 	})
 
-	t.Run("non_default_socket_falls_back_to_ssh", func(t *testing.T) {
+	t.Run("non_default_socket_falls_back_to_ssh_without_feature", func(t *testing.T) {
 		var rpcCount atomic.Int32
-		srv, sess, sshCount := newCompatEnv(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+		feats := make([]string, 0, len(proto.DefaultFeatures()))
+		for _, f := range proto.DefaultFeatures() {
+			if f != proto.FeatureTmuxCustomSocket {
+				feats = append(feats, f)
+			}
+		}
+		srv, sess, sshCount := newCompatEnv(t, feats, func(conn net.Conn, req proto.Request) {
 			if req.Method == proto.MethodPaneSend || req.Method == proto.MethodAgentLocate {
 				rpcCount.Add(1)
 			}
@@ -674,7 +680,44 @@ func TestTmuxStep2CorraldProtocolCompat(t *testing.T) {
 			t.Fatalf("custom socket runGated = (%q, %v), want ssh fallback ok", string(out), err)
 		}
 		if rpcCount.Load() != 0 || sshCount.Load() != 1 {
-			t.Fatalf("custom socket must fall back to SSH: rpc=%d ssh=%d", rpcCount.Load(), sshCount.Load())
+			t.Fatalf("custom socket without feature must fall back to SSH: rpc=%d ssh=%d", rpcCount.Load(), sshCount.Load())
+		}
+	})
+
+	t.Run("non_default_socket_uses_corrald_with_feature", func(t *testing.T) {
+		var gotSend proto.PaneSendParams
+		var gotLocate proto.AgentLocateParams
+		srv, sess, sshCount := newCompatEnv(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+			switch req.Method {
+			case proto.MethodPaneSend:
+				_ = json.Unmarshal(req.Params, &gotSend)
+				resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-sock-ok\n")})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			case proto.MethodAgentLocate:
+				_ = json.Unmarshal(req.Params, &gotLocate)
+				resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte("tmux=%1 504 /dev/pts/1\x00panetty=/dev/pts/1\x00")})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			}
+		})
+		out, err := srv.runGated(context.Background(), sess, gatedReq{
+			Gate: "enter", Mode: "tmux", Session: "work",
+			TmuxSessionID: "$0", TmuxServerPID: "504", TmuxSocket: "/tmp/tmux-1000/custom",
+			Pane: "%1", PID: 100, Start: 200, SID: "11111111-1111-4111-8111-111111111111",
+			Keys: []string{"Up"}, What: "reply",
+		})
+		if err != nil || string(out) != "corrald-sock-ok\n" {
+			t.Fatalf("custom socket corrald runGated = (%q, %v), want corrald-sock-ok", string(out), err)
+		}
+		if gotSend.TmuxSocket != "/tmp/tmux-1000/custom" || sshCount.Load() != 0 {
+			t.Fatalf("pane.send socket=%q ssh=%d, want /tmp/tmux-1000/custom and 0", gotSend.TmuxSocket, sshCount.Load())
+		}
+		if _, ok := srv.tryCorraldLocate(context.Background(), sess, proto.AgentLocateParams{
+			Mode: "tmux", TmuxName: "work", TmuxPane: "%1", TmuxSocket: "/tmp/tmux-1000/custom",
+		}); !ok {
+			t.Fatal("tryCorraldLocate with custom socket feature expected ok=true")
+		}
+		if gotLocate.TmuxSocket != "/tmp/tmux-1000/custom" {
+			t.Fatalf("agent.locate socket = %q, want /tmp/tmux-1000/custom", gotLocate.TmuxSocket)
 		}
 	})
 }

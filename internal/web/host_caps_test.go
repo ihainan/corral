@@ -316,7 +316,7 @@ func TestHostCapsScriptAgentPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Fake tmux executes the pane inner command via /bin/sh -c.
-				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\n[ \"$1\" = -u ] && shift\nif [ \"$1\" = -L ] || [ \"$1\" = -S ]; then shift 2; fi\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '$1 %1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				tmuxCmd := agentTmuxCmd("s1", home, "codex", "", agentStart{})
@@ -364,7 +364,7 @@ exit 2
 			if err := os.WriteFile(fishBin, []byte(fishScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\n[ \"$1\" = -u ] && shift\nif [ \"$1\" = -L ] || [ \"$1\" = -S ]; then shift 2; fi\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '$2 %2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			// hostCapsScript detects both fish-profile claude and nvm codex.
@@ -609,8 +609,7 @@ func TestHostTestProbesCachesCapabilitiesAndInstallHints(t *testing.T) {
 			return nil
 		}
 		// Extract the nonce argument (last single-quoted arg in `sh -c '...' corral '<nonce>'`).
-		parts := strings.Split(cmd, " ")
-		nonce := strings.Trim(parts[len(parts)-1], "'")
+		nonce := hostCapsNonce(cmd)
 		return func(ch ssh.Channel) {
 			fmt.Fprintf(ch, "%s os=Linux\n%s machine=x86_64\n%s tmux=installed\n%s tmux_ver=tmux 3.4\n%s herdr=missing\n",
 				nonce, nonce, nonce, nonce, nonce)
@@ -818,7 +817,7 @@ func TestCapabilityCacheWriteChecksHostIdentity(t *testing.T) {
 	capsB := &store.HostCapabilities{Tmux: store.CapMissing, Herdr: store.CapInstalled, OS: "Darwin", Arch: "arm64", CheckedAt: 1700000002}
 
 	// Matching identity writes cache.
-	if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, host.Address, host.Port, host.Username, host.JumpHostID, capsA); err != nil || !updated {
+	if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, host.Address, host.Port, host.Username, host.JumpHostID, host.TmuxSocket, capsA); err != nil || !updated {
 		t.Fatalf("SaveHostCapabilitiesIfMatch match: updated=%v err=%v", updated, err)
 	}
 	got, err := h.srv.store.Host(ctx, uid, hostID)
@@ -826,21 +825,23 @@ func TestCapabilityCacheWriteChecksHostIdentity(t *testing.T) {
 		t.Fatalf("expected capsA saved, got %+v %v", got, err)
 	}
 
-	// Mismatched address, port, username, or jump_host_id must NOT overwrite capsA.
+	// Mismatched address, port, username, jump_host_id, or tmux_socket must NOT overwrite capsA.
 	otherJump := int64(999)
 	mismatches := []struct {
 		addr string
 		port int
 		user string
 		jump *int64
+		sock string
 	}{
-		{"10.9.9.9", host.Port, host.Username, host.JumpHostID},
-		{host.Address, host.Port + 1, host.Username, host.JumpHostID},
-		{host.Address, host.Port, "other-user", host.JumpHostID},
-		{host.Address, host.Port, host.Username, &otherJump},
+		{"10.9.9.9", host.Port, host.Username, host.JumpHostID, host.TmuxSocket},
+		{host.Address, host.Port + 1, host.Username, host.JumpHostID, host.TmuxSocket},
+		{host.Address, host.Port, "other-user", host.JumpHostID, host.TmuxSocket},
+		{host.Address, host.Port, host.Username, &otherJump, host.TmuxSocket},
+		{host.Address, host.Port, host.Username, host.JumpHostID, "other-sock"},
 	}
 	for i, m := range mismatches {
-		if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, m.addr, m.port, m.user, m.jump, capsB); err != nil || updated {
+		if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, m.addr, m.port, m.user, m.jump, m.sock, capsB); err != nil || updated {
 			t.Fatalf("mismatch %d: updated=%v err=%v, want updated=false err=nil", i, updated, err)
 		}
 		got, err = h.srv.store.Host(ctx, uid, hostID)
@@ -848,4 +849,16 @@ func TestCapabilityCacheWriteChecksHostIdentity(t *testing.T) {
 			t.Fatalf("mismatch %d overwrote cached capabilities: %+v %v", i, got.Capabilities, err)
 		}
 	}
+}
+
+// hostCapsNonce: the gateway's nonce in a host-capability probe command
+// (`sh -c '<script>' corral '<nonce>' '<tmux socket>'`), the first argument
+// after the script's name.
+func hostCapsNonce(cmd string) string {
+	_, rest, ok := strings.Cut(cmd, " corral ")
+	if !ok {
+		return ""
+	}
+	arg, _, _ := strings.Cut(rest, " ")
+	return strings.Trim(arg, "'")
 }

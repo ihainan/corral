@@ -96,20 +96,27 @@ endpoint_sh = sys.argv[2]  # (codex_ep and what it uses: the scan's own, run for
 known = set(sys.argv[3].split(',')) if len(sys.argv) > 3 and sys.argv[3] else set()
 target = sys.argv[4] if len(sys.argv) > 4 else ''  # (a pane whose title is read now, as herdr has it: a press's)
 PATH = os.path.expanduser('~/.local/bin') + ':' + os.path.expanduser('~/bin') + ':/opt/homebrew/bin:/usr/local/bin:' + os.environ.get('PATH', '')
-# ("tmux": the panes of the user's tmux server, the default one, by the TMUX
+# ("tmux" or "tmux:<socket>": the panes of the user's tmux server, by the TMUX
 # and TMUX_PANE its programs are given — as herdr's by HERDR_SOCKET_PATH and
 # HERDR_PANE_ID.)
-tmux = sock == 'tmux'
+tmux = sock == 'tmux' or sock.startswith('tmux:')
+tmux_spec = sock[5:] if sock.startswith('tmux:') else ''
+def tmux_base():
+    if tmux_spec.startswith('/'):
+        return ['tmux', '-u', '-S', tmux_spec]
+    if tmux_spec:
+        return ['tmux', '-u', '-L', tmux_spec]
+    return ['tmux', '-u']
 tsock = ''
 if tmux:
     try:
-        tsock = subprocess.run(['tmux', 'display-message', '-p', '#{socket_path}'], capture_output=True, timeout=5, env=dict(os.environ, PATH=PATH)).stdout.decode('utf-8', 'replace').strip()
+        tsock = subprocess.run(tmux_base() + ['display-message', '-p', '#{socket_path}'], capture_output=True, timeout=5, env=dict(os.environ, PATH=PATH)).stdout.decode('utf-8', 'replace').strip()
     except Exception:
         tsock = ''
 def title_now(pane):
     if tmux:
         try:
-            r = subprocess.run(['tmux', '-u', 'display-message', '-p', '-t', pane, '#{pane_title}'], capture_output=True, timeout=5, env=dict(os.environ, PATH=PATH))
+            r = subprocess.run(tmux_base() + ['display-message', '-p', '-t', pane, '#{pane_title}'], capture_output=True, timeout=5, env=dict(os.environ, PATH=PATH))
             return r.stdout.decode('utf-8', 'replace').rstrip('\n') if r.returncode == 0 else None
         except Exception:
             return None
@@ -828,11 +835,19 @@ func (s *Server) codexTmuxNamed(ctx context.Context, sess *term.Session, p *conv
 	return c, ok
 }
 
+func codexTmuxSocketArg(sock string) string {
+	sock = sanitizeTmuxSocketArg(sock)
+	if sock == "" {
+		return "tmux"
+	}
+	return "tmux:" + sock
+}
+
 func (s *Server) codexTmuxNamedWith(ctx context.Context, sess *term.Session, p *convoProc, l convoLocated, interactive bool) (codexPane, bool, error) {
 	if p == nil || p.agent != "codex" || !tmuxPane.MatchString(p.tmuxPane) {
 		return codexPane{}, false, nil
 	}
-	panes, err := s.codexPanes.runInteractive(ctx, sess, "tmux", p.tmuxPane, interactive)
+	panes, err := s.codexPanes.runInteractive(ctx, sess, codexTmuxSocketArg(tmuxSocketOf(sess)), p.tmuxPane, interactive)
 	if err != nil {
 		return codexPane{}, false, err
 	}

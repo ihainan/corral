@@ -147,6 +147,7 @@ export interface Host {
   jump_host_id: number | null // reached through this host of the user's
   persistence: 'none' | 'tmux' | 'herdr'
   tmux_session: string
+  tmux_socket?: string
   herdr_session: string
   created_at: number
   updated_at: number
@@ -193,6 +194,8 @@ export interface SessionInfo {
   meta?: HerdrSummary | TmuxSummary | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
+  tmux_session_id?: string // immutable tmux #{session_id} ($N)
+  tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
@@ -219,26 +222,38 @@ export interface SessionPreview {
 export interface OpenChoice {
   kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new'
   name?: string
+  session_id?: string
+  tmux_socket?: string
+  listed_socket?: string
 }
 
 // What a host has to open, as the gateway found it.
 export interface HostChoices {
   choose: {
     tmux: boolean
-    tmux_sessions: { name: string; windows: number; attached: boolean }[]
+    tmux_socket?: string
+    tmux_sessions: { id?: string; name: string; windows: number; attached: boolean }[]
     herdr: boolean
     herdr_sessions: { name: string; display_name?: string; default: boolean; running: boolean }[]
     unknown?: boolean
     corrald_running?: boolean
     experience_level?: ExperienceLevel
   }
-  running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; display_name?: string; title: string; created_at: number }[]
+  running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; session_id?: string; tmux_socket?: string; display_name?: string; title: string; created_at: number }[]
   pending: string
 }
 
 // choiceOf is what a running terminal was opened as.
 export function choiceOf(s: SessionInfo): OpenChoice | undefined {
-  if (s.persistence === 'tmux') return { kind: 'tmux', name: s.mux_session ?? '' }
+  if (s.persistence === 'tmux') {
+    const sessionId = s.tmux_session_id || (s.meta?.t === 'tmux' ? s.meta.session_id : undefined)
+    return {
+      kind: 'tmux',
+      name: s.mux_session ?? '',
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(s.tmux_socket !== undefined ? { tmux_socket: s.tmux_socket } : {}),
+    }
+  }
   if (s.persistence === 'herdr') return { kind: 'herdr', name: s.mux_session ?? '' }
   if (s.persistence === 'none') return { kind: 'shell' }
   return undefined
@@ -465,6 +480,10 @@ export class ApiError extends Error {
     }
     if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
       return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
+    }
+    if (this.code === 'invalid_session_name') {
+      if (this.extra.reason === 'tmux_hash') return t('sessionRename.tmuxNoHash')
+      if (this.extra.reason === 'tmux_trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
     }
     const key = 'error.' + this.code
     if (hasKey(key)) return t(key)

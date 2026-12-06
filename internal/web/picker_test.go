@@ -33,8 +33,13 @@ func pickerHost(t *testing.T, h *harness, admin *client, withTmux bool, auth str
 		os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
 for a in "$@"; do
   case "$a" in
-    list-sessions)
-      printf 'work|2|1|$0|1001|/tmp/tmux-picker/default\nother|1|0|$1|1001|/tmp/tmux-picker/default\nbad.name|1|0|$2|1001|/tmp/tmux-picker/default\n'
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*)
+          printf '$0\0372\0371\0371001\037/tmp/tmux-picker/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-picker/default\037other\n' ;;
+        *)
+          printf '$0\037work\n$1\037other\n' ;;
+      esac
       exit 0
       ;;
     display-message)
@@ -45,19 +50,25 @@ for a in "$@"; do
         prev="$b"
       done
       id='$0'
-      case "$tgt" in *=other:*|'$1'*) id='$1' ;; esac
+      nm='work'
+      case "$tgt" in '$1'*) id='$1'; nm='other' ;; esac
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '%s|1001\n' "$id"; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '%s\0371001\037/tmp/tmux-picker/default\n' "$id"; exit 0 ;;
           *'#{session_id}'*) printf '%s\n' "$id"; exit 0 ;;
           *'#{pid}'*) printf '1001 /tmp/tmux-picker/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf '%s\n' "$nm"; exit 0 ;;
         esac
       done
       exit 0
       ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
+      exit 0
+      ;;
   esac
 done
-printf 'work|2|1|$0|1001|/tmp/tmux-picker/default\nother|1|0|$1|1001|/tmp/tmux-picker/default\nbad.name|1|0|$2|1001|/tmp/tmux-picker/default\n'
+printf '$0\0372\0371\0371001\037/tmp/tmux-picker/default\037work\n$1\0371\0370\0371001\037/tmp/tmux-picker/default\037other\n'
 `), 0o755)
 	}
 	if len(herdrList) > 0 {
@@ -137,8 +148,8 @@ func TestPickerListsAndOpensOverTheSameConnection(t *testing.T) {
 	if r.json()["persistence"] != "none" {
 		t.Fatalf("shell: %s", r.Body)
 	}
-	// What cannot be opened.
-	for _, o := range []map[string]any{{"kind": "tmux", "name": "bad.name"}, {"kind": "tmux"}, {"kind": "sh"}, {"kind": "shell", "name": "x"}} {
+	// What cannot be opened (control chars, missing name/id, unknown kind, shell with name).
+	for _, o := range []map[string]any{{"kind": "tmux", "name": "bad\nname"}, {"kind": "tmux", "name": "bad\x1bname"}, {"kind": "tmux"}, {"kind": "sh"}, {"kind": "shell", "name": "x"}} {
 		mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": o}), 400, "bad choice")
 	}
 }
@@ -213,8 +224,8 @@ func TestPickerNamedNewTmuxSession(t *testing.T) {
 		t.Fatalf("expected pending token for retry: %s", r.Body)
 	}
 
-	// Invalid names ('.' and ':') rejected with 400 invalid_session_name.
-	for _, bad := range []string{"bad.name", "bad:name", "with space", strings.Repeat("a", 65)} {
+	// Invalid names (control characters or >256 bytes) rejected with 400 invalid_session_name.
+	for _, bad := range []string{"bad\nname", "bad\x1bname", "bad\x00name", strings.Repeat("a", 257)} {
 		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": map[string]any{"kind": "tmux_new", "name": bad}})
 		if r.Status != 400 || r.code() != "invalid_session_name" {
 			t.Fatalf("bad tmux_new %q: %d %s", bad, r.Status, r.Body)
@@ -408,11 +419,14 @@ func TestAuxNoTmuxDoesNotDowngradeRealTmuxSession(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(sysWithTmux, "tmux"), []byte("#!/bin/sh\nprintf 'in-tmux\\r\\n'\nread _x\n"), 0o755)
 
+	// (The terminal's own start/attach scripts look the session up too, with
+	// list-sessions/display-message: they run as the terminal, with tmux.)
 	auxExec := testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message")
+		return !isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
+			(strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message"))
 	}, "PATH="+sysOnly)
 	ptyExec := testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "new-session")
+		return isTmuxSessionStart(cmd) || strings.Contains(cmd, "attach-session")
 	}, "PATH="+sysWithTmux)
 	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
 		if fn := auxExec(cmd); fn != nil {

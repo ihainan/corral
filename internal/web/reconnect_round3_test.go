@@ -41,15 +41,25 @@ func TestReconnectWSStaleGenFrameRejectedAndNewGenAccepted(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
 for a in "$@"; do
   case "$a" in
-    list-sessions) printf 'work|1|1|$0|1001|/tmp/tmux-ws/default\n'; exit 0 ;;
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*) printf '$0\0371\0371\0371001\037/tmp/tmux-ws/default\037work\n' ;;
+        *) printf '$0\037work\n' ;;
+      esac
+      exit 0 ;;
     display-message)
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '$0|1001\n'; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '$0\0371001\037/tmp/tmux-ws/default\n'; exit 0 ;;
           *'#{session_id}'*) printf '$0\n'; exit 0 ;;
           *'#{pid}'*) printf '1001 /tmp/tmux-ws/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf 'work\n'; exit 0 ;;
         esac
       done
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
       exit 0
       ;;
   esac
@@ -200,6 +210,10 @@ for a in "$@"; do
   case "$a" in
     list-sessions) printf 'work|1|1\n'; exit 0 ;;
     display-message) echo missing; exit 11 ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
+      exit 0
+      ;;
   esac
 done
 exit 0
@@ -503,15 +517,25 @@ func TestReconnectJumpHostEditedAfterTargetGateStopsHostChanged(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tbin, "tmux"), []byte(`#!/bin/sh
 for a in "$@"; do
   case "$a" in
-    list-sessions) printf 'work|1|1|$0|1001|/tmp/tmux-jump/default\n'; exit 0 ;;
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*) printf '$0\0371\0371\0371001\037/tmp/tmux-jump/default\037work\n' ;;
+        *) printf '$0\037work\n' ;;
+      esac
+      exit 0 ;;
     display-message)
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '$0|1001\n'; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '$0\0371001\037/tmp/tmux-jump/default\n'; exit 0 ;;
           *'#{session_id}'*) printf '$0\n'; exit 0 ;;
           *'#{pid}'*) printf '1001 /tmp/tmux-jump/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf 'work\n'; exit 0 ;;
         esac
       done
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
       exit 0
       ;;
   esac
@@ -758,15 +782,25 @@ func TestReconnectDelayedAttachExitAfter200msAuditsFailure(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte(`#!/bin/sh
 for a in "$@"; do
   case "$a" in
-    list-sessions) printf 'work|1|1|$0|1001|/tmp/tmux-delay/default\n'; exit 0 ;;
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*) printf '$0\0371\0371\0371001\037/tmp/tmux-delay/default\037work\n' ;;
+        *) printf '$0\037work\n' ;;
+      esac
+      exit 0 ;;
     display-message)
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '$0|1001\n'; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '$0\0371001\037/tmp/tmux-delay/default\n'; exit 0 ;;
           *'#{session_id}'*) printf '$0\n'; exit 0 ;;
           *'#{pid}'*) printf '1001 /tmp/tmux-delay/default\n'; exit 0 ;;
+          *'#{session_name}'*) printf 'work\n'; exit 0 ;;
         esac
       done
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
       exit 0
       ;;
   esac

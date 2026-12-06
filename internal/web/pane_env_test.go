@@ -663,6 +663,7 @@ func TestTmuxPaneEnvOwnershipCheckAndRename(t *testing.T) {
 STATE="` + stateFile + `"
 PANES="` + paneFile + `"
 if [ "$1" = "-u" ]; then shift; fi
+if [ "$1" = "-L" ] || [ "$1" = "-S" ]; then shift 2; fi
 cmd="$1"; shift
 resolve_name() {
   want="${1#=}"
@@ -676,9 +677,22 @@ resolve_name() {
   return 1
 }
 case "$cmd" in
-  list-sessions)
+  list-sessions|ls)
+    fmt=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -F) fmt="$2"; shift 2;;
+        *) shift;;
+      esac
+    done
+    us=$(printf '\037')
     while IFS='	' read -r sid n; do
-      [ -n "$n" ] && printf '%s|1|1\n' "$n"
+      [ -n "$n" ] || continue
+      case "$fmt" in
+        *'#{session_windows}'*) printf '%s%s1%s1%s%s\n' "$sid" "$us" "$us" "$us" "$n" ;;
+        *'#{session_id}'*) printf '%s%s%s\n' "$sid" "$us" "$n" ;;
+        *) printf '%s|1|1\n' "$n" ;;
+      esac
     done < "$STATE"
     exit 0
     ;;
@@ -765,18 +779,30 @@ case "$cmd" in
         done < "$PANES"
         exit 1
         ;;
-      =*:*|\$*:*)
+      =*:*|\$*:*|\$*)
         want_raw="${target#=}"
         want_raw="${want_raw%:*}"
-        if [ "$fmt" = '#{session_id}' ]; then
-          while IFS='	' read -r sid sname; do
-            if [ "$sid" = "$want_raw" ] || [ "$sname" = "$want_raw" ]; then
-              printf '%s\n' "$sid"
-              exit 0
-            fi
-          done < "$STATE"
-          exit 1
-        fi
+        case "$fmt" in
+          '#{session_id}')
+            while IFS='	' read -r sid sname; do
+              if [ "$sid" = "$want_raw" ] || [ "$sname" = "$want_raw" ]; then
+                printf '%s\n' "$sid"
+                exit 0
+              fi
+            done < "$STATE"
+            exit 1
+            ;;
+          '#{session_name}')
+            want=$(resolve_name "$target") || exit 1
+            printf '%s\n' "$want"
+            exit 0
+            ;;
+          *'#{pid}'*)
+            resolve_name "$target" >/dev/null || exit 1
+            printf '1234 /tmp/tmux-1000/default\n'
+            exit 0
+            ;;
+        esac
         want=$(resolve_name "$target") || exit 1
         while IFS='	' read -r pid sess ppid; do
           if [ "$sess" = "$want" ]; then
@@ -1062,6 +1088,7 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		if failAttachResolve.Load() &&
 			strings.Contains(cmd, "#{session_id}") &&
+			!isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
 			!strings.Contains(cmd, "/proc/") &&
 			!strings.Contains(cmd, "#{pane_id}") &&
 			!strings.Contains(cmd, "rename-session") {
@@ -1404,6 +1431,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		if failAttachResolve.Load() &&
 			strings.Contains(cmd, "#{session_id}") &&
+			!isTmuxSessionStart(cmd) && !strings.Contains(cmd, "attach-session") &&
 			!strings.Contains(cmd, "/proc/") &&
 			!strings.Contains(cmd, "#{pane_id}") &&
 			!strings.Contains(cmd, "rename-session") {

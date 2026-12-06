@@ -2134,6 +2134,9 @@ func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest s
 	if sess.CurrentPersistence() == store.PersistTmux {
 		sid := sess.CurrentTmuxSessionID()
 		srvPID, sock := sess.CurrentTmuxServerIdentity()
+		if sock == "" {
+			sock = sess.CurrentTmuxSocket()
+		}
 		if sid == "" || !tmuxPane.MatchString(pane) {
 			return "", "", false
 		}

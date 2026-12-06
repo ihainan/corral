@@ -1513,7 +1513,7 @@ func (s *Store) UpdateCorraldCrashWindowByBinding(
 func (s *Store) ListUserCorraldHosts(ctx context.Context, userID int64) ([]*Host, []*CorraldHost, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT h.id, h.owner_id, h.name, h.address, h.port, h.username, h.auth, h.credential_id,
-		       h.persistence, h.tmux_session, h.herdr_session, h.created_at, h.updated_at, h.last_connected_at,
+		       h.persistence, h.tmux_session, h.tmux_socket, h.herdr_session, h.created_at, h.updated_at, h.last_connected_at,
 		       h.conn_version, h.version, h.jump_host_id, `+corraldHostQualifiedCols+`
 		FROM hosts h
 		JOIN corrald_hosts ch ON ch.host_id = h.id
@@ -1532,7 +1532,7 @@ func (s *Store) ListUserCorraldHosts(ctx context.Context, userID int64) ([]*Host
 		var filesJSON, pausedJSON, failedJSON string
 		if err := rows.Scan(
 			&h.ID, &h.OwnerID, &h.Name, &h.Address, &h.Port, &h.Username, &h.Auth, &cred,
-			&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt,
+			&h.Persistence, &h.TmuxSession, &h.TmuxSocket, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt,
 			&h.ConnVersion, &h.Version, &jump,
 			&ch.HostID, &ch.State, &consentBy, &ch.ConsentAt,
 			&ch.BoundFingerprint, &ch.BoundUsername, &ch.BoundGateway,

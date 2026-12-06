@@ -1084,7 +1084,7 @@ func TestRound4Fix2_TmuxStartFailedClosedTrue(t *testing.T) {
 	var scriptMode atomic.Int32 // 1=exit3 exited, 2=exit1 new-session failed, 3=exit4 kill failed, 4=EOF drop
 	srv := h.sshServer(dir)
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
-		if !strings.Contains(cmd, "tmux new-session") {
+		if !strings.Contains(cmd, "tcmd new-session") {
 			return nil
 		}
 		return func(ch ssh.Channel) {

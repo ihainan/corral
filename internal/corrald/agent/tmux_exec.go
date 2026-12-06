@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -40,11 +41,11 @@ var (
 
 	tmuxSessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	tmuxSessionIDRe   = regexp.MustCompile(`^\$[0-9]+$`)
-	tmuxDigitsRe      = regexp.MustCompile(`^[0-9]+$`)
-	tmuxPaneIDRe      = regexp.MustCompile(`^%[0-9]{1,9}$`)
-	tmuxSocketNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	tmuxBufNameRe     = regexp.MustCompile(`^corral-send-[0-9]{1,10}-[0-9]{1,12}$`)
-	tmuxSingleKeyRe   = regexp.MustCompile(`^[A-Za-z0-9._/]$`)
+	tmuxDigitsRe     = regexp.MustCompile(`^[0-9]+$`)
+	tmuxPaneIDRe     = regexp.MustCompile(`^%[0-9]{1,9}$`)
+	tmuxSocketNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	tmuxBufNameRe    = regexp.MustCompile(`^corral-send-[0-9]{1,10}-[0-9]{1,12}$`)
+	tmuxSingleKeyRe  = regexp.MustCompile(`^[A-Za-z0-9._/]$`)
 
 	allowedTmuxNamedKeys = map[string]bool{
 		"Enter":  true,
@@ -69,6 +70,58 @@ func isAllowedTmuxKey(key string) bool {
 	return allowedTmuxNamedKeys[key] || tmuxSingleKeyRe.MatchString(key)
 }
 
+// IsValidTmuxSocketName reports whether s is a safe tmux -L socket name:
+// [A-Za-z0-9._-]{1,64}, not starting with '-' (option injection), and not '.' or '..'.
+func IsValidTmuxSocketName(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, "-") {
+		return false
+	}
+	return tmuxSocketNameRe.MatchString(s)
+}
+
+const maxTmuxSocketPathBytes = 100
+
+// IsValidTmuxSocketPath reports whether s is a safe tmux -S absolute socket path:
+// starts with '/', length <= 100 bytes (stays within sockaddr_un.sun_path on
+// Linux/macOS), valid UTF-8, and contains no control characters, '\', or ','.
+func IsValidTmuxSocketPath(s string) bool {
+	if s == "" || len(s) > maxTmuxSocketPathBytes || !strings.HasPrefix(s, "/") || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidTmuxSocket reports whether s is empty (default socket), a valid -L
+// socket name, or a valid -S absolute socket path.
+func ValidTmuxSocket(s string) bool {
+	if s == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "/") {
+		return IsValidTmuxSocketPath(s)
+	}
+	return IsValidTmuxSocketName(s)
+}
+
+// ValidTmuxSessionName reports whether s is a valid tmux session name:
+// 1..256 UTF-8 bytes with no control characters (spaces, '.', ':', non-ASCII allowed).
+func ValidTmuxSessionName(s string) bool {
+	if len(s) == 0 || len(s) > 256 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return false
+		}
+	}
+	return true
+}
+
 // TmuxExecutor is the single allowlisted external command runner permitted in
 // host-side corrald production code. It executes only a validated `tmux`
 // binary directly (never via a shell), with arguments restricted strictly to
@@ -77,7 +130,8 @@ type TmuxExecutor struct {
 	home       string
 	uid        uint32
 	binaryPath string // optional validated absolute path (e.g. from --tmux)
-	socketName string // optional -L <name> for isolated test servers
+	socketName string // optional -L <name>
+	socketPath string // optional -S <absPath>
 	tmuxTmpDir string // optional TMUX_TMPDIR for isolated test servers
 	timeout    time.Duration
 }
@@ -108,19 +162,47 @@ func NewTmuxExecutorWithPath(home, binaryPath string, uid uint32) *TmuxExecutor 
 // TMUX_TMPDIR for parity and integration tests.
 func (e *TmuxExecutor) SetSocketForTest(socketName, tmuxTmpDir string) {
 	e.socketName = socketName
+	e.socketPath = ""
 	e.tmuxTmpDir = tmuxTmpDir
+}
+
+// WithSocket returns a shallow copy of e configured to talk to the given tmux
+// socket spec ("" keeps e's existing socket; "/..." uses -S; name uses -L).
+func (e *TmuxExecutor) WithSocket(spec string) (*TmuxExecutor, error) {
+	if spec == "" {
+		return e, nil
+	}
+	if strings.HasPrefix(spec, "/") {
+		if !IsValidTmuxSocketPath(spec) {
+			return nil, fmt.Errorf("invalid tmux socket path %q", spec)
+		}
+		cp := *e
+		cp.socketPath = spec
+		cp.socketName = ""
+		return &cp, nil
+	}
+	if !IsValidTmuxSocketName(spec) {
+		return nil, fmt.Errorf("invalid tmux socket name %q", spec)
+	}
+	cp := *e
+	cp.socketName = spec
+	cp.socketPath = ""
+	return &cp, nil
 }
 
 func (e *TmuxExecutor) withSocket(args ...string) []string {
 	out := make([]string, 0, len(args)+2)
-	if e.socketName != "" {
+	if e.socketPath != "" {
+		out = append(out, "-S", e.socketPath)
+	} else if e.socketName != "" {
 		out = append(out, "-L", e.socketName)
 	}
 	return append(out, args...)
 }
 
 // QuerySessionPane runs `tmux -u display-message -p -t <session> "#{pane_id} #{pid} #{pane_tty} #{pane_title}"`.
-// sessionTarget may be either a session name (matched with "=<name>:") or an immutable session ID ("$N").
+// sessionTarget should be an immutable session ID ("$N", supports arbitrary session names);
+// legacy safe ASCII session names matching tmuxSessionNameRe are accepted as a fallback.
 func (e *TmuxExecutor) QuerySessionPane(ctx context.Context, sessionTarget string) ([]byte, error) {
 	assertDeclaredRead(proto.ReadPaneScreenTmux)
 	var target string
@@ -317,8 +399,13 @@ func (e *TmuxExecutor) openTrustedBinary() (*os.File, error) {
 func validateTmuxArgs(args []string) error {
 	rest := args
 	if len(rest) >= 2 && rest[0] == "-L" {
-		if !tmuxSocketNameRe.MatchString(rest[1]) {
+		if !IsValidTmuxSocketName(rest[1]) {
 			return fmt.Errorf("invalid tmux socket name %q", rest[1])
+		}
+		rest = rest[2:]
+	} else if len(rest) >= 2 && rest[0] == "-S" {
+		if !IsValidTmuxSocketPath(rest[1]) {
+			return fmt.Errorf("invalid tmux socket path %q", rest[1])
 		}
 		rest = rest[2:]
 	}

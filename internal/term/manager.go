@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -276,9 +279,11 @@ type Recorder interface {
 // StartOptions describes what to run once the SSH connection is up.
 type StartOptions struct {
 	Cols, Rows   int
-	Persistence  string // "none", "tmux" or "herdr"
-	TmuxSession  string // validated by the caller: [A-Za-z0-9_-]{1,64}
-	HerdrSession string // validated by the caller; "" attaches herdr's default session
+	Persistence   string // "none", "tmux" or "herdr"
+	TmuxSession   string // validated by the caller: 1..256 UTF-8 bytes, no control chars
+	TmuxSessionID string // optional immutable tmux #{session_id} (e.g. "$0")
+	TmuxSocket    string // optional host tmux socket (-L name or -S /abs/path; "" = default)
+	HerdrSession  string // validated by the caller; "" attaches herdr's default session
 	DisplayName  string // optional Corral display name (e.g. saved herdr alias)
 	// TmuxNew starts TmuxSession as a new session: it fails if one of that
 	// name exists, instead of attaching it.
@@ -445,11 +450,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		switch opt.Persistence {
 		case "tmux":
 			if opt.AttachOnly {
-				err = sess.Start(TmuxAttachCommand(opt.TmuxSession))
+				err = sess.Start(tmuxAttachStartCommand(opt.TmuxSession, opt.TmuxSessionID, opt.TmuxSocket))
 			} else if opt.TmuxNew {
-				err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce))
+				err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))
 			} else {
-				err = sess.Start(tmuxStartCommand(opt.TmuxSession, fallbackNonce))
+				err = sess.Start(tmuxStartCommand(opt.TmuxSession, opt.TmuxSessionID, fallbackNonce, opt.TmuxSocket))
 			}
 		case "herdr":
 			if opt.AttachOnly {
@@ -469,7 +474,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
-			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
+			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
 			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
@@ -524,14 +529,21 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	}
 	s := st.s
 	earlyFallback := false
+	tmuxMismatch := false
 	if s.mux != nil {
+		wait := fallbackWait
+		if opt.Persistence == "tmux" && opt.TmuxSessionID != "" && wait < 2*time.Second {
+			wait = 2 * time.Second
+		}
 		select {
 		case <-s.mux.ch:
-		case <-time.After(fallbackWait):
+		case <-time.After(wait):
 		case <-ctx.Done():
 		}
 		s.mu.Lock()
-		if s.Persistence == "none" && s.NoMux {
+		if s.mux.mismatch {
+			tmuxMismatch = true
+		} else if s.Persistence == "none" && s.NoMux {
 			earlyFallback = true
 		} else if !s.mux.done {
 			// Timeout only releases Start so output streams to the user; keep
@@ -543,6 +555,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			}
 		}
 		s.mu.Unlock()
+	}
+	if tmuxMismatch {
+		client.Close()
+		abandon(st)
+		return nil, ErrTmuxSessionMismatch
 	}
 	s.onEnd = func(s *Session) {
 		m.trimEnded(s.OwnerID)
@@ -652,19 +669,6 @@ func (m *Manager) handleLost(s *Session, gen uint64, oldClient *ssh.Client) {
 	s.endForGen(gen, StateLost, -1, "connection lost", "")
 }
 
-// isTmuxSessionID reports whether id has the exact form "$<digits>".
-func isTmuxSessionID(id string) bool {
-	if len(id) < 2 || id[0] != '$' {
-		return false
-	}
-	for i := 1; i < len(id); i++ {
-		if id[i] < '0' || id[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 // isPositiveDigits reports whether s consists of ASCII digits representing a positive integer.
 func isPositiveDigits(s string) bool {
 	if len(s) == 0 {
@@ -725,16 +729,17 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 		client.Close()
 		return errors.New("session is not recoverable")
 	}
-	boundID := s.CurrentTmuxSessionID()
+	boundID := sanitizeTmuxSessionID(s.CurrentTmuxSessionID())
 	boundPID, boundSock := s.CurrentTmuxServerIdentity()
 	if !isPositiveDigits(boundPID) {
 		boundPID = ""
 	}
+	tmuxSocket := s.CurrentTmuxSocket()
 	herdrSock, herdrDir := opt.HerdrSocketPath, opt.HerdrSessionDir
 	if herdrSock == "" && herdrDir == "" {
 		herdrSock, herdrDir = s.CurrentHerdrIdentity()
 	}
-	if persistence == "tmux" && !isTmuxSessionID(boundID) {
+	if persistence == "tmux" && boundID == "" {
 		client.Close()
 		return ErrRemoteSessionGone
 	}
@@ -807,7 +812,7 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 		}
 		switch persistence {
 		case "tmux":
-			err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock))
+			err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock, tmuxSocket))
 		case "herdr":
 			err = sess.Start(HerdrAttachByIdentityCommand(muxName, herdrSock, herdrDir))
 		}
@@ -999,50 +1004,173 @@ func newFallbackNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
+var (
+	tmuxSocketNameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	tmuxSessionIDRE  = regexp.MustCompile(`^\$[0-9]+$`)
+)
+
+const maxTmuxSocketPathBytes = 100
+
+// sanitizeTmuxSocket validates a tmux socket specification ("" = default,
+// absolute path without control chars, '\', or ',' up to 100 bytes for -S
+// to stay within sockaddr_un.sun_path on Linux/macOS, or socket name
+// matching [A-Za-z0-9_.-]{1,64} without leading '-' or '.'/'..' for -L).
+// Invalid values are cleared to "" as a defense-in-depth guard.
+func sanitizeTmuxSocket(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") {
+		if len(s) > maxTmuxSocketPathBytes || !utf8.ValidString(s) {
+			return ""
+		}
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\\' || r == ',' {
+				return ""
+			}
+		}
+		return s
+	}
+	if s == "." || s == ".." || strings.HasPrefix(s, "-") || !tmuxSocketNameRE.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func sanitizeTmuxSessionID(id string) string {
+	if tmuxSessionIDRE.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
+// tmuxExecHelperSh defines tcmd (for non-exec probes) and exec_tmux (for exec)
+// using $tsock: "" = default socket, /* = -S "$tsock", otherwise -L "$tsock".
+const tmuxExecHelperSh = `tcmd() { case "$tsock" in '') tmux -u "$@" ;; /*) tmux -u -S "$tsock" "$@" ;; *) tmux -u -L "$tsock" "$@" ;; esac; }; ` +
+	`exec_tmux() { case "$tsock" in '') exec tmux -u "$@" ;; /*) exec tmux -u -S "$tsock" "$@" ;; *) exec tmux -u -L "$tsock" "$@" ;; esac; }; `
+
+// tmuxFindByNameSh resolves $1 (an exact session name) to its immutable
+// #{session_id} by listing sessions instead of constructing a "=$1:" target
+// (which breaks on names starting with '$', containing ':', '.', etc.).
+// Handles both tmux 3.5a+ octal/backslash escaping and older raw-byte output.
+const tmuxFindByNameSh = `us=$(printf '\037'); ` +
+	`esc="$1"; case "$esc" in *\\*) r="$1"; esc=""; while :; do case "$r" in *\\*) esc="${esc}${r%%\\*}\\\\"; r="${r#*\\}" ;; *) esc="${esc}${r}"; break ;; esac; done ;; esac; ` +
+	`cur_id=""; ` +
+	`while IFS= read -r line; do ` +
+	`case "$line" in ` +
+	`*"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$1" ] && { cur_id="$id"; break; } ;; ` +
+	`*'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { cur_id="$id"; break; } ;; ` +
+	`esac; ` +
+	`done <<EOF
+$(tcmd ls -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+`
+
 // TmuxCommand attaches to (or creates) a named tmux session, falling back to a
 // login shell when tmux is missing. The script is fixed text; the only variable
-// part is the session name, which is validated and shell-quoted.
-func TmuxCommand(name string) string { return tmuxStartCommand(name, "") }
+// parts are validated and shell-quoted positional arguments.
+func TmuxCommand(name string) string { return tmuxStartCommand(name, "", "", "") }
 
-func tmuxStartCommand(name, nonce string) string {
+// TmuxCommandWithSocket is TmuxCommand targeting an optional tmux socket (-L name
+// or -S /abs/path) and optional immutable #{session_id} ($N).
+func TmuxCommandWithSocket(name, sessionID, sock string) string {
+	return tmuxStartCommand(name, sessionID, "", sock)
+}
+
+func tmuxStartCommand(name, sessionID, nonce, sock string) string {
+	sock = sanitizeTmuxSocket(sock)
+	sessionID = sanitizeTmuxSessionID(sessionID)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$3"; tid="$4"; ` +
+		tmuxExecHelperSh +
 		`if command -v tmux >/dev/null 2>&1; then ` +
+		`if [ -n "$tid" ]; then ` +
+		`if [ -n "$1" ]; then ` +
+		`cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
+		`[ "$cur_nm" = "$1" ] || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
+		`fi; ` +
+		`tcmd has-session -t "$tid" >/dev/null 2>&1 || { [ -n "$2" ] && printf '\033]777;corral-mux-mismatch;%s\007' "$2"; exit 1; }; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
-		`exec tmux -u new-session -A -s "$1" \; set-option -t "=$1:" -q mouse on; ` +
+		`tcmd set-option -t "$tid" -q mouse on; exec_tmux attach-session -t "$tid"; ` +
+		`fi; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
+		tmuxFindByNameSh +
+		`if [ -n "$cur_id" ]; then ` +
+		`tcmd set-option -t "$cur_id" -q mouse on; exec_tmux attach-session -t "$cur_id"; ` +
+		`fi; ` +
+		`case "$1" in *'#'*|*';') exit 1 ;; esac; ` +
+		`exec_tmux new-session -A -s "$1" \; set-option -q mouse on; ` +
 		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
 		`exec "${SHELL:-/bin/sh}" -l; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(sessionID)
 }
 
 // TmuxAttachCommand attaches the tmux session of exactly that name (no
 // prefix match), and fails where there is none or tmux is missing: no
-// session is started and no shell runs instead. Fixed script; the only
-// variable part is the validated, quoted session name.
+// session is started and no shell runs instead. Fixed script; all variable
+// parts are validated, shell-quoted positional arguments.
 // It deliberately leaves the session's mouse option alone: an attached session is
 // usually the user's own, and turning tmux mouse mode on would change how their
 // other terminals select text. The browser blocks wheel-to-arrow translation instead.
 func TmuxAttachCommand(name string) string {
+	return tmuxAttachStartCommand(name, "", "")
+}
+
+// TmuxAttachCommandWithSocket attaches a tmux session by immutable #{session_id}
+// (preferred) or exact session name lookup on the optional socket.
+func TmuxAttachCommandWithSocket(name, sessionID, sock string) string {
+	return tmuxAttachStartCommand(name, sessionID, sock)
+}
+
+func tmuxAttachStartCommand(name, sessionID, sock string) string {
+	sock = sanitizeTmuxSocket(sock)
+	sessionID = sanitizeTmuxSessionID(sessionID)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1"`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$2"; tid="$3"; ` +
+		tmuxExecHelperSh +
+		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
+		`if [ -n "$tid" ]; then ` +
+		`if [ -n "$1" ]; then cur_nm=$(tcmd display-message -p -t "$tid" '#{session_name}' 2>/dev/null) || exit 1; [ "$cur_nm" = "$1" ] || exit 1; fi; ` +
+		`exec_tmux attach-session -t "$tid"; fi; ` +
+		tmuxFindByNameSh +
+		`[ -n "$cur_id" ] || exit 1; ` +
+		`exec_tmux attach-session -t "$cur_id"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(sessionID)
 }
 
 // TmuxAttachByIDCommand verifies that tmux's immutable #{session_id} (and
-// #{pid} / socket path when known) still match the session originally attached
-// before exec'ing `tmux attach-session -t "$sessionID"`. Exits 11 on mismatch
-// or disappearance, 127 when tmux is missing; never starts a new session or
-// falls back to a shell. Fixed script with validated, shell-quoted arguments.
-func TmuxAttachByIDCommand(sessionID, serverPID, socketPath string) string {
+// #{pid} / #{socket_path} when bound) still match the session originally
+// attached on tmuxSocket (-L name, -S /abs/path, or "" for default) before
+// exec'ing `attach-session -t "$sessionID"`. Exits 11 on mismatch or
+// disappearance, 127 when tmux is missing; never starts a new session or falls
+// back to a shell. Fixed script with validated, shell-quoted arguments.
+func TmuxAttachByIDCommand(sessionID, serverPID, socketPath, tmuxSocket string) string {
+	sessionID = sanitizeTmuxSessionID(sessionID)
+	if !isPositiveDigits(serverPID) {
+		serverPID = ""
+	}
+	tmuxSocket = sanitizeTmuxSocket(tmuxSocket)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`unset TMUX TMUX_PANE; ` +
+		`tsock="$4"; ` +
+		tmuxExecHelperSh +
 		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
-		`if [ -n "$3" ]; then cur=$(tmux -u -S "$3" display-message -p -t "$1:" '#{session_id}|#{pid}' 2>/dev/null || true); ` +
-		`else cur=$(tmux -u display-message -p -t "$1:" '#{session_id}|#{pid}' 2>/dev/null || true); fi; ` +
-		`case "$cur" in "$1|"*) ;; *) exit 11 ;; esac; ` +
-		`if [ -n "$2" ] && [ "${cur#*|}" != "$2" ]; then exit 11; fi; ` +
-		`if [ -n "$3" ]; then exec tmux -u -S "$3" attach-session -t "$1"; else exec tmux -u attach-session -t "$1"; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(serverPID) + " " + sshx.QuoteShell(socketPath)
+		`[ -n "$1" ] || exit 11; ` +
+		`us=$(printf '\037'); ` +
+		`cur=$(tcmd display-message -p -t "$1" "#{session_id}${us}#{pid}${us}#{socket_path}" 2>/dev/null || true); ` +
+		`case "$cur" in ` +
+		`*"$us"*"$us"*) cid=${cur%%"$us"*}; rest=${cur#*"$us"}; cpid=${rest%%"$us"*}; csock=${rest#*"$us"} ;; ` +
+		`*'\037'*'\037'*) cid=${cur%%'\037'*}; rest=${cur#*'\037'}; cpid=${rest%%'\037'*}; csock=${rest#*'\037'} ;; ` +
+		`*) exit 11 ;; ` +
+		`esac; ` +
+		`[ "$cid" = "$1" ] || exit 11; ` +
+		`if [ -n "$2" ] && [ "$cpid" != "$2" ]; then exit 11; fi; ` +
+		`if [ -n "$3" ] && [ "$csock" != "$3" ]; then exit 11; fi; ` +
+		`exec_tmux attach-session -t "$1"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(serverPID) + " " + sshx.QuoteShell(socketPath) + " " + sshx.QuoteShell(tmuxSocket)
 }
 
 // HerdrAttachCommand is HerdrCommand with no shell where herdr is missing.
@@ -1070,19 +1198,28 @@ func HerdrAttachByIdentityCommand(name, socketPath, sessionDir string) string {
 }
 
 // TmuxNewCommand starts a new tmux session of that name, and fails (saying
-// so) if there is one already rather than attaching it. Fixed script; the
-// only variable part is the validated, quoted session name.
-func TmuxNewCommand(name string) string { return tmuxNewStartCommand(name, "") }
+// so) if there is one already rather than attaching it. Fixed script; all
+// variable parts are validated, shell-quoted positional arguments.
+func TmuxNewCommand(name string) string { return tmuxNewStartCommand(name, "", "") }
 
-func tmuxNewStartCommand(name, nonce string) string {
+// TmuxNewCommandWithSocket is TmuxNewCommand targeting an optional tmux socket.
+func TmuxNewCommandWithSocket(name, sock string) string {
+	return tmuxNewStartCommand(name, "", sock)
+}
+
+func tmuxNewStartCommand(name, nonce, sock string) string {
+	sock = sanitizeTmuxSocket(sock)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$3"; ` +
+		tmuxExecHelperSh +
 		`if command -v tmux >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
-		`exec tmux -u new-session -s "$1" \; set-option -t "=$1:" -q mouse on; ` +
+		`exec_tmux new-session -s "$1" \; set-option -q mouse on; ` +
 		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
 		`exec "${SHELL:-/bin/sh}" -l; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(sock)
 }
 
 // HerdrCommand attaches to herdr (its default session, or a named one),

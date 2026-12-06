@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -168,24 +169,120 @@ type hostBody struct {
 	Password     string `json:"password"`      // auth=password: new password (empty keeps the stored one)
 	CredentialID *int64 `json:"credential_id"` // auth=key
 	JumpHostID   *int64 `json:"jump_host_id"`  // reached through this host of the user's, or null
-	Persistence  string `json:"persistence"`
-	TmuxSession  string `json:"tmux_session"`
-	HerdrSession string `json:"herdr_session"`
+	Persistence  string  `json:"persistence"`
+	TmuxSession  string  `json:"tmux_session"`
+	TmuxSocket   *string `json:"tmux_socket"`
+	HerdrSession string  `json:"herdr_session"`
 	// Edits: the host's version the form was loaded at (see store.Host).
 	// Omitted, the edit is saved whatever changed since.
 	Version *int64 `json:"version"`
 }
 
 var (
-	// tmux rewrites "." and ":" in session names, which would break attaching
-	// by name, so they are not allowed.
-	tmuxNameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	hostnameRE = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?$`)
+	// herdrNameRE validates herdr session names (safe identifier subset).
+	herdrNameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	// tmuxNameRE is retained as an alias for herdr/default-name helpers;
+	// arbitrary tmux session names are validated by validTmuxSessionName.
+	tmuxNameRE       = herdrNameRE
+	tmuxSocketNameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	hostnameRE       = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?$`)
 	// The user name travels in the SSH protocol, never through a shell, so any
 	// visible characters are fine (e.g. "user@corp", "DOMAIN\\user").
 	sshUserRE  = regexp.MustCompile(`^[^\s\x00-\x1f\x7f]{1,255}$`)
 	tmuxUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 )
+
+// isValidTmuxSocketName reports whether s is a safe tmux -L socket name:
+// [A-Za-z0-9_.-]{1,64}, not starting with '-' (prevents CLI option injection),
+// and not '.' or '..'.
+func isValidTmuxSocketName(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, "-") {
+		return false
+	}
+	return tmuxSocketNameRE.MatchString(s)
+}
+
+// isValidTmuxSocket reports whether s is empty (default tmux socket), a valid
+// -L socket name, or a valid -S absolute socket path.
+func isValidTmuxSocket(s string) bool {
+	if s == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "/") {
+		return isValidTmuxSocketPath(s)
+	}
+	return isValidTmuxSocketName(s)
+}
+
+// validTmuxSessionName reports whether s is a valid tmux session name:
+// 1..256 UTF-8 bytes, no control characters (spaces, '.', ':', non-ASCII allowed).
+// Existing sessions on the host containing '#' or trailing ';' remain valid for
+// read-only listing, attaching, and restoration.
+func validTmuxSessionName(s string) bool {
+	if len(s) == 0 || len(s) > 256 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return false
+		}
+	}
+	return true
+}
+
+// tmuxCreateNameReason checks additional restrictions when creating or renaming
+// a tmux session: tmux expands '#' format strings (including '#(...)') and strips
+// a trailing ';' as a command separator.
+func tmuxCreateNameReason(s string) (reason, msg string) {
+	if strings.ContainsRune(s, '#') {
+		return "tmux_hash", "session name cannot contain '#'"
+	}
+	if strings.HasSuffix(s, ";") {
+		return "tmux_trailing_semicolon", "session name cannot end with ';'"
+	}
+	return "", ""
+}
+
+// validTmuxCreateName reports whether s is safe to pass to tmux new-session -s
+// or rename-session.
+func validTmuxCreateName(s string) bool {
+	if !validTmuxSessionName(s) {
+		return false
+	}
+	reason, _ := tmuxCreateNameReason(s)
+	return reason == ""
+}
+
+// tmuxSocketError returns a descriptive validation error message for a host's
+// tmux_socket setting, or "" if valid.
+func tmuxSocketError(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") {
+		if len(s) > maxTmuxSocketPathBytes {
+			return "absolute socket path must be at most 100 bytes (Unix domain socket sun_path limit)"
+		}
+		if strings.ContainsAny(s, `\,`) {
+			return "socket path cannot contain '\\' or ','"
+		}
+		if !isValidTmuxSocketPath(s) {
+			return "absolute socket path must be at most 100 bytes with no control characters, '\\', or ','"
+		}
+		return ""
+	}
+	if !isValidTmuxSocketName(s) {
+		return "must be a socket name (1–64 letters, digits, dot, dash, underscore, not starting with '-') or an absolute path starting with '/' (at most 100 bytes, no control characters, '\\', or ',')"
+	}
+	return ""
+}
+
+// tmuxNormalizedName applies tmux's own '.' and ':' -> '_' rewrite before
+// creating, renaming, or duplicate-checking sessions (required for tmux <= 3.0a
+// and consistent with tmux 3.1+).
+func tmuxNormalizedName(s string) string {
+	return strings.NewReplacer(".", "_", ":", "_").Replace(s)
+}
 
 // hostDefaultName: a host's name where none is given — its address, cut to
 // the 64 characters a name may have.
@@ -256,15 +353,26 @@ func (s *Server) validateHost(ctx context.Context, owner *store.User, hostID int
 		return &fieldError{"persistence", "must be none, tmux or herdr"}
 	}
 	b.HerdrSession = strings.TrimSpace(b.HerdrSession)
-	if b.HerdrSession != "" && !tmuxNameRE.MatchString(b.HerdrSession) {
+	if b.HerdrSession != "" && !herdrNameRE.MatchString(b.HerdrSession) {
 		return &fieldError{"herdr_session", "letters, digits, dash and underscore only"}
 	}
 	b.TmuxSession = strings.TrimSpace(b.TmuxSession)
 	if b.TmuxSession == "" {
 		b.TmuxSession = defaultTmuxSession(owner.Username)
 	}
-	if !tmuxNameRE.MatchString(b.TmuxSession) {
-		return &fieldError{"tmux_session", "letters, digits, dash and underscore only"}
+	if !validTmuxSessionName(b.TmuxSession) {
+		return &fieldError{"tmux_session", "must be 1–256 bytes with no control characters"}
+	}
+	if _, msg := tmuxCreateNameReason(b.TmuxSession); msg != "" {
+		return &fieldError{"tmux_session", msg}
+	}
+	b.TmuxSession = tmuxNormalizedName(b.TmuxSession)
+	if b.TmuxSocket != nil {
+		trimmed := strings.TrimSpace(*b.TmuxSocket)
+		if msg := tmuxSocketError(trimmed); msg != "" {
+			return &fieldError{"tmux_socket", msg}
+		}
+		*b.TmuxSocket = trimmed
 	}
 	// Hosts reached through this one need it reachable directly, with a
 	// saved credential.
@@ -390,8 +498,12 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		writeFieldError(w, err)
 		return
 	}
+	tmuxSocket := ""
+	if b.TmuxSocket != nil {
+		tmuxSocket = *b.TmuxSocket
+	}
 	h := &store.Host{OwnerID: u.ID, Name: b.Name, Address: b.Address, Port: b.Port, Username: b.Username,
-		Auth: b.Auth, Persistence: b.Persistence, TmuxSession: b.TmuxSession, HerdrSession: b.HerdrSession, JumpHostID: b.JumpHostID}
+		Auth: b.Auth, Persistence: b.Persistence, TmuxSession: b.TmuxSession, TmuxSocket: tmuxSocket, HerdrSession: b.HerdrSession, JumpHostID: b.JumpHostID}
 	switch b.Auth {
 	case store.AuthKey:
 		h.CredentialID = b.CredentialID
@@ -472,6 +584,10 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	if b.Persistence == "" {
 		b.Persistence, b.TmuxSession, b.HerdrSession = h.Persistence, h.TmuxSession, h.HerdrSession
 	}
+	if b.TmuxSocket == nil {
+		cur := h.TmuxSocket
+		b.TmuxSocket = &cur
+	}
 	if b.Auth == store.AuthPassword {
 		if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.ForbidSavedPassword {
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
@@ -490,7 +606,11 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		(b.Auth == store.AuthKey && !sameID(h.CredentialID, b.CredentialID)) || (b.Auth == store.AuthPassword && b.Password != "")
 	oldCred := h.CredentialID
 	oldAuth := h.Auth
+	tmuxSocketChanged := b.TmuxSocket != nil && h.TmuxSocket != *b.TmuxSocket
 	h.Name, h.Address, h.Port, h.Username, h.Persistence, h.TmuxSession = b.Name, b.Address, b.Port, b.Username, b.Persistence, b.TmuxSession
+	if b.TmuxSocket != nil {
+		h.TmuxSocket = *b.TmuxSocket
+	}
 	h.HerdrSession = b.HerdrSession
 	h.Auth = b.Auth
 	h.JumpHostID = b.JumpHostID
@@ -575,6 +695,9 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		s.forgetThrough(bg, u.ID, h.ID)
 		s.picks.dropHost(u.ID, h.ID)
 		s.retryReconnectNow(u.ID, h.ID)
+	} else if tmuxSocketChanged {
+		s.picks.dropHost(u.ID, h.ID)
+		s.retryReconnectNow(u.ID, h.ID)
 	}
 	s.audit(r, "host.update", hostTarget(h), map[string]any{"endpoint_changed": endpointChanged, "connection_changed": connChanged})
 	updated, _ := s.store.Host(bg, u.ID, h.ID)
@@ -646,7 +769,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 			// Borrow a running terminal SSH connection if available, else dial once.
 			cfg := hostConfig(h)
 			for _, rs := range s.terms.Running(u.ID, h.ID) {
-				if rs.HostConfig == cfg && rs.Client() != nil {
+				if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
 					sshClient = rs.Client()
 					break
 				}

@@ -348,7 +348,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		} else if kind == "claude" && claudeCfgDir != "" {
 			home = claudeCfgDir
 		}
-		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmd(name, dir, kind, home, how), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		tmuxSock := tmuxSocketOf(sess)
+		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
@@ -383,7 +384,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 			return
 		}
-		out2 := map[string]any{"tmux": name}
+		out2 := map[string]any{"tmux": name, "tmux_socket": tmuxSock}
+		if sid := tmuxMadeSessionID(string(out)); sid != "" {
+			out2["tmux_session_id"] = sid
+		}
 		if kind == "codex" && how.fork {
 			tp, ok := tmuxMadePane(sess, string(out))
 			// (Its Codex, started as the copy — review fork6-1, fork7-2.)
@@ -601,6 +605,10 @@ func agentArgs(kind string, how agentStart) []string {
 // printed after "exited" and the session closed, exit 3 (a tmux session
 // made is no agent started — review b2-4). "started" otherwise.
 func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
+	return agentTmuxCmdWithSocket(name, dir, kind, home, how, "")
+}
+
+func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock string) string {
 	q := sshx.QuoteShell
 	run := "exec " + q(kind)
 	if home != "" {
@@ -620,16 +628,20 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 	//
 	// Known limitation: outer single-quote escaping when the remote SSH account's
 	// login shell is fish has not been verified on a real fish binary.
+	sock = sanitizeTmuxSocketArg(sock)
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
-	t := q("=" + name + ":") // (that session exactly, its window: options and panes are a window's)
-	outer := agentExtraPathSh + "\nexport PATH\n" + `made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+		`made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+sid=${made%% *}
+pane_info=${made#* }
+t="${sid}:"
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
-  [ "$(tmux list-panes -t ` + t + ` -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
   echo exited
-  tmux capture-pane -p -t ` + t + ` 2>/dev/null | grep -v '^$' | tail -n 8
-  tmux kill-session -t ` + q("="+name) + ` 2>/dev/null || ! tmux has-session -t ` + q("="+name) + ` 2>/dev/null || exit 4
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
+  tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
   exit 3
 }
 # (Its login shell's profile read first, however long that takes (10 s
@@ -638,17 +650,30 @@ dead() {
 i=0
 while [ $i -lt 20 ]; do
   sleep 0.5; dead
-  [ "$(tmux list-panes -t ` + t + ` -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
   i=$((i + 1))
 done
 sleep 1.5; dead
-tmux set-option -u -t ` + t + ` remain-on-exit 2>/dev/null
+tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
 # (The pane it was made with, as tmux said on making it: the one the agent
 # runs in, whichever is active there later. Not split by the shell: zsh
 # does not split words — review fork4b-4.)
-case $made in %*' '*) echo "pane $made";; esac
+case $sid in '$'[0-9]*) echo "session $sid";; esac
+case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 	return "/bin/sh -c " + q(outer)
+}
+
+// tmuxMadeSessionID extracts the immutable tmux #{session_id} ("$N") printed by
+// agentTmuxCmdWithSocket ("session $N").
+func tmuxMadeSessionID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "session" && tmuxSessionIDRE.MatchString(f[1]) {
+			return f[1]
+		}
+	}
+	return ""
 }
 
 // isHerdrPaneShellNotReady reports whether herdr rejected `agent start --pane`

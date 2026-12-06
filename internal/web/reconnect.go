@@ -109,6 +109,7 @@ type reconnectEntry struct {
 	attempts        int
 	jumpConfig      string // hostConfig of jump host at disconnect, if any
 	connVersion     int64  // target host ConnVersion at disconnect (bumped on target or jump edits)
+	hostTmuxSocket  string // target host TmuxSocket at disconnect
 	herdrSocketPath string // discovered herdr socket path for identity-bound attach
 	herdrSessionDir string // discovered herdr session directory for identity-bound attach
 }
@@ -314,52 +315,52 @@ func (s *Server) broadcastSessionState(sess *term.Session) {
 // session and returns the jump host's current hostConfig (if any), the target
 // host's ConnVersion, and whether a tmux session was ineligible solely because
 // its remote session identity was never bound.
-func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (eligible bool, jumpCfg string, connVersion int64, unboundTmux bool) {
+func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (eligible bool, jumpCfg string, connVersion int64, hostTmuxSock string, unboundTmux bool) {
 	if s.closed.Load() || s.terms.Closing() {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	if s.cfg.EffectiveReconnectWindow() <= 0 {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	persistence, muxName := sess.MuxSnapshot()
 	if persistence != store.PersistTmux && persistence != store.PersistHerdr {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
-	if persistence == store.PersistTmux && !tmuxNameRE.MatchString(muxName) {
-		return false, "", 0, false
+	if persistence == store.PersistTmux && !validTmuxSessionName(muxName) {
+		return false, "", 0, "", false
 	}
 	u, err := s.store.UserByID(ctx, sess.OwnerID)
 	if err != nil || u.Disabled || u.MustChangePassword {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	ok, err := s.auth.HasLogin(ctx, sess.OwnerID)
 	if err != nil || !ok {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID)
-	if err != nil || hostConfig(h) != sess.HostConfig {
-		return false, "", 0, false
+	if err != nil || hostConfigFor(h, persistence, h.TmuxSocket) != sess.HostConfig {
+		return false, "", 0, "", false
 	}
 	if h.Auth == store.AuthAsk || h.CredentialID == nil {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	if _, err := s.store.HostKey(ctx, sess.OwnerID, sess.HostID); err != nil {
-		return false, "", 0, false
+		return false, "", 0, "", false
 	}
 	if h.JumpHostID != nil {
 		jh, err := s.store.Host(ctx, sess.OwnerID, *h.JumpHostID)
 		if err != nil || jh.JumpHostID != nil || jh.Auth == store.AuthAsk || jh.CredentialID == nil {
-			return false, "", 0, false
+			return false, "", 0, "", false
 		}
 		if _, err := s.store.HostKey(ctx, sess.OwnerID, jh.ID); err != nil {
-			return false, "", 0, false
+			return false, "", 0, "", false
 		}
 		jumpCfg = hostConfig(jh)
 	}
 	if persistence == store.PersistTmux && !tmuxSessionIDRE.MatchString(sess.CurrentTmuxSessionID()) {
-		return false, "", 0, true
+		return false, "", 0, "", true
 	}
-	return true, jumpCfg, h.ConnVersion, false
+	return true, jumpCfg, h.ConnVersion, h.TmuxSocket, false
 }
 
 // onSessionLost is wired to term.Manager.OnLost. When a recoverable tmux/herdr
@@ -367,7 +368,7 @@ func (s *Server) canAutoReconnect(ctx context.Context, sess *term.Session) (elig
 // the session to StateReconnecting and joins (or starts) the per-host loop.
 func (s *Server) onSessionLost(sess *term.Session, oldClient *ssh.Client) bool {
 	pctx, cancel := context.WithTimeout(s.reconnects.ctx, reconnectPrecheckTime)
-	eligible, jumpCfg, connVer, unboundTmux := s.canAutoReconnect(pctx, sess)
+	eligible, jumpCfg, connVer, hostTmuxSock, unboundTmux := s.canAutoReconnect(pctx, sess)
 	cancel()
 	if unboundTmux {
 		sess.FailLost("cannot verify remote session identity", ReconnectReasonIdentityUnbound)
@@ -429,6 +430,7 @@ func (s *Server) onSessionLost(sess *term.Session, oldClient *ssh.Client) bool {
 		deadline:       deadline,
 		jumpConfig:     jumpCfg,
 		connVersion:    connVer,
+		hostTmuxSocket: hostTmuxSock,
 	}
 	if starting {
 		hctx, hcancel := context.WithCancel(rm.ctx)
@@ -700,7 +702,7 @@ func (s *Server) checkReconnectLogin(ctx context.Context, ownerID int64) (*store
 	return u, nil
 }
 
-func (s *Server) checkReconnectHostVersion(ctx context.Context, ownerID, hostID, wantConnVersion int64, wantCfg string) error {
+func (s *Server) checkReconnectHostVersion(ctx context.Context, ownerID, hostID, wantConnVersion int64, wantCfg, wantTmuxSocket string) error {
 	cur, err := s.store.Host(ctx, ownerID, hostID)
 	if errors.Is(err, store.ErrNotFound) {
 		return errReconnectHostGone
@@ -708,7 +710,7 @@ func (s *Server) checkReconnectHostVersion(ctx context.Context, ownerID, hostID,
 	if err != nil {
 		return err
 	}
-	if cur.ConnVersion != wantConnVersion || hostConfig(cur) != wantCfg {
+	if cur.ConnVersion != wantConnVersion || hostConfig(cur) != wantCfg || cur.TmuxSocket != wantTmuxSocket {
 		return errReconnectHostChanged
 	}
 	return nil
@@ -762,9 +764,12 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 	}
 	curCfg := hostConfig(h)
 	dialConnVer := h.ConnVersion
+	dialTmuxSock := h.TmuxSocket
 	var matching []*reconnectEntry
 	for _, e := range entries {
-		if e.sess.HostConfig != curCfg || (e.connVersion > 0 && dialConnVer != e.connVersion) {
+		p, _ := e.sess.MuxSnapshot()
+		wantCfg := hostConfigFor(h, p, dialTmuxSock)
+		if e.sess.HostConfig != wantCfg || dialTmuxSock != e.hostTmuxSocket || (e.connVersion > 0 && dialConnVer != e.connVersion) {
 			s.removeEntryFromHost(hr, e)
 			s.failReconnectEntry(e, u, h, "host configuration changed", ReconnectReasonHostChanged)
 			continue
@@ -849,7 +854,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 
 	// Re-verify target host ConnVersion after dial (a jump host edit commits
 	// under the jump host's gate and increments the target host's ConnVersion).
-	if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+	if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg, dialTmuxSock); verr != nil {
 		switch {
 		case errors.Is(verr, errReconnectHostGone):
 			s.failAllEntries(hr, entries, u, nil, "host was deleted", ReconnectReasonHostGone)
@@ -890,7 +895,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 	if needTmux {
 		pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
 		var terr error
-		tmuxInstalled, tmuxList, terr = tmuxSessions(pctx, probeClient)
+		tmuxInstalled, tmuxList, terr = tmuxSessions(pctx, probeClient, dialTmuxSock)
 		pcancel()
 		if terr != nil {
 			return // transient probe failure; retry next cycle
@@ -955,7 +960,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 					// verify its #{session_id} explicitly before reattaching.
 					if slices.ContainsFunc(tmuxList, func(m tmuxSession) bool { return m.Name == muxName }) {
 						rctx, rcancel := context.WithTimeout(ctx, probeTimeout)
-						idRes, ierr := sshx.Exec(rctx, probeClient, tmuxResolveSessionIDCommand(muxName), 256, sshx.ExecOptions{})
+						idRes, ierr := sshx.Exec(rctx, probeClient, tmuxResolveSessionByIDCommandWithSocket(boundID, tmuxSocketOf(e.sess)), 256, sshx.ExecOptions{})
 						rcancel()
 						if ierr != nil {
 							var xe *sshx.ExitError
@@ -966,10 +971,13 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 								return // transient or ambiguous probe error; retry next cycle
 							}
 						} else {
-							rid, rpid, rsock := parseTmuxSessionIdentity(string(idRes.Out))
+							rid, rpid, rsock, rname := parseTmuxSessionIdentityWithName(string(idRes.Out))
 							exists = rid == boundID &&
 								(boundPID == "" || rpid == boundPID) &&
 								(boundSock == "" || rsock == boundSock)
+							if exists && rname != "" && rname != muxName {
+								e.sess.SetTmuxSession(rname)
+							}
 						}
 					}
 				}
@@ -1039,7 +1047,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 			}
 			return
 		}
-		if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+		if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg, dialTmuxSock); verr != nil {
 			switch {
 			case errors.Is(verr, errReconnectHostGone):
 				s.failAllEntries(hr, present[i:], u, nil, "host was deleted", ReconnectReasonHostGone)
@@ -1067,7 +1075,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 				return
 			}
 			client = nextDial.Client
-			if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg); verr != nil {
+			if verr := s.checkReconnectHostVersion(ctx, ownerID, hostID, dialConnVer, curCfg, dialTmuxSock); verr != nil {
 				client.Close()
 				switch {
 				case errors.Is(verr, errReconnectHostGone):
@@ -1089,7 +1097,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 				if _, err := s.checkReconnectLogin(pctx, ownerID); err != nil {
 					return err
 				}
-				return s.checkReconnectHostVersion(pctx, ownerID, hostID, dialConnVer, curCfg)
+				return s.checkReconnectHostVersion(pctx, ownerID, hostID, dialConnVer, curCfg, dialTmuxSock)
 			},
 			BeforeInstall: func(ictx context.Context) (func(), error) {
 				if beforeInstall != nil {
@@ -1100,7 +1108,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 					s.loginRevokeMu.RUnlock()
 					return nil, err
 				}
-				if err := s.checkReconnectHostVersion(ictx, ownerID, hostID, dialConnVer, curCfg); err != nil {
+				if err := s.checkReconnectHostVersion(ictx, ownerID, hostID, dialConnVer, curCfg, dialTmuxSock); err != nil {
 					s.loginRevokeMu.RUnlock()
 					return nil, err
 				}

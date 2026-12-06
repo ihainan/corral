@@ -553,18 +553,28 @@ pid=$(cut -d'|' -f2 %q)
 sock=$(cut -d'|' -f3 %q)
 for a in "$@"; do
   case "$a" in
-    list-sessions)
-      printf 'work|1|1|%%s|%%s|%%s\n' "$id" "$pid" "$sock"
+    list-sessions|ls)
+      case "$*" in
+        *session_windows*)
+          printf '%%s\0371\0371\037%%s\037%%s\037work\n' "$id" "$pid" "$sock" ;;
+        *)
+          printf '%%s\037work\n' "$id" ;;
+      esac
       exit 0
       ;;
     display-message)
       for b in "$@"; do
         case "$b" in
-          *'#{session_id}'*'#{pid}'*) printf '%%s|%%s\n' "$id" "$pid"; exit 0 ;;
+          *'#{session_id}'*'#{pid}'*'#{socket_path}'*) printf '%%s\037%%s\037%%s\n' "$id" "$pid" "$sock"; exit 0 ;;
           *'#{session_id}'*) printf '%%s\n' "$id"; exit 0 ;;
           *'#{pid}'*) printf '%%s %%s\n' "$pid" "$sock"; exit 0 ;;
+          *'#{session_name}'*) printf 'work\n'; exit 0 ;;
         esac
       done
+      exit 0
+      ;;
+    attach-session|new-session)
+      while IFS= read -r _line; do :; done
       exit 0
       ;;
   esac
@@ -730,7 +740,7 @@ func TestReconnectAuditAccuracyOnImmediateExitAndUserClose(t *testing.T) {
 		srv := h.sshServer(home)
 		bin := filepath.Join(home, ".local", "bin")
 		_ = os.MkdirAll(bin, 0o755)
-		_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf 'work|1|1|$0|1001|/tmp/tmux-r2/default\\n'\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\nprintf '$0\\0371\\0371\\0371001\\037/tmp/tmux-r2/default\\037work\\n'\n"), 0o755)
 
 		var failAttach atomic.Bool
 		shellExec := testutil.ShellExec(home, func(cmd string) bool {

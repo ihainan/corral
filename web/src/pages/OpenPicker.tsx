@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, MoreHorizontal, Plus, SquareTerminal, X } from 'lucide-react'
+import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
@@ -9,8 +9,14 @@ import { Dialog, Menu } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { dismissPlainHintHost, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
-import { filterUnopenedPickerSessions, openAnotherTabChoice } from '../terminal/openPickerLogic'
-import { isDuplicateMuxName, validateMuxSessionName } from '../terminal/sessionRenamePolicy'
+import {
+  PICKER_PAGE_SIZE,
+  PICKER_SEARCH_THRESHOLD,
+  filterUnopenedPickerSessions,
+  openAnotherTabChoice,
+  paginatePickerSessions,
+} from '../terminal/openPickerLogic'
+import { isDuplicateMuxName, tmuxNormalizedPreview, validateMuxSessionName, validateTmuxSessionName } from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -41,6 +47,7 @@ export function OpenPicker(props: {
   syncSeq?: number
   busy: boolean
   error?: string
+  bannerError?: string
   onClearError?: () => void
   onHerdrInstalled?: (st: HerdrInstallStatus) => void
   onOpenHerdr?: () => void
@@ -54,6 +61,8 @@ export function OpenPicker(props: {
   const lastRef = useRef<HTMLButtonElement | null>(null)
   const [picked, setPicked] = useState<OpenChoice | null>(null) // being opened
   const [newName, setNewName] = useState('')
+  const [tmuxFilter, setTmuxFilter] = useState('')
+  const [tmuxLimit, setTmuxLimit] = useState(PICKER_PAGE_SIZE)
   const [localErr, setLocalErr] = useState('')
   const [tierOpen, setTierOpen] = useState(false)
   const [herdrSuggestOpen, setHerdrSuggestOpen] = useState(false)
@@ -63,6 +72,7 @@ export function OpenPicker(props: {
     setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
   }, [host.id, host.install_hints_muted, syncSeq])
   const nameErr = localErr || props.error || ''
+  const tmuxSavePreview = !nameErr && (c.tmux || c.unknown) ? tmuxNormalizedPreview(newName) : null
 
   const tmuxState = c.tmux ? 'installed' : c.unknown ? 'unknown' : 'missing'
   const herdrState = c.herdr ? 'installed' : c.unknown ? 'unknown' : 'missing'
@@ -118,19 +128,34 @@ export function OpenPicker(props: {
   // Sessions already open in Corral appear once under "Running" above;
   // opening another tab on the same mux session lives in that row's secondary menu.
   const unopened = filterUnopenedPickerSessions(found)
+  const tmuxPage = paginatePickerSessions(unopened.tmux, tmuxFilter, tmuxLimit)
+  const showTmuxSearch = unopened.tmux.length > PICKER_SEARCH_THRESHOLD
 
   const pickChoice = (choice: OpenChoice) => {
     if (choice.kind === 'tmux_new' || choice.kind === 'herdr_new') {
       const want = newName
       if (want) {
-        const bad = validateMuxSessionName(want)
+        const isTmuxNew = choice.kind === 'tmux_new'
+        const bad = isTmuxNew ? validateTmuxSessionName(want) : validateMuxSessionName(want)
         if (bad) {
-          setLocalErr(bad === 'too_long' ? t('sessionRename.tooLong') : t('sessionRename.invalidMux'))
+          if (isTmuxNew) {
+            if (bad === 'too_long') setLocalErr(t('sessionRename.tooLongTmux'))
+            else if (bad === 'has_hash') setLocalErr(t('sessionRename.tmuxNoHash'))
+            else if (bad === 'trailing_semicolon') setLocalErr(t('sessionRename.tmuxNoTrailingSemicolon'))
+            else setLocalErr(t('sessionRename.invalidTmux'))
+          } else {
+            setLocalErr(bad === 'too_long' ? t('sessionRename.tooLong') : t('sessionRename.invalidMux'))
+          }
           return
         }
         const existing =
           choice.kind === 'tmux_new'
-            ? [...c.tmux_sessions.map((s) => s.name), ...found.running.filter((r) => r.kind === 'tmux').map((r) => r.name)]
+            ? [
+                ...c.tmux_sessions.map((s) => s.name),
+                ...found.running
+                  .filter((r) => r.kind === 'tmux' && (r.tmux_socket ?? '') === (c.tmux_socket ?? ''))
+                  .map((r) => r.name),
+              ]
             : [...c.herdr_sessions.map((s) => s.name), ...found.running.filter((r) => r.kind === 'herdr').map((r) => r.name)]
         if (isDuplicateMuxName(choice.kind === 'tmux_new' ? 'tmux' : 'herdr', want, existing)) {
           setLocalErr(t('error.session_name_taken'))
@@ -138,7 +163,10 @@ export function OpenPicker(props: {
         }
         setLocalErr('')
         props.onClearError?.()
-        const named: OpenChoice = { kind: choice.kind, name: want }
+        const named: OpenChoice =
+          choice.kind === 'tmux_new' && choice.listed_socket !== undefined
+            ? { kind: choice.kind, name: want, listed_socket: choice.listed_socket }
+            : { kind: choice.kind, name: want }
         setPicked(named)
         props.onPick(named)
         return
@@ -151,12 +179,12 @@ export function OpenPicker(props: {
   }
 
   // meta: on the right of the name; sub: a line under it.
-  const item = (choice: OpenChoice, icon: React.ReactNode, title: string, meta?: string, sub?: string) => {
+  const item = (choice: OpenChoice, icon: React.ReactNode, title: string, meta?: string, sub?: string, rowKey?: string) => {
     const isLast = same(last, choice)
     const opening = props.busy && picked?.kind === choice.kind && (choice.kind === 'tmux_new' || choice.kind === 'herdr_new' || (picked.name ?? '') === (choice.name ?? ''))
     const right = opening ? t('hosts.connecting') : isLast ? [meta, t('picker.last')].filter(Boolean).join(' · ') : meta
     return (
-      <li key={choice.kind + ':' + (choice.name ?? '')}>
+      <li key={rowKey ?? choice.kind + ':' + (choice.name ?? '')}>
         <button
           type="button"
           className={'pick-item' + (isLast ? ' last' : '')}
@@ -167,7 +195,7 @@ export function OpenPicker(props: {
         >
           <span className="pick-icon">{icon}</span>
           <span className="pick-main">
-            <span className="pick-title">{title}</span>
+            <span className="pick-title mux-name">{title}</span>
             {sub && <span className="pick-sub">{sub}</span>}
           </span>
           {right && <span className="pick-meta">{right}</span>}
@@ -198,6 +226,11 @@ export function OpenPicker(props: {
           <X size={18} />
         </button>
       </div>
+      {props.bannerError && (
+        <p className="err pick-banner-err" role="alert">
+          {props.bannerError}
+        </p>
+      )}
       {tierOpen && (
         <div className="pick-tier-panel">
           <AccessTierDetails
@@ -238,7 +271,7 @@ export function OpenPicker(props: {
                       <CornerDownRight size={16} />
                     </span>
                     <span className="pick-main">
-                      <span className="pick-title">{r.title || what}</span>
+                      <span className="pick-title mux-name">{r.title || what}</span>
                       {r.title && <span className="pick-sub">{what}</span>}
                     </span>
                     <span className="pick-meta">{when}</span>
@@ -296,17 +329,59 @@ export function OpenPicker(props: {
       )}
       {(c.tmux || c.unknown) && unopened.tmux.length > 0 && (
         <section className="pick-group" aria-labelledby="pick-tmux">
-          <h3 id="pick-tmux">{t('picker.tmux')}</h3>
-          <ul className="pick-list">
-            {unopened.tmux.map((s) =>
-              item(
-                { kind: 'tmux', name: s.name },
-                <Layers size={16} />,
-                s.name,
-                t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
-              ),
+          <div className="pick-group-head">
+            <h3 id="pick-tmux">{t('picker.tmux')}</h3>
+            {unopened.tmux.length > PICKER_SEARCH_THRESHOLD && (
+              <span className="pick-group-count">
+                {tmuxFilter.trim()
+                  ? t('picker.tmuxCountFiltered', { shown: tmuxPage.filteredTotal, total: tmuxPage.total })
+                  : t('picker.tmuxCount', { n: tmuxPage.total })}
+              </span>
             )}
-          </ul>
+          </div>
+          {showTmuxSearch && (
+            <label className="pick-search">
+              <Search size={15} aria-hidden="true" />
+              <input
+                type="search"
+                className="pick-search-input"
+                value={tmuxFilter}
+                placeholder={t('picker.searchTmux')}
+                aria-label={t('picker.searchTmux')}
+                disabled={props.busy}
+                onChange={(e) => {
+                  setTmuxFilter(e.target.value)
+                  setTmuxLimit(PICKER_PAGE_SIZE)
+                }}
+              />
+            </label>
+          )}
+          {tmuxPage.visible.length > 0 ? (
+            <ul className="pick-list">
+              {tmuxPage.visible.map((s, idx) =>
+                item(
+                  { kind: 'tmux', name: s.name, session_id: s.id, listed_socket: c.tmux_socket ?? '' },
+                  <Layers size={16} />,
+                  s.name,
+                  t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
+                  undefined,
+                  s.id ? 'tmux:' + s.id : 'tmux:' + s.name + ':' + idx,
+                ),
+              )}
+            </ul>
+          ) : (
+            <p className="hint pick-empty">{t('picker.noMatch')}</p>
+          )}
+          {tmuxPage.hasMore && (
+            <button
+              type="button"
+              className="btn pick-more"
+              disabled={props.busy}
+              onClick={() => setTmuxLimit((n) => n + PICKER_PAGE_SIZE)}
+            >
+              {t('picker.showMore', { next: tmuxPage.nextStep, remaining: tmuxPage.remaining })}
+            </button>
+          )}
         </section>
       )}
       <section className="pick-group" aria-labelledby="pick-new">
@@ -320,7 +395,7 @@ export function OpenPicker(props: {
               id="pick-new-name-input"
               className="input"
               type="text"
-              maxLength={64}
+              maxLength={256}
               autoComplete="off"
               spellCheck={false}
               disabled={props.busy}
@@ -334,10 +409,11 @@ export function OpenPicker(props: {
               }}
             />
             {nameErr && <p className="err">{nameErr}</p>}
+            {tmuxSavePreview && <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxSavePreview })}</p>}
           </div>
         )}
         <ul className="pick-list">
-          {(c.tmux || c.unknown) && item({ kind: 'tmux_new' }, <Plus size={16} />, t('picker.tmuxNew'), undefined, t('picker.tmuxNewHint'))}
+          {(c.tmux || c.unknown) && item({ kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' }, <Plus size={16} />, t('picker.tmuxNew'), undefined, t('picker.tmuxNewHint'))}
           {c.herdr && item({ kind: 'herdr_new' }, <Plus size={16} />, t('picker.herdrNew'), undefined, t('picker.herdrNewHint'))}
           {item({ kind: 'shell' }, <SquareTerminal size={16} />, t('picker.shell'), undefined, t('picker.shellHint'))}
         </ul>
