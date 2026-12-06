@@ -294,6 +294,30 @@ export interface AuditEntry {
   detail: Record<string, unknown>
 }
 
+export interface ReplyRefusalRecord {
+  id: number
+  at: string
+  host_id: number
+  host_name: string
+  pane: string
+  agent: string
+  gate_type: string
+  stage: string
+  key_index?: number
+  reason: string
+  parser_version: number
+  keys_sent: number
+  prompt_struct?: Record<string, unknown>
+  prompt_region?: string
+}
+
+export interface AdminReplyRefusalsResponse {
+  records: ReplyRefusalRecord[]
+  by_reason: Record<string, number>
+  retention_hours: number
+  max_records: number
+}
+
 export interface AdminUserDetail {
   id: number
   username: string

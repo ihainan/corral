@@ -21,7 +21,14 @@ import { withAlive } from './steadyReply'
 // gateway checks that, on the host), each read again after until it shows
 // what the key was to do. A key whose fate is not known stops it all.
 
-type Screen = { text: string; digest: string; cut?: boolean }
+type Screen = {
+  text: string
+  digest: string
+  cut?: boolean
+  instance_id?: string
+  instance_status?: string
+  prompt_kind?: string
+}
 type Q = Extract<AskScreen, { kind: 'question' }>
 type AskLog = { call: ConvoTool; index: number }
 
@@ -170,7 +177,7 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // Not shown by then, or not read: not known what they did.
 async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean): Promise<Screen> {
   try {
-    await target.reply({ digest: from.digest, keys })
+    await target.reply({ digest: from.digest, ...(from.instance_id ? { instance_id: from.instance_id } : {}), keys })
   } catch (e) {
     if (isCorraldUnknownResult(e) || refused(e)) throw e
     throw new Unsure()
@@ -197,14 +204,36 @@ export interface AskSubmitGuard {
   reset?: () => void
 }
 
-// Map a pre-send refusal ApiError to its specific user-facing message.
-// Only a genuine `screen_changed` refusal shows `reply.changed`; every other
-// error code (menu_unreadable, menu_changed, already_answered, not_waiting,
-// cannot_verify, busy, pane ownership, etc.) keeps its own message.
+// Whether a refusal code warrants showing a prominent "Answer in terminal"
+// action because Corral cannot confirm prompt identity, cannot read the menu,
+// or already sent partial keys/unknown outcome.
+export function refusalNeedsTerminal(code: string): boolean {
+  switch (code) {
+    case 'cannot_verify':
+    case 'menu_unreadable':
+    case 'partial_sent':
+    case 'typed_not_sent':
+    case 'corrald_unknown_result':
+    case 'not_waiting':
+      return true
+    default:
+      return false
+  }
+}
+
+// Map a pre-send or mid-sequence refusal ApiError to its specific user-facing
+// message. Only a genuine `screen_changed` refusal shows `reply.changed`; every
+// other error code explains specifically what happened and what the user can do.
 export function askRefusalText(e: ApiError): string {
   switch (e.code) {
     case 'screen_changed':
       return t('reply.changed')
+    case 'prompt_changed':
+      return t('reply.promptChanged')
+    case 'instance_changed':
+      return t('reply.instanceChanged')
+    case 'state_changed':
+      return t('reply.stateChanged')
     case 'menu_unreadable':
       return t('error.menu_unreadable')
     case 'menu_changed':
@@ -213,8 +242,27 @@ export function askRefusalText(e: ApiError): string {
       return t('reply.answered')
     case 'not_waiting':
       return t('reply.notWaiting')
-    case 'cannot_verify':
+    case 'cannot_verify': {
+      const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
+      if (detail === 'multiple_candidates') return t('reply.cannotVerifyMultiple')
+      if (detail === 'log_unreadable') return t('reply.cannotVerifyLogUnreadable')
+      if (detail === 'instance_not_found') return t('reply.cannotVerifyNoInstance')
       return t('error.cannot_verify')
+    }
+    case 'partial_sent': {
+      const n = typeof e.extra?.keys_sent === 'number' && e.extra.keys_sent > 0 ? e.extra.keys_sent : 1
+      const rawStage = typeof e.extra?.stage === 'string' ? e.extra.stage : ''
+      const keyIdx = typeof e.extra?.key_index === 'number' && e.extra.key_index > 0 ? e.extra.key_index : n
+      let stage = t('reply.stage.pre_submit')
+      if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
+      else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
+      else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
+      return t('reply.partialSent', { n, stage })
+    }
+    case 'typed_not_sent':
+      return t('reply.typedNotSent')
+    case 'corrald_unknown_result':
+      return t('corrald.unknownResult')
     case 'herdr_busy':
     case 'busy':
       return t('herdr.busy')
@@ -239,6 +287,7 @@ export function useDrive(
   const [error, setError] = useState('')
   // (For the call it was not known on: a later one is answered here again.)
   const [unsureOn, setUnsureOn] = useState('')
+  const [refusalCode, setRefusalCode] = useState('')
   const unsure = !!unsureOn && unsureOn === callId
   const inFlightRef = useRef(false)
   const startRef = useRef(onStart)
@@ -253,6 +302,7 @@ export function useDrive(
     startRef.current?.()
     setBusy(true)
     setError('')
+    setRefusalCode('')
     void Promise.resolve()
       .then(() => run(screen))
       .then((s) => (s && readAskScreen(s.text).kind !== 'unknown' ? set(s) : onDone()))
@@ -260,11 +310,20 @@ export function useDrive(
         optsRef.current?.guard?.reset?.()
         if (isCorraldUnknownResult(e)) {
           setUnsureOn(callId || '?')
+          setRefusalCode('corrald_unknown_result')
           setError(t('corrald.unknownResult'))
           void reload()
           return
         }
+        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
+          setUnsureOn(callId || '?')
+          setRefusalCode(e.code)
+          setError(askRefusalText(e))
+          void reload()
+          return
+        }
         if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setRefusalCode(e.code)
           setError(errorText(e))
           void reload()
           return
@@ -272,27 +331,32 @@ export function useDrive(
         // (The person's own words: refused before anything was typed, read
         // anew; typed, or Enter perhaps gone, said so and not tried again.)
         if (e instanceof NotAsShown) {
+          setRefusalCode('screen_changed')
           setError(t('reply.changed'))
           void reload()
           return
         }
         if (e instanceof Filled || e instanceof MaybeSent) {
           setUnsureOn(callId || '?')
+          setRefusalCode('partial_sent')
           setError(t(e instanceof Filled ? 'own.filled' : 'own.maybeSent'))
           void reload()
           return
         }
         if (e instanceof ApiError && e.code === 'not_waiting' && optsRef.current?.onNotWaiting) {
+          setRefusalCode('not_waiting')
           optsRef.current.onNotWaiting()
           return
         }
         if (!refused(e)) {
           setUnsureOn(callId || '?')
+          setRefusalCode('partial_sent')
           void reload()
         } else {
           if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
             optsRef.current?.onPaneOwnership?.()
           }
+          setRefusalCode(e instanceof ApiError ? e.code : '')
           setError(e instanceof ApiError ? askRefusalText(e) : t('error.internal'))
           void reload()
         }
@@ -302,7 +366,7 @@ export function useDrive(
         setBusy(false)
       })
   }
-  return { busy, error, unsure, drive, inFlight: () => inFlightRef.current }
+  return { busy, error, refusalCode, unsure, drive, inFlight: () => inFlightRef.current }
 }
 
 const at = (s: Screen) => readAskScreen(s.text)

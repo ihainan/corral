@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:e45314b90c4c -->
+<!-- i18n-source: docs/operations.md sha256:8d4107801da6 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -153,6 +153,12 @@ docker start corral
 - **缺少 `python3` 或 `sqlite3`（`no_reader`）**：读取 OpenCode 与 Devin 对话（以及 Antigravity 与 Codex 的 SQLite 元数据/历史会话列表）会在目标主机上调用 `python3 -I` 及其标准库 `sqlite3` 模块。请在目标主机安装 `python3`（若发行版单独拆包，还需安装 `python3-sqlite3`）。
 - **会话类型与嵌套限制**：在 Linux 主机上，`herdr` 与已打开的 `tmux` 会话都会在智能体列表中生成逐窗格条目（对于 `tmux`，仅扫描当前已在 Corral 中打开的会话；未检测到智能体的已打开 `tmux` 会话显示在**其他**分组下）。在二跳 SSH 会话、`docker exec` 容器内部或嵌套 `tmux` 会话中启动的智能体无法通过宿主机的 `/proc` 进程树建立关联。详见[主机要求与能力](hosts.md)。
 - **主机辅助进程（`corrald`）**：若目标主机已启用 `corrald` 但状态更新停滞，可查看目标主机上的 `~/.local/state/corral/corrald/<machine-id>/corrald.log`，或检查网关是否设置了 `CORRAL_CORRALD_DISABLED=on`。
+
+### 回答卡片被拒与排查
+
+- **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
+- **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
+- **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。
 
 ### 未收到推送通知或 Webhook
 

@@ -47,15 +47,44 @@ type gatedReq struct {
 	MaxOut    int
 	Release   func() // invoked once when host execution completes
 	AwaitSlot time.Duration
-	What      string // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
-	Agent     string // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
-	MenuWant  string // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
+	What       string             // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
+	Agent      string             // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
+	MenuWant   string             // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
+	LogPath    string             // optional Claude Code JSONL path for host-side sem: tool_use instance verification
+	PromptKind string             // optional parsed PromptKind for sem: verification
+	PromptTool string             // optional parsed ToolName for sem: verification
+	RefusalOut **gatedRefusalMeta // optional out-parameter receiving structured corrald refusal evidence
+}
+
+func (s *Server) corraldSupportsSemanticGate(sess *term.Session) bool {
+	if s == nil || sess == nil || sess.HostID <= 0 {
+		return false
+	}
+	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
+	if !ok || cl == nil || cl.Closed() {
+		return false
+	}
+	hello := cl.LastHello()
+	if hello == nil || !hello.HasFeature(proto.FeatureReplySemanticGate) {
+		return false
+	}
+	if sess.CurrentPersistence() == "tmux" {
+		if !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return false
+		}
+		bound := tmuxTargetOf(sess)
+		if !isDefaultTmuxSocketPath(bound.SocketPath) {
+			return false
+		}
+	}
+	return true
 }
 
 func gatedCapName(gate string) string {
 	switch {
 	case strings.HasPrefix(gate, "reply:"),
 		strings.HasPrefix(gate, "replycd:"),
+		strings.HasPrefix(gate, "sem:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -288,6 +317,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	if s == nil || sess == nil || sess.HostID <= 0 {
+		if strings.HasPrefix(req.Gate, "sem:") {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
 		return sshFallback()
 	}
 
@@ -297,7 +329,17 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		if s.corrald != nil {
 			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
+		if strings.HasPrefix(req.Gate, "sem:") {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
 		return sshFallback()
+	}
+
+	if strings.HasPrefix(req.Gate, "sem:") {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureReplySemanticGate) {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
 	}
 
 	if strings.HasPrefix(req.Gate, "replycd:") {
@@ -314,10 +356,16 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// ownership verification.
 	if req.Mode == "tmux" {
 		if !isDefaultTmuxSocketPath(tmuxTarget.SocketPath) {
+			if strings.HasPrefix(req.Gate, "sem:") {
+				return corraldDone(nil, &sshx.ExitError{Status: 11})
+			}
 			return sshFallback()
 		}
 		hello := cl.LastHello()
 		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			if strings.HasPrefix(req.Gate, "sem:") {
+				return corraldDone(nil, &sshx.ExitError{Status: 11})
+			}
 			return sshFallback()
 		}
 		if tmuxTarget.SessionID == "" {
@@ -326,20 +374,23 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	params := proto.PaneSendParams{
-		OpID:      gw.NewWriteOpID(),
-		Mode:      req.Mode,
-		Session:   req.Session,
-		SessionID: tmuxTarget.SessionID,
-		ServerPID: tmuxTarget.ServerPID,
-		Pane:      req.Pane,
-		Socket:    req.Socket,
-		PID:       req.PID,
-		Start:     req.Start,
-		SID:       req.SID,
-		LenSpec:   lenSpec,
-		Keys:      req.Keys,
-		Read:      readLines,
-		Gate:      req.Gate,
+		OpID:       gw.NewWriteOpID(),
+		Mode:       req.Mode,
+		Session:    req.Session,
+		SessionID:  tmuxTarget.SessionID,
+		ServerPID:  tmuxTarget.ServerPID,
+		Pane:       req.Pane,
+		Socket:     req.Socket,
+		PID:        req.PID,
+		Start:      req.Start,
+		SID:        req.SID,
+		LenSpec:    lenSpec,
+		Keys:       req.Keys,
+		Read:       readLines,
+		Gate:       req.Gate,
+		LogPath:    req.LogPath,
+		PromptKind: req.PromptKind,
+		PromptTool: req.PromptTool,
 	}
 	if lenSpec != "keys" {
 		params.Text = []byte(req.Text)
@@ -365,6 +416,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		if err == nil {
 			if s.corrald != nil {
 				s.corrald.ReportCapSuccess(sess.HostID, cl, capName)
+			}
+			if req.RefusalOut != nil {
+				*req.RefusalOut = refusalMetaFromPaneSend(res)
 			}
 			out := res.Out
 			if len(out) > maxOut {
@@ -426,6 +480,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					if s.corrald != nil {
 						s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
 					}
+					if strings.HasPrefix(req.Gate, "sem:") {
+						return corraldDone(nil, &sshx.ExitError{Status: 11})
+					}
 					return sshFallback()
 				}
 				// Every non-whitelisted RPC error (internal_error, panic,
@@ -448,6 +505,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			if s.corrald != nil {
 				s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
+			}
+			if strings.HasPrefix(req.Gate, "sem:") {
+				return corraldDone(nil, &sshx.ExitError{Status: 11})
 			}
 			return sshFallback()
 		}

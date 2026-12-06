@@ -131,6 +131,14 @@ func gatedOutcome(err error, what string) string {
 			return "enter_not_taken"
 		case exitOwnerUnread:
 			return "no_screen"
+		case 20:
+			return "menu_changed"
+		case 21:
+			return "menu_unreadable"
+		case exitTmuxPaneMoved:
+			return "pane_moved"
+		case exitPartialSent:
+			return "partial_sent"
 		default:
 			return "exit_other"
 		}

@@ -153,6 +153,12 @@ When a target host (or jump host) presents a different SSH host key than the pin
 - **Session type and nesting limits**: Both `herdr` and open `tmux` sessions populate per-pane entries in the live Agents list on Linux hosts (only `tmux` sessions currently open in Corral are scanned; open `tmux` sessions with no detected agents appear under **Others**). Agents started inside a second-hop SSH session, inside a `docker exec` container, or inside nested `tmux` sessions cannot be correlated via the host's `/proc` tree. See [Host Requirements and Capabilities](hosts.md).
 - **Host helper daemon (`corrald`)**: If `corrald` is enabled on the host and status updates stall, inspect `~/.local/state/corral/corrald/<machine-id>/corrald.log` on the target host, or check whether `CORRAL_CORRALD_DISABLED=on` is set on the gateway.
 
+### Answer Card Refusals and Diagnostics
+
+- **Semantic and instance verification (`reply_semantic_gate`)**: When `corrald` advertises `reply_semantic_gate`, Claude Code question and permission answer cards use the `sem:` gate to match both the pending `tool_use` instance ID in the session JSONL log and the parsed prompt semantics (ignoring status bars, timers, background tasks, and other footer lines). Hosts without `corrald` or with older `corrald` builds continue using the legacy `reply:` / `replycd:` gate.
+- **Unverifiable prompts (`cannot_verify`)**: If the session log is unreadable, no matching pending `tool_use` is present, or multiple pending calls of the same tool type exist at once, the card remains visible for context but submission refuses safely and offers an **Answer in terminal** action.
+- **Inspecting refusals**: Administrators can inspect recent answer-card refusals under **Audit log → Answer card refusals** (`/admin/audit?tab=refusals`, backed by `GET /api/admin/reply-refusals`) and view per-reason `reply.refused` counters in `GET /api/admin/perf`. Refusal evidence is kept strictly in gateway memory (up to 200 records, 24-hour retention) and stores only the parsed prompt region rather than full terminal screens.
+
 ### Push Notifications or Webhooks Not Received
 
 - **HTTPS and PWA requirement**: Web Push requires `CORRAL_PUBLIC_URL` to use `https://`. On iOS and iPadOS, browsers only expose Web Push after adding Corral to the Home Screen and opening the installed PWA.

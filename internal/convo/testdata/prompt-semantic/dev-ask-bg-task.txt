@@ -1,0 +1,48 @@
+
+ ▐▛███▛█   Claude Code v2.1.334
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/ccprobe
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing, runs the ones it
+▎ assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+❯ go
+
+  Ran 1 shell command
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ 短信方案  ☐ 访问范围  ✔ Submit  →
+
+短信的网页控制用哪种方案？
+
+❯ 1. 自建 (Recommended)
+     手机上装开源的短信网关应用，局域网内提供接口
+  2. Google Messages 网页版
+     什么都不用装，浏览器配对就能用
+  3. 两个都要
+     网页版日常用，自建的给脚本调用
+  4. Type something.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

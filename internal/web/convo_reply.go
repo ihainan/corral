@@ -39,7 +39,7 @@ func (s *Server) apiConversationReply(w http.ResponseWriter, r *http.Request) {
 	s.convoPress(w, r, "reply")
 }
 
-func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, outcome, reason *string, release func()) {
+func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if sess.CurrentPersistence() == "tmux" {
@@ -75,8 +75,48 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	_, digest, _ := screenOf(shown)
 	s.countdowns.remember(digest, shown)
 	text, _, cut := screenOf([]byte(joined))
+	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if agent == "claude" {
+		if sem, ok := convo.ParseClaudePromptSemantic(string(shown)); ok {
+			match := s.resolveClaudePromptInstance(ctx, sess, logPath, sem)
+			s.semScreens.remember(digest, semScreenEntry{
+				sem:            sem,
+				instanceID:     match.ID,
+				instanceStatus: match.Status,
+				logPath:        logPath,
+			})
+			resp["prompt_kind"] = sem.Kind
+			resp["prompt_content_hash"] = sem.ContentHash
+			resp["prompt_state_hash"] = sem.StateHash
+			if match.ID != "" {
+				resp["instance_id"] = match.ID
+			}
+			resp["instance_status"] = match.Status
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "cut": cut})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
+	if sem == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
+	}
+	if strings.TrimSpace(logPath) == "" || sess == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := s.convoTailsOutput(tctx, sess, []string{logPath}, 128<<10)
+	if err != nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
+	}
+	tails := splitTails(string(raw), []string{logPath})
+	tail, ok := tails[logPath]
+	if !ok || strings.TrimSpace(tail) == "" {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
+	}
+	return convo.FindPendingClaudeToolUse([]byte(tail), sem.Kind, sem.ToolName)
 }
 
 // screenOf: a screen as read (convoScreenCommand's output) as it is shown
@@ -239,6 +279,7 @@ func keysHasEnter(keys []string) bool {
 func isReplyGate(gate string) bool {
 	return strings.HasPrefix(gate, "reply:") ||
 		strings.HasPrefix(gate, "replycd:") ||
+		strings.HasPrefix(gate, "sem:") ||
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
 		strings.HasPrefix(gate, "areply:") ||

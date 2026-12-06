@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,10 +21,31 @@ var ErrMenuChanged = errors.New("approval menu changed")
 // receives an empty target. No keys are sent.
 var ErrMenuUnreadable = errors.New("could not read the options clearly in the terminal; please answer in the terminal")
 
+// Semantic gate sentinel errors returned by StepSemanticKey and
+// PressMenuEnterSemantic.
+var (
+	ErrPromptChanged      = errors.New("prompt content changed")
+	ErrPromptStateChanged = errors.New("prompt interactive state changed")
+	ErrInstanceChanged    = errors.New("prompt instance answered or superseded")
+	ErrInstanceUnverified = errors.New("prompt instance could not be verified")
+	ErrStepNotApplied     = errors.New("key did not move prompt to expected state")
+)
+
 // MenuEnterRepaintPause is the brief settle delay after sending arrow keys
 // before re-reading the live screen to verify cursor position prior to Enter.
 // Overridable in tests.
 var MenuEnterRepaintPause = 150 * time.Millisecond
+
+// SemanticStepPollSchedule is the backoff schedule used by StepSemanticKey to
+// confirm a navigation, tab-switch, or checkbox-toggle key took effect.
+// Overridable in tests.
+var SemanticStepPollSchedule = []time.Duration{
+	40 * time.Millisecond,
+	80 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+}
 
 const (
 	// Shared narrow-screen continuation lookback and footer limits, kept in
@@ -931,17 +953,13 @@ func PressMenuEnter(
 	return PressMenuEnterFor(ctx, "", wantTarget, moved, readScreen, sendEnter)
 }
 
-// PressMenuEnterFor is the agent-aware entry point of the unified menu Enter
-// verification gate. Never allows an empty target: returns ErrMenuUnreadable
-// when wantTarget is empty or the live screen cannot be parsed, and
-// ErrMenuChanged when the highlighted item's name or scope disagrees with
-// wantTarget.
-func PressMenuEnterFor(
+// pressMenuEnterCore is the single shared Enter execution gate used by both
+// PressMenuEnterFor and PressMenuEnterSemantic.
+func pressMenuEnterCore(
 	ctx context.Context,
-	agent string,
 	wantTarget string,
 	moved bool,
-	readScreen func(context.Context) (string, error),
+	readSelectedTarget func(context.Context) (string, error),
 	sendEnter func(context.Context) error,
 ) error {
 	if strings.TrimSpace(wantTarget) == "" {
@@ -956,19 +974,305 @@ func PressMenuEnterFor(
 		case <-t.C:
 		}
 	}
-	live, err := readScreen(ctx)
+	sel, err := readSelectedTarget(ctx)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(live) == "" {
-		return ErrMenuUnreadable
-	}
-	sel, ok := MenuSelectedTargetFor(agent, live)
-	if !ok {
+	if strings.TrimSpace(sel) == "" {
 		return ErrMenuUnreadable
 	}
 	if !MenuTargetMatches(sel, wantTarget) {
 		return ErrMenuChanged
 	}
 	return sendEnter(ctx)
+}
+
+// PressMenuEnterFor is the agent-aware entry point of the unified menu Enter
+// verification gate. Never allows an empty target: returns ErrMenuUnreadable
+// when wantTarget is empty or the live screen cannot be parsed, and
+// ErrMenuChanged when the highlighted item's name or scope disagrees with
+// wantTarget.
+func PressMenuEnterFor(
+	ctx context.Context,
+	agent string,
+	wantTarget string,
+	moved bool,
+	readScreen func(context.Context) (string, error),
+	sendEnter func(context.Context) error,
+) error {
+	return pressMenuEnterCore(
+		ctx,
+		wantTarget,
+		moved,
+		func(pctx context.Context) (string, error) {
+			live, err := readScreen(pctx)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(live) == "" {
+				return "", ErrMenuUnreadable
+			}
+			sel, ok := MenuSelectedTargetFor(agent, live)
+			if !ok {
+				return "", ErrMenuUnreadable
+			}
+			return sel, nil
+		},
+		sendEnter,
+	)
+}
+
+// ResolveSemanticEnterTarget resolves the expected menu target from an already
+// parsed PromptSemantic for a key sequence ending in Enter, keeping parity
+// with ResolveMenuEnterTarget while remaining immune to footer/status chrome.
+func ResolveSemanticEnterTarget(sem *PromptSemantic, keys []string, wantChoice string) (string, error) {
+	if sem == nil || len(keys) == 0 {
+		return "", ErrMenuUnreadable
+	}
+	if !menuKeysHaveEnter(keys) {
+		return "", nil
+	}
+	if sem.SelectedIndex < 0 || sem.SelectedIndex >= len(sem.Options) {
+		return "", ErrMenuUnreadable
+	}
+	last := keys[len(keys)-1]
+	if last != "enter" && last != "Enter" {
+		return "", ErrMenuUnreadable
+	}
+	idx := sem.SelectedIndex
+	for _, k := range keys[:len(keys)-1] {
+		switch k {
+		case "down", "Down":
+			idx++
+		case "up", "Up":
+			idx--
+		default:
+			return "", ErrMenuUnreadable
+		}
+	}
+	if idx < 0 || idx >= len(sem.Options) {
+		return "", ErrMenuUnreadable
+	}
+	target := strings.TrimSpace(sem.Options[idx].Target)
+	if target == "" {
+		return "", ErrMenuUnreadable
+	}
+	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+		return "", ErrMenuUnreadable
+	}
+	return target, nil
+}
+
+// PressMenuEnterSemantic extends PressMenuEnterFor (via pressMenuEnterCore)
+// with full prompt instance + semantic content/state verification before
+// sending Enter. Because target extraction uses ParseClaudePromptSemantic
+// directly, unknown footer lines below the prompt never cause false
+// ErrMenuUnreadable refusals.
+func PressMenuEnterSemantic(
+	ctx context.Context,
+	wantContentHash string,
+	wantStateHash string,
+	wantTarget string,
+	moved bool,
+	verifyInstance func(context.Context) error,
+	readScreen func(context.Context) (string, error),
+	sendEnter func(context.Context) error,
+) (*PromptSemantic, error) {
+	if strings.TrimSpace(wantTarget) == "" || strings.TrimSpace(wantContentHash) == "" || strings.TrimSpace(wantStateHash) == "" {
+		return nil, ErrMenuUnreadable
+	}
+	var lastSem *PromptSemantic
+	err := pressMenuEnterCore(
+		ctx,
+		wantTarget,
+		moved,
+		func(pctx context.Context) (string, error) {
+			if verifyInstance != nil {
+				if err := verifyInstance(pctx); err != nil {
+					return "", err
+				}
+			}
+			live, err := readScreen(pctx)
+			if err != nil {
+				return "", err
+			}
+			sem, ok := ParseClaudePromptSemantic(live)
+			if !ok {
+				return "", ErrMenuUnreadable
+			}
+			lastSem = sem
+			if sem.ContentHash != wantContentHash {
+				return "", ErrPromptChanged
+			}
+			if sem.StateHash != wantStateHash {
+				return "", ErrPromptStateChanged
+			}
+			sel, ok := sem.SelectedTarget()
+			if !ok {
+				return "", ErrMenuUnreadable
+			}
+			return sel, nil
+		},
+		sendEnter,
+	)
+	return lastSem, err
+}
+
+func toggleIntInSortedSet(set []int, val int) []int {
+	out := make([]int, 0, len(set)+1)
+	found := false
+	for _, x := range set {
+		if x == val {
+			found = true
+			continue
+		}
+		out = append(out, x)
+	}
+	if !found {
+		out = append(out, val)
+		slices.Sort(out)
+	}
+	return out
+}
+
+func semanticKeyDigit(key string) (int, bool) {
+	if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+		return int(key[0] - '0'), true
+	}
+	return 0, false
+}
+
+// StepSemanticKey executes one non-Enter navigation, tab-switch, checkbox-toggle,
+// or direct-choice key in closed loop:
+//  1. Validates the key is in bounds for curSem.
+//  2. Invokes sendKey(ctx) (only after the caller verified pre-step instance + state).
+//  3. For state-mutating keys (Up/Down, Space, multi-select digit, Tab/Left/Right),
+//     polls live screen and instance state until the expected state transition is
+//     observed, or fails fast if the instance or prompt content changes.
+func StepSemanticKey(
+	ctx context.Context,
+	curSem *PromptSemantic,
+	key string,
+	verifyInstance func(context.Context) error,
+	readScreen func(context.Context) (string, error),
+	sendKey func(context.Context) error,
+) (*PromptSemantic, error) {
+	if curSem == nil {
+		return nil, ErrMenuUnreadable
+	}
+	normKey := strings.ToLower(strings.TrimSpace(key))
+	type stepMode int
+	const (
+		stepModeTerminal stepMode = iota
+		stepModeCursor
+		stepModeToggle
+		stepModeTab
+	)
+	mode := stepModeTerminal
+	wantIdx := curSem.SelectedIndex
+	var wantChecked []int
+
+	switch normKey {
+	case "down":
+		if curSem.SelectedIndex+1 >= len(curSem.Options) {
+			return curSem, ErrMenuUnreadable
+		}
+		mode = stepModeCursor
+		wantIdx = curSem.SelectedIndex + 1
+		wantChecked = curSem.CheckedSet
+	case "up":
+		if curSem.SelectedIndex-1 < 0 {
+			return curSem, ErrMenuUnreadable
+		}
+		mode = stepModeCursor
+		wantIdx = curSem.SelectedIndex - 1
+		wantChecked = curSem.CheckedSet
+	case "space":
+		if curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Checkbox {
+			mode = stepModeToggle
+			wantChecked = toggleIntInSortedSet(curSem.CheckedSet, curSem.Options[curSem.SelectedIndex].Number)
+		}
+	case "tab", "shift+tab", "btab", "left", "right":
+		if curSem.Kind == PromptKindClaudeAsk || curSem.Kind == PromptKindClaudeReview {
+			if len(curSem.Tabs) > 1 || (len(curSem.Tabs) >= 1 && curSem.HasSubmitTab) {
+				mode = stepModeTab
+			}
+		}
+	case "esc", "escape":
+		mode = stepModeTerminal
+	default:
+		if d, ok := semanticKeyDigit(normKey); ok {
+			// Check if this digit corresponds to a checkbox option in multi-select.
+			for _, o := range curSem.Options {
+				if o.Number == d && o.Checkbox {
+					mode = stepModeToggle
+					wantChecked = toggleIntInSortedSet(curSem.CheckedSet, d)
+					break
+				}
+			}
+		}
+	}
+
+	if err := sendKey(ctx); err != nil {
+		return curSem, err
+	}
+	if mode == stepModeTerminal {
+		return curSem, nil
+	}
+
+	lastSem := curSem
+	schedule := SemanticStepPollSchedule
+	if len(schedule) == 0 {
+		schedule = []time.Duration{0}
+	}
+	for _, wait := range schedule {
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return lastSem, ctx.Err()
+			case <-t.C:
+			}
+		}
+		if verifyInstance != nil {
+			if err := verifyInstance(ctx); err != nil {
+				return lastSem, err
+			}
+		}
+		live, err := readScreen(ctx)
+		if err != nil {
+			return lastSem, err
+		}
+		nextSem, ok := ParseClaudePromptSemantic(live)
+		if !ok {
+			// Screen may still be repainting mid-transition; keep polling until schedule expires.
+			continue
+		}
+		lastSem = nextSem
+		switch mode {
+		case stepModeCursor:
+			if nextSem.ContentHash != curSem.ContentHash {
+				return nextSem, ErrPromptChanged
+			}
+			if nextSem.SelectedIndex == wantIdx && slices.Equal(nextSem.CheckedSet, wantChecked) {
+				return nextSem, nil
+			}
+		case stepModeToggle:
+			if nextSem.ContentHash != curSem.ContentHash {
+				return nextSem, ErrPromptChanged
+			}
+			if slices.Equal(nextSem.CheckedSet, wantChecked) {
+				return nextSem, nil
+			}
+		case stepModeTab:
+			if !SamePromptTabSet(curSem, nextSem) {
+				return nextSem, ErrPromptChanged
+			}
+			if nextSem.Kind != curSem.Kind || nextSem.Question != curSem.Question {
+				return nextSem, nil
+			}
+		}
+	}
+	return lastSem, ErrStepNotApplied
 }
