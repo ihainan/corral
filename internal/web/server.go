@@ -614,6 +614,9 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 				return
 			}
 		}
+		if (access == SignedIn || access == AdminOnly) && Version != "" {
+			w.Header().Set("X-Corral-Version", Version)
+		}
 		h(w, r)
 	})
 }

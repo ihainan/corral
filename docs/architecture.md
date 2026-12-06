@@ -68,7 +68,7 @@ flowchart LR
 
 ### Browser ↔ Gateway
 
-- **REST API (`/api/*`)**: Authenticated via `HttpOnly`, `SameSite=Lax` session cookies (`__Host-` prefixed over HTTPS). State-changing requests and WebSocket upgrades enforce `Origin` checks against `CORRAL_PUBLIC_URL` and `CORRAL_EXTRA_URLS`.
+- **REST API (`/api/*`)**: Authenticated via `HttpOnly`, `SameSite=Lax` session cookies (`__Host-` prefixed over HTTPS). State-changing requests and WebSocket upgrades enforce `Origin` checks against `CORRAL_PUBLIC_URL` and `CORRAL_EXTRA_URLS`. Responses on signed-in and admin-only routes include the `X-Corral-Version` header so open tabs (including `/agents`) detect gateway upgrades without waiting for a tab visibility change or terminal WebSocket reconnect.
 - **Terminal WebSockets (`/api/sessions/{id}/ws` and pane WebSockets)**: Stream raw PTY output chunks with monotonic byte offsets (enabling lossless replay from the 2 MiB ring buffer on reconnect), keyboard input, terminal resize events, and sideband `herdr` metadata.
 - **Live Events WebSocket (`/api/events/ws`)**: Pushes real-time session and agent status updates to the workbench UI.
 - **Forwarded Subdomains (`<port>-<id>.<domain>`, `code-<id>.<domain>`)**: Authenticated per request against the signed-in Corral user and proxied to the target host over SSH `direct-tcpip` channels.

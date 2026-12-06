@@ -95,6 +95,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Fixed subagent lineage attribution, ended-child folding, parent task badge counts, and stale `herdr` status indicators when a `herdr` connection is lost.
 - Fixed conversation rewind boundary checks, composer message-length enforcement, and race conditions during concurrent session reads or renames.
 - Fixed Antigravity, Devin, and OpenCode host quota and session-list queries for missing `python3`, cache path edge cases, and per-host cooldown accounting.
+- Fixed the "Corral updated, reload to use the new version" notice not appearing while staying on the Agents conversation view (`/agents`) after a gateway upgrade: authenticated (`SignedIn` and `AdminOnly`) API responses now send an `X-Corral-Version` header, and the frontend API client dispatches the gateway version event whenever the reported version changes.
 
 #### Terminal and input
 - Fixed iOS input methods (such as WeType) auto-capitalizing subsequent characters, and fixed `Ctrl+Tab` and PWA tab shortcuts skipping multiple tabs on key repeat.
