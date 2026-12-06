@@ -1423,6 +1423,88 @@ await run('askCardErrorMappingMenuUnreadable', async () => {
   assert.equal(calls, 1, 'pickWithEnter must not retry 409 menu_unreadable as a screen_changed reflow')
 })
 
+// 28. Multi-select AskUserQuestion with Submit row (with and without side-by-side preview):
+// cursor on option 1, option 4, or Submit must parse cleanly without merging Submit into option 4.
+await run('multiSelectSubmitWithAndWithoutPreview', () => {
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const featuresCall = {
+    id: 'toolu_features_multi',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Database',
+        question: 'Which database should the service use?',
+        multi: false,
+        options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }, { label: 'Redis' }],
+      },
+      {
+        header: 'Features',
+        question: 'Which features should be on at launch?',
+        multi: true,
+        options: [
+          { label: 'Search', description: 'Full-text search' },
+          { label: 'Export', description: 'CSV and JSON export' },
+          { label: 'Webhooks', description: 'Call out on changes' },
+        ],
+      },
+    ],
+  }
+
+  for (const tc of [
+    { file: 'claude-multiselect-opt1.txt', cursorOpt: 1, submitCursor: false },
+    { file: 'claude-multiselect-submit.txt', cursorOpt: null, submitCursor: true },
+    { file: 'claude-multiselect-opt4.txt', cursorOpt: 4, submitCursor: false },
+  ]) {
+    const raw = readFileSync(resolve(parityDir, tc.file), 'utf8')
+    const s = readAskScreen(raw)
+    assert.equal(s.kind, 'question', `${tc.file}: expected question, got ${s.kind}`)
+    assert.equal(s.multi, true, `${tc.file}: expected multi=true`)
+    assert.equal(s.beside, false, `${tc.file}: expected beside=false`)
+    assert.equal(s.own, 4, `${tc.file}: expected own=4`)
+    assert.deepEqual(s.submit, { cursor: tc.submitCursor }, `${tc.file}: submit cursor mismatch`)
+    assert.deepEqual(
+      s.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, ticked: o.ticked, desc: o.desc })),
+      [
+        { n: 1, label: 'Search', cursor: tc.cursorOpt === 1, ticked: true, desc: 'Full-text search' },
+        { n: 2, label: 'Export', cursor: tc.cursorOpt === 2, ticked: false, desc: 'CSV and JSON export' },
+        { n: 3, label: 'Webhooks', cursor: tc.cursorOpt === 3, ticked: true, desc: 'Call out on changes' },
+        { n: 4, label: 'Type something', cursor: tc.cursorOpt === 4, ticked: false, desc: undefined },
+      ],
+      `${tc.file}: options mismatch`,
+    )
+    assert.equal(askOn(featuresCall, s), 1, `${tc.file}: askOn must match Features question (index 1)`)
+  }
+
+  // Multi-select WITH side-by-side truncated preview box extending alongside "❯    Submit":
+  // Submit must not be merged into option 4's under text, and submit.cursor must be true.
+  const besideSubmit = [
+    '←  ☒ Database  ☒ Features  ✔ Submit  →',
+    '',
+    'Which features should be on at launch?',
+    '',
+    '  1. [✔] Search                   ┌──────────────────────────────────────────┐',
+    '  2. [ ] Export                   │ // full-text search                      │',
+    '  3. [✔] Webhooks                 ├─── ✂ ─── 2 lines hidden ─────────────────┤',
+    '  4. [ ] Type something           │ // custom input                          │',
+    '❯    Submit                       └──────────────────────────────────────────┘',
+    '',
+    '                                  Notes: press n to add notes',
+    '',
+    '──────────────────────────────────────────────────────────────────────────────────────────────────',
+    '  Chat about this',
+    '',
+    'Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel',
+  ].join('\n')
+  const sb = readAskScreen(besideSubmit)
+  assert.equal(sb.kind, 'question', `besideSubmit: expected question, got ${sb.kind}`)
+  assert.equal(sb.multi, true)
+  assert.equal(sb.beside, true)
+  assert.equal(sb.own, 4)
+  assert.deepEqual(sb.submit, { cursor: true })
+  assert.equal(sb.options[3].under, undefined, 'besideSubmit: Submit must not merge into option 4 under text')
+  assert.equal(askOn(featuresCall, sb), 1, 'besideSubmit: askOn must match Features question (index 1)')
+})
+
 if (failures.length) {
   console.error(`askScreen: ${failures.length} test(s) failed:`)
   for (const f of failures) console.error(' -', f)

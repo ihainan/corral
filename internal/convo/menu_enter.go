@@ -42,9 +42,10 @@ var (
 	menuBetweenRuleRe = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
 	menuCursorFootRe  = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
 	menuCursorRowRe   = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	menuChoiceHeadRe  = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+`)
+	menuChoiceHeadRe  = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
 	menuDescribesRe   = regexp.MustCompile(`(?i)to navigate`)
-	menuOwnAnswerRe   = regexp.MustCompile(`^(?:Type something\.?|Chat about this)$`)
+	menuOwnAnswerRe   = regexp.MustCompile(`^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$`)
+	menuCheckboxRe    = regexp.MustCompile(`^\[[ ✔✓xX]\]\s+`)
 	menuNumPrefixRe   = regexp.MustCompile(`^[1-9][.)]\s+`)
 	menuCodexHintRe   = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
 	menuCodexCleanRe  = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
@@ -65,8 +66,9 @@ var (
 	menuNotesHintRe     = regexp.MustCompile(`(?i)^\s*Notes:\s*press\s+n\b`)
 	menuNotesContRe     = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 	menuChatFooterRe    = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
+	menuChatRowRe       = regexp.MustCompile(`(?i)^\s*(?:❯\s+)?Chat about this\s*$`)
 	menuScrollNoteRe    = regexp.MustCompile(`(?i)^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$`)
-	menuSubmitRowRe     = regexp.MustCompile(`^\s*(?:❯\s+)?Submit\s*$`)
+	menuSubmitRowRe     = regexp.MustCompile(`^(?:\s*(❯)\s+|\s+)Submit\s*$`)
 	menuAskFooterCueRe  = regexp.MustCompile(`(?i)\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b`)
 )
 
@@ -242,7 +244,8 @@ func menuGoesOn(lines []string, i int) bool {
 func menuGoesOnMode(lines []string, i int, beside bool) bool {
 	if !menuMoreLineRe.MatchString(lines[i]) || menuKeyHintRe.MatchString(lines[i]) ||
 		menuBareCutRe.MatchString(lines[i]) || menuNotesHintRe.MatchString(lines[i]) ||
-		menuScrollNoteRe.MatchString(lines[i]) || menuChatFooterRe.MatchString(lines[i]) {
+		menuScrollNoteRe.MatchString(lines[i]) || menuChatRowRe.MatchString(lines[i]) ||
+		menuSubmitRowRe.MatchString(lines[i]) {
 		return false
 	}
 	for j := i - 1; j >= 0 && i-j <= maxMenuContLines; j-- {
@@ -459,7 +462,7 @@ func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 		if hasDescribes {
 			if q, ok := parseNumberedChoiceMenu(lines, true, false); ok {
 				for _, o := range q.Options {
-					if menuOwnAnswerRe.MatchString(o.Label) {
+					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" {
 						return q, true
 					}
 				}
@@ -501,7 +504,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 		maxSkipped = 48
 	}
 	for end > 0 && footerLimit < maxFooter && totalSkipped < maxSkipped &&
-		!menuNumberedRowRe.MatchString(lines[end-1]) && !menuGoesOnMode(lines, end-1, beside) {
+		!menuNumberedRowRe.MatchString(lines[end-1]) &&
+		!(hasAskFooter && menuSubmitRowRe.MatchString(lines[end-1])) &&
+		!menuGoesOnMode(lines, end-1, beside) {
 		l := lines[end-1]
 		if previewOnly != nil && previewOnly[end-1] {
 			end--
@@ -564,20 +569,35 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 		num      int
 		text     string
 		selected bool
+		submit   bool
 	}
 	var rows []row
 	var more []string
 	marked := 0
+	seenSubmit := false
 	for i := end - 1; i >= 0; i-- {
 		m := menuNumberedRowRe.FindStringSubmatch(lines[i])
 		if m == nil {
+			if !codex && hasAskFooter && !seenSubmit && len(more) == 0 {
+				if sm := menuSubmitRowRe.FindStringSubmatch(lines[i]); sm != nil {
+					if len(rows) == 0 || (len(rows) == 1 && !rows[0].submit && menuChatFooterRe.MatchString(rows[0].text)) {
+						sel := sm[1] != ""
+						if sel {
+							marked++
+						}
+						rows = append([]row{{text: "Submit", selected: sel, submit: true}}, rows...)
+						seenSubmit = true
+						continue
+					}
+				}
+			}
 			if menuGoesOnMode(lines, i, beside) {
 				if mm := menuMoreLineRe.FindStringSubmatch(lines[i]); mm != nil {
 					more = append([]string{mm[1]}, more...)
 				}
 				continue
 			}
-			if !told && len(rows) > 0 && menuGoesBetween(lines, i, rows[0].num) {
+			if !told && len(rows) > 0 && !rows[0].submit && menuGoesBetween(lines, i, rows[0].num) {
 				more = append([]string{strings.TrimSpace(lines[i])}, more...)
 				continue
 			}
@@ -586,7 +606,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				for j >= 0 && i-j <= 3 && menuBetweenRuleRe.MatchString(lines[j]) {
 					j--
 				}
-				if j >= 0 && i-j <= 3 && (menuNumberedRowRe.MatchString(lines[j]) || menuGoesOnMode(lines, j, beside)) {
+				if j >= 0 && i-j <= 3 && (menuNumberedRowRe.MatchString(lines[j]) ||
+					(hasAskFooter && menuSubmitRowRe.MatchString(lines[j])) ||
+					menuGoesOnMode(lines, j, beside)) {
 					i = j + 1
 					continue
 				}
@@ -617,11 +639,33 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 	if len(rows) < 2 || marked != 1 {
 		return nil, false
 	}
+	numCount := 0
+	hasCheckbox := false
+	submitIdx := -1
 	selIdx := -1
 	opts := make([]MenuOption, len(rows))
 	for i, r := range rows {
-		if r.num != i+1 {
+		if r.submit {
+			if submitIdx >= 0 || numCount < 2 {
+				return nil, false
+			}
+			submitIdx = i
+			if r.selected {
+				selIdx = i
+			}
+			opts[i] = MenuOption{
+				Target:   "Submit",
+				Label:    "Submit",
+				Selected: r.selected,
+			}
+			continue
+		}
+		numCount++
+		if r.num != numCount {
 			return nil, false
+		}
+		if menuCheckboxRe.MatchString(r.text) {
+			hasCheckbox = true
 		}
 		if r.selected {
 			selIdx = i
@@ -631,6 +675,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			Label:    r.text,
 			Selected: r.selected,
 		}
+	}
+	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
+		return nil, false
 	}
 	if selIdx < 0 {
 		return nil, false

@@ -17,7 +17,8 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
-const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
+const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
+const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
 // Claude Code AskUserQuestion side-by-side preview box and footer chrome.
@@ -35,8 +36,9 @@ const bareCutRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines
 const notesHintRe = /^\s*Notes:\s*press\s+n\b/i
 const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
+const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
 const scrollNoteRe = /^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$/i
-const submitRowRe = /^\s*(?:❯\s+)?Submit\s*$/
+const submitRowRe = /^(?:\s*(❯)\s+|\s+)Submit\s*$/
 const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
 
 const maxContLines = 12
@@ -50,7 +52,8 @@ function goesOn(lines: string[], i: number, beside = false): boolean {
     bareCutRe.test(lines[i]) ||
     notesHintRe.test(lines[i]) ||
     scrollNoteRe.test(lines[i]) ||
-    chatFooterRe.test(lines[i])
+    chatRowRe.test(lines[i]) ||
+    submitRowRe.test(lines[i])
   ) {
     return false
   }
@@ -206,7 +209,7 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 // under each choice that tells of it: there, a choice's further lines are
 // that, not the rest of its words wrapped. A permission prompt has neither.
 const describes = /to navigate/i
-const ownAnswer = /^(?:Type something\.?|Chat about this)$/
+const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$/
 
 export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
 
@@ -228,7 +231,7 @@ export function footerSupportsDigitKeys(footer: string): boolean {
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
   if (lines.slice(-6).some((l) => describes.test(l))) {
     const q = readMenu(lines, true, false, false, rawFooter)
-    if (q.out.some((c) => ownAnswer.test(c.label))) return { ...q, asks: true }
+    if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit')) return { ...q, asks: true }
   }
   const m = readMenu(lines, false, codex, wideLabel, rawFooter)
   return { ...(m.out.length || codex ? m : cursorMenu(lines)), asks: false }
@@ -299,7 +302,14 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let totalSkipped = 0
   const maxFooter = hasAskFooter ? 12 : menuFooterLimit
   const maxSkipped = hasAskFooter ? 48 : menuFooterLimit
-  while (end > 0 && footerLimit < maxFooter && totalSkipped < maxSkipped && !menuLine.test(lines[end - 1]) && !goesOn(lines, end - 1, beside)) {
+  while (
+    end > 0 &&
+    footerLimit < maxFooter &&
+    totalSkipped < maxSkipped &&
+    !menuLine.test(lines[end - 1]) &&
+    !(hasAskFooter && submitRowRe.test(lines[end - 1])) &&
+    !goesOn(lines, end - 1, beside)
+  ) {
     const l = lines[end - 1]
     if (previewOnly?.[end - 1]) {
       end--
@@ -359,18 +369,29 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   const footer = rawFooter ?? lines.slice(end).join(' ')
   const useDigits = footerSupportsDigitKeys(footer)
-  const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean }[] = []
+  const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean; submit?: boolean }[] = []
   let marked = 0
   let top = -1
   let more: string[] = [] // (lines going on from the choice above them)
+  let seenSubmit = false
   for (let i = end - 1; i >= 0; i--) {
     const m = menuLine.exec(lines[i])
     if (!m) {
+      if (!codex && hasAskFooter && !seenSubmit && !more.length) {
+        const sm = submitRowRe.exec(lines[i])
+        if (sm && (rows.length === 0 || (rows.length === 1 && !rows[0].submit && chatFooterRe.test(rows[0].rawLabel)))) {
+          const selected = !!sm[1]
+          if (selected) marked++
+          rows.unshift({ key: '↵', label: 'Submit', rawLabel: 'Submit', selected, submit: true })
+          seenSubmit = true
+          continue
+        }
+      }
       if (goesOn(lines, i, beside)) {
         more.unshift(moreLine.exec(lines[i])![1])
         continue
       }
-      if (!told && rows.length > 0 && goesBetween(lines, i, Number(rows[0].key))) {
+      if (!told && rows.length > 0 && !rows[0].submit && goesBetween(lines, i, Number(rows[0].key))) {
         more.unshift(lines[i].trim())
         continue
       }
@@ -378,7 +399,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       if (told && rows.length && !more.length && between.test(lines[i])) {
         let j = i - 1
         while (j >= 0 && i - j <= 3 && between.test(lines[j])) j--
-        if (j >= 0 && i - j <= 3 && (menuLine.test(lines[j]) || goesOn(lines, j, beside))) {
+        if (j >= 0 && i - j <= 3 && (menuLine.test(lines[j]) || (hasAskFooter && submitRowRe.test(lines[j])) || goesOn(lines, j, beside))) {
           i = j + 1
           continue
         }
@@ -396,7 +417,28 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     rows.unshift({ key: m[2], label: clipped(label), rawLabel: fullLabel, ...(desc ? { desc } : {}), selected })
     if (selected) marked++
   }
-  const inOrder = rows.every((c, i) => c.key === String(i + 1))
+  let numCount = 0
+  let hasCheckbox = false
+  let submitIdx = -1
+  let inOrder = true
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]
+    if (r.submit) {
+      if (submitIdx >= 0 || numCount < 2) {
+        inOrder = false
+        break
+      }
+      submitIdx = i
+      continue
+    }
+    numCount++
+    if (r.key !== String(numCount)) {
+      inOrder = false
+      break
+    }
+    if (checkboxPrefixRe.test(r.rawLabel)) hasCheckbox = true
+  }
+  if (submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected) inOrder = false
   if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1 }
   const at = rows.findIndex((r) => r.selected)
   const out: Choice[] = rows.map((r, k) => ({
@@ -404,7 +446,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     label: r.label,
     rawLabel: r.rawLabel,
     ...(r.desc ? { desc: r.desc } : {}),
-    ...(!useDigits ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
+    ...(!useDigits || r.submit ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
   }))
   return { out, top }
 }

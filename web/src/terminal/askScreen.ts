@@ -130,6 +130,8 @@ function options(lines: string[], beside = false): ScreenOption[] {
         words &&
         !/^[\u2500-\u257f]/.test(words) &&
         !previewCutLineRe.test(words) &&
+        !/^(?:❯\s*)?Submit$/.test(words) &&
+        !/^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) &&
         !/^Notes: press n/.test(words) &&
         !scrollNote.test(words) &&
         (optIndent < 0 || indent <= optIndent + 8)
@@ -159,7 +161,7 @@ function described(lines: string[]): ScreenOption[] {
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || scrollNote.test(words) || previewCutLineRe.test(words) || l.search(/\S/) <= indent) continue
+    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || scrollNote.test(words) || previewCutLineRe.test(words) || l.search(/\S/) <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
   }
   return out
@@ -424,8 +426,8 @@ export function readAskScreen(text: string): AskScreen {
     }
     const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
     if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) return { kind: 'unknown' }
-    const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(l))
-    const subCursor = !!sub && /❯/.test(sub)
+    const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(besideAt(l)))
+    const subCursor = !!sub && /❯/.test(besideAt(sub))
 
     if (top < 0 && !besideNow) {
       const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))

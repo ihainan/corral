@@ -34,6 +34,19 @@ for (const tc of cases) {
   assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
 }
 
+// Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.
+{
+  const multiOpt1 = readFileSync(join(parityDir, 'claude-multiselect-opt1.txt'), 'utf8')
+  const got = choices(multiOpt1, 'claude')
+  const submitChoice = got.find((c) => (c.rawLabel ?? c.label) === 'Submit')
+  assert.ok(submitChoice, 'claude-multiselect-opt1 must include Submit option')
+  assert.deepEqual(
+    submitChoice.keys,
+    ['down', 'down', 'down', 'down', 'enter'],
+    `claude-multiselect-opt1 Submit keys = ${JSON.stringify(submitChoice.keys)}, want 4x down + enter`,
+  )
+}
+
 // Verify ReplyDialog sends `choice` on Enter replies, handles menu_unreadable in both structured and fallback cards, and askCard uses askRefusalText.
 const replySrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'ReplyDialog.tsx'), 'utf8')
 const askCardSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askCard.tsx'), 'utf8')

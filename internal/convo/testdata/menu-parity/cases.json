@@ -106,5 +106,47 @@
       "SQLite",
       "Redis"
     ]
+  },
+  {
+    "name": "claude-multiselect-opt1",
+    "agent": "claude",
+    "file": "claude-multiselect-opt1.txt",
+    "selected": 0,
+    "labels": [
+      "[✔] Search",
+      "[ ] Export",
+      "[✔] Webhooks",
+      "[ ] Type something",
+      "Submit",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-multiselect-submit",
+    "agent": "claude",
+    "file": "claude-multiselect-submit.txt",
+    "selected": 4,
+    "labels": [
+      "[✔] Search",
+      "[ ] Export",
+      "[✔] Webhooks",
+      "[ ] Type something",
+      "Submit",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-multiselect-opt4",
+    "agent": "claude",
+    "file": "claude-multiselect-opt4.txt",
+    "selected": 3,
+    "labels": [
+      "[✔] Search",
+      "[ ] Export",
+      "[✔] Webhooks",
+      "[ ] Type something",
+      "Submit",
+      "Chat about this"
+    ]
   }
 ]
