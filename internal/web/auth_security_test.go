@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,5 +381,108 @@ func TestLoginLockoutPerIPAndUnknownUserHTTP(t *testing.T) {
 	extra, _ := r.json()["extra"].(map[string]any)
 	if retry, _ := extra["retry_after"].(float64); retry < 50 {
 		t.Fatalf("expected positive retry_after for unknown user lock, got %v", r.json())
+	}
+}
+
+// TestLoginLockoutIPv6PrefixAndQueueTimeoutHTTP verifies IPv6 /64 bucketing
+// and serialized queue-timeout responses over HTTP (/api/login).
+func TestLoginLockoutIPv6PrefixAndQueueTimeoutHTTP(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	})
+	root := h.admin()
+	mustStatus(t, root.do("POST", "/api/admin/users", map[string]any{
+		"username": "alice", "password": "alice-password-1", "role": "member", "must_change": false,
+	}), 201, "create alice")
+
+	h.auth.SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+	h.auth.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		return pw == "alice-password-1", nil
+	})
+
+	postFrom := func(xff, user, pass string) resp {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+		req, err := http.NewRequest("POST", h.ts.URL+"/api/login", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", h.ts.URL)
+		req.Header.Set("X-Forwarded-For", xff)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(res.Body)
+		return resp{Status: res.StatusCode, Body: out.Bytes()}
+	}
+
+	// 5 failures from different IPv6 addresses in the same /64 lock the whole /64.
+	for i := 0; i < auth.FreeAttempts; i++ {
+		ip := fmt.Sprintf("2001:db8:aaaa:1111::%x", i+1)
+		if r := postFrom(ip, "alice", "wrong-pass"); r.Status != http.StatusUnauthorized || r.code() != "invalid_login" {
+			t.Fatalf("ipv6 fail %d (%s): %d %s", i+1, ip, r.Status, r.Body)
+		}
+	}
+	if r := postFrom("2001:db8:aaaa:1111:ffff::99", "alice", "alice-password-1"); r.Status != http.StatusTooManyRequests || r.code() != "locked" {
+		t.Fatalf("same /64 should be locked: %d %s", r.Status, r.Body)
+	}
+	// A different /64 is unaffected and signs in normally.
+	if r := postFrom("2001:db8:aaaa:2222::1", "alice", "alice-password-1"); r.Status != http.StatusOK {
+		t.Fatalf("different /64 should sign in: %d %s", r.Status, r.Body)
+	}
+
+	// Push alice to GlobalDelayThreshold across distinct IPv4 addresses.
+	for i := 0; i < auth.GlobalDelayThreshold; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i+1)
+		if r := postFrom(ip, "alice", "wrong-pass"); r.Status != http.StatusUnauthorized {
+			t.Fatalf("global prime %d: %d %s", i+1, r.Status, r.Body)
+		}
+	}
+
+	// Hold the per-username serialization gate with one in-flight request; a
+	// second concurrent request that exceeds the queue wait cap must get 429 locked
+	// with retry_after without executing password verification.
+	h.auth.SetGlobalSerializeWait(50 * time.Millisecond)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	h.auth.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return pw == "alice-password-1", nil
+	})
+
+	firstDone := make(chan resp, 1)
+	go func() {
+		firstDone <- postFrom("198.51.101.1", "alice", "wrong-pass")
+	}()
+	<-entered
+
+	r := postFrom("198.51.101.2", "alice", "wrong-pass")
+	if r.Status != http.StatusTooManyRequests || r.code() != "locked" {
+		close(release)
+		<-firstDone
+		t.Fatalf("queue timeout over HTTP should return 429 locked: %d %s", r.Status, r.Body)
+	}
+	extra, _ := r.json()["extra"].(map[string]any)
+	if retry, _ := extra["retry_after"].(float64); retry < 1 {
+		close(release)
+		<-firstDone
+		t.Fatalf("expected positive retry_after on queue timeout, got %v", r.json())
+	}
+	if got := calls.Load(); got != 1 {
+		close(release)
+		<-firstDone
+		t.Fatalf("timed-out HTTP request must not invoke password verification: calls=%d", got)
+	}
+	close(release)
+	if r1 := <-firstDone; r1.Status != http.StatusUnauthorized {
+		t.Fatalf("in-flight holder request: %d %s", r1.Status, r1.Body)
 	}
 }

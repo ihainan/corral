@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -232,14 +231,10 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		return nil, "", ErrChallengeGone
 	}
 	normUser := normalizeUsername(u.Username)
-	normIP := strings.TrimSpace(ip)
+	normIP := normalizeSourceIP(ip)
 	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
 		release(false)
-		retry := until.Sub(now).Round(time.Second)
-		if retry < time.Second {
-			retry = time.Second
-		}
-		return u, "", &LockedError{RetryAfter: retry}
+		return u, "", lockedError(until, now)
 	}
 	if u.Disabled || u.PasswordHash() != c.pwHash {
 		release(true)

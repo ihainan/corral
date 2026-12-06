@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -24,14 +25,18 @@ const (
 	GlobalFailureWindow = 15 * time.Minute
 	// GlobalDelayThreshold is the number of failed sign-ins for one username
 	// across all source IPs within GlobalFailureWindow before login attempts
-	// incur an extra delay (correct passwords from non-locked IPs are never
-	// rejected outright by global failures).
+	// are serialized per username and incur an extra delay (correct passwords
+	// from non-locked IPs are never rejected outright by global failures).
 	GlobalDelayThreshold = 10
 	// GlobalDelayStep is the additional delay added per failure at or above
 	// GlobalDelayThreshold, capped at GlobalDelayMax.
 	GlobalDelayStep = 500 * time.Millisecond
 	// GlobalDelayMax is the maximum extra delay applied by global protection.
 	GlobalDelayMax = 3 * time.Second
+	// GlobalSerializeWait is the maximum time a login attempt waits for its turn
+	// once per-username verification is serialized; waiting longer returns
+	// LockedError without running password verification.
+	GlobalSerializeWait = 10 * time.Second
 
 	maxFailureEntries        = 50000
 	maxGlobalFailureAccounts = 20000
@@ -49,9 +54,38 @@ func normalizeUsername(name string) string {
 	}, strings.TrimSpace(name))
 }
 
+// normalizeSourceIP returns the canonical bucket key for a client IP address:
+// IPv4 addresses (including IPv4-mapped IPv6 addresses such as ::ffff:192.0.2.1)
+// keep their full IPv4 address, while IPv6 addresses are masked to their /64
+// prefix so cycling addresses within a /64 shares a single failure counter.
+func normalizeSourceIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		s = s[1 : len(s)-1]
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if addr.Is4() {
+			return addr.String()
+		}
+		if p, err := addr.Prefix(64); err == nil {
+			return p.Masked().String()
+		}
+		return addr.String()
+	}
+	if p, err := netip.ParsePrefix(s); err == nil && p.Addr().Is6() && p.Bits() == 64 {
+		return p.Masked().String()
+	}
+	return s
+}
+
 type failPairKey struct {
 	user string
 	ip   string
+}
+
+func makePairKey(user, ip string) failPairKey {
+	return failPairKey{user: user, ip: normalizeSourceIP(ip)}
 }
 
 type failPairEntry struct {
@@ -60,13 +94,23 @@ type failPairEntry struct {
 	lockedUntil time.Time
 }
 
-// loginTracker tracks failed sign-ins in memory per (normalized username, IP)
-// and globally per normalized username, with bounded size and time-window decay.
-// Existing and nonexistent usernames share the exact same tracking rules.
+// userGate serializes password verification for one normalized username while
+// at least one attempt is active or waiting. It is removed from loginTracker.gates
+// as soon as refs drops back to zero.
+type userGate struct {
+	sem  chan struct{}
+	refs int
+}
+
+// loginTracker tracks failed sign-ins in memory per (normalized username, source
+// bucket) and globally per normalized username, with bounded size and
+// time-window decay. Existing and nonexistent usernames share the exact same
+// tracking and serialization rules.
 type loginTracker struct {
 	mu        sync.Mutex
 	pairs     map[failPairKey]*failPairEntry
 	global    map[string][]time.Time
+	gates     map[string]*userGate
 	maxPairs  int
 	maxGlobal int
 }
@@ -75,6 +119,7 @@ func newLoginTracker() *loginTracker {
 	return &loginTracker{
 		pairs:     map[failPairKey]*failPairEntry{},
 		global:    map[string][]time.Time{},
+		gates:     map[string]*userGate{},
 		maxPairs:  maxFailureEntries,
 		maxGlobal: maxGlobalFailureAccounts,
 	}
@@ -89,7 +134,7 @@ func (t *loginTracker) isPairExpired(e *failPairEntry, now time.Time) bool {
 func (t *loginTracker) lockoutUntil(user, ip string, now time.Time) (time.Time, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k := failPairKey{user: user, ip: ip}
+	k := makePairKey(user, ip)
 	e := t.pairs[k]
 	if e == nil {
 		return time.Time{}, false
@@ -107,7 +152,7 @@ func (t *loginTracker) lockoutUntil(user, ip string, now time.Time) (time.Time, 
 func (t *loginTracker) recordFailure(user, ip string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k := failPairKey{user: user, ip: ip}
+	k := makePairKey(user, ip)
 	e := t.pairs[k]
 	if e != nil && t.isPairExpired(e, now) {
 		delete(t.pairs, k)
@@ -156,11 +201,75 @@ func (t *loginTracker) globalDelay(user string, now time.Time) time.Duration {
 	return min(d, GlobalDelayMax)
 }
 
+// acquireUserGate acquires the per-username serialization lock, waiting up to
+// waitLimit or until ctx is cancelled. If waitLimit elapses before the lock is
+// acquired, timedOut is true and err is nil. The returned release function must
+// be called when err == nil && !timedOut.
+func (t *loginTracker) acquireUserGate(ctx context.Context, user string, waitLimit time.Duration) (release func(), timedOut bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	t.mu.Lock()
+	if t.gates == nil {
+		t.gates = map[string]*userGate{}
+	}
+	g := t.gates[user]
+	if g == nil {
+		g = &userGate{sem: make(chan struct{}, 1)}
+		t.gates[user] = g
+	}
+	g.refs++
+	t.mu.Unlock()
+
+	dropRef := func() {
+		t.mu.Lock()
+		g.refs--
+		if g.refs == 0 && t.gates[user] == g {
+			delete(t.gates, user)
+		}
+		t.mu.Unlock()
+	}
+
+	acquired := false
+	select {
+	case g.sem <- struct{}{}:
+		acquired = true
+	default:
+	}
+
+	if !acquired {
+		if waitLimit <= 0 {
+			dropRef()
+			return nil, true, nil
+		}
+		timer := time.NewTimer(waitLimit)
+		defer timer.Stop()
+		select {
+		case g.sem <- struct{}{}:
+			acquired = true
+		case <-ctx.Done():
+			dropRef()
+			return nil, false, ctx.Err()
+		case <-timer.C:
+			dropRef()
+			return nil, true, nil
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-g.sem
+			dropRef()
+		})
+	}, false, nil
+}
+
 // resetPair clears failure state for a single (user, ip) pair after a
 // successful sign-in from that source.
 func (t *loginTracker) resetPair(user, ip string) {
 	t.mu.Lock()
-	delete(t.pairs, failPairKey{user: user, ip: ip})
+	delete(t.pairs, makePairKey(user, ip))
 	t.mu.Unlock()
 }
 

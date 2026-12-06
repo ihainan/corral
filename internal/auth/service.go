@@ -47,6 +47,8 @@ type Service struct {
 	maxAge         time.Duration
 	now            func() time.Time
 	sleep          func(context.Context, time.Duration) error
+	checkPassword  func(pw, encoded string) (bool, error)
+	serializeWait  time.Duration
 	limiter        *ipLimiter
 	trackerOnce    sync.Once
 	tracker        *loginTracker
@@ -120,6 +122,47 @@ func (s *Service) SetClock(fn func() time.Time) {
 // SetSleep overrides the delay function used for global login throttling (used in tests).
 func (s *Service) SetSleep(fn func(context.Context, time.Duration) error) {
 	s.sleep = fn
+}
+
+// SetPasswordChecker overrides password hash verification (used in tests).
+func (s *Service) SetPasswordChecker(fn func(pw, encoded string) (bool, error)) {
+	s.checkPassword = fn
+}
+
+// SetGlobalSerializeWait overrides the maximum queue wait time for serialized
+// per-username login attempts (used in tests).
+func (s *Service) SetGlobalSerializeWait(d time.Duration) {
+	s.serializeWait = d
+}
+
+func (s *Service) globalSerializeWait() time.Duration {
+	if s.serializeWait > 0 {
+		return s.serializeWait
+	}
+	return GlobalSerializeWait
+}
+
+func (s *Service) verifyHash(pw, encoded string) (bool, error) {
+	if s.checkPassword != nil {
+		return s.checkPassword(pw, encoded)
+	}
+	return CheckPassword(pw, encoded)
+}
+
+func (s *Service) verifyUserPassword(pw string, u *store.User) (bool, error) {
+	if !u.HasPassword() {
+		_, err := s.verifyHash(pw, dummyHash)
+		return false, err
+	}
+	return s.verifyHash(pw, u.PasswordHash())
+}
+
+func lockedError(until, now time.Time) *LockedError {
+	retry := until.Sub(now).Round(time.Second)
+	if retry < time.Second {
+		retry = time.Second
+	}
+	return &LockedError{RetryAfter: retry}
 }
 
 func (s *Service) failures() *loginTracker {
@@ -264,28 +307,45 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	}
 	now := s.Now()
 	normUser := normalizeUsername(username)
-	normIP := strings.TrimSpace(ip)
+	normIP := normalizeSourceIP(ip)
 	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
 		// Spend the same Argon2id cost as an unlocked attempt so locked
 		// responses match unlocked timing and never distinguish existing vs
 		// nonexistent usernames.
-		if _, err := CheckPassword(password, dummyHash); errors.Is(err, ErrBusy) {
+		if _, err := s.verifyHash(password, dummyHash); errors.Is(err, ErrBusy) {
 			return nil, "", ErrBusy
 		}
-		retry := until.Sub(now).Round(time.Second)
-		if retry < time.Second {
-			retry = time.Second
-		}
-		return nil, "", &LockedError{RetryAfter: retry}
+		return nil, "", lockedError(until, now)
 	}
 	if delay := s.failures().globalDelay(normUser, now); delay > 0 {
-		if err := s.waitDelay(ctx, delay); err != nil {
+		waitLimit := s.globalSerializeWait()
+		release, timedOut, err := s.failures().acquireUserGate(ctx, normUser, waitLimit)
+		if err != nil {
 			return nil, "", err
+		}
+		if timedOut {
+			retry := waitLimit.Round(time.Second)
+			if retry < time.Second {
+				retry = time.Second
+			}
+			return nil, "", &LockedError{RetryAfter: retry}
+		}
+		defer release()
+
+		now = s.Now()
+		if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
+			return nil, "", lockedError(until, now)
+		}
+		delay = s.failures().globalDelay(normUser, now)
+		if delay > 0 {
+			if err := s.waitDelay(ctx, delay); err != nil {
+				return nil, "", err
+			}
 		}
 	}
 	u, err := s.store.UserByName(ctx, strings.TrimSpace(username))
 	if errors.Is(err, store.ErrNotFound) {
-		if _, err := CheckPassword(password, dummyHash); errors.Is(err, ErrBusy) {
+		if _, err := s.verifyHash(password, dummyHash); errors.Is(err, ErrBusy) {
 			return nil, "", ErrBusy
 		}
 		s.failures().recordFailure(normUser, normIP, s.Now())
@@ -294,7 +354,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	if err != nil {
 		return nil, "", err
 	}
-	ok, err := verifyPassword(password, u)
+	ok, err := s.verifyUserPassword(password, u)
 	if err != nil {
 		return nil, "", err // busy: not the user's fault, not counted
 	}
