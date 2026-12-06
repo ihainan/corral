@@ -2723,7 +2723,9 @@ button.gch-ut:hover { background: var(--term-hover); }
   .convo-ask-amend .input { min-height: 44px; }
   .convo-ask-amend-acts .btn { min-height: 44px; }
 }
-.convo-ask-more { flex: none; display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-more { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-more .convo-ask-go { align-self: auto; }
+.term-root .convo-ask-more:has(.convo-ask-go) .convo-ask-act { height: var(--h-btn); padding: 0 12px; font-size: var(--fs-ui); line-height: var(--lh-ui); }
 /* (What the card's foot does: buttons that look it, each saying what it presses) */
 .term-root .convo-ask-act { height: 30px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
 .term-root .convo-ask-act:hover:not(:disabled) { background: var(--term-hover); border-color: var(--term-fg-3); }

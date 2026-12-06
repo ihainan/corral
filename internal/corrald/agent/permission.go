@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,11 +142,13 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	cwd := strings.TrimSpace(params.CWD)
 	promptID := strings.TrimSpace(params.PromptID)
 	permMode := strings.TrimSpace(params.PermissionMode)
+	toolUseID := strings.TrimSpace(params.ToolUseID)
 	if len(sessionID) > maxPermMetadataBytes ||
 		len(transcriptPath) > maxPermMetadataBytes ||
 		len(cwd) > maxPermMetadataBytes ||
 		len(promptID) > maxPermMetadataBytes ||
-		len(permMode) > maxPermMetadataBytes {
+		len(permMode) > maxPermMetadataBytes ||
+		len(toolUseID) > maxPermMetadataBytes {
 		return proto.PermissionRegisterParams{}, "input_too_large"
 	}
 	toolInput := bytes.TrimSpace(params.ToolInput)
@@ -162,6 +165,7 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		CWD:                   cwd,
 		PromptID:              promptID,
 		PermissionMode:        permMode,
+		ToolUseID:             toolUseID,
 		ToolName:              toolName,
 		ToolInput:             toolInput,
 		PermissionSuggestions: params.PermissionSuggestions,
@@ -254,12 +258,9 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	tracker := convo.ClaudePermissionTracker{
 		ToolName:  clean.ToolName,
 		ToolInput: clean.ToolInput,
+		ToolUseID: clean.ToolUseID,
 	}
-	if tail, ok := r.readTranscriptTail(clean.TranscriptPath); ok {
-		tracker.Init(tail)
-	} else {
-		tracker.Init(nil)
-	}
+	tail, tailOK := r.readTranscriptTail(clean.TranscriptPath, clean.SessionID)
 
 	now := r.nowFn()
 	expiresAt := now.Add(r.holdTimeout)
@@ -277,6 +278,16 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		CreatedAtMs:    now.UnixMilli(),
 		ExpiresAtMs:    expiresAt.UnixMilli(),
 	}
+
+	r.mu.Lock()
+	claimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID)
+	r.mu.Unlock()
+	if tailOK {
+		tracker.InitExcluding(tail, claimed)
+	} else {
+		tracker.InitExcluding(nil, claimed)
+	}
+
 	entry := &pendingPermEntry{
 		info:      info,
 		conn:      conn,
@@ -297,6 +308,16 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	if connIsDead(conn) {
 		r.mu.Unlock()
 		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
+	}
+	if entry.tracker.MatchedID != "" {
+		if latestClaimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID); latestClaimed[entry.tracker.MatchedID] {
+			// Another concurrent hook claimed this tool_use_id while we parsed;
+			// re-init with the updated exclusion set so they do not share an ID.
+			entry.tracker.MatchedID = ""
+			if tailOK {
+				entry.tracker.InitExcluding(tail, latestClaimed)
+			}
+		}
 	}
 	r.pending[id] = entry
 	r.mu.Unlock()
@@ -320,7 +341,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 
 	var pollC <-chan time.Time
 	var ticker *time.Ticker
-	if info.TranscriptPath != "" {
+	if info.TranscriptPath != "" || info.SessionID != "" {
 		ticker = time.NewTicker(r.pollInterval)
 		defer ticker.Stop()
 		pollC = ticker.C
@@ -339,7 +360,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		case <-timer.C:
 			return r.releaseAndRecv(id, entry, proto.PermissionReasonTimeout), nil
 		case <-pollC:
-			if tail, ok := r.readTranscriptTail(info.TranscriptPath); ok {
+			if tail, ok := r.readTranscriptTail(info.TranscriptPath, info.SessionID); ok {
 				if r.checkTrackerResolved(id, entry, tail) {
 					return r.releaseAndRecv(id, entry, proto.PermissionReasonTerminal), nil
 				}
@@ -362,13 +383,33 @@ func connIsDead(c *daemon.Conn) bool {
 	}
 }
 
+func (r *PermissionRegistry) claimedToolUseIDsLocked(excludeReqID, transcriptPath, sessionID string) map[string]bool {
+	var claimed map[string]bool
+	for reqID, ent := range r.pending {
+		if reqID == excludeReqID || ent.tracker.MatchedID == "" {
+			continue
+		}
+		sameSession := (transcriptPath != "" && ent.info.TranscriptPath == transcriptPath) ||
+			(sessionID != "" && ent.info.SessionID == sessionID)
+		if !sameSession {
+			continue
+		}
+		if claimed == nil {
+			claimed = make(map[string]bool)
+		}
+		claimed[ent.tracker.MatchedID] = true
+	}
+	return claimed
+}
+
 func (r *PermissionRegistry) checkTrackerResolved(id string, entry *pendingPermEntry, tail []byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cur, ok := r.pending[id]; !ok || cur != entry {
 		return false
 	}
-	return entry.tracker.CheckResolved(tail)
+	claimed := r.claimedToolUseIDsLocked(id, entry.info.TranscriptPath, entry.info.SessionID)
+	return entry.tracker.CheckResolvedExcluding(tail, claimed)
 }
 
 func (r *PermissionRegistry) releaseAndRecv(id string, entry *pendingPermEntry, reason string) proto.PermissionRegisterResult {
@@ -520,9 +561,10 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	}
 
 	transcriptPath := entry.info.TranscriptPath
-	if transcriptPath != "" {
+	sessionID := entry.info.SessionID
+	if transcriptPath != "" || sessionID != "" {
 		r.mu.Unlock()
-		tail, tailOK := r.readTranscriptTail(transcriptPath)
+		tail, tailOK := r.readTranscriptTail(transcriptPath, sessionID)
 		r.mu.Lock()
 
 		cur, stillPending := r.pending[id]
@@ -552,7 +594,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
 			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
 		}
-		if tailOK && entry.tracker.CheckResolved(tail) {
+		if tailOK && entry.tracker.CheckResolvedExcluding(tail, r.claimedToolUseIDsLocked(id, transcriptPath, sessionID)) {
 			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 				Action: proto.PermissionActionRelease,
 				Reason: proto.PermissionReasonTerminal,
@@ -673,28 +715,98 @@ func (r *PermissionRegistry) recordResolvedLocked(id, reason, behavior string) {
 	}
 }
 
-func (r *PermissionRegistry) readTranscriptTail(transcriptPath string) ([]byte, bool) {
-	p := strings.TrimSpace(transcriptPath)
-	if p == "" {
+func isSafeSessionLogID(sessionID string) bool {
+	if sessionID == "" || len(sessionID) > 128 {
+		return false
+	}
+	for i := 0; i < len(sessionID); i++ {
+		c := sessionID[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *PermissionRegistry) readValidatedClaudeTail(path string) ([]byte, bool) {
+	if r.val == nil || !isCleanAbsPath(path) {
 		return nil, false
 	}
-	if r.val != nil {
-		f, capCat, ok := r.val.OpenChecked(p)
-		if !ok || capCat != proto.ReadAgentLogsClaude {
-			if f != nil {
-				_ = f.Close()
-			}
-			return nil, false
+	f, capCat, ok := r.val.OpenChecked(path)
+	if !ok || capCat != proto.ReadAgentLogsClaude {
+		if f != nil {
+			_ = f.Close()
 		}
-		defer f.Close()
-		tail, err := readTailFromFile(f, semLogTailBytes)
-		if err != nil {
-			return nil, false
-		}
-		return tail, true
+		return nil, false
 	}
-	if r.rd != nil {
-		tail, err := r.rd.readTail(proto.ReadAgentLogsClaude, p, semLogTailBytes)
+	defer f.Close()
+	tail, err := readTailFromFile(f, semLogTailBytes)
+	if err != nil {
+		return nil, false
+	}
+	return tail, true
+}
+
+func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string) ([]byte, bool) {
+	p := strings.TrimSpace(transcriptPath)
+	sid := strings.TrimSpace(sessionID)
+	if p == "" && sid == "" {
+		return nil, false
+	}
+	cleanPath := ""
+	if p != "" && filepath.IsAbs(p) && !strings.ContainsAny(p, "\x00\n") {
+		cleanPath = filepath.Clean(p)
+	}
+	if r.val != nil {
+		if cleanPath != "" {
+			if tail, ok := r.readValidatedClaudeTail(cleanPath); ok {
+				return tail, true
+			}
+			// If the hook's transcript_path traversed a symlinked parent (e.g.
+			// CLAUDE_CONFIG_DIR resolved via evalSymlinks by Locator), check the
+			// resolved path strictly through PathValidator.OpenChecked so
+			// unauthorized symlink targets are still refused.
+			if r.rd != nil {
+				if realPath, err := r.rd.evalSymlinks(proto.ReadAgentLogsClaude, cleanPath); err == nil && realPath != "" && realPath != cleanPath {
+					if tail, ok := r.readValidatedClaudeTail(filepath.Clean(realPath)); ok {
+						return tail, true
+					}
+				}
+			}
+		}
+		if isSafeSessionLogID(sid) {
+			wantBase := sid + ".jsonl"
+			for _, cand := range r.val.KnownLogs() {
+				if filepath.Base(cand) != wantBase {
+					continue
+				}
+				if tail, ok := r.readValidatedClaudeTail(cand); ok {
+					return tail, true
+				}
+			}
+			if r.rd != nil {
+				for _, root := range r.val.ClaudeProjectRoots() {
+					entries, err := r.rd.readDirNames(proto.ReadAgentLogsClaude, root)
+					if err != nil {
+						continue
+					}
+					for _, name := range entries {
+						if name == "" || strings.HasPrefix(name, ".") {
+							continue
+						}
+						cand := filepath.Join(root, name, wantBase)
+						if tail, ok := r.readValidatedClaudeTail(cand); ok {
+							return tail, true
+						}
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	if r.rd != nil && cleanPath != "" {
+		tail, err := r.rd.readTail(proto.ReadAgentLogsClaude, cleanPath, semLogTailBytes)
 		if err != nil {
 			return nil, false
 		}

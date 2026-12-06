@@ -50,6 +50,7 @@ type claudePermissionHookInput struct {
 	HookEventName         string          `json:"hook_event_name"`
 	PermissionMode        string          `json:"permission_mode"`
 	PromptID              string          `json:"prompt_id"`
+	ToolUseID             string          `json:"tool_use_id"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions"`
@@ -158,6 +159,7 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		CWD:                   strings.TrimSpace(in.CWD),
 		PromptID:              strings.TrimSpace(in.PromptID),
 		PermissionMode:        strings.TrimSpace(in.PermissionMode),
+		ToolUseID:             strings.TrimSpace(in.ToolUseID),
 		ToolName:              toolName,
 		ToolInput:             compactInput,
 		PermissionSuggestions: compactRaw(in.PermissionSuggestions),

@@ -10,7 +10,32 @@ import (
 	"github.com/ihainan/corral/internal/askhook"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
 )
+
+func herdrPermCtx(ownerID, hostID int64, webSessionID, pane string) permSessionCtx {
+	return permSessionCtx{
+		OwnerID:      ownerID,
+		HostID:       hostID,
+		WebSessionID: webSessionID,
+		Persistence:  store.PersistHerdr,
+		Pane:         pane,
+	}
+}
+
+func tmuxPermCtx(ownerID, hostID int64, webSessionID, tmuxName, tmuxID, tmuxSocket, pane string) permSessionCtx {
+	return permSessionCtx{
+		OwnerID:       ownerID,
+		HostID:        hostID,
+		WebSessionID:  webSessionID,
+		Persistence:   store.PersistTmux,
+		TmuxSession:   tmuxName,
+		TmuxSessionID: tmuxID,
+		TmuxSocket:    tmuxSocket,
+		Pane:          pane,
+	}
+}
 
 func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	srv := &Server{}
@@ -45,7 +70,7 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	srv.onCorraldPermissionRequest(sharedRefs, req)
 
 	// Exact owner, host, session, pane -> matches.
-	got, _ := srv.permHooks.matchForConversation(10, 100, "sess-a1", "w1:p1", "claude")
+	got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p1"), "claude")
 	if got == nil || got.ID != "req-1" {
 		t.Fatalf("matching owner/host/session/pane: got %v, want req-1", got)
 	}
@@ -54,7 +79,7 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	if _, found := srv.permHooks.lookup(11, 200, "req-1"); found {
 		t.Fatal("shared daemon leaked request to another Corral user")
 	}
-	if got, _ := srv.permHooks.matchForConversation(11, 200, "sess-a1", "w1:p1", "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(11, 200, "sess-a1", "w1:p1"), "claude"); got != nil {
 		t.Fatalf("different owner leaked request: %v", got)
 	}
 
@@ -64,20 +89,20 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	}
 
 	// Different web session for same owner/host -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-a2", "w1:p1", "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a2", "w1:p1"), "claude"); got != nil {
 		t.Fatalf("different web session leaked request: %v", got)
 	}
 
 	// Different pane or empty pane for same web session -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-a1", "w1:p2", "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p2"), "claude"); got != nil {
 		t.Fatalf("different pane leaked request: %v", got)
 	}
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-a1", "", "claude"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", ""), "claude"); got != nil {
 		t.Fatalf("empty pane matched pane-scoped request: %v", got)
 	}
 
 	// Non-claude agent -> MUST NOT match.
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-a1", "w1:p1", "codex"); got != nil {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-a1", "w1:p1"), "codex"); got != nil {
 		t.Fatalf("non-claude agent leaked request: %v", got)
 	}
 
@@ -118,7 +143,8 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 		t.Fatal("sync leaked request to Alice host alias on shared daemon")
 	}
 
-	// Tmux launch token: unbound fails closed until bindTmuxSession binds the opened web session.
+	// Tmux launch token: target is (owner, host, tmux socket, tmux session id [, pane]).
+	// Any web session of the same owner+host attached to that tmux session id+socket sees the card.
 	tmuxTok, err := newPermLaunchToken()
 	if err != nil {
 		t.Fatal(err)
@@ -130,6 +156,11 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 		TmuxSocket:  "/tmp/tmux.sock",
 	})
 	srv.permHooks.updateTmuxLaunch(tmuxTok, "$7", "%4")
+	// Later updateTmuxLaunch MUST NOT overwrite an already-set TmuxSessionID.
+	srv.permHooks.updateTmuxLaunch(tmuxTok, "$99", "%9")
+	if tgt, ok := srv.permHooks.lookupLaunch(tmuxTok); !ok || tgt.TmuxSessionID != "$7" || tgt.TmuxPane != "%4" {
+		t.Fatalf("updateTmuxLaunch overwrote immutable tmux identity: %+v", tgt)
+	}
 	tmuxReq := proto.PermissionRequestInfo{
 		ID:          "req-tmux-1",
 		LaunchToken: tmuxTok,
@@ -140,23 +171,65 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
 	}
 	srv.onCorraldPermissionRequest(sharedRefs, tmuxReq)
-	// Before web session attaches -> does not match any web session.
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-tmux-1", "", "claude"); got != nil {
-		t.Fatalf("unbound tmux launch matched prematurely: %v", got)
+
+	// Two distinct web sessions attached to the same tmux session ($7) BOTH see the card
+	// (even if the tmux session was renamed on one of them).
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-tmux-1", "claude-proj", "$7", "/tmp/tmux.sock", ""), "claude"); got == nil || got.ID != "req-tmux-1" {
+		t.Fatalf("tmux web session 1 (pane empty) got %v, want req-tmux-1", got)
 	}
-	// After web session attaches -> matches exact session (pane "" or "%4"), rejects other pane "%5" or other session.
-	srv.permHooks.bindTmuxSession(10, 100, "claude-proj", "$7", "/tmp/tmux.sock", "sess-tmux-1")
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-tmux-1", "", "claude"); got == nil || got.ID != "req-tmux-1" {
-		t.Fatalf("bound tmux launch (pane empty) got %v, want req-tmux-1", got)
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-tmux-2", "renamed-proj", "$7", "/tmp/tmux.sock", "%4"), "claude"); got == nil || got.ID != "req-tmux-1" {
+		t.Fatalf("tmux web session 2 (pane %%4, renamed) got %v, want req-tmux-1", got)
 	}
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-tmux-1", "%4", "claude"); got == nil || got.ID != "req-tmux-1" {
-		t.Fatalf("bound tmux launch (pane %%4) got %v, want req-tmux-1", got)
+	// Wrong pane in the same tmux session -> refused.
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-tmux-1", "claude-proj", "$7", "/tmp/tmux.sock", "%5"), "claude"); got != nil {
+		t.Fatalf("tmux launch leaked to wrong pane %%5: %v", got)
 	}
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-tmux-1", "%5", "claude"); got != nil {
-		t.Fatalf("bound tmux launch leaked to wrong pane %%5: %v", got)
+	// Same tmux name, DIFFERENT tmux session ID ($8 != $7) -> refused!
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-reused", "claude-proj", "$8", "/tmp/tmux.sock", ""), "claude"); got != nil {
+		t.Fatalf("tmux launch leaked to different tmux session id with same name: %v", got)
 	}
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-other", "", "claude"); got != nil {
-		t.Fatalf("bound tmux launch leaked to wrong web session: %v", got)
+	// Same tmux name, unbound web session (TmuxSessionID == "") when target has $7 -> refused (fail closed)!
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-unbound", "claude-proj", "", "/tmp/tmux.sock", ""), "claude"); got != nil {
+		t.Fatalf("tmux launch matched web session without bound tmux session id: %v", got)
+	}
+	// Different tmux socket -> refused!
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-other-sock", "claude-proj", "$7", "/tmp/other.sock", ""), "claude"); got != nil {
+		t.Fatalf("tmux launch leaked across tmux sockets: %v", got)
+	}
+	// Non-tmux web session -> refused!
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-herdr", ""), "claude"); got != nil {
+		t.Fatalf("tmux launch leaked to non-tmux web session: %v", got)
+	}
+	// Different owner on same host -> refused!
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(11, 200, "sess-bob", "claude-proj", "$7", "/tmp/tmux.sock", ""), "claude"); got != nil {
+		t.Fatalf("tmux launch leaked to another owner: %v", got)
+	}
+
+	// Name-only matching is used ONLY when the target has no tmux session ID yet.
+	nameOnlyTok, err := newPermLaunchToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.permHooks.registerLaunch(nameOnlyTok, permLaunchTarget{
+		OwnerID:     10,
+		HostID:      100,
+		TmuxSession: "claude-no-id",
+		TmuxSocket:  "/tmp/tmux.sock",
+	})
+	srv.onCorraldPermissionRequest(sharedRefs, proto.PermissionRequestInfo{
+		ID:          "req-tmux-noid",
+		LaunchToken: nameOnlyTok,
+		SessionID:   "44444444-4444-4444-4444-444444444444",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"whoami"}`),
+		CreatedAtMs: time.Now().UnixMilli() + 10,
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-noid", "claude-no-id", "$12", "/tmp/tmux.sock", ""), "claude"); got == nil || got.ID != "req-tmux-noid" {
+		t.Fatalf("name-only fallback (when target has no id) got %v, want req-tmux-noid", got)
+	}
+	if got, _ := srv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "sess-noid-other", "other-name", "$12", "/tmp/tmux.sock", ""), "claude"); got != nil {
+		t.Fatalf("name-only fallback matched wrong name: %v", got)
 	}
 }
 
@@ -193,14 +266,14 @@ func TestPermissionReconnectSyncKeepsPendingAndIgnoresStaleSnapshot(t *testing.T
 	// 1. Request arrives, then SSH disconnects -> marked disconnected.
 	srv.onCorraldPermissionRequest(refs, req1)
 	srv.onCorraldPermissionHostDisconnected(refs)
-	if got, out := srv.permHooks.matchForConversation(10, 100, "sess-rec", "w1:p1", "claude"); got != nil || out == nil || out.Reason != proto.PermissionReasonDisconnected {
+	if got, out := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", "w1:p1"), "claude"); got != nil || out == nil || out.Reason != proto.PermissionReasonDisconnected {
 		t.Fatalf("after disconnect: got=(%v, %v), want disconnected outcome", got, out)
 	}
 
 	// 2. SSH reconnects and permission.list reports req1 still pending -> MUST be shown again!
 	syncSeq1 := srv.permHooks.currentSeq()
 	srv.onCorraldPermissionSync(refs, []proto.PermissionRequestInfo{req1}, syncSeq1)
-	if got, _ := srv.permHooks.matchForConversation(10, 100, "sess-rec", "w1:p1", "claude"); got == nil || got.ID != "req-survive" {
+	if got, _ := srv.permHooks.matchForConversation(herdrPermCtx(10, 100, "sess-rec", "w1:p1"), "claude"); got == nil || got.ID != "req-survive" {
 		t.Fatalf("after reconnect sync: got %v, want req-survive restored to pending", got)
 	}
 
@@ -568,5 +641,182 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 		strings.Contains(rawAudit, "INVALID_BOGUS_BEHAVIOR_XYZ") ||
 		strings.Contains(rawAudit, launchTok) {
 		t.Fatalf("audit leaked forbidden content: %s", rawAudit)
+	}
+}
+
+func TestConversationPermissionTmuxSessionsAndAudit(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	bob := h.member(admin, "bob")
+	sshSrv := h.sshServer(t.TempDir())
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, r, 201, "create alice host")
+	aliceHostID := int64(r.json()["id"].(float64))
+
+	r = bob.do("POST", "/api/hosts", map[string]any{
+		"name": "box-bob", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, r, 201, "create bob host")
+	bobHostID := int64(r.json()["id"].(float64))
+
+	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+	bobID := int64(bob.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	openTmuxSess := func(u *client, ownerID, hostID int64, tmuxName, tmuxID, tmuxSock string) string {
+		t.Helper()
+		resp := u.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+		mustStatus(t, resp, 201, "open session")
+		sid := resp.json()["id"].(string)
+		sess, err := h.srv.terms.Get(ownerID, sid)
+		if err != nil {
+			t.Fatalf("terms.Get(%d, %s): %v", ownerID, sid, err)
+		}
+		sess.Persistence = store.PersistTmux
+		sess.TmuxSession = tmuxName
+		sess.TmuxSocket = tmuxSock
+		if tmuxID != "" {
+			sess.SetTmuxSessionID(tmuxID)
+		}
+		return sid
+	}
+
+	// Alice opens two web sessions on the SAME tmux session ($7, /tmp/tmux.sock),
+	// one web session on a DIFFERENT tmux session with the SAME name ($8),
+	// one web session on a DIFFERENT socket, and one unbound session.
+	// Bob opens a web session on the same host with the same tmux session id ($7) and socket.
+	sessTab1 := openTmuxSess(alice, aliceID, aliceHostID, "claude-app", "$7", "/tmp/tmux.sock")
+	sessTab2 := openTmuxSess(alice, aliceID, aliceHostID, "claude-app-renamed", "$7", "/tmp/tmux.sock")
+	sessSameNameDiffID := openTmuxSess(alice, aliceID, aliceHostID, "claude-app", "$8", "/tmp/tmux.sock")
+	sessOtherSock := openTmuxSess(alice, aliceID, aliceHostID, "claude-app", "$7", "/tmp/other.sock")
+	sessUnbound := openTmuxSess(alice, aliceID, aliceHostID, "claude-app", "", "/tmp/tmux.sock")
+	sessBob := openTmuxSess(bob, bobID, bobHostID, "claude-app", "$7", "/tmp/tmux.sock")
+
+	launchTok, err := newPermLaunchToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv.permHooks.registerLaunch(launchTok, permLaunchTarget{
+		OwnerID:     aliceID,
+		HostID:      aliceHostID,
+		TmuxSession: "claude-app",
+		TmuxSocket:  "/tmp/tmux.sock",
+	})
+	h.srv.permHooks.updateTmuxLaunch(launchTok, "$7", "%4")
+
+	reqInfo := proto.PermissionRequestInfo{
+		ID:          "perm-tmux-multi-1",
+		LaunchToken: launchTok,
+		SessionID:   "11111111-1111-1111-1111-111111111111",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"echo SECRET_TMUX_CMD"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	}
+	h.srv.onCorraldPermissionRequest([]gw.HostUserRef{
+		{UserID: aliceID, HostID: aliceHostID},
+		{UserID: bobID, HostID: bobHostID},
+	}, reqInfo)
+
+	// Calling bindTmuxPermissionLaunches on tab 2 must NOT take visibility away from tab 1.
+	sTab1, _ := h.srv.terms.Get(aliceID, sessTab1)
+	sTab2, _ := h.srv.terms.Get(aliceID, sessTab2)
+	sDiffID, _ := h.srv.terms.Get(aliceID, sessSameNameDiffID)
+	sOtherSock, _ := h.srv.terms.Get(aliceID, sessOtherSock)
+	sUnbound, _ := h.srv.terms.Get(aliceID, sessUnbound)
+	sBob, _ := h.srv.terms.Get(bobID, sessBob)
+	h.srv.bindTmuxPermissionLaunches(sTab1)
+	h.srv.bindTmuxPermissionLaunches(sTab2)
+
+	checkCard := func(sessID string, sess *term.Session, pane string, wantID string) {
+		t.Helper()
+		ans := convoAnswer{}
+		h.srv.attachConversationPermission(sess, pane, &convoState{agent: "claude"}, &ans)
+		if wantID == "" {
+			if ans.PermissionRequest != nil {
+				t.Fatalf("session %s (pane %q) unexpectedly saw card %+v", sessID, pane, ans.PermissionRequest)
+			}
+			return
+		}
+		if ans.PermissionRequest == nil || ans.PermissionRequest.ID != wantID {
+			t.Fatalf("session %s (pane %q) got card %+v, want %q", sessID, pane, ans.PermissionRequest, wantID)
+		}
+	}
+
+	// Both web sessions on $7 see the card (empty pane or %4); wrong pane %5 does not.
+	checkCard(sessTab1, sTab1, "", "perm-tmux-multi-1")
+	checkCard(sessTab2, sTab2, "", "perm-tmux-multi-1")
+	checkCard(sessTab2, sTab2, "%4", "perm-tmux-multi-1")
+	checkCard(sessTab1, sTab1, "%5", "")
+	// Different tmux session with same name ($8), different socket, unbound, and Bob's session do NOT see it.
+	checkCard(sessSameNameDiffID, sDiffID, "", "")
+	checkCard(sessOtherSock, sOtherSock, "", "")
+	checkCard(sessUnbound, sUnbound, "", "")
+	checkCard(sessBob, sBob, "", "")
+
+	// HTTP answer endpoint refuses (404, fail closed) from:
+	// - different tmux session with same name ($8)
+	// - different socket
+	// - unbound tmux session
+	// - wrong pane (%5) on the right tmux session
+	// - Bob's session on the same host
+	for _, tc := range []struct {
+		name string
+		u    *client
+		sid  string
+		pane string
+	}{
+		{"same-name-different-id", alice, sessSameNameDiffID, ""},
+		{"different-socket", alice, sessOtherSock, ""},
+		{"unbound-tmux-id", alice, sessUnbound, ""},
+		{"wrong-pane", alice, sessTab1, "%5"},
+		{"other-owner-bob", bob, sessBob, ""},
+		{"bob-on-alice-session", bob, sessTab1, ""},
+	} {
+		resp := tc.u.do("POST", "/api/sessions/"+tc.sid+"/conversation/permission", map[string]any{
+			"request_id": "perm-tmux-multi-1",
+			"pane":       tc.pane,
+			"behavior":   "allow",
+		})
+		mustStatus(t, resp, http.StatusNotFound, tc.name)
+	}
+
+	// Mark resolved to verify BOTH tab 1 and tab 2 pass authorization (returning 409 already_resolved,
+	// never 404) and that audit records the exact web session that submitted + tmux_session_id "$7".
+	tgt, _ := h.srv.permHooks.lookupLaunch(launchTok)
+	h.srv.permHooks.markResolved(aliceID, aliceHostID, proto.PermissionResolvedEventData{
+		ID:          "perm-tmux-multi-1",
+		LaunchToken: launchTok,
+		SessionID:   reqInfo.SessionID,
+		ToolName:    "Bash",
+		Reason:      proto.PermissionReasonTerminal,
+	}, tgt)
+
+	for _, sid := range []string{sessTab1, sessTab2} {
+		resp := alice.do("POST", "/api/sessions/"+sid+"/conversation/permission", map[string]any{
+			"request_id": "perm-tmux-multi-1",
+			"behavior":   "deny",
+		})
+		mustStatus(t, resp, http.StatusConflict, "authorized tmux web session "+sid)
+	}
+
+	auditResp := admin.do("GET", "/api/admin/audit?action=session.permission_answer", nil)
+	mustStatus(t, auditResp, 200, "list audit")
+	rawAudit := string(auditResp.Body)
+	if !strings.Contains(rawAudit, sessTab1) || !strings.Contains(rawAudit, sessTab2) {
+		t.Fatalf("audit must record the web session each decision came from (tab1=%s, tab2=%s): %s", sessTab1, sessTab2, rawAudit)
+	}
+	if !strings.Contains(rawAudit, `"tmux_session_id":"$7"`) {
+		t.Fatalf("audit missing tmux_session_id $7: %s", rawAudit)
+	}
+	if strings.Contains(rawAudit, "SECRET_TMUX_CMD") || strings.Contains(rawAudit, launchTok) {
+		t.Fatalf("audit leaked secret content: %s", rawAudit)
 	}
 }

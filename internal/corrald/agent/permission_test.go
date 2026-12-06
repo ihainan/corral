@@ -751,3 +751,257 @@ func TestPermissionRegistryRaceDecideVsTimeoutAndCloseMatchesHookOutput(t *testi
 		}
 	}
 }
+
+func TestPermissionRegistryTerminalReleaseReal21334Transcripts(t *testing.T) {
+	// Use the production 400 ms poll interval and verify every terminal answer
+	// releases the hook well within 2 s.
+	_, svc, home, _ := setupPermTestDaemon(t, ServiceOptions{
+		PermissionHoldTimeout:  15 * time.Second,
+		PermissionPollInterval: DefaultPermissionPollInterval,
+	})
+
+	projDir := filepath.Join(home, ".claude", "projects", "-tmp-realcc")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	waitPendingID := func(t *testing.T, wantCount int) string {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			if list := svc.Permissions().List(); len(list) == wantCount {
+				return list[len(list)-1].ID
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d pending request(s), got %d", wantCount, len(svc.Permissions().List()))
+		return ""
+	}
+
+	appendLine := func(t *testing.T, path, line string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(line); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("AskUserQuestion answered in terminal with toolUseResult.answers (hook input normalized)", func(t *testing.T) {
+		sid := "aaaa1111-1111-1111-1111-111111111111"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/tmp/realcc","sessionId":"` + sid + `","version":"2.1.334","type":"user","uuid":"u1","timestamp":"2026-12-07T04:10:00.000Z","message":{"role":"user","content":"Ask me which theme to use."}}` + "\n"
+		askToolRow := `{"parentUuid":"u1","isSidechain":false,"userType":"external","cwd":"/tmp/realcc","sessionId":"` + sid + `","version":"2.1.334","type":"assistant","uuid":"a1","timestamp":"2026-12-07T04:10:01.000Z","message":{"id":"msg_ask1","role":"assistant","stop_reason":null,"content":[{"type":"tool_use","id":"toolu_01Theme1","name":"AskUserQuestion","input":{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light","description":"Light theme"},{"label":"Dark","description":"Dark theme"}],"multiSelect":false}]}}]}}` + "\n"
+		askResultRow := `{"parentUuid":"a1","isSidechain":false,"userType":"external","cwd":"/tmp/realcc","sessionId":"` + sid + `","version":"2.1.334","type":"user","uuid":"u2","timestamp":"2026-12-07T04:10:05.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Theme1","content":"User has answered your questions: \"Which theme should the app use?\"=\"Dark\"."}]},"toolUseResult":{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light","description":"Light theme"},{"label":"Dark","description":"Dark theme"}],"multiSelect":false}],"answers":{"Which theme should the app use?":"Dark"}}}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow+askToolRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_realcc_ask_1_1234567890ab",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "AskUserQuestion",
+				// Hook tool_input differs in optional fields (no multiSelect, extra answers:{}).
+				ToolInput: json.RawMessage(`{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light"},{"label":"Dark"}]}],"answers":{}}`),
+			})
+			resCh <- res
+		}()
+
+		_ = waitPendingID(t, 1)
+		start := time.Now()
+		appendLine(t, logPath, askResultRow)
+
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("release took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("AskUserQuestion hook was not released within 2s after toolUseResult.answers row")
+		}
+	})
+
+	t.Run("AskUserQuestion held back until terminal answer (tool_use + tool_result written together)", func(t *testing.T) {
+		sid := "aaaa2222-2222-2222-2222-222222222222"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"u1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"Ask theme"}}` + "\n"
+		askToolRow := `{"type":"assistant","uuid":"a1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01Theme2","name":"AskUserQuestion","input":{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light"},{"label":"Dark"}],"multiSelect":false}]}}]}}` + "\n"
+		askResultRow := `{"type":"user","uuid":"u2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Theme2","content":"User has answered your questions: \"Which theme should the app use?\"=\"Dark\"."}]},"toolUseResult":{"answers":{"Which theme should the app use?":"Dark"}}}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_realcc_ask_2_1234567890ab",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "AskUserQuestion",
+				ToolInput:      json.RawMessage(`{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light"},{"label":"Dark"}]}]}`),
+			})
+			resCh <- res
+		}()
+
+		_ = waitPendingID(t, 1)
+		start := time.Now()
+		appendLine(t, logPath, askToolRow+askResultRow)
+
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("release took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("held-back AskUserQuestion hook was not released within 2s")
+		}
+	})
+
+	t.Run("Bash approved in terminal (Yes -> normal tool_result)", func(t *testing.T) {
+		sid := "bbbb1111-1111-1111-1111-111111111111"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"ub1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"run uname"}}` + "\n"
+		bashToolRow := `{"type":"assistant","uuid":"ab1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01BashYes","name":"Bash","input":{"command":"uname -s"}}]}}` + "\n"
+		bashYesRow := `{"type":"user","uuid":"ub2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01BashYes","content":"Linux","is_error":false}]},"toolUseResult":{"stdout":"Linux\n","stderr":"","interrupted":false}}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow+bashToolRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_realcc_bash_yes_1234567890",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"uname -s","description":"check OS"}`),
+			})
+			resCh <- res
+		}()
+
+		_ = waitPendingID(t, 1)
+		start := time.Now()
+		appendLine(t, logPath, bashYesRow)
+
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("release took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Bash Yes hook was not released within 2s")
+		}
+	})
+
+	t.Run("Bash rejected in terminal (No -> rejection tool_result)", func(t *testing.T) {
+		sid := "bbbb2222-2222-2222-2222-222222222222"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"ub3","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"delete build"}}` + "\n"
+		bashToolRow := `{"type":"assistant","uuid":"ab3","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01BashNo","name":"Bash","input":{"command":"rm -rf build"}}]}}` + "\n"
+		bashNoRow := `{"type":"user","uuid":"ub4","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01BashNo","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}]},"toolUseResult":"User rejected tool use"}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow+bashToolRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_realcc_bash_no_1234567890a",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"rm -rf build"}`),
+			})
+			resCh <- res
+		}()
+
+		_ = waitPendingID(t, 1)
+		start := time.Now()
+		appendLine(t, logPath, bashNoRow)
+
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("release took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Bash No hook was not released within 2s")
+		}
+	})
+
+	t.Run("missing or symlink-mismatched transcript_path still resolves via session_id", func(t *testing.T) {
+		sid := "cccc3333-3333-3333-3333-333333333333"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"uc1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"ask theme"}}` + "\n"
+		askToolRow := `{"type":"assistant","uuid":"ac1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01ThemeSym","name":"AskUserQuestion","input":{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light"},{"label":"Dark"}]}]}}]}}` + "\n"
+		askResultRow := `{"type":"user","uuid":"uc2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01ThemeSym","content":"answered"}]},"toolUseResult":{"answers":{"Which theme should the app use?":"Dark"}}}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow+askToolRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_realcc_nosym_1234567890abc",
+				SessionID:   sid,
+				// Deliberately empty transcript_path: watcher must still start and find <sid>.jsonl.
+				TranscriptPath: "",
+				ToolName:       "AskUserQuestion",
+				ToolInput:      json.RawMessage(`{"questions":[{"question":"Which theme should the app use?","header":"Theme","options":[{"label":"Light"},{"label":"Dark"}]}]}`),
+			})
+			resCh <- res
+		}()
+
+		_ = waitPendingID(t, 1)
+		start := time.Now()
+		appendLine(t, logPath, askResultRow)
+
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("release took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("session_id fallback hook was not released within 2s")
+		}
+	})
+}

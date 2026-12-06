@@ -100,6 +100,7 @@ type PermissionRegisterParams struct {
 	CWD                   string          `json:"cwd,omitempty"`
 	PromptID              string          `json:"prompt_id,omitempty"`
 	PermissionMode        string          `json:"permission_mode,omitempty"`
+	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`

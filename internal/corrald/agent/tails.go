@@ -170,6 +170,27 @@ func (v *PathValidator) UpdateDiscovered(scope string, logs, claudeDirs, codexHo
 	}
 }
 
+// ClaudeProjectRoots returns a deduplicated snapshot of currently authorized
+// Claude Code projects root directories (e.g. ~/.claude/projects and any
+// discovered CLAUDE_CONFIG_DIR/projects).
+func (v *PathValidator) ClaudeProjectRoots() []string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	seen := make(map[string]struct{})
+	var out []string
+	for _, root := range v.allowedRootsLocked() {
+		if root.cap != proto.ReadAgentLogsClaude || root.dir == "" {
+			continue
+		}
+		if _, dup := seen[root.dir]; dup {
+			continue
+		}
+		seen[root.dir] = struct{}{}
+		out = append(out, root.dir)
+	}
+	return out
+}
+
 // KnownLogs returns a deduplicated snapshot of currently tracked literal
 // located log paths across all active locate buckets.
 func (v *PathValidator) KnownLogs() []string {

@@ -1863,6 +1863,17 @@ func convoReadTrigger(raw string) string {
 // subscribers for the exact (ownerID, hostID, sessionID, pane) conversation
 // identified by a PermissionRequest's launch token.
 func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, pane string) {
+	h.wakeConvoForPermission(ownerID, hostID, sessionID, pane, false)
+}
+
+// WakeConvoForTmuxPermission wakes active browser subscribers for a tmux web
+// session, matching both whole-session (empty-pane) views and pane-specific
+// views that match pane (when non-empty).
+func (h *eventHub) WakeConvoForTmuxPermission(ownerID, hostID int64, sessionID, pane string) {
+	h.wakeConvoForPermission(ownerID, hostID, sessionID, pane, true)
+}
+
+func (h *eventHub) wakeConvoForPermission(ownerID, hostID int64, sessionID, pane string, allowEmptyPane bool) {
 	if h == nil || ownerID <= 0 || hostID <= 0 || sessionID == "" {
 		return
 	}
@@ -1879,7 +1890,9 @@ func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, pane
 			continue
 		}
 		if pane != "" && b.pane != pane && b.bindPane != pane {
-			continue
+			if !allowEmptyPane || b.pane != "" || b.bindPane != "" {
+				continue
+			}
 		}
 		k := coalesceKey{
 			kind:      "convo",
@@ -1901,6 +1914,15 @@ func (h *eventHub) WakeConvoForPermission(ownerID, hostID int64, sessionID, pane
 			sessionID: sessionID,
 			pane:      pane,
 		})
+		if allowEmptyPane && pane != "" {
+			keys = append(keys, coalesceKey{
+				kind:      "convo",
+				userID:    ownerID,
+				hostID:    hostID,
+				sessionID: sessionID,
+				pane:      "",
+			})
+		}
 	}
 	h.mu.Unlock()
 

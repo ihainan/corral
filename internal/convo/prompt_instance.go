@@ -304,13 +304,67 @@ type ClaudeTurnToolUse struct {
 	Answered bool
 }
 
+// ClaudeAskAnswerRow records a user tool_result row that carried structured
+// AskUserQuestion answers in toolUseResult.answers.
+type ClaudeAskAnswerRow struct {
+	ToolUseID string
+	Questions map[string]bool
+}
+
 // ClaudeTurnState summarizes the current turn (after the last human message) of
 // a Claude Code JSONL transcript for matching PermissionRequest hooks against
 // terminal resolution.
 type ClaudeTurnState struct {
-	HumanCount int
-	Tools      []ClaudeTurnToolUse
-	TurnEnded  bool
+	HumanCount     int
+	LastHumanKey   string
+	Tools          []ClaudeTurnToolUse
+	AllAnsweredIDs map[string]bool
+	AskAnswerRows  []ClaudeAskAnswerRow
+	TurnEnded      bool
+}
+
+// claudePermRow decodes only the fields ParseClaudeCurrentTurn inspects so
+// schema drift in unrelated Claude Code JSONL fields can never drop a row.
+type claudePermRow struct {
+	Type             string          `json:"type"`
+	UUID             string          `json:"uuid"`
+	Subtype          string          `json:"subtype"`
+	IsMeta           bool            `json:"isMeta"`
+	IsSidechain      bool            `json:"isSidechain"`
+	IsCompactSummary bool            `json:"isCompactSummary"`
+	ToolUseResult    json.RawMessage `json:"toolUseResult"`
+	Message          *struct {
+		Content    json.RawMessage `json:"content"`
+		StopReason string          `json:"stop_reason"`
+	} `json:"message"`
+}
+
+func isClaudeInterruptText(content json.RawMessage) bool {
+	txt := strings.TrimSpace(extractClaudeText(content))
+	return strings.HasPrefix(txt, "[Request interrupted by user") && strings.HasSuffix(txt, "]") && len(txt) < 80
+}
+
+func parseAskAnswerKeys(toolUseResult json.RawMessage) map[string]bool {
+	b := bytes.TrimSpace(toolUseResult)
+	if len(b) == 0 || b[0] != '{' {
+		return nil
+	}
+	var obj struct {
+		Answers map[string]json.RawMessage `json:"answers"`
+	}
+	if json.Unmarshal(b, &obj) != nil || len(obj.Answers) == 0 {
+		return nil
+	}
+	keys := make(map[string]bool, len(obj.Answers))
+	for k := range obj.Answers {
+		if q := strings.TrimSpace(k); q != "" {
+			keys[q] = true
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return keys
 }
 
 // ParseClaudeCurrentTurn scans Claude Code JSONL log bytes (full file or tail
@@ -321,7 +375,9 @@ func ParseClaudeCurrentTurn(jsonlData []byte) ClaudeTurnState {
 	answered := make(map[string]bool)
 	seenTool := make(map[string]int)
 	var allTools []ClaudeTurnToolUse
+	var askAnswerRows []ClaudeAskAnswerRow
 	humanCount := 0
+	lastHumanKey := ""
 	turnEnded := false
 
 	lines := bytes.Split(jsonlData, []byte("\n"))
@@ -330,7 +386,7 @@ func ParseClaudeCurrentTurn(jsonlData []byte) ClaudeTurnState {
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var r claudeRow
+		var r claudePermRow
 		if json.Unmarshal(line, &r) != nil {
 			continue
 		}
@@ -345,23 +401,38 @@ func ParseClaudeCurrentTurn(jsonlData []byte) ClaudeTurnState {
 			continue
 		}
 		if r.Type == "user" && r.IsMeta {
-			if txt := strings.TrimSpace(extractClaudeText(r.Message.Content)); strings.HasPrefix(txt, "[Request interrupted by user") && strings.HasSuffix(txt, "]") && len(txt) < 80 {
+			if isClaudeInterruptText(r.Message.Content) {
 				turnEnded = true
 			}
 			continue
 		}
 		if r.Type == "user" && !r.IsMeta && !r.IsCompactSummary && claudeHumanText(r.Message.Content) {
+			if isClaudeInterruptText(r.Message.Content) {
+				turnEnded = true
+				continue
+			}
 			humanCount++
+			if u := strings.TrimSpace(r.UUID); u != "" {
+				lastHumanKey = u
+			} else {
+				txt := strings.TrimSpace(extractClaudeText(r.Message.Content))
+				if len(txt) > 128 {
+					txt = txt[:128]
+				}
+				lastHumanKey = txt
+			}
 			allTools, seenTool = nil, make(map[string]int)
+			askAnswerRows = nil
 			turnEnded = false
 			continue
 		}
 		var blocks []claudeBlock
-		if json.Unmarshal(r.Message.Content, &blocks) != nil {
-			continue
-		}
+		blocksOK := json.Unmarshal(r.Message.Content, &blocks) == nil
 		switch r.Type {
 		case "assistant":
+			if !blocksOK {
+				continue
+			}
 			sawToolUse := false
 			for _, b := range blocks {
 				switch b.Type {
@@ -392,10 +463,26 @@ func ParseClaudeCurrentTurn(jsonlData []byte) ClaudeTurnState {
 				turnEnded = true
 			}
 		case "user":
-			for _, b := range blocks {
-				if (b.Type == "tool_result" || strings.HasSuffix(b.Type, "_tool_result")) && b.ToolUseID != "" {
-					answered[b.ToolUseID] = true
+			ansKeys := parseAskAnswerKeys(r.ToolUseResult)
+			recordedAns := false
+			if blocksOK {
+				for _, b := range blocks {
+					if (b.Type == "tool_result" || strings.HasSuffix(b.Type, "_tool_result")) && b.ToolUseID != "" {
+						answered[b.ToolUseID] = true
+						if len(ansKeys) > 0 {
+							askAnswerRows = append(askAnswerRows, ClaudeAskAnswerRow{
+								ToolUseID: b.ToolUseID,
+								Questions: ansKeys,
+							})
+							recordedAns = true
+						}
+					}
 				}
+			}
+			if len(ansKeys) > 0 && !recordedAns {
+				askAnswerRows = append(askAnswerRows, ClaudeAskAnswerRow{
+					Questions: ansKeys,
+				})
 			}
 		}
 	}
@@ -404,9 +491,12 @@ func ParseClaudeCurrentTurn(jsonlData []byte) ClaudeTurnState {
 		allTools[i].Answered = answered[allTools[i].ID]
 	}
 	return ClaudeTurnState{
-		HumanCount: humanCount,
-		Tools:      allTools,
-		TurnEnded:  turnEnded,
+		HumanCount:     humanCount,
+		LastHumanKey:   lastHumanKey,
+		Tools:          allTools,
+		AllAnsweredIDs: answered,
+		AskAnswerRows:  askAnswerRows,
+		TurnEnded:      turnEnded,
 	}
 }
 
@@ -440,50 +530,187 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 	return out, true
 }
 
+func extractAskQuestionTexts(raw json.RawMessage) []string {
+	var in struct {
+		Questions []struct {
+			Question string `json:"question"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(raw), &in) != nil || len(in.Questions) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in.Questions))
+	for _, q := range in.Questions {
+		if s := strings.TrimSpace(q.Question); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func extractJSONStringField(raw json.RawMessage, field string) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(bytes.TrimSpace(raw), &m) != nil {
+		return ""
+	}
+	val, ok := m[field]
+	if !ok {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(val, &s) != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// toolInputsMatchSemantically matches tool_use input against hook tool_input
+// when Claude Code adds/strips optional or defaulted fields between the raw
+// model call in the transcript and the Zod-normalized hook payload.
+func toolInputsMatchSemantically(toolName string, a, b json.RawMessage) bool {
+	switch toolName {
+	case "AskUserQuestion":
+		qa := extractAskQuestionTexts(a)
+		qb := extractAskQuestionTexts(b)
+		if len(qa) == 0 || len(qa) != len(qb) {
+			return false
+		}
+		for i := range qa {
+			if qa[i] != qb[i] {
+				return false
+			}
+		}
+		return true
+	case "Bash":
+		ca := extractJSONStringField(a, "command")
+		cb := extractJSONStringField(b, "command")
+		return ca != "" && ca == cb
+	case "Edit", "MultiEdit", "Write", "Read":
+		pa := extractJSONStringField(a, "file_path")
+		pb := extractJSONStringField(b, "file_path")
+		return pa != "" && pa == pb
+	case "NotebookEdit":
+		pa := extractJSONStringField(a, "notebook_path")
+		pb := extractJSONStringField(b, "notebook_path")
+		return pa != "" && pa == pb
+	default:
+		return false
+	}
+}
+
+func askToolUseResultMatches(toolInput json.RawMessage, answerKeys map[string]bool) bool {
+	if len(answerKeys) == 0 {
+		return false
+	}
+	qs := extractAskQuestionTexts(toolInput)
+	for _, q := range qs {
+		if answerKeys[q] {
+			return true
+		}
+	}
+	return false
+}
+
 // ClaudePermissionTracker tracks a pending PermissionRequest hook against the
 // Claude Code JSONL transcript to detect when the matching tool_use has been
 // answered in the terminal or the turn has ended.
 type ClaudePermissionTracker struct {
-	ToolName          string
-	ToolInput         json.RawMessage
-	Initialized       bool
-	BaselineHumanCnt  int
-	BaselineTurnEnded bool
-	PreAnsweredIDs    map[string]bool
-	MatchedID         string
+	ToolName             string
+	ToolInput            json.RawMessage
+	ToolUseID            string
+	Initialized          bool
+	BaselineValid        bool
+	BaselineHumanCnt     int
+	BaselineLastHumanKey string
+	BaselineTurnEnded    bool
+	PreAnsweredIDs       map[string]bool
+	PreAskAnswerCount    int
+	MatchedID            string
 }
 
 // Init captures the transcript baseline right when the hook registers so
 // earlier answered calls with the same tool_name and tool_input in the same
 // turn never falsely resolve the new hook.
 func (t *ClaudePermissionTracker) Init(jsonlData []byte) {
+	t.InitExcluding(jsonlData, nil)
+}
+
+// InitExcluding behaves like Init while avoiding pinning any tool_use_id
+// already claimed by another concurrently pending PermissionRequest hook.
+func (t *ClaudePermissionTracker) InitExcluding(jsonlData []byte, claimedIDs map[string]bool) {
 	t.Initialized = true
 	t.PreAnsweredIDs = make(map[string]bool)
+	if id := strings.TrimSpace(t.ToolUseID); id != "" {
+		t.MatchedID = id
+	}
 	if len(bytes.TrimSpace(jsonlData)) == 0 {
 		return
 	}
 	st := ParseClaudeCurrentTurn(jsonlData)
+	t.BaselineValid = true
 	t.BaselineHumanCnt = st.HumanCount
+	t.BaselineLastHumanKey = st.LastHumanKey
 	t.BaselineTurnEnded = st.TurnEnded
+	t.PreAskAnswerCount = len(st.AskAnswerRows)
+	for id := range st.AllAnsweredIDs {
+		t.PreAnsweredIDs[id] = true
+	}
 	for _, item := range st.Tools {
 		if item.Answered {
 			t.PreAnsweredIDs[item.ID] = true
 		}
 	}
+	if t.MatchedID != "" {
+		return
+	}
+	// Pass 1: exact canonical JSON input match.
 	for i := len(st.Tools) - 1; i >= 0; i-- {
 		item := st.Tools[i]
-		if !item.Answered && item.Name == t.ToolName && CanonicalJSONEqual(item.Input, t.ToolInput) {
-			t.MatchedID = item.ID
-			break
+		if item.Answered || claimedIDs[item.ID] {
+			continue
 		}
+		if item.Name == t.ToolName && CanonicalJSONEqual(item.Input, t.ToolInput) {
+			t.MatchedID = item.ID
+			return
+		}
+	}
+	// Pass 2: semantic input match (immune to defaulted/omitted fields).
+	for i := len(st.Tools) - 1; i >= 0; i-- {
+		item := st.Tools[i]
+		if item.Answered || claimedIDs[item.ID] {
+			continue
+		}
+		if item.Name == t.ToolName && toolInputsMatchSemantically(t.ToolName, item.Input, t.ToolInput) {
+			t.MatchedID = item.ID
+			return
+		}
+	}
+	// Pass 3: unique unanswered, unclaimed tool_use of the same ToolName.
+	var uniqueID string
+	count := 0
+	for _, item := range st.Tools {
+		if item.Answered || claimedIDs[item.ID] || item.Name != t.ToolName {
+			continue
+		}
+		uniqueID = item.ID
+		count++
+	}
+	if count == 1 {
+		t.MatchedID = uniqueID
 	}
 }
 
 // CheckResolved inspects the latest transcript bytes and reports whether the
 // tracked tool call has been answered in the terminal or its turn has ended.
 func (t *ClaudePermissionTracker) CheckResolved(jsonlData []byte) bool {
+	return t.CheckResolvedExcluding(jsonlData, nil)
+}
+
+// CheckResolvedExcluding behaves like CheckResolved while skipping tool_use_ids
+// already claimed by other concurrently pending PermissionRequest hooks.
+func (t *ClaudePermissionTracker) CheckResolvedExcluding(jsonlData []byte, claimedIDs map[string]bool) bool {
 	if !t.Initialized {
-		t.Init(jsonlData)
+		t.InitExcluding(jsonlData, claimedIDs)
 		return false
 	}
 	if len(bytes.TrimSpace(jsonlData)) == 0 {
@@ -494,6 +721,9 @@ func (t *ClaudePermissionTracker) CheckResolved(jsonlData []byte) bool {
 	}
 	st := ParseClaudeCurrentTurn(jsonlData)
 	if t.MatchedID != "" {
+		if st.AllAnsweredIDs[t.MatchedID] {
+			return true
+		}
 		for _, item := range st.Tools {
 			if item.ID == t.MatchedID {
 				if item.Answered || st.TurnEnded {
@@ -506,28 +736,95 @@ func (t *ClaudePermissionTracker) CheckResolved(jsonlData []byte) bool {
 		return true
 	}
 
-	// Not yet pinned to a specific tool_use_id: look for a new matching call in
-	// the current turn that was not already answered before registration.
-	for i := len(st.Tools) - 1; i >= 0; i-- {
-		item := st.Tools[i]
-		if t.PreAnsweredIDs[item.ID] {
-			continue
+	// Not yet pinned to a specific tool_use_id: look for a matching call in the
+	// current turn that was not already answered before registration.
+	checkMatch := func(matchFn func(ClaudeTurnToolUse) bool) (resolved bool, matched bool) {
+		for i := len(st.Tools) - 1; i >= 0; i-- {
+			item := st.Tools[i]
+			if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] {
+				continue
+			}
+			if item.Name != t.ToolName || !matchFn(item) {
+				continue
+			}
+			if item.Answered {
+				return true, true
+			}
+			t.MatchedID = item.ID
+			t.BaselineValid = true
+			t.BaselineHumanCnt = st.HumanCount
+			t.BaselineLastHumanKey = st.LastHumanKey
+			t.BaselineTurnEnded = st.TurnEnded
+			return st.TurnEnded, true
 		}
-		if item.Name != t.ToolName || !CanonicalJSONEqual(item.Input, t.ToolInput) {
-			continue
-		}
-		if item.Answered {
-			return true
-		}
-		t.MatchedID = item.ID
-		t.BaselineHumanCnt = st.HumanCount
-		t.BaselineTurnEnded = st.TurnEnded
-		return st.TurnEnded
+		return false, false
 	}
 
-	if t.BaselineHumanCnt == 0 && st.HumanCount > 0 {
+	// Pass 1: exact canonical JSON input match.
+	if res, ok := checkMatch(func(item ClaudeTurnToolUse) bool {
+		return CanonicalJSONEqual(item.Input, t.ToolInput)
+	}); ok {
+		return res
+	}
+	// Pass 2: semantic input match (e.g. AskUserQuestion question texts, Bash command).
+	if res, ok := checkMatch(func(item ClaudeTurnToolUse) bool {
+		return toolInputsMatchSemantically(t.ToolName, item.Input, t.ToolInput)
+	}); ok {
+		return res
+	}
+	// Pass 3: unique new call of the same ToolName (or any newly answered AskUserQuestion).
+	var cands []ClaudeTurnToolUse
+	for _, item := range st.Tools {
+		if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] || item.Name != t.ToolName {
+			continue
+		}
+		cands = append(cands, item)
+	}
+	if len(cands) == 1 {
+		if cands[0].Answered {
+			return true
+		}
+		t.MatchedID = cands[0].ID
+		t.BaselineValid = true
 		t.BaselineHumanCnt = st.HumanCount
+		t.BaselineLastHumanKey = st.LastHumanKey
 		t.BaselineTurnEnded = st.TurnEnded
+		return st.TurnEnded
+	} else if t.ToolName == "AskUserQuestion" && len(cands) > 1 {
+		for _, c := range cands {
+			if c.Answered {
+				return true
+			}
+		}
+	}
+
+	// Direct AskUserQuestion toolUseResult.answers check (covers cases where the
+	// assistant tool_use row was omitted or rolled off the tail window).
+	if t.ToolName == "AskUserQuestion" {
+		for i, row := range st.AskAnswerRows {
+			if row.ToolUseID != "" && (t.PreAnsweredIDs[row.ToolUseID] || claimedIDs[row.ToolUseID]) {
+				continue
+			}
+			if row.ToolUseID == "" && i < t.PreAskAnswerCount {
+				continue
+			}
+			if askToolUseResultMatches(t.ToolInput, row.Questions) {
+				return true
+			}
+		}
+	}
+
+	// If Init saw an empty/unreadable transcript, establish baseline now after
+	// checking for matching calls above.
+	if !t.BaselineValid {
+		t.BaselineValid = true
+		t.BaselineHumanCnt = st.HumanCount
+		t.BaselineLastHumanKey = st.LastHumanKey
+		t.BaselineTurnEnded = st.TurnEnded
+		t.PreAskAnswerCount = len(st.AskAnswerRows)
+		for id := range st.AllAnsweredIDs {
+			t.PreAnsweredIDs[id] = true
+		}
 		for _, item := range st.Tools {
 			if item.Answered {
 				t.PreAnsweredIDs[item.ID] = true
@@ -535,10 +832,14 @@ func (t *ClaudePermissionTracker) CheckResolved(jsonlData []byte) bool {
 		}
 		return false
 	}
+
+	if t.BaselineLastHumanKey != "" && st.LastHumanKey != "" && st.LastHumanKey != t.BaselineLastHumanKey {
+		return true
+	}
 	if t.BaselineHumanCnt > 0 && st.HumanCount > t.BaselineHumanCnt {
 		return true
 	}
-	if t.BaselineHumanCnt > 0 && st.TurnEnded && !t.BaselineTurnEnded {
+	if st.TurnEnded && !t.BaselineTurnEnded {
 		return true
 	}
 	return false

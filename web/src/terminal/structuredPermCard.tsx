@@ -255,6 +255,8 @@ export function StructuredPermissionCard({
             onTyped={onAct}
             onGo={submitOwn}
           />
+        </div>
+        <div className="convo-ask-more">
           {(curQ.multiSelect || multiQuestion) && (
             <button
               type="button"
@@ -272,8 +274,6 @@ export function StructuredPermissionCard({
               {multiQuestion ? t('permHook.submitAnswers') : t('ask.goOn')}
             </button>
           )}
-        </div>
-        <div className="convo-ask-more">
           <button
             type="button"
             className="btn btn-ghost btn-sm convo-ask-act"

@@ -263,10 +263,14 @@ for (const key of [
   assert.equal(count, 2, `${key} must be defined in both zh and en (found ${count})`)
 }
 
-// 7. Card renders expand/collapse controls and uses Map/index keys (never plain-object drafts[q.question]).
+// 7. Card renders expand/collapse controls, keeps submit + cancel in one action row, and uses Map/index keys (never plain-object drafts[q.question]).
 const cardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermCard.tsx', import.meta.url)), 'utf8')
 assert.ok(cardSrc.includes('permHook.showFull') && cardSrc.includes('permHook.collapse'), 'StructuredPermissionCard must render expand/collapse toggles')
 assert.ok(!cardSrc.includes('drafts[curQ.question]') && !cardSrc.includes('drafts[q.question]'), 'StructuredPermissionCard must not index drafts by question text')
+const moreIdx = cardSrc.indexOf('<div className="convo-ask-more">')
+const goIdx = cardSrc.indexOf('className="btn btn-primary convo-ask-go"')
+const cancelIdx = cardSrc.indexOf('className="btn btn-ghost btn-sm convo-ask-act"')
+assert.ok(moreIdx >= 0 && goIdx > moreIdx && cancelIdx > goIdx, 'StructuredPermissionCard must place submit and cancel buttons inside the same convo-ask-more row')
 
 // 8. AgentsChat suppresses InlineReply when a structured permission request is pending.
 const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
