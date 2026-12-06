@@ -22,9 +22,69 @@ export interface QuestionAnswerDraft {
 
 export type QuestionDrafts = ReadonlyMap<number, QuestionAnswerDraft>
 
+export type PermFieldI18nKey =
+  | 'permHook.field.command'
+  | 'permHook.field.description'
+  | 'permHook.field.timeout'
+  | 'permHook.field.run_in_background'
+  | 'permHook.field.file_path'
+  | 'permHook.field.old_string'
+  | 'permHook.field.new_string'
+  | 'permHook.field.replace_all'
+  | 'permHook.field.content'
+  | 'permHook.field.edits'
+  | 'permHook.field.notebook_path'
+  | 'permHook.field.new_source'
+  | 'permHook.field.cell_id'
+  | 'permHook.field.edit_mode'
+  | 'permHook.field.url'
+  | 'permHook.field.prompt'
+  | 'permHook.field.query'
+  | 'permHook.field.pattern'
+  | 'permHook.field.path'
+
+export type PermApprovalI18nKey = PermFieldI18nKey | 'permHook.yes' | 'permHook.no'
+export type PermApprovalTranslate = (key: PermApprovalI18nKey) => string
+
+const DEFAULT_APPROVAL_TEXT: Record<PermApprovalI18nKey, string> = {
+  'permHook.yes': 'Yes',
+  'permHook.no': 'No',
+  'permHook.field.command': 'Command',
+  'permHook.field.description': 'Description',
+  'permHook.field.timeout': 'Timeout',
+  'permHook.field.run_in_background': 'Run in background',
+  'permHook.field.file_path': 'File',
+  'permHook.field.old_string': 'Old content',
+  'permHook.field.new_string': 'New content',
+  'permHook.field.replace_all': 'Replace all',
+  'permHook.field.content': 'Content',
+  'permHook.field.edits': 'Edits',
+  'permHook.field.notebook_path': 'Notebook',
+  'permHook.field.new_source': 'New content',
+  'permHook.field.cell_id': 'Cell',
+  'permHook.field.edit_mode': 'Mode',
+  'permHook.field.url': 'URL',
+  'permHook.field.prompt': 'Prompt',
+  'permHook.field.query': 'Query',
+  'permHook.field.pattern': 'Pattern',
+  'permHook.field.path': 'Path',
+}
+
+const defaultTranslate: PermApprovalTranslate = (key) => DEFAULT_APPROVAL_TEXT[key]
+
+const MULTI_EDIT_SUB_LABELS: Record<'replace_all' | 'old_string' | 'new_string', PermFieldI18nKey> = {
+  replace_all: 'permHook.field.replace_all',
+  old_string: 'permHook.field.old_string',
+  new_string: 'permHook.field.new_string',
+}
+
 export interface ToolApprovalField {
   key: string
   label: string
+  /** True when label is an untranslated raw input key (or JSON). */
+  isRawLabel?: boolean
+  /** True when the original field value was a boolean (rendered as Yes/No / 是/否). */
+  isBoolean?: boolean
   /** Complete, untruncated text value that will be approved. */
   value: string
   /** Render in a monospace preformatted block. */
@@ -139,14 +199,17 @@ function safeJSON(v: unknown): string {
   }
 }
 
-function formatFieldValue(v: unknown): { text: string; code: boolean } {
+function formatFieldValue(v: unknown, tr: PermApprovalTranslate): { text: string; code: boolean; isBoolean: boolean } {
+  if (typeof v === 'boolean') {
+    return { text: tr(v ? 'permHook.yes' : 'permHook.no'), code: false, isBoolean: true }
+  }
   if (typeof v === 'string') {
-    return { text: v, code: v.includes('\n') }
+    return { text: v, code: v.includes('\n'), isBoolean: false }
   }
-  if (typeof v === 'boolean' || typeof v === 'number' || v === null) {
-    return { text: String(v), code: true }
+  if (typeof v === 'number' || v === null) {
+    return { text: String(v), code: true, isBoolean: false }
   }
-  return { text: safeJSON(v), code: true }
+  return { text: safeJSON(v), code: true, isBoolean: false }
 }
 
 function buildPreviewText(s: string, maxChars = COLLAPSE_PREVIEW_CHARS, maxLines = COLLAPSE_PREVIEW_LINES): string {
@@ -158,13 +221,21 @@ function buildPreviewText(s: string, maxChars = COLLAPSE_PREVIEW_CHARS, maxLines
   return out + '\n…'
 }
 
-export function buildApprovalField(key: string, label: string, value: string, code = true): ToolApprovalField {
+export function buildApprovalField(
+  key: string,
+  label: string,
+  value: string,
+  code = true,
+  opts?: { isRawLabel?: boolean; isBoolean?: boolean },
+): ToolApprovalField {
   const totalChars = value.length
   const totalLines = value === '' ? 0 : value.split('\n').length
   const collapsible = totalChars > COLLAPSE_PREVIEW_CHARS || totalLines > COLLAPSE_PREVIEW_LINES
   return {
     key,
     label,
+    ...(opts?.isRawLabel ? { isRawLabel: true } : {}),
+    ...(opts?.isBoolean ? { isBoolean: true } : {}),
     value,
     code,
     collapsible,
@@ -178,40 +249,89 @@ function rawJsonFallback(toolName: string, rawJson: string): ToolApprovalView {
   return {
     toolName,
     heading: toolName,
-    fields: rawJson ? [buildApprovalField('raw', 'JSON', rawJson, true)] : [],
+    fields: rawJson ? [buildApprovalField('raw', 'JSON', rawJson, true, { isRawLabel: true })] : [],
     isRawJson: true,
     rawJson,
   }
 }
 
+interface OrderedFieldSpec {
+  key: string
+  labelKey?: PermFieldI18nKey
+  code?: boolean
+}
+
 function pushOrderedFields(
   input: Record<string, unknown>,
-  order: Array<{ key: string; label?: string; code?: boolean }>,
+  order: OrderedFieldSpec[],
   fields: ToolApprovalField[],
   consumed: Set<string>,
+  tr: PermApprovalTranslate,
 ) {
   for (const spec of order) {
-    if (!hasOwn(input, spec.key)) continue
+    if (!hasOwn(input, spec.key) || consumed.has(spec.key)) continue
     consumed.add(spec.key)
-    const fmt = formatFieldValue(input[spec.key])
-    fields.push(buildApprovalField(spec.key, spec.label ?? spec.key, fmt.text, spec.code ?? fmt.code))
+    const fmt = formatFieldValue(input[spec.key], tr)
+    const label = spec.labelKey ? tr(spec.labelKey) : spec.key
+    const isCode = fmt.isBoolean ? false : (spec.code ?? fmt.code)
+    fields.push(
+      buildApprovalField(spec.key, label, fmt.text, isCode, {
+        isRawLabel: !spec.labelKey,
+        isBoolean: fmt.isBoolean,
+      }),
+    )
   }
 }
 
-function pushRemainingFields(input: Record<string, unknown>, fields: ToolApprovalField[], consumed: Set<string>, keyPrefix = '') {
+function pushRemainingFields(
+  input: Record<string, unknown>,
+  fields: ToolApprovalField[],
+  consumed: Set<string>,
+  tr: PermApprovalTranslate,
+  keyPrefix = '',
+  labelPrefix = '',
+) {
   for (const key of Object.keys(input)) {
     if (consumed.has(key)) continue
-    const fmt = formatFieldValue(input[key])
+    const fmt = formatFieldValue(input[key], tr)
     const fullKey = keyPrefix ? `${keyPrefix}.${key}` : key
-    fields.push(buildApprovalField(fullKey, fullKey, fmt.text, fmt.code))
+    const label = labelPrefix ? `${labelPrefix} · ${key}` : key
+    fields.push(
+      buildApprovalField(fullKey, label, fmt.text, fmt.code, {
+        isRawLabel: !labelPrefix,
+        isBoolean: fmt.isBoolean,
+      }),
+    )
   }
+}
+
+function extractSubtitle(input: Record<string, unknown>, consumed: Set<string>): string | undefined {
+  if (!hasOwn(input, 'description') || typeof input.description !== 'string') return undefined
+  const desc = input.description
+  if (!desc.trim() || desc.length > COLLAPSE_PREVIEW_CHARS || desc.includes('\n')) return undefined
+  consumed.add('description')
+  return desc
+}
+
+function finalizeToolView(
+  toolName: string,
+  heading: string,
+  description: string | undefined,
+  fields: ToolApprovalField[],
+  rawJson: string,
+): ToolApprovalView {
+  const deduped = description ? fields.filter((f) => f.isBoolean || f.value !== description) : fields
+  return { toolName, heading, description, fields: deduped, isRawJson: false, rawJson }
 }
 
 // Build a complete, faithful representation of a tool approval request.
 // Every field Claude Code will act on is shown in full (never silently cut);
 // long values start collapsed with an expand toggle. Unknown or deeply nested
 // inputs fall back to the full collapsible raw JSON.
-export function formatToolApprovalView(req: ConvoPermissionRequest): ToolApprovalView {
+export function formatToolApprovalView(
+  req: ConvoPermissionRequest,
+  tr: PermApprovalTranslate = defaultTranslate,
+): ToolApprovalView {
   const rawJson = safeJSON(req.tool_input)
   if (!isPlainObject(req.tool_input)) {
     return rawJsonFallback(req.tool_name, rawJson)
@@ -224,160 +344,212 @@ export function formatToolApprovalView(req: ConvoPermissionRequest): ToolApprova
 
   const fields: ToolApprovalField[] = []
   const consumed = new Set<string>()
-  let description: string | undefined
 
   switch (req.tool_name) {
     case 'Bash': {
-      if (hasOwn(input, 'description') && typeof input.description === 'string') {
-        const desc = input.description
-        if (desc && desc.length <= COLLAPSE_PREVIEW_CHARS && !desc.includes('\n')) {
-          description = desc
-          consumed.add('description')
-        }
-      }
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'command', label: 'command', code: true },
-          { key: 'description', label: 'description', code: false },
-          { key: 'timeout', label: 'timeout', code: true },
-          { key: 'run_in_background', label: 'run_in_background', code: true },
-          { key: 'dangerouslyDisableSandbox', label: 'dangerouslyDisableSandbox', code: true },
+          { key: 'command', labelKey: 'permHook.field.command', code: true },
+          { key: 'description', labelKey: 'permHook.field.description', code: false },
+          { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
+          { key: 'run_in_background', labelKey: 'permHook.field.run_in_background' },
+          { key: 'dangerouslyDisableSandbox', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'Bash', description, fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Bash', description, fields, rawJson)
     }
 
     case 'Edit': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'file_path', label: 'file_path', code: true },
-          { key: 'replace_all', label: 'replace_all', code: true },
-          { key: 'old_string', label: 'old_string', code: true },
-          { key: 'new_string', label: 'new_string', code: true },
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'replace_all', labelKey: 'permHook.field.replace_all' },
+          { key: 'old_string', labelKey: 'permHook.field.old_string', code: true },
+          { key: 'new_string', labelKey: 'permHook.field.new_string', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'Edit', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Edit', description, fields, rawJson)
     }
 
     case 'Write': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'file_path', label: 'file_path', code: true },
-          { key: 'content', label: 'content', code: true },
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'content', labelKey: 'permHook.field.content', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'Write', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Write', description, fields, rawJson)
     }
 
     case 'MultiEdit': {
       if (hasOwn(input, 'edits') && !Array.isArray(input.edits)) {
         return rawJsonFallback(req.tool_name, rawJson)
       }
-      pushOrderedFields(input, [{ key: 'file_path', label: 'file_path', code: true }], fields, consumed)
+      const description = extractSubtitle(input, consumed)
+      pushOrderedFields(
+        input,
+        [{ key: 'file_path', labelKey: 'permHook.field.file_path', code: true }],
+        fields,
+        consumed,
+        tr,
+      )
       if (hasOwn(input, 'edits') && Array.isArray(input.edits)) {
         consumed.add('edits')
         const edits = input.edits
+        const editsLabel = tr('permHook.field.edits')
         if (edits.length === 0) {
-          fields.push(buildApprovalField('edits', 'edits', '[]', true))
+          fields.push(buildApprovalField('edits', editsLabel, '[]', true))
         } else {
           for (let i = 0; i < edits.length; i++) {
             const item = edits[i]
             const prefix = `edits[${i + 1}]`
+            const labelPrefix = `${editsLabel} #${i + 1}`
             if (!isPlainObject(item)) {
-              fields.push(buildApprovalField(prefix, prefix, safeJSON(item), true))
+              fields.push(buildApprovalField(prefix, labelPrefix, safeJSON(item), true))
               continue
             }
             const itemConsumed = new Set<string>()
-            for (const subKey of ['replace_all', 'old_string', 'new_string']) {
+            for (const subKey of ['replace_all', 'old_string', 'new_string'] as const) {
               if (!hasOwn(item, subKey)) continue
               itemConsumed.add(subKey)
-              const fmt = formatFieldValue(item[subKey])
-              fields.push(buildApprovalField(`${prefix}.${subKey}`, `${prefix}.${subKey}`, fmt.text, true))
+              const fmt = formatFieldValue(item[subKey], tr)
+              const subLabel = tr(MULTI_EDIT_SUB_LABELS[subKey])
+              fields.push(
+                buildApprovalField(`${prefix}.${subKey}`, `${labelPrefix} · ${subLabel}`, fmt.text, !fmt.isBoolean, {
+                  isBoolean: fmt.isBoolean,
+                }),
+              )
             }
-            pushRemainingFields(item, fields, itemConsumed, prefix)
+            pushRemainingFields(item, fields, itemConsumed, tr, prefix, labelPrefix)
           }
         }
       }
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'MultiEdit', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'MultiEdit', description, fields, rawJson)
     }
 
     case 'NotebookEdit': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'notebook_path', label: 'notebook_path', code: true },
-          { key: 'file_path', label: 'file_path', code: true },
-          { key: 'cell_id', label: 'cell_id', code: true },
-          { key: 'cell_number', label: 'cell_number', code: true },
-          { key: 'cell_type', label: 'cell_type', code: true },
-          { key: 'edit_mode', label: 'edit_mode', code: true },
-          { key: 'new_source', label: 'new_source', code: true },
-          { key: 'old_string', label: 'old_string', code: true },
-          { key: 'new_string', label: 'new_string', code: true },
+          { key: 'notebook_path', labelKey: 'permHook.field.notebook_path', code: true },
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'cell_id', labelKey: 'permHook.field.cell_id', code: true },
+          { key: 'cell_number', code: true },
+          { key: 'cell_type', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
+          { key: 'new_source', labelKey: 'permHook.field.new_source', code: true },
+          { key: 'old_string', labelKey: 'permHook.field.old_string', code: true },
+          { key: 'new_string', labelKey: 'permHook.field.new_string', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'NotebookEdit', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'NotebookEdit', description, fields, rawJson)
     }
 
     case 'Read': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'file_path', label: 'file_path', code: true },
-          { key: 'offset', label: 'offset', code: true },
-          { key: 'limit', label: 'limit', code: true },
-          { key: 'pages', label: 'pages', code: true },
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'offset', code: true },
+          { key: 'limit', code: true },
+          { key: 'pages', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'Read', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Read', description, fields, rawJson)
     }
 
     case 'WebFetch': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'url', label: 'url', code: true },
-          { key: 'prompt', label: 'prompt', code: false },
+          { key: 'url', labelKey: 'permHook.field.url', code: true },
+          { key: 'prompt', labelKey: 'permHook.field.prompt', code: false },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'WebFetch', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'WebFetch', description, fields, rawJson)
     }
 
     case 'WebSearch': {
+      const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
-          { key: 'query', label: 'query', code: false },
-          { key: 'allowed_domains', label: 'allowed_domains', code: true },
-          { key: 'blocked_domains', label: 'blocked_domains', code: true },
+          { key: 'query', labelKey: 'permHook.field.query', code: false },
+          { key: 'allowed_domains', code: true },
+          { key: 'blocked_domains', code: true },
         ],
         fields,
         consumed,
+        tr,
       )
-      pushRemainingFields(input, fields, consumed)
-      return { toolName: req.tool_name, heading: 'WebSearch', fields, isRawJson: false, rawJson }
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'WebSearch', description, fields, rawJson)
+    }
+
+    case 'Glob': {
+      const description = extractSubtitle(input, consumed)
+      pushOrderedFields(
+        input,
+        [
+          { key: 'pattern', labelKey: 'permHook.field.pattern', code: true },
+          { key: 'path', labelKey: 'permHook.field.path', code: true },
+        ],
+        fields,
+        consumed,
+        tr,
+      )
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Glob', description, fields, rawJson)
+    }
+
+    case 'Grep': {
+      const description = extractSubtitle(input, consumed)
+      pushOrderedFields(
+        input,
+        [
+          { key: 'pattern', labelKey: 'permHook.field.pattern', code: true },
+          { key: 'path', labelKey: 'permHook.field.path', code: true },
+        ],
+        fields,
+        consumed,
+        tr,
+      )
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'Grep', description, fields, rawJson)
     }
 
     default: {

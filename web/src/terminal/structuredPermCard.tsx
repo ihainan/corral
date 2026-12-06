@@ -288,7 +288,7 @@ export function StructuredPermissionCard({
   }
 
   // Ordinary tool approval card (allow / deny with optional message).
-  const view = formatToolApprovalView(request)
+  const view = formatToolApprovalView(request, t)
   const cleanNote = normalizeInlineText(denyNote).trim()
   const toggleFieldExpanded = (idx: number) => {
     setExpandedFields((prev) => {
@@ -321,7 +321,7 @@ export function StructuredPermissionCard({
                 return (
                   <div key={idx} className="convo-ask-field">
                     <div className="convo-ask-field-head">
-                      <span className="convo-ask-field-label">{field.label}</span>
+                      <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
                       {field.collapsible && (
                         <button
                           type="button"
@@ -334,7 +334,7 @@ export function StructuredPermissionCard({
                       )}
                     </div>
                     {field.code ? (
-                      <pre className={'convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                      <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
                     ) : (
                       <p className="convo-ask-desc">{shownText}</p>
                     )}
