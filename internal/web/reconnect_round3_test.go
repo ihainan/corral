@@ -422,7 +422,7 @@ func TestReconnectLogoutAfterPreExecBeforeInstallNeverPublishesRunning(t *testin
 			admin := h.admin()
 			member := h.member(admin, "dave")
 			memberID := h.userID(member)
-			srv, hostID := pickerHost(t, h, member, true, "password")
+			srv, hostID := reconnectHost(t, h, member, "password")
 
 			r := member.do("POST", "/api/sessions", map[string]any{
 				"host_id": hostID,
@@ -438,6 +438,9 @@ func TestReconnectLogoutAfterPreExecBeforeInstallNeverPublishesRunning(t *testin
 
 			atInstall := make(chan struct{})
 			proceedInstall := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseInstall := func() { releaseOnce.Do(func() { close(proceedInstall) }) }
+			defer releaseInstall()
 			var once sync.Once
 			h.srv.reconnects.mu.Lock()
 			h.srv.reconnects.beforeInstall = func(s *term.Session) {
@@ -451,11 +454,11 @@ func TestReconnectLogoutAfterPreExecBeforeInstallNeverPublishesRunning(t *testin
 			h.srv.reconnects.mu.Unlock()
 
 			srv.DropConnections()
-			<-atInstall
+			waitSignal(t, atInstall, 10*time.Second, "beforeInstall hook", func() any { return sess.StateEvent() })
 
 			// Revoke login AFTER PreExec passed and remote exec ran, BEFORE install.
 			tc.signOut(t, admin, member, memberID)
-			close(proceedInstall)
+			releaseInstall()
 
 			deadline := time.Now().Add(5 * time.Second)
 			for {
@@ -549,6 +552,9 @@ exit 0
 
 	atAfterDial := make(chan struct{})
 	proceedAfterDial := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAfterDial := func() { releaseOnce.Do(func() { close(proceedAfterDial) }) }
+	defer releaseAfterDial()
 	var once sync.Once
 	h.srv.reconnects.mu.Lock()
 	h.srv.reconnects.afterDial = func(_, hid int64) {
@@ -562,7 +568,7 @@ exit 0
 	h.srv.reconnects.mu.Unlock()
 
 	tsrv.DropConnections()
-	<-atAfterDial
+	waitSignal(t, atAfterDial, 10*time.Second, "afterDial hook", func() any { return sess.StateEvent() })
 
 	// Edit jump host AFTER target hostGate was acquired and dial completed with old jump config.
 	editJump := admin.do("PUT", fmt.Sprintf("/api/hosts/%d", int64(jumpID)), map[string]any{
@@ -575,7 +581,7 @@ exit 0
 		"persistence": "none",
 	})
 	mustStatus(t, editJump, 200, "edit jump host")
-	close(proceedAfterDial)
+	releaseAfterDial()
 
 	info := waitSessionState(t, admin, sid, term.StateLost, 5*time.Second)
 	if info["reason_code"] != ReconnectReasonHostChanged {
@@ -613,7 +619,7 @@ func TestReconnectInFlightDialAfterDeadlineStopsWindowExceeded(t *testing.T) {
 			h.srv.reconnects.mu.Unlock()
 
 			admin := h.admin()
-			srv, hostID := pickerHost(t, h, admin, true, "password")
+			srv, hostID := reconnectHost(t, h, admin, "password")
 
 			r := admin.do("POST", "/api/sessions", map[string]any{
 				"host_id": hostID,
@@ -625,6 +631,9 @@ func TestReconnectInFlightDialAfterDeadlineStopsWindowExceeded(t *testing.T) {
 
 			paused := make(chan struct{})
 			proceed := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseProceed := func() { releaseOnce.Do(func() { close(proceed) }) }
+			defer releaseProceed()
 			var once sync.Once
 			h.srv.reconnects.mu.Lock()
 			if stage == "after_dial" {
@@ -649,13 +658,13 @@ func TestReconnectInFlightDialAfterDeadlineStopsWindowExceeded(t *testing.T) {
 			h.srv.reconnects.mu.Unlock()
 
 			srv.DropConnections()
-			<-paused
+			waitSignal(t, paused, 10*time.Second, stage+" hook", func() any { return sess.StateEvent() })
 
 			// Advance fake clock past the 10-minute deadline while attempt is in flight.
 			clockMu.Lock()
 			curTime = curTime.Add(11 * time.Minute)
 			clockMu.Unlock()
-			close(proceed)
+			releaseProceed()
 
 			info := waitSessionState(t, admin, sid, term.StateLost, 5*time.Second)
 			if info["reason_code"] != ReconnectReasonWindowExceeded {
@@ -685,7 +694,7 @@ func TestAdminEndReconnectingSessionReportsLocalClosedTruthfully(t *testing.T) {
 			var srv *testutil.SSHServer
 			var hostID float64
 			if kind == "tmux" {
-				srv, hostID = pickerHost(t, h, member, true, "password")
+				srv, hostID = reconnectHost(t, h, member, "password")
 			} else {
 				srv, hostID = pickerHost(t, h, member, false, "password",
 					`{"sessions":[{"name":"dev","default":false,"running":true,"socket_path":"/run/herdr/dev.sock","session_dir":"/tmp/herdr-dev"}]}`)

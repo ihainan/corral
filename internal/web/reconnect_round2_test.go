@@ -34,7 +34,7 @@ func TestReconnectingSideChannelsReturnErrorNotPanic(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{30 * time.Second})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{
 		"host_id": hostID,
@@ -103,7 +103,7 @@ func TestReconnectPendingCloseNoSelfDeadlock(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{30 * time.Second})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	// Wrap Manager.OnLost BEFORE opening the session (so watchTransport has a
 	// happens-before edge with the callback write): pendingCloseReason is set
@@ -156,7 +156,7 @@ func TestReconnectLoopExitRaceNeverOrphansSecondSession(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{25 * time.Millisecond})
 	admin := h.admin()
-	_, hostID := pickerHost(t, h, admin, true, "password")
+	_, hostID := reconnectHost(t, h, admin, "password")
 
 	r1 := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r1, 201, "work")
@@ -169,11 +169,25 @@ func TestReconnectLoopExitRaceNeverOrphansSecondSession(t *testing.T) {
 	adminID := h.userID(admin)
 	sess1, _ := h.srv.terms.Get(adminID, sid1)
 	sess2, _ := h.srv.terms.Get(adminID, sid2)
+	// Only a tmux session bound to its #{session_id} is reconnected; an
+	// unbound one goes straight to lost (identity_unbound).
+	for _, s := range []*term.Session{sess1, sess2} {
+		deadline := time.Now().Add(3 * time.Second)
+		for s.CurrentTmuxSessionID() == "" {
+			if time.Now().After(deadline) {
+				t.Fatalf("tmux session %s never bound its session id", s.ID)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
 
 	// Hook the first loop's exit path: pause it right before cancel/wg.Done,
 	// drop sess2 while loop #1 is still unwinding, then let loop #1 finish.
 	atLoopExit := make(chan struct{})
 	releaseLoopExit := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLoop := func() { releaseOnce.Do(func() { close(releaseLoopExit) }) }
+	defer releaseLoop()
 	var firstExitOnce sync.Once
 	var loops atomic.Int32
 	h.srv.reconnects.mu.Lock()
@@ -188,14 +202,18 @@ func TestReconnectLoopExitRaceNeverOrphansSecondSession(t *testing.T) {
 
 	// Drop only sess1's SSH connection so loop #1 starts, reattaches sess1, and exits.
 	_ = sess1.Client().Close()
-	<-atLoopExit
+	select {
+	case <-atLoopExit:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the first reconnect loop never reached its exit (sess1=%+v sess2=%+v)", sess1.StateEvent(), sess2.StateEvent())
+	}
 
 	// While loop #1 is in its defer exit, drop sess2!
 	_ = sess2.Client().Close()
 	waitSessionState(t, admin, sid2, term.StateReconnecting, 3*time.Second)
 
 	// Now let loop #1 finish exiting.
-	close(releaseLoopExit)
+	releaseLoop()
 
 	// sess2 MUST be picked up by a brand-new loop and reattach to running.
 	waitSessionState(t, admin, sid2, term.StateRunning, 5*time.Second)
@@ -212,7 +230,7 @@ func TestReconnectRapidRedropDoesNotEraseNewEntry(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{25 * time.Millisecond})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "work")
@@ -235,7 +253,7 @@ func TestReconnectRapidRedropDoesNotEraseNewEntry(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for s.State() != term.StateReconnecting {
 				if time.Now().After(deadline) {
-					t.Errorf("timed out waiting for gen-2 re-drop to enter StateReconnecting")
+					t.Errorf("timed out waiting for gen-2 re-drop to enter StateReconnecting (state=%q gen=%d)", s.State(), s.ConnGen())
 					return
 				}
 				time.Sleep(5 * time.Millisecond)
@@ -269,7 +287,7 @@ func TestReconnectReaperFallbackAuditsWindowExceeded(t *testing.T) {
 	})
 	setFastReconnect(h, []time.Duration{time.Hour})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "work")
@@ -303,7 +321,7 @@ func TestReconnectWebSocketRejectsInputWhileReconnecting(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{30 * time.Second})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "work")
@@ -388,7 +406,7 @@ func TestReconnectStopsOnLastLoginLogoutAndAdminLogoutAll(t *testing.T) {
 			admin := h.admin()
 			member := h.member(admin, "bob")
 			memberID := h.userID(member)
-			srv, hostID := pickerHost(t, h, member, true, "password")
+			srv, hostID := reconnectHost(t, h, member, "password")
 
 			r := member.do("POST", "/api/sessions", map[string]any{
 				"host_id": hostID,
@@ -404,6 +422,9 @@ func TestReconnectStopsOnLastLoginLogoutAndAdminLogoutAll(t *testing.T) {
 
 			atReattach := make(chan struct{})
 			proceedReattach := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseReattach := func() { releaseOnce.Do(func() { close(proceedReattach) }) }
+			defer releaseReattach()
 			var once sync.Once
 			h.srv.reconnects.mu.Lock()
 			h.srv.reconnects.beforeReattach = func(s *term.Session) {
@@ -417,11 +438,11 @@ func TestReconnectStopsOnLastLoginLogoutAndAdminLogoutAll(t *testing.T) {
 			h.srv.reconnects.mu.Unlock()
 
 			srv.DropConnections()
-			<-atReattach
+			waitSignal(t, atReattach, 10*time.Second, "beforeReattach hook", func() any { return sess.StateEvent() })
 
 			// Log out bob's last login AFTER initial HasLogin succeeded and BEFORE Reattach runs.
 			tc.signOut(t, h, admin, member, memberID)
-			close(proceedReattach)
+			releaseReattach()
 
 			// Session must end in StateLost (no_login), never reattach to StateRunning.
 			deadline := time.Now().Add(4 * time.Second)
@@ -453,7 +474,7 @@ func TestReconnectStopsWithHostChangedOnConcurrentHostEdit(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{25 * time.Millisecond})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{
 		"host_id": hostID,
@@ -462,10 +483,14 @@ func TestReconnectStopsWithHostChangedOnConcurrentHostEdit(t *testing.T) {
 	mustStatus(t, r, 201, "open tmux")
 	sid := r.json()["id"].(string)
 
+	sess, _ := h.srv.terms.Get(h.userID(admin), sid)
 	attemptsBefore := srv.Attempts()
 
 	atGate := make(chan struct{})
 	proceedGate := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(proceedGate) }) }
+	defer releaseGate()
 	var once sync.Once
 	h.srv.reconnects.mu.Lock()
 	h.srv.reconnects.beforeAcquireGate = func(_, hid int64) {
@@ -479,7 +504,7 @@ func TestReconnectStopsWithHostChangedOnConcurrentHostEdit(t *testing.T) {
 	h.srv.reconnects.mu.Unlock()
 
 	srv.DropConnections()
-	<-atGate
+	waitSignal(t, atGate, 10*time.Second, "beforeAcquireGate hook", func() any { return sess.StateEvent() })
 
 	// Edit the host's SSH username while the reconnect loop is waiting to enter hostGate.
 	edit := admin.do("PUT", fmt.Sprintf("/api/hosts/%d", int(hostID)), map[string]any{
@@ -491,7 +516,7 @@ func TestReconnectStopsWithHostChangedOnConcurrentHostEdit(t *testing.T) {
 		"password": "alice-pass",
 	})
 	mustStatus(t, edit, 200, "edit host username")
-	close(proceedGate)
+	releaseGate()
 
 	info := waitSessionState(t, admin, sid, term.StateLost, 5*time.Second)
 	if info["reason_code"] != ReconnectReasonHostChanged {
@@ -646,7 +671,7 @@ printf '{"sessions":[{"name":"dev","default":false,"running":true,"socket_path":
 func TestTmuxWatchReconnectDoesNotLeakGoroutines(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{
 		"host_id": hostID,
@@ -754,7 +779,7 @@ func TestReconnectAuditAccuracyOnImmediateExitAndUserClose(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for reconnect attempts")
+				t.Fatalf("timed out waiting for reconnect attempts; current=%+v", sess.StateEvent())
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -779,7 +804,7 @@ func TestReconnectAuditAccuracyOnImmediateExitAndUserClose(t *testing.T) {
 		h := newHarness(t)
 		setFastReconnect(h, []time.Duration{30 * time.Second})
 		admin := h.admin()
-		srv, hostID := pickerHost(t, h, admin, true, "password")
+		srv, hostID := reconnectHost(t, h, admin, "password")
 
 		r := admin.do("POST", "/api/sessions", map[string]any{
 			"host_id": hostID,
@@ -827,7 +852,7 @@ func TestAdminSeesAndEndsReconnectingSession(t *testing.T) {
 	admin := h.admin()
 	member := h.member(admin, "carol")
 	memberID := h.userID(member)
-	srv, hostID := pickerHost(t, h, member, true, "password")
+	srv, hostID := reconnectHost(t, h, member, "password")
 
 	r := member.do("POST", "/api/sessions", map[string]any{
 		"host_id": hostID,

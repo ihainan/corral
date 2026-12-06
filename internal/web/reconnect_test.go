@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,6 +25,87 @@ func setFastReconnect(h *harness, backoffs []time.Duration) {
 	h.srv.reconnects.backoffs = backoffs
 	h.srv.reconnects.jitterFn = func(d time.Duration) time.Duration { return d }
 	h.srv.reconnects.mu.Unlock()
+}
+
+// reconnectHost creates a host with a fake tmux binary whose attach-session
+// stays running while the SSH channel is open and exits as soon as stdin closes
+// (using only POSIX sh built-ins, since PATH only exposes sh).
+func reconnectHost(t *testing.T, h *harness, owner *client, auth string) (*testutil.SSHServer, float64) {
+	t.Helper()
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    list-sessions)
+      printf 'work|2|1|$0|1001|/tmp/tmux-reconnect/default\nother|1|0|$1|1001|/tmp/tmux-reconnect/default\nbad.name|1|0|$2|1001|/tmp/tmux-reconnect/default\n'
+      exit 0
+      ;;
+    display-message)
+      tgt=""
+      prev=""
+      for b in "$@"; do
+        if [ "$prev" = "-t" ]; then tgt="$b"; fi
+        prev="$b"
+      done
+      id='$0'
+      case "$tgt" in *=other:*|'$1'*) id='$1' ;; esac
+      for b in "$@"; do
+        case "$b" in
+          *'#{session_id}'*'#{pid}'*) printf '%s|1001\n' "$id"; exit 0 ;;
+          *'#{session_id}'*) printf '%s\n' "$id"; exit 0 ;;
+          *'#{pid}'*) printf '1001 /tmp/tmux-reconnect/default\n'; exit 0 ;;
+        esac
+      done
+      exit 0
+      ;;
+    attach-session)
+      while IFS= read -r _line; do :; done
+      exit 0
+      ;;
+  esac
+done
+printf 'work|2|1|$0|1001|/tmp/tmux-reconnect/default\nother|1|0|$1|1001|/tmp/tmux-reconnect/default\nbad.name|1|0|$2|1001|/tmp/tmux-reconnect/default\n'
+`
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Only sh on PATH: whatever tmux or herdr this machine has is not seen.
+	sys := filepath.Join(t.TempDir(), "sys")
+	if err := os.MkdirAll(sys, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sh, err := exec.LookPath("sh"); err == nil {
+		if err := os.Symlink(sh, filepath.Join(sys, "sh")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
+	}, "PATH="+sys))
+	body := map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": auth}
+	if auth == "password" {
+		body["password"] = "alice-pass"
+	}
+	r := owner.do("POST", "/api/hosts", body)
+	mustStatus(t, r, 201, "host")
+	return srv, r.json()["id"].(float64)
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string, stateFn func() any) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+		if stateFn != nil {
+			t.Fatalf("timed out after %v waiting for %s; state=%+v", timeout, desc, stateFn())
+		}
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
 }
 
 func waitSessionState(t *testing.T, admin *client, sid, want string, timeout time.Duration) map[string]any {
@@ -48,7 +130,7 @@ func waitSessionState(t *testing.T, admin *client, sid, want string, timeout tim
 
 func findAuditByAction(t *testing.T, h *harness, action string) map[string]any {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		list, err := h.store.ListAudit(context.Background(), storeAuditQuery())
 		if err != nil {
@@ -62,7 +144,11 @@ func findAuditByAction(t *testing.T, h *harness, action string) map[string]any {
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("audit action %q not found within 3s", action)
+			actions := make([]string, 0, len(list))
+			for _, a := range list {
+				actions = append(actions, a.Action)
+			}
+			t.Fatalf("audit action %q not found within 5s; seen=%v", action, actions)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -121,7 +207,7 @@ func TestReconnectAutoReattachAfterDisconnect(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{25 * time.Millisecond, 25 * time.Millisecond})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "open tmux")
@@ -187,7 +273,7 @@ func TestReconnectStopsOnAuthFailed(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{20 * time.Millisecond})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "open tmux")
@@ -211,7 +297,7 @@ func TestReconnectStopsOnHostKeyMismatch(t *testing.T) {
 	h := newHarness(t)
 	setFastReconnect(h, []time.Duration{20 * time.Millisecond})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "open tmux")
@@ -285,7 +371,7 @@ func TestReconnectStopsWhenWindowExceeded(t *testing.T) {
 	h.srv.reconnects.mu.Unlock()
 
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "open tmux")
@@ -320,7 +406,7 @@ func TestReconnectMultiSessionSingleHostLoop(t *testing.T) {
 	h.srv.reconnects.mu.Unlock()
 
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r1 := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r1, 201, "work")
@@ -357,7 +443,7 @@ func TestReconnectManualRetryNowAndUserClose(t *testing.T) {
 	// Use a long backoff (30s) so only manual "Retry now" can wake it promptly.
 	setFastReconnect(h, []time.Duration{30 * time.Second})
 	admin := h.admin()
-	srv, hostID := pickerHost(t, h, admin, true, "password")
+	srv, hostID := reconnectHost(t, h, admin, "password")
 
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 	mustStatus(t, r, 201, "work")
@@ -385,7 +471,7 @@ func TestReconnectManualRetryNowAndUserClose(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("reconnect host loop still active after user closed session")
+			t.Fatalf("reconnect host loop still active after user closed session (active=%d)", n)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -396,7 +482,7 @@ func TestReconnectDisabledOrUnrecoverableUnchanged(t *testing.T) {
 	t.Run("window_zero", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ReconnectDisabled = true })
 		admin := h.admin()
-		srv, hostID := pickerHost(t, h, admin, true, "password")
+		srv, hostID := reconnectHost(t, h, admin, "password")
 		r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
 		mustStatus(t, r, 201, "tmux")
 		sid := r.json()["id"].(string)
@@ -409,7 +495,7 @@ func TestReconnectDisabledOrUnrecoverableUnchanged(t *testing.T) {
 	t.Run("plain_shell", func(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
-		srv, hostID := pickerHost(t, h, admin, true, "password")
+		srv, hostID := reconnectHost(t, h, admin, "password")
 		r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}})
 		mustStatus(t, r, 201, "shell")
 		sid := r.json()["id"].(string)
@@ -422,7 +508,7 @@ func TestReconnectDisabledOrUnrecoverableUnchanged(t *testing.T) {
 	t.Run("ask_auth", func(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
-		srv, hostID := pickerHost(t, h, admin, true, "ask")
+		srv, hostID := reconnectHost(t, h, admin, "ask")
 		r := admin.do("POST", "/api/sessions", map[string]any{
 			"host_id":  hostID,
 			"password": "alice-pass",

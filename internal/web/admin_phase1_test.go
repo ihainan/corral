@@ -145,6 +145,7 @@ func TestAdminOnlineSessionsMetadataAndEnd(t *testing.T) {
 		"id": true, "user_id": true, "username": true, "user_display_name": true,
 		"user_avatar_at": true, "host_name": true, "persistence": true,
 		"mux_session": true, "created_at": true, "last_activity_at": true,
+		"state": true, "reconnect_attempt": true, // connection state, not terminal content
 	}
 	for k := range list[0] {
 		if !allowed[k] {
