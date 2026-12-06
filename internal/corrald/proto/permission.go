@@ -22,7 +22,7 @@ const (
 	MaxPermissionToolNameBytes = 128
 
 	// MaxPermissionLaunchTokenBytes caps URL-safe launch tokens.
-	MaxPermissionLaunchTokenBytes = 128
+	MaxPermissionLaunchTokenBytes = 256
 
 	// MaxPermissionListFrameBytes caps the serialized payload of a single
 	// permission.list page well below MaxFrameSize (4 MiB).

@@ -224,4 +224,184 @@ func TestClaudePermissionTrackerReal21334Shapes(t *testing.T) {
 			t.Fatal("expected both trackers to resolve after both tool_results arrive")
 		}
 	})
+
+	t.Run("no tier-3 false release: A answered or denied in terminal while B (same tool, different input) stays pending", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-diff","message":{"role":"user","content":"run two commands"}}` + "\n"
+		aBash := `{"type":"assistant","uuid":"a-diff-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash_A","name":"Bash","input":{"command":"echo A"}}]}}` + "\n"
+		resAAllow := `{"type":"user","uuid":"r-diff-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash_A","content":"A"}]}}` + "\n"
+		resADeny := `{"type":"user","uuid":"r-diff-2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash_A","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]},"toolUseResult":"User rejected tool use"}` + "\n"
+		bBash := `{"type":"assistant","uuid":"a-diff-2","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash_B","name":"Bash","input":{"command":"echo B"}}]}}` + "\n"
+		resB := `{"type":"user","uuid":"r-diff-3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash_B","content":"B"}]}}` + "\n"
+
+		// Request B registers before B's tool_use is flushed (only A is in the turn).
+		// Must NOT bind to A (no tier 3!).
+		trB := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"echo B"}`)}
+		trB.Init([]byte(u + aBash))
+		if trB.MatchedID != "" {
+			t.Fatalf("B falsely bound to unrelated Bash call A: MatchedID=%q", trB.MatchedID)
+		}
+		if trB.CheckResolved([]byte(u + aBash + resAAllow)) {
+			t.Fatal("B falsely resolved when unrelated Bash A was allowed in terminal")
+		}
+		if trB.CheckResolved([]byte(u + aBash + resADeny)) {
+			t.Fatal("B falsely resolved when unrelated Bash A was denied in terminal")
+		}
+		// Once B's own tool_use appears (unanswered), B binds to B and still stays pending.
+		if trB.CheckResolved([]byte(u + aBash + resADeny + bBash)) {
+			t.Fatal("B falsely resolved before B's own tool_result arrived")
+		}
+		if trB.MatchedID != "toolu_bash_B" {
+			t.Fatalf("expected B to bind to toolu_bash_B, got %q", trB.MatchedID)
+		}
+		if !trB.CheckResolved([]byte(u + aBash + resADeny + bBash + resB)) {
+			t.Fatal("expected B to resolve once B's own tool_result arrived")
+		}
+	})
+
+	t.Run("tier-2 semantic match requires unique unclaimed call in turn", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-ed","message":{"role":"user","content":"edit file twice"}}` + "\n"
+		// Two Edit calls to the same file_path with different edits; hook adds an optional field so Pass 1 does not match.
+		aEdits := `{"type":"assistant","uuid":"a-ed","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_ed1","name":"Edit","input":{"file_path":"main.go","old_string":"a","new_string":"b"}},{"type":"tool_use","id":"toolu_ed2","name":"Edit","input":{"file_path":"main.go","old_string":"c","new_string":"d"}}]}}` + "\n"
+		resEd1 := `{"type":"user","uuid":"r-ed1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ed1","content":"ok"}]}}` + "\n"
+
+		tr := ClaudePermissionTracker{
+			ToolName:  "Edit",
+			ToolInput: json.RawMessage(`{"file_path":"main.go","old_string":"c","new_string":"d","replace_all":false}`),
+		}
+		tr.Init([]byte(u + aEdits))
+		if tr.MatchedID != "" {
+			t.Fatalf("ambiguous tier-2 match should not bind, got MatchedID=%q", tr.MatchedID)
+		}
+		// Answering ed1 while ed2 is still pending must not resolve tr.
+		if tr.CheckResolved([]byte(u + aEdits + resEd1)) {
+			t.Fatal("ambiguous tier-2 match falsely resolved when only one of two matching Edit calls was answered")
+		}
+		// Once ed1 is claimed by another tracker/resolved record, ed2 is uniquely unclaimed so tr binds to ed2 and stays pending.
+		if tr.CheckResolvedExcluding([]byte(u+aEdits+resEd1), map[string]bool{"toolu_ed1": true}) {
+			t.Fatal("expected tr to bind to unanswered ed2 and stay pending")
+		}
+		if tr.MatchedID != "toolu_ed2" {
+			t.Fatalf("expected MatchedID=toolu_ed2, got %q", tr.MatchedID)
+		}
+	})
+
+	t.Run("AskUserQuestion requires exact question set and order; single overlapping question does not bind or resolve", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-ask-ov","message":{"role":"user","content":"ask"}}` + "\n"
+		askCallA := `{"type":"assistant","uuid":"a-ask-ov","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_ask_A","name":"AskUserQuestion","input":{"questions":[{"question":"Which theme?","options":[{"label":"Light"},{"label":"Dark"}]},{"question":"Which font?","options":[{"label":"Mono"},{"label":"Sans"}]}]}}]}}` + "\n"
+		askAnsA := `{"type":"user","uuid":"r-ask-ov","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ask_A","content":"answered"}]},"toolUseResult":{"answers":{"Which theme?":"Dark","Which font?":"Mono"}}}` + "\n"
+		askAnsSubset := `{"type":"user","uuid":"r-ask-sub","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ask_sub","content":"answered"}]},"toolUseResult":{"answers":{"Which theme?":"Dark"}}}` + "\n"
+
+		// Request B shares "Which theme?" but has a different second question.
+		trOverlap := ClaudePermissionTracker{
+			ToolName:  "AskUserQuestion",
+			ToolInput: json.RawMessage(`{"questions":[{"question":"Which theme?","options":[{"label":"Light"}]},{"question":"Which layout?","options":[{"label":"Compact"}]}]}`),
+		}
+		trOverlap.Init([]byte(u + askCallA))
+		if trOverlap.MatchedID != "" {
+			t.Fatalf("AskUserQuestion with only one overlapping question bound to %q", trOverlap.MatchedID)
+		}
+		if trOverlap.CheckResolved([]byte(u + askCallA + askAnsA)) {
+			t.Fatal("AskUserQuestion with one overlapping question falsely resolved on A's answer")
+		}
+		// Even when assistant tool_use rolled off tail, toolUseResult.answers with only one overlapping question must NOT resolve.
+		if trOverlap.CheckResolved([]byte(u + askAnsA)) {
+			t.Fatal("AskUserQuestion falsely resolved on toolUseResult.answers with mismatched question set")
+		}
+		if trOverlap.CheckResolved([]byte(u + askAnsSubset)) {
+			t.Fatal("AskUserQuestion falsely resolved on subset toolUseResult.answers")
+		}
+
+		// Same set in DIFFERENT order must not bind via tier-2.
+		trReordered := ClaudePermissionTracker{
+			ToolName:  "AskUserQuestion",
+			ToolInput: json.RawMessage(`{"questions":[{"question":"Which font?","options":[{"label":"Mono"}]},{"question":"Which theme?","options":[{"label":"Dark"}]}]}`),
+		}
+		trReordered.Init([]byte(u + askCallA))
+		if trReordered.MatchedID != "" {
+			t.Fatalf("AskUserQuestion with reordered questions bound to %q", trReordered.MatchedID)
+		}
+		if trReordered.CheckResolved([]byte(u + askCallA + askAnsA)) {
+			t.Fatal("AskUserQuestion with reordered questions falsely resolved when tool_use A is present in turn")
+		}
+	})
+
+	t.Run("bound tool_use_id scrolled out of tail window is unknown, not answered", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-scroll","message":{"role":"user","content":"long turn"}}` + "\n"
+		aTarget := `{"type":"assistant","uuid":"a-scroll-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_scrolled","name":"Bash","input":{"command":"sleep 1"}}]}}` + "\n"
+		otherTool := `{"type":"assistant","uuid":"a-scroll-2","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_other","name":"Read","input":{"file_path":"big.txt"}}]}}` + "\n"
+		otherRes := `{"type":"user","uuid":"r-scroll-2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_other","content":"lots of output"}]}}` + "\n"
+		targetRes := `{"type":"user","uuid":"r-scroll-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_scrolled","content":"done"}]}}` + "\n"
+
+		tr := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"sleep 1"}`)}
+		tr.Init([]byte(u + aTarget))
+		if tr.MatchedID != "toolu_scrolled" {
+			t.Fatalf("MatchedID = %q, want toolu_scrolled", tr.MatchedID)
+		}
+		// Simulate tail window rolling past both u and aTarget (only otherTool + otherRes remain in tail).
+		if tr.CheckResolved([]byte(otherTool + otherRes)) {
+			t.Fatal("bound tool_use_id scrolled out of tail window must be unknown (false), not answered")
+		}
+		// Once its actual tool_result arrives in the tail, it resolves.
+		if !tr.CheckResolved([]byte(otherTool + otherRes + targetRes)) {
+			t.Fatal("bound tool_use_id should resolve once its tool_result appears in tail")
+		}
+	})
+
+	t.Run("explicit ToolUseID binds directly and skips matching", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-direct","message":{"role":"user","content":"direct"}}` + "\n"
+		aOther := `{"type":"assistant","uuid":"a-direct-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_other_same","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		resOther := `{"type":"user","uuid":"r-direct-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_other_same","content":"ok"}]}}` + "\n"
+		resDirect := `{"type":"user","uuid":"r-direct-2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_exact_99","content":"ok"}]}}` + "\n"
+
+		tr := ClaudePermissionTracker{
+			ToolName:  "Bash",
+			ToolInput: json.RawMessage(`{"command":"ls"}`),
+			ToolUseID: "toolu_exact_99",
+		}
+		// Even before toolu_exact_99 is flushed to the transcript, it binds directly and does NOT resolve on toolu_other_same.
+		tr.Init([]byte(u + aOther))
+		if tr.MatchedID != "toolu_exact_99" {
+			t.Fatalf("MatchedID = %q, want toolu_exact_99", tr.MatchedID)
+		}
+		if tr.CheckResolved([]byte(u + aOther + resOther)) {
+			t.Fatal("direct ToolUseID falsely resolved on another identical call's result or missing row")
+		}
+		if !tr.CheckResolved([]byte(u + aOther + resOther + resDirect)) {
+			t.Fatal("direct ToolUseID did not resolve when its own tool_result arrived")
+		}
+	})
+
+	t.Run("unpinned identical concurrent inputs never both release on one result", func(t *testing.T) {
+		u := `{"type":"user","uuid":"u-unp","message":{"role":"user","content":"twice"}}` + "\n"
+		a := `{"type":"assistant","uuid":"a-unp","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_u1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"toolu_u2","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		r1 := `{"type":"user","uuid":"r-unp1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_u2","content":"ok"}]}}` + "\n"
+		r2 := `{"type":"user","uuid":"r-unp2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_u1","content":"ok"}]}}` + "\n"
+
+		// Neither tracker saw the tool_use rows at Init.
+		tr1 := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)}
+		tr2 := ClaudePermissionTracker{ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)}
+		tr1.InitExcluding([]byte(u), nil)
+		tr2.InitExcluding([]byte(u), nil)
+
+		afterOne := []byte(u + a + r1)
+		res1 := tr1.CheckResolvedExcluding(afterOne, nil)
+		claimed := map[string]bool{}
+		if tr1.MatchedID != "" {
+			claimed[tr1.MatchedID] = true
+		}
+		res2 := tr2.CheckResolvedExcluding(afterOne, claimed)
+		if res1 == res2 {
+			t.Fatalf("expected exactly one tracker to resolve on single result, got res1=%v (id=%q) res2=%v (id=%q)", res1, tr1.MatchedID, res2, tr2.MatchedID)
+		}
+		if tr1.MatchedID == "" || tr2.MatchedID == "" || tr1.MatchedID == tr2.MatchedID {
+			t.Fatalf("expected distinct claimed IDs, got tr1=%q tr2=%q", tr1.MatchedID, tr2.MatchedID)
+		}
+		afterBoth := []byte(u + a + r1 + r2)
+		if !res1 && !tr1.CheckResolvedExcluding(afterBoth, map[string]bool{tr2.MatchedID: true}) {
+			t.Fatal("tr1 should resolve after second result arrives")
+		}
+		if !res2 && !tr2.CheckResolvedExcluding(afterBoth, map[string]bool{tr1.MatchedID: true}) {
+			t.Fatal("tr2 should resolve after second result arrives")
+		}
+	})
 }

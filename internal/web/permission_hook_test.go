@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -12,7 +14,17 @@ import (
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
+	"github.com/ihainan/corral/internal/vault"
 )
+
+func testPermVault(t *testing.T, seed byte) *vault.Vault {
+	t.Helper()
+	v, err := vault.New(bytes.Repeat([]byte{seed}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
 
 func herdrPermCtx(ownerID, hostID int64, webSessionID, pane string) permSessionCtx {
 	return permSessionCtx{
@@ -38,17 +50,16 @@ func tmuxPermCtx(ownerID, hostID int64, webSessionID, tmuxName, tmuxID, tmuxSock
 }
 
 func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
-	srv := &Server{}
-	tokAliceH1, err := newPermLaunchToken()
-	if err != nil || len(tokAliceH1) < 22 || !proto.ValidPermissionLaunchToken(tokAliceH1) {
-		t.Fatalf("newPermLaunchToken() = (%q, %v), want >=128-bit URL-safe token", tokAliceH1, err)
-	}
-	srv.permHooks.registerLaunch(tokAliceH1, permLaunchTarget{
+	srv := &Server{permHooks: permHookStore{signer: testPermVault(t, 0x51)}}
+	tokAliceH1, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:   10,
 		HostID:    100,
 		SessionID: "sess-a1",
 		Pane:      "w1:p1",
 	})
+	if err != nil || len(tokAliceH1) < 22 || len(tokAliceH1) >= 200 || !proto.ValidPermissionLaunchToken(tokAliceH1) {
+		t.Fatalf("mintLaunchToken() = (%q (len=%d), %v), want URL-safe <200 char token", tokAliceH1, len(tokAliceH1), err)
+	}
 
 	// Shared corrald daemon connected by Alice (host 100 and alias host 101) AND Bob (owner 11, host 200).
 	sharedRefs := []gw.HostUserRef{
@@ -145,16 +156,15 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 
 	// Tmux launch token: target is (owner, host, tmux socket, tmux session id [, pane]).
 	// Any web session of the same owner+host attached to that tmux session id+socket sees the card.
-	tmuxTok, err := newPermLaunchToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.permHooks.registerLaunch(tmuxTok, permLaunchTarget{
+	tmuxTok, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:     10,
 		HostID:      100,
 		TmuxSession: "claude-proj",
 		TmuxSocket:  "/tmp/tmux.sock",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv.permHooks.updateTmuxLaunch(tmuxTok, "$7", "%4")
 	// Later updateTmuxLaunch MUST NOT overwrite an already-set TmuxSessionID.
 	srv.permHooks.updateTmuxLaunch(tmuxTok, "$99", "%9")
@@ -206,16 +216,15 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 	}
 
 	// Name-only matching is used ONLY when the target has no tmux session ID yet.
-	nameOnlyTok, err := newPermLaunchToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.permHooks.registerLaunch(nameOnlyTok, permLaunchTarget{
+	nameOnlyTok, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:     10,
 		HostID:      100,
 		TmuxSession: "claude-no-id",
 		TmuxSocket:  "/tmp/tmux.sock",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv.onCorraldPermissionRequest(sharedRefs, proto.PermissionRequestInfo{
 		ID:          "req-tmux-noid",
 		LaunchToken: nameOnlyTok,
@@ -234,14 +243,16 @@ func TestPermissionRequestLaunchTokenIsolationAndSharedDaemon(t *testing.T) {
 }
 
 func TestPermissionReconnectSyncKeepsPendingAndIgnoresStaleSnapshot(t *testing.T) {
-	srv := &Server{}
-	tok, _ := newPermLaunchToken()
-	srv.permHooks.registerLaunch(tok, permLaunchTarget{
+	srv := &Server{permHooks: permHookStore{signer: testPermVault(t, 0x52)}}
+	tok, err := srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:   10,
 		HostID:    100,
 		SessionID: "sess-rec",
 		Pane:      "w1:p1",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	refs := []gw.HostUserRef{{UserID: 10, HostID: 100}}
 
 	req1 := proto.PermissionRequestInfo{
@@ -549,17 +560,16 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 	me := alice.do("GET", "/api/me", nil).json()
 	aliceID := int64(me["id"].(float64))
 
-	launchTok, err := newPermLaunchToken()
-	if err != nil {
-		t.Fatal(err)
-	}
 	target := permLaunchTarget{
 		OwnerID:   aliceID,
 		HostID:    hostID,
 		SessionID: sess1ID,
 		Pane:      "w1:p1",
 	}
-	h.srv.permHooks.registerLaunch(launchTok, target)
+	launchTok, err := h.srv.permHooks.mintLaunchToken(target)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.srv.permHooks.upsertRequest(aliceID, hostID, proto.PermissionRequestInfo{
 		ID:          "perm-audit-1",
 		LaunchToken: launchTok,
@@ -699,16 +709,15 @@ func TestConversationPermissionTmuxSessionsAndAudit(t *testing.T) {
 	sessUnbound := openTmuxSess(alice, aliceID, aliceHostID, "claude-app", "", "/tmp/tmux.sock")
 	sessBob := openTmuxSess(bob, bobID, bobHostID, "claude-app", "$7", "/tmp/tmux.sock")
 
-	launchTok, err := newPermLaunchToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.srv.permHooks.registerLaunch(launchTok, permLaunchTarget{
+	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:     aliceID,
 		HostID:      aliceHostID,
 		TmuxSession: "claude-app",
 		TmuxSocket:  "/tmp/tmux.sock",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.srv.permHooks.updateTmuxLaunch(launchTok, "$7", "%4")
 
 	reqInfo := proto.PermissionRequestInfo{
@@ -818,5 +827,202 @@ func TestConversationPermissionTmuxSessionsAndAudit(t *testing.T) {
 	}
 	if strings.Contains(rawAudit, "SECRET_TMUX_CMD") || strings.Contains(rawAudit, launchTok) {
 		t.Fatalf("audit leaked secret content: %s", rawAudit)
+	}
+}
+
+func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
+	mk1 := bytes.Repeat([]byte{0x71}, 32)
+	mk2 := bytes.Repeat([]byte{0x72}, 32)
+	v1, err := vault.New(mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vOther, err := vault.New(mk2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vRotated, err := vault.New(mk2, mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Gateway instance #1 mints tokens before restart.
+	oldSrv := &Server{permHooks: permHookStore{signer: v1}}
+	tmuxIDTok, err := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:       10,
+		HostID:        100,
+		TmuxSocket:    "/tmp/tmux-1000/default",
+		TmuxSessionID: "$17",
+		TmuxPane:      "%9",
+	})
+	if err != nil {
+		t.Fatalf("mint tmux-id token: %v", err)
+	}
+	tmuxNameTok, err := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:     10,
+		HostID:      100,
+		TmuxSocket:  "/tmp/tmux-1000/default",
+		TmuxSession: "claude-work-abcde",
+	})
+	if err != nil {
+		t.Fatalf("mint tmux-name token: %v", err)
+	}
+	herdrTok, err := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:   10,
+		HostID:    100,
+		SessionID: "0123456789abcdef0123456789abcdef",
+		Pane:      "w1:p2",
+	})
+	if err != nil {
+		t.Fatalf("mint herdr token: %v", err)
+	}
+	for name, tok := range map[string]string{
+		"tmux-id":   tmuxIDTok,
+		"tmux-name": tmuxNameTok,
+		"herdr":     herdrTok,
+	} {
+		if !proto.ValidPermissionLaunchToken(tok) || len(tok) >= 200 {
+			t.Fatalf("%s token invalid or too long: len=%d tok=%q", name, len(tok), tok)
+		}
+	}
+
+	// Simulated gateway restart: brand-new permHookStore with empty launches cache, same persisted secret.
+	newSrv := &Server{permHooks: permHookStore{signer: v1}}
+	refs := []gw.HostUserRef{{UserID: 10, HostID: 100}}
+
+	// 1. Tmux token with $17/%9 routes after restart even with empty cache.
+	newSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-restart-tmux-id",
+		LaunchToken: tmuxIDTok,
+		SessionID:   "11111111-1111-1111-1111-111111111111",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	if got, _ := newSrv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "new-web-tab", "renamed", "$17", "/tmp/tmux-1000/default", "%9"), "claude"); got == nil || got.ID != "req-restart-tmux-id" {
+		t.Fatalf("tmux-id token failed to route after restart: got %+v", got)
+	}
+	// Wrong tmux session id or wrong pane still rejected after restart.
+	if got, _ := newSrv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "new-web-tab", "renamed", "$18", "/tmp/tmux-1000/default", "%9"), "claude"); got != nil {
+		t.Fatalf("tmux-id token matched wrong session id after restart: %+v", got)
+	}
+	if got, _ := newSrv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "new-web-tab", "renamed", "$17", "/tmp/tmux-1000/default", "%10"), "claude"); got != nil {
+		t.Fatalf("tmux-id token matched wrong pane after restart: %+v", got)
+	}
+
+	// 2. Tmux token minted before tmux session id was known still routes by name after restart.
+	newSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-restart-tmux-name",
+		LaunchToken: tmuxNameTok,
+		SessionID:   "22222222-2222-2222-2222-222222222222",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"pwd"}`),
+		CreatedAtMs: time.Now().UnixMilli() + 10,
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	if got, _ := newSrv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "new-web-tab-2", "claude-work-abcde", "$22", "/tmp/tmux-1000/default", ""), "claude"); got == nil || got.ID != "req-restart-tmux-name" {
+		t.Fatalf("tmux-name token failed to route after restart: got %+v", got)
+	}
+	if got, _ := newSrv.permHooks.matchForConversation(tmuxPermCtx(10, 100, "new-web-tab-2", "other-session", "$22", "/tmp/tmux-1000/default", ""), "claude"); got != nil {
+		t.Fatalf("tmux-name token matched wrong session name after restart: %+v", got)
+	}
+
+	// 3. Herdr token routes after restart and still verifies after master-key rotation (previous key).
+	rotSrv := &Server{permHooks: permHookStore{signer: vRotated}}
+	rotSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-restart-herdr",
+		LaunchToken: herdrTok,
+		SessionID:   "33333333-3333-3333-3333-333333333333",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"whoami"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	if got, _ := rotSrv.permHooks.matchForConversation(herdrPermCtx(10, 100, "0123456789abcdef0123456789abcdef", "w1:p2"), "claude"); got == nil || got.ID != "req-restart-herdr" {
+		t.Fatalf("herdr token failed after restart with rotated key: got %+v", got)
+	}
+
+	// 4. Tampered payload, tampered MAC, unknown version (even with valid MAC), and wrong secret are all ignored.
+	rawBytes, err := base64.RawURLEncoding.DecodeString(tmuxIDTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperPayload := append([]byte(nil), rawBytes...)
+	tamperPayload[3] ^= 0x01
+	tamperPayloadTok := base64.RawURLEncoding.EncodeToString(tamperPayload)
+
+	tamperMAC := append([]byte(nil), rawBytes...)
+	tamperMAC[len(tamperMAC)-1] ^= 0x80
+	tamperMACTok := base64.RawURLEncoding.EncodeToString(tamperMAC)
+
+	// Unknown version with a valid MAC under v1 must still fail closed.
+	unknownVerBody := append([]byte{99}, rawBytes[1:len(rawBytes)-32]...)
+	unknownVerTag, err := v1.SignMAC(permLaunchTokenPurpose, unknownVerBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownVerTok := base64.RawURLEncoding.EncodeToString(append(unknownVerBody, unknownVerTag...))
+
+	// Token minted under a different gateway secret must fail closed on newSrv.
+	otherSecretSrv := &Server{permHooks: permHookStore{signer: vOther}}
+	wrongSecretTok, err := otherSecretSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:       10,
+		HostID:        100,
+		TmuxSocket:    "/tmp/tmux-1000/default",
+		TmuxSessionID: "$17",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, badTok := range map[string]string{
+		"tampered-payload": tamperPayloadTok,
+		"tampered-mac":     tamperMACTok,
+		"unknown-version":  unknownVerTok,
+		"wrong-secret":     wrongSecretTok,
+	} {
+		reqID := "req-bad-" + name
+		newSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+			ID:          reqID,
+			LaunchToken: badTok,
+			SessionID:   "44444444-4444-4444-4444-444444444444",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"evil"}`),
+			CreatedAtMs: time.Now().UnixMilli(),
+			ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+		})
+		if _, found := newSrv.permHooks.lookup(10, 100, reqID); found {
+			t.Fatalf("%s token was accepted instead of ignored", name)
+		}
+	}
+
+	// 5. Valid token for another owner or host is ignored when delivered on refs for (10, 100).
+	otherOwnerTok, _ := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID: 99, HostID: 100, TmuxSessionID: "$17", TmuxSocket: "/tmp/tmux-1000/default",
+	})
+	otherHostTok, _ := oldSrv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID: 10, HostID: 999, TmuxSessionID: "$17", TmuxSocket: "/tmp/tmux-1000/default",
+	})
+	for name, foreignTok := range map[string]string{"other-owner": otherOwnerTok, "other-host": otherHostTok} {
+		reqID := "req-foreign-" + name
+		newSrv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+			ID:          reqID,
+			LaunchToken: foreignTok,
+			SessionID:   "55555555-5555-5555-5555-555555555555",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"ls"}`),
+			CreatedAtMs: time.Now().UnixMilli(),
+			ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+		})
+		if _, found := newSrv.permHooks.lookup(10, 100, reqID); found {
+			t.Fatalf("%s token leaked into (10, 100)", name)
+		}
+		if _, found := newSrv.permHooks.lookup(99, 100, reqID); found {
+			t.Fatalf("%s token stored for unattached ref (99, 100)", name)
+		}
+		if _, found := newSrv.permHooks.lookup(10, 999, reqID); found {
+			t.Fatalf("%s token stored for unattached ref (10, 999)", name)
+		}
 	}
 }

@@ -203,6 +203,7 @@ func New(d Deps) *Server {
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
 		loginExpiryCh: make(chan struct{})}
 	s.tmuxWatch.s = s
+	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
 	initSnap := s.sysSettings.snapshot()

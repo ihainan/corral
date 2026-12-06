@@ -1004,4 +1004,335 @@ func TestPermissionRegistryTerminalReleaseReal21334Transcripts(t *testing.T) {
 			t.Fatal("session_id fallback hook was not released within 2s")
 		}
 	})
+
+	t.Run("two different Bash calls in one turn: terminal answer on A leaves B pending and answerable from web", func(t *testing.T) {
+		sid := "dddd1111-1111-1111-1111-111111111111"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"ud1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"run two commands"}}` + "\n"
+		bashARow := `{"type":"assistant","uuid":"ad1","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01TwoA","name":"Bash","input":{"command":"echo alpha"}}]}}` + "\n"
+		bashADenyRow := `{"type":"user","uuid":"ud2","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01TwoA","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]},"toolUseResult":"User rejected tool use"}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow+bashARow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resACh := make(chan proto.PermissionRegisterResult, 1)
+		resBCh := make(chan proto.PermissionRegisterResult, 1)
+
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_two_bash_A_1234567890abcd",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"echo alpha"}`),
+			})
+			resACh <- res
+		}()
+		idA := waitPendingID(t, 1)
+
+		// Register B (different Bash command) before B's tool_use row is flushed.
+		go func() {
+			res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_two_bash_B_1234567890abcd",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"echo beta"}`),
+			})
+			resBCh <- res
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		var idB string
+		for time.Now().Before(deadline) {
+			list := svc.Permissions().List()
+			if len(list) == 2 {
+				for _, item := range list {
+					if item.ID != idA {
+						idB = item.ID
+					}
+				}
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if idB == "" {
+			t.Fatal("second Bash request B did not register")
+		}
+
+		// User denies A in the terminal -> A must release, B must stay pending!
+		appendLine(t, logPath, bashADenyRow)
+		select {
+		case resA := <-resACh:
+			if resA.Action != proto.PermissionActionRelease || resA.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("A got (%q, %q), want (release, terminal)", resA.Action, resA.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("A was not released after terminal denial")
+		}
+
+		// Wait a few poll cycles to ensure B is NOT falsely released.
+		select {
+		case resB := <-resBCh:
+			t.Fatalf("B was falsely released after A was answered in terminal: %+v", resB)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		// B can still be answered from the web.
+		decRes, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
+			ID:       idB,
+			Behavior: proto.PermissionBehaviorAllow,
+		})
+		if rpcErr != nil || decRes == nil || !decRes.OK {
+			t.Fatalf("Decide(B) = (%+v, %+v), want OK", decRes, rpcErr)
+		}
+		select {
+		case resB := <-resBCh:
+			if resB.Action != proto.PermissionActionDecision || resB.Reason != proto.PermissionReasonCorral {
+				t.Fatalf("B got (%q, %q), want (decision, corral)", resB.Action, resB.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("B did not receive web decision")
+		}
+	})
+
+	t.Run("identical concurrent Bash inputs: one terminal result releases exactly one, other stays answerable", func(t *testing.T) {
+		sid := "dddd2222-2222-2222-2222-222222222222"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		userRow := `{"type":"user","uuid":"ud3","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":"run ls twice"}}` + "\n"
+		bothCalls := `{"type":"assistant","uuid":"ad3","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01Dup1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"toolu_01Dup2","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		oneResult := `{"type":"user","uuid":"ud4","sessionId":"` + sid + `","version":"2.1.334","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Dup2","content":"ok"}]}}` + "\n"
+
+		if err := os.WriteFile(logPath, []byte(userRow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res1Ch := make(chan proto.PermissionRegisterResult, 1)
+		res2Ch := make(chan proto.PermissionRegisterResult, 1)
+		for _, ch := range []chan proto.PermissionRegisterResult{res1Ch, res2Ch} {
+			ch := ch
+			go func() {
+				res, _ := svc.Permissions().Register(ctx, nil, proto.PermissionRegisterParams{
+					LaunchToken:    "tok_dup_bash_1234567890abcdef",
+					SessionID:      sid,
+					TranscriptPath: logPath,
+					ToolName:       "Bash",
+					ToolInput:      json.RawMessage(`{"command":"ls"}`),
+				})
+				ch <- res
+			}()
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(svc.Permissions().List()) == 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(svc.Permissions().List()) != 2 {
+			t.Fatal("expected 2 concurrent identical Bash requests pending")
+		}
+
+		// Both calls + ONLY ONE result appear.
+		appendLine(t, logPath, bothCalls+oneResult)
+		var firstRes proto.PermissionRegisterResult
+		var otherCh chan proto.PermissionRegisterResult
+		select {
+		case firstRes = <-res1Ch:
+			otherCh = res2Ch
+		case firstRes = <-res2Ch:
+			otherCh = res1Ch
+		case <-time.After(2 * time.Second):
+			t.Fatal("neither identical request released after one tool_result")
+		}
+		if firstRes.Action != proto.PermissionActionRelease || firstRes.Reason != proto.PermissionReasonTerminal {
+			t.Fatalf("first released got (%q, %q), want (release, terminal)", firstRes.Action, firstRes.Reason)
+		}
+
+		// Second request MUST NOT release on the same single result!
+		select {
+		case res := <-otherCh:
+			t.Fatalf("second identical request also released on single result: %+v", res)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		rem := svc.Permissions().List()
+		if len(rem) != 1 {
+			t.Fatalf("expected 1 remaining pending request, got %d", len(rem))
+		}
+		if decRes, rpcErr := svc.Permissions().Decide(proto.PermissionDecideParams{
+			ID:       rem[0].ID,
+			Behavior: proto.PermissionBehaviorAllow,
+		}); rpcErr != nil || decRes == nil || !decRes.OK {
+			t.Fatalf("Decide(remaining) = (%+v, %+v), want OK", decRes, rpcErr)
+		}
+		select {
+		case res := <-otherCh:
+			if res.Action != proto.PermissionActionDecision || res.Reason != proto.PermissionReasonCorral {
+				t.Fatalf("remaining got (%q, %q), want (decision, corral)", res.Action, res.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("remaining identical request did not receive web decision")
+		}
+	})
+}
+
+func TestPermissionTranscriptFallbackScanCachedPerRequest(t *testing.T) {
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	projDir := filepath.Join(home, ".claude", "projects", "-tmp-cache-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, "")
+	reg := NewPermissionRegistry(PermissionRegistryOptions{
+		Validator:    val,
+		Reader:       newCapReader(""),
+		HoldTimeout:  5 * time.Second,
+		PollInterval: 15 * time.Millisecond,
+	})
+	defer reg.Close()
+
+	waitPending := func(t *testing.T) string {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if list := reg.List(); len(list) == 1 {
+				return list[0].ID
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("request did not become pending")
+		return ""
+	}
+
+	t.Run("normal readable transcript_path never triggers fallback scan", func(t *testing.T) {
+		reg.fallbackScans.Store(0)
+		sid := "eeee1111-1111-1111-1111-111111111111"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		u := `{"type":"user","uuid":"ue1","message":{"role":"user","content":"hi"}}` + "\n"
+		a := `{"type":"assistant","uuid":"ae1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_e1","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		if err := os.WriteFile(logPath, []byte(u+a), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := reg.Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_cache_normal_1234567890ab",
+				SessionID:      sid,
+				TranscriptPath: logPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"ls"}`),
+			})
+			resCh <- res
+		}()
+		id := waitPending(t)
+		time.Sleep(80 * time.Millisecond) // several poll intervals
+		if _, rpcErr := reg.Decide(proto.PermissionDecideParams{ID: id, Behavior: proto.PermissionBehaviorAllow}); rpcErr != nil {
+			t.Fatalf("Decide: %+v", rpcErr)
+		}
+		<-resCh
+		if got := reg.fallbackScans.Load(); got != 0 {
+			t.Fatalf("fallbackScans = %d, want 0 for readable transcript_path", got)
+		}
+	})
+
+	t.Run("missing transcript_path positive fallback scans once and still resolves", func(t *testing.T) {
+		reg.fallbackScans.Store(0)
+		sid := "eeee2222-2222-2222-2222-222222222222"
+		logPath := filepath.Join(projDir, sid+".jsonl")
+		u := `{"type":"user","uuid":"ue2","message":{"role":"user","content":"hi"}}` + "\n"
+		a := `{"type":"assistant","uuid":"ae2","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_e2","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		r := `{"type":"user","uuid":"re2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_e2","content":"/tmp"}]}}` + "\n"
+		if err := os.WriteFile(logPath, []byte(u+a), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := reg.Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_cache_pos_1234567890abcde",
+				SessionID:      sid,
+				TranscriptPath: "",
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"pwd"}`),
+			})
+			resCh <- res
+		}()
+		_ = waitPending(t)
+		time.Sleep(80 * time.Millisecond) // several poll intervals
+		if got := reg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("fallbackScans during polls = %d, want 1", got)
+		}
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(r)
+		_ = f.Close()
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cached fallback did not resolve on terminal answer")
+		}
+		if got := reg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("fallbackScans after resolve = %d, want 1", got)
+		}
+	})
+
+	t.Run("unreadable transcript_path negative fallback scans at most once across polls and Decide, and prefers exact path once readable", func(t *testing.T) {
+		reg.fallbackScans.Store(0)
+		sid := "eeee3333-3333-3333-3333-333333333333"
+		exactPath := filepath.Join(projDir, sid+".jsonl") // does not exist yet
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resCh := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := reg.Register(ctx, nil, proto.PermissionRegisterParams{
+				LaunchToken:    "tok_cache_neg_1234567890abcde",
+				SessionID:      sid,
+				TranscriptPath: exactPath,
+				ToolName:       "Bash",
+				ToolInput:      json.RawMessage(`{"command":"date"}`),
+			})
+			resCh <- res
+		}()
+		_ = waitPending(t)
+		time.Sleep(100 * time.Millisecond) // many 15ms poll ticks while file is absent
+		if got := reg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("negative fallback rescanned on polls: fallbackScans = %d, want 1", got)
+		}
+
+		// Once exactPath becomes readable with tool_use + tool_result, the cheap exact-path check resolves it without rescanning!
+		u := `{"type":"user","uuid":"ue3","message":{"role":"user","content":"date"}}` + "\n"
+		a := `{"type":"assistant","uuid":"ae3","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_e3","name":"Bash","input":{"command":"date"}}]}}` + "\n"
+		r := `{"type":"user","uuid":"re3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_e3","content":"Mon"}]}}` + "\n"
+		if err := os.WriteFile(exactPath, []byte(u+a+r), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case res := <-resCh:
+			if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTerminal {
+				t.Fatalf("got (%q, %q), want (release, terminal)", res.Action, res.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("exact transcript_path did not resolve once it became readable")
+		}
+		if got := reg.fallbackScans.Load(); got != 1 {
+			t.Fatalf("fallbackScans after exact path became readable = %d, want 1", got)
+		}
+	})
 }

@@ -246,16 +246,15 @@ func TestConversationPermissionTmuxTwoWebSessionsEitherCanAnswer(t *testing.T) {
 	}
 
 	// Register a tmux launch target ($7, /tmp/tmux.sock, %4) and fire a real hook request.
-	launchTok, err := newPermLaunchToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.srv.permHooks.registerLaunch(launchTok, permLaunchTarget{
+	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:     aliceID,
 		HostID:      hostID,
 		TmuxSession: "claude-work",
 		TmuxSocket:  "/tmp/tmux.sock",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.srv.permHooks.updateTmuxLaunch(launchTok, "$7", "%4")
 
 	hookResCh := make(chan proto.PermissionRegisterResult, 1)

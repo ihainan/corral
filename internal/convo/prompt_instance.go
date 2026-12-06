@@ -541,9 +541,11 @@ func extractAskQuestionTexts(raw json.RawMessage) []string {
 	}
 	out := make([]string, 0, len(in.Questions))
 	for _, q := range in.Questions {
-		if s := strings.TrimSpace(q.Question); s != "" {
-			out = append(out, s)
+		s := strings.TrimSpace(q.Question)
+		if s == "" {
+			return nil
 		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -603,12 +605,22 @@ func askToolUseResultMatches(toolInput json.RawMessage, answerKeys map[string]bo
 		return false
 	}
 	qs := extractAskQuestionTexts(toolInput)
+	if len(qs) == 0 {
+		return false
+	}
+	qset := make(map[string]bool, len(qs))
 	for _, q := range qs {
-		if answerKeys[q] {
-			return true
+		qset[q] = true
+	}
+	if len(qset) != len(answerKeys) {
+		return false
+	}
+	for q := range qset {
+		if !answerKeys[q] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // ClaudePermissionTracker tracks a pending PermissionRequest hook against the
@@ -675,28 +687,20 @@ func (t *ClaudePermissionTracker) InitExcluding(jsonlData []byte, claimedIDs map
 		}
 	}
 	// Pass 2: semantic input match (immune to defaulted/omitted fields).
-	for i := len(st.Tools) - 1; i >= 0; i-- {
-		item := st.Tools[i]
+	// Only bind when exactly one unanswered, unclaimed call in the turn matches.
+	var semID string
+	semCount := 0
+	for _, item := range st.Tools {
 		if item.Answered || claimedIDs[item.ID] {
 			continue
 		}
 		if item.Name == t.ToolName && toolInputsMatchSemantically(t.ToolName, item.Input, t.ToolInput) {
-			t.MatchedID = item.ID
-			return
+			semID = item.ID
+			semCount++
 		}
 	}
-	// Pass 3: unique unanswered, unclaimed tool_use of the same ToolName.
-	var uniqueID string
-	count := 0
-	for _, item := range st.Tools {
-		if item.Answered || claimedIDs[item.ID] || item.Name != t.ToolName {
-			continue
-		}
-		uniqueID = item.ID
-		count++
-	}
-	if count == 1 {
-		t.MatchedID = uniqueID
+	if semCount == 1 {
+		t.MatchedID = semID
 	}
 }
 
@@ -726,89 +730,112 @@ func (t *ClaudePermissionTracker) CheckResolvedExcluding(jsonlData []byte, claim
 		}
 		for _, item := range st.Tools {
 			if item.ID == t.MatchedID {
+				if !t.BaselineValid {
+					t.BaselineValid = true
+					t.BaselineHumanCnt = st.HumanCount
+					t.BaselineLastHumanKey = st.LastHumanKey
+					t.BaselineTurnEnded = st.TurnEnded
+				}
 				if item.Answered || st.TurnEnded {
 					return true
 				}
 				return false
 			}
 		}
-		// Matched tool_use is no longer in the current turn (a new human turn began).
-		return true
-	}
-
-	// Not yet pinned to a specific tool_use_id: look for a matching call in the
-	// current turn that was not already answered before registration.
-	checkMatch := func(matchFn func(ClaudeTurnToolUse) bool) (resolved bool, matched bool) {
-		for i := len(st.Tools) - 1; i >= 0; i-- {
-			item := st.Tools[i]
-			if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] {
-				continue
-			}
-			if item.Name != t.ToolName || !matchFn(item) {
-				continue
-			}
-			if item.Answered {
-				return true, true
-			}
-			t.MatchedID = item.ID
+		// Matched tool_use is absent from st.Tools: treat a row scrolled out of
+		// the tail window (or not yet flushed) as "unknown", not "answered",
+		// unless the transcript clearly shows a newer human turn or turn end.
+		if !t.BaselineValid {
 			t.BaselineValid = true
 			t.BaselineHumanCnt = st.HumanCount
 			t.BaselineLastHumanKey = st.LastHumanKey
 			t.BaselineTurnEnded = st.TurnEnded
-			return st.TurnEnded, true
+			t.PreAskAnswerCount = len(st.AskAnswerRows)
+			for id := range st.AllAnsweredIDs {
+				t.PreAnsweredIDs[id] = true
+			}
+			for _, item := range st.Tools {
+				if item.Answered {
+					t.PreAnsweredIDs[item.ID] = true
+				}
+			}
+			return false
 		}
-		return false, false
+		if t.BaselineLastHumanKey != "" && st.LastHumanKey != "" && st.LastHumanKey != t.BaselineLastHumanKey {
+			return true
+		}
+		if t.BaselineHumanCnt > 0 && st.HumanCount > t.BaselineHumanCnt {
+			return true
+		}
+		if st.TurnEnded && !t.BaselineTurnEnded {
+			return true
+		}
+		return false
 	}
 
 	// Pass 1: exact canonical JSON input match.
-	if res, ok := checkMatch(func(item ClaudeTurnToolUse) bool {
-		return CanonicalJSONEqual(item.Input, t.ToolInput)
-	}); ok {
-		return res
-	}
-	// Pass 2: semantic input match (e.g. AskUserQuestion question texts, Bash command).
-	if res, ok := checkMatch(func(item ClaudeTurnToolUse) bool {
-		return toolInputsMatchSemantically(t.ToolName, item.Input, t.ToolInput)
-	}); ok {
-		return res
-	}
-	// Pass 3: unique new call of the same ToolName (or any newly answered AskUserQuestion).
-	var cands []ClaudeTurnToolUse
-	for _, item := range st.Tools {
-		if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] || item.Name != t.ToolName {
+	for i := len(st.Tools) - 1; i >= 0; i-- {
+		item := st.Tools[i]
+		if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] {
 			continue
 		}
-		cands = append(cands, item)
-	}
-	if len(cands) == 1 {
-		if cands[0].Answered {
+		if item.Name != t.ToolName || !CanonicalJSONEqual(item.Input, t.ToolInput) {
+			continue
+		}
+		t.MatchedID = item.ID
+		if item.Answered {
 			return true
 		}
-		t.MatchedID = cands[0].ID
 		t.BaselineValid = true
 		t.BaselineHumanCnt = st.HumanCount
 		t.BaselineLastHumanKey = st.LastHumanKey
 		t.BaselineTurnEnded = st.TurnEnded
 		return st.TurnEnded
-	} else if t.ToolName == "AskUserQuestion" && len(cands) > 1 {
-		for _, c := range cands {
-			if c.Answered {
-				return true
-			}
+	}
+
+	// Pass 2: semantic input match (e.g. AskUserQuestion question texts, Bash command).
+	// Only bind/resolve when exactly one unclaimed, non-pre-answered call in the turn matches.
+	var semCands []ClaudeTurnToolUse
+	for _, item := range st.Tools {
+		if t.PreAnsweredIDs[item.ID] || claimedIDs[item.ID] {
+			continue
 		}
+		if item.Name == t.ToolName && toolInputsMatchSemantically(t.ToolName, item.Input, t.ToolInput) {
+			semCands = append(semCands, item)
+		}
+	}
+	if len(semCands) == 1 {
+		item := semCands[0]
+		t.MatchedID = item.ID
+		if item.Answered {
+			return true
+		}
+		t.BaselineValid = true
+		t.BaselineHumanCnt = st.HumanCount
+		t.BaselineLastHumanKey = st.LastHumanKey
+		t.BaselineTurnEnded = st.TurnEnded
+		return st.TurnEnded
 	}
 
 	// Direct AskUserQuestion toolUseResult.answers check (covers cases where the
 	// assistant tool_use row was omitted or rolled off the tail window).
 	if t.ToolName == "AskUserQuestion" {
+		inTurnTools := make(map[string]bool, len(st.Tools))
+		for _, item := range st.Tools {
+			inTurnTools[item.ID] = true
+		}
 		for i, row := range st.AskAnswerRows {
-			if row.ToolUseID != "" && (t.PreAnsweredIDs[row.ToolUseID] || claimedIDs[row.ToolUseID]) {
-				continue
-			}
-			if row.ToolUseID == "" && i < t.PreAskAnswerCount {
+			if row.ToolUseID != "" {
+				if inTurnTools[row.ToolUseID] || t.PreAnsweredIDs[row.ToolUseID] || claimedIDs[row.ToolUseID] {
+					continue
+				}
+			} else if i < t.PreAskAnswerCount {
 				continue
 			}
 			if askToolUseResultMatches(t.ToolInput, row.Questions) {
+				if row.ToolUseID != "" {
+					t.MatchedID = row.ToolUseID
+				}
 				return true
 			}
 		}

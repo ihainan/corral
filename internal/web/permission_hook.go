@@ -3,11 +3,13 @@ package web
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -21,12 +23,16 @@ import (
 )
 
 const (
-	permOutcomeTTL        = 25 * time.Second
-	permResolvedKeepTTL   = 2 * time.Minute
-	maxPermResolvedPerKey = 128
-	maxPermLaunches       = 4096
-	maxPermAnswerText     = 4000
-	maxPermDenyMessage    = 2000
+	permOutcomeTTL          = 25 * time.Second
+	permResolvedKeepTTL     = 2 * time.Minute
+	maxPermResolvedPerKey   = 128
+	maxPermLaunches         = 4096
+	maxPermAnswerText       = 4000
+	maxPermDenyMessage      = 2000
+	permLaunchTokenVersion1 = byte(1)
+	permLaunchKindHerdr     = byte(1)
+	permLaunchKindTmux      = byte(2)
+	permLaunchTokenPurpose  = "permission-launch-token-v1"
 )
 
 // convoPermissionRequest is the structured pending PermissionRequest exposed to
@@ -135,22 +141,167 @@ type resolvedLaunchReq struct {
 	target permLaunchTarget
 }
 
-// newPermLaunchToken generates a 192-bit (>=128-bit) URL-safe random token.
-func newPermLaunchToken() (string, error) {
-	var raw [24]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+// permTokenMAC signs and verifies self-verifying launch tokens using a
+// dedicated subkey derived from a secret persisted across gateway restarts
+// (implemented by *vault.Vault).
+type permTokenMAC interface {
+	SignMAC(purpose string, data []byte) ([]byte, error)
+	VerifyMAC(purpose string, data, tag []byte) bool
 }
 
-// permHookStore holds gateway-minted launch tokens and pending / recently
-// resolved Claude Code PermissionRequest hook records strictly scoped by each
-// launch token's (ownerID, hostID, sessionID, pane).
+func appendLenString(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+func readLenString(b []byte) (string, []byte, bool) {
+	n, sz := binary.Uvarint(b)
+	if sz <= 0 || n > uint64(len(b)-sz) {
+		return "", nil, false
+	}
+	rem := b[sz:]
+	return string(rem[:n]), rem[n:], true
+}
+
+func readUvarintInt64(b []byte) (int64, []byte, bool) {
+	v, sz := binary.Uvarint(b)
+	if sz <= 0 || v == 0 || v > math.MaxInt64 {
+		return 0, nil, false
+	}
+	return int64(v), b[sz:], true
+}
+
+func encodePermLaunchPayload(target permLaunchTarget) ([]byte, error) {
+	if target.OwnerID <= 0 || target.HostID <= 0 {
+		return nil, errors.New("permission launch token requires positive owner and host")
+	}
+	issuedAt := target.CreatedAt.Unix()
+	if issuedAt <= 0 {
+		return nil, errors.New("permission launch token requires positive issued-at timestamp")
+	}
+	buf := make([]byte, 0, 96)
+	buf = append(buf, permLaunchTokenVersion1)
+	if target.isTmux() {
+		if target.TmuxSessionID == "" && target.TmuxSession == "" {
+			return nil, errors.New("tmux launch token requires session id or name")
+		}
+		if target.TmuxSessionID != "" && !tmuxSessionIDRE.MatchString(target.TmuxSessionID) {
+			return nil, errors.New("invalid tmux session id")
+		}
+		if target.TmuxPane != "" && !tmuxPaneID.MatchString(target.TmuxPane) {
+			return nil, errors.New("invalid tmux pane id")
+		}
+		buf = append(buf, permLaunchKindTmux)
+		buf = binary.AppendUvarint(buf, uint64(target.OwnerID))
+		buf = binary.AppendUvarint(buf, uint64(target.HostID))
+		buf = binary.AppendUvarint(buf, uint64(issuedAt))
+		buf = appendLenString(buf, target.TmuxSocket)
+		buf = appendLenString(buf, target.TmuxSessionID)
+		// Only embed tmux session name as a fallback when no immutable $N id is known yet.
+		tmuxName := target.TmuxSession
+		if target.TmuxSessionID != "" {
+			tmuxName = ""
+		}
+		buf = appendLenString(buf, tmuxName)
+		buf = appendLenString(buf, target.TmuxPane)
+		return buf, nil
+	}
+	if target.SessionID == "" {
+		return nil, errors.New("herdr launch token requires session id")
+	}
+	buf = append(buf, permLaunchKindHerdr)
+	buf = binary.AppendUvarint(buf, uint64(target.OwnerID))
+	buf = binary.AppendUvarint(buf, uint64(target.HostID))
+	buf = binary.AppendUvarint(buf, uint64(issuedAt))
+	buf = appendLenString(buf, target.SessionID)
+	buf = appendLenString(buf, target.Pane)
+	return buf, nil
+}
+
+func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
+	if len(body) < 2 || body[0] != permLaunchTokenVersion1 {
+		return permLaunchTarget{}, false
+	}
+	kind := body[1]
+	rem := body[2:]
+	ownerID, rem, ok := readUvarintInt64(rem)
+	if !ok {
+		return permLaunchTarget{}, false
+	}
+	hostID, rem, ok := readUvarintInt64(rem)
+	if !ok {
+		return permLaunchTarget{}, false
+	}
+	issuedAt, rem, ok := readUvarintInt64(rem)
+	if !ok {
+		return permLaunchTarget{}, false
+	}
+	tgt := permLaunchTarget{
+		OwnerID:   ownerID,
+		HostID:    hostID,
+		CreatedAt: time.Unix(issuedAt, 0),
+	}
+	switch kind {
+	case permLaunchKindHerdr:
+		sid, rem, ok := readLenString(rem)
+		if !ok || sid == "" {
+			return permLaunchTarget{}, false
+		}
+		pane, rem, ok := readLenString(rem)
+		if !ok || len(rem) != 0 {
+			return permLaunchTarget{}, false
+		}
+		tgt.SessionID = sid
+		tgt.Pane = pane
+		return tgt, true
+	case permLaunchKindTmux:
+		sock, rem, ok := readLenString(rem)
+		if !ok {
+			return permLaunchTarget{}, false
+		}
+		sid, rem, ok := readLenString(rem)
+		if !ok {
+			return permLaunchTarget{}, false
+		}
+		sname, rem, ok := readLenString(rem)
+		if !ok {
+			return permLaunchTarget{}, false
+		}
+		pane, rem, ok := readLenString(rem)
+		if !ok || len(rem) != 0 {
+			return permLaunchTarget{}, false
+		}
+		if sid == "" && sname == "" {
+			return permLaunchTarget{}, false
+		}
+		if sid != "" && !tmuxSessionIDRE.MatchString(sid) {
+			return permLaunchTarget{}, false
+		}
+		if pane != "" && !tmuxPaneID.MatchString(pane) {
+			return permLaunchTarget{}, false
+		}
+		tgt.TmuxSocket = sock
+		tgt.TmuxSessionID = sid
+		if sid == "" {
+			tgt.TmuxSession = sname
+		}
+		tgt.TmuxPane = pane
+		return tgt, true
+	default:
+		return permLaunchTarget{}, false
+	}
+}
+
+// permHookStore holds pending / recently resolved Claude Code PermissionRequest
+// hook records strictly scoped by each self-verifying launch token's
+// (ownerID, hostID, sessionID/tmux identity, pane). launches is a bounded cache
+// only (including in-process tmux $N/%N upgrades); routing verifies and decodes
+// tokens statelessly via signer so tokens survive gateway restarts.
 type permHookStore struct {
 	mu       sync.Mutex
+	signer   permTokenMAC
 	seq      uint64
-	launches map[string]permLaunchTarget
+	launches map[string]permLaunchTarget // bounded cache only; not required for routing
 	buckets  map[permScopeKey]*permHostBucket
 	nowFn    func() time.Time
 }
@@ -168,14 +319,62 @@ func (p *permHookStore) currentSeq() uint64 {
 	return p.seq
 }
 
-func (p *permHookStore) registerLaunch(token string, target permLaunchTarget) {
-	token = strings.TrimSpace(token)
-	if !proto.ValidPermissionLaunchToken(token) || target.OwnerID <= 0 || target.HostID <= 0 {
-		return
+func (p *permHookStore) mintLaunchToken(target permLaunchTarget) (string, error) {
+	p.mu.Lock()
+	signer := p.signer
+	p.mu.Unlock()
+	if signer == nil {
+		return "", errors.New("permission launch token signer unavailable")
 	}
 	if target.CreatedAt.IsZero() {
 		target.CreatedAt = p.now()
 	}
+	body, err := encodePermLaunchPayload(target)
+	if err != nil {
+		return "", err
+	}
+	tag, err := signer.SignMAC(permLaunchTokenPurpose, body)
+	if err != nil {
+		return "", err
+	}
+	raw := make([]byte, len(body)+len(tag))
+	copy(raw, body)
+	copy(raw[len(body):], tag)
+	tok := base64.RawURLEncoding.EncodeToString(raw)
+	if !proto.ValidPermissionLaunchToken(tok) {
+		return "", errors.New("permission launch token exceeds maximum length")
+	}
+	p.cacheLaunch(tok, target)
+	return tok, nil
+}
+
+func (p *permHookStore) verifyLaunchToken(token string) (permLaunchTarget, bool) {
+	token = strings.TrimSpace(token)
+	if !proto.ValidPermissionLaunchToken(token) {
+		return permLaunchTarget{}, false
+	}
+	p.mu.Lock()
+	signer := p.signer
+	p.mu.Unlock()
+	if signer == nil {
+		return permLaunchTarget{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(raw) < 2+sha256.Size {
+		return permLaunchTarget{}, false
+	}
+	body := raw[:len(raw)-sha256.Size]
+	tag := raw[len(raw)-sha256.Size:]
+	if body[0] != permLaunchTokenVersion1 {
+		return permLaunchTarget{}, false
+	}
+	if !signer.VerifyMAC(permLaunchTokenPurpose, body, tag) {
+		return permLaunchTarget{}, false
+	}
+	return decodePermLaunchPayload(body)
+}
+
+func (p *permHookStore) cacheLaunch(token string, target permLaunchTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.launches == nil {
@@ -214,11 +413,28 @@ func (p *permHookStore) updateTmuxLaunch(token, tmuxSessionID, tmuxPane string) 
 	if token == "" {
 		return
 	}
+	if tmuxSessionID != "" && !tmuxSessionIDRE.MatchString(tmuxSessionID) {
+		tmuxSessionID = ""
+	}
+	if tmuxPane != "" && !tmuxPaneID.MatchString(tmuxPane) {
+		tmuxPane = ""
+	}
+	if tmuxSessionID == "" && tmuxPane == "" {
+		return
+	}
+	p.mu.Lock()
+	tgt, ok := p.launches[token]
+	p.mu.Unlock()
+	if !ok {
+		tgt, ok = p.verifyLaunchToken(token)
+		if !ok {
+			return
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	tgt, ok := p.launches[token]
-	if !ok {
-		return
+	if cached, exists := p.launches[token]; exists {
+		tgt = cached
 	}
 	changed := false
 	if tgt.TmuxSessionID == "" && tmuxSessionID != "" {
@@ -232,7 +448,13 @@ func (p *permHookStore) updateTmuxLaunch(token, tmuxSessionID, tmuxPane string) 
 	if !changed {
 		return
 	}
+	if p.launches == nil {
+		p.launches = make(map[string]permLaunchTarget)
+	}
 	p.launches[token] = tgt
+	if len(p.launches) > maxPermLaunches {
+		p.pruneLaunchesLocked()
+	}
 	if b := p.bucketLocked(tgt.OwnerID, tgt.HostID, false); b != nil {
 		for id, ent := range b.pending {
 			if ent.req.LaunchToken == token {
@@ -247,6 +469,13 @@ func (p *permHookStore) updateTmuxLaunch(token, tmuxSessionID, tmuxPane string) 
 			}
 		}
 	}
+}
+
+func (p *permHookStore) targetForEntryLocked(token string, fallback permLaunchTarget) permLaunchTarget {
+	if tgt, ok := p.launches[token]; ok {
+		return tgt
+	}
+	return fallback
 }
 
 // matchingTmuxPanes returns the deduplicated tmux panes (or "" when unknown)
@@ -278,17 +507,13 @@ func (p *permHookStore) matchingTmuxPanes(ctx permSessionCtx) []string {
 		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
 			continue
 		}
-		if tgt, ok := p.launches[ent.req.LaunchToken]; ok {
-			record(tgt)
-		}
+		record(p.targetForEntryLocked(ent.req.LaunchToken, ent.target))
 	}
 	for _, rec := range b.resolved {
 		if now.Sub(rec.at) > permOutcomeTTL {
 			continue
 		}
-		if tgt, ok := p.launches[rec.req.LaunchToken]; ok {
-			record(tgt)
-		}
+		record(p.targetForEntryLocked(rec.req.LaunchToken, rec.target))
 	}
 	return panes
 }
@@ -309,9 +534,30 @@ func (p *permHookStore) lookupLaunch(token string) (permLaunchTarget, bool) {
 		return permLaunchTarget{}, false
 	}
 	p.mu.Lock()
-	tgt, ok := p.launches[token]
+	if tgt, ok := p.launches[token]; ok {
+		p.mu.Unlock()
+		return tgt, true
+	}
 	p.mu.Unlock()
-	return tgt, ok
+
+	tgt, ok := p.verifyLaunchToken(token)
+	if !ok {
+		return permLaunchTarget{}, false
+	}
+	p.mu.Lock()
+	if cached, exists := p.launches[token]; exists {
+		p.mu.Unlock()
+		return cached, true
+	}
+	if p.launches == nil {
+		p.launches = make(map[string]permLaunchTarget)
+	}
+	p.launches[token] = tgt
+	if len(p.launches) > maxPermLaunches {
+		p.pruneLaunchesLocked()
+	}
+	p.mu.Unlock()
+	return tgt, true
 }
 
 func (p *permHookStore) bucketLocked(ownerID, hostID int64, create bool) *permHostBucket {
@@ -621,10 +867,7 @@ func (p *permHookStore) matchForConversation(ctx permSessionCtx, agent string) (
 		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
 			continue
 		}
-		tgt, ok := p.launches[ent.req.LaunchToken]
-		if !ok {
-			continue
-		}
+		tgt := p.targetForEntryLocked(ent.req.LaunchToken, ent.target)
 		if matchesLaunchTarget(ctx, tgt) {
 			matches = append(matches, ent.req)
 		}
@@ -652,10 +895,7 @@ func (p *permHookStore) matchForConversation(ctx permSessionCtx, agent string) (
 		if now.Sub(rec.at) > permOutcomeTTL {
 			continue
 		}
-		tgt, ok := p.launches[rec.req.LaunchToken]
-		if !ok {
-			continue
-		}
+		tgt := p.targetForEntryLocked(rec.req.LaunchToken, rec.target)
 		if !matchesLaunchTarget(ctx, tgt) {
 			continue
 		}

@@ -360,14 +360,13 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		tmuxSock := tmuxSocketOf(sess)
 		if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
-			if tok, terr := newPermLaunchToken(); terr == nil {
+			if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
+				OwnerID:     sess.OwnerID,
+				HostID:      sess.HostID,
+				TmuxSession: name,
+				TmuxSocket:  tmuxSock,
+			}); terr == nil {
 				how.permHookLaunch = tok
-				s.permHooks.registerLaunch(tok, permLaunchTarget{
-					OwnerID:     sess.OwnerID,
-					HostID:      sess.HostID,
-					TmuxSession: name,
-					TmuxSocket:  tmuxSock,
-				})
 			}
 		}
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -500,14 +499,13 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		startName = agentName(kind, kind)
 	}
 	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
-		if tok, terr := newPermLaunchToken(); terr == nil {
+		if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
+			OwnerID:   sess.OwnerID,
+			HostID:    sess.HostID,
+			SessionID: sess.ID,
+			Pane:      pane,
+		}); terr == nil {
 			how.permHookLaunch = tok
-			s.permHooks.registerLaunch(tok, permLaunchTarget{
-				OwnerID:   sess.OwnerID,
-				HostID:    sess.HostID,
-				SessionID: sess.ID,
-				Pane:      pane,
-			})
 		}
 	}
 	failed, busy, why := s.startAgent(ctx, sess, socket, pane, startName, kind, how)

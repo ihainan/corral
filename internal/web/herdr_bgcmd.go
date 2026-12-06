@@ -2032,7 +2032,7 @@ func cmdMatchText(s string) (string, bool) {
 // ("'<command>' < /dev/null && pwd -P >| …" as Claude Code words it; of
 // a long one, its start), on one line; "" when it cannot be told.
 func cmdTitle(s string) string {
-	return truncate(cleanBgCmdText(s), 80)
+	return truncate(cleanBgCmdText(redactPermLaunchTokens(s)), 80)
 }
 
 // cmdSession: what pane's agent's commands left running are found by — a

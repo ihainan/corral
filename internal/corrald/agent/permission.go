@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
@@ -48,18 +49,37 @@ type PermissionRegistryOptions struct {
 	NowFn        func() time.Time
 }
 
+type permTranscriptCache struct {
+	mu           sync.Mutex
+	scanned      bool
+	fallbackPath string // "" when scanned=true caches a negative scan result
+}
+
+func (c *permTranscriptCache) hasFallbackOrUnscanned() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.scanned || c.fallbackPath != ""
+}
+
 type pendingPermEntry struct {
 	info      proto.PermissionRequestInfo
 	conn      *daemon.Conn
 	expiresAt time.Time
 	resCh     chan proto.PermissionRegisterResult
 	tracker   convo.ClaudePermissionTracker
+	txCache   *permTranscriptCache
 }
 
 type resolvedPermRecord struct {
-	reason   string
-	behavior string
-	at       time.Time
+	reason         string
+	behavior       string
+	at             time.Time
+	transcriptPath string
+	sessionID      string
+	matchedID      string
 }
 
 type permAdmittedKey struct{}
@@ -82,12 +102,13 @@ type PermissionRegistry struct {
 	pollInterval time.Duration
 	nowFn        func() time.Time
 
-	mu       sync.Mutex
-	closed   bool
-	admitted int
-	pending  map[string]*pendingPermEntry
-	resolved map[string]resolvedPermRecord
-	resOrder []string
+	mu            sync.Mutex
+	closed        bool
+	admitted      int
+	pending       map[string]*pendingPermEntry
+	resolved      map[string]resolvedPermRecord
+	resOrder      []string
+	fallbackScans atomic.Int64
 }
 
 // NewPermissionRegistry creates a PermissionRegistry with safe defaults.
@@ -260,7 +281,8 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		ToolInput: clean.ToolInput,
 		ToolUseID: clean.ToolUseID,
 	}
-	tail, tailOK := r.readTranscriptTail(clean.TranscriptPath, clean.SessionID)
+	txCache := &permTranscriptCache{}
+	tail, tailOK := r.readTranscriptTailCached(clean.TranscriptPath, clean.SessionID, txCache)
 
 	now := r.nowFn()
 	expiresAt := now.Add(r.holdTimeout)
@@ -294,6 +316,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		expiresAt: expiresAt,
 		resCh:     make(chan proto.PermissionRegisterResult, 1),
 		tracker:   tracker,
+		txCache:   txCache,
 	}
 
 	r.mu.Lock()
@@ -309,7 +332,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		r.mu.Unlock()
 		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
 	}
-	if entry.tracker.MatchedID != "" {
+	if entry.tracker.MatchedID != "" && entry.tracker.ToolUseID == "" {
 		if latestClaimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID); latestClaimed[entry.tracker.MatchedID] {
 			// Another concurrent hook claimed this tool_use_id while we parsed;
 			// re-init with the updated exclusion set so they do not share an ID.
@@ -341,7 +364,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 
 	var pollC <-chan time.Time
 	var ticker *time.Ticker
-	if info.TranscriptPath != "" || info.SessionID != "" {
+	if info.TranscriptPath != "" || (info.SessionID != "" && txCache.hasFallbackOrUnscanned()) {
 		ticker = time.NewTicker(r.pollInterval)
 		defer ticker.Stop()
 		pollC = ticker.C
@@ -360,7 +383,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		case <-timer.C:
 			return r.releaseAndRecv(id, entry, proto.PermissionReasonTimeout), nil
 		case <-pollC:
-			if tail, ok := r.readTranscriptTail(info.TranscriptPath, info.SessionID); ok {
+			if tail, ok := r.readTranscriptTailCached(info.TranscriptPath, info.SessionID, entry.txCache); ok {
 				if r.checkTrackerResolved(id, entry, tail) {
 					return r.releaseAndRecv(id, entry, proto.PermissionReasonTerminal), nil
 				}
@@ -385,19 +408,28 @@ func connIsDead(c *daemon.Conn) bool {
 
 func (r *PermissionRegistry) claimedToolUseIDsLocked(excludeReqID, transcriptPath, sessionID string) map[string]bool {
 	var claimed map[string]bool
-	for reqID, ent := range r.pending {
-		if reqID == excludeReqID || ent.tracker.MatchedID == "" {
-			continue
+	add := func(tp, sid, matchedID string) {
+		if matchedID == "" {
+			return
 		}
-		sameSession := (transcriptPath != "" && ent.info.TranscriptPath == transcriptPath) ||
-			(sessionID != "" && ent.info.SessionID == sessionID)
+		sameSession := (transcriptPath != "" && tp == transcriptPath) ||
+			(sessionID != "" && sid == sessionID)
 		if !sameSession {
-			continue
+			return
 		}
 		if claimed == nil {
 			claimed = make(map[string]bool)
 		}
-		claimed[ent.tracker.MatchedID] = true
+		claimed[matchedID] = true
+	}
+	for reqID, ent := range r.pending {
+		if reqID == excludeReqID {
+			continue
+		}
+		add(ent.info.TranscriptPath, ent.info.SessionID, ent.tracker.MatchedID)
+	}
+	for _, rec := range r.resolved {
+		add(rec.transcriptPath, rec.sessionID, rec.matchedID)
 	}
 	return claimed
 }
@@ -562,9 +594,10 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 
 	transcriptPath := entry.info.TranscriptPath
 	sessionID := entry.info.SessionID
+	txCache := entry.txCache
 	if transcriptPath != "" || sessionID != "" {
 		r.mu.Unlock()
-		tail, tailOK := r.readTranscriptTail(transcriptPath, sessionID)
+		tail, tailOK := r.readTranscriptTailCached(transcriptPath, sessionID, txCache)
 		r.mu.Lock()
 
 		cur, stillPending := r.pending[id]
@@ -660,7 +693,7 @@ func (r *PermissionRegistry) Close() {
 
 func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, res proto.PermissionRegisterResult, reason, behavior string) proto.PermissionRequestInfo {
 	delete(r.pending, id)
-	r.recordResolvedLocked(id, reason, behavior)
+	r.recordResolvedLocked(id, entry.info.TranscriptPath, entry.info.SessionID, entry.tracker.MatchedID, reason, behavior)
 	entry.resCh <- res
 	return entry.info
 }
@@ -699,7 +732,7 @@ func (r *PermissionRegistry) release(id, reason string) bool {
 	return true
 }
 
-func (r *PermissionRegistry) recordResolvedLocked(id, reason, behavior string) {
+func (r *PermissionRegistry) recordResolvedLocked(id, transcriptPath, sessionID, matchedID, reason, behavior string) {
 	if _, exists := r.resolved[id]; !exists {
 		r.resOrder = append(r.resOrder, id)
 		if len(r.resOrder) > maxResolvedHistory {
@@ -709,9 +742,12 @@ func (r *PermissionRegistry) recordResolvedLocked(id, reason, behavior string) {
 		}
 	}
 	r.resolved[id] = resolvedPermRecord{
-		reason:   reason,
-		behavior: behavior,
-		at:       r.nowFn(),
+		reason:         reason,
+		behavior:       behavior,
+		at:             r.nowFn(),
+		transcriptPath: transcriptPath,
+		sessionID:      sessionID,
+		matchedID:      matchedID,
 	}
 }
 
@@ -748,7 +784,42 @@ func (r *PermissionRegistry) readValidatedClaudeTail(path string) ([]byte, bool)
 	return tail, true
 }
 
+func (r *PermissionRegistry) scanFallbackTranscript(sid string) (string, []byte, bool) {
+	r.fallbackScans.Add(1)
+	wantBase := sid + ".jsonl"
+	for _, cand := range r.val.KnownLogs() {
+		if filepath.Base(cand) != wantBase {
+			continue
+		}
+		if tail, ok := r.readValidatedClaudeTail(cand); ok {
+			return cand, tail, true
+		}
+	}
+	if r.rd != nil {
+		for _, root := range r.val.ClaudeProjectRoots() {
+			entries, err := r.rd.readDirNames(proto.ReadAgentLogsClaude, root)
+			if err != nil {
+				continue
+			}
+			for _, name := range entries {
+				if name == "" || strings.HasPrefix(name, ".") {
+					continue
+				}
+				cand := filepath.Join(root, name, wantBase)
+				if tail, ok := r.readValidatedClaudeTail(cand); ok {
+					return cand, tail, true
+				}
+			}
+		}
+	}
+	return "", nil, false
+}
+
 func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string) ([]byte, bool) {
+	return r.readTranscriptTailCached(transcriptPath, sessionID, nil)
+}
+
+func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID string, cache *permTranscriptCache) ([]byte, bool) {
 	p := strings.TrimSpace(transcriptPath)
 	sid := strings.TrimSpace(sessionID)
 	if p == "" && sid == "" {
@@ -759,6 +830,7 @@ func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string
 		cleanPath = filepath.Clean(p)
 	}
 	if r.val != nil {
+		// Always prefer the exact transcript_path whenever it is readable (cheap path).
 		if cleanPath != "" {
 			if tail, ok := r.readValidatedClaudeTail(cleanPath); ok {
 				return tail, true
@@ -776,32 +848,26 @@ func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string
 			}
 		}
 		if isSafeSessionLogID(sid) {
-			wantBase := sid + ".jsonl"
-			for _, cand := range r.val.KnownLogs() {
-				if filepath.Base(cand) != wantBase {
-					continue
-				}
-				if tail, ok := r.readValidatedClaudeTail(cand); ok {
-					return tail, true
-				}
+			if cache == nil {
+				_, tail, ok := r.scanFallbackTranscript(sid)
+				return tail, ok
 			}
-			if r.rd != nil {
-				for _, root := range r.val.ClaudeProjectRoots() {
-					entries, err := r.rd.readDirNames(proto.ReadAgentLogsClaude, root)
-					if err != nil {
-						continue
-					}
-					for _, name := range entries {
-						if name == "" || strings.HasPrefix(name, ".") {
-							continue
-						}
-						cand := filepath.Join(root, name, wantBase)
-						if tail, ok := r.readValidatedClaudeTail(cand); ok {
-							return tail, true
-						}
-					}
+			cache.mu.Lock()
+			if cache.scanned {
+				cachedPath := cache.fallbackPath
+				cache.mu.Unlock()
+				if cachedPath == "" {
+					return nil, false
 				}
+				return r.readValidatedClaudeTail(cachedPath)
 			}
+			foundPath, tail, ok := r.scanFallbackTranscript(sid)
+			cache.scanned = true
+			if ok {
+				cache.fallbackPath = foundPath
+			}
+			cache.mu.Unlock()
+			return tail, ok
 		}
 		return nil, false
 	}
