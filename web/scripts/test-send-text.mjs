@@ -231,8 +231,9 @@ for (const key of [
   assert.equal(/cxWords\s*=\s*cxq && !cxStuck \? text\.trim\(\)/.test(replySrc), false, 'ReplyDialog/InlineReply must not compute cxWords from raw text.trim()')
   const cxCleanMatches = [...replySrc.matchAll(/const cleanText = normalizeInlineText\(text\)\.trim\(\)\n\s*const cxWords = cxq && !cxStuck \? cleanText : ''/g)]
   assert.equal(cxCleanMatches.length, 2, 'Both ReplyDialog and InlineReply must compute cxWords via normalizeInlineText')
-  const textErrMatches = [...replySrc.matchAll(/e instanceof ApiError && \(e\.code === 'text_invalid' \|\| e\.code === 'text_too_long'\)/g)]
-  assert.equal(textErrMatches.length, 3, 'ReplyDialog codexOwn, InlineReply amend, and InlineReply codexOwn must handle text_invalid / text_too_long without locking input')
+  // (A 4xx is a refusal: nothing was sent, so input unlocks; a 5xx may have been sent and keeps it locked.)
+  const textErrMatches = [...replySrc.matchAll(/e instanceof ApiError && e\.status >= 400 && e\.status < 500\)/g)]
+  assert.equal(textErrMatches.length, 3, 'ReplyDialog codexOwn, InlineReply amend, and InlineReply codexOwn must unlock input on 4xx refusals (text_invalid, text_too_long, menu_unreadable) only')
 }
 
 console.log(`sendText: ${cases.length} shared cases + unit/refusal/i18n/boundary/codex-reply tests passed`)

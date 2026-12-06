@@ -1721,3 +1721,59 @@ func TestPaneSenderRawLookGate(t *testing.T) {
 		t.Fatalf("rawLookDigest should normalize CR and trailing newlines only")
 	}
 }
+
+func TestSendReplyMenuEnterClaudePreviewTruncated(t *testing.T) {
+	origPause := convo.MenuEnterRepaintPause
+	convo.MenuEnterRepaintPause = 0
+	defer func() { convo.MenuEnterRepaintPause = origPause }()
+
+	rawOpt2, err := os.ReadFile(filepath.Join("..", "..", "convo", "testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOpt1, err := os.ReadFile(filepath.Join("..", "..", "convo", "testdata", "menu-parity", "claude-preview-truncated-opt1.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrOpt2 := string(rawOpt2)
+	scrOpt1 := string(rawOpt1)
+
+	// corrald askDialogBounds must recognize truncated preview dialog (including dash-only scissors divider).
+	dashCut := strings.Replace(scrOpt2, "├─── ✂ ─── 1 lines hidden ─────────────────┤", "─── ✂ ─── 1 lines hidden ─────────────────", 1)
+	for _, s := range []string{scrOpt2, dashCut} {
+		lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+		if top, end, ok := askDialogBounds(lines); !ok || top != 0 || end < 6 {
+			t.Fatalf("corrald askDialogBounds = (%d, %d, %v), want ok=true top=0 end>=6", top, end, ok)
+		}
+	}
+
+	// End-to-end corrald sendReplyMenuEnter verification via convo.PressMenuEnterFor:
+	// cursor on 2. SQLite matches wantTarget "2. SQLite" and sends Enter;
+	// cursor on 1. PostgreSQL refuses with ErrMenuChanged without sending Enter.
+	wantTarget, err := convo.ResolveMenuEnterTarget("claude", scrOpt2, []string{"enter"}, "SQLite")
+	if err != nil || wantTarget != "2. SQLite" {
+		t.Fatalf("ResolveMenuEnterTarget = (%q, %v), want (2. SQLite, nil)", wantTarget, err)
+	}
+	sent := false
+	if err := convo.PressMenuEnterFor(
+		context.Background(),
+		"",
+		wantTarget,
+		true,
+		func(context.Context) (string, error) { return scrOpt2, nil },
+		func(context.Context) error { sent = true; return nil },
+	); err != nil || !sent {
+		t.Fatalf("corrald PressMenuEnterFor opt2 = (err=%v, sent=%v), want (nil, true)", err, sent)
+	}
+	sent = false
+	if err := convo.PressMenuEnterFor(
+		context.Background(),
+		"",
+		wantTarget,
+		true,
+		func(context.Context) (string, error) { return scrOpt1, nil },
+		func(context.Context) error { sent = true; return nil },
+	); !errors.Is(err, convo.ErrMenuChanged) || sent {
+		t.Fatalf("corrald PressMenuEnterFor opt1 mismatch = (err=%v, sent=%v), want (ErrMenuChanged, false)", err, sent)
+	}
+}

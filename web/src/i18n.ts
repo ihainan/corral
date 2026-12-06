@@ -143,6 +143,8 @@ const zh = {
   // with words of their own for one say those first.)
   'error.agent_waiting': '它在等你处理，或在终端里开着一个面板（比如 /usage）。请先在终端里处理或按 Esc 关闭，再发消息。',
   'error.agent_busy': '它还在忙，命令要等它空闲了才能发。',
+  'error.agent_changed': '这个窗格已经不再运行这个智能体，没有发送。',
+  'error.host_error': '主机没有回应，请稍后重试。',
   'error.not_waiting': '它已经不在等回答了，没有按键。',
   'error.screen_changed': '屏幕刚变了，看一眼新的内容再操作。',
   'error.menu_changed': '菜单已变化，请重新选择',
@@ -4914,6 +4916,8 @@ const en: Record<Key, string> = {
   'error.host_changed': 'This host was just changed elsewhere. Open it again to make your changes.',
   'error.agent_waiting': 'The agent needs your input or has a panel open in the terminal (such as /usage). Finish or press Esc there before sending.',
   'error.agent_busy': 'It is still working: a command waits until it is idle.',
+  'error.agent_changed': 'That pane no longer runs this agent, so nothing was sent.',
+  'error.host_error': 'The host did not respond. Try again in a moment.',
   'error.not_waiting': 'The agent is no longer waiting for an answer, so nothing was sent.',
   'error.screen_changed': 'The screen just changed: look at it again first.',
   'error.menu_changed': 'The menu changed. Please choose again.',

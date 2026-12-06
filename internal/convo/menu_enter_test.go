@@ -327,3 +327,376 @@ func TestResolveMenuEnterTargetFailClosed(t *testing.T) {
 		t.Fatalf("empty wantTarget must fail closed with ErrMenuUnreadable without sending Enter: err=%v sent=%v", err, sent)
 	}
 }
+
+func TestParseChoiceMenuClaudeBesidePreviewAndTruncation(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	// Exact real Claude Code 2.1.312 screen (option 2 selected, 1 line hidden)
+	// plus the three required variants: opt 1 selected + truncated, N>1 lines
+	// hidden, and untruncated preview.
+	fixtures := []struct {
+		name       string
+		file       string
+		wantSel    int
+		wantTarget string
+	}{
+		{"truncated-opt2", "claude-preview-truncated-opt2.txt", 1, "2. SQLite"},
+		{"truncated-opt1", "claude-preview-truncated-opt1.txt", 0, "1. PostgreSQL"},
+		{"truncated-multi-lines", "claude-preview-truncated-multi-lines.txt", 1, "2. SQLite"},
+		{"untruncated", "claude-preview-untruncated.txt", 1, "2. SQLite"},
+	}
+	wantLabels := []string{"PostgreSQL", "SQLite", "Redis"}
+
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			screen := string(raw)
+			for _, ag := range []string{"claude", ""} {
+				m, ok := ParseChoiceMenuFor(ag, screen)
+				if !ok {
+					t.Fatalf("ParseChoiceMenuFor(%q, %s) failed", ag, tc.file)
+				}
+				if m.Selected != tc.wantSel {
+					t.Fatalf("agent=%q selected = %d, want %d", ag, m.Selected, tc.wantSel)
+				}
+				if len(m.Options) != len(wantLabels) {
+					t.Fatalf("agent=%q options len = %d (%+v), want %d", ag, len(m.Options), m.Options, len(wantLabels))
+				}
+				for i, want := range wantLabels {
+					if m.Options[i].Label != want {
+						t.Fatalf("agent=%q option[%d].Label = %q, want %q", ag, i, m.Options[i].Label, want)
+					}
+				}
+				if m.Options[m.Selected].Target != tc.wantTarget {
+					t.Fatalf("agent=%q selected Target = %q, want %q", ag, m.Options[m.Selected].Target, tc.wantTarget)
+				}
+			}
+			got, err := ResolveMenuEnterTarget("claude", screen, []string{"enter"}, wantLabels[tc.wantSel])
+			if err != nil || got != tc.wantTarget {
+				t.Fatalf("ResolveMenuEnterTarget(%s) = (%q, %v), want (%q, nil)", tc.file, got, err, tc.wantTarget)
+			}
+			sent := false
+			if err := PressMenuEnterFor(
+				context.Background(),
+				"claude",
+				tc.wantTarget,
+				true,
+				func(context.Context) (string, error) { return screen, nil },
+				func(context.Context) error { sent = true; return nil },
+			); err != nil || !sent {
+				t.Fatalf("PressMenuEnterFor(%s) = (err=%v, sent=%v), want (nil, true)", tc.file, err, sent)
+			}
+		})
+	}
+
+	// Partial overlap: preview box beside only options 1-2 while options 3-4 have no preview box.
+	t.Run("partial-overlap-shorter-box", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"←  ☐ Database  ☐ Features  ✔ Submit  →",
+			"",
+			"Which database should the service use?",
+			"",
+			"❯ 1. PostgreSQL                   ┌──────────────────────────────────────────┐",
+			"  2. SQLite                       ├─── ✂ ─── 3 lines hidden ─────────────────┤",
+			"  3. Redis                        └──────────────────────────────────────────┘",
+			"  4. MySQL",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 0 || len(m.Options) != 4 {
+			t.Fatalf("shorter-box = (ok=%v, m=%+v), want 4 options selected=0", ok, m)
+		}
+		for i, want := range []string{"PostgreSQL", "SQLite", "Redis", "MySQL"} {
+			if m.Options[i].Label != want {
+				t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+			}
+		}
+	})
+
+	// Partial overlap: preview box starts at option 2 and extends below option 3 (truncation line below last option).
+	t.Run("partial-overlap-taller-box-truncation-below", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"←  ☐ Database  ☐ Features  ✔ Submit  →",
+			"",
+			"Which database should the service use?",
+			"",
+			"  1. PostgreSQL",
+			"❯ 2. SQLite                       ┌──────────────────────────────────────────┐",
+			"  3. Redis                        │ db.Open(\"sqlite\", \"app.db\")              │",
+			"                                  │ // embedded                              │",
+			"                                  ├─── ✂ ─── 4 lines hidden ─────────────────┤",
+			"                                  └──────────────────────────────────────────┘",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 1 || len(m.Options) != 3 {
+			t.Fatalf("taller-box = (ok=%v, m=%+v), want 3 options selected=1", ok, m)
+		}
+		for i, want := range wantLabels {
+			if m.Options[i].Label != want {
+				t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+			}
+		}
+	})
+
+	// Wrapped CJK option label beside preview box with scroll note and wrapped Notes hint.
+	t.Run("wrapped-label-and-notes-beside-preview", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"生产镜像落后 main 共 23 个提交。这次上线要带哪些？",
+			"",
+			"❯ 1. 只上我这 3 个修复（推荐）    ┌───────────────────────────────────┐",
+			"  2. 从 main 构建，全部一起上     │ a                                 │",
+			"  3. 先只上 3 个修复，deck        ├─── ✂ ─── 2 lines hidden ──────────┤",
+			"    compose 另约时间              └───────────────────────────────────┘",
+			"",
+			"                                  Notes: press n to add",
+			"                                  notes",
+			"",
+			"───────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			" ↑ 3 more lines",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 0 || len(m.Options) != 3 {
+			t.Fatalf("wrapped-label = (ok=%v, m=%+v), want 3 options selected=0", ok, m)
+		}
+		if m.Options[2].Label != "先只上 3 个修复，deck compose 另约时间" {
+			t.Fatalf("option[2].Label = %q, want wrapped full label", m.Options[2].Label)
+		}
+	})
+
+	// Fail-closed: cursor on "❯ Chat about this" must NOT pretend an option is selected.
+	t.Run("cursor-on-chat-about-this-fails-closed", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		onChat := strings.Replace(string(raw), "❯ 2. SQLite", "  2. SQLite", 1)
+		onChat = strings.Replace(onChat, "  Chat about this", "❯ Chat about this", 1)
+		if m, ok := ParseChoiceMenuFor("claude", onChat); ok {
+			t.Fatalf("cursor on Chat about this must not parse as option menu, got %+v", m)
+		}
+	})
+}
+
+func TestParseChoiceMenuClaudeMultiSelectSubmit(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	wantLabels := []string{
+		"[✔] Search",
+		"[ ] Export",
+		"[✔] Webhooks",
+		"[ ] Type something",
+		"Submit",
+		"Chat about this",
+	}
+	wantTargets := []string{
+		"1. [✔] Search",
+		"2. [ ] Export",
+		"3. [✔] Webhooks",
+		"4. [ ] Type something",
+		"Submit",
+		"5. Chat about this",
+	}
+
+	readFix := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("testdata", "menu-parity", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	opt1Scr := readFix("claude-multiselect-opt1.txt")
+	submitScr := readFix("claude-multiselect-submit.txt")
+	opt4Scr := readFix("claude-multiselect-opt4.txt")
+
+	cases := []struct {
+		name    string
+		screen  string
+		wantSel int
+	}{
+		{"opt1", opt1Scr, 0},
+		{"submit", submitScr, 4},
+		{"opt4", opt4Scr, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ag := range []string{"claude", ""} {
+				m, ok := ParseChoiceMenuFor(ag, tc.screen)
+				if !ok {
+					t.Fatalf("ParseChoiceMenuFor(%q) failed", ag)
+				}
+				if m.Selected != tc.wantSel {
+					t.Fatalf("agent=%q selected = %d, want %d", ag, m.Selected, tc.wantSel)
+				}
+				if len(m.Options) != len(wantLabels) {
+					t.Fatalf("agent=%q options len = %d (%+v), want %d", ag, len(m.Options), m.Options, len(wantLabels))
+				}
+				for i := range wantLabels {
+					if m.Options[i].Label != wantLabels[i] || m.Options[i].Target != wantTargets[i] {
+						t.Fatalf("agent=%q option[%d] = (%q, %q), want (%q, %q)", ag, i, m.Options[i].Label, m.Options[i].Target, wantLabels[i], wantTargets[i])
+					}
+				}
+			}
+		})
+	}
+
+	// Pressing down 4 times from option 1 targets Submit.
+	down4 := []string{"down", "down", "down", "down", "enter"}
+	got, err := ResolveMenuEnterTarget("claude", opt1Scr, down4, "Submit")
+	if err != nil || got != "Submit" {
+		t.Fatalf("ResolveMenuEnterTarget(opt1, 4x down + enter) = (%q, %v), want (Submit, nil)", got, err)
+	}
+	gotTarget, hasMenu, valid := MenuTargetForKeys(opt1Scr, down4)
+	if !hasMenu || !valid || gotTarget != "Submit" {
+		t.Fatalf("MenuTargetForKeys(opt1, 4x down + enter) = (%q, %v, %v), want (Submit, true, true)", gotTarget, hasMenu, valid)
+	}
+
+	// Pressing down 1 time from option 4 targets Submit.
+	if got, err := ResolveMenuEnterTarget("claude", opt4Scr, []string{"down", "enter"}, "Submit"); err != nil || got != "Submit" {
+		t.Fatalf("ResolveMenuEnterTarget(opt4, down + enter) = (%q, %v), want (Submit, nil)", got, err)
+	}
+
+	// Pressing enter directly when cursor is on Submit succeeds and passes PressMenuEnterFor.
+	if got, err := ResolveMenuEnterTarget("claude", submitScr, []string{"enter"}, ""); err != nil || got != "Submit" {
+		t.Fatalf("ResolveMenuEnterTarget(submit, enter) = (%q, %v), want (Submit, nil)", got, err)
+	}
+	sent := false
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		"Submit",
+		true,
+		func(context.Context) (string, error) { return submitScr, nil },
+		func(context.Context) error { sent = true; return nil },
+	); err != nil || !sent {
+		t.Fatalf("PressMenuEnterFor(submit) = (err=%v, sent=%v), want (nil, true)", err, sent)
+	}
+	// Safety: if live cursor drifted back to option 1, PressMenuEnterFor refuses with ErrMenuChanged.
+	sent = false
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		"Submit",
+		true,
+		func(context.Context) (string, error) { return opt1Scr, nil },
+		func(context.Context) error { sent = true; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent {
+		t.Fatalf("PressMenuEnterFor(submit vs opt1) = (err=%v, sent=%v), want (ErrMenuChanged, false)", err, sent)
+	}
+
+	// Unnumbered "  Chat about this" footer below Submit (both "❯    Submit" and "❯ Submit").
+	t.Run("unnumbered-chat-footer", func(t *testing.T) {
+		unnumbered := strings.Replace(submitScr, "  5. Chat about this", "  Chat about this", 1)
+		for _, scr := range []string{unnumbered, strings.Replace(unnumbered, "❯    Submit", "❯ Submit", 1)} {
+			m, ok := ParseChoiceMenuFor("claude", scr)
+			if !ok || m.Selected != 4 || len(m.Options) != 5 || m.Options[4].Target != "Submit" {
+				t.Fatalf("unnumbered chat footer = (ok=%v, m=%+v), want 5 options selected=4 (Submit)", ok, m)
+			}
+		}
+	})
+
+	// Multi-select WITH side-by-side preview box (both shorter box above Submit and box extending alongside Submit).
+	t.Run("beside-preview-with-submit", func(t *testing.T) {
+		besideShorter := strings.Join([]string{
+			"←  ☒ Database  ☒ Features  ✔ Submit  →",
+			"",
+			"Which features should be on at launch?",
+			"",
+			"❯ 1. [✔] Search                   ┌──────────────────────────────────────────┐",
+			"  2. [ ] Export                   │ // full-text search                      │",
+			"  3. [✔] Webhooks                 ├─── ✂ ─── 2 lines hidden ─────────────────┤",
+			"  4. [ ] Type something           └──────────────────────────────────────────┘",
+			"     Submit",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", besideShorter)
+		if !ok || m.Selected != 0 || len(m.Options) != 5 {
+			t.Fatalf("besideShorter = (ok=%v, m=%+v), want 5 options selected=0", ok, m)
+		}
+		if m.Options[3].Label != "[ ] Type something" || m.Options[4].Target != "Submit" {
+			t.Fatalf("besideShorter opt3/opt4 = (%+v, %+v), Submit must not merge into opt4", m.Options[3], m.Options[4])
+		}
+		if got, err := ResolveMenuEnterTarget("claude", besideShorter, down4, "Submit"); err != nil || got != "Submit" {
+			t.Fatalf("besideShorter 4x down + enter = (%q, %v), want (Submit, nil)", got, err)
+		}
+
+		besideOnSubmit := strings.Join([]string{
+			"←  ☒ Database  ☒ Features  ✔ Submit  →",
+			"",
+			"Which features should be on at launch?",
+			"",
+			"  1. [✔] Search                   ┌──────────────────────────────────────────┐",
+			"  2. [ ] Export                   │ // full-text search                      │",
+			"  3. [✔] Webhooks                 ├─── ✂ ─── 2 lines hidden ─────────────────┤",
+			"  4. [ ] Type something           │ // custom input                          │",
+			"❯    Submit                       └──────────────────────────────────────────┘",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m2, ok := ParseChoiceMenuFor("claude", besideOnSubmit)
+		if !ok || m2.Selected != 4 || len(m2.Options) != 5 || m2.Options[4].Target != "Submit" {
+			t.Fatalf("besideOnSubmit = (ok=%v, m=%+v), want 5 options selected=4 (Submit)", ok, m2)
+		}
+		if m2.Options[3].Label != "[ ] Type something" {
+			t.Fatalf("besideOnSubmit opt3.Label = %q, want [ ] Type something", m2.Options[3].Label)
+		}
+	})
+
+	// 4-space continuation line must NOT merge when there is no side-by-side preview box.
+	t.Run("no-four-space-continuation-without-beside-preview", func(t *testing.T) {
+		noPreview := strings.Join([]string{
+			"←  ☒ Database  ☒ Features  ✔ Submit  →",
+			"",
+			"Which features should be on at launch?",
+			"",
+			"❯ 1. PostgreSQL",
+			"  2. SQLite",
+			"  3. Type something.",
+			"    not-a-continuation",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  4. Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · Esc to cancel",
+		}, "\n")
+		if m, ok := ParseChoiceMenuFor("claude", noPreview); ok {
+			for _, o := range m.Options {
+				if strings.Contains(o.Label, "not-a-continuation") {
+					t.Fatalf("4-space line merged into label without beside preview: %+v", m.Options)
+				}
+			}
+		}
+	})
+}

@@ -51,7 +51,10 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
       await target.reply({ digest: s.digest, keys, once: true })
     } catch (e) {
       if (isCorraldUnknownResult(e)) throw e
-      if (refused(e)) throw pressed ? new Unsure() : new NotAsShown()
+      if (refused(e)) {
+        if (!pressed && e instanceof ApiError && e.code !== 'screen_changed') throw e
+        throw pressed ? new Unsure() : new NotAsShown()
+      }
       throw new Unsure()
     }
     pressed = true
@@ -81,7 +84,10 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   } catch (e) {
     if (isCorraldUnknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
-    if (refused(e)) throw pressed ? new Unsure() : new NotAsShown()
+    if (refused(e)) {
+      if (!pressed && e instanceof ApiError && e.code !== 'screen_changed') throw e
+      throw pressed ? new Unsure() : new NotAsShown()
+    }
     throw new MaybeAnswered()
   }
 }

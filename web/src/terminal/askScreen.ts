@@ -83,15 +83,21 @@ function parseTabs(line: string): { label: string; answered: boolean }[] {
 
 // (Words that ran to their column's edge: what is beside them, a preview's
 // box, begins at most 4 spaces after.)
+const previewBoxBesideRe = /\s{2,}(?:[┌╭][─━]+[┐╮]|[└╰][─━]+[┘╯]|[├┣][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫]|[├┣][─━]+.*[┤┫]|[│┃].*[│┃])\s*$/i
+const previewCutLineRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$/i
+
+const besideMatch = (s: string) => /\s{3,}[\u2500-\u257f]/.exec(s) ?? previewBoxBesideRe.exec(s)
+
 const edge = (s: string) => {
   // (The first box on the line is the column's edge: not one of a preview's own lines.)
-  const m = /\s{3,}[\u2500-\u257f]/.exec(s)
-  return !!m && m[0].length - 1 <= 4 && /\S$/.test(s.slice(0, m.index))
+  const m = besideMatch(s)
+  const sp = m ? /^\s+/.exec(m[0])![0].length : 0
+  return !!m && sp <= 4 && /\S$/.test(s.slice(0, m.index))
 }
 
 // (A choice's words, without what is drawn beside it: a preview's box.)
 const besideAt = (s: string) => {
-  const m = /\s{3,}[\u2500-\u257f]/.exec(s)
+  const m = besideMatch(s)
   return m ? s.slice(0, m.index) : s
 }
 
@@ -123,6 +129,9 @@ function options(lines: string[], beside = false): ScreenOption[] {
         last &&
         words &&
         !/^[\u2500-\u257f]/.test(words) &&
+        !previewCutLineRe.test(words) &&
+        !/^(?:❯\s*)?Submit$/.test(words) &&
+        !/^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) &&
         !/^Notes: press n/.test(words) &&
         !scrollNote.test(words) &&
         (optIndent < 0 || indent <= optIndent + 8)
@@ -152,7 +161,7 @@ function described(lines: string[]): ScreenOption[] {
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || scrollNote.test(words) || l.search(/\S/) <= indent) continue
+    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || scrollNote.test(words) || previewCutLineRe.test(words) || l.search(/\S/) <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
   }
   return out
@@ -409,7 +418,7 @@ export function readAskScreen(text: string): AskScreen {
       optBlock = region.slice(first)
     }
 
-    const besideNow = optBlock.some((l) => /\s{3,}[\u2500-\u257f]/.test(l)) || optBlock.some((l) => /Notes: press n/.test(l))
+    const besideNow = optBlock.some((l) => !!besideMatch(l)) || optBlock.some((l) => /Notes: press n/.test(l))
     let opts = besideNow ? options(optBlock, true) : described(optBlock)
     // (Some versions draw "Chat about this" after "Type something." without a divider rule.)
     if (opts.length >= 2 && /^Chat about this$/i.test(opts[opts.length - 1].label) && ownLabel.test(opts[opts.length - 2].label)) {
@@ -417,8 +426,8 @@ export function readAskScreen(text: string): AskScreen {
     }
     const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
     if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) return { kind: 'unknown' }
-    const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(l))
-    const subCursor = !!sub && /❯/.test(sub)
+    const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(besideAt(l)))
+    const subCursor = !!sub && /❯/.test(besideAt(sub))
 
     if (top < 0 && !besideNow) {
       const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))

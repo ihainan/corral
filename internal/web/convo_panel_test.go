@@ -1,7 +1,9 @@
 package web
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -648,5 +650,47 @@ func TestScreenDigestOverlineNotice(t *testing.T) {
 		if panelDigest([]byte(tc.a)) == panelDigest([]byte(tc.b)) {
 			t.Errorf("%s: digests unexpectedly collided", tc.name)
 		}
+	}
+}
+
+func TestSteadyScreenClaudePreviewTruncatedParity(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := string(raw)
+	// Also test a dash-only truncation line without ├/┤ so isAskRule never mistakes it for a divider rule.
+	dashCut := strings.Replace(screen, "├─── ✂ ─── 1 lines hidden ─────────────────┤", "─── ✂ ─── 1 lines hidden ─────────────────", 1)
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"boxed-truncation", screen},
+		{"dash-only-truncation", dashCut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(strings.TrimSuffix(tc.src, "\n"), "\n")
+			top, end, ok := askDialogBounds(lines)
+			if !ok || top != 0 || end < 6 {
+				t.Fatalf("askDialogBounds = (%d, %d, %v), want ok=true top=0 end>=6", top, end, ok)
+			}
+			_, gwDigest, _ := screenOf([]byte(tc.src))
+			for _, awk := range []string{"awk", "mawk", "gawk", "busybox awk", "original-awk"} {
+				if _, err := exec.LookPath(strings.Fields(awk)[0]); err != nil {
+					continue
+				}
+				pipe := strings.ReplaceAll(steadyPipe, "LC_ALL=C awk", "LC_ALL=C "+awk) + " | sha256sum"
+				cmd := exec.Command("sh", "-c", pipe)
+				cmd.Stdin = strings.NewReader(tc.src)
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("%s failed: %v", awk, err)
+				}
+				if host, _, _ := strings.Cut(string(out), " "); host != gwDigest {
+					t.Errorf("%s steadyPipe mismatch: host=%s gw=%s", awk, host, gwDigest)
+				}
+			}
+		})
 	}
 }

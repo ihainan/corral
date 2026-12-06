@@ -89,6 +89,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 ### Fixed
 
 #### Agent workbench and conversations
+- Fixed Claude Code `AskUserQuestion` approval cards failing with `409 menu_unreadable` when side-by-side option previews are truncated in short terminals (`├─── ✂ ─── N lines hidden ───┤`), when previews span only a subset of options, or when submitting multi-select questions via the unnumbered `Submit` row (with or without side-by-side previews); also fixed approval cards displaying the specific error message for `menu_unreadable` and other refusal codes instead of reporting a screen change.
 - Fixed long questions scrolled inside narrow panes failing to match their conversation logs, and improved screen-to-log matching for permission and question cards across Claude Code, Codex, OpenCode, Antigravity, and Devin.
 - Fixed subagent lineage attribution, ended-child folding, parent task badge counts, and stale `herdr` status indicators when a `herdr` connection is lost.
 - Fixed conversation rewind boundary checks, composer message-length enforcement, and race conditions during concurrent session reads or renames.

@@ -8,8 +8,8 @@ import ts from 'typescript'
 // Lightweight TS/TSX loader so we can test askScreen.ts, steadyReply.ts, and
 // askCard.tsx directly under Node without a bundler.
 const stubModules = new Map([
-  ['../i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
-  ['./i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
+  ['../i18n', 'export const t = (k) => k; export const hasKey = (k) => k.startsWith("error."); export const formatList = (xs) => xs.join(", ");'],
+  ['./i18n', 'export const t = (k) => k; export const hasKey = (k) => k.startsWith("error."); export const formatList = (xs) => xs.join(", ");'],
   ['./markdown', 'export const Markdown = () => null;'],
   ['./showTerminal', 'export const ShowTerminal = {};'],
   ['./askText', 'export const choiceText = (s) => ({ text: s }); export const lasting = () => undefined;'],
@@ -55,7 +55,7 @@ registerHooks({
 const { readAskScreen, reviewAsDrawn } = await import('../src/terminal/askScreen.ts')
 const { ApiError } = await import('../src/api.ts')
 const { keepShown, steadily, withAlive } = await import('../src/terminal/steadyReply.ts')
-const { askOn, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
+const { askOn, askRefusalText, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
 
 const failures = []
 const run = async (name, fn) => {
@@ -1320,6 +1320,189 @@ await run('reflow-differentQuestionRejectedAfterScreenChanged', async () => {
     )
     assert.deepEqual(sent, [{ digest: 'd-71', keys: ['down'] }], 'must not retry keys on permission prompt')
   }
+})
+
+// 26. Real Claude Code 2.1.312 truncated side-by-side preview screens:
+// exact screen (opt 2 selected, 1 lines hidden) + opt 1 selected + N>1 lines hidden + untruncated.
+await run('truncatedPreviewBesideScreen', () => {
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const cases = [
+    { file: 'claude-preview-truncated-opt2.txt', selected: 2 },
+    { file: 'claude-preview-truncated-opt1.txt', selected: 1 },
+    { file: 'claude-preview-truncated-multi-lines.txt', selected: 2 },
+    { file: 'claude-preview-untruncated.txt', selected: 2 },
+  ]
+  const dbCall = {
+    id: 'toolu_db_preview',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Database',
+        question: 'Which database should the service use?',
+        multi: false,
+        options: [
+          { label: 'PostgreSQL', preview: 'db.Open("postgres", os.Getenv("DB_URL"))\n// managed' },
+          { label: 'SQLite', preview: 'db.Open("sqlite", "app.db")\n// no server to run' },
+          { label: 'Redis', preview: 'redis.NewClient(...)' },
+        ],
+      },
+      {
+        header: 'Features',
+        question: 'Which features?',
+        multi: true,
+        options: [{ label: 'Auth' }, { label: 'Metrics' }],
+      },
+    ],
+  }
+  for (const tc of cases) {
+    const raw = readFileSync(resolve(parityDir, tc.file), 'utf8')
+    const s = readAskScreen(raw)
+    assert.equal(s.kind, 'question', `${tc.file}: expected question, got ${s.kind}`)
+    assert.equal(s.beside, true, `${tc.file}: expected beside=true`)
+    assert.deepEqual(
+      s.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor })),
+      [
+        { n: 1, label: 'PostgreSQL', cursor: tc.selected === 1 },
+        { n: 2, label: 'SQLite', cursor: tc.selected === 2 },
+        { n: 3, label: 'Redis', cursor: tc.selected === 3 },
+      ],
+      `${tc.file}: options mismatch`,
+    )
+    assert.equal(askOn(dbCall, s), 0, `${tc.file}: askOn must match question 0`)
+  }
+})
+
+// 27. Approval card refusal error mapping: 409 menu_unreadable and other non-screen-changed
+// refusals must show their own specific prompt, NEVER "reply.changed" ("屏幕已经变了").
+await run('askCardErrorMappingMenuUnreadable', async () => {
+  const expectedMap = [
+    ['screen_changed', 'reply.changed'],
+    ['menu_unreadable', 'error.menu_unreadable'],
+    ['menu_changed', 'reply.menuChanged'],
+    ['already_answered', 'reply.answered'],
+    ['not_waiting', 'reply.notWaiting'],
+    ['cannot_verify', 'error.cannot_verify'],
+    ['busy', 'herdr.busy'],
+    ['herdr_busy', 'herdr.busy'],
+    ['pane_moved', 'error.pane_moved'],
+    ['agent_changed', 'error.agent_changed'],
+    ['host_error', 'error.host_error'],
+    ['send_failed', 'error.send_failed'],
+    ['ssh_channels_busy', 'error.ssh_channels_busy'],
+    ['text_invalid', 'error.text_invalid'],
+    ['text_too_long', 'error.text_too_long'],
+  ]
+  for (const [code, wantKey] of expectedMap) {
+    const got = askRefusalText(new ApiError(409, code, 'raw msg'))
+    assert.equal(got, wantKey, `askRefusalText(${code}) = ${got}, want ${wantKey}`)
+    if (code !== 'screen_changed') {
+      assert.notEqual(got, 'reply.changed', `${code} must NOT map to reply.changed`)
+    }
+  }
+
+  // pickWithEnter must propagate 409 menu_unreadable directly (not swallow into Unsure or retry as screen_changed).
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const screenOpt2 = readFileSync(resolve(parityDir, 'claude-preview-truncated-opt2.txt'), 'utf8')
+  const q0 = readAskScreen(screenOpt2)
+  assert.equal(q0.kind, 'question')
+  let calls = 0
+  const target = {
+    key: 'menu-unreadable-propagation',
+    agent: 'claude',
+    screen: async () => ({ text: screenOpt2, digest: 'd2' }),
+    reply: async () => {
+      calls++
+      throw new ApiError(409, 'menu_unreadable', 'could not read the options clearly')
+    },
+  }
+  await assert.rejects(
+    () => pickWithEnter(target, { text: screenOpt2, digest: 'd2' }, q0, 2),
+    (e) => e instanceof ApiError && e.status === 409 && e.code === 'menu_unreadable',
+    'pickWithEnter must propagate 409 menu_unreadable directly',
+  )
+  assert.equal(calls, 1, 'pickWithEnter must not retry 409 menu_unreadable as a screen_changed reflow')
+})
+
+// 28. Multi-select AskUserQuestion with Submit row (with and without side-by-side preview):
+// cursor on option 1, option 4, or Submit must parse cleanly without merging Submit into option 4.
+await run('multiSelectSubmitWithAndWithoutPreview', () => {
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const featuresCall = {
+    id: 'toolu_features_multi',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Database',
+        question: 'Which database should the service use?',
+        multi: false,
+        options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }, { label: 'Redis' }],
+      },
+      {
+        header: 'Features',
+        question: 'Which features should be on at launch?',
+        multi: true,
+        options: [
+          { label: 'Search', description: 'Full-text search' },
+          { label: 'Export', description: 'CSV and JSON export' },
+          { label: 'Webhooks', description: 'Call out on changes' },
+        ],
+      },
+    ],
+  }
+
+  for (const tc of [
+    { file: 'claude-multiselect-opt1.txt', cursorOpt: 1, submitCursor: false },
+    { file: 'claude-multiselect-submit.txt', cursorOpt: null, submitCursor: true },
+    { file: 'claude-multiselect-opt4.txt', cursorOpt: 4, submitCursor: false },
+  ]) {
+    const raw = readFileSync(resolve(parityDir, tc.file), 'utf8')
+    const s = readAskScreen(raw)
+    assert.equal(s.kind, 'question', `${tc.file}: expected question, got ${s.kind}`)
+    assert.equal(s.multi, true, `${tc.file}: expected multi=true`)
+    assert.equal(s.beside, false, `${tc.file}: expected beside=false`)
+    assert.equal(s.own, 4, `${tc.file}: expected own=4`)
+    assert.deepEqual(s.submit, { cursor: tc.submitCursor }, `${tc.file}: submit cursor mismatch`)
+    assert.deepEqual(
+      s.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, ticked: o.ticked, desc: o.desc })),
+      [
+        { n: 1, label: 'Search', cursor: tc.cursorOpt === 1, ticked: true, desc: 'Full-text search' },
+        { n: 2, label: 'Export', cursor: tc.cursorOpt === 2, ticked: false, desc: 'CSV and JSON export' },
+        { n: 3, label: 'Webhooks', cursor: tc.cursorOpt === 3, ticked: true, desc: 'Call out on changes' },
+        { n: 4, label: 'Type something', cursor: tc.cursorOpt === 4, ticked: false, desc: undefined },
+      ],
+      `${tc.file}: options mismatch`,
+    )
+    assert.equal(askOn(featuresCall, s), 1, `${tc.file}: askOn must match Features question (index 1)`)
+  }
+
+  // Multi-select WITH side-by-side truncated preview box extending alongside "❯    Submit":
+  // Submit must not be merged into option 4's under text, and submit.cursor must be true.
+  const besideSubmit = [
+    '←  ☒ Database  ☒ Features  ✔ Submit  →',
+    '',
+    'Which features should be on at launch?',
+    '',
+    '  1. [✔] Search                   ┌──────────────────────────────────────────┐',
+    '  2. [ ] Export                   │ // full-text search                      │',
+    '  3. [✔] Webhooks                 ├─── ✂ ─── 2 lines hidden ─────────────────┤',
+    '  4. [ ] Type something           │ // custom input                          │',
+    '❯    Submit                       └──────────────────────────────────────────┘',
+    '',
+    '                                  Notes: press n to add notes',
+    '',
+    '──────────────────────────────────────────────────────────────────────────────────────────────────',
+    '  Chat about this',
+    '',
+    'Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel',
+  ].join('\n')
+  const sb = readAskScreen(besideSubmit)
+  assert.equal(sb.kind, 'question', `besideSubmit: expected question, got ${sb.kind}`)
+  assert.equal(sb.multi, true)
+  assert.equal(sb.beside, true)
+  assert.equal(sb.own, 4)
+  assert.deepEqual(sb.submit, { cursor: true })
+  assert.equal(sb.options[3].under, undefined, 'besideSubmit: Submit must not merge into option 4 under text')
+  assert.equal(askOn(featuresCall, sb), 1, 'besideSubmit: askOn must match Features question (index 1)')
 })
 
 if (failures.length) {
