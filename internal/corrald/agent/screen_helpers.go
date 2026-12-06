@@ -468,7 +468,7 @@ func claudeBoxSqueeze(s string) string {
 }
 
 func isAskRule(s string) bool {
-	return askPureRuleRe.MatchString(s) || (askHintRuleRe.MatchString(s) && !strings.Contains(s, "❯"))
+	return askPureRuleRe.MatchString(s) || (askHintRuleRe.MatchString(s) && !strings.Contains(s, "❯") && !strings.Contains(s, "✂"))
 }
 
 func isOverlineLine(s string) bool {

@@ -327,3 +327,172 @@ func TestResolveMenuEnterTargetFailClosed(t *testing.T) {
 		t.Fatalf("empty wantTarget must fail closed with ErrMenuUnreadable without sending Enter: err=%v sent=%v", err, sent)
 	}
 }
+
+func TestParseChoiceMenuClaudeBesidePreviewAndTruncation(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	// Exact real Claude Code 2.1.312 screen (option 2 selected, 1 line hidden)
+	// plus the three required variants: opt 1 selected + truncated, N>1 lines
+	// hidden, and untruncated preview.
+	fixtures := []struct {
+		name       string
+		file       string
+		wantSel    int
+		wantTarget string
+	}{
+		{"truncated-opt2", "claude-preview-truncated-opt2.txt", 1, "2. SQLite"},
+		{"truncated-opt1", "claude-preview-truncated-opt1.txt", 0, "1. PostgreSQL"},
+		{"truncated-multi-lines", "claude-preview-truncated-multi-lines.txt", 1, "2. SQLite"},
+		{"untruncated", "claude-preview-untruncated.txt", 1, "2. SQLite"},
+	}
+	wantLabels := []string{"PostgreSQL", "SQLite", "Redis"}
+
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			screen := string(raw)
+			for _, ag := range []string{"claude", ""} {
+				m, ok := ParseChoiceMenuFor(ag, screen)
+				if !ok {
+					t.Fatalf("ParseChoiceMenuFor(%q, %s) failed", ag, tc.file)
+				}
+				if m.Selected != tc.wantSel {
+					t.Fatalf("agent=%q selected = %d, want %d", ag, m.Selected, tc.wantSel)
+				}
+				if len(m.Options) != len(wantLabels) {
+					t.Fatalf("agent=%q options len = %d (%+v), want %d", ag, len(m.Options), m.Options, len(wantLabels))
+				}
+				for i, want := range wantLabels {
+					if m.Options[i].Label != want {
+						t.Fatalf("agent=%q option[%d].Label = %q, want %q", ag, i, m.Options[i].Label, want)
+					}
+				}
+				if m.Options[m.Selected].Target != tc.wantTarget {
+					t.Fatalf("agent=%q selected Target = %q, want %q", ag, m.Options[m.Selected].Target, tc.wantTarget)
+				}
+			}
+			got, err := ResolveMenuEnterTarget("claude", screen, []string{"enter"}, wantLabels[tc.wantSel])
+			if err != nil || got != tc.wantTarget {
+				t.Fatalf("ResolveMenuEnterTarget(%s) = (%q, %v), want (%q, nil)", tc.file, got, err, tc.wantTarget)
+			}
+			sent := false
+			if err := PressMenuEnterFor(
+				context.Background(),
+				"claude",
+				tc.wantTarget,
+				true,
+				func(context.Context) (string, error) { return screen, nil },
+				func(context.Context) error { sent = true; return nil },
+			); err != nil || !sent {
+				t.Fatalf("PressMenuEnterFor(%s) = (err=%v, sent=%v), want (nil, true)", tc.file, err, sent)
+			}
+		})
+	}
+
+	// Partial overlap: preview box beside only options 1-2 while options 3-4 have no preview box.
+	t.Run("partial-overlap-shorter-box", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"←  ☐ Database  ☐ Features  ✔ Submit  →",
+			"",
+			"Which database should the service use?",
+			"",
+			"❯ 1. PostgreSQL                   ┌──────────────────────────────────────────┐",
+			"  2. SQLite                       ├─── ✂ ─── 3 lines hidden ─────────────────┤",
+			"  3. Redis                        └──────────────────────────────────────────┘",
+			"  4. MySQL",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 0 || len(m.Options) != 4 {
+			t.Fatalf("shorter-box = (ok=%v, m=%+v), want 4 options selected=0", ok, m)
+		}
+		for i, want := range []string{"PostgreSQL", "SQLite", "Redis", "MySQL"} {
+			if m.Options[i].Label != want {
+				t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+			}
+		}
+	})
+
+	// Partial overlap: preview box starts at option 2 and extends below option 3 (truncation line below last option).
+	t.Run("partial-overlap-taller-box-truncation-below", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"←  ☐ Database  ☐ Features  ✔ Submit  →",
+			"",
+			"Which database should the service use?",
+			"",
+			"  1. PostgreSQL",
+			"❯ 2. SQLite                       ┌──────────────────────────────────────────┐",
+			"  3. Redis                        │ db.Open(\"sqlite\", \"app.db\")              │",
+			"                                  │ // embedded                              │",
+			"                                  ├─── ✂ ─── 4 lines hidden ─────────────────┤",
+			"                                  └──────────────────────────────────────────┘",
+			"",
+			"                                  Notes: press n to add notes",
+			"",
+			"──────────────────────────────────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			"",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 1 || len(m.Options) != 3 {
+			t.Fatalf("taller-box = (ok=%v, m=%+v), want 3 options selected=1", ok, m)
+		}
+		for i, want := range wantLabels {
+			if m.Options[i].Label != want {
+				t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+			}
+		}
+	})
+
+	// Wrapped CJK option label beside preview box with scroll note and wrapped Notes hint.
+	t.Run("wrapped-label-and-notes-beside-preview", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"生产镜像落后 main 共 23 个提交。这次上线要带哪些？",
+			"",
+			"❯ 1. 只上我这 3 个修复（推荐）    ┌───────────────────────────────────┐",
+			"  2. 从 main 构建，全部一起上     │ a                                 │",
+			"  3. 先只上 3 个修复，deck        ├─── ✂ ─── 2 lines hidden ──────────┤",
+			"    compose 另约时间              └───────────────────────────────────┘",
+			"",
+			"                                  Notes: press n to add",
+			"                                  notes",
+			"",
+			"───────────────────────────────────────────────────────────────────────",
+			"  Chat about this",
+			" ↑ 3 more lines",
+			"Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel",
+		}, "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok || m.Selected != 0 || len(m.Options) != 3 {
+			t.Fatalf("wrapped-label = (ok=%v, m=%+v), want 3 options selected=0", ok, m)
+		}
+		if m.Options[2].Label != "先只上 3 个修复，deck compose 另约时间" {
+			t.Fatalf("option[2].Label = %q, want wrapped full label", m.Options[2].Label)
+		}
+	})
+
+	// Fail-closed: cursor on "❯ Chat about this" must NOT pretend an option is selected.
+	t.Run("cursor-on-chat-about-this-fails-closed", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		onChat := strings.Replace(string(raw), "❯ 2. SQLite", "  2. SQLite", 1)
+		onChat = strings.Replace(onChat, "  Chat about this", "❯ Chat about this", 1)
+		if m, ok := ParseChoiceMenuFor("claude", onChat); ok {
+			t.Fatalf("cursor on Chat about this must not parse as option menu, got %+v", m)
+		}
+	})
+}

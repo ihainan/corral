@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from 'react'
 import { ShowTerminal } from './showTerminal'
 import { ApiError, errorText } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
+import { isPaneOwnershipErrorCode } from './busyCode'
 import { t } from '../i18n'
 import { registerDraftCheck } from '../leaveGuard'
 import { Markdown } from './markdown'
@@ -195,6 +196,32 @@ export interface AskSubmitGuard {
   markSubmit: () => void
 }
 
+// Map a pre-send refusal ApiError to its specific user-facing message.
+// Only a genuine `screen_changed` refusal shows `reply.changed`; every other
+// error code (menu_unreadable, menu_changed, already_answered, not_waiting,
+// cannot_verify, busy, pane ownership, etc.) keeps its own message.
+export function askRefusalText(e: ApiError): string {
+  switch (e.code) {
+    case 'screen_changed':
+      return t('reply.changed')
+    case 'menu_unreadable':
+      return t('error.menu_unreadable')
+    case 'menu_changed':
+      return t('reply.menuChanged')
+    case 'already_answered':
+      return t('reply.answered')
+    case 'not_waiting':
+      return t('reply.notWaiting')
+    case 'cannot_verify':
+      return t('error.cannot_verify')
+    case 'herdr_busy':
+    case 'busy':
+      return t('herdr.busy')
+    default:
+      return errorText(e)
+  }
+}
+
 // The steps of an answer, one at a time; a refusal (the screen changed,
 // it no longer waits) reads it anew; one whose fate is not known leaves
 // the card to the screen.
@@ -205,7 +232,7 @@ export function useDrive(
   onDone: () => void,
   callId: string,
   onStart?: () => void,
-  opts?: { onNotWaiting?: () => void; guard?: AskSubmitGuard },
+  opts?: { onNotWaiting?: () => void; onPaneOwnership?: () => void; guard?: AskSubmitGuard },
 ) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -259,7 +286,10 @@ export function useDrive(
           setUnsureOn(callId || '?')
           void reload()
         } else {
-          setError(e instanceof ApiError && e.code === 'not_waiting' ? t('reply.notWaiting') : t('reply.changed'))
+          if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
+            optsRef.current?.onPaneOwnership?.()
+          }
+          setError(e instanceof ApiError ? askRefusalText(e) : t('error.internal'))
           void reload()
         }
       })

@@ -268,6 +268,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     useToast: () => () => {},
     ShowTerminal: React.createContext(undefined),
     useFreshAsk: () => false,
+    readSessionsNow: () => {},
     useWhenGone: () => ({ back() {}, gone() {} }),
     getReplyDraft: () => '',
     keepReplyDraft: () => {},

@@ -11,7 +11,7 @@ import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
-import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
+import { AmendBox, askOn, AskPanel, askRefusalText, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
@@ -407,11 +407,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
         }
         if (isCorraldUnknownResult(e)) {
           setOwn({ busy: false, error: t('corrald.unknownResult'), stuck: q })
-        } else if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
-          readSessionsNow()
-          setOwn({ busy: false, error: errorText(e), stuck: '' })
-        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
-          setOwn({ busy: false, error: errorText(e), stuck: '' })
+        } else if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+          if (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed') readSessionsNow()
+          setOwn({ busy: false, error: askRefusalText(e), stuck: '' })
         } else {
           setOwn({ busy: false, error: t(e instanceof CodexNotAsShown ? 'reply.changed' : e instanceof MaybeAnswered ? 'own.maybeSent' : 'own.codexMoved'), stuck: e instanceof CodexNotAsShown ? '' : q })
         }
@@ -887,8 +885,9 @@ export function InlineReply({
         if (isCorraldUnknownResult(e)) {
           setAmendStuck(on)
           setAmendError(t('corrald.unknownResult'))
-        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
-          setAmendError(errorText(e))
+        } else if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+          if (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed') readSessionsNow()
+          setAmendError(askRefusalText(e))
         } else if (e instanceof NotAsShown) setAmendError(t('reply.changed'))
         else {
           setAmendStuck(on)
@@ -925,8 +924,9 @@ export function InlineReply({
         if (isCorraldUnknownResult(e)) {
           setCodexStuck(asked)
           setAmendError(t('corrald.unknownResult'))
-        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
-          setAmendError(errorText(e))
+        } else if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+          if (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed') readSessionsNow()
+          setAmendError(askRefusalText(e))
         } else if (e instanceof CodexNotAsShown) setAmendError(t('reply.changed'))
         else {
           setCodexStuck(asked)
@@ -958,7 +958,7 @@ export function InlineReply({
     () => setSent(answered.current),
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
-    { onNotWaiting: () => void handleNotWaiting(), guard: submitGuard },
+    { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard },
   )
   const busy = sending || driven.busy || amending
   const error = sendError || driven.error || amendError
@@ -1199,9 +1199,9 @@ export function InlineReply({
     return (
       <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} aria-busy={busy}>
         {errorBanner}
-        {changed === 'menu' ? (
+        {changed === 'menu' || changed === 'unreadable' ? (
           <div className="convo-ask-conflict" role="alert">
-            <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+            <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
             <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
               {t('reply.rechoose')}
             </button>

@@ -2,6 +2,8 @@ package web
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -254,6 +256,42 @@ func TestWaitQuestion(t *testing.T) {
 	w = waitQuestionFor("claude", realRelogin)
 	if w.kind != waitKindRelogin {
 		t.Fatalf("real relogin prompt classified as %q, want relogin", w.kind)
+	}
+}
+
+func TestWaitQuestionClaudePreviewTruncated(t *testing.T) {
+	fixtures := []struct {
+		name string
+		file string
+	}{
+		{"truncated-opt2", "claude-preview-truncated-opt2.txt"},
+		{"truncated-opt1", "claude-preview-truncated-opt1.txt"},
+		{"truncated-multi-lines", "claude-preview-truncated-multi-lines.txt"},
+		{"untruncated", "claude-preview-untruncated.txt"},
+	}
+	wantLabels := []string{"PostgreSQL", "SQLite", "Redis"}
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "menu-parity", tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := waitQuestionFor("claude", string(raw))
+			if w.kind != waitKindQuestion {
+				t.Fatalf("kind = %q, want %q (%+v)", w.kind, waitKindQuestion, w)
+			}
+			if !strings.Contains(w.question, "Which database should the service use?") {
+				t.Fatalf("question = %q, want database question", w.question)
+			}
+			if len(w.menu) != len(wantLabels) {
+				t.Fatalf("menu len = %d (%+v), want %d", len(w.menu), w.menu, len(wantLabels))
+			}
+			for i, want := range wantLabels {
+				if w.menu[i].label != want {
+					t.Fatalf("menu[%d].label = %q, want %q", i, w.menu[i].label, want)
+				}
+			}
+		})
 	}
 }
 

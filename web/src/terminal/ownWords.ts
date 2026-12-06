@@ -62,7 +62,7 @@ const BG_MODE = /^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])/
 const BG_FOOTER = /\d+ background (?:task|agent|shell)s?|\d+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide/
 const BG_STATUS = /│.*(?:Ctx |\$\d)|(?:Ctx |\$\d).*│/
 
-const isRule = (l: string) => PURE_RULE.test(l) || (HINT_RULE.test(l) && !l.includes('❯'))
+const isRule = (l: string) => PURE_RULE.test(l) || (HINT_RULE.test(l) && !l.includes('❯') && !l.includes('✂'))
 const isFoot = (l: string): boolean => {
   const t = l.trim()
   if (!t || t.includes('❯')) return false
@@ -197,10 +197,10 @@ export function extractAskRegion(text: string): string[] | null {
   let hitRule = false
   for (let j = firstOpt - 1; j >= tabLimit; j--) {
     const l = lines[j]
-    if (isRule(l)) {
-      hitRule = true
-      break
-    }
+      if (isRule(l)) {
+        hitRule = true
+        break
+      }
     if (l.trim()) {
       firstNonBlank = j
       nonBlankCount++
@@ -250,7 +250,7 @@ export function frame(text: string, n: number): string {
     .filter((l) => !row.test(l) && !isFoot(l) && !SPINNER.test(l))
     // (Its tool's bullet blinks while it waits; a rule may carry a hint that
     // changes as it waits, "◐ medium · /effort", "tmux detected · …": a rule.)
-    .map((l) => (RULE.test(l) ? '—' : l.replace('❯', ' ').replace(/^([ \t]*)[●⏺]/, '$1 ').replace(/\s+$/, '')))
+    .map((l) => (isLineRule(l) ? '—' : l.replace('❯', ' ').replace(/^([ \t]*)[●⏺]/, '$1 ').replace(/\s+$/, '')))
     .join('\n')
     .trim()
 }
@@ -271,10 +271,13 @@ export function wholeRow(text: string, n: number): boolean {
   }
   if (i < 0) return false
   const next = lines[i + 1] ?? ''
-  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || RULE.test(next) || isFoot(next) || CHAT_LINE.test(next)
+  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || isLineRule(next) || isFoot(next) || CHAT_LINE.test(next)
 }
 
-const RULE = /^\s*[─━╌▔]{2,}.*[─━╌▔]\s*$/
+const isLineRule = (l: string) => !l.includes('✂') && /^\s*[─━╌▔]{2,}.*[─━╌▔]\s*$/.test(l)
+
+const retryableRefusal = (e: unknown) =>
+  e instanceof ApiError && !unknownResult(e) && (e.code === 'screen_changed' || e.status === 429)
 
 // A key's or text's answer, then the screen read again till done says it shows what it was to (3.5 s at most).
 async function after(target: ReplyTarget, done: (text: string) => boolean): Promise<Screen | null> {
@@ -305,7 +308,7 @@ async function tries(target: ReplyTarget, from: Screen, pre: (text: string) => b
       await act(s)
       return
     } catch (e) {
-      if (!refusal(e) || i >= 3) throw e
+      if (!retryableRefusal(e) || i >= 3) throw e
     }
     s = await target.screen()
     if (s.cut || !pre(s.text)) throw new NotAsShown()
@@ -317,6 +320,7 @@ async function press(target: ReplyTarget, from: Screen, keys: string[], done: (t
     await tries(target, from, pre, (s) => target.reply({ digest: s.digest, keys }))
   } catch (e) {
     if (unknownResult(e)) throw e
+    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown()
     throw fail()
   }
@@ -375,6 +379,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
+    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
     throw new Filled()
   }

@@ -38,7 +38,7 @@ var (
 	menuNumberedRowRe = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
 	menuMoreLineRe    = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
 	menuKeyHintRe     = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])`)
-	menuHintOrBlankRe = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
+	menuHintOrBlankRe = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
 	menuBetweenRuleRe = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
 	menuCursorFootRe  = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
 	menuCursorRowRe   = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
@@ -49,6 +49,25 @@ var (
 	menuCodexHintRe   = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
 	menuCodexCleanRe  = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
 	menuASCIIWordRe   = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
+
+	// Claude Code AskUserQuestion side-by-side preview box and footer chrome.
+	// Kept in exact parity with web/src/terminal/menu.ts.
+	menuPreviewTopRe    = regexp.MustCompile(`^((?:.*?\S)?)\s{2,}[┌╭][─━]+[┐╮]\s*$`)
+	menuPreviewBotRe    = regexp.MustCompile(`^((?:.*?\S)?)\s{2,}[└╰][─━]+[┘╯]\s*$`)
+	menuPreviewCutRe    = regexp.MustCompile(`(?i)^((?:.*?\S)?)\s{2,}[├┣][─━\s]*✂\x{fe0f}?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫]\s*$`)
+	menuPreviewMidRe    = regexp.MustCompile(`^((?:.*?\S)?)\s{2,}[├┣][─━]+.*[┤┫]\s*$`)
+	menuPreviewBodyRe   = regexp.MustCompile(`^((?:.*?\S)?)\s{2,}[│┃].*[│┃]\s*$`)
+	menuStackedTopRe    = regexp.MustCompile(`^\s*[┌╭][─━]+[┐╮]\s*$`)
+	menuStackedBotRe    = regexp.MustCompile(`^\s*[└╰][─━]+[┘╯]\s*$`)
+	menuStackedBodyRe   = regexp.MustCompile(`^\s*[│┃].*[│┃]\s*$`)
+	menuStackedMidRe    = regexp.MustCompile(`^\s*[├┣][─━]+.*[┤┫]\s*$`)
+	menuBareCutRe       = regexp.MustCompile(`(?i)^\s*[├┣─━][─━\s]*✂\x{fe0f}?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$`)
+	menuNotesHintRe     = regexp.MustCompile(`(?i)^\s*Notes:\s*press\s+n\b`)
+	menuNotesContRe     = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
+	menuChatFooterRe    = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
+	menuScrollNoteRe    = regexp.MustCompile(`(?i)^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$`)
+	menuSubmitRowRe     = regexp.MustCompile(`^\s*(?:❯\s+)?Submit\s*$`)
+	menuAskFooterCueRe  = regexp.MustCompile(`(?i)\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b`)
 )
 
 // MenuOption represents a single selectable option parsed from a terminal
@@ -217,19 +236,188 @@ func menuLead(l string) int {
 }
 
 func menuGoesOn(lines []string, i int) bool {
-	if !menuMoreLineRe.MatchString(lines[i]) || menuKeyHintRe.MatchString(lines[i]) {
+	return menuGoesOnMode(lines, i, false)
+}
+
+func menuGoesOnMode(lines []string, i int, beside bool) bool {
+	if !menuMoreLineRe.MatchString(lines[i]) || menuKeyHintRe.MatchString(lines[i]) ||
+		menuBareCutRe.MatchString(lines[i]) || menuNotesHintRe.MatchString(lines[i]) ||
+		menuScrollNoteRe.MatchString(lines[i]) || menuChatFooterRe.MatchString(lines[i]) {
 		return false
 	}
 	for j := i - 1; j >= 0 && i-j <= maxMenuContLines; j-- {
 		head := menuChoiceHeadRe.FindString(lines[j])
 		if head != "" && menuNumberedRowRe.MatchString(lines[j]) {
-			return menuLead(lines[i]) == len([]rune(head))
+			lead := menuLead(lines[i])
+			headLen := len([]rune(head))
+			if beside {
+				return lead >= headLen-1 && lead <= headLen
+			}
+			return lead == headLen
 		}
 		if !menuMoreLineRe.MatchString(lines[j]) {
 			return false
 		}
 	}
 	return false
+}
+
+// IsMenuPreviewTruncationLine reports whether line is a standalone Claude Code
+// preview-box truncation divider (e.g. "├─── ✂ ─── 1 lines hidden ───┤").
+func IsMenuPreviewTruncationLine(line string) bool {
+	return menuBareCutRe.MatchString(line)
+}
+
+func stripMenuPreviewLine(line string, allowTop, allowBot, allowBody bool) (left string, kind string, ok bool) {
+	if allowTop {
+		if m := menuPreviewTopRe.FindStringSubmatch(line); m != nil {
+			return m[1], "top", true
+		}
+	}
+	if allowBot {
+		if m := menuPreviewBotRe.FindStringSubmatch(line); m != nil {
+			return m[1], "bot", true
+		}
+	}
+	if allowBody {
+		if m := menuPreviewCutRe.FindStringSubmatch(line); m != nil {
+			return m[1], "cut", true
+		}
+		if m := menuPreviewMidRe.FindStringSubmatch(line); m != nil {
+			return m[1], "mid", true
+		}
+		if m := menuPreviewBodyRe.FindStringSubmatch(line); m != nil {
+			return m[1], "body", true
+		}
+	}
+	return "", "", false
+}
+
+func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
+	l := lines[i]
+	if strings.TrimSpace(l) == "" {
+		return true
+	}
+	if menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) {
+		return true
+	}
+	if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuScrollNoteRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
+		return true
+	}
+	if i > 0 && menuNotesContRe.MatchString(l) && menuNotesHintRe.MatchString(lines[i-1]) {
+		return true
+	}
+	if i > 0 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+		!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) &&
+		menuKeyHintRe.MatchString(strings.TrimSpace(lines[i-1])+" "+strings.TrimSpace(l)) {
+		return true
+	}
+	if menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) {
+		return true
+	}
+	if menuMoreLineRe.MatchString(l) && i > 0 {
+		for j := i - 1; j >= 0 && i-j <= maxMenuContLines; j-- {
+			if menuNumberedRowRe.MatchString(lines[j]) {
+				return true
+			}
+			if !menuMoreLineRe.MatchString(lines[j]) {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// StripMenuBesidePreview detects a Claude Code AskUserQuestion side-by-side
+// preview box drawn to the right of the option list (including truncated
+// previews containing "├─── ✂ ─── N lines hidden ───┤" and boxes spanning
+// only a subset of options or extending past the last option), and returns a
+// copy of lines with the right-hand preview box removed while preserving line
+// indices. previewOnly[i] is true for lines that held only the preview box.
+func StripMenuBesidePreview(lines []string) (out []string, previewOnly []bool, beside bool) {
+	n := len(lines)
+	for n > 0 && strings.TrimSpace(lines[n-1]) == "" {
+		n--
+	}
+	if n < 2 {
+		return lines, nil, false
+	}
+	minIdx := n - 60
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	for bot := n - 1; bot >= minIdx; bot-- {
+		if _, _, ok := stripMenuPreviewLine(lines[bot], false, true, false); ok {
+			boxTop := -1
+			allBody := true
+			lim := bot - 40
+			if lim < 0 {
+				lim = 0
+			}
+			for i := bot - 1; i >= lim; i-- {
+				_, kind, ok := stripMenuPreviewLine(lines[i], true, false, true)
+				if !ok {
+					allBody = false
+					break
+				}
+				if kind == "top" {
+					boxTop = i
+					break
+				}
+			}
+			// If the top border scrolled off the top of the viewport, accept
+			// line 0 as boxTop when every line from 0..bot-1 is preview body.
+			if boxTop < 0 && allBody && lim == 0 && bot >= 1 {
+				boxTop = 0
+			}
+			if boxTop >= 0 {
+				hasOpt := false
+				stripped := make([]string, bot-boxTop+1)
+				for i := boxTop; i <= bot; i++ {
+					left, _, _ := stripMenuPreviewLine(lines[i], i == boxTop, i == bot, i < bot)
+					stripped[i-boxTop] = left
+					if menuNumberedRowRe.MatchString(left) {
+						hasOpt = true
+					}
+				}
+				if hasOpt {
+					out = make([]string, len(lines))
+					copy(out, lines)
+					previewOnly = make([]bool, len(lines))
+					for i := boxTop; i <= bot; i++ {
+						out[i] = stripped[i-boxTop]
+						if strings.TrimSpace(out[i]) == "" {
+							previewOnly[i] = true
+						}
+					}
+					return out, previewOnly, true
+				}
+			}
+		}
+		if !isMenuTrailingLineBelowPreview(lines, bot) {
+			break
+		}
+	}
+	return lines, nil, false
+}
+
+func matchStackedPreviewTop(lines []string, bot int) int {
+	if !menuStackedBotRe.MatchString(lines[bot]) {
+		return -1
+	}
+	lim := bot - 40
+	if lim < 0 {
+		lim = 0
+	}
+	for j := bot - 1; j >= lim; j-- {
+		if menuStackedTopRe.MatchString(lines[j]) {
+			return j
+		}
+		if !menuStackedBodyRe.MatchString(lines[j]) && !menuStackedMidRe.MatchString(lines[j]) && !menuBareCutRe.MatchString(lines[j]) {
+			return -1
+		}
+	}
+	return -1
 }
 
 func menuGoesBetween(lines []string, i int, nextKey int) bool {
@@ -282,16 +470,91 @@ func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 }
 
 func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, bool) {
+	var previewOnly []bool
+	beside := false
+	if !codex {
+		lines, previewOnly, beside = StripMenuBesidePreview(lines)
+	}
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
+	hasAskFooter := beside
+	if !codex && !hasAskFooter {
+		cueStart := end - 12
+		if cueStart < 0 {
+			cueStart = 0
+		}
+		for i := cueStart; i < end; i++ {
+			if menuAskFooterCueRe.MatchString(lines[i]) || (!strings.Contains(lines[i], "❯") && menuChatFooterRe.MatchString(lines[i])) {
+				hasAskFooter = true
+				break
+			}
+		}
+	}
 	footerLimit := 0
-	for end > 0 && footerLimit < menuFooterLimit && !menuNumberedRowRe.MatchString(lines[end-1]) && !menuGoesOn(lines, end-1) {
-		if !menuHintOrBlankRe.MatchString(lines[end-1]) && !menuKeyHintRe.MatchString(lines[end-1]) {
+	totalSkipped := 0
+	maxFooter := menuFooterLimit
+	maxSkipped := menuFooterLimit
+	if hasAskFooter {
+		maxFooter = 12
+		maxSkipped = 48
+	}
+	for end > 0 && footerLimit < maxFooter && totalSkipped < maxSkipped &&
+		!menuNumberedRowRe.MatchString(lines[end-1]) && !menuGoesOnMode(lines, end-1, beside) {
+		l := lines[end-1]
+		if previewOnly != nil && previewOnly[end-1] {
+			end--
+			totalSkipped++
+			continue
+		}
+		if strings.TrimSpace(l) == "" {
+			end--
+			totalSkipped++
+			if !hasAskFooter {
+				footerLimit++
+			}
+			continue
+		}
+		if hasAskFooter {
+			if top := matchStackedPreviewTop(lines, end-1); top >= 0 {
+				totalSkipped += end - top
+				end = top
+				footerLimit++
+				continue
+			}
+			if menuBareCutRe.MatchString(l) {
+				end--
+				totalSkipped++
+				footerLimit++
+				continue
+			}
+			if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuScrollNoteRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
+				end--
+				totalSkipped++
+				footerLimit++
+				continue
+			}
+			if end >= 2 && menuNotesContRe.MatchString(l) && menuNotesHintRe.MatchString(lines[end-2]) {
+				end -= 2
+				totalSkipped += 2
+				footerLimit++
+				continue
+			}
+			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) &&
+				menuKeyHintRe.MatchString(strings.TrimSpace(lines[end-2])+" "+strings.TrimSpace(l)) {
+				end -= 2
+				totalSkipped += 2
+				footerLimit++
+				continue
+			}
+		}
+		if !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
 			break
 		}
 		end--
+		totalSkipped++
 		footerLimit++
 	}
 	if end <= 0 {
@@ -308,7 +571,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 	for i := end - 1; i >= 0; i-- {
 		m := menuNumberedRowRe.FindStringSubmatch(lines[i])
 		if m == nil {
-			if menuGoesOn(lines, i) {
+			if menuGoesOnMode(lines, i, beside) {
 				if mm := menuMoreLineRe.FindStringSubmatch(lines[i]); mm != nil {
 					more = append([]string{mm[1]}, more...)
 				}
@@ -323,7 +586,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				for j >= 0 && i-j <= 3 && menuBetweenRuleRe.MatchString(lines[j]) {
 					j--
 				}
-				if j >= 0 && i-j <= 3 && (menuNumberedRowRe.MatchString(lines[j]) || menuGoesOn(lines, j)) {
+				if j >= 0 && i-j <= 3 && (menuNumberedRowRe.MatchString(lines[j]) || menuGoesOnMode(lines, j, beside)) {
 					i = j + 1
 					continue
 				}
@@ -332,7 +595,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 		}
 		n, _ := strconv.Atoi(m[2])
 		var joined string
-		if told {
+		if told && !beside {
 			joined = m[3]
 		} else if codex {
 			joined = m[3]

@@ -722,8 +722,10 @@ func (w waitAsk) reasonFor(agent string) (en, zh string) {
 var (
 	// Menu lines: numbered choices with optional cursor and optional AskUserQuestion checkbox.
 	waitMenuLine = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(?:\[[ ✔✓xX]\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	waitBorder   = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘]*$`)
+	waitBorder   = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘├┤]*$`)
 	waitRuleLine = regexp.MustCompile(`^\s*[╭┌]?[─━╌]{3,}[╮┐]?\s*$`)
+	waitChatLine = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
+	waitNotesCont = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 
 	// Exact whole-line key-hint patterns matching real Claude Code, Codex, and
 	// Antigravity CLI footers (never matching ordinary prose/questions containing
@@ -771,7 +773,7 @@ var (
 // prompt, or an agent status bar (Antigravity, Claude Code, Codex).
 func isHintOrStatus(agent, l string) bool {
 	trimmed := strings.TrimSpace(l)
-	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || agyRule.MatchString(l) {
+	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
 		return true
 	}
 	if statusEmptyPrompt.MatchString(l) {
@@ -853,11 +855,40 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		}
 	}
 
+	// Strip Claude Code AskUserQuestion side-by-side preview box (including
+	// truncated previews like "├─── ✂ ─── N lines hidden ───┤") before scanning.
+	var previewOnly []bool
+	beside := false
+	if agent == "" || strings.EqualFold(agent, "claude") {
+		lines, previewOnly, beside = convo.StripMenuBesidePreview(lines)
+	}
+
 	// Scan from the bottom past trailing blank/border/hint/status-bar lines to
 	// find a numbered selection menu.
 	end := len(lines)
-	for end > 0 && !waitMenuLine.MatchString(lines[end-1]) && isHintOrStatus(agent, lines[end-1]) && len(lines)-end < 8 {
-		end--
+	maxFoot := 8
+	if beside {
+		maxFoot = 48
+	}
+	for end > 0 && !waitMenuLine.MatchString(lines[end-1]) && len(lines)-end < maxFoot {
+		l := lines[end-1]
+		if previewOnly != nil && previewOnly[end-1] {
+			end--
+			continue
+		}
+		if !strings.Contains(l, "❯") && waitChatLine.MatchString(l) {
+			end--
+			continue
+		}
+		if end >= 2 && waitNotesCont.MatchString(l) && waitKeyHint.MatchString(strings.TrimSpace(lines[end-2])) {
+			end -= 2
+			continue
+		}
+		if isHintOrStatus(agent, l) {
+			end--
+			continue
+		}
+		break
 	}
 
 	var menu []waitChoice
@@ -879,7 +910,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	for i, c := range menu {
 		inOrder = inOrder && c.key == strconv.Itoa(i+1)
 	}
-	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━╌┌┐└┘") }
+	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━╌┌┐└┘├┤") }
 
 	if len(menu) < 2 || !inOrder || marked != 1 {
 		// Check for unnumbered cursor-selected trust prompts (e.g. Antigravity's

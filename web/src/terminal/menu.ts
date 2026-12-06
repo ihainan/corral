@@ -8,7 +8,7 @@
 // (ordinary output), or one followed by anything else (a new question), is
 // no menu.
 const menuLine = /^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
-const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
+const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
 const maxLabel = 120
 const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the end to be said in Chinese)
 
@@ -16,22 +16,162 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // its text does (a narrow pane, a phone's). A key hint ("Esc to cancel") is
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
-const keyHint = /^[\s│|]*(?:(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+to\b|\s*[·•])/i // ("Esc to cancel", "↑↓ to navigate · …")
+const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
+
+// Claude Code AskUserQuestion side-by-side preview box and footer chrome.
+// Kept in exact parity with internal/convo/menu_enter.go.
+const previewTopRe = /^((?:.*?\S)?)\s{2,}[┌╭][─━]+[┐╮]\s*$/
+const previewBotRe = /^((?:.*?\S)?)\s{2,}[└╰][─━]+[┘╯]\s*$/
+const previewCutRe = /^((?:.*?\S)?)\s{2,}[├┣][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫]\s*$/i
+const previewMidRe = /^((?:.*?\S)?)\s{2,}[├┣][─━]+.*[┤┫]\s*$/
+const previewBodyRe = /^((?:.*?\S)?)\s{2,}[│┃].*[│┃]\s*$/
+const stackedTopRe = /^\s*[┌╭][─━]+[┐╮]\s*$/
+const stackedBotRe = /^\s*[└╰][─━]+[┘╯]\s*$/
+const stackedBodyRe = /^\s*[│┃].*[│┃]\s*$/
+const stackedMidRe = /^\s*[├┣][─━]+.*[┤┫]\s*$/
+const bareCutRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$/i
+const notesHintRe = /^\s*Notes:\s*press\s+n\b/i
+const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
+const chatFooterRe = /^\s*Chat about this\s*$/i
+const scrollNoteRe = /^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$/i
+const submitRowRe = /^\s*(?:❯\s+)?Submit\s*$/
+const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
 
 const maxContLines = 12
 const menuFooterLimit = 6
 
 // Whether line i goes on with the choice above it.
-function goesOn(lines: string[], i: number): boolean {
-  if (!moreLine.test(lines[i]) || keyHint.test(lines[i])) return false
+function goesOn(lines: string[], i: number, beside = false): boolean {
+  if (
+    !moreLine.test(lines[i]) ||
+    keyHint.test(lines[i]) ||
+    bareCutRe.test(lines[i]) ||
+    notesHintRe.test(lines[i]) ||
+    scrollNoteRe.test(lines[i]) ||
+    chatFooterRe.test(lines[i])
+  ) {
+    return false
+  }
   for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
     const head = choiceHead.exec(lines[j])
-    if (head && menuLine.test(lines[j])) return lead(lines[i]) === head[0].length
+    if (head && menuLine.test(lines[j])) {
+      const l = lead(lines[i])
+      const h = head[0].length
+      return beside ? l >= h - 1 && l <= h : l === h
+    }
     if (!moreLine.test(lines[j])) return false
   }
   return false
+}
+
+function stripPreviewLine(
+  line: string,
+  allowTop: boolean,
+  allowBot: boolean,
+  allowBody: boolean,
+): { left: string; kind: 'top' | 'bot' | 'cut' | 'mid' | 'body' } | null {
+  if (allowTop) {
+    const m = previewTopRe.exec(line)
+    if (m) return { left: m[1], kind: 'top' }
+  }
+  if (allowBot) {
+    const m = previewBotRe.exec(line)
+    if (m) return { left: m[1], kind: 'bot' }
+  }
+  if (allowBody) {
+    let m = previewCutRe.exec(line)
+    if (m) return { left: m[1], kind: 'cut' }
+    m = previewMidRe.exec(line)
+    if (m) return { left: m[1], kind: 'mid' }
+    m = previewBodyRe.exec(line)
+    if (m) return { left: m[1], kind: 'body' }
+  }
+  return null
+}
+
+function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
+  const l = lines[i]
+  if (!l.trim()) return true
+  if (bareCutRe.test(l) || hintLine.test(l) || keyHint.test(l)) return true
+  if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) return true
+  if (i > 0 && notesContRe.test(l) && notesHintRe.test(lines[i - 1])) return true
+  if (
+    i > 0 &&
+    !l.includes('❯') &&
+    !menuLine.test(l) &&
+    !lines[i - 1].includes('❯') &&
+    !menuLine.test(lines[i - 1]) &&
+    keyHint.test(lines[i - 1].trim() + ' ' + l.trim())
+  ) {
+    return true
+  }
+  if (menuLine.test(l) || submitRowRe.test(l)) return true
+  if (moreLine.test(l) && i > 0) {
+    for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
+      if (menuLine.test(lines[j])) return true
+      if (!moreLine.test(lines[j])) break
+    }
+  }
+  return false
+}
+
+function stripBesidePreview(lines: string[]): { lines: string[]; previewOnly: boolean[] | null; beside: boolean } {
+  let n = lines.length
+  while (n > 0 && !lines[n - 1].trim()) n--
+  if (n < 2) return { lines, previewOnly: null, beside: false }
+  const minIdx = Math.max(0, n - 60)
+  for (let bot = n - 1; bot >= minIdx; bot--) {
+    if (stripPreviewLine(lines[bot], false, true, false)) {
+      let boxTop = -1
+      let allBody = true
+      const lim = Math.max(0, bot - 40)
+      for (let i = bot - 1; i >= lim; i--) {
+        const hit = stripPreviewLine(lines[i], true, false, true)
+        if (!hit) {
+          allBody = false
+          break
+        }
+        if (hit.kind === 'top') {
+          boxTop = i
+          break
+        }
+      }
+      if (boxTop < 0 && allBody && lim === 0 && bot >= 1) boxTop = 0
+      if (boxTop >= 0) {
+        let hasOpt = false
+        const stripped: string[] = []
+        for (let i = boxTop; i <= bot; i++) {
+          const hit = stripPreviewLine(lines[i], i === boxTop, i === bot, i < bot)
+          const left = hit ? hit.left : ''
+          stripped.push(left)
+          if (menuLine.test(left)) hasOpt = true
+        }
+        if (hasOpt) {
+          const out = lines.slice()
+          const previewOnly = new Array<boolean>(lines.length).fill(false)
+          for (let i = boxTop; i <= bot; i++) {
+            out[i] = stripped[i - boxTop]
+            if (!out[i].trim()) previewOnly[i] = true
+          }
+          return { lines: out, previewOnly, beside: true }
+        }
+      }
+    }
+    if (!isTrailingLineBelowPreview(lines, bot)) break
+  }
+  return { lines, previewOnly: null, beside: false }
+}
+
+function matchStackedPreviewTop(lines: string[], bot: number): number {
+  if (!stackedBotRe.test(lines[bot])) return -1
+  const lim = Math.max(0, bot - 40)
+  for (let j = bot - 1; j >= lim; j--) {
+    if (stackedTopRe.test(lines[j])) return j
+    if (!stackedBodyRe.test(lines[j]) && !stackedMidRe.test(lines[j]) && !bareCutRe.test(lines[j])) return -1
+  }
+  return -1
 }
 
 // Whether line i is a column-0 (or lightly indented) wrapped continuation line
@@ -135,8 +275,88 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
 // The menu at the end of the screen's lines: its choices and the line it
 // begins on (told: read as a question of Claude Code's).
 function readMenu(lines: string[], told: boolean, codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number } {
+  let previewOnly: boolean[] | null = null
+  let beside = false
+  if (!codex) {
+    const stripped = stripBesidePreview(lines)
+    lines = stripped.lines
+    previewOnly = stripped.previewOnly
+    beside = stripped.beside
+  }
   let end = lines.length
-  while (end > 0 && !menuLine.test(lines[end - 1]) && hintLine.test(lines[end - 1]) && !goesOn(lines, end - 1) && lines.length - end < menuFooterLimit) end--
+  while (end > 0 && !lines[end - 1].trim()) end--
+  let hasAskFooter = beside
+  if (!codex && !hasAskFooter) {
+    const cueStart = Math.max(0, end - 12)
+    for (let i = cueStart; i < end; i++) {
+      if (askFooterCueRe.test(lines[i]) || (!lines[i].includes('❯') && chatFooterRe.test(lines[i]))) {
+        hasAskFooter = true
+        break
+      }
+    }
+  }
+  let footerLimit = 0
+  let totalSkipped = 0
+  const maxFooter = hasAskFooter ? 12 : menuFooterLimit
+  const maxSkipped = hasAskFooter ? 48 : menuFooterLimit
+  while (end > 0 && footerLimit < maxFooter && totalSkipped < maxSkipped && !menuLine.test(lines[end - 1]) && !goesOn(lines, end - 1, beside)) {
+    const l = lines[end - 1]
+    if (previewOnly?.[end - 1]) {
+      end--
+      totalSkipped++
+      continue
+    }
+    if (!l.trim()) {
+      end--
+      totalSkipped++
+      if (!hasAskFooter) footerLimit++
+      continue
+    }
+    if (hasAskFooter) {
+      const sTop = matchStackedPreviewTop(lines, end - 1)
+      if (sTop >= 0) {
+        totalSkipped += end - sTop
+        end = sTop
+        footerLimit++
+        continue
+      }
+      if (bareCutRe.test(l)) {
+        end--
+        totalSkipped++
+        footerLimit++
+        continue
+      }
+      if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) {
+        end--
+        totalSkipped++
+        footerLimit++
+        continue
+      }
+      if (end >= 2 && notesContRe.test(l) && notesHintRe.test(lines[end - 2])) {
+        end -= 2
+        totalSkipped += 2
+        footerLimit++
+        continue
+      }
+      if (
+        end >= 2 &&
+        !l.includes('❯') &&
+        !menuLine.test(l) &&
+        !lines[end - 2].includes('❯') &&
+        !menuLine.test(lines[end - 2]) &&
+        keyHint.test(lines[end - 2].trim() + ' ' + l.trim())
+      ) {
+        end -= 2
+        totalSkipped += 2
+        footerLimit++
+        continue
+      }
+    }
+    if (!hintLine.test(l) && !keyHint.test(l) && !bareCutRe.test(l)) break
+    end--
+    totalSkipped++
+    footerLimit++
+  }
   const footer = rawFooter ?? lines.slice(end).join(' ')
   const useDigits = footerSupportsDigitKeys(footer)
   const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean }[] = []
@@ -146,7 +366,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   for (let i = end - 1; i >= 0; i--) {
     const m = menuLine.exec(lines[i])
     if (!m) {
-      if (goesOn(lines, i)) {
+      if (goesOn(lines, i, beside)) {
         more.unshift(moreLine.exec(lines[i])![1])
         continue
       }
@@ -158,7 +378,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       if (told && rows.length && !more.length && between.test(lines[i])) {
         let j = i - 1
         while (j >= 0 && i - j <= 3 && between.test(lines[j])) j--
-        if (j >= 0 && i - j <= 3 && (menuLine.test(lines[j]) || goesOn(lines, j))) {
+        if (j >= 0 && i - j <= 3 && (menuLine.test(lines[j]) || goesOn(lines, j, beside))) {
           i = j + 1
           continue
         }
@@ -167,8 +387,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     }
     const most = codex || wideLabel ? maxCodexLabel : maxLabel
     const clipped = (s: string) => (s.length > most ? s.slice(0, most - 1) + '…' : s)
-    const label = told ? m[3] : codex ? [m[3], ...more].reduce(joinWrapped) : [m[3], ...more].join(' ')
-    const desc = told && more.length ? clipped(more.join(' ')) : undefined
+    const label = told && !beside ? m[3] : codex ? [m[3], ...more].reduce(joinWrapped) : [m[3], ...more].join(' ')
+    const desc = told && !beside && more.length ? clipped(more.join(' ')) : undefined
     more = []
     top = i
     const selected = !!m[1]

@@ -8,8 +8,8 @@ import ts from 'typescript'
 // Lightweight TS/TSX loader so we can test askScreen.ts, steadyReply.ts, and
 // askCard.tsx directly under Node without a bundler.
 const stubModules = new Map([
-  ['../i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
-  ['./i18n', 'export const t = (k) => k; export const hasKey = () => false; export const formatList = (xs) => xs.join(", ");'],
+  ['../i18n', 'export const t = (k) => k; export const hasKey = (k) => k.startsWith("error."); export const formatList = (xs) => xs.join(", ");'],
+  ['./i18n', 'export const t = (k) => k; export const hasKey = (k) => k.startsWith("error."); export const formatList = (xs) => xs.join(", ");'],
   ['./markdown', 'export const Markdown = () => null;'],
   ['./showTerminal', 'export const ShowTerminal = {};'],
   ['./askText', 'export const choiceText = (s) => ({ text: s }); export const lasting = () => undefined;'],
@@ -55,7 +55,7 @@ registerHooks({
 const { readAskScreen, reviewAsDrawn } = await import('../src/terminal/askScreen.ts')
 const { ApiError } = await import('../src/api.ts')
 const { keepShown, steadily, withAlive } = await import('../src/terminal/steadyReply.ts')
-const { askOn, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
+const { askOn, askRefusalText, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
 
 const failures = []
 const run = async (name, fn) => {
@@ -1320,6 +1320,107 @@ await run('reflow-differentQuestionRejectedAfterScreenChanged', async () => {
     )
     assert.deepEqual(sent, [{ digest: 'd-71', keys: ['down'] }], 'must not retry keys on permission prompt')
   }
+})
+
+// 26. Real Claude Code 2.1.312 truncated side-by-side preview screens:
+// exact screen (opt 2 selected, 1 lines hidden) + opt 1 selected + N>1 lines hidden + untruncated.
+await run('truncatedPreviewBesideScreen', () => {
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const cases = [
+    { file: 'claude-preview-truncated-opt2.txt', selected: 2 },
+    { file: 'claude-preview-truncated-opt1.txt', selected: 1 },
+    { file: 'claude-preview-truncated-multi-lines.txt', selected: 2 },
+    { file: 'claude-preview-untruncated.txt', selected: 2 },
+  ]
+  const dbCall = {
+    id: 'toolu_db_preview',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Database',
+        question: 'Which database should the service use?',
+        multi: false,
+        options: [
+          { label: 'PostgreSQL', preview: 'db.Open("postgres", os.Getenv("DB_URL"))\n// managed' },
+          { label: 'SQLite', preview: 'db.Open("sqlite", "app.db")\n// no server to run' },
+          { label: 'Redis', preview: 'redis.NewClient(...)' },
+        ],
+      },
+      {
+        header: 'Features',
+        question: 'Which features?',
+        multi: true,
+        options: [{ label: 'Auth' }, { label: 'Metrics' }],
+      },
+    ],
+  }
+  for (const tc of cases) {
+    const raw = readFileSync(resolve(parityDir, tc.file), 'utf8')
+    const s = readAskScreen(raw)
+    assert.equal(s.kind, 'question', `${tc.file}: expected question, got ${s.kind}`)
+    assert.equal(s.beside, true, `${tc.file}: expected beside=true`)
+    assert.deepEqual(
+      s.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor })),
+      [
+        { n: 1, label: 'PostgreSQL', cursor: tc.selected === 1 },
+        { n: 2, label: 'SQLite', cursor: tc.selected === 2 },
+        { n: 3, label: 'Redis', cursor: tc.selected === 3 },
+      ],
+      `${tc.file}: options mismatch`,
+    )
+    assert.equal(askOn(dbCall, s), 0, `${tc.file}: askOn must match question 0`)
+  }
+})
+
+// 27. Approval card refusal error mapping: 409 menu_unreadable and other non-screen-changed
+// refusals must show their own specific prompt, NEVER "reply.changed" ("屏幕已经变了").
+await run('askCardErrorMappingMenuUnreadable', async () => {
+  const expectedMap = [
+    ['screen_changed', 'reply.changed'],
+    ['menu_unreadable', 'error.menu_unreadable'],
+    ['menu_changed', 'reply.menuChanged'],
+    ['already_answered', 'reply.answered'],
+    ['not_waiting', 'reply.notWaiting'],
+    ['cannot_verify', 'error.cannot_verify'],
+    ['busy', 'herdr.busy'],
+    ['herdr_busy', 'herdr.busy'],
+    ['pane_moved', 'error.pane_moved'],
+    ['agent_changed', 'error.agent_changed'],
+    ['host_error', 'error.host_error'],
+    ['send_failed', 'error.send_failed'],
+    ['ssh_channels_busy', 'error.ssh_channels_busy'],
+    ['text_invalid', 'error.text_invalid'],
+    ['text_too_long', 'error.text_too_long'],
+  ]
+  for (const [code, wantKey] of expectedMap) {
+    const got = askRefusalText(new ApiError(409, code, 'raw msg'))
+    assert.equal(got, wantKey, `askRefusalText(${code}) = ${got}, want ${wantKey}`)
+    if (code !== 'screen_changed') {
+      assert.notEqual(got, 'reply.changed', `${code} must NOT map to reply.changed`)
+    }
+  }
+
+  // pickWithEnter must propagate 409 menu_unreadable directly (not swallow into Unsure or retry as screen_changed).
+  const parityDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'menu-parity')
+  const screenOpt2 = readFileSync(resolve(parityDir, 'claude-preview-truncated-opt2.txt'), 'utf8')
+  const q0 = readAskScreen(screenOpt2)
+  assert.equal(q0.kind, 'question')
+  let calls = 0
+  const target = {
+    key: 'menu-unreadable-propagation',
+    agent: 'claude',
+    screen: async () => ({ text: screenOpt2, digest: 'd2' }),
+    reply: async () => {
+      calls++
+      throw new ApiError(409, 'menu_unreadable', 'could not read the options clearly')
+    },
+  }
+  await assert.rejects(
+    () => pickWithEnter(target, { text: screenOpt2, digest: 'd2' }, q0, 2),
+    (e) => e instanceof ApiError && e.status === 409 && e.code === 'menu_unreadable',
+    'pickWithEnter must propagate 409 menu_unreadable directly',
+  )
+  assert.equal(calls, 1, 'pickWithEnter must not retry 409 menu_unreadable as a screen_changed reflow')
 })
 
 if (failures.length) {

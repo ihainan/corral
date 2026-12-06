@@ -330,6 +330,30 @@ await run('ownWordsPropagatesTextInvalidAndTextTooLong', async () => {
   }
 })
 
+await run('ownWordsPropagatesNonScreenChangedRefusals', async () => {
+  const { ApiError } = await import(apiURL)
+  for (const code of ['menu_unreadable', 'menu_changed', 'not_waiting', 'cannot_verify', 'already_answered']) {
+    const sAt1 = makeAsk({ cursor: 1 })
+    let calls = 0
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: sAt1, digest: 'd1' }),
+      reply: async () => {
+        calls++
+        throw new ApiError(409, code, code)
+      },
+      fill: async () => {},
+    }
+    await assert.rejects(
+      () => ownWords(target, { text: sAt1, digest: 'd1' }, questionOwn(4), 'custom', () => true),
+      (err) => err instanceof ApiError && err.code === code,
+      `ownWords must propagate 409 ${code} instead of converting to NotAsShown`,
+    )
+    assert.equal(calls, 1, `ownWords must not blindly retry 409 ${code}`)
+  }
+})
+
 await run('claudeApprovalAmendUsesSingleInputWithTwoButtonsAndHidesThirdForm', () => {
   const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
   const askCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askCard.tsx', import.meta.url)), 'utf8')

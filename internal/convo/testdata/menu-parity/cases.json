@@ -62,5 +62,49 @@
       "Bypass mode",
       "Deny"
     ]
+  },
+  {
+    "name": "claude-preview-truncated-opt2",
+    "agent": "claude",
+    "file": "claude-preview-truncated-opt2.txt",
+    "selected": 1,
+    "labels": [
+      "PostgreSQL",
+      "SQLite",
+      "Redis"
+    ]
+  },
+  {
+    "name": "claude-preview-truncated-opt1",
+    "agent": "claude",
+    "file": "claude-preview-truncated-opt1.txt",
+    "selected": 0,
+    "labels": [
+      "PostgreSQL",
+      "SQLite",
+      "Redis"
+    ]
+  },
+  {
+    "name": "claude-preview-truncated-multi-lines",
+    "agent": "claude",
+    "file": "claude-preview-truncated-multi-lines.txt",
+    "selected": 1,
+    "labels": [
+      "PostgreSQL",
+      "SQLite",
+      "Redis"
+    ]
+  },
+  {
+    "name": "claude-preview-untruncated",
+    "agent": "claude",
+    "file": "claude-preview-untruncated.txt",
+    "selected": 1,
+    "labels": [
+      "PostgreSQL",
+      "SQLite",
+      "Redis"
+    ]
   }
 ]

@@ -34,12 +34,21 @@ for (const tc of cases) {
   assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
 }
 
-// Verify ReplyDialog sends `choice` on Enter replies and renders menu_unreadable Chinese prompt.
+// Verify ReplyDialog sends `choice` on Enter replies, handles menu_unreadable in both structured and fallback cards, and askCard uses askRefusalText.
 const replySrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'ReplyDialog.tsx'), 'utf8')
+const askCardSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askCard.tsx'), 'utf8')
 const i18nSrc = readFileSync(join(repoRoot, 'web', 'src', 'i18n.ts'), 'utf8')
 assert.match(replySrc, /choice\?: string/, 'ReplyDialog must include optional choice in reply payload')
 assert.match(replySrc, /e\.code === 'menu_unreadable'/, 'ReplyDialog must handle 409 menu_unreadable')
+assert.equal(
+  (replySrc.match(/\{changed === 'menu' \|\| changed === 'unreadable' \? \(/g) ?? []).length,
+  3,
+  'ReplyDialog and both InlineReply branches (structured and fallback) must handle changed === unreadable',
+)
+assert.match(askCardSrc, /askRefusalText\(e\)/, 'useDrive must map refused ApiError via askRefusalText rather than hardcoding reply.changed')
 assert.match(i18nSrc, /'reply\.menuUnreadable':\s*'终端里的选项没读清，请在终端里操作'/, 'zh i18n must include menu_unreadable copy')
 assert.match(i18nSrc, /'error\.menu_unreadable':\s*'终端里的选项没读清，请在终端里操作'/, 'zh i18n must include error.menu_unreadable copy')
+assert.match(i18nSrc, /'error\.agent_changed':\s*'这个窗格已经不再运行这个智能体，没有发送。'/, 'zh i18n must include error.agent_changed copy')
+assert.match(i18nSrc, /'error\.host_error':\s*'主机没有回应，请稍后重试。'/, 'zh i18n must include error.host_error copy')
 
 console.log(`menu parity tests (${cases.length} shared fixtures): ok`)
