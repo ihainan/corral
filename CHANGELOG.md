@@ -7,6 +7,29 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Added
 
+- Hosts can name a custom `tmux` socket (**Edit host → Advanced → tmux socket**): a socket name (`-L`) or an absolute path (`-S`). Every `tmux` operation for that host uses it, including the open picker, per-pane watching, conversations, `corrald` and restart restoration.
+- `tmux` sessions with any name up to 256 UTF-8 bytes without control characters (spaces, `$`, `%`, `-`-prefixed and non-ASCII names) can be listed, opened, renamed and restored. Corral addresses sessions by `#{session_id}`; `tmux` itself still turns `.` and `:` into `_`.
+- The host open picker lists every `tmux` session instead of the first 100, with a search box and **Show more** (100 per page).
+
+### Changed
+
+- The `tmux` shortcut panel re-reads the session's prefix key when it opens or the terminal regains focus (at most every 30 seconds) and keeps the last value if the read fails.
+
+## [0.3.0] - 2026-12-06
+
+### Upgrade notes
+
+This release changes some defaults. Review these before upgrading a gateway that is already in use:
+
+- **Database migrations are one-way.** The schema moves to migration `0045`; an older binary refuses to start on an upgraded database. Back up `CORRAL_DATA_DIR` first (see [Operations](docs/operations.md)).
+- **Single sign-on without an allowlist no longer activates new users.** When neither `CORRAL_OIDC_ALLOWED_GROUPS` nor `CORRAL_OIDC_ALLOWED_EMAIL_DOMAINS` is set, a first-time SSO sign-in creates a user that an administrator must enable. Set an allowlist, or `CORRAL_OIDC_OPEN_SIGNUP=true` to keep the old behaviour.
+- **Remote clipboard writes (OSC 52) ask first.** The setting now has three choices and defaults to **Ask each time**; a previously enabled server-side setting maps to **Allow**.
+- **Data directory permissions are enforced.** On start the gateway sets `CORRAL_DATA_DIR` to `0700` and the database and backup files to `0600`. Other local processes that read these files directly need to run as the same user.
+- **Organization auxiliary model usage is limited per user** (`CORRAL_AUX_LLM_RATE_LIMIT_RPM`, default `30` requests per minute; `CORRAL_AUX_LLM_DAILY_CHARS`, default `500000` input characters per day). Set either to `0` to remove the limit.
+- **Web Push keys are encrypted at rest.** Existing VAPID keys and subscriptions are sealed with `CORRAL_MASTER_KEY` during the migration; browsers keep their subscriptions.
+
+### Added
+
 #### Agent workbench
 - Added the Agents workbench (`/agents`) with a unified agent list for `herdr` panes on Linux hosts (grouping waiting agents first, with pinning, search, status filtering, parent–child subagent nesting, and background command tracking) and an **Others** section for open `tmux` sessions.
 - Added support for six coding agents on Linux hosts: Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi.
@@ -33,10 +56,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Added PWA keyboard shortcuts (`⌘T` / `Ctrl+Shift+T`, `⌘1`–`⌘9`, `⌘⇧[` / `⌘⇧]`) and expanded the Ctrl shortcut panel (`herdr` workspace/pane actions, `Ctrl+\`, Claude Code and Codex shortcuts).
 - Added multi-domain support (`CORRAL_EXTRA_URLS`) for accessing the same gateway over additional origins.
 - Added `Ctrl+Shift+C` to copy the terminal selection on Linux and Windows (`Ctrl+C` still sends an interrupt).
-- The `tmux` shortcut panel now sends the session's actual prefix key (for example `C-a`), falling back to `C-b` when it cannot be read, and refreshes the active prefix automatically when the shortcut panel opens or when the terminal regains focus (at most once every 30 seconds), preserving the last known value if a refresh fails.
-- Added optional per-host custom `tmux` socket configuration (**Edit host → Advanced → tmux socket**, accepting `-L` socket names or `-S` absolute paths) applied consistently across session listing, attach/create/rename/end, per-pane watching, conversation reads and sends, `corrald`, and restart restoration.
-- Added support for arbitrary `tmux` session names up to 256 UTF-8 bytes without control characters (including spaces, `.`, `:`, `-`-prefixed names, and non-ASCII text), targeting sessions internally by immutable `#{session_id}` (`$N`).
-- Removed the 100-session truncation cap for `tmux` sessions in the host open picker, adding search filtering and **Show more** pagination (100 sessions per page) on both desktop and mobile.
+- The `tmux` shortcut panel now sends the session's actual prefix key (for example `C-a`), falling back to `C-b` when it cannot be read.
 
 #### Voice input
 - Added server-side speech-to-text voice dictation in both the agent conversation composer and terminal composer (`/api/speech/transcribe`), supporting 16 kHz mono PCM16 WAV uploads up to 120 seconds / 4 MiB.
@@ -98,6 +118,8 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Fixed subagent lineage attribution, ended-child folding, parent task badge counts, and stale `herdr` status indicators when a `herdr` connection is lost.
 - Fixed conversation rewind boundary checks, composer message-length enforcement, and race conditions during concurrent session reads or renames.
 - Fixed Antigravity, Devin, and OpenCode host quota and session-list queries for missing `python3`, cache path edge cases, and per-host cooldown accounting.
+- Fixed the "Corral updated, reload to use the new version" notice not appearing while staying on the Agents conversation view (`/agents`) after a gateway upgrade: authenticated (`SignedIn` and `AdminOnly`) API responses now send an `X-Corral-Version` header, and the frontend API client dispatches the gateway version event whenever the reported version changes. The notice stays visible until you reload or close it.
+- Fixed the **Subscriptions** page silently ignoring clicks on other cards' **Refresh** buttons while one account is refreshing: sibling cards now disable their Refresh buttons with a localized tooltip and screen-reader description until the active refresh completes or fails, without altering per-card cooldown or background-updating states.
 
 #### Terminal and input
 - Fixed iOS input methods (such as WeType) auto-capitalizing subsequent characters, and fixed `Ctrl+Tab` and PWA tab shortcuts skipping multiple tabs on key repeat.
@@ -273,6 +295,7 @@ The first release.
   owner adds.
 - English and Chinese interface.
 
-[Unreleased]: https://github.com/ihainan/corral/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ihainan/corral/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ihainan/corral/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ihainan/corral/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ihainan/corral/releases/tag/v0.1.0

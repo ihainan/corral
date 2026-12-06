@@ -972,11 +972,15 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 @media (max-width: 759.98px) { .toasts { bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); } }
 html.term-mode .toasts { top: calc(env(safe-area-inset-top, 0px) + 52px); bottom: auto; }
 .toast { display: flex; gap: 10px; align-items: flex-start; background: var(--surface); color: var(--fg); border-radius: var(--r-lg); padding: 10px 14px; font-size: var(--fs-ui); line-height: var(--lh-ui); box-shadow: var(--shadow-pop); animation: rise 0.18s var(--ease); }
-.toast svg { flex: none; margin-top: 2px; color: var(--ok); }
-.toast.error svg { color: var(--danger); }
-.toast.has-action { pointer-events: auto; align-items: center; }
-.toast.has-action svg { margin-top: 0; color: var(--accent-text, var(--accent)); }
+.toast > svg { flex: none; margin-top: 2px; color: var(--ok); }
+.toast > span { min-width: 0; }
+.toast.error > svg { color: var(--danger); }
+.toast.has-action, .toast.is-sticky { pointer-events: auto; align-items: center; }
+.toast.has-action > svg { margin-top: 0; color: var(--accent-text, var(--accent)); }
+.toast.is-sticky > svg { margin-top: 0; }
 .toast-action { flex: none; margin-left: auto; }
+.toast-close { flex: none; width: var(--h-btn); height: var(--h-btn); margin-left: auto; margin-right: -6px; }
+.toast-action + .toast-close { margin-left: -4px; }
 
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { transform: translateY(10px); opacity: 0; } }

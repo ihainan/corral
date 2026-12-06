@@ -1,3 +1,5 @@
+**English** | [简体中文](zh-CN/hosts.md)
+
 # Host Requirements and Capabilities
 
 This document specifies what target hosts need for each Corral feature, compares capabilities across `herdr`, `tmux`, and plain shells, and details current `tmux` and environment limitations.
@@ -55,14 +57,14 @@ Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`
 |---|---|---|---|
 | Survives browser disconnect (up to `CORRAL_DETACH_TIMEOUT`) | Yes | Yes | Yes |
 | Survives gateway restart with auto-reattach (saved credential) | Yes (restarts stopped sessions on open) | Yes | No (ends when gateway stops) |
-| Appears in Agents list with live per-pane status (`Waiting`, `Working`, `Idle`, `Done`) | Yes (all agent panes across workspaces and tabs) | No (listed only under **Others**, without background status) | No |
-| Parent–child subagent nesting and background task counts | Yes | Active pane only (while open in conversation view) | No |
-| Structured conversation view (turns, tool calls, diffs, search, export) | Yes (any agent pane on Linux) | Active pane only (on Linux, when opened) | No |
-| Direct composer send without stealing terminal focus | Yes (verified foreground process in target pane) | Active pane only (verified foreground process) | No |
-| Permission and question approval cards in conversation view | Yes (rendered and answered directly from the card; key-sending controls disable while a request is in flight and multi-select ticks reflect the live terminal screen) | Partial (tool-logged questions appear when viewing the active pane and are answered in the terminal; permission prompts are not in logs so status shows as working) | No |
-| Background Web Push and webhook alerts for waiting/failed agents | Yes (with quick-reply actions on supported platforms) | No background alerts (terminal bell / OSC alerts only) | No (only terminal bell / OSC alerts) |
+| Appears in Agents list with live per-pane status (`Waiting`, `Working`, `Idle`, `Done`) | Yes (all agent panes across workspaces and tabs) | Yes (all agent panes across windows and panes of open `tmux` sessions on Linux; sessions with no detected agents appear under **Others**) | No |
+| Parent–child subagent nesting and background task counts | Yes | Background tasks while open in conversation view (no cross-pane subagent tree) | No |
+| Structured conversation view (turns, tool calls, diffs, search, export) | Yes (any agent pane on Linux) | Yes (any agent pane in open `tmux` sessions on Linux) | No |
+| Direct composer send without stealing terminal focus | Yes (verified foreground process in target pane) | Yes (any pane in open `tmux` sessions; verified foreground process in target pane) | No |
+| Permission and question approval cards in conversation view | Yes (rendered and answered directly from the card; key-sending controls disable while a request is in flight and multi-select ticks reflect the live terminal screen) | Yes (rendered and answered directly from the card for any pane in an open `tmux` session, with server/session/pane identity verification before sending keys) | No |
+| Background Web Push and webhook alerts for waiting/failed agents | Yes (with quick-reply actions on supported platforms) | Yes (for open `tmux` sessions on Linux; without push quick-reply action buttons) | No (only terminal bell / OSC alerts) |
 | Multi-pane / workspace / tab operations (focus, zoom, rename pane, close pane, launch new agent in pane) | Yes | Limited (session rename/kill; launching a new agent creates a separate `tmux` session) | No |
-| Live pane terminal in session dock | Yes | Yes (active pane) | No |
+| Live pane terminal in session dock | Yes (direct WebSocket PTY via `/api/sessions/{id}/pane-ws`, falling back to polled snapshots if unavailable) | Polled screen snapshots with discrete key presses (`tmux capture-pane` / `tmux send-keys`, plus a button to open the full terminal; `/api/sessions/{id}/pane-ws` is `herdr`-only) | No |
 | `@` file completion base directory | Pane's current working directory | Pane's current working directory | User's home directory (`$HOME`) |
 | Full terminal, SFTP file browser, drag/paste uploads, port forwarding, VS Code, recording, live watching | Yes | Yes | Yes |
 
@@ -70,8 +72,9 @@ Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`
 
 `tmux` sessions are first-class for persistent terminal access, but they have specific limitations in the Agents workbench compared with `herdr`:
 
-- **No per-pane entries in the Agents list**: The Agents list generates agent rows exclusively from `herdr` pane snapshots. Open `tmux` sessions appear only under **Others**, without live background status polling or waiting-count badges.
-- **Active pane only**: When you open a `tmux` session in the conversation view, Corral queries the session's active pane (targeted by immutable `#{session_id}`, e.g. `tmux -u display-message -p -t "$0:"`). Agents running in unfocused panes or other windows of the same `tmux` session are not inspected in that tab until switched into focus.
+- **Open sessions only**: Per-pane agent discovery and background status polling run only for `tmux` sessions that are currently open in Corral (on Linux hosts with readable `/proc`). Unopened `tmux` sessions on the host are not scanned in the background; open `tmux` sessions with no detected agents appear under **Others**.
+- **No direct single-pane WebSocket PTY**: In the conversation sidebar/dock and inline terminal panels, `tmux` panes use polled ANSI screen snapshots (`tmux capture-pane`) and discrete key presses (`tmux send-keys`) rather than a live streaming PTY (`/api/sessions/{id}/pane-ws` returns HTTP `409` for non-`herdr` sessions). Use **Open full terminal** for full interactive terminal access.
+- **No cross-pane subagent tree or push quick-reply actions**: Parent–child subagent nesting across panes and Web Push quick-reply action buttons require `herdr`; `tmux` sessions still support per-pane status, structured conversations, approval cards, and Web Push/webhook alerts.
 - **Custom server sockets**: Each host can optionally configure a custom `tmux` socket in **Edit host → Advanced → tmux socket**—either a socket name (passed as `-L <name>`, matching `[A-Za-z0-9_.-]{1,64}` without a leading `-`) or an absolute socket path (passed as `-S <path>`, starting with `/`, up to 256 bytes, no control characters). Leaving it empty uses the user's default `tmux` server socket. All `tmux` operations for that host (listing, attach/create/rename/end, per-pane watcher, conversation reads and key sends, `corrald`, and restart restoration) target the configured socket.
 - **Arbitrary session names**: `tmux` sessions with any UTF-8 name up to 256 bytes without control characters (including spaces, `.`, `:`, `-`-prefixed names, and non-ASCII characters) can be listed, attached, created, renamed, and restored. Internally, Corral targets sessions by their immutable `#{session_id}` (`$N`) rather than constructing name-based targets. Note that `tmux` itself normalizes `.` and `:` to `_` when creating or renaming a session.
 - **Session list pagination**: The host open picker does not truncate `tmux` sessions at 100. When more than 10 unopened `tmux` sessions exist, the picker shows a search filter and loads additional results in pages of **100** via **Show more** (`herdr` sessions remain capped at 100).

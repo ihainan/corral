@@ -445,6 +445,52 @@ export function subscriptionRefreshResultToastKey(provider: string, unchanged?: 
   return 'subs.refreshed'
 }
 
+export type SubscriptionRefreshTipKey =
+  | 'subs.updating'
+  | 'subs.cooldownWait'
+  | 'subs.refreshBusyOther'
+  | 'subs.refreshTipAgy'
+  | 'subs.refreshTipDevin'
+  | 'subs.refreshTip'
+
+export interface SubscriptionRefreshButtonState {
+  disabled: boolean
+  showCooldown: boolean
+  blockedByOther: boolean
+  labelKind: 'refreshing' | 'cooldown' | 'refresh'
+  tipKey: SubscriptionRefreshTipKey
+}
+
+// Computes the disabled state, label mode, and tooltip/accessible reason key
+// for a subscription card's Refresh button. Per-card updating and cooldown
+// states keep their own messaging; otherwise an active manual refresh on
+// another card disables this button with an explicit reason until it finishes.
+export function subscriptionRefreshButtonState(opts: {
+  provider: string
+  refreshing: boolean
+  otherRefreshing: boolean
+  isUpdating: boolean
+  cooldownLeft: number
+}): SubscriptionRefreshButtonState {
+  const { provider, refreshing, otherRefreshing, isUpdating, cooldownLeft } = opts
+  const showCooldown = !isUpdating && cooldownLeft > 0
+  const blockedByOther = otherRefreshing && !refreshing && !isUpdating && !showCooldown
+  const disabled = refreshing || otherRefreshing || isUpdating || cooldownLeft > 0
+  const labelKind = refreshing ? 'refreshing' : showCooldown ? 'cooldown' : 'refresh'
+  const tipKey: SubscriptionRefreshTipKey = isUpdating
+    ? 'subs.updating'
+    : showCooldown
+      ? 'subs.cooldownWait'
+      : blockedByOther
+        ? 'subs.refreshBusyOther'
+        : provider === 'agy'
+          ? 'subs.refreshTipAgy'
+          : provider === 'devin'
+            ? 'subs.refreshTipDevin'
+            : 'subs.refreshTip'
+  return { disabled, showCooldown, blockedByOther, labelKind, tipKey }
+}
+
 // Fresh accounts appear first, then unfetched refresh-only cards, then stale
 // ones; within each group newest updated_at first.
 export function sortSubscriptions(items: readonly SubscriptionItem[], nowSec: number): SubscriptionItem[] {
