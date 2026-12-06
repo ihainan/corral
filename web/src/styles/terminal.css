@@ -397,6 +397,90 @@ html.term-mode body { position: fixed; inset: 0; }
   .term-plain-hint-copy { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
 }
 
+/* OSC 52 remote clipboard confirmation bar (non-blocking, sits above terminal) */
+.term-clip-ask {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--term-line);
+  background: var(--term-chrome);
+  color: var(--term-fg);
+}
+.term-clip-ask.is-warn {
+  background: var(--term-warn-soft, var(--term-chrome));
+}
+.term-clip-ask-info {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.term-clip-ask-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.term-clip-ask-head {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg);
+  font-weight: 500;
+}
+.term-clip-ask-warn {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-warn-text);
+  font-weight: 600;
+}
+.term-clip-ask-preview {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg-2);
+}
+.term-clip-ask-acts {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.term-clip-ask-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  border: 1px solid var(--term-line);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--term-fg);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  cursor: pointer;
+}
+.term-clip-ask-btn:hover { background: var(--term-hover); }
+.term-clip-ask-btn:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 1px; }
+.term-clip-ask-btn.is-allow {
+  border-color: var(--term-accent);
+  background: var(--term-accent-soft);
+  color: var(--term-accent-text);
+}
+@media (pointer: coarse) {
+  .term-clip-ask-btn { min-height: 44px; padding: 6px 12px; }
+}
+
 /* Terminal */
 .term-body { flex: 1; min-height: 0; position: relative; }
 .term-root:has(.term-plain-hint) .term-body { min-height: min(140px, 32dvh); }

@@ -73,6 +73,7 @@ import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
 import { DictationBar } from '../speech/DictationBar'
 import { SpeechNoticeDialog } from '../speech/NoticeDialog'
+import { decideRemoteClipboard, parseOsc52Write, summarizeRemoteClipboard } from '../terminal/remoteClipboard'
 
 const isTouch = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
 
@@ -208,27 +209,6 @@ async function clipboardImage(): Promise<File | null> {
   return null
 }
 
-// remoteCopyLimit bounds the text a program on the host may copy (in base64
-// characters: about 750 KB of text).
-const remoteCopyLimit = 1 << 20
-
-// clipboardText is the text of an OSC 52 "set the clipboard" request
-// ("<targets>;<base64>"), or null for anything else: a request to read the
-// clipboard ("?"), to clear it, one too large, or not UTF-8.
-function clipboardText(data: string): string | null {
-  const i = data.indexOf(';')
-  if (i < 0) return null
-  const b64 = data.slice(i + 1)
-  if (b64 === '' || b64 === '?' || b64.length > remoteCopyLimit) return null
-  try {
-    const bin = atob(b64)
-    return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))) || null
-  } catch {
-    return null
-  }
-}
-
-
 // watch: a session someone else owns and lets this user watch, read-only.
 // What a tab shows of its terminal (see Tabs.tsx).
 export interface TabInfo {
@@ -362,6 +342,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [copyText, setCopyText] = useState<string | null>(null)
   const [copyHint, setCopyHint] = useState(false)
   const copyHintTimerRef = useRef<number | undefined>(undefined)
+  const [clipPrompt, setClipPrompt] = useState<{ id: number; text: string } | null>(null)
+  const clipPromptSeqRef = useRef(0)
+  const sessionClipAllowRef = useRef(false)
+  useEffect(() => {
+    sessionClipAllowRef.current = false
+    setClipPrompt(null)
+  }, [id])
   const [ctxMenu, setCtxMenu] = useState<{ anchor: DOMRect; hasSelection: boolean } | null>(null)
   const [returnTarget, setReturnTarget] = useState(() => parseTerminalReturnTarget(location.search))
   useEffect(() => {
@@ -524,6 +511,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
   }, [id, watch])
   const ended = status === 'ended' || status === 'gone' || status === 'revoked' || end !== null
+  useEffect(() => {
+    if (prefs.remoteClipboard !== 'ask' || ended || watch || !active) setClipPrompt(null)
+  }, [prefs.remoteClipboard, ended, watch, active])
   const showKeybar = isTouch && prefs.keybar && !ended && !watch
   const [owner, setOwner] = useState('') // watching: whose session it is
   const { boot, me } = useSession()
@@ -950,22 +940,24 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     // Programs on the host may put text on this device's clipboard (OSC 52:
     // tmux's copy mode, Claude Code, editors). Only the live output of the
-    // owner's own terminal counts, never replayed output, and nothing is ever
-    // read back. Where the browser allows writing only on a tap (Safari), the
-    // user gets a button to tap.
-    const mayCopy = () => alive && !watch && activeRef.current && prefsConfirmed() && getPrefs().remoteClipboard // (not a tab in the back)
+    // owner's own terminal counts, never replayed output, and read queries
+    // ("?") are unconditionally rejected. In "ask" mode (the default), a
+    // non-blocking confirmation bar appears above the terminal and nothing is
+    // written unless the user explicitly allows it.
+    const canHandleRemoteClip = () => alive && !watch && activeRef.current && prefsConfirmed()
+    const mayCopyNow = () => canHandleRemoteClip() && decideRemoteClipboard(getPrefs().remoteClipboard, sessionClipAllowRef.current) === 'write'
     const remoteCopy = async (text: string) => {
       const n = [...text].length
       try {
         await navigator.clipboard.writeText(text)
         toast(t('term.remoteCopied', { n }))
       } catch {
-        if (!mayCopy()) return
+        if (!mayCopyNow()) return
         toast(t('term.remoteCopyAsk', { n }), false, {
           label: t('term.remoteCopyBtn'),
           // Still this terminal's and still allowed when tapped.
           run: () =>
-            mayCopy()
+            mayCopyNow()
               ? void copyToClipboard(text).then((ok) => toast(ok ? t('term.remoteCopied', { n }) : t('term.remoteCopyFailed'), !ok))
               : toast(t('term.remoteCopyGone'), true),
         })
@@ -1083,9 +1075,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       }),
     )
     const clipSub = term.parser.registerOscHandler(52, (data) => {
-      if (replaying || !mayCopy()) return true
-      const text = clipboardText(data)
-      if (text !== null) void remoteCopy(text)
+      if (replaying || !canHandleRemoteClip()) return true
+      const text = parseOsc52Write(data)
+      if (text === null) return true
+      const decision = decideRemoteClipboard(getPrefs().remoteClipboard, sessionClipAllowRef.current)
+      if (decision === 'write') {
+        void remoteCopy(text)
+      } else if (decision === 'ask') {
+        setClipPrompt({ id: ++clipPromptSeqRef.current, text })
+      }
       return true
     })
     const conn = new TermConnection(id, {
@@ -3520,6 +3518,73 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           <button className="link-btn" onClick={() => takeOverRef.current()}>{t('term.takeOver')}</button>
         </div>
       )}
+      {clipPrompt && !watch && !ended && active && prefs.remoteClipboard === 'ask' && (() => {
+        const summary = summarizeRemoteClipboard(clipPrompt.text)
+        return (
+          <div className={'term-clip-ask' + (summary.hasNewline ? ' is-warn' : '')} role="region" aria-label={t('term.remoteCopyPromptRegion')}>
+            <div className="term-clip-ask-info">
+              <div className="term-clip-ask-meta">
+                <span className="term-clip-ask-head">
+                  {summary.lineCount > 1
+                    ? t('term.remoteCopyPromptLines', { lines: summary.lineCount, n: summary.charCount })
+                    : t('term.remoteCopyPrompt', { n: summary.charCount })}
+                </span>
+                {summary.hasNewline && (
+                  <span className="term-clip-ask-warn">{t('term.remoteCopyNewlineWarn')}</span>
+                )}
+              </div>
+              <code className="term-clip-ask-preview" title={summary.preview}>{summary.preview}</code>
+            </div>
+            <div className="term-clip-ask-acts">
+              <button
+                type="button"
+                className="term-clip-ask-btn is-allow"
+                onClick={() => {
+                  const req = clipPrompt
+                  setClipPrompt(null)
+                  if (!req || watch || ended || !activeRef.current || !prefsConfirmed() || getPrefs().remoteClipboard === 'off') {
+                    toast(t('term.remoteCopyGone'), true)
+                    return
+                  }
+                  const n = [...req.text].length
+                  void copyToClipboard(req.text).then((ok) => toast(ok ? t('term.remoteCopied', { n }) : t('term.remoteCopyFailed'), !ok))
+                  if (!isTouch) termRef.current?.focus()
+                }}
+              >
+                {t('term.remoteCopyAllow')}
+              </button>
+              <button
+                type="button"
+                className="term-clip-ask-btn"
+                onClick={() => {
+                  setClipPrompt(null)
+                  if (!isTouch) termRef.current?.focus()
+                }}
+              >
+                {t('term.remoteCopyDeny')}
+              </button>
+              <button
+                type="button"
+                className="term-clip-ask-btn"
+                onClick={() => {
+                  const req = clipPrompt
+                  setClipPrompt(null)
+                  if (!req || watch || ended || !activeRef.current || !prefsConfirmed() || getPrefs().remoteClipboard === 'off') {
+                    toast(t('term.remoteCopyGone'), true)
+                    return
+                  }
+                  sessionClipAllowRef.current = true
+                  const n = [...req.text].length
+                  void copyToClipboard(req.text).then((ok) => toast(ok ? t('term.remoteCopied', { n }) : t('term.remoteCopyFailed'), !ok))
+                  if (!isTouch) termRef.current?.focus()
+                }}
+              >
+                {t('term.remoteCopyAllowSession')}
+              </button>
+            </div>
+          </div>
+        )
+      })()}
       {imeLines.length > 0 && (
         <div className="ime-debug">
           <button className="btn" onClick={() => void copyToClipboard(imeLines.join('\n'))}>{t('common.copy')}</button>

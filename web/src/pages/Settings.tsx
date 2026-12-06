@@ -2173,6 +2173,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const pinId = useId()
   const ttId = useId()
   const fsId = useId()
+  const clipId = useId()
 
   const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
 
@@ -2450,14 +2451,24 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 checked={prefs.webgl}
                 onChange={(v) => setPrefs({ webgl: v })}
               />
-              <Switch
+              <Setting
                 label={t('settings.remoteClipboard')}
                 hint={t('settings.remoteClipboardHint')}
                 icon={<Clipboard {...ROW_ICON} />}
+                id={clipId}
                 itemId="remoteClipboard"
-                checked={prefs.remoteClipboard}
-                onChange={(v) => setPrefs({ remoteClipboard: v })}
-              />
+              >
+                <Seg
+                  labelledBy={clipId}
+                  value={prefs.remoteClipboard}
+                  options={[
+                    ['off', t('settings.remoteClipboardOff')],
+                    ['ask', t('settings.remoteClipboardAsk')],
+                    ['allow', t('settings.remoteClipboardAllow')],
+                  ]}
+                  onChange={(v) => setPrefs({ remoteClipboard: v })}
+                />
+              </Setting>
               <Switch
                 label={t('settings.screenReader')}
                 hint={t('settings.screenReaderHint')}

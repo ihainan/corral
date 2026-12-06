@@ -12,7 +12,7 @@ import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
-import { local } from '../storage'
+import { local, onClearUserStorage } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
 import { Confirm, copyText, Dialog, isCoarse, LoadError, MenuLayer, useToast, type MenuItem } from '../components/ui'
@@ -125,6 +125,9 @@ const baseKey = (s: SessionInfo) =>
 // The places as written last where storage would not keep them (blocked or
 // full): they hold for this page's life (else the next list undid a move).
 let unstored: string | null = null
+onClearUserStorage(() => {
+  unstored = null
+})
 function writeOrder(order: [string, number][]) {
   const v = JSON.stringify(order)
   local.set(ORDER_KEY, v)

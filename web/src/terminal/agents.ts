@@ -37,12 +37,22 @@ export interface AgentRow {
 // (one stuck, or never back): an hour.
 export const BG_STALE = 60 * 60 * 1000
 
+// Scopes a per-user storage key using the active signed-in user ID (set by
+// storage.ts) without adding a runtime module import so standalone Node tests
+// that transpile agents.ts directly continue to work unchanged.
+function scopedUserKey(base: string): string {
+  const uid = (globalThis as { __corralStorageUid?: number | null }).__corralStorageUid
+  if (typeof uid !== 'number' || !Number.isFinite(uid)) return base
+  const suffix = base.startsWith('corral.') ? base.slice('corral.'.length) : base
+  return `corral.u.${uid}.${suffix}`
+}
+
 // Looked at, on this device, while to be looked at so (by its agent, the
 // time its subagents went out): no longer among those to look at.
 const BG_ACK = 'corral.bgAck'
 function bgAcks(): Record<string, number> {
   try {
-    const v = JSON.parse(localStorage.getItem(BG_ACK) ?? '{}')
+    const v = JSON.parse(localStorage.getItem(scopedUserKey(BG_ACK)) ?? '{}')
     return v && typeof v === 'object' ? v : {}
   } catch {
     return {}
@@ -55,7 +65,7 @@ export function ackBg(key: string, since: number) {
     all[key] = since
     const keys = Object.keys(all)
     for (const k of keys.slice(0, Math.max(0, keys.length - 100))) delete all[k]
-    localStorage.setItem(BG_ACK, JSON.stringify(all))
+    localStorage.setItem(scopedUserKey(BG_ACK), JSON.stringify(all))
   } catch {
     // (not kept: it is to be looked at again on this device)
   }
@@ -200,6 +210,8 @@ export function forgetSessions() {
   visibleHostIds = null
   herdrGens.clear()
   listFailed = false
+  persistedTitlesCache = null
+  persistedTitlesCacheKey = ''
   told()
   visibleHostListeners.forEach((f) => f())
 }
@@ -355,16 +367,24 @@ export function countedAgents(opts?: CountAgentsOpts): { waiting: AgentRow[]; wo
 
 // Persisted read conversation titles keyed by conversation session ID so once
 // an agent's real title is read, sidebar / tabs / status bar / alerts keep it
-// across reloads without jumping back to a fallback name.
+// across reloads without jumping back to a fallback name. Isolated per user ID
+// via scopedUserKey and cleared on sign-out.
 const PERSISTED_TITLES_KEY = 'corral.agentReadTitles.v1'
 const PERSISTED_TITLES_MAX = 200
 let persistedTitlesCache: Map<string, string> | null = null
+let persistedTitlesCacheKey = ''
+
+export function resetPersistedAgentTitles(): void {
+  persistedTitlesCache = null
+  persistedTitlesCacheKey = ''
+}
 
 function loadPersistedTitles(): Map<string, string> {
-  if (persistedTitlesCache) return persistedTitlesCache
+  const storageKey = scopedUserKey(PERSISTED_TITLES_KEY)
+  if (persistedTitlesCache && persistedTitlesCacheKey === storageKey) return persistedTitlesCache
   const map = new Map<string, string>()
   try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PERSISTED_TITLES_KEY) : null
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null
     if (raw) {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) {
@@ -379,6 +399,7 @@ function loadPersistedTitles(): Map<string, string> {
     /* storage unavailable */
   }
   persistedTitlesCache = map
+  persistedTitlesCacheKey = storageKey
   return map
 }
 
@@ -386,6 +407,7 @@ export function persistAgentTitle(sessionId: string | undefined, title: string |
   const sid = (sessionId ?? '').trim()
   const t = (title ?? '').trim()
   if (!sid || !t || sid === '00000000-0000-0000-0000-000000000000') return
+  const storageKey = scopedUserKey(PERSISTED_TITLES_KEY)
   const map = loadPersistedTitles()
   if (map.get(sid) === t) return
   map.delete(sid)
@@ -397,7 +419,7 @@ export function persistAgentTitle(sessionId: string | undefined, title: string |
   }
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(PERSISTED_TITLES_KEY, JSON.stringify([...map.entries()]))
+      localStorage.setItem(storageKey, JSON.stringify([...map.entries()]))
     }
   } catch {
     /* quota exceeded or private mode */

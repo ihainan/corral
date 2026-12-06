@@ -24,7 +24,7 @@ import { composing, foldAllKey, helpKey, jumpKey, onMac, pickKey, RAIL_KEYS, sid
 import { PanelWindow } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
-import { keepNames, keptNames, local, subscribeKeptNames, toggleKeptName } from '../storage'
+import { keepNames, keptNames, local, onClearUserStorage, subscribeKeptNames, toggleKeptName } from '../storage'
 import { useFlip } from '../flip'
 import { CodeSpanOf, FileLinkOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
@@ -223,6 +223,9 @@ const TERM_VIEWS_EVENT = 'corral:term-views'
 // cannot be written (private browsing, storage off or full) the page's own still switches. Not followed from another
 // window: there it would take the same pane's one direct connection from the window in use. Reviews of 36e1069, 5bee264.)
 let termViewsNow: string[] | null = null
+onClearUserStorage(() => {
+  termViewsNow = null
+})
 const termViewsList = () => (termViewsNow ??= keptNames(TERM_VIEWS_KEY))
 const withView = (l: string[], k: string, on: boolean) => [...l.filter((x) => x !== k), ...(on ? [k] : [])].slice(-TERM_VIEWS_MAX)
 const SIDE_W = 288

@@ -65,11 +65,17 @@ function rememberInMemory(hostId: number) {
   }
 }
 
+function plainHintStorageKey(): string {
+  const uid = (globalThis as { __corralStorageUid?: number | null }).__corralStorageUid
+  if (typeof uid !== 'number' || !Number.isFinite(uid)) return PLAIN_HINT_STORAGE_KEY
+  return `corral.u.${uid}.plainHintDismissed`
+}
+
 export function readDismissedPlainHosts(store: StorageLike = browserStorage): number[] {
   const seen = new Set<number>()
   const out: number[] = []
   try {
-    const raw = store.get(PLAIN_HINT_STORAGE_KEY)
+    const raw = store.get(plainHintStorageKey())
     if (raw) {
       const parsed: unknown = JSON.parse(raw)
       if (Array.isArray(parsed)) {
@@ -106,7 +112,7 @@ export function dismissPlainHintHost(hostId: number, store: StorageLike = browse
   const cur = readDismissedPlainHosts(store)
   const next = [...cur.filter((id) => id !== hostId), hostId].slice(-MAX_DISMISSED_HOSTS)
   try {
-    store.set(PLAIN_HINT_STORAGE_KEY, JSON.stringify(next))
+    store.set(plainHintStorageKey(), JSON.stringify(next))
   } catch {
     /* unavailable or full; kept in memoryDismissedHosts for this page session */
   }
@@ -121,7 +127,7 @@ function clearLocalDismissal(hostId: number, store: StorageLike): number[] {
   const cur = readDismissedPlainHosts(store)
   const next = cur.filter((id) => id !== hostId)
   try {
-    store.set(PLAIN_HINT_STORAGE_KEY, JSON.stringify(next))
+    store.set(plainHintStorageKey(), JSON.stringify(next))
   } catch {
     /* ignore */
   }

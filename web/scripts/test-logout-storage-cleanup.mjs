@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+async function transpileTs(code) {
+  try {
+    const mod = await import('node:module')
+    if (typeof mod.stripTypeScriptTypes === 'function') {
+      return mod.stripTypeScriptTypes(code, { mode: 'transform' })
+    }
+  } catch {
+    /* fall back to typescript */
+  }
+  const { default: ts } = await import('typescript')
+  return ts.transpileModule(code, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+}
+
+const toDataUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+
+function makeMockStorage(initial = {}) {
+  const map = new Map(Object.entries(initial))
+  return {
+    _map: map,
+    get length() { return map.size },
+    key(i) { return [...map.keys()][i] ?? null },
+    getItem(k) { return map.has(k) ? map.get(k) : null },
+    setItem(k, v) { map.set(k, String(v)) },
+    removeItem(k) { map.delete(k) },
+    clear() { map.clear() },
+  }
+}
+
+const ls = makeMockStorage()
+const ss = makeMockStorage()
+const deletedCaches = []
+const mockCaches = {
+  async delete(name) {
+    deletedCaches.push(name)
+    return true
+  },
+}
+
+globalThis.localStorage = ls
+globalThis.sessionStorage = ss
+globalThis.caches = mockCaches
+globalThis.window = {
+  localStorage: ls,
+  sessionStorage: ss,
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {},
+}
+
+// Load real storage.ts, paletteLogic.ts, accessHint.ts, chimeRules.ts, and agents.ts (title/bgAck paths).
+const storageMod = await import(toDataUrl(await transpileTs(readSrc('../src/storage.ts'))))
+const paletteMod = await import(toDataUrl(await transpileTs(readSrc('../src/paletteLogic.ts'))))
+const accessHintMod = await import(toDataUrl(await transpileTs(readSrc('../src/terminal/accessHint.ts'))))
+const chimeMod = await import(toDataUrl(await transpileTs(readSrc('../src/terminal/chimeRules.ts'))))
+
+const agentsSrc = readSrc('../src/terminal/agents.ts')
+  .replace("import { useEffect, useState } from 'react'", 'const useEffect = () => {}; const useState = (v) => [typeof v === "function" ? v() : v, () => {}]')
+  .replace("import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'", 'const api = () => Promise.resolve([])')
+  .replace("import { getPrefs, usePrefs } from '../prefs'", 'const getPrefs = () => ({ notifySubagents: "needs" }); const usePrefs = getPrefs')
+  .replace("import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'", 'const isPushConnected = () => false; const isPushHostCovered = () => false; const onPushAgents = () => () => {}; const onPushStateChange = () => () => {}; const watchPushHosts = () => () => {}')
+  .replace("import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'", 'const agentsNextPollDelay = () => 3000; const allVisibleHostsCovered = () => false; const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })')
+  .replace(/^import .* from '\.\/sessionName'\r?\n/m, 'const agentKey = () => ""; const sameAgentKey = () => false;\n')
+  .replace(/^import .* from '\.\/sideState'\r?\n/m, 'const createHerdrGenTracker = () => ({ clear() {}, note() {} }); const hasActiveBgSubagents = () => false; const isSubagentRow = () => false;\n')
+  .replace(/^import .* from '\.\/tmuxRow'\r?\n/m, 'const tmuxRowTitle = () => "";\n')
+const agentsMod = await import(toDataUrl(await transpileTs(agentsSrc)))
+
+// 1. User-scoped isolation: all user-data keys write under corral.u.<uid>.*.
+storageMod.setStorageUser(101)
+ls.setItem('corral.theme', 'dark')
+ls.setItem('corral.lang', 'zh-CN')
+ls.setItem('corral.term.screenReader', '1')
+ls.setItem('corral.dock', JSON.stringify({ open: true, tab: 'files', width: 420, big: false }))
+ls.setItem('corral.convoSide', '1')
+ls.setItem('corral.hostOrder', 'recent')
+ls.setItem('corral.prefs.last', '101')
+ls.setItem('corral.prefs.101', JSON.stringify({ customKeys: [{ label: 'prod', keys: 'ssh prod' }], pinnedAgents: ['1||w1:p1'] }))
+ls.setItem('corral.speech.orgNotice.101', 'p1|Org|m1')
+ss.setItem('corral.drafts', JSON.stringify({ uid: 101, drafts: { s1: 'secret prompt' } }))
+ss.setItem('corral.draft.legacy1', 'old draft')
+ss.setItem('corral.copyShortcutHintShown', '1')
+ss.setItem('corral.settingsY', '240')
+
+// Also plant legacy unscoped keys from before the upgrade.
+ls.setItem('corral.agentReadTitles.v1', JSON.stringify([['old-sess', 'Legacy secret title']]))
+ls.setItem('corral.bgAck', JSON.stringify({ 'legacy|pane': 123 }))
+ls.setItem('corral.sessOpen.legacySess', JSON.stringify({ kind: 'tmux', name: 'ops' }))
+ls.setItem('corral.lastOpen.9', JSON.stringify({ kind: 'herdr', name: 'work' }))
+ls.setItem('corral.chime.legacy', String(Date.now()))
+
+// Plant another user's isolated data to confirm targeted cleanup does not wipe other accounts.
+ls.setItem('corral.prefs.202', JSON.stringify({ customKeys: [{ label: 'b', keys: 'ls' }] }))
+ls.setItem('corral.u.202.agentReadTitles.v1', JSON.stringify([['s-b', 'User B title']]))
+
+// Write user 101 data through real modules.
+agentsMod.persistAgentTitle('sess-101', '修复生产数据库权限问题')
+agentsMod.ackBg('1|work|w1:p1', 1000)
+paletteMod.noteRecentAgent('1|work|w1:p1', 2000)
+accessHintMod.dismissPlainHintHost(7)
+chimeMod.taken('s1:p1:done', 5000, ls)
+storageMod.local.set('corral.agentTabs', JSON.stringify({ v: 2, user: 101, groups: [] }))
+storageMod.local.set('corral.newAgentDirs', JSON.stringify(['/home/alice/secret-repo']))
+storageMod.local.set('corral.sessOpen.s1', JSON.stringify({ kind: 'tmux', name: 'secret-mux' }))
+storageMod.local.set('corral.lastOpen.7', JSON.stringify({ kind: 'herdr', name: 'work' }))
+storageMod.keepNames('corral.convo.sideOpen', ['project:/home/alice/secret-repo'])
+storageMod.session.set('corral.agentFront', 'tab-1')
+storageMod.session.set('corral.agentViewState', JSON.stringify({ focusedGroupId: 'g-1', fronts: {} }))
+
+// Verify every user-data key was written under corral.u.101.*
+assert.ok(ls.getItem('corral.u.101.agentReadTitles.v1')?.includes('修复生产数据库权限问题'))
+assert.ok(ls.getItem('corral.u.101.bgAck')?.includes('1|work|w1:p1'))
+assert.ok(ls.getItem('corral.u.101.recentAgents')?.includes('1|work|w1:p1'))
+assert.equal(ls.getItem('corral.u.101.plainHintDismissed'), '[7]')
+assert.equal(ls.getItem('corral.u.101.chime.s1:p1:done'), '5000')
+assert.ok(ls.getItem('corral.u.101.agentTabs'))
+assert.ok(ls.getItem('corral.u.101.newAgentDirs')?.includes('secret-repo'))
+assert.ok(ls.getItem('corral.u.101.sessOpen.s1')?.includes('secret-mux'))
+assert.ok(ls.getItem('corral.u.101.lastOpen.7')?.includes('work'))
+assert.ok(ls.getItem('corral.u.101.convo.sideOpen')?.includes('secret-repo'))
+assert.equal(ss.getItem('corral.u.101.agentFront'), 'tab-1')
+assert.ok(ss.getItem('corral.u.101.agentViewState'))
+
+// Verify User 202 cannot read User 101's scoped titles / tabs / recent agents.
+storageMod.setStorageUser(202)
+assert.equal(agentsMod.readPersistedAgentTitle('sess-101'), undefined, 'user 202 must not see user 101 titles')
+assert.equal(agentsMod.readPersistedAgentTitle('s-b'), 'User B title', 'user 202 sees own title')
+assert.deepEqual(paletteMod.readRecentAgents(), {}, 'user 202 must not see user 101 recent agents')
+assert.equal(storageMod.local.get('corral.agentTabs'), null, 'user 202 must not see user 101 tabs')
+assert.deepEqual(storageMod.keptNames('corral.convo.sideOpen'), [], 'user 202 must not see user 101 sidebar folds')
+
+// 2. Logout cleanup for User 101 removes all User 101 keys + legacy unscoped keys + SW alerts cache,
+//    while preserving pure UI preferences and other users' isolated keys.
+storageMod.setStorageUser(101)
+let clearListenerCalls = 0
+const unsubClear = storageMod.onClearUserStorage(() => { clearListenerCalls++ })
+
+await storageMod.clearUserStorage(101)
+storageMod.setStorageUser(null)
+agentsMod.forgetSessions()
+accessHintMod.clearPlainHintMemory()
+unsubClear()
+
+assert.equal(clearListenerCalls, 1, 'onClearUserStorage listeners must fire on cleanup')
+assert.deepEqual(deletedCaches, ['corral-alerts'], 'Service Worker alerts cache must be deleted on logout')
+
+// User 101 scoped keys & legacy keys are all gone.
+for (const k of [
+  'corral.prefs.101',
+  'corral.prefs.last',
+  'corral.speech.orgNotice.101',
+  'corral.u.101.agentReadTitles.v1',
+  'corral.u.101.bgAck',
+  'corral.u.101.recentAgents',
+  'corral.u.101.plainHintDismissed',
+  'corral.u.101.chime.s1:p1:done',
+  'corral.u.101.agentTabs',
+  'corral.u.101.newAgentDirs',
+  'corral.u.101.sessOpen.s1',
+  'corral.u.101.lastOpen.7',
+  'corral.u.101.convo.sideOpen',
+  'corral.agentReadTitles.v1',
+  'corral.bgAck',
+  'corral.sessOpen.legacySess',
+  'corral.lastOpen.9',
+  'corral.chime.legacy',
+]) {
+  assert.equal(ls.getItem(k), null, `localStorage key ${k} must be cleared on logout`)
+}
+
+for (const k of [
+  'corral.drafts',
+  'corral.draft.legacy1',
+  'corral.u.101.agentFront',
+  'corral.u.101.agentViewState',
+]) {
+  assert.equal(ss.getItem(k), null, `sessionStorage key ${k} must be cleared on logout`)
+}
+
+// Pure UI preferences remain untouched.
+assert.equal(ls.getItem('corral.theme'), 'dark')
+assert.equal(ls.getItem('corral.lang'), 'zh-CN')
+assert.equal(ls.getItem('corral.term.screenReader'), '1')
+assert.ok(ls.getItem('corral.dock'))
+assert.equal(ls.getItem('corral.convoSide'), '1')
+assert.equal(ls.getItem('corral.hostOrder'), 'recent')
+assert.equal(ss.getItem('corral.copyShortcutHintShown'), '1')
+assert.equal(ss.getItem('corral.settingsY'), '240')
+
+// Other user's isolated keys were not clobbered by User 101's logout.
+assert.ok(ls.getItem('corral.prefs.202'))
+assert.ok(ls.getItem('corral.u.202.agentReadTitles.v1'))
+
+// 3. Passive session expiry / admin disable discovered on fresh reload (bootstrap returns user=null):
+//    clearUserStorage(null) discovers the last signed-in user from corral.prefs.last and wipes their keys.
+ls.setItem('corral.prefs.last', '202')
+ls.setItem('corral.u.202.newAgentDirs', JSON.stringify(['/srv/private']))
+await storageMod.clearUserStorage(null)
+assert.equal(ls.getItem('corral.prefs.last'), null)
+assert.equal(ls.getItem('corral.prefs.202'), null)
+assert.equal(ls.getItem('corral.u.202.agentReadTitles.v1'), null)
+assert.equal(ls.getItem('corral.u.202.newAgentDirs'), null)
+assert.equal(ls.getItem('corral.theme'), 'dark', 'device theme still preserved after passive expiry cleanup')
+
+// 4. Wiring checks across app.tsx, Admin.tsx, connection.ts, and sw.js.
+const appSrc = readSrc('../src/app.tsx')
+assert.ok(appSrc.includes('clearUserStorage(prevUid)'), 'app.tsx clears user storage on sign-out and 401 unauthorized')
+assert.ok(appSrc.includes('clearUserStorage(prevId)'), 'app.tsx clears previous user storage on account transition')
+assert.ok(appSrc.includes('clearUserStorage(null)'), 'app.tsx clears stale user storage when bootstrap returns no user')
+assert.ok(appSrc.includes('setStorageUser(b.user.id)'), 'app.tsx sets storage user scope on bootstrap')
+assert.ok(appSrc.includes('await storageCleared'), 'app.tsx awaits SW cache deletion before SSO logout redirect')
+
+const adminSrc = readSrc('../src/pages/Admin.tsx')
+assert.ok(adminSrc.includes('clearUserStorage(u.id)'), 'Admin.tsx clears user storage on self logout-all')
+
+const connSrc = readSrc('../src/terminal/connection.ts')
+assert.ok(connSrc.includes('await clearUserStorage(null)'), 'connection.ts clears user storage before 401 redirect')
+
+const swSrc = readSrc('../public/sw.js')
+assert.ok(swSrc.includes("url.pathname.startsWith('/api/')"), 'sw.js never caches /api/ responses')
+assert.ok(swSrc.includes('caches.delete(ALERTS)'), 'sw.js deletes ALERTS cache on account sign-out/switch')
+
+console.log('logout-storage-cleanup: all tests passed')

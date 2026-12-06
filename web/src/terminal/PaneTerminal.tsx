@@ -225,6 +225,8 @@ export function PaneTerminal({
       if (data && keyGate.consume()) onInputRef.current?.()
       sendBytesRef.current(data)
     })
+    // Embedded pane terminals never allow remote OSC 52 clipboard reads or writes.
+    const osc52Sub = term.parser.registerOscHandler(52, () => true)
 
     const ta = term.textarea
     const onFocus = () => setTaking(true)
@@ -278,6 +280,7 @@ export function PaneTerminal({
       ro.disconnect()
       keyGate.reset()
       dataSub.dispose()
+      osc52Sub.dispose()
       ta?.removeEventListener('focus', onFocus)
       ta?.removeEventListener('blur', onBlur)
       ta?.removeEventListener('paste', onPaste)
