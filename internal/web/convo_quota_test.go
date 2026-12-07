@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,13 +212,19 @@ func TestQuotaRead(t *testing.T) {
 // sets it going; and with no nice there, it starts all the same.
 func TestQuotaRefreshOnTheHost(t *testing.T) {
 	home := t.TempDir()
+	emptyProc := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
 	seen := filepath.Join(home, "asked")
 	os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+seen+"\n"), 0o755)
 	run := func() {
 		c := exec.Command("sh", "-c", quotaRefreshCommand(0))
-		c.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+		c.Env = append(os.Environ(),
+			"HOME="+home,
+			"CLAUDE_CONFIG_DIR=",
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=",
+			"CORRAL_TEST_PROC_ROOT="+emptyProc,
+		)
 		if err := c.Run(); err != nil {
 			t.Fatal(err)
 		}
@@ -250,6 +257,7 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 	}
 
 	home := t.TempDir()
+	emptyProc := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
 	seen := filepath.Join(home, "asked")
@@ -257,7 +265,7 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 
 	// 1. Shell environment sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
 	c1 := exec.Command("sh", "-c", quotaRefreshCommand(0))
-	c1.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	c1.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CORRAL_TEST_PROC_ROOT="+emptyProc)
 	out1, err := c1.Output()
 	if err != nil {
 		t.Fatalf("shell env skip run failed: %v", err)
@@ -270,80 +278,72 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 	}
 
 	// 2. Target Claude process /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
-	if _, err := os.Stat("/proc/self/environ"); err == nil {
-		sleeper := exec.Command("sh", "-c", "sleep 10")
-		sleeper.Env = append(os.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
-		if err := sleeper.Start(); err != nil {
-			t.Fatalf("start sleeper: %v", err)
-		}
-		c2 := exec.Command("sh", "-c", quotaRefreshCommand(int64(sleeper.Process.Pid)))
-		c2.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
-		out2, err := c2.Output()
-		_ = sleeper.Process.Kill()
-		_ = sleeper.Wait()
-		if err != nil {
-			t.Fatalf("proc environ skip run failed: %v", err)
-		}
-		if strings.TrimSpace(string(out2)) != "skipped" {
-			t.Fatalf("expected skipped output for pid, got %q", string(out2))
-		}
-		if b, _ := os.ReadFile(seen); len(b) != 0 {
-			t.Fatalf("claude must not run when /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
-		}
+	//    Use a synthetic /proc root so host processes never interfere.
+	pidProc := t.TempDir()
+	const targetPID = 4242
+	pidDir := filepath.Join(pidProc, fmt.Sprintf("%d", targetPID))
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2 := exec.Command("sh", "-c", quotaRefreshCommand(targetPID))
+	c2.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=", "CORRAL_TEST_PROC_ROOT="+pidProc)
+	out2, err := c2.Output()
+	if err != nil {
+		t.Fatalf("proc environ skip run failed: %v", err)
+	}
+	if strings.TrimSpace(string(out2)) != "skipped" {
+		t.Fatalf("expected skipped output for pid, got %q", string(out2))
+	}
+	if b, _ := os.ReadFile(seen); len(b) != 0 {
+		t.Fatalf("claude must not run when /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+	}
 
-		// 3. pid == 0 (e.g. manual refresh from Subscriptions page without opening
-		//    the conversation): host scan finds a running user-owned `claude` process
-		//    with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and skips.
-		if sleepBin, err := exec.LookPath("sleep"); err == nil {
-			fakeProcDir := t.TempDir()
-			fakeClaudeProc := filepath.Join(fakeProcDir, "claude")
-			if err := os.Symlink(sleepBin, fakeClaudeProc); err != nil {
-				t.Fatalf("symlink sleep -> claude: %v", err)
-			}
-			clProc := exec.Command(fakeClaudeProc, "10")
-			clProc.Env = append(os.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "SECRET_TOKEN=must-not-leak")
-			if err := clProc.Start(); err != nil {
-				t.Fatalf("start fake claude proc: %v", err)
-			}
-			c3 := exec.Command("sh", "-c", quotaRefreshCommand(0))
-			c3.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
-			out3, err := c3.Output()
-			if err != nil {
-				_ = clProc.Process.Kill()
-				_ = clProc.Wait()
-				t.Fatalf("pid=0 proc scan skip run failed: %v", err)
-			}
-			if strings.TrimSpace(string(out3)) != "skipped" || strings.Contains(string(out3), "must-not-leak") {
-				_ = clProc.Process.Kill()
-				_ = clProc.Wait()
-				t.Fatalf("expected clean 'skipped' output from proc scan, got %q", string(out3))
-			}
+	// 3. pid == 0 (e.g. manual refresh from Subscriptions page without opening
+	//    the conversation): host scan finds a running user-owned `claude` process
+	//    with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and skips.
+	scanProc := t.TempDir()
+	clDir := filepath.Join(scanProc, "4243")
+	if err := os.MkdirAll(clDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uid := os.Getuid()
+	if err := os.WriteFile(filepath.Join(clDir, "comm"), []byte("claude\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clDir, "status"), []byte(fmt.Sprintf("Name:\tclaude\nUid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clDir, "environ"), []byte("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\x00SECRET_TOKEN=must-not-leak\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c3 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c3.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=", "CORRAL_TEST_PROC_ROOT="+scanProc)
+	out3, err := c3.Output()
+	if err != nil {
+		t.Fatalf("pid=0 proc scan skip run failed: %v", err)
+	}
+	if strings.TrimSpace(string(out3)) != "skipped" || strings.Contains(string(out3), "must-not-leak") {
+		t.Fatalf("expected clean 'skipped' output from proc scan, got %q", string(out3))
+	}
 
-			// 3b. Stale/dead positive pid: /proc/<pid>/environ is gone, but the host
-			//     scan must still run and find the user's live `claude` process with
-			//     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1.
-			deadProc := exec.Command("sh", "-c", "exit 0")
-			if err := deadProc.Run(); err != nil {
-				_ = clProc.Process.Kill()
-				_ = clProc.Wait()
-				t.Fatalf("run short-lived proc for stale pid: %v", err)
-			}
-			stalePID := int64(deadProc.Process.Pid)
-			c3b := exec.Command("sh", "-c", quotaRefreshCommand(stalePID))
-			c3b.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
-			out3b, err := c3b.Output()
-			_ = clProc.Process.Kill()
-			_ = clProc.Wait()
-			if err != nil {
-				t.Fatalf("stale positive pid proc scan skip run failed: %v", err)
-			}
-			if strings.TrimSpace(string(out3b)) != "skipped" || strings.Contains(string(out3b), "must-not-leak") {
-				t.Fatalf("expected clean 'skipped' output for stale pid=%d, got %q", stalePID, string(out3b))
-			}
-			if b, _ := os.ReadFile(seen); len(b) != 0 {
-				t.Fatalf("claude must not run when proc scan finds CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
-			}
-		}
+	// 3b. Stale/dead positive pid: /proc/<pid>/environ is gone, but the host
+	//     scan must still run and find the user's live `claude` process with
+	//     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1.
+	const stalePID = 99999
+	c3b := exec.Command("sh", "-c", quotaRefreshCommand(stalePID))
+	c3b.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=", "CORRAL_TEST_PROC_ROOT="+scanProc)
+	out3b, err := c3b.Output()
+	if err != nil {
+		t.Fatalf("stale positive pid proc scan skip run failed: %v", err)
+	}
+	if strings.TrimSpace(string(out3b)) != "skipped" || strings.Contains(string(out3b), "must-not-leak") {
+		t.Fatalf("expected clean 'skipped' output for stale pid=%d, got %q", stalePID, string(out3b))
+	}
+	if b, _ := os.ReadFile(seen); len(b) != 0 {
+		t.Fatalf("claude must not run when proc scan finds CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
 	}
 
 	// 4. ~/.claude/settings.json sets env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -> must skip on host without leaking secrets.
@@ -352,7 +352,7 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 	settingsPath := filepath.Join(cfgDir, "settings.json")
 	os.WriteFile(settingsPath, []byte(`{"apiKey":"sk-settings-secret","env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}}`), 0o600)
 	c4 := exec.Command("sh", "-c", quotaRefreshCommand(0))
-	c4.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+	c4.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=", "CORRAL_TEST_PROC_ROOT="+emptyProc)
 	out4, err := c4.Output()
 	if err != nil {
 		t.Fatalf("settings.json skip run failed: %v", err)
@@ -367,7 +367,7 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 
 	// 5. When unset (or =0), claude runs normally.
 	c5 := exec.Command("sh", "-c", quotaRefreshCommand(0))
-	c5.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0")
+	c5.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0", "CORRAL_TEST_PROC_ROOT="+emptyProc)
 	if err := c5.Run(); err != nil {
 		t.Fatalf("normal run failed: %v", err)
 	}

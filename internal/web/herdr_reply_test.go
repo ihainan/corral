@@ -147,6 +147,12 @@ func (f *fakeHerdr) setScreen(s string) {
 	f.mu.Unlock()
 }
 
+func (f *fakeHerdr) setRecent(s string) {
+	f.mu.Lock()
+	f.recent = s
+	f.mu.Unlock()
+}
+
 func (f *fakeHerdr) setSnapshot(panes, agents []any) {
 	f.mu.Lock()
 	f.panes, f.agents = panes, agents
