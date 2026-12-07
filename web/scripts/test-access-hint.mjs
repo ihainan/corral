@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const logicPath = fileURLToPath(new URL('../src/terminal/accessHint.ts', import.meta.url))
 const logicSrc = readFileSync(logicPath, 'utf8')

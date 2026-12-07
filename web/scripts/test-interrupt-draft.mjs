@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const src = readFileSync(fileURLToPath(new URL('../src/terminal/interruptDraft.ts', import.meta.url)), 'utf8')
 const js = ts.transpileModule(src, {

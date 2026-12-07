@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const convoPath = fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url))
 const convoSrc = readFileSync(convoPath, 'utf8')

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 function loadTS(relPath, transforms = []) {
   const full = fileURLToPath(new URL(relPath, import.meta.url))

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const loadTS = async (rel, patch = (s) => s) => {
   const src = patch(readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8'))
