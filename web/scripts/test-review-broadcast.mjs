@@ -13,7 +13,7 @@ async function transpileTs(code) {
   } catch {
     /* fall back to typescript */
   }
-  const { default: ts } = await import('typescript')
+  const { default: ts } = await import('typescript-api')
   return ts.transpileModule(code, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText
