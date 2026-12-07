@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:889d1d6099b1 -->
+<!-- i18n-source: docs/operations.md sha256:de58f322d142 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -152,7 +152,7 @@ docker start corral
 - **非 Linux 主机或 `/proc` 受限（`noproc`）**：智能体发现需要读取 `/proc/<pid>/stat`、`/proc/<pid>/cmdline`、`/proc/<pid>/environ`、`/proc/<pid>/cwd` 与 `/proc/<pid>/fd`。在 macOS、BSD 或挂载了严格 `hidepid` 规则而阻止读取自身 `/proc` 条目的 Linux 主机上，Corral 会收到 `noproc` 并仅提供终端访问。
 - **缺少 `python3` 或 `sqlite3`（`no_reader`）**：读取 OpenCode 与 Devin 对话（以及 Antigravity 与 Codex 的 SQLite 元数据/历史会话列表）会在目标主机上调用 `python3 -I` 及其标准库 `sqlite3` 模块。请在目标主机安装 `python3`（若发行版单独拆包，还需安装 `python3-sqlite3`）。
 - **会话类型与嵌套限制**：在 Linux 主机上，`herdr` 与已打开的 `tmux` 会话都会在智能体列表中生成逐窗格条目（对于 `tmux`，仅扫描当前已在 Corral 中打开的会话；未检测到智能体的已打开 `tmux` 会话显示在**其他**分组下）。在二跳 SSH 会话、`docker exec` 容器内部或嵌套 `tmux` 会话中启动的智能体无法通过宿主机的 `/proc` 进程树建立关联。详见[主机要求与能力](hosts.md)。
-- **主机辅助进程（`corrald`）**：若目标主机已启用 `corrald` 但状态更新停滞，可查看目标主机上的 `~/.local/state/corral/corrald/<machine-id>/corrald.log`，或检查网关是否设置了 `CORRAL_CORRALD_DISABLED=on`。
+- **主机辅助进程（`corrald`）**：若目标主机已启用 `corrald` 但状态更新停滞，可查看目标主机上的 `~/.local/state/corral/corrald/<machine-id>/corrald.log`，或检查网关是否设置了 `CORRAL_CORRALD_DISABLED=on`。在主机页使用**换成网关自带的版本**（`POST /api/hosts/{id}/corrald/update`，`replace: true`）会通过 `corrald install --replace` 安装本网关自带的 `corrald`，即使其 release 号低于主机上原有版本也会切换 `~/.local/lib/corral/corrald` 入口符号链接（并同步更新 `install.json` 与 `README.txt`），主机重启后仍会保持该版本；网关侧 `CORRAL_CORRALD_DIR` 中的 `corrald` 二进制需支持 `--replace`，否则会明确报错（`unsupported_replace`）。
 
 ### 回答卡片被拒与排查
 

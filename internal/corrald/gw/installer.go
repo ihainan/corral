@@ -394,7 +394,8 @@ func waitBusyRetry(ctx context.Context, d time.Duration, isCancelled func() bool
 }
 
 // StageAndInstall uploads, verifies, selftests, and installs corrald on the host.
-// On upgrade=true it passes --upgrade so the symlink is not switched until handoff.
+// On opts.Upgrade it passes --upgrade so the symlink is not switched until handoff.
+// On opts.Replace it passes --replace so the symlink switches even to a lower release.
 func StageAndInstall(
 	ctx context.Context,
 	c *ssh.Client,
@@ -402,12 +403,12 @@ func StageAndInstall(
 	probe *HostProbe,
 	bin *ArchBinary,
 	opID, gatewayID, byUser string,
-	upgrade bool,
+	opts InstallOptions,
 	onStep func(step string),
 	isCancelled func() bool,
 	verifyHook func(actual string) string,
 ) (installedBin string, fail *OpFailure) {
-	return StageAndInstallWithRetry(ctx, c, dist, probe, bin, opID, gatewayID, byUser, upgrade, DefaultBusyRetryPolicy, onStep, isCancelled, verifyHook)
+	return StageAndInstallWithRetry(ctx, c, dist, probe, bin, opID, gatewayID, byUser, opts, DefaultBusyRetryPolicy, onStep, isCancelled, verifyHook)
 }
 
 // StageAndInstallWithRetry is StageAndInstall with a configurable busy retry policy.
@@ -418,12 +419,21 @@ func StageAndInstallWithRetry(
 	probe *HostProbe,
 	bin *ArchBinary,
 	opID, gatewayID, byUser string,
-	upgrade bool,
+	opts InstallOptions,
 	busyRetry BusyRetryPolicy,
 	onStep func(step string),
 	isCancelled func() bool,
 	verifyHook func(actual string) string,
 ) (installedBin string, fail *OpFailure) {
+	if opts.Upgrade && opts.Replace {
+		return "", &OpFailure{
+			Code:      "invalid_args",
+			Detail:    "upgrade and replace install options are mutually exclusive",
+			MachineID: probe.MachineID,
+			OS:        probe.OS,
+			Arch:      probe.Arch,
+		}
+	}
 	stageDir := probe.StateDir + "/stage-" + opID
 	stageBin := stageDir + "/corrald"
 	stageVerified := false
@@ -581,7 +591,7 @@ func StageAndInstallWithRetry(
 	var inErr error
 	var inFields map[string]string
 	for attempt := 0; ; attempt++ {
-		inRes, inErr = runSSH(ctx, c, InstallCommand(stageBin, stageDir, opID, gatewayID, byUser, upgrade), 16<<10, sshx.ExecOptions{})
+		inRes, inErr = runSSH(ctx, c, InstallCommand(stageBin, stageDir, opID, gatewayID, byUser, opts), 16<<10, sshx.ExecOptions{})
 		inFields = ParseKeyValues(inRes.Out)
 		if inFields["error"] == proto.ErrBusy && attempt < maxRetries {
 			if waitBusyRetry(ctx, iv, isCancelled) {
@@ -605,10 +615,21 @@ func StageAndInstallWithRetry(
 		if !inRes.Ended {
 			return "", &OpFailure{Code: "disconnected", Detail: errStr(inErr), MachineID: probe.MachineID, OS: probe.OS, Arch: probe.Arch, Left: left}
 		}
+		detail := firstNonEmpty(inFields["detail"], inFields["error"], errStr(inErr))
+		if opts.Replace && isUnsupportedReplaceFlagErr(inFields["error"], inFields["detail"]) {
+			return "", &OpFailure{
+				Code:      "unsupported_replace",
+				Detail:    fmt.Sprintf("bundled corrald binary does not support --replace (update CORRAL_CORRALD_DIR to match gateway): %s", detail),
+				MachineID: probe.MachineID,
+				OS:        probe.OS,
+				Arch:      probe.Arch,
+				Left:      left,
+			}
+		}
 		code := classifyInstallErr(inFields["error"], inFields["detail"])
 		return "", &OpFailure{
 			Code:      code,
-			Detail:    firstNonEmpty(inFields["detail"], inFields["error"], errStr(inErr)),
+			Detail:    detail,
 			MachineID: probe.MachineID,
 			OS:        probe.OS,
 			Arch:      probe.Arch,
@@ -972,6 +993,13 @@ func classifySelftestErr(code, detail string, err error) string {
 	default:
 		return "start_failed"
 	}
+}
+
+func isUnsupportedReplaceFlagErr(code, detail string) bool {
+	if code != "invalid_args" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(detail), "replace")
 }
 
 func classifyInstallErr(code, detail string) string {

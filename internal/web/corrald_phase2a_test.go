@@ -3724,7 +3724,7 @@ func TestCorraldFix12_ChecksumMismatchNeverExecutesStagedBinary(t *testing.T) {
 
 		_, fail := gw.StageAndInstallWithRetry(
 			context.Background(), sshCl, badDist, probe, bin,
-			"1202000000000001", "gw-fix12.local", "admin", false,
+			"1202000000000001", "gw-fix12.local", "admin", gw.InstallOptions{},
 			gw.BusyRetryPolicy{}, nil, nil, nil,
 		)
 		if fail == nil || fail.Code != "checksum_mismatch" {

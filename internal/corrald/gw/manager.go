@@ -2905,7 +2905,7 @@ func (m *Manager) runInstallWithSSH(ctx context.Context, rop *runningOp, op *sto
 		}
 	}
 
-	_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+	_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 	if sfail != nil {
 		if sfail.Code == "cancelled" || isCancelled() {
 			m.finishOpCancelled(op, ch)
@@ -3322,13 +3322,15 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		return
 	}
 
-	// Replace mode (from incompatible state): stop current daemon, install non-upgrade, start.
+	// Replace mode (from incompatible state or explicit gateway replacement):
+	// stop current daemon, install with --replace so the shared symlink switches
+	// even to a lower release, then start.
 	if replace {
 		if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
 			m.closeSharedConn(sc, true)
 		}
 		_, _ = runSSH(ctx, sshClient, StopCommand(probe.CurrentBin), 4096, sshx.ExecOptions{})
-		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{Replace: true}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 		if sfail != nil {
 			if isCancelled() {
 				return
@@ -3337,6 +3339,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			ch.LastError = encodeLastError(sfail)
 			op.State = OpFailed
 			op.ErrorCode = sfail.Code
+			op.Detail = encodeOpDetail(opDetailPayload{Message: sfail.Detail, Left: sfail.Left})
 			_, _ = m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
 			return
 		}
@@ -3413,7 +3416,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	}
 
 	runColdStartUpgrade := func() {
-		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 		if sfail != nil {
 			if sfail.Code == "cancelled" || isCancelled() {
 				return
@@ -3623,7 +3626,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	}
 
 	// Live daemon present: stage & install with --upgrade (symlink untouched until v2 READY).
-	installedBin, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, true, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+	installedBin, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{Upgrade: true}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 	if sfail != nil {
 		if sfail.Code == "cancelled" || isCancelled() {
 			return
