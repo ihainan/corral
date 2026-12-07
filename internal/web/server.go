@@ -80,7 +80,8 @@ type Server struct {
 	replies                  paneReplies       // answers to agents in herdr panes
 	countdowns               screenCountdowns  // remembered countdown prompt digests for host-side replycd gate
 	semScreens               semScreenStore    // remembered semantic prompt + tool_use instance per screen digest
-	permHooks                permHookStore     // pending & recently resolved Claude Code PermissionRequest hooks
+	permHooks                permHookStore     // pending & recently resolved structured permission requests
+	codexPerms               codexPermWatcher  // active Corral-known Codex threads synced to corrald
 	replyRefusals            replyRefusalStore // bounded in-memory answer-card refusal evidence (admin only)
 	rewinds                  rewindStore       // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed                sync.Map          // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
@@ -254,6 +255,7 @@ func New(d Deps) *Server {
 		s.removeReconnectingSession(sess)
 		sshx.SetBusyObserver(sess.Client(), nil)
 		s.onSessionEndedForCorrald(sess)
+		s.codexPerms.forgetSession(s, sess.ID)
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
@@ -277,6 +279,7 @@ func New(d Deps) *Server {
 		s.forgetUserHerdrInstall(userID)
 		s.corraldHints.forgetUser(userID)
 		s.permHooks.forgetUser(userID)
+		s.codexPerms.forgetUser(s, userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
@@ -1096,6 +1099,23 @@ func readJSON(r *http.Request, v any) error {
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the JSON body")
+	}
+	return nil
+}
+
+func readJSONWithNumbers(r *http.Request, v any) error {
+	ct := r.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "application/json") {
+		return errors.New("expected application/json")
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
 		return err
 	}

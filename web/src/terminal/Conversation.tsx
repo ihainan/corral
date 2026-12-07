@@ -63,6 +63,7 @@ import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, Convo
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { resolveWorkRunningState } from './workState'
 import { dismissDefaultTranslateNotice, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
@@ -372,6 +373,8 @@ export function ConversationView({
   pending,
   onReply,
   ask,
+  awaitingApproval,
+  awaitingApprovalSince,
   renderSubAsk,
   onStop,
   stop,
@@ -435,6 +438,8 @@ export function ConversationView({
   pending: ConvoPending[]
   onReply?: () => void // (the agent waits for an answer: a bar to open the reply)
   ask?: ReactNode // (it waits, and is answered here: over the composer)
+  awaitingApproval?: boolean // (a main-agent approval card is waiting for the user even if pane status still reports working)
+  awaitingApprovalSince?: number // (when the waiting approval request was created, ms)
   renderSubAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode
   onStop?: () => void // (it works: press Esc in its pane)
   stop?: string // what became of the last stop pressed, to say
@@ -498,8 +503,7 @@ export function ConversationView({
   } | null
 }) {
   const kActive = keysActive ?? active
-  const working = agent?.status === 'working'
-  const waits = agent?.status === 'blocked'
+  const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
   // The list beside the thread: where the view is wide enough, unless folded away (kept on this device).
   const root = useRef<HTMLDivElement>(null)
   // On the workbench (its page's root says so: 760 and up, the tabs): the
@@ -2171,13 +2175,14 @@ export function ConversationView({
       </>
     )
 
+  const effectiveStatus = waits && agent?.status === 'working' ? 'blocked' : agent?.status
   let status = agent
     ? t(
-        agent.exited && agent.status !== 'working' && agent.status !== 'blocked'
+        agent.exited && effectiveStatus !== 'working' && effectiveStatus !== 'blocked'
           ? 'convo.status.exited'
-          : agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked'
+          : agent.interrupted && effectiveStatus !== 'working' && effectiveStatus !== 'blocked'
             ? 'convo.status.interrupted'
-            : (`convo.status.${agent.status}` as I18nKey),
+            : (`convo.status.${effectiveStatus}` as I18nKey),
       )
     : ''
   let workedFor = ''
@@ -2586,7 +2591,7 @@ export function ConversationView({
           )}
           {inWb && runsAt(true)}
           {(() => {
-            const cls = 'convo-bar-status' + (agent && !convo.failing && !stop ? ' is-' + (agent.bg === 'running' || agent.bg === 'checking' ? 'working' : answered && waits ? 'answered' : agent.status) : '')
+            const cls = 'convo-bar-status' + (agent && !convo.failing && !stop ? ' is-' + (agent.bg === 'running' || agent.bg === 'checking' ? 'working' : answered && waits ? 'answered' : effectiveStatus) : '')
             const says = (
               <>
                 {working && !convo.failing && !stop && <span className="convo-spin" aria-hidden="true" />}
@@ -2993,7 +2998,7 @@ export function ConversationView({
               <ShowTerminal.Provider value={onShowTerminal}>
                 <OpenSub.Provider value={openSub}>
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
-                    <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : undefined}>
+                    <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
                       <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
                     </WaitSince.Provider>
                   </SubSummaryCtx.Provider>

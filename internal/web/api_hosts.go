@@ -834,6 +834,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 	s.forgetHostCode(u.ID, h.ID)
 	s.forgetHostHerdrInstall(u.ID, h.ID)
 	s.corraldHints.forgetHost(u.ID, h.ID)
+	s.codexPerms.forgetHost(u.ID, h.ID)
 	s.terms.CloseHost(u.ID, h.ID, "host deleted")
 	if h.Auth == store.AuthPassword && h.CredentialID != nil {
 		_ = s.store.DeleteCredential(r.Context(), u.ID, *h.CredentialID)

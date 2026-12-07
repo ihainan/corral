@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:de58f322d142 -->
+<!-- i18n-source: docs/operations.md sha256:79f8d36a8393 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -167,6 +167,16 @@ docker start corral
   - 同一轮次中并行发起的两条完全相同的命令，它们的卡片可能会互相错位。
   - `ExitPlanMode` 的终端专属操作（例如按 `Ctrl+G` 用编辑器修改计划文件，或开启 `showClearContextOnPlanAccept` 时的清空上下文并批准）无法通过钩子触发；需要时可点击**转到终端处理**。超过 256 KiB 的计划在卡片中只显示开头，超过 2 MiB 的计划直接回退到终端屏幕路径。
   - 主密钥轮换完成并移除旧密钥后，轮换前启动的智能体会继续正常运行，但它们的提问会改为显示基于终端屏幕的卡片，直到重启这些智能体为止。
+- **Codex app-server 结构化审批与提问（`codex_app_server`）**：当主机上的 `corrald` 声明支持 `codex_app_server` 能力，且用户已在主机页面同意清单中的 `reads:codex-app-server` 与 `egress:codex-app-server` 权限项时，`corrald` **仅在 Corral 已知的 Codex 对话运行期间**通过 WebSocket 连接当前用户的 Codex app-server 守护进程控制套接字（`~/.codex/app-server-control/app-server-control.sock`，或 `$CODEX_HOME` 下的对应路径）。这个连接只指向本机的这个 unix 套接字，`corrald` 依然不监听网络端口，除网关外也不发起任何网络连接。不会修改任何用户配置文件（如 `~/.codex/config.toml`），Corral 启动 Codex 时仅传入 `--model`、`--worktree`、`resume` 或 `fork` 以保持守护进程模式开启。连接后会对已识别的线程执行 `thread/resume` 回放待处理请求，并以结构化卡片呈现命令审批（展示目录、命令与原因）、文件修改审批（展示文件列表与差异）、1–3 题提问（`requestUserInput`）、运行时权限申请以及简单表单型 MCP 补充信息请求，提供**允许 / 本会话都允许 / 拒绝 / 取消本轮**选项。采用先答先生效：在终端作答后会通过 `serverRequest/resolved` 广播关闭网页卡片，在网页作答后 TUI 弹窗也会随之关闭；审批决定记入 `session.permission_answer` 审计日志（`agent: "codex"`），不记录命令或回答正文。对话结束或断开时，`corrald` 会调用 `thread/unsubscribe`，在无活跃 Codex 窗格时关闭控制套接字连接。
+
+  已知限制：
+  - 以内嵌模式启动的 Codex 会话（使用 `--no-daemon`、`--profile`、`--strict-config`、`--dangerously-bypass-hook-trust` 或非 `features.*` 的 `-c` 覆盖参数）不经过守护进程控制套接字，将自动回退到终端屏幕路径。
+  - Codex 的「Implement this plan?」计划确认属于 TUI 本地交互，继续使用终端屏幕路径。
+  - 仅限人工确认的 `HumanCommand` 审批不会被 `corrald` 订阅或拦截，需直接在终端处理。
+  - 复杂的 MCP 补充信息请求（如 URL/OAuth 模式、嵌套结构或不受支持的字段类型）不支持在卡片内提交，卡片提供**在终端处理**（释放结构化卡片）以及拒绝/取消选项。
+  - 低于 `0.164` 版本的 Codex、控制套接字不可用或出现任何协议错误时，都会自动回退到屏幕路径，不会阻塞在终端作答。
+  - 主机上同一账号下的其他进程同样可以访问 Codex 控制套接字和本地 `corrald` 套接字。
+  - 当终端与网页卡片在同一瞬间作答时，最终以哪一方为准由 Codex app-server 守护进程决定。
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
 - **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。

@@ -203,7 +203,8 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 }
 
 func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *proto.HelloResult) {
-	if m == nil || sc == nil || client == nil || hello == nil || !hello.HasFeature(proto.FeaturePermissionHook) {
+	if m == nil || sc == nil || client == nil || hello == nil ||
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer)) {
 		return
 	}
 	m.watchCbMu.RLock()

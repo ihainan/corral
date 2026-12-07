@@ -365,6 +365,15 @@ type sharedConn struct {
 	watchReconciling    bool
 	watchReconcileAgain bool
 
+	// Codex app-server watched threads merged across all host records sharing
+	// this corrald connection (versioned per connection).
+	codexMu         sync.Mutex
+	codexByHost     map[int64][]proto.CodexWatchThread
+	codexSeq        uint64
+	codexLastAckSeq uint64
+	codexLastClient *Client
+	codexLastSent   []proto.CodexWatchThread
+
 	// Lifecycle coordination.
 	intentionalClose bool
 	reconnecting     bool
@@ -383,6 +392,7 @@ func newSharedConn(key connKey) *sharedConn {
 		capFailures:       make(map[string]int),
 		capDegraded:       make(map[string]bool),
 		watchCoveredHosts: make(map[int64]struct{}),
+		codexByHost:       make(map[int64][]proto.CodexWatchThread),
 		stopCh:            make(chan struct{}),
 	}
 }
@@ -685,19 +695,33 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 	}
 	// Enforce consented manifest scope against actual running daemon manifest (Item 6).
 	if sc.hello != nil {
-		if consented, hasConsented := parseManifestJSON(ch.ManifestJSON); hasConsented {
+		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
+		isCodexCap := capName == proto.MethodCodexWatchThreads || capName == proto.ReadCodexAppServer
+		if hasConsented {
 			if !CapAllowedByScope(consented, sc.hello.Manifest, capName) {
 				return nil, nil, false
 			}
+			if isCodexCap && !manifestHasCodexAppServer(consented) {
+				return nil, nil, false
+			}
+		} else if isCodexCap {
+			// Missing or unparseable consented manifest must never silently
+			// authorize reads/egress:codex-app-server.
+			return nil, nil, false
 		}
 	}
 	if capName != "" {
-		if sc.capDegraded[capName] {
+		if sc.capDegraded[capName] || (capName == proto.MethodCodexWatchThreads && sc.capDegraded[proto.ActionAnswerCard]) {
 			return nil, nil, false
 		}
 		if sc.health != nil && sc.health.Caps != nil {
 			if st, exists := sc.health.Caps[capName]; exists && st != "ok" {
 				return nil, nil, false
+			}
+			if capName == proto.MethodCodexWatchThreads {
+				if st, exists := sc.health.Caps[proto.ActionAnswerCard]; exists && st != "ok" {
+					return nil, nil, false
+				}
 			}
 		}
 	}
@@ -1259,11 +1283,18 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			delete(m.hostConn, hostID)
 		}
 		m.mu.Unlock()
-		var client *Client
+		var (
+			client  *Client
+			hasFeat bool
+			empty   bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 			delete(sc.hostRefs, hostID)
+			empty = len(sc.hostRefs) == 0
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		m.notifyHostDisconnected([]HostUserRef{{
 			HostID:      hostID,
 			UserID:      userID,
@@ -2772,6 +2803,7 @@ func (m *Manager) tryAttachInstallToLiveConn(ctx context.Context, rop *runningOp
 		sc.mu.Lock()
 		delete(sc.hostRefs, hostID)
 		sc.mu.Unlock()
+		m.forgetCodexHostOnConn(sc, hostID, nil, false, false)
 		forgetOnAbort()
 		return false
 	}
@@ -5891,11 +5923,18 @@ func (m *Manager) removeHostRefFromConn(hostID int64, sc *sharedConn) {
 	if sc == nil {
 		return
 	}
-	var empty bool
+	var (
+		empty   bool
+		client  *Client
+		hasFeat bool
+	)
 	m.mutateWatchState(sc, []int64{hostID}, func() {
 		delete(sc.hostRefs, hostID)
 		empty = len(sc.hostRefs) == 0
+		client = sc.client
+		hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 	})
+	m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 	if empty {
 		m.closeSharedConn(sc, true)
 	} else {
@@ -6381,8 +6420,12 @@ func (m *Manager) detachHost(hostID int64) {
 	}
 	m.mu.Unlock()
 	if sc != nil {
-		var empty bool
-		var removed *HostUserRef
+		var (
+			empty   bool
+			removed *HostUserRef
+			client  *Client
+			hasFeat bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
 				removed = &HostUserRef{
@@ -6394,7 +6437,10 @@ func (m *Manager) detachHost(hostID int64) {
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
+			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		if removed != nil {
 			m.notifyHostDisconnected([]HostUserRef{*removed})
 		}
@@ -6417,8 +6463,12 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey connKey) {
 	sc := m.conns[wantKey]
 	m.mu.Unlock()
 	if sc != nil {
-		var empty bool
-		var removed *HostUserRef
+		var (
+			empty   bool
+			removed *HostUserRef
+			client  *Client
+			hasFeat bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
 				removed = &HostUserRef{
@@ -6430,7 +6480,10 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey connKey) {
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
+			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		if removed != nil {
 			m.notifyHostDisconnected([]HostUserRef{*removed})
 		}
@@ -6462,6 +6515,7 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 		sc.sshRelease = nil
 		sc.sshClient = nil
 	})
+	m.clearCodexConnState(sc)
 
 	sc.stop()
 	if client != nil {

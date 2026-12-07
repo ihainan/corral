@@ -275,7 +275,8 @@ const appCss = readSrc('../src/styles/app.css')
   assert.equal(tZh('convo.status.maybeStuck'), '可能已卡住')
   assert.equal(tEn('convo.status.maybeStuck'), 'May be stuck')
   assert.match(convoSrc, /convo\.status\.maybeStuck/)
-  assert.match(convoSrc, /<WaitSince\.Provider value=\{agent\?\.status === 'blocked' \? agent\.since : undefined\}>/)
+  // (A pending structured approval card counts as waiting too, from when it arrived: codexapp 12-07.)
+  assert.match(convoSrc, /<WaitSince\.Provider value=\{agent\?\.status === 'blocked' \? agent\.since : awaitingApproval \? awaitingApprovalSince : undefined\}>/)
   assert.match(convoSrc, /convo\.list\.timeTip\.blocked/)
 }
 

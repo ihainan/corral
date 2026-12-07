@@ -32,7 +32,7 @@ import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
-import { activeHeldPermissionRequests, isFallbackOutcome, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
+import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
@@ -4489,6 +4489,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [lookPlan, bindKey, sid])
   const rawStructuredPerms = convo.permissionRequests ?? (convo.permissionRequest ? [convo.permissionRequest] : [])
   const [releasedPermIds, setReleasedPermIds] = useState<Set<string>>(() => new Set())
+  const [permNowMs, setPermNowMs] = useState(() => Date.now())
   useEffect(() => {
     setReleasedPermIds((prev) => {
       if (prev.size === 0) return prev
@@ -4502,8 +4503,26 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       return changed ? next : prev
     })
   }, [convo.permissionRequests, convo.permissionRequest])
-  const structuredPerms = activeHeldPermissionRequests(rawStructuredPerms, undefined, releasedPermIds)
-  const suppressScreenCard = shouldSuppressScreenCard(structuredPerms)
+  useEffect(() => {
+    const now = Date.now()
+    setPermNowMs(now)
+    let earliestWait = Infinity
+    for (const r of rawStructuredPerms) {
+      if (!r || releasedPermIds.has(r.id) || r.expires_at_ms <= 0) continue
+      const wait = typeof r.remaining_ms === 'number' && Number.isFinite(r.remaining_ms) ? r.remaining_ms : r.expires_at_ms - now
+      if (wait > 0 && wait < earliestWait) earliestWait = wait
+    }
+    if (!Number.isFinite(earliestWait)) return
+    const timer = window.setTimeout(() => setPermNowMs(Date.now()), Math.min(earliestWait + 50, 60_000))
+    return () => window.clearTimeout(timer)
+  }, [convo.permissionRequests, convo.permissionRequest, releasedPermIds])
+  const structuredPerms = activeHeldPermissionRequests(rawStructuredPerms, permNowMs, releasedPermIds)
+  const mainStructuredPerms = structuredPerms.filter((r) => !isSubagentPermissionRequest(r))
+  const awaitingMainPerm = mainStructuredPerms.length > 0
+  const mainPermSince = awaitingMainPerm
+    ? mainStructuredPerms.reduce((min, r) => (r.created_at_ms > 0 && r.created_at_ms < min ? r.created_at_ms : min), Infinity)
+    : Infinity
+  const suppressScreenCard = shouldSuppressScreenCard(structuredPerms, permNowMs)
   const permOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
   const handlePermDone = useCallback(
     (requestId: string, resolvedBy?: string) => {
@@ -6028,6 +6047,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           : null
       }
       agent={agent}
+      awaitingApproval={awaitingMainPerm}
+      awaitingApprovalSince={Number.isFinite(mainPermSince) ? mainPermSince : undefined}
       taskAsked={taskAsked}
       compacting={compacting}
       goal={goalNote?.bind === bindKey ? goalNote.g : undefined}

@@ -49,6 +49,12 @@ func assertDeclaredAction(cap string) {
 	}
 }
 
+func assertDeclaredEgress(cap string) {
+	if !proto.IsDeclaredEgress(cap) {
+		panic(fmt.Sprintf("corrald/agent: undeclared egress capability %q", cap))
+	}
+}
+
 func (r *capReader) readFile(cap, path string) ([]byte, error) {
 	assertDeclaredRead(cap)
 	return os.ReadFile(path)
