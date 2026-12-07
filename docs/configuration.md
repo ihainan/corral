@@ -199,3 +199,12 @@ See [Single Sign-On](single-sign-on.md) for setup instructions, account linking,
 | Variable | Default | Description | Locks Admin UI |
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | — (embedded web UI) | Serve the web interface from this directory on disk instead of the embedded build. Intended for frontend development. | No |
+
+## `corralctl` CLI
+
+See [Script API and `corralctl`](api.md) for usage examples and exit codes.
+
+| Variable | Default | Description | Locks Admin UI |
+|---|---|---|---|
+| `CORRAL_URL` | Value in `~/.config/corral/cli.json` | Corral server base URL used by `corralctl` (overridden by `--url`). | No |
+| `CORRAL_TOKEN` | Value in `~/.config/corral/cli.json` | Personal access token (`crl_...`) used by `corralctl` (overridden by `--token`). | No |

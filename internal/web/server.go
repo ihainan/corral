@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -45,6 +46,10 @@ const (
 	// External: called by another server, not a browser (the single sign-on
 	// provider's back-channel logout): no site check, no login read.
 	External
+	// TokenRead and TokenWrite: /api/v1 routes authenticated strictly by
+	// Authorization: Bearer personal access tokens (no cookie, no Origin check).
+	TokenRead
+	TokenWrite
 )
 
 type Route struct {
@@ -174,6 +179,15 @@ type Server struct {
 
 	loginExpiryMu sync.Mutex
 	loginExpiryCh chan struct{} // closed and replaced whenever login timeouts change
+
+	tokenTouch           *tokenTouchTracker
+	tokenRate            *tokenRateLimiter
+	tokenRateAudit       *tokenWindowThrottle
+	tokenInactiveAudit   *tokenWindowThrottle
+	tokenUnauthLog       *ipWindowThrottle
+	tokenNowFn           func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
+	afterCreateTokenBody func()           // optional test hook called after decoding POST /api/me/tokens body, before re-checks and DB write
+	v1TargetFallbackKey  [32]byte         // fallback MAC key only when Vault is nil (tests)
 }
 
 type liveSocket struct {
@@ -202,7 +216,14 @@ func New(d Deps) *Server {
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
-		loginExpiryCh: make(chan struct{})}
+		loginExpiryCh:      make(chan struct{}),
+		tokenTouch:         newTokenTouchTracker(),
+		tokenRate:          newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
+		tokenRateAudit:     newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
+		tokenInactiveAudit: newTokenWindowThrottle(personalTokenInactiveAuditWindow, personalTokenTableMaxEntries),
+		tokenUnauthLog:     newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
+	}
+	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s
 	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
@@ -375,6 +396,9 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/me/totp/enable", SignedIn, s.apiTOTPEnable)
 	s.handle("POST /api/me/totp/disable", SignedIn, s.apiTOTPDisable)
 	s.handle("POST /api/me/totp/recovery", SignedIn, s.apiTOTPRecovery)
+	s.handle("GET /api/me/tokens", SignedIn, s.apiListMyTokens)
+	s.handle("POST /api/me/tokens", SignedIn, s.apiCreateMyToken)
+	s.handle("DELETE /api/me/tokens/{id}", SignedIn, s.apiRevokeMyToken)
 
 	s.handle("GET /api/hosts", SignedIn, s.apiListHosts)
 	s.handle("POST /api/hosts", SignedIn, s.apiCreateHost)
@@ -551,6 +575,15 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/admin/settings/aux-llm/models", AdminOnly, s.apiAdminListAuxLLMModels)
 	s.handle("POST /api/admin/settings/speech/test", AdminOnly, s.apiAdminTestSpeech)
 	s.handle("POST /api/admin/settings/speech/models", AdminOnly, s.apiAdminListSpeechModels)
+	s.handle("GET /api/admin/tokens", AdminOnly, s.apiAdminListTokens)
+	s.handle("POST /api/admin/tokens/{id}/revoke", AdminOnly, s.apiAdminRevokeToken)
+
+	// Script / CLI API v1 (Bearer personal access token only)
+	s.handle("GET /api/v1/me", TokenRead, s.apiV1Me)
+	s.handle("GET /api/v1/hosts", TokenRead, s.apiV1ListHosts)
+	s.handle("GET /api/v1/sessions", TokenRead, s.apiV1ListSessions)
+	s.handle("GET /api/v1/sessions/{id}/conversation", TokenRead, s.apiV1Conversation)
+	s.handle("POST /api/v1/sessions/{id}/send", TokenWrite, s.apiV1Send)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -564,6 +597,7 @@ type ctxKey int
 const (
 	userKey ctxKey = iota
 	loginKey
+	tokenKey
 )
 
 func currentUser(r *http.Request) *store.User {
@@ -571,6 +605,10 @@ func currentUser(r *http.Request) *store.User {
 	return u
 }
 func loginHash(r *http.Request) string { h, _ := r.Context().Value(loginKey).(string); return h }
+func currentToken(r *http.Request) *store.PersonalAccessToken {
+	t, _ := r.Context().Value(tokenKey).(*store.PersonalAccessToken)
+	return t
+}
 
 func (s *Server) handle(pattern string, access Access, h http.HandlerFunc) {
 	method, path, _ := strings.Cut(pattern, " ")
@@ -589,6 +627,21 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if access == External {
 			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			h(w, r)
+			return
+		}
+		if access == TokenRead || access == TokenWrite {
+			r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit(r))
+			u, tok, ok := s.authenticateBearer(w, r, access)
+			if !ok {
+				return
+			}
+			ctx := context.WithValue(r.Context(), userKey, u)
+			ctx = context.WithValue(ctx, tokenKey, tok)
+			r = r.WithContext(ctx)
+			if Version != "" {
+				w.Header().Set("X-Corral-Version", Version)
+			}
 			h(w, r)
 			return
 		}
@@ -703,6 +756,9 @@ func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash 
 }
 
 func (s *Server) bodyLimit(r *http.Request) int64 {
+	if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		return apiV1MaxBodyBytes
+	}
 	if strings.HasSuffix(r.URL.Path, "/upload") {
 		return s.sysSettings.UploadMaxBytes() + 1<<20
 	}
@@ -1140,6 +1196,16 @@ func (s *Server) audit(r *http.Request, action, target string, detail map[string
 	name := ""
 	if u := currentUser(r); u != nil {
 		uid, name = &u.ID, u.Username
+	}
+	if tok := currentToken(r); tok != nil {
+		cp := make(map[string]any, len(detail)+3)
+		for k, v := range detail {
+			cp[k] = v
+		}
+		cp["auth"] = "token"
+		cp["token_id"] = tok.ID
+		cp["token_name"] = tok.Name
+		detail = cp
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
 	defer cancel()

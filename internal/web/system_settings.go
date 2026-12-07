@@ -48,6 +48,7 @@ const (
 	SettingSpeechAllowUser             = "speech_allow_user"
 	SettingSpeechDailyMinutes          = "speech_daily_minutes"
 	SettingWebhookPrefixes             = "webhook_prefixes"
+	SettingPersonalAccessTokens        = "personal_access_tokens"
 )
 
 // Setting sources in precedence order: env > db > default.
@@ -147,6 +148,7 @@ var systemSettingSpecs = []settingSpec{
 	{Key: SettingDetachTimeout, Env: "CORRAL_DETACH_TIMEOUT", Group: "sessions", Type: "duration", Min: i64p(int64(minDetachTimeout.Seconds())), Max: i64p(int64(maxDetachTimeout.Seconds()))},
 	{Key: SettingLoginIdleTimeout, Env: "CORRAL_LOGIN_IDLE_TIMEOUT", Group: "auth", Type: "duration", Min: i64p(int64(minLoginIdleTimeout.Seconds())), Max: i64p(int64(maxLoginIdleTimeout.Seconds()))},
 	{Key: SettingLoginMaxAge, Env: "CORRAL_LOGIN_MAX_AGE", Group: "auth", Type: "duration", Min: i64p(int64(minLoginMaxAge.Seconds())), Max: i64p(int64(maxLoginMaxAge.Seconds()))},
+	{Key: SettingPersonalAccessTokens, Env: "", Group: "auth", Type: "bool"},
 	{Key: SettingDefaultLanguage, Env: "CORRAL_DEFAULT_LANGUAGE", Group: "general", Type: "enum", Options: []string{"", "zh-CN", "en"}},
 	{Key: SettingCodeServer, Env: "CORRAL_CODE_SERVER", Group: "features", Type: "bool"},
 	{Key: SettingCorraldEnabled, Env: "CORRAL_CORRALD_DISABLED", Group: "features", Type: "bool"},
@@ -226,6 +228,7 @@ type resolvedSettings struct {
 	speechOrg                   orgSpeechSnapshot
 	webhookPrefixes             string
 	webhookPrefixesManaged      bool
+	personalAccessTokens        bool
 }
 
 // systemSettings caches effective runtime settings with precedence:
@@ -419,6 +422,7 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		speechOrg:                   speechOrg,
 		webhookPrefixes:             ss.baseWebhookPrefixes(),
 		webhookPrefixesManaged:      ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_WEBHOOK_PREFIXES"),
+		personalAccessTokens:        true,
 	}
 
 	// Apply database overrides only when not locked by environment or prerequisite.
@@ -482,6 +486,13 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		if r := rows[SettingLoginMaxAge]; r != nil {
 			if d, err := parseSettingDuration(r.Value); err == nil && d >= minLoginMaxAge && d <= maxLoginMaxAge {
 				res.loginMaxAge = d
+			}
+		}
+	}
+	if !ss.isLocked(SettingPersonalAccessTokens) {
+		if r := rows[SettingPersonalAccessTokens]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.personalAccessTokens = b
 			}
 		}
 	}
@@ -665,7 +676,7 @@ func (ss *systemSettings) lockReason(key string) string {
 	if !ok {
 		return ""
 	}
-	if ss.cfg != nil && ss.cfg.IsEnvSet(sp.Env) {
+	if sp.Env != "" && ss.cfg != nil && ss.cfg.IsEnvSet(sp.Env) {
 		return SettingLockEnv
 	}
 	if key == SettingCodeServer {
@@ -1020,6 +1031,13 @@ func (ss *systemSettings) CorraldEnabled() bool {
 	return v
 }
 
+func (ss *systemSettings) PersonalAccessTokens() bool {
+	ss.mu.RLock()
+	v := ss.resolved.personalAccessTokens
+	ss.mu.RUnlock()
+	return v
+}
+
 // AuxOrgSnapshot returns a single immutable snapshot of the organization
 // auxiliary model configuration (BaseURL, Model, APIKey, AllowUser, Version).
 func (ss *systemSettings) AuxOrgSnapshot() orgAuxLLMSnapshot {
@@ -1182,6 +1200,8 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 		return int64(res.loginIdleTimeout.Seconds())
 	case SettingLoginMaxAge:
 		return int64(res.loginMaxAge.Seconds())
+	case SettingPersonalAccessTokens:
+		return res.personalAccessTokens
 	case SettingDefaultLanguage:
 		return res.defaultLanguage
 	case SettingCodeServer:
@@ -1243,6 +1263,8 @@ func (ss *systemSettings) defaultAPIValue(key string) any {
 		return int64(defaultLoginIdleTimeout.Seconds())
 	case SettingLoginMaxAge:
 		return int64(defaultLoginMaxAge.Seconds())
+	case SettingPersonalAccessTokens:
+		return true
 	case SettingDefaultLanguage:
 		return ""
 	case SettingCodeServer:

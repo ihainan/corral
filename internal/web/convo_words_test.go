@@ -17,14 +17,20 @@ func TestConvoPressRefusalsWorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := string(src)
-	i := strings.Index(body, "func (s *Server) convoPress(")
-	if i < 0 {
-		t.Fatal("convoPress not found")
-	}
-	body = body[i:]
-	if j := strings.Index(body[1:], "\nfunc "); j >= 0 {
-		body = body[:j+1]
+	// (convoPress reads the request and hands it to convoPressWithBody,
+	// which the token API's send shares: the refusals are in both.)
+	var body string
+	for _, fn := range []string{"func (s *Server) convoPress(", "func (s *Server) convoPressWithBody("} {
+		part := string(src)
+		i := strings.Index(part, fn)
+		if i < 0 {
+			t.Fatalf("%s not found", fn)
+		}
+		part = part[i:]
+		if j := strings.Index(part[1:], "\nfunc "); j >= 0 {
+			part = part[:j+1]
+		}
+		body += part
 	}
 	words, err := os.ReadFile("../../web/src/i18n.ts")
 	if err != nil {

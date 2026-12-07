@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:b17018d5e9b3 -->
+<!-- i18n-source: docs/configuration.md sha256:36b88235e573 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -200,3 +200,12 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | —（内嵌 Web 界面） | 从磁盘上的指定目录而非内置构建产物提供 Web 界面，用于前端开发调试。 | 否 |
+
+## `corralctl` 命令行
+
+用法示例与退出码详见[脚本接口与 `corralctl`](api.md)。
+
+| 变量 | 默认值 | 说明 | 锁定管理界面 |
+|---|---|---|---|
+| `CORRAL_URL` | `~/.config/corral/cli.json` 中的配置 | `corralctl` 连接的 Corral 服务地址（会被 `--url` 覆盖）。 | 否 |
+| `CORRAL_TOKEN` | `~/.config/corral/cli.json` 中的配置 | `corralctl` 使用的个人访问令牌（`crl_...`，会被 `--token` 覆盖）。 | 否 |

@@ -73,18 +73,19 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	rec := s.sysSettings.Recording()
 	out := map[string]any{
-		"version":          Version,
-		"commit":           buildCommit(),
-		"instance":         instance,
-		"setup_needed":     needed,
-		"default_language": s.sysSettings.DefaultLanguage(),
-		"forwarding":       s.cfg.ForwardDomain != "",
-		"code":             s.sysSettings.CodeServer(),
-		"upload_max_bytes": s.sysSettings.UploadMaxBytes(),
-		"recording":        rec,
-		"user":             nil,
-		"local_login":      s.cfg.LocalLogin,
-		"herdr_install":    s.herdrDist != nil,
+		"version":                Version,
+		"commit":                 buildCommit(),
+		"instance":               instance,
+		"setup_needed":           needed,
+		"default_language":       s.sysSettings.DefaultLanguage(),
+		"forwarding":             s.cfg.ForwardDomain != "",
+		"code":                   s.sysSettings.CodeServer(),
+		"upload_max_bytes":       s.sysSettings.UploadMaxBytes(),
+		"recording":              rec,
+		"user":                   nil,
+		"local_login":            s.cfg.LocalLogin,
+		"herdr_install":          s.herdrDist != nil,
+		"personal_access_tokens": s.sysSettings.PersonalAccessTokens(),
 	}
 	if s.herdrDist != nil {
 		out["herdr_version"] = s.herdrDist.Version

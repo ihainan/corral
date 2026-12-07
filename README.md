@@ -45,6 +45,7 @@ Corral holds persistent SSH connections on a gateway you control and serves both
 - **Direct interaction without stealing terminal focus** — Send prompts, queue messages ("Interrupt and send"), stop a running turn, or answer permission and question cards directly to a `herdr` or `tmux` pane without changing what another terminal tab displays. For Claude Code started from Corral on a host with an up-to-date `corrald`, both main-agent and subagent questions and approvals arrive as structured data and the answer goes back the same way, with no screen reading or keystrokes; main-agent terminal dialogs stay open (first answer wins), and subagent requests wait on the web for a configurable hold before moving to the terminal (see [Operations](docs/operations.md)).
 - **Composer, voice input, and agent actions** — Complete `@` files, `/` commands, and `$` skills; attach images, PDFs, or text files; dictate with configurable server-side speech-to-text (`CORRAL_SPEECH_*` or user settings); switch models, reasoning effort, and permission modes; ask side questions (`/btw` on Claude Code); fork or rewind conversations; and launch or resume agents (including git worktrees) from the browser.
 - **Session dock and workbench tools** — Inspect git branch, working-tree and base-branch diffs, pull request status, pane processes, environment variables, task lists, context usage, cost, files, and a live pane terminal alongside the conversation. Includes icon-rail navigation, a command palette (`⌘K` / `Ctrl+K`), global waiting/working status bar, optional AI translation or summarization of thinking blocks (`CORRAL_AUX_LLM_*`), and Web Push or webhook alerts with quick-reply actions.
+- **Script API and `corralctl` CLI** — Issue scoped personal access tokens (`read` or `write`, SHA-256 hashed, per-token 120 req/min rate limit, administrator kill-switch) to inspect your own hosts, sessions, and agent conversations or send messages over `/api/v1` and the standalone `corralctl` CLI (`login`, `hosts`, `sessions`, `read`, `send`, `wait`); see [Script API](docs/api.md).
 
 ### Terminal and Hosts
 
@@ -151,6 +152,7 @@ See [Configuration](docs/configuration.md) for the complete reference.
 - [Security](docs/security.md) — Trust model, credential encryption, network exposure (including Tailscale), `corrald` guarantees, FAQ, and known limitations.
 - [Single Sign-On](docs/single-sign-on.md) — OpenID Connect setup, account linking, group mapping, back-channel logout, and a Keycloak example.
 - [One-Click `herdr` Installation](docs/herdr-install.md) — Bundled `herdr` versions, SHA-256 verification, install paths, and uninstallation.
+- [Script API and `corralctl`](docs/api.md) — Personal access tokens, `/api/v1` endpoints, scopes, rate limits, error codes, and `corralctl` CLI usage.
 - [Development](docs/development.md) — Local test environment, build targets, and verification suites.
 - [Changelog](CHANGELOG.md) — Release notes and version history.
 

@@ -2,10 +2,13 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 RELEASE ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
-.PHONY: build corrald herdr web web-deps test race lint check notices clean codex-check codex-bench codex-contract codex-browser
+.PHONY: build corralctl corrald herdr web web-deps test race lint check notices clean codex-check codex-bench codex-contract codex-browser
 
-build: web
+build: web corralctl
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o corral ./cmd/corral
+
+corralctl:
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o corralctl ./cmd/corralctl
 
 corrald:
 	rm -rf dist/corrald
@@ -58,5 +61,5 @@ notices: web-deps
 	python3 scripts/gen-notices.py
 
 clean:
-	rm -f corral
+	rm -f corral corralctl
 	find web/dist -mindepth 1 ! -name .gitkeep -delete

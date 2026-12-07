@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -154,7 +155,7 @@ func (r *testPIDRegistry) list() ([]string, error) {
 	return out, nil
 }
 
-func startTestDaemonWithAgent(t *testing.T, home string, opts ServiceOptions, logBuf ...*bytes.Buffer) (*daemon.Server, *Service, string, *testPIDRegistry) {
+func startTestDaemonWithAgent(t *testing.T, home string, opts ServiceOptions, logBuf ...io.Writer) (*daemon.Server, *Service, string, *testPIDRegistry) {
 	t.Helper()
 	reg := newTestPIDRegistry()
 	emptyStr := ""
