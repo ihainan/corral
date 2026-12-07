@@ -267,8 +267,6 @@ func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw
 	s.watchMu.Unlock()
 
 	st.mu.Lock()
-	defer st.mu.Unlock()
-
 	if st.detached || connIsDead(c) {
 		st.detached = true
 		if st.watching && st.stopCh != nil {
@@ -276,18 +274,23 @@ func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw
 			st.watching = false
 			st.stopCh = nil
 		}
-		s.codexBridge.DetachConn(c)
+		_, toStop := s.codexBridge.updateConnDetached(c, nil)
+		watched := s.codexBridge.WatchedCount()
+		st.mu.Unlock()
 		s.watchMu.Lock()
 		if s.codexConns[c] == st {
 			delete(s.codexConns, c)
 		}
 		s.watchMu.Unlock()
-		return proto.CodexWatchThreadsResult{WatchedThreads: s.codexBridge.WatchedCount()}, nil
+		stopCodexSocketClients(toStop)
+		return proto.CodexWatchThreadsResult{WatchedThreads: watched}, nil
 	}
 
 	if p.Seq > 0 {
 		if p.Seq < st.lastSeq {
-			return proto.CodexWatchThreadsResult{WatchedThreads: s.codexBridge.WatchedCount()}, nil
+			watched := s.codexBridge.WatchedCount()
+			st.mu.Unlock()
+			return proto.CodexWatchThreadsResult{WatchedThreads: watched}, nil
 		}
 		st.lastSeq = p.Seq
 	}
@@ -309,17 +312,20 @@ func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw
 				state.watching = false
 				state.stopCh = nil
 			}
-			s.codexBridge.DetachConn(conn)
+			_, toStop := s.codexBridge.updateConnDetached(conn, nil)
 			state.mu.Unlock()
 			s.watchMu.Lock()
 			if s.codexConns[conn] == state {
 				delete(s.codexConns, conn)
 			}
 			s.watchMu.Unlock()
+			stopCodexSocketClients(toStop)
 		}(c, st, stopCh)
 	}
 
-	n := s.codexBridge.UpdateConn(c, p.Threads)
+	n, toStop := s.codexBridge.updateConnDetached(c, p.Threads)
+	st.mu.Unlock()
+	stopCodexSocketClients(toStop)
 	return proto.CodexWatchThreadsResult{WatchedThreads: n}, nil
 }
 

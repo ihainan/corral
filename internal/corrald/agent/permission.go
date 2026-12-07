@@ -734,7 +734,10 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", proto.PermissionReasonDisconnected, "")
 			r.mu.Unlock()
 			r.logAndEmitResolved(info, proto.PermissionReasonDisconnected, "")
-			return nil, &proto.RPCError{Code: proto.ErrInternal, Message: err.Error()}
+			if r.log != nil {
+				r.log.Warn("permission external respond failed", "id", id, "agent_kind", info.AgentKind, "error", err.Error())
+			}
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonDisconnected)
 		}
 
 		r.mu.Lock()

@@ -246,6 +246,9 @@ func (w *codexPermWatcher) runScopeSync(s *Server, scope permScopeKey) {
 			st.lastSent = nil
 			if !st.dirty {
 				st.running = false
+				if len(w.byHost[scope]) == 0 {
+					delete(w.syncState, scope)
+				}
 				w.mu.Unlock()
 				return
 			}
@@ -408,6 +411,40 @@ func (w *codexPermWatcher) forgetSession(s *Server, sessID string) {
 				delete(w.byHost, scope)
 			}
 			w.scheduleSyncLocked(s, scope, false)
+		}
+	}
+}
+
+func (w *codexPermWatcher) onHostDisconnected(ownerID, hostID int64) {
+	if w == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	scope := permScopeKey{ownerID: ownerID, hostID: hostID}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st := w.syncState[scope]; st != nil {
+		st.hasSent = false
+		st.lastSent = nil
+		if !st.running && len(w.byHost[scope]) == 0 {
+			delete(w.syncState, scope)
+		}
+	}
+}
+
+func (w *codexPermWatcher) forgetHost(ownerID, hostID int64) {
+	if w == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	scope := permScopeKey{ownerID: ownerID, hostID: hostID}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.byHost, scope)
+	if st := w.syncState[scope]; st != nil {
+		st.dirty = false
+		st.hasSent = false
+		st.lastSent = nil
+		if !st.running {
+			delete(w.syncState, scope)
 		}
 	}
 }

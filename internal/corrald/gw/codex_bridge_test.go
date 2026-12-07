@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
@@ -305,5 +307,309 @@ func TestCodexWatchThreadsSharedConnMergesAcrossHosts(t *testing.T) {
 		if received[i].Seq <= received[i-1].Seq {
 			t.Fatalf("expected strictly increasing Seq on shared conn, got %d then %d", received[i-1].Seq, received[i].Seq)
 		}
+	}
+}
+
+// TestCodexWatchThreadsDetachHostClearsSnapshotWithoutLeak reproduces Review-C #5 (part 2):
+// two host records share one corrald connection; repeatedly adding, watching, and detaching
+// one of them must remove its codexByHost snapshot immediately (without relying on a later
+// empty CodexWatchThreads call that fails with ErrNotConnected) and keep snapshot entries bounded.
+func TestCodexWatchThreadsDetachHostClearsSnapshotWithoutLeak(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(ctx, "alice", "Alice", "hash", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hKeep, err := st.CreateHost(ctx, &store.Host{
+		OwnerID: u.ID, Name: "box-keep", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullJSON, _ := json.Marshal(proto.DefaultManifest())
+	upsertHost := func(hid int64) {
+		t.Helper()
+		if err := st.UpsertCorraldHost(ctx, &store.CorraldHost{
+			HostID:           hid,
+			State:            StateRunning,
+			BoundFingerprint: "fp-c5",
+			BoundUsername:    "alice",
+			BoundGateway:     "gw-1",
+			Version:          "0.3.2",
+			Release:          2000,
+			ManifestJSON:     string(fullJSON),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsertHost(hKeep.ID)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var (
+		mu       sync.Mutex
+		lastSent proto.CodexWatchThreadsParams
+	)
+	go func() {
+		for {
+			var req proto.Request
+			if err := proto.ReadJSON(c2, &req); err != nil {
+				return
+			}
+			if req.Method == proto.MethodCodexWatchThreads {
+				var p proto.CodexWatchThreadsParams
+				_ = json.Unmarshal(req.Params, &p)
+				mu.Lock()
+				lastSent = p
+				mu.Unlock()
+				resRaw, _ := json.Marshal(proto.CodexWatchThreadsResult{WatchedThreads: len(p.Threads)})
+				_ = proto.WriteJSON(c2, proto.Response{ID: req.ID, Result: resRaw})
+			}
+		}
+	}()
+
+	cl := NewClient(c1, nil)
+	defer cl.Close()
+
+	runningManifest := proto.DefaultManifest()
+	mgr := NewManager(ManagerConfig{
+		Store:     st,
+		Dist:      &Dist{Version: "0.3.2", Release: 2000, Manifest: runningManifest, ManifestHash: "mh"},
+		GatewayID: "gw-1",
+	})
+	defer mgr.Close()
+
+	key := connKey{Fingerprint: "fp-c5", Username: "alice"}
+	sc := newSharedConn(key)
+	sc.client = cl
+	sc.hello = &proto.HelloResult{
+		Version:  "0.3.2",
+		Release:  2000,
+		Manifest: runningManifest,
+		Features: []string{proto.FeaturePermissionHook, proto.FeatureCodexAppServer},
+	}
+	sc.hostRefs[hKeep.ID] = &hostRef{HostID: hKeep.ID, OwnerID: u.ID}
+	mgr.mu.Lock()
+	mgr.conns[key] = sc
+	mgr.hostConn[hKeep.ID] = key
+	mgr.mu.Unlock()
+
+	tKeep := proto.CodexWatchThread{ThreadID: "c5000000-1111-4222-8333-444444444444", LaunchToken: "tok-c5-keep-0123456789ab"}
+	if _, err := mgr.CodexWatchThreads(ctx, u.ID, hKeep.ID, []proto.CodexWatchThread{tKeep}); err != nil {
+		t.Fatalf("keep host watch: %v", err)
+	}
+
+	for i := 1; i <= 8; i++ {
+		hTmp, err := st.CreateHost(ctx, &store.Host{
+			OwnerID: u.ID, Name: fmt.Sprintf("box-tmp-%d", i), Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		upsertHost(hTmp.ID)
+		sc.mu.Lock()
+		sc.hostRefs[hTmp.ID] = &hostRef{HostID: hTmp.ID, OwnerID: u.ID}
+		sc.mu.Unlock()
+		mgr.mu.Lock()
+		mgr.hostConn[hTmp.ID] = key
+		mgr.mu.Unlock()
+
+		tTmp := proto.CodexWatchThread{
+			ThreadID:    fmt.Sprintf("c50000%02d-1111-4222-8333-444444444444", i),
+			LaunchToken: fmt.Sprintf("tok-c5-tmp%02d-0123456789", i),
+		}
+		if _, err := mgr.CodexWatchThreads(ctx, u.ID, hTmp.ID, []proto.CodexWatchThread{tTmp}); err != nil {
+			t.Fatalf("iter %d tmp host watch: %v", i, err)
+		}
+
+		// Detach the temporary host record (simulating host deletion while hKeep keeps the shared conn alive).
+		mgr.DetachHost(hTmp.ID)
+
+		// Snapshot entry for hTmp MUST already be cleared synchronously.
+		sc.codexMu.Lock()
+		nHosts := len(sc.codexByHost)
+		_, stillHasTmp := sc.codexByHost[hTmp.ID]
+		sc.codexMu.Unlock()
+		if stillHasTmp || nHosts != 1 {
+			t.Fatalf("iter %d: codexByHost leaked detached host %d (len=%d, want 1)", i, hTmp.ID, nHosts)
+		}
+
+		// Reconcile must also push the shrunk list [tKeep] to corrald.
+		dl := time.Now().Add(2 * time.Second)
+		for {
+			mu.Lock()
+			got := append([]proto.CodexWatchThread(nil), lastSent.Threads...)
+			mu.Unlock()
+			if len(got) == 1 && got[0].ThreadID == tKeep.ThreadID {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("iter %d: timed out waiting for corrald to drop detached host's thread, lastSent=%+v", i, got)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Delete host record from store too.
+		_ = st.DeleteHost(ctx, u.ID, hTmp.ID)
+	}
+}
+
+// TestCodexWatchThreadsSlowRPCDoesNotBlockOtherHostUpdate reproduces Review-C #5 (part 1):
+// a slow codex.watch_threads RPC on one host record sharing a corrald connection must NOT
+// hold codexMu across network I/O and block another host record's update; when the stale
+// slow RPC eventually returns, its older sequence result must be discarded.
+func TestCodexWatchThreadsSlowRPCDoesNotBlockOtherHostUpdate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(ctx, "alice", "Alice", "hash", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := st.CreateHost(ctx, &store.Host{
+		OwnerID: u.ID, Name: "box-1", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := st.CreateHost(ctx, &store.Host{
+		OwnerID: u.ID, Name: "box-2", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullJSON, _ := json.Marshal(proto.DefaultManifest())
+	for _, hid := range []int64{h1.ID, h2.ID} {
+		if err := st.UpsertCorraldHost(ctx, &store.CorraldHost{
+			HostID:           hid,
+			State:            StateRunning,
+			BoundFingerprint: "fp-c5-slow",
+			BoundUsername:    "alice",
+			BoundGateway:     "gw-1",
+			Version:          "0.3.2",
+			Release:          2000,
+			ManifestJSON:     string(fullJSON),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var writeMu sync.Mutex
+	var firstSeen atomic.Bool
+
+	go func() {
+		for {
+			var req proto.Request
+			if err := proto.ReadJSON(c2, &req); err != nil {
+				return
+			}
+			if req.Method != proto.MethodCodexWatchThreads {
+				continue
+			}
+			var p proto.CodexWatchThreadsParams
+			_ = json.Unmarshal(req.Params, &p)
+			if firstSeen.CompareAndSwap(false, true) {
+				close(firstStarted)
+				go func(id uint64, n int) {
+					<-releaseFirst
+					resRaw, _ := json.Marshal(proto.CodexWatchThreadsResult{WatchedThreads: n})
+					writeMu.Lock()
+					_ = proto.WriteJSON(c2, proto.Response{ID: id, Result: resRaw})
+					writeMu.Unlock()
+				}(req.ID, len(p.Threads))
+			} else {
+				resRaw, _ := json.Marshal(proto.CodexWatchThreadsResult{WatchedThreads: len(p.Threads)})
+				writeMu.Lock()
+				_ = proto.WriteJSON(c2, proto.Response{ID: req.ID, Result: resRaw})
+				writeMu.Unlock()
+			}
+		}
+	}()
+
+	cl := NewClient(c1, nil)
+	defer cl.Close()
+
+	runningManifest := proto.DefaultManifest()
+	mgr := NewManager(ManagerConfig{
+		Store:     st,
+		Dist:      &Dist{Version: "0.3.2", Release: 2000, Manifest: runningManifest, ManifestHash: "mh"},
+		GatewayID: "gw-1",
+	})
+	defer mgr.Close()
+
+	key := connKey{Fingerprint: "fp-c5-slow", Username: "alice"}
+	sc := newSharedConn(key)
+	sc.client = cl
+	sc.hello = &proto.HelloResult{
+		Version:  "0.3.2",
+		Release:  2000,
+		Manifest: runningManifest,
+		Features: []string{proto.FeaturePermissionHook, proto.FeatureCodexAppServer},
+	}
+	sc.hostRefs[h1.ID] = &hostRef{HostID: h1.ID, OwnerID: u.ID}
+	sc.hostRefs[h2.ID] = &hostRef{HostID: h2.ID, OwnerID: u.ID}
+	mgr.mu.Lock()
+	mgr.conns[key] = sc
+	mgr.hostConn[h1.ID] = key
+	mgr.hostConn[h2.ID] = key
+	mgr.mu.Unlock()
+
+	t1 := proto.CodexWatchThread{ThreadID: "c5100001-1111-4222-8333-444444444444", LaunchToken: "tok-c5-s1-0123456789abcd"}
+	t2 := proto.CodexWatchThread{ThreadID: "c5100002-1111-4222-8333-444444444444", LaunchToken: "tok-c5-s2-0123456789abcd"}
+
+	// Start slow RPC for host 1.
+	h1Done := make(chan error, 1)
+	go func() {
+		_, err := mgr.CodexWatchThreads(ctx, u.ID, h1.ID, []proto.CodexWatchThread{t1})
+		h1Done <- err
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first slow RPC to reach server")
+	}
+
+	// While host 1's RPC is blocked, host 2's update MUST complete without waiting for host 1!
+	fastCtx, fastCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer fastCancel()
+	res2, err := mgr.CodexWatchThreads(fastCtx, u.ID, h2.ID, []proto.CodexWatchThread{t2})
+	if err != nil {
+		close(releaseFirst)
+		t.Fatalf("host 2 update was blocked by host 1 slow RPC: %v", err)
+	}
+	if res2 == nil || res2.WatchedThreads != 2 {
+		close(releaseFirst)
+		t.Fatalf("expected merged 2 threads for host 2 update, got %+v", res2)
+	}
+
+	// Now unblock the stale host 1 RPC (seq=1) and ensure it does NOT overwrite codexLastSent!
+	close(releaseFirst)
+	if err := <-h1Done; err != nil {
+		t.Fatalf("host 1 slow RPC error: %v", err)
+	}
+	sc.codexMu.Lock()
+	lastSent := append([]proto.CodexWatchThread(nil), sc.codexLastSent...)
+	ackSeq := sc.codexLastAckSeq
+	sc.codexMu.Unlock()
+	if ackSeq != 2 || len(lastSent) != 2 {
+		t.Fatalf("stale slow RPC overwrote newer ack state: ackSeq=%d lastSent=%+v", ackSeq, lastSent)
 	}
 }

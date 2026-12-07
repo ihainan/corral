@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -19,11 +24,11 @@ import (
 )
 
 // TestCodexPermissionStrictThreadAndWebSessionIsolation reproduces B1:
-// - switching a pane from Codex thread A to thread B must hide A's cards on read
-//   and reject submit/release of A's card from B
-// - missing convoState (unbound pane) must reject Codex submit/release
-// - another web session opened on the same host pane must not see/submit/release
-//   the first web session's Codex card.
+//   - switching a pane from Codex thread A to thread B must hide A's cards on read
+//     and reject submit/release of A's card from B
+//   - missing convoState (unbound pane) must reject Codex submit/release
+//   - another web session opened on the same host pane must not see/submit/release
+//     the first web session's Codex card.
 func TestCodexPermissionStrictThreadAndWebSessionIsolation(t *testing.T) {
 	const threadA = "b1000001-1111-4222-8333-444444444444"
 	const threadB = "b1000002-1111-4222-8333-444444444444"
@@ -68,9 +73,9 @@ func TestCodexPermissionStrictThreadAndWebSessionIsolation(t *testing.T) {
 
 	// Capture launch token minted when s1 observes threadA on pane %3.
 	var (
-		tokMu     sync.Mutex
-		lastTok   string
-		syncDone  = make(chan struct{}, 8)
+		tokMu    sync.Mutex
+		lastTok  string
+		syncDone = make(chan struct{}, 8)
 	)
 	h.srv.codexPerms.syncFn = func(_ context.Context, _, _ int64, threads []proto.CodexWatchThread) error {
 		tokMu.Lock()
@@ -785,4 +790,318 @@ func TestCodexElicitationHTTPBigIntValidation(t *testing.T) {
 	resp = alice.do("POST", "/api/sessions/"+sessID+"/conversation/permission",
 		json.RawMessage(`{"request_id":"cx-b9-int","pane":"%3","behavior":"allow","form_values":{"big":9007199254740993}}`))
 	mustStatus(t, resp, http.StatusConflict, "B9: valid int64 > 2^53 must pass validation")
+}
+
+// TestCodexPermissionMovedTmuxPaneBlockedEvenWithFreshSnapshot reproduces Review-C #1:
+// After a tmux pane with a pending Codex card moves to another tmux session, even while
+// tmuxWatch still holds a fresh cached snapshot (tmuxCacheHit), read, submit, and release
+// must re-check live pane ownership and block the old web session (409 already_resolved on
+// submit/release, no card leaked on read, never 500 on verification failure).
+func TestCodexPermissionMovedTmuxPaneBlockedEvenWithFreshSnapshot(t *testing.T) {
+	const threadA = "c1000001-1111-4222-8333-444444444444"
+
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, ".codex", "sessions", "2026", "12", "07")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(logDir, "rollout-2026-12-07T00-00-00-"+threadA+".jsonl")
+	logLine := fmt.Sprintf(`{"timestamp":"2026-12-07T00:00:00Z","type":"session_meta","payload":{"id":%q,"cwd":"/w"}}`+"\n"+
+		`{"timestamp":"2026-12-07T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hi"}}`+"\n", threadA)
+	if err := os.WriteFile(logPath, []byte(logLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var moved atomic.Bool
+	var checkFail atomic.Bool
+	sshSrv := h.sshServer(dir)
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			sessForPane1 := "$0\x1fdev"
+			if moved.Load() {
+				sessForPane1 = "$1\x1fother"
+			}
+			row0 := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fbash\x1f/w\x1f1\x1f0\x1f0\x1fmain"
+			row1 := "/tmp/tmux-1000/default\x1f504\x1f" + sessForPane1 + "\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%1\x1f1\x1f101\x1f/dev/pts/1\x1fcodex\x1f/w\x1f0\x1f0\x1f0\x1fwork"
+			out := fmt.Sprintf("tmuxpanes=%s\n%s\x00hostnow=%d\x00pid=201\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/w\nanc=101:bash,\nagent=codex\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%1\x00",
+				row0, row1, time.Now().Unix(), threadA, logPath, time.Now().Unix())
+			return sshExecReply(out, 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			if checkFail.Load() {
+				return sshExecReply("ssh error\n", 1)
+			}
+			if moved.Load() {
+				return sshExecReply("paneother=1\x00", 0)
+			}
+			return sshExecReply("tmux=%1 504 /dev/pts/1 work\x00panetty=/dev/pts/1\x00panetitle=work\x00", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sess, err := h.srv.terms.Get(adminID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		tokMu    sync.Mutex
+		lastTok  string
+		syncDone = make(chan struct{}, 8)
+	)
+	h.srv.codexPerms.syncFn = func(_ context.Context, _, _ int64, threads []proto.CodexWatchThread) error {
+		tokMu.Lock()
+		if len(threads) > 0 {
+			lastTok = threads[0].LaunchToken
+		}
+		tokMu.Unlock()
+		select {
+		case syncDone <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	// Open pane %1 before move -> populates convoState and mints launch token.
+	rOpen := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	mustStatus(t, rOpen, http.StatusOK, "open pane %1 before move")
+	<-syncDone
+
+	tokMu.Lock()
+	tok := lastTok
+	tokMu.Unlock()
+	if tok == "" {
+		t.Fatal("expected Codex launch token")
+	}
+
+	// Wait for tmuxWatch to hold a fresh snapshot (tmuxCacheHit) for pane %1.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); state == tmuxCacheHit {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for fresh tmuxWatch snapshot")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Register pending Codex card on pane %1.
+	h.srv.onCorraldPermissionRequest([]gw.HostUserRef{{UserID: adminID, HostID: hostID}}, proto.PermissionRequestInfo{
+		ID:          "cx-c1-moved",
+		AgentKind:   proto.PermissionAgentCodex,
+		LaunchToken: tok,
+		SessionID:   threadA,
+		ToolName:    proto.CodexToolCommand,
+		ToolInput:   json.RawMessage(`{"command":"ls","cwd":"/w","available_decisions":["accept","cancel"]}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+	})
+
+	// Before moving, read returns the card.
+	rBefore := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	mustStatus(t, rBefore, http.StatusOK, "read before move")
+	if reqs, _ := rBefore.json()["permission_requests"].([]any); len(reqs) != 1 {
+		t.Fatalf("expected 1 permission request before move, got %s", rBefore.Body)
+	}
+
+	// Helper to re-seed cached convoState + fresh tmuxWatch snapshot so each path is tested independently
+	// against the stale-snapshot window.
+	seedFreshCache := func() {
+		st := h.srv.convos.get(convoStateKey(sess, "%1"))
+		st.mu.Lock()
+		st.agent = proto.PermissionAgentCodex
+		st.sid = threadA
+		st.reason = ""
+		st.pane = "%1"
+		st.log = logPath
+		st.located = time.Now()
+		st.bind = &convoBind{Pane: "%1", PID: 201, Start: 999, Session: threadA, Agent: proto.PermissionAgentCodex}
+		st.mu.Unlock()
+		h.srv.tmuxWatch.mu.Lock()
+		if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+			w.mu.Lock()
+			w.lastSnapAt = time.Now()
+			w.lastSnapBegan = time.Now()
+			w.mu.Unlock()
+		}
+		h.srv.tmuxWatch.mu.Unlock()
+		if _, _, _, stCache := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); stCache != tmuxCacheHit {
+			t.Fatalf("expected fresh tmuxCacheHit before check, got %v", stCache)
+		}
+	}
+
+	// Move pane %1 to session $1 while tmuxWatch snapshot is still fresh!
+	moved.Store(true)
+
+	// 1. Submit path must reject with 409 already_resolved (resolved_by=closed).
+	seedFreshCache()
+	rSub := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": "cx-c1-moved", "pane": "%1", "behavior": "allow",
+	})
+	mustStatus(t, rSub, http.StatusConflict, "submit after pane move")
+	jSub := rSub.json()
+	extraSub, _ := jSub["extra"].(map[string]any)
+	if jSub["error"] != "already_resolved" || extraSub["resolved_by"] != proto.PermissionReasonClosed {
+		t.Fatalf("submit after pane move: want already_resolved/closed, got %+v", jSub)
+	}
+
+	// 2. Release-to-terminal path must reject with 409 already_resolved (resolved_by=closed).
+	seedFreshCache()
+	rRel := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission/release", map[string]any{
+		"request_id": "cx-c1-moved", "pane": "%1",
+	})
+	mustStatus(t, rRel, http.StatusConflict, "release after pane move")
+	jRel := rRel.json()
+	extraRel, _ := jRel["extra"].(map[string]any)
+	if jRel["error"] != "already_resolved" || extraRel["resolved_by"] != proto.PermissionReasonClosed {
+		t.Fatalf("release after pane move: want already_resolved/closed, got %+v", jRel)
+	}
+
+	// 3. Read path must NOT return the Codex card even with fresh watcher snapshot.
+	seedFreshCache()
+	rRead := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	if rRead.Status == http.StatusInternalServerError {
+		t.Fatalf("read after pane move must not return 500: %s", rRead.Body)
+	}
+	if rRead.Status == http.StatusOK {
+		if reqs, _ := rRead.json()["permission_requests"].([]any); len(reqs) != 0 {
+			t.Fatalf("read after pane move leaked Codex card: %s", rRead.Body)
+		}
+	} else if rRead.Status != http.StatusForbidden && rRead.Status != http.StatusConflict {
+		t.Fatalf("unexpected read status after pane move: %d %s", rRead.Status, rRead.Body)
+	}
+
+	// 4. Verification failure ("核对不到"): submit/release must return 409 already_resolved (never 500),
+	// and read must not leak the card or return 500.
+	moved.Store(false)
+	checkFail.Store(true)
+	seedFreshCache()
+	rSubFail := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": "cx-c1-moved", "pane": "%1", "behavior": "allow",
+	})
+	mustStatus(t, rSubFail, http.StatusConflict, "submit when live check fails")
+	if j := rSubFail.json(); j["error"] != "already_resolved" {
+		t.Fatalf("submit when live check fails: want already_resolved, got %+v", j)
+	}
+	seedFreshCache()
+	rRelFail := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission/release", map[string]any{
+		"request_id": "cx-c1-moved", "pane": "%1",
+	})
+	mustStatus(t, rRelFail, http.StatusConflict, "release when live check fails")
+	if j := rRelFail.json(); j["error"] != "already_resolved" {
+		t.Fatalf("release when live check fails: want already_resolved, got %+v", j)
+	}
+	seedFreshCache()
+	rReadFail := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	if rReadFail.Status == http.StatusInternalServerError {
+		t.Fatalf("read when live check fails must not return 500: %s", rReadFail.Body)
+	}
+	if rReadFail.Status == http.StatusOK {
+		if reqs, _ := rReadFail.json()["permission_requests"].([]any); len(reqs) != 0 {
+			t.Fatalf("read when live check fails leaked Codex card: %s", rReadFail.Body)
+		}
+	}
+}
+
+// TestCodexPermWatcherSyncStateCleanedOnDetachAndSyncError reproduces Review-C #5 (part 2)
+// on the web side: when a detached/deleted host's empty sync fails with ErrNotConnected,
+// codexPerms.syncState must not leak entries across repeated host create/delete cycles.
+func TestCodexPermWatcherSyncStateCleanedOnDetachAndSyncError(t *testing.T) {
+	const herdrSock = "/run/user/1000/herdr/main.sock"
+
+	srv := &Server{}
+	srv.permHooks.signer = testPermVault(t, 0x59)
+
+	var (
+		mu       sync.Mutex
+		detached = make(map[int64]bool)
+		syncCh   = make(chan int64, 64)
+	)
+	srv.codexPerms.syncFn = func(_ context.Context, _, hostID int64, _ []proto.CodexWatchThread) error {
+		mu.Lock()
+		isDetached := detached[hostID]
+		mu.Unlock()
+		defer func() {
+			select {
+			case syncCh <- hostID:
+			default:
+			}
+		}()
+		if isDetached {
+			return gw.ErrNotConnected
+		}
+		return nil
+	}
+
+	// Persistent host record keeping shared connection alive.
+	sKeep := &term.Session{ID: "web-keep", OwnerID: 10, HostID: 100, Persistence: store.PersistHerdr}
+	sKeep.SetHerdrIdentity(herdrSock, "/tmp/herdr")
+	srv.observeCodexConversation(sKeep, "w1:p1", &convoState{
+		agent: proto.PermissionAgentCodex,
+		sid:   "c5100000-1111-4222-8333-444444444444",
+		log:   "/home/alice/.codex/sessions/2026/12/07/rollout-2026-12-07-c5100000-1111-4222-8333-444444444444.jsonl",
+	})
+	<-syncCh
+
+	for i := int64(1); i <= 8; i++ {
+		hid := 1000 + i
+		sid := fmt.Sprintf("c51000%02d-1111-4222-8333-444444444444", i)
+		sTmp := &term.Session{ID: fmt.Sprintf("web-tmp-%d", i), OwnerID: 10, HostID: hid, Persistence: store.PersistHerdr}
+		sTmp.SetHerdrIdentity(herdrSock, "/tmp/herdr")
+		srv.observeCodexConversation(sTmp, "w1:p1", &convoState{
+			agent: proto.PermissionAgentCodex,
+			sid:   sid,
+			log:   "/home/alice/.codex/sessions/2026/12/07/rollout-2026-12-07-" + sid + ".jsonl",
+		})
+		<-syncCh
+
+		// Simulate host detach BEFORE session close (just like deleteHost does):
+		mu.Lock()
+		detached[hid] = true
+		mu.Unlock()
+		srv.onCorraldPermissionHostDisconnected([]gw.HostUserRef{{UserID: 10, HostID: hid}})
+		srv.codexPerms.forgetSession(srv, sTmp.ID)
+		<-syncCh
+
+		// Wait briefly for runScopeSync goroutine to finish cleanup.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			srv.codexPerms.mu.Lock()
+			st := srv.codexPerms.syncState[permScopeKey{ownerID: 10, hostID: hid}]
+			running := st != nil && st.running
+			srv.codexPerms.mu.Unlock()
+			if !running {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("iter %d: runScopeSync did not finish", i)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	srv.codexPerms.mu.Lock()
+	byHostLen := len(srv.codexPerms.byHost)
+	syncStateLen := len(srv.codexPerms.syncState)
+	srv.codexPerms.mu.Unlock()
+	if byHostLen != 1 || syncStateLen != 1 {
+		t.Fatalf("codexPerms state leaked after repeated host detaches: byHost=%d syncState=%d (want 1, 1)", byHostLen, syncStateLen)
+	}
 }

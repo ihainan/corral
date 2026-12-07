@@ -3,10 +3,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -649,21 +651,30 @@ func TestPermissionRegistryExternalValidateRunsOutsideLock(t *testing.T) {
 }
 
 // TestCodexBridgeCodexHomeValidationAndSymlinkResolveDial covers A3:
-// - unapproved codex_home is rejected; default ~/.codex and PathValidator-discovered
-//   CODEX_HOME are accepted
-// - control socket symlink is resolved, verified for unix socket + UID, and the
-//   resolved target path (not the symlink path) is dialed.
+//   - unapproved codex_home is rejected; default ~/.codex and PathValidator-discovered
+//     CODEX_HOME are accepted
+//   - control socket symlink is resolved, verified for unix socket + UID, and the
+//     resolved target path (not the symlink path) is dialed.
 func TestCodexBridgeCodexHomeValidationAndSymlinkResolveDial(t *testing.T) {
 	const threadID = "a3000000-1111-4222-8333-444444444444"
 	const launchTok = "tok-codex-a3-0123456789abcdef"
 
-	srv := startFakeCodexAppServer(t, "codex_cli_rs/0.174.0")
-	homeDir := t.TempDir()
-	customHome := filepath.Join(homeDir, "custom-codex")
+	homeDir, err := os.MkdirTemp("", "a3-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(homeDir) })
+	customHome := filepath.Join(homeDir, "c")
 	sockDir := filepath.Join(customHome, "app-server-control")
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	realDir := filepath.Join(customHome, "r")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realSock := filepath.Join(realDir, "a.sock")
+	srv := startFakeCodexAppServerAt(t, realSock, "codex_cli_rs/0.174.0")
 	symlinkPath := filepath.Join(sockDir, "app-server-control.sock")
 	if err := os.Symlink(srv.sockPath, symlinkPath); err != nil {
 		t.Fatal(err)
@@ -678,8 +689,8 @@ func TestCodexBridgeCodexHomeValidationAndSymlinkResolveDial(t *testing.T) {
 	defer perms.Close()
 
 	var (
-		dialMu       sync.Mutex
-		dialedPaths  []string
+		dialMu      sync.Mutex
+		dialedPaths []string
 	)
 	bridge := NewCodexBridge(CodexBridgeOptions{
 		Home:             homeDir,
@@ -936,5 +947,422 @@ func TestCodexBridgeWriteTimeoutDoesNotBlockForever(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("writeJSON took too long (%v); expected bounded timeout", elapsed)
+	}
+}
+
+// TestPermissionDecideExternalRespondDisconnectReturnsAlreadyResolvedDisconnected reproduces Review-C #2:
+// when an external permission respond callback fails on write disconnect and records
+// PermissionReasonDisconnected, Decide must return ErrAlreadyResolved("disconnected") rather than ErrInternal.
+func TestPermissionDecideExternalRespondDisconnectReturnsAlreadyResolvedDisconnected(t *testing.T) {
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+
+	id, ok := perms.RegisterExternal(proto.PermissionRequestInfo{
+		AgentKind:   proto.PermissionAgentCodex,
+		LaunchToken: "tok-c2-disconnect-0123456789ab",
+		SessionID:   "c2000001-1111-4222-8333-444444444444",
+		ToolName:    proto.CodexToolCommand,
+		ToolInput:   json.RawMessage(`{"command":"ls","available_decisions":["accept","cancel"]}`),
+	}, "codex:/home:c2:n:1", nil, func(proto.PermissionDecideParams) error {
+		return errors.New("codex app-server connection replaced or disconnected")
+	})
+	if !ok || id == "" {
+		t.Fatal("RegisterExternal failed")
+	}
+
+	_, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       id,
+		Behavior: proto.PermissionBehaviorAllow,
+	})
+	if rpcErr == nil {
+		t.Fatal("expected error from Decide when respond fails")
+	}
+	if rpcErr.Code != proto.ErrAlreadyResolved || rpcErr.Message != proto.PermissionReasonDisconnected {
+		t.Fatalf("expected ErrAlreadyResolved(%q), got code=%q message=%q", proto.PermissionReasonDisconnected, rpcErr.Code, rpcErr.Message)
+	}
+}
+
+// TestCodexBridgeRejectsSymlinkOutsideCodexHomeAndAllowsInside reproduces Review-C #3 (part 1):
+// After EvalSymlinks on the control socket path, the resolved path must remain inside the
+// resolved allowed Codex directory; symlinks escaping outside (including sibling prefix dirs)
+// must be rejected before dialing and logged, while symlinks staying within the Codex dir
+// (including when the Codex dir itself is a symlink) dial the resolved target.
+func TestCodexBridgeRejectsSymlinkOutsideCodexHomeAndAllowsInside(t *testing.T) {
+	const threadID = "c3000001-1111-4222-8333-444444444444"
+	const launchTok = "tok-codex-c3-0123456789abcdef"
+
+	baseDir, err := os.MkdirTemp("", "c3-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+	// Helper to start a unix websocket listener at an explicit short socket path.
+	listenWS := func(sockPath string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen %s: %v", sockPath, err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			<-r.Context().Done()
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			_ = ln.Close()
+		})
+	}
+
+	homeDir := filepath.Join(baseDir, "h")
+	codexDir := filepath.Join(homeDir, ".codex")
+	siblingDir := filepath.Join(homeDir, ".codex2")
+	outsideSock := filepath.Join(baseDir, "out.sock")
+	siblingSock := filepath.Join(siblingDir, "s.sock")
+	insideSock := filepath.Join(codexDir, "r", "in.sock")
+	listenWS(outsideSock)
+	listenWS(siblingSock)
+	listenWS(insideSock)
+
+	ctlDir := filepath.Join(codexDir, "app-server-control")
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctlSock := filepath.Join(ctlDir, "app-server-control.sock")
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+
+	var dialed []string
+	bridge := NewCodexBridge(CodexBridgeOptions{
+		Home:     homeDir,
+		UID:      uint32(os.Getuid()),
+		CheckUID: true,
+		Perms:    perms,
+		Logger:   logger,
+	})
+	defer bridge.Close()
+	bridge.dialFn = func(ctx context.Context, sp string, to time.Duration, checkUID bool, uid uint32) (*websocket.Conn, error) {
+		dialed = append(dialed, sp)
+		return dialCodexUnixWebSocket(ctx, sp, to, checkUID, uid)
+	}
+
+	// 1. Symlink pointing completely outside codexDir -> MUST reject & log, MUST NOT dial.
+	if err := os.Symlink(outsideSock, ctlSock); err != nil {
+		t.Fatal(err)
+	}
+	cl := newCodexSocketClient(bridge, codexDir, map[string]string{threadID: launchTok})
+	if ws, err := cl.dialControlSocket(context.Background()); err == nil {
+		_ = ws.CloseNow()
+		t.Fatal("expected symlink pointing outside codex dir to be rejected")
+	}
+	if len(dialed) != 0 {
+		t.Fatalf("must not dial symlink outside codex dir, dialed=%v", dialed)
+	}
+	if !strings.Contains(logBuf.String(), "outside") {
+		t.Fatalf("expected rejection reason logged, got log=%q", logBuf.String())
+	}
+
+	// 2. Symlink pointing to sibling directory with matching prefix (.codex2) -> MUST reject.
+	_ = os.Remove(ctlSock)
+	if err := os.Symlink(siblingSock, ctlSock); err != nil {
+		t.Fatal(err)
+	}
+	if ws, err := cl.dialControlSocket(context.Background()); err == nil {
+		_ = ws.CloseNow()
+		t.Fatal("expected symlink pointing to sibling prefix dir (.codex2) to be rejected")
+	}
+	if len(dialed) != 0 {
+		t.Fatalf("must not dial sibling dir symlink, dialed=%v", dialed)
+	}
+
+	// 3. Symlink staying INSIDE codexDir -> MUST succeed and dial the resolved path.
+	_ = os.Remove(ctlSock)
+	if err := os.Symlink(insideSock, ctlSock); err != nil {
+		t.Fatal(err)
+	}
+	wantInside, err := filepath.EvalSymlinks(insideSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := cl.dialControlSocket(context.Background())
+	if err != nil {
+		t.Fatalf("expected symlink inside codex dir to succeed, got %v", err)
+	}
+	_ = ws.CloseNow()
+	if len(dialed) != 1 || dialed[0] != wantInside {
+		t.Fatalf("expected resolved inside path %q dialed, got %v", wantInside, dialed)
+	}
+
+	// 4. When codexHome itself is a symlink to realDir, socket inside realDir -> MUST succeed.
+	linkHome := filepath.Join(baseDir, "lh")
+	if err := os.MkdirAll(linkHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexLink := filepath.Join(linkHome, ".codex")
+	if err := os.Symlink(codexDir, codexLink); err != nil {
+		t.Fatal(err)
+	}
+	dialed = nil
+	bridgeLink := NewCodexBridge(CodexBridgeOptions{
+		Home:     linkHome,
+		UID:      uint32(os.Getuid()),
+		CheckUID: true,
+		Perms:    perms,
+		Logger:   logger,
+	})
+	defer bridgeLink.Close()
+	bridgeLink.dialFn = func(ctx context.Context, sp string, to time.Duration, checkUID bool, uid uint32) (*websocket.Conn, error) {
+		dialed = append(dialed, sp)
+		return dialCodexUnixWebSocket(ctx, sp, to, checkUID, uid)
+	}
+	clLink := newCodexSocketClient(bridgeLink, codexLink, map[string]string{threadID: launchTok})
+	ws2, err := clLink.dialControlSocket(context.Background())
+	if err != nil {
+		t.Fatalf("expected symlinked codexHome containing socket to succeed, got %v", err)
+	}
+	_ = ws2.CloseNow()
+	if len(dialed) != 1 || dialed[0] != wantInside {
+		t.Fatalf("expected resolved path %q dialed for symlinked codexHome, got %v", wantInside, dialed)
+	}
+}
+
+// TestServiceCodexWatchThreadsSlowUnsubscribeDoesNotHoldConnLock reproduces Review-C #5 (part 1)
+// on the host side: removing the last subscription must detach the socket client under st.mu and
+// release st.mu BEFORE waiting on thread/unsubscribe and socket shutdown, so a subsequent update
+// on the same connection is not blocked behind slow unsubscribe I/O.
+func TestServiceCodexWatchThreadsSlowUnsubscribeDoesNotHoldConnLock(t *testing.T) {
+	const t1 = "c5200001-1111-4222-8333-444444444444"
+	const t2 = "c5200002-1111-4222-8333-444444444444"
+	const launchTok1 = "tok-codex-c5-1-0123456789abcdef"
+	const launchTok2 = "tok-codex-c5-2-0123456789abcdef"
+
+	// Custom slow-unsubscribe fake Codex app-server.
+	sockDir, err := os.MkdirTemp("", "c5u-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	codexSock := filepath.Join(sockDir, "app.sock")
+	ln, err := net.Listen("unix", codexSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := make(chan string, 8)
+	unsubStarted := make(chan struct{})
+	releaseUnsub := make(chan struct{})
+	var unsubOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		ctx := r.Context()
+		for {
+			_, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(data, &msg) != nil || msg.Method == "" {
+				continue
+			}
+			switch msg.Method {
+			case "initialize":
+				resp, _ := json.Marshal(map[string]any{"id": msg.ID, "result": map[string]any{"userAgent": "codex_cli_rs/0.174.0"}})
+				_ = ws.Write(ctx, websocket.MessageText, resp)
+			case "thread/resume":
+				var p struct {
+					ThreadID string `json:"threadId"`
+				}
+				_ = json.Unmarshal(msg.Params, &p)
+				resp, _ := json.Marshal(map[string]any{"id": msg.ID, "result": map[string]any{"thread": map[string]any{"id": p.ThreadID}}})
+				_ = ws.Write(ctx, websocket.MessageText, resp)
+				select {
+				case resumed <- p.ThreadID:
+				default:
+				}
+			case "thread/unsubscribe":
+				unsubOnce.Do(func() { close(unsubStarted) })
+				select {
+				case <-releaseUnsub:
+				case <-ctx.Done():
+					return
+				}
+				resp, _ := json.Marshal(map[string]any{"id": msg.ID, "result": map[string]any{}})
+				_ = ws.Write(ctx, websocket.MessageText, resp)
+			}
+		}
+	})
+	httpSrv := &http.Server{Handler: mux}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = httpSrv.Close()
+		_ = ln.Close()
+	})
+
+	homeDir := t.TempDir()
+	layout, err := daemon.ResolveLayout(daemon.PathOptions{
+		Home:      homeDir,
+		MachineID: "aabbccddeeff",
+		TmpBase:   sockDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := daemon.NewServer(daemon.ServerConfig{
+		Layout:      layout,
+		Build:       proto.BuildInfo{Version: "test", Release: 100},
+		Gateway:     "gw.test",
+		IdleTimeout: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := Register(ds, ServiceOptions{
+		CodexSocketPathFn: func(string) string { return codexSock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- ds.Serve(serveCtx) }()
+	t.Cleanup(func() {
+		serveCancel()
+		<-serveDone
+	})
+
+	var conn net.Conn
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		conn, err = net.Dial("unix", layout.SocketPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial daemon: %v", err)
+	}
+	defer conn.Close()
+
+	// Step 1: watch t1 (seq=1) and wait for thread/resume.
+	p1, _ := json.Marshal(proto.CodexWatchThreadsParams{
+		Seq:     1,
+		Threads: []proto.CodexWatchThread{{ThreadID: t1, LaunchToken: launchTok1}},
+	})
+	if err := proto.WriteJSON(conn, proto.Request{ID: 1, Method: proto.MethodCodexWatchThreads, Params: p1}); err != nil {
+		t.Fatal(err)
+	}
+	var resp proto.Response
+	if err := proto.ReadJSON(conn, &resp); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-resumed:
+		if got != t1 {
+			t.Fatalf("resumed %q, want %q", got, t1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for t1 resume")
+	}
+	// Wait until codexSocketClient records t1 in c.subscribed after processing the resume response.
+	subDL := time.Now().Add(2 * time.Second)
+	for time.Now().Before(subDL) {
+		svc.CodexBridge().mu.Lock()
+		cl := svc.CodexBridge().clients[svc.CodexBridge().defaultCodexHome()]
+		svc.CodexBridge().mu.Unlock()
+		if cl != nil {
+			cl.mu.Lock()
+			ok := cl.subscribed[t1]
+			cl.mu.Unlock()
+			if ok {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Step 2: send empty watch list (seq=2) -> triggers slow unsubscribe & client stop.
+	p2, _ := json.Marshal(proto.CodexWatchThreadsParams{Seq: 2, Threads: nil})
+	if err := proto.WriteJSON(conn, proto.Request{ID: 2, Method: proto.MethodCodexWatchThreads, Params: p2}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-unsubStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for thread/unsubscribe to start")
+	}
+
+	// Step 3: while w2 is blocked waiting for thread/unsubscribe to finish, send seq=3 [t2]
+	// on the SAME daemon connection. w3 MUST complete immediately without blocking on st.mu!
+	p3, _ := json.Marshal(proto.CodexWatchThreadsParams{
+		Seq:     3,
+		Threads: []proto.CodexWatchThread{{ThreadID: t2, LaunchToken: launchTok2}},
+	})
+	if err := proto.WriteJSON(conn, proto.Request{ID: 3, Method: proto.MethodCodexWatchThreads, Params: p3}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotW3 := make(chan proto.Response, 1)
+	go func() {
+		for {
+			var r proto.Response
+			if err := proto.ReadJSON(conn, &r); err != nil {
+				return
+			}
+			if r.ID == 3 {
+				gotW3 <- r
+				return
+			}
+		}
+	}()
+
+	select {
+	case r3 := <-gotW3:
+		if r3.Error != nil {
+			close(releaseUnsub)
+			t.Fatalf("w3 returned error: %+v", r3.Error)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseUnsub)
+		t.Fatal("w3 was blocked while w2 held st.mu waiting for slow thread/unsubscribe")
+	}
+
+	close(releaseUnsub)
+	select {
+	case got := <-resumed:
+		if got != t2 {
+			t.Fatalf("expected t2 resumed, got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for t2 resume")
+	}
+	if n := svc.CodexBridge().WatchedCount(); n != 1 {
+		t.Fatalf("WatchedCount = %d, want 1", n)
 	}
 }

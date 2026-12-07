@@ -255,16 +255,21 @@ assert.equal(cx.classifyCodexPermSubmitError('not_found').statusKey, 'permHook.a
 assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'timeout').collapse, true)
 assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'timeout').statusKey, 'permHook.alreadyElsewhereOrExpired')
 assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'terminal').statusKey, 'permHook.alreadyTerminal')
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'disconnected').collapse, true)
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'disconnected').statusKey, 'permHook.codex.disconnected')
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'disconnected').doneReason, 'disconnected')
 assert.equal(cx.classifyCodexPermSubmitError('host_error').collapse, false)
 
-// 10. B12, B13, B14 source & i18n checks.
+// 10. B12, B13, B14 & Review-C #2 source & i18n checks.
 i18n.setLang('zh-CN')
 assert.ok(i18n.hasKey('permHook.alreadyElsewhereOrExpired'))
 assert.ok(i18n.hasKey('permHook.codex.fallbackTitle'))
+assert.equal(i18n.t('permHook.codex.disconnected'), 'Codex 连接已断开，请到终端处理。')
 assert.ok(!i18n.t('permHook.codex.fallbackTitle').includes('tool_name'))
 i18n.setLang('en')
 assert.ok(i18n.hasKey('permHook.alreadyElsewhereOrExpired'))
 assert.ok(i18n.hasKey('permHook.codex.fallbackTitle'))
+assert.equal(i18n.t('permHook.codex.disconnected'), 'Codex disconnected. Please answer in the terminal.')
 
 const cardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/codexPermCard.tsx', import.meta.url)), 'utf8')
 assert.ok(!cardSrc.includes('{request.tool_name}'), 'B14: fallback card must not render internal request.tool_name')

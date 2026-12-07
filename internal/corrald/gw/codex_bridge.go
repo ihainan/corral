@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
@@ -64,7 +65,6 @@ func (m *Manager) CodexWatchThreads(ctx context.Context, userID, hostID int64, t
 	}
 
 	sc.codexMu.Lock()
-	defer sc.codexMu.Unlock()
 	if sc.codexByHost == nil {
 		sc.codexByHost = make(map[int64][]proto.CodexWatchThread)
 	}
@@ -76,16 +76,87 @@ func (m *Manager) CodexWatchThreads(ctx context.Context, userID, hostID int64, t
 		sc.codexByHost[hostID] = cp
 	}
 	merged := mergeCodexWatchByHostLocked(sc.codexByHost)
-	if sc.codexLastClient == client && codexWatchThreadsEqual(merged, sc.codexLastSent) {
+	if sc.codexLastClient == client && sc.codexLastAckSeq == sc.codexSeq && codexWatchThreadsEqual(merged, sc.codexLastSent) {
+		sc.codexMu.Unlock()
 		return &proto.CodexWatchThreadsResult{WatchedThreads: len(merged)}, nil
 	}
 	sc.codexSeq++
-	res, err := client.CodexWatchThreadsWithSeq(ctx, sc.codexSeq, merged)
+	seq := sc.codexSeq
+	sc.codexMu.Unlock()
+
+	res, err := client.CodexWatchThreadsWithSeq(ctx, seq, merged)
 	if err == nil {
-		sc.codexLastClient = client
-		sc.codexLastSent = merged
+		sc.codexMu.Lock()
+		if seq > sc.codexLastAckSeq {
+			sc.codexLastAckSeq = seq
+			sc.codexLastClient = client
+			sc.codexLastSent = merged
+		}
+		sc.codexMu.Unlock()
 	}
 	return res, err
+}
+
+// forgetCodexHostOnConn synchronously deletes hostID's Codex subscription
+// snapshot from sc so detaching/deleting one host on a shared connection never
+// leaves stale entries behind. When reconcile is true and the shared connection
+// still has an active Codex-capable client, the shrunk merged list is pushed
+// asynchronously without holding codexMu.
+func (m *Manager) forgetCodexHostOnConn(sc *sharedConn, hostID int64, client *Client, hasFeat, reconcile bool) {
+	if sc == nil || hostID <= 0 {
+		return
+	}
+	sc.codexMu.Lock()
+	_, existed := sc.codexByHost[hostID]
+	if existed {
+		delete(sc.codexByHost, hostID)
+	}
+	if !existed || !reconcile || client == nil || client.Closed() || !hasFeat {
+		sc.codexMu.Unlock()
+		return
+	}
+	merged := mergeCodexWatchByHostLocked(sc.codexByHost)
+	if sc.codexLastClient == client && sc.codexLastAckSeq == sc.codexSeq && codexWatchThreadsEqual(merged, sc.codexLastSent) {
+		sc.codexMu.Unlock()
+		return
+	}
+	sc.codexSeq++
+	seq := sc.codexSeq
+	sc.codexMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stopDone := make(chan struct{})
+		defer close(stopDone)
+		go func() {
+			select {
+			case <-sc.stopCh:
+				cancel()
+			case <-stopDone:
+			}
+		}()
+		if _, err := client.CodexWatchThreadsWithSeq(ctx, seq, merged); err == nil {
+			sc.codexMu.Lock()
+			if seq > sc.codexLastAckSeq {
+				sc.codexLastAckSeq = seq
+				sc.codexLastClient = client
+				sc.codexLastSent = merged
+			}
+			sc.codexMu.Unlock()
+		}
+	}()
+}
+
+func (m *Manager) clearCodexConnState(sc *sharedConn) {
+	if sc == nil {
+		return
+	}
+	sc.codexMu.Lock()
+	clear(sc.codexByHost)
+	sc.codexLastClient = nil
+	sc.codexLastSent = nil
+	sc.codexMu.Unlock()
 }
 
 func mergeCodexWatchByHostLocked(byHost map[int64][]proto.CodexWatchThread) []proto.CodexWatchThread {

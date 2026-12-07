@@ -51,8 +51,11 @@ func startFakeCodexAppServer(t *testing.T, userAgent string) *fakeCodexAppServer
 		t.Fatalf("mkdirtemp: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sockPath := filepath.Join(dir, "app.sock")
+	return startFakeCodexAppServerAt(t, filepath.Join(dir, "app.sock"), userAgent)
+}
 
+func startFakeCodexAppServerAt(t *testing.T, sockPath, userAgent string) *fakeCodexAppServer {
+	t.Helper()
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", sockPath, err)

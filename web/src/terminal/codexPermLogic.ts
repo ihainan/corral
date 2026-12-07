@@ -141,7 +141,11 @@ export function codexPermDeadlineMs(req: ConvoPermissionRequest | undefined | nu
 
 export interface CodexPermSubmitErrorAction {
   collapse: boolean
-  statusKey?: 'permHook.alreadyTerminal' | 'permHook.alreadyHere' | 'permHook.alreadyElsewhereOrExpired'
+  statusKey?:
+    | 'permHook.alreadyTerminal'
+    | 'permHook.alreadyHere'
+    | 'permHook.alreadyElsewhereOrExpired'
+    | 'permHook.codex.disconnected'
   errorKey?: 'permHook.unavailable'
   doneReason?: string
 }
@@ -153,6 +157,9 @@ export function classifyCodexPermSubmitError(code: string | undefined, resolvedB
     }
     if (resolvedBy === 'corral') {
       return { collapse: true, statusKey: 'permHook.alreadyHere', doneReason: 'corral' }
+    }
+    if (resolvedBy === 'disconnected') {
+      return { collapse: true, statusKey: 'permHook.codex.disconnected', doneReason: 'disconnected' }
     }
     return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: resolvedBy || 'closed' }
   }

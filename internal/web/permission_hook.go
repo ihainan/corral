@@ -1561,6 +1561,7 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 		if ref.UserID <= 0 || ref.HostID <= 0 {
 			continue
 		}
+		s.codexPerms.onHostDisconnected(ref.UserID, ref.HostID)
 		affected := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
@@ -1586,6 +1587,62 @@ func (s *Server) bindHerdrPermissionLaunches(sess *term.Session) {
 	for _, pane := range panes {
 		s.events.WakeConvoForPermission(sess.OwnerID, sess.HostID, sess.ID, pane)
 	}
+}
+
+func (p *permHookStore) hasPendingCodexForPane(ctx permSessionCtx) bool {
+	if p == nil || ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" || ctx.Pane == "" {
+		return false
+	}
+	nowMs := p.now().UnixMilli()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
+	if b == nil {
+		return false
+	}
+	for _, ent := range b.pending {
+		if proto.NormalizePermissionAgentKind(ent.req.AgentKind) != proto.PermissionAgentCodex {
+			continue
+		}
+		if ent.req.ExpiresAtMs > 0 && nowMs >= ent.req.ExpiresAtMs {
+			continue
+		}
+		tgt := p.targetForEntryLocked(ent.req.LaunchToken, ent.target)
+		if matchesCodexLaunchTarget(ctx, tgt) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCodexPermissionRequests(reqs []convoPermissionRequest) bool {
+	for _, req := range reqs {
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentCodex {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCodexPermissionRequests(ans *convoAnswer) {
+	if ans == nil || len(ans.PermissionRequests) == 0 {
+		return
+	}
+	kept := ans.PermissionRequests[:0]
+	for _, req := range ans.PermissionRequests {
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentCodex {
+			continue
+		}
+		kept = append(kept, req)
+	}
+	if len(kept) == 0 {
+		ans.PermissionRequests = nil
+		ans.PermissionRequest = nil
+		return
+	}
+	ans.PermissionRequests = kept
+	first := kept[0]
+	ans.PermissionRequest = &first
 }
 
 func (s *Server) attachConversationPermission(sess *term.Session, pane string, st *convoState, ans *convoAnswer) {
@@ -2320,6 +2377,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		msg := "this permission request was already resolved"
 		if lookup.reason == proto.PermissionReasonTerminal {
 			msg = "already answered in the terminal"
+		} else if lookup.reason == proto.PermissionReasonDisconnected {
+			msg = "Codex disconnected. Please answer in the terminal."
 		}
 		writeErrorExtra(w, http.StatusConflict, "already_resolved", msg, map[string]any{
 			"resolved_by": lookup.reason,
@@ -2365,6 +2424,16 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if reqAgent == proto.PermissionAgentCodex && sess.CurrentPersistence() == "tmux" {
+		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
+			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
+	}
+
 	if s.corrald == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
 		return
@@ -2394,6 +2463,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			msg := "this permission request was already resolved"
 			if reason == proto.PermissionReasonTerminal {
 				msg = "already answered in the terminal"
+			} else if reason == proto.PermissionReasonDisconnected {
+				msg = "Codex disconnected. Please answer in the terminal."
 			}
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", msg, map[string]any{
 				"resolved_by": reason,
@@ -2569,6 +2640,15 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			"resolved_by": lookup.reason,
 		})
 		return
+	}
+	if reqAgent == proto.PermissionAgentCodex && sess.CurrentPersistence() == "tmux" {
+		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
+			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
 	}
 	if s.corrald == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
