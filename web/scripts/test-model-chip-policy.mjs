@@ -164,6 +164,7 @@ assert.match(convoTsx, /className="convo-model-err-banner"/)
 // 9. Regression guards:
 // - Live explicitModel (meta.model / model.now) takes priority over stale 60s-cached picker `o.current`.
 const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+const sendTs = readFileSync(fileURLToPath(new URL('../src/terminal/conversationSend.ts', import.meta.url)), 'utf8') // refusal wording lives in the shared send path
 assert.match(convoTsx, /const explicitModel = model\?\.now \|\| meta\.model/)
 assert.match(convoTsx, /const pickerCurrent = !explicitModel && model\?\.fresh \? model\.list\?\.find\(\(x\) => x\.current\)\?\.label : undefined/)
 assert.match(convoTsx, /:\s*explicitModel\s*\n\s*\?\s*matchesModelRow\(o, explicitModel\)/)
@@ -180,8 +181,8 @@ assert.doesNotMatch(agentsChatTsx, /prefer_effort/)
 assert.match(agentsChatTsx, /const retryOnBusy = async/)
 assert.match(agentsChatTsx, /const effVal = r\.effort \|\| effort \|\| ''/)
 // - Localized error mappings for dialog_open, no_effort, no_model, not_taken.
-assert.match(agentsChatTsx, /if \(e\.code === 'dialog_open'\) return t\('convo\.err\.dialogOpen'\)/)
-assert.match(agentsChatTsx, /if \(e\.code === 'no_effort'\) return t\('convo\.err\.noEffort'\)/)
+assert.match(sendTs, /if \(e\.code === 'dialog_open'\) return t\('convo\.err\.dialogOpen'\)/)
+assert.match(sendTs, /if \(e\.code === 'no_effort'\) return t\('convo\.err\.noEffort'\)/)
 assert.match(i18nTs, /'convo\.err\.dialogOpen': '终端里有一个选单开着，请先关掉'/)
 assert.match(i18nTs, /'convo\.err\.noEffort':/)
 // - Round 5 #8: Persistent dismissible send error banner above composer for dialog_open and send failures,
@@ -195,7 +196,7 @@ assert.match(agentsChatTsx, /sendError=\{sendErr\?\.bind === bindKey \? sendErr\
 // - Round 5 #9: Model switch agent_changed uses model-specific copy (never "没有发送").
 assert.match(i18nTs, /'convo\.err\.modelAgentChanged': '那个窗格里的智能体状态变了，未能切换模型，正在刷新…'/)
 assert.match(i18nTs, /'convo\.err\.modelAgentChanged': 'The agent in that pane changed; could not switch model\. Refreshing…'/)
-assert.match(agentsChatTsx, /return t\(forModel \? 'convo\.err\.modelAgentChanged' : 'convo\.stopChanged'\)/)
+assert.match(sendTs, /return t\(opts\?\.forModel \? 'convo\.err\.modelAgentChanged' : 'convo\.stopChanged'\)/)
 assert.match(agentsChatTsx, /toastRefusal\(e, true\)/)
 
 console.log('model chip policy tests: ok')

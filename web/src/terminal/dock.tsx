@@ -11,7 +11,7 @@ import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, X } from 'luc
 import { api } from '../api'
 import { t } from '../i18n'
 import { refreshChromeColor, usePrefs } from '../prefs'
-import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst } from './changesView'
+import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst, type ChangesReviewSend } from './changesView'
 import { FilesBrowser } from './FilesDialog'
 import { TextPreview } from './textPreview'
 import { CardBody, type CardActs, type CardData } from './sessionCard'
@@ -65,6 +65,7 @@ export function Dock({
   ask,
   onInsert,
   acts,
+  review,
   over,
   expanded,
   canExpand,
@@ -85,6 +86,7 @@ export function Dock({
   ask?: FilesAsk // (the Files tab asked for a file or a folder)
   onInsert: (path: string) => void // (a path put in the composer, from the Files tab)
   acts?: ChangesActs
+  review?: ChangesReviewSend
   over: boolean // (over the thread, not beside it)
   expanded: number // (over the whole of the thread's column, this wide — the side list left in sight: for a screen wider than the dock; 0: not)
   canExpand: boolean // (the thread's column wider than the dock: something to expand to)
@@ -216,7 +218,7 @@ export function Dock({
             </div>
           ) : null
         ) : (
-          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} start={start} acts={acts} />
+          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} start={start} acts={acts} review={review} />
         )}
       </div>
     </aside>
@@ -225,7 +227,7 @@ export function Dock({
 
 // The Changes tab: the view's body, its reading the one this conversation
 // showed last (or the card's, tapped), a line over it to read again.
-function DockChanges({ of, sid, pane, start, acts }: { of: string; sid: string; pane: string; start?: { against: ChangesAgainst; base?: string; n: number }; acts?: ChangesActs }) {
+function DockChanges({ of, sid, pane, start, acts, review }: { of: string; sid: string; pane: string; start?: { against: ChangesAgainst; base?: string; n: number }; acts?: ChangesActs; review?: ChangesReviewSend }) {
   const base = useBase(sid, pane, true, start?.base)
   const fresh = (s?: { n: number }) => !!s && tapTaken.get(of) !== s.n
   const [first] = useState(() => (fresh(start) ? start!.against : against.get(of) ?? 'work'))
@@ -247,7 +249,7 @@ function DockChanges({ of, sid, pane, start, acts }: { of: string; sid: string; 
           {t('preview.reload')}
         </button>
       </div>
-      <ChangesBody c={c} base={base} acts={acts} className="is-docked" />
+      <ChangesBody c={c} base={base} acts={acts} review={review} className="is-docked" />
     </>
   )
 }

@@ -23,7 +23,7 @@ import { CorraldSideBannerContext, useCorraldHintController } from '../component
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
-import { attachedIn, expandForClaudeNormalized, expandPastesNormalized, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
+import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft } from '../terminal/drafts'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
@@ -39,7 +39,10 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
+import { broadcastIneligibleI18nKey, evaluateBroadcastTarget } from '../terminal/broadcastLogic'
+import { classifyConversationSendError, describeConversationRefusal, postConversationSend, prepareConversationSendText, type ConversationSendOutcome } from '../terminal/conversationSend'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
@@ -49,8 +52,8 @@ import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
-import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
+import { attach, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
@@ -61,11 +64,11 @@ import { conversationReadable, prefetchConversation } from '../terminal/conversa
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
-import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
+import { needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { convoExitedAt, isExitedTurn, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
 import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
-import { needsTerminalActionOnSendError, shouldToastSendError, viewRefusal } from '../terminal/sendView'
+import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
 import {
   composerBlockKey,
   decideLiveTerminal,
@@ -314,6 +317,20 @@ function readPick(fallback: Pick | null | 'last' = 'last'): Pick | null {
 // One entry of the list: a herdr agent, or a tmux session (whose agent is
 // whatever runs in it; only the one shown has a known state).
 type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow }
+interface LiveAgentHandle {
+  sendDirect: (rawText: string, opts?: { queue?: boolean }) => Promise<ConversationSendOutcome>
+  getLiveState: () => {
+    blockerReason: string | null
+    hasHeldPerm: boolean
+    asking: boolean
+    agentStatus?: 'busy' | 'idle' | 'waiting'
+    waitingFor?: string
+    convoAvailable?: boolean
+    convoReason?: string
+    hasBind: boolean
+    sending: boolean
+  }
+}
 
 // Where an entry is, as its row says it: its host only where the list has
 // more than one; its workspace (herdr's "~" at home says nothing), or tmux.
@@ -780,6 +797,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number; hostName?: string }>(false)
+  const [broadcastOpen, setBroadcastOpen] = useState(false)
+  const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
+  const broadcastSentN = useRef(0)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
@@ -839,6 +859,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(NEW_AGENT, on)
     return () => window.removeEventListener(NEW_AGENT, on)
   }, [active])
+  useEffect(() => {
+    const on = () => {
+      if (!active) return
+      setBroadcastOpen(true)
+    }
+    window.addEventListener(BROADCAST_AGENTS, on)
+    return () => window.removeEventListener(BROADCAST_AGENTS, on)
+  }, [active])
+  useEffect(() => onAuthChange(() => setBroadcastOpen(false)), [])
   // Keep tabs' session & pane metadata in sync with live entries across all
   // groups (also heals migrated legacy split tabs whose session id wasn't saved).
   const entryMetaSig = useMemo(() => {
@@ -1855,6 +1884,172 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, focusedKey, focusedRowKnown, focusedRow?.status])
 
+  const broadcastTargets = useMemo((): BroadcastTargetOption[] => {
+    if (!broadcastOpen) return []
+    const rowByKey = new Map(sidebarRows.map((r) => [r.key, r]))
+    return entries.map((e) => {
+      const row = rowByKey.get(e.key)
+      const kept = keptConvoState(e.s.id, e.pane)
+      const live = liveAgentsRef.current.get(e.key)?.getLiveState()
+      const eligibility = evaluateBroadcastTarget({
+        sessionState: e.s.state,
+        persistence: e.s.persistence,
+        lost: row?.lost ?? e.row?.lost,
+        reconnecting: row?.reconnecting ?? e.row?.reconnecting,
+        program: row?.program ?? e.row?.a.agent ?? kept?.bind?.agent,
+        status: row?.status,
+        liveStatus: row?.liveStatus,
+        hasRow: !!e.row,
+        hasBind: live?.hasBind ?? !!kept?.bind,
+        convoAvailable: live?.convoAvailable ?? kept?.available,
+        convoReason: live?.convoReason,
+        agentStatus: live?.agentStatus ?? kept?.agentStatus,
+        waitingFor: live?.waitingFor ?? kept?.waitingFor,
+        asking: live?.asking ?? kept?.asking,
+        hasHeldPerm: live?.hasHeldPerm,
+        blockerReason: live?.blockerReason,
+        sending: live?.sending ?? !!sendingBy[e.key],
+      })
+      return {
+        key: e.key,
+        title: row?.title ?? e.row?.a.agent ?? e.s.host_name,
+        where: row?.where ?? '',
+        program: row?.program ?? e.row?.a.agent ?? kept?.bind?.agent,
+        eligibility,
+      }
+    })
+  }, [broadcastOpen, entries, sidebarRows, sendingBy, keptConvoVer])
+
+  const sendBroadcastOne = async (key: string, rawText: string): Promise<ConversationSendOutcome> => {
+    const entry = entries.find((e) => e.key === key)
+    if (!entry) return { ok: false, status: 'rejected', error: t('broadcast.reason.offline') }
+    const row = sidebarRows.find((r) => r.key === key)
+    const liveHandle = liveAgentsRef.current.get(key)
+    const kept = keptConvoState(entry.s.id, entry.pane)
+    const live = liveHandle?.getLiveState()
+    const preCheck = evaluateBroadcastTarget({
+      sessionState: entry.s.state,
+      persistence: entry.s.persistence,
+      lost: row?.lost ?? entry.row?.lost,
+      reconnecting: row?.reconnecting ?? entry.row?.reconnecting,
+      program: row?.program ?? entry.row?.a.agent ?? kept?.bind?.agent,
+      status: row?.status,
+      liveStatus: row?.liveStatus,
+      hasRow: !!entry.row,
+      hasBind: live?.hasBind ?? !!kept?.bind,
+      convoAvailable: live?.convoAvailable ?? kept?.available,
+      convoReason: live?.convoReason,
+      agentStatus: live?.agentStatus ?? kept?.agentStatus,
+      waitingFor: live?.waitingFor ?? kept?.waitingFor,
+      asking: live?.asking ?? kept?.asking,
+      hasHeldPerm: live?.hasHeldPerm,
+      blockerReason: live?.blockerReason,
+      sending: live?.sending ?? !!sendingBy[key],
+    })
+    if (!preCheck.eligible) {
+      return { ok: false, status: 'rejected', error: t(broadcastIneligibleI18nKey(preCheck.reason) as I18nKey) }
+    }
+    if (liveHandle) {
+      return liveHandle.sendDirect(rawText)
+    }
+    // Unmounted agent: resolve live bind and execute the exact same send path.
+    const account = authGen()
+    setSendingBy((all) => ({ ...all, [key]: true }))
+    try {
+      const fetched = await fetchConversationBind(entry.s.id, entry.pane)
+      if (authGen() !== account) return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+      const b = fetched.bind
+      const postCheck = evaluateBroadcastTarget({
+        sessionState: entry.s.state,
+        persistence: entry.s.persistence,
+        lost: row?.lost ?? entry.row?.lost,
+        reconnecting: row?.reconnecting ?? entry.row?.reconnecting,
+        program: b?.agent ?? row?.program ?? entry.row?.a.agent,
+        status: row?.status,
+        liveStatus: row?.liveStatus,
+        hasRow: !!entry.row,
+        hasBind: !!b,
+        convoAvailable: fetched.available,
+        convoReason: fetched.reason,
+        agentStatus: fetched.agentStatus,
+        waitingFor: fetched.waitingFor,
+        asking: fetched.asking,
+      })
+      if (!postCheck.eligible || !b) {
+        const reasonKey = !postCheck.eligible
+          ? broadcastIneligibleI18nKey(postCheck.reason)
+          : fetched.reason === 'no_agent'
+            ? 'broadcast.reason.noAgent'
+            : 'broadcast.reason.noInput'
+        return { ok: false, status: 'rejected', error: t(reasonKey as I18nKey) }
+      }
+      const prepared = prepareConversationSendText({ rawText, hostId: entry.s.host_id, agent: b.agent })
+      if (!prepared.ok) return { ok: false, status: 'rejected', error: prepared.message }
+      const isBusy = postCheck.busy
+      const bKey = `${b.pane} ${b.pid} ${b.start} ${b.session}`
+      const id = Date.now() * 100 + (++broadcastSentN.current % 100)
+      const at = Date.now()
+      const setTargetSent = (f: (ps: Sent[]) => Sent[]) =>
+        setSentBy((all) => ({ ...all, [key]: f(all[key] ?? []) }))
+      const mark = (extra: Partial<Sent>) =>
+        setTargetSent((ps) => ps.map((p) => (p.id === id ? { ...p, ...extra } : p)))
+      const drop = () => setTargetSent((ps) => ps.filter((p) => p.id !== id))
+      setTargetSent((ps) =>
+        [
+          ...ps,
+          {
+            id,
+            text: prepared.text,
+            shown: prepared.shown,
+            beforeQueued: queueRows(fetched.queued).map((q) => q.key),
+            state: 'sending' as const,
+            bind: bKey,
+            after: fetched.lastSeq,
+            afterTs: fetched.lastTs,
+            gen: fetched.gen,
+            at,
+            sinceAt: entry.row && !entry.row.lost ? entry.row.a.since : undefined,
+          },
+        ].slice(-5),
+      )
+      try {
+        const r = await postConversationSend({
+          sessionId: entry.s.id,
+          bind: b,
+          text: prepared.text,
+          timeoutMs: SEND_MS,
+        })
+        if (authGen() !== account) {
+          drop()
+          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+        }
+        mark({ state: 'waiting' })
+        return { ok: true, status: isBusy ? 'queued' : 'sent', inBox: r?.in_box }
+      } catch (e) {
+        if (authGen() !== account) {
+          drop()
+          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+        }
+        const classified = classifyConversationSendError(e, { agent: b.agent, session: b.session })
+        if (isCorraldUnknownResult(e)) {
+          mark({ state: 'waiting', unknownResult: true })
+        } else if (classified.uncertain) {
+          mark({ state: 'waiting' })
+        } else {
+          drop()
+        }
+        if (e instanceof ApiError && (e.code === 'agent_changed' || isPaneOwnershipErrorCode(e.code))) {
+          readSessionsNow()
+        }
+        return { ok: false, status: 'rejected', error: classified.message, uncertain: classified.uncertain }
+      }
+    } catch (e) {
+      return { ok: false, status: 'rejected', error: errorText(e) }
+    } finally {
+      setSendingBy((all) => ({ ...all, [key]: false }))
+    }
+  }
+
   const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined): ReactNode => {
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
@@ -2019,6 +2214,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onQuery={setSideQuery}
         onStarted={started}
         onClosed={handleAgentClosed}
+        liveAgentsRef={liveAgentsRef}
         starting={arriving && arriving.key === gEntry.key ? arriving : undefined}
         lead={
           stack ? (
@@ -2374,6 +2570,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
       {reopenConnect.dialogs}
+      {broadcastOpen && sessions !== null && (
+        <BroadcastDialog
+          targets={broadcastTargets}
+          onSendOne={sendBroadcastOne}
+          onClose={() => setBroadcastOpen(false)}
+        />
+      )}
       {newAgent && sessions && (
         <NewAgentDialog
           sessions={sessions}
@@ -2869,7 +3072,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -2885,6 +3088,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
+  liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
   query: string // the side list's search
   onQuery: (q: string) => void
@@ -3475,9 +3679,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const refusal = (e: unknown, apply = true, forModel = false) => {
     if (!(e instanceof ApiError)) return errorText(e)
     if (apply) applyLive(e.code, convo.bind?.agent, e.extra)
-    // (Claude Code's input box not this conversation's: said what to do in the terminal.)
-    const v = viewRefusal(e.code)
-    if (v) return v
     if (isPaneOwnershipErrorCode(e.code)) {
       convo.refresh()
       readSessionsNow()
@@ -3486,38 +3687,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (e.code === 'agent_changed') {
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
       readSessionsNow()
-      return t(forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
     }
-    if (e.code === 'not_in_front') return t('convo.notFront')
-    if (e.code === 'agent_waiting' && agent?.dialog) return t('agents.dialogOpen')
-    // (Of these the gateway says only in English: said here.)
-    if (e.code === 'refused') return t('convo.err.refused')
-    if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : opencode ? 'convo.err.opencodePicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
-    if (e.code === 'opencode_picker_open') return t('convo.err.opencodePickerOpen')
-    if (e.code === 'dialog_open') return t('convo.err.dialogOpen')
-    if (e.code === 'no_effort') return t('convo.err.noEffort')
-    if (e.code === 'no_model') return t('convo.err.noModel')
-    if (e.code === 'not_taken') return t('convo.err.notTaken')
-    if (e.code === 'cannot_verify') return t('convo.err.noInput')
-    if (e.code === 'no_screen') return t('convo.err.noScreen')
-    if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
-    if (e.code === 'devin_check_terminal') return t('convo.err.devinCheckTerminal')
-    if (e.code === 'devin_confirm_uncertain') return t('convo.err.devinConfirmUncertain')
-    if (e.code === 'default_changed') return t('convo.err.defaultChanged')
-    if (e.code === 'default_settling') return t('convo.err.defaultSettling')
-    if (e.code === 'default_pending') return t('convo.err.defaultPending')
-    if (e.code === 'model_elsewhere') return t('convo.err.modelElsewhere')
-    if (e.code === 'draft') return t('convo.err.draft')
-    if (e.code === 'box_draft') return t('convo.err.boxDraft', { draft: String(e.extra.draft ?? '') })
-    if (e.code === 'screen_changed') return t('convo.err.screenChanged')
-    if (e.code === 'working') return t('convo.err.working')
-    if (e.code === 'unknown') return t('convo.err.unknown')
-    if (e.code === 'text_invalid') return t('convo.err.textInvalid')
-    if (e.code === 'text_too_long') return t('convo.err.textTooLong')
-    if (e.code === 'bad_request') return t('convo.err.badRequest')
-    if (e.code === 'unsupported') return t('convo.err.unsupported')
-    if (e.code === 'host_error') return t('convo.err.other')
-    return errorText(e)
+    const agentKind = codex ? 'codex' : opencode ? 'opencode' : devin ? 'devin' : convo.bind?.agent
+    return describeConversationRefusal(e, { agent: agentKind, hasDialog: !!agent?.dialog, forModel })
   }
   const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
@@ -4861,23 +5033,52 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   })
   // (queue: a Codex's, queued after its turn — Tab, its own "tab to queue
   // message" — not into the turn it is at, as Enter is.)
-  const send = (queue?: true) => {
-    if (dictation.busy) return toast(t('speech.waitFinish'), true)
+  // Shared by the composer, diff review comments, and multi-agent broadcast so
+  // text expansion, length limits, busy queueing, failure put-back, and error
+  // classification stay strictly identical.
+  const sendMessage = (
+    rawText: string,
+    opts?: { queue?: boolean; fromComposer?: boolean; putBackOnFail?: boolean },
+  ): Promise<ConversationSendOutcome> => {
+    const fromComposer = !!opts?.fromComposer
+    const queue = opts?.queue
+    if (fromComposer && dictation.busy) {
+      const msg = t('speech.waitFinish')
+      toast(msg, true)
+      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+    }
+    if (pi) {
+      const msg = t('convo.piReadOnly')
+      if (fromComposer) toast(msg, true)
+      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+    }
     const b = convo.bind
-    if (sending || (!draft.trim() && !up)) return
-    if (blocked || !b) return toast(blocked ?? t('agents.cannotSend'), true)
-    if (up) return toast(t('term.waitUpload'), true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
-    // (A file of another host's, or one whose path is lost: not sent as it is.)
-    const bad = unsendable(draft, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
-    if (bad) return toast(bad.other ? t('attach.wrongHost', { name: bad.other.name }) : t('attach.lost', { label: bad.lost! }), true)
-    // (Claude Code takes a path for a picture only alone on its line.)
-    const text = (b.agent ?? 'claude') === 'claude' ? expandForClaudeNormalized(draft, MAX_SEND_TEXT) : expandPastesNormalized(draft, MAX_SEND_TEXT)
-    if (text === null) return toast(t('convo.err.textTooLong'), true)
-    if (!text.trim()) return toast(t('convo.err.textInvalid'), true)
-    const was = draft // (what is typed meanwhile is a new draft: it stays)
-    const shown = normalizeSendText(was)
-    onInteract?.()
+    if (sending) {
+      return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending') })
+    }
+    if (fromComposer ? !rawText.trim() && !up : !rawText.trim()) {
+      return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid') })
+    }
+    if (blocked || !b) {
+      const msg = blocked ?? t('agents.cannotSend')
+      if (fromComposer) toast(msg, true)
+      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+    }
+    if (fromComposer && up) {
+      const msg = t('term.waitUpload')
+      toast(msg, true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
+      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+    }
+    const prepared = prepareConversationSendText({ rawText, hostId: cur.s.host_id, agent: b.agent })
+    if (!prepared.ok) {
+      if (fromComposer) toast(prepared.message, true)
+      return Promise.resolve({ ok: false, status: 'rejected', error: prepared.message })
+    }
+    const { text, shown } = prepared
+    const was = rawText // (what is typed meanwhile is a new draft: it stays)
+    if (fromComposer) onInteract?.()
     const sentBind = bindKey
+    const isWorkingNow = working || agent?.status === 'working'
     setSendErr(null)
     setSending(true)
     setSentAt(Date.now())
@@ -4886,7 +5087,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const afterTs = last?.ts
     const at = Date.now()
     const account = authGen() // (signed out meanwhile: nothing of it is kept for the next account)
-    const focused = document.activeElement === field.current
+    const focused = fromComposer && document.activeElement === field.current
     // It shows at once, as sending, so the box emptying is not all there is
     // to see while the gateway types it on the host; what became of it is
     // said when the answer comes.
@@ -4897,9 +5098,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     // The box is emptied with it (the draft kept too, even if put aside
     // meanwhile, or shown by another of this page since); what it held comes
     // back if the message is refused.
-    const went = getDraft(draftKey) === was
+    const went = fromComposer && getDraft(draftKey) === was
     if (went) keepDraft(draftKey, '')
-    if (histPos.current === was) showSent(null) // (an entry sent again: the draft put aside is back)
+    if (fromComposer && histPos.current === was) showSent(null) // (an entry sent again: the draft put aside is back)
     else if (went) setDraftShown((d) => (d === undefined || d === was ? '' : d))
     // What was typed comes back to the box it was typed in, if nothing was
     // typed there since; shown again only while that box is the one in
@@ -4907,27 +5108,23 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const key = draftKey
     const putBack = () => {
       // (Seen in the log since, whatever the request then said: it went.)
-      if (!went || arrived.current.has(id) || getDraft(key).trim()) return
+      if ((!went && !opts?.putBackOnFail) || arrived.current.has(id) || getDraft(key).trim()) return
       keepDraft(key, was)
       if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
     }
 
-    api<{ in_box?: boolean }>(
-      'POST',
-      `/api/sessions/${sid}/conversation/send`,
-      {
-        pane: b.pane,
-        pid: b.pid,
-        start: b.start,
-        session: b.session,
-        text,
-        ...(queue && b.agent === 'codex' ? { queue: true } : {}),
-        ...(queue && b.agent === 'agy' ? { immediate: true } : {}),
-      },
-      { timeoutMs: SEND_MS },
-    )
-      .then((r) => {
-        if (authGen() !== account) return drop()
+    return postConversationSend({
+      sessionId: sid,
+      bind: b,
+      text,
+      queue,
+      timeoutMs: SEND_MS,
+    })
+      .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
+        if (authGen() !== account) {
+          drop()
+          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+        }
         // (The same words were in its box already — put back there by a stop: Enter only.)
         if (r?.in_box) toast(t('convo.inBoxSent'))
         recentInterruptRef.current = null
@@ -4935,6 +5132,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
+        const outcome: ConversationSendOutcome = {
+          ok: true,
+          status: isWorkingNow || (queue && b.agent === 'codex') ? 'queued' : 'sent',
+          inBox: r?.in_box,
+        }
         // Claude Code "send now" with text: only after the message is confirmed
         // queued in Claude Code do we trigger Ctrl+X Ctrl+S to interrupt the step
         // and deliver it immediately. Errors here never put back the sent draft.
@@ -4945,22 +5147,25 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           const settle = (msg: string) => setSaid((cur) => (cur?.n === n ? { what: 'now', text: msg, busy: false, n, bind } : cur))
           return api('POST', `/api/sessions/${sid}/conversation/send-now`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
             .then(() => {
-              if (authGen() !== account) return
+              if (authGen() !== account) return outcome
               settle(t('convo.sentNow'))
               convo.refresh()
+              return outcome
             })
             .catch((e) => {
-              if (authGen() !== account) return
+              if (authGen() !== account) return outcome
               const msg = refusal(e)
               settle(msg)
               toast(msg, true)
+              return outcome
             })
         }
+        return outcome
       })
-      .catch((e) => {
+      .catch((e): ConversationSendOutcome => {
         if (authGen() !== account) {
           drop()
-          return
+          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
         }
         const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
         const liveHint =
@@ -4979,13 +5184,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           const msg = e.code === 'typed_not_sent' ? t('agents.typedNotSent') : e.code === 'enter_not_taken' ? t('agents.enterNotTaken') : t('convo.err.typedOtherView')
           reportSendError(sentBind, msg, liveHint)
           mark({ state: 'waiting', was })
-          return
+          return { ok: false, status: 'rejected', error: msg, uncertain: true }
         }
         if (isCorraldUnknownResult(e)) {
           // Helper daemon write result unconfirmed (409 corrald_unknown_result):
           // do not auto-resend; show warning right below the message in the thread.
           mark({ state: 'waiting', unknownResult: true })
-          return
+          return { ok: false, status: 'rejected', error: t('corrald.unknownResult'), uncertain: true }
         }
         if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
           // (It is looked for as one sent; the draft comes back until it is seen.)
@@ -4993,33 +5198,39 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           reportSendError(sentBind, msg, liveHint)
           putBack()
           mark({ state: 'waiting', was })
-        } else {
-          drop()
-          putBack() // (it never went: what was typed comes back, to be sent again)
-          if (liveRes?.decision === 'draft_card') return
-          // (A Codex read with no log, which has begun one since — its first
-          // message: not typed to the one it began, which the page has not
-          // read yet; read now, to be sent again there.)
-          if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
-            convo.refresh()
-            reportSendError(sentBind, t('agents.codexBegun'))
-            return
-          }
-          // (Words typed in its terminal input: not sent onto them — what to do, said.)
-          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
-            reportSendError(sentBind, t('agents.codexDraft'), liveHint)
-            return
-          }
-          // (Another agent in the pane now: the page reads it at once — the
-          // gateway looks again for it — to be seen before sending there.)
-          if (e instanceof ApiError && e.code === 'agent_changed') {
-            convo.refresh()
-            reportSendError(sentBind, t('agents.changedRefresh'))
-            return
-          }
-          const msg = refusal(e, false)
-          reportSendError(sentBind, msg, liveHint)
+          return { ok: false, status: 'rejected', error: msg, uncertain: true }
         }
+        drop()
+        putBack() // (it never went: what was typed comes back, to be sent again)
+        if (liveRes?.decision === 'draft_card') {
+          return { ok: false, status: 'rejected', error: refusal(e, false) }
+        }
+        // (A Codex read with no log, which has begun one since — its first
+        // message: not typed to the one it began, which the page has not
+        // read yet; read now, to be sent again there.)
+        if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
+          convo.refresh()
+          const msg = t('agents.codexBegun')
+          reportSendError(sentBind, msg)
+          return { ok: false, status: 'rejected', error: msg }
+        }
+        // (Words typed in its terminal input: not sent onto them — what to do, said.)
+        if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
+          const msg = t('agents.codexDraft')
+          reportSendError(sentBind, msg, liveHint)
+          return { ok: false, status: 'rejected', error: msg }
+        }
+        // (Another agent in the pane now: the page reads it at once — the
+        // gateway looks again for it — to be seen before sending there.)
+        if (e instanceof ApiError && e.code === 'agent_changed') {
+          convo.refresh()
+          const msg = t('agents.changedRefresh')
+          reportSendError(sentBind, msg)
+          return { ok: false, status: 'rejected', error: msg }
+        }
+        const msg = refusal(e, false)
+        reportSendError(sentBind, msg, liveHint)
+        return { ok: false, status: 'rejected', error: msg }
       })
       .finally(() => {
         setSending(false)
@@ -5028,6 +5239,49 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (focused && (!at || at === document.body || at === field.current)) field.current?.focus() // (null once another agent is shown)
       })
   }
+  const send = (queue?: true) => {
+    void sendMessage(draft, { queue, fromComposer: true })
+  }
+  const liveHandleRef = useRef<LiveAgentHandle>({
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, fromComposer: false }),
+    getLiveState: () => ({
+      blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
+      hasHeldPerm: structuredPerms.length > 0,
+      asking: Boolean(waits || agent?.status === 'blocked'),
+      agentStatus: convo.agentStatus,
+      waitingFor: convo.waitingFor,
+      convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
+      convoReason: convo.reason,
+      hasBind: !!convo.bind,
+      sending,
+    }),
+  })
+  liveHandleRef.current = {
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, fromComposer: false }),
+    getLiveState: () => ({
+      blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
+      hasHeldPerm: structuredPerms.length > 0,
+      asking: Boolean(waits || agent?.status === 'blocked'),
+      agentStatus: convo.agentStatus,
+      waitingFor: convo.waitingFor,
+      convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
+      convoReason: convo.reason,
+      hasBind: !!convo.bind,
+      sending,
+    }),
+  }
+  useEffect(() => {
+    if (!liveAgentsRef) return
+    const key = cur.key
+    const proxy: LiveAgentHandle = {
+      sendDirect: (rawText, opts) => liveHandleRef.current.sendDirect(rawText, opts),
+      getLiveState: () => liveHandleRef.current.getLiveState(),
+    }
+    liveAgentsRef.current.set(key, proxy)
+    return () => {
+      if (liveAgentsRef.current.get(key) === proxy) liveAgentsRef.current.delete(key)
+    }
+  }, [liveAgentsRef, cur.key])
   const enterKey = isMac ? 'Return' : 'Enter'
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
@@ -6268,6 +6522,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           : undefined
       }
       rewindIdle={isRewindIdle(agent, cur.row?.status, cur.s.persistence)}
+      review={{
+        onSend: async (text) => {
+          const outcome = await sendMessage(text, { fromComposer: false, putBackOnFail: true })
+          if (outcome.ok) {
+            toast(t(outcome.status === 'queued' ? 'gch.review.queuedToast' : 'gch.review.sentToast'))
+          }
+          return outcome
+        },
+        disabledReason: pi ? t('convo.piReadOnly') : blocked,
+        sending,
+      }}
     />
     {viewing && active && (
       <PictureDialog

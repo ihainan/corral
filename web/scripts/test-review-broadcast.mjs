@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+async function transpileTs(code) {
+  try {
+    const mod = await import('node:module')
+    if (typeof mod.stripTypeScriptTypes === 'function') {
+      return mod.stripTypeScriptTypes(code, { mode: 'transform' })
+    }
+  } catch {
+    /* fall back to typescript */
+  }
+  const { default: ts } = await import('typescript-api')
+  return ts.transpileModule(code, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+}
+
+const toDataUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+
+// Minimal window/storage stubs for storage.ts in Node.
+function makeMockStorage(opts = {}) {
+  const map = new Map()
+  return {
+    _map: map,
+    get(k) {
+      if (opts.throwGet) throw new Error('storage blocked')
+      return map.has(k) ? map.get(k) : null
+    },
+    set(k, v) {
+      if (opts.throwSet) throw new Error('QuotaExceededError')
+      if (opts.dropSet) return
+      map.set(k, String(v))
+    },
+    remove(k) {
+      if (opts.throwRemove) throw new Error('storage blocked')
+      map.delete(k)
+    },
+  }
+}
+
+const storageJs = await transpileTs(readSrc('../src/storage.ts'))
+const storageUrl = toDataUrl(storageJs)
+const reviewCommentsJs = (await transpileTs(readSrc('../src/terminal/reviewComments.ts'))).replace(
+  /from ['"]\.\.\/storage['"]/g,
+  `from ${JSON.stringify(storageUrl)}`,
+)
+const broadcastLogicJs = await transpileTs(readSrc('../src/terminal/broadcastLogic.ts'))
+
+const review = await import(toDataUrl(reviewCommentsJs))
+const broadcast = await import(toDataUrl(broadcastLogicJs))
+
+// ---------------------------------------------------------------------------
+// 1. Diff line numbers: deleted lines use old file number; added & context use new.
+// ---------------------------------------------------------------------------
+{
+  assert.equal(review.diffLineKindFromPrefix('+'), 'add')
+  assert.equal(review.diffLineKindFromPrefix('-'), 'del')
+  assert.equal(review.diffLineKindFromPrefix(' '), 'ctx')
+  assert.equal(review.diffLineNumber('del', 42, 50), 42)
+  assert.equal(review.diffLineNumber('add', 42, 50), 50)
+  assert.equal(review.diffLineNumber('ctx', 42, 50), 50)
+
+  const collected = review.collectDiffLines([
+    {
+      old_start: 10,
+      new_start: 20,
+      lines: [
+        ' const a = 1', // old 10, new 20 -> ctx 20
+        '-const oldVal = 2', // old 11 -> del 11
+        '+const newVal = 3', // new 21 -> add 21
+        ' return newVal', // old 12, new 22 -> ctx 22
+      ],
+    },
+  ])
+  assert.equal(collected.lines.get(review.reviewCommentSideKey('ctx', 20)), 'const a = 1')
+  assert.equal(collected.lines.get(review.reviewCommentSideKey('del', 11)), 'const oldVal = 2')
+  assert.equal(collected.lines.get(review.reviewCommentSideKey('add', 21)), 'const newVal = 3')
+  assert.equal(collected.lines.get(review.reviewCommentSideKey('ctx', 22)), 'return newVal')
+  assert.equal(collected.maxOld, 12)
+  assert.equal(collected.maxNew, 22)
+
+  // Replaced line at same number produces distinct IDs for deleted vs added line.
+  const delId = review.reviewCommentLineId('src/app.ts', 'del', 42)
+  const addId = review.reviewCommentLineId('src/app.ts', 'add', 42)
+  const ctxId = review.reviewCommentLineId('src/app.ts', 'ctx', 42)
+  assert.notEqual(delId, addId, 'deleted line 42 and added line 42 must have distinct IDs')
+  assert.equal(addId, ctxId, 'added and context lines share the new-file line identity')
+}
+
+// ---------------------------------------------------------------------------
+// 2. Comment storage scoped by (session, pane, work/base) + try/catch memory fallback.
+// ---------------------------------------------------------------------------
+{
+  const scopeWork = { sid: 's1', pane: 'w1:p1', against: 'work' }
+  const scopeBase = { sid: 's1', pane: 'w1:p1', against: 'base' }
+  const scopeOtherPane = { sid: 's1', pane: 'w1:p2', against: 'work' }
+  assert.notEqual(review.reviewCommentScopeKey(scopeWork), review.reviewCommentScopeKey(scopeBase))
+  assert.notEqual(review.reviewCommentScopeKey(scopeWork), review.reviewCommentScopeKey(scopeOtherPane))
+
+  const backing = makeMockStorage()
+  const store = review.createReviewCommentStore(backing)
+
+  let list = review.upsertReviewComment([], {
+    path: 'internal/web/git_changes.go',
+    kind: 'add',
+    line: 42,
+    code: 'return nil',
+    text: 'Handle the error here.',
+    now: 1000,
+  })
+  store.save(scopeWork, list)
+  assert.equal(store.load(scopeWork).length, 1)
+  assert.equal(store.load(scopeBase).length, 0)
+  assert.equal(store.load(scopeOtherPane).length, 0)
+
+  // Edit existing comment on the same line.
+  list = review.upsertReviewComment(list, {
+    path: 'internal/web/git_changes.go',
+    kind: 'add',
+    line: 42,
+    code: 'return nil',
+    text: 'Wrap and return err.',
+    now: 2000,
+  })
+  assert.equal(list.length, 1)
+  assert.equal(list[0].text, 'Wrap and return err.')
+  assert.equal(list[0].createdAt, 1000)
+
+  // Delete comment via removeReviewComment or empty upsert.
+  const removed = review.removeReviewComment(list, list[0].id)
+  assert.equal(removed.length, 0)
+  assert.equal(
+    review.upsertReviewComment(list, {
+      path: 'internal/web/git_changes.go',
+      kind: 'add',
+      line: 42,
+      code: 'return nil',
+      text: '   ',
+    }).length,
+    0,
+  )
+
+  // Clear removes persisted entry.
+  store.clear(scopeWork)
+  assert.equal(store.load(scopeWork).length, 0)
+  assert.equal(backing._map.size, 0)
+
+  // Storage throws on get/set/remove -> falls back to memory without throwing.
+  const broken = makeMockStorage({ throwGet: true, throwSet: true, throwRemove: true })
+  const memStore = review.createReviewCommentStore(broken)
+  assert.deepEqual(memStore.load(scopeWork), [])
+  memStore.save(scopeWork, list)
+  const loadedFromMem = memStore.load(scopeWork)
+  assert.equal(loadedFromMem.length, 1)
+  assert.equal(loadedFromMem[0].text, 'Wrap and return err.')
+  memStore.clear(scopeWork)
+  assert.equal(memStore.load(scopeWork).length, 0)
+
+  // Silent write drop (e.g. localStorage wrapper swallowing QuotaExceededError) -> stays in memory.
+  const silentDrop = makeMockStorage({ dropSet: true })
+  const dropStore = review.createReviewCommentStore(silentDrop)
+  dropStore.save(scopeWork, list)
+  assert.equal(dropStore.load(scopeWork).length, 1)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Diff refresh reconciliation & stale marking (preserving original code).
+// ---------------------------------------------------------------------------
+{
+  const cAdd = review.upsertReviewComment([], {
+    path: 'a.go',
+    kind: 'add',
+    line: 12,
+    code: 'x := 1',
+    text: 'rename x',
+    now: 1,
+  })[0]
+  const cDel = review.upsertReviewComment([], {
+    path: 'a.go',
+    kind: 'del',
+    line: 8,
+    code: 'oldCall()',
+    text: 'why removed?',
+    now: 2,
+  })[0]
+  const cOmitted = review.upsertReviewComment([], {
+    path: 'big.go',
+    kind: 'ctx',
+    line: 50,
+    code: 'keep()',
+    text: 'check this',
+    now: 3,
+  })[0]
+  const cGoneFile = review.upsertReviewComment([], {
+    path: 'reverted.go',
+    kind: 'add',
+    line: 3,
+    code: 'tmp()',
+    text: 'clean up',
+    now: 4,
+  })[0]
+
+  const refreshed = review.reconcileReviewComments(
+    [cAdd, cDel, cOmitted, cGoneFile],
+    [
+      {
+        path: 'a.go',
+        hunks: [
+          {
+            old_start: 8,
+            new_start: 11,
+            lines: [
+              '-oldCall()', // del 8 unchanged
+              ' ctxLine()', // old 9, new 11
+              '+x := 2', // add 12 CHANGED (was 'x := 1')
+            ],
+          },
+        ],
+      },
+      {
+        path: 'big.go',
+        omitted: true,
+      },
+    ],
+  )
+
+  const byId = new Map(refreshed.map((c) => [c.id, c]))
+  assert.equal(byId.get(cAdd.id).stale, true, 'changed line content must be marked stale')
+  assert.equal(byId.get(cAdd.id).code, 'x := 1', 'original code must be preserved on stale comment')
+  assert.equal(byId.get(cDel.id).stale, false, 'unchanged deleted line stays fresh')
+  assert.equal(byId.get(cOmitted.id).stale, false, 'omitted file without loaded hunks must not be falsely marked stale')
+  assert.equal(byId.get(cGoneFile.id).stale, true, 'comment on disappeared file must be marked stale')
+
+  // Editing text on a stale comment preserves the original quoted code and stale flag.
+  const editedStale = review.upsertReviewComment(refreshed, {
+    path: 'a.go',
+    kind: 'add',
+    line: 12,
+    code: 'x := 2',
+    text: 'still needs better name',
+    keepOriginalCode: true,
+  })
+  const editedItem = editedStale.find((c) => c.id === cAdd.id)
+  assert.equal(editedItem.code, 'x := 1')
+  assert.equal(editedItem.stale, true)
+  assert.equal(editedItem.text, 'still needs better name')
+}
+
+// ---------------------------------------------------------------------------
+// 4. Formatted review message text (English punctuation, removed line marker, multiline indent).
+// ---------------------------------------------------------------------------
+{
+  let items = []
+  items = review.upsertReviewComment(items, {
+    path: 'b.go',
+    kind: 'del',
+    line: 19,
+    code: 'legacyCleanup()',
+    text: 'Was this intentional?\nLine two of note.',
+    now: 1,
+  })
+  items = review.upsertReviewComment(items, {
+    path: 'a.go',
+    kind: 'add',
+    line: 42,
+    code: 'return fmt.Errorf("boom")',
+    text: 'Include context id.',
+    now: 2,
+  })
+  items = review.upsertReviewComment(items, {
+    path: 'a.go',
+    kind: 'del',
+    line: 42,
+    code: 'return nil',
+    text: 'Keep fallback.',
+    now: 3,
+  })
+  // Even if stale, formatting still quotes the original code line.
+  items[1] = { ...items[1], stale: true }
+
+  const msg = review.formatReviewCommentsMessage(items, ['a.go', 'b.go'])
+  assert.equal(
+    msg,
+    [
+      'Review comments on the current changes:',
+      '',
+      '1. a.go:42 (removed line)',
+      '   > return nil',
+      '   Keep fallback.',
+      '',
+      '2. a.go:42',
+      '   > return fmt.Errorf("boom")',
+      '   Include context id.',
+      '',
+      '3. b.go:19 (removed line)',
+      '   > legacyCleanup()',
+      '   Was this intentional?',
+      '   Line two of note.',
+    ].join('\n'),
+  )
+  assert.equal(review.formatReviewCommentsMessage([]), '')
+}
+
+// ---------------------------------------------------------------------------
+// 5. Broadcast target eligibility checks.
+// ---------------------------------------------------------------------------
+{
+  // Eligible idle / done / working agents.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({
+      sessionState: 'running',
+      persistence: 'herdr',
+      program: 'claude',
+      status: 'idle',
+      hasRow: true,
+    }),
+    { eligible: true, busy: false },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({
+      sessionState: 'running',
+      persistence: 'herdr',
+      program: 'codex',
+      status: 'working',
+      hasRow: true,
+    }),
+    { eligible: true, busy: true },
+  )
+
+  // Ineligible: offline / reconnecting.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'reconnecting', persistence: 'herdr', hasRow: true }),
+    { eligible: false, reason: 'reconnecting' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', lost: true, hasRow: true }),
+    { eligible: false, reason: 'offline' },
+  )
+
+  // Ineligible: read-only Pi.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', program: 'pi', status: 'idle', hasRow: true }),
+    { eligible: false, reason: 'read_only' },
+  )
+
+  // Ineligible: waiting for answer card (status blocked, held perm, asking, waitingFor permission prompt).
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', program: 'claude', liveStatus: 'blocked', hasRow: true }),
+    { eligible: false, reason: 'waiting_card' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', program: 'claude', status: 'working', hasHeldPerm: true, hasRow: true }),
+    { eligible: false, reason: 'waiting_card' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'tmux', agentStatus: 'waiting', waitingFor: 'permission prompt', hasRow: true }),
+    { eligible: false, reason: 'waiting_card' },
+  )
+
+  // Ineligible: terminal dialog / picker open.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'tmux', agentStatus: 'waiting', waitingFor: 'dialog open', hasRow: true }),
+    { eligible: false, reason: 'dialog_open' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', blockerReason: 'picker', hasRow: true }),
+    { eligible: false, reason: 'dialog_open' },
+  )
+
+  // Ineligible: input not visible / subagent view / other view / terminal draft.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', blockerReason: 'no_input', hasRow: true }),
+    { eligible: false, reason: 'no_input' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', blockerReason: 'subagent_view', hasRow: true }),
+    { eligible: false, reason: 'no_input' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', blockerReason: 'box_draft', hasRow: true }),
+    { eligible: false, reason: 'terminal_draft' },
+  )
+
+  // Ineligible: plain tmux with no detected agent and no bind, unsupported persistence, or already sending.
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'tmux', hasRow: false, hasBind: false }),
+    { eligible: false, reason: 'no_agent' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'none', hasRow: true }),
+    { eligible: false, reason: 'unsupported' },
+  )
+  assert.deepEqual(
+    broadcast.evaluateBroadcastTarget({ sessionState: 'running', persistence: 'herdr', hasRow: true, sending: true }),
+    { eligible: false, reason: 'sending' },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 6. Broadcast result summary, selection filtering, and retry keys.
+// ---------------------------------------------------------------------------
+{
+  const filtered = broadcast.filterEligibleSelectedKeys(new Set(['a', 'b', 'c']), [
+    { key: 'a', eligible: true },
+    { key: 'b', eligible: false },
+    { key: 'c', eligible: true },
+  ])
+  assert.deepEqual([...filtered], ['a', 'c'])
+
+  const results = [
+    { key: 'a', title: 'Agent A', status: 'sent' },
+    { key: 'b', title: 'Agent B', status: 'queued' },
+    { key: 'c', title: 'Agent C', status: 'rejected', reason: 'Input not visible' },
+    { key: 'd', title: 'Agent D', status: 'pending' },
+  ]
+  const sum = broadcast.summarizeBroadcastResults(results)
+  assert.deepEqual(sum, {
+    total: 4,
+    sent: 1,
+    queued: 1,
+    rejected: 1,
+    pending: 1,
+    done: 3,
+    allSucceeded: false,
+    hasRejected: true,
+  })
+  assert.deepEqual(broadcast.failedBroadcastKeys(results), ['c'])
+
+  const allOk = broadcast.summarizeBroadcastResults([
+    { key: 'a', title: 'Agent A', status: 'sent' },
+    { key: 'b', title: 'Agent B', status: 'queued' },
+  ])
+  assert.equal(allOk.allSucceeded, true)
+  assert.equal(allOk.hasRejected, false)
+}
+
+// ---------------------------------------------------------------------------
+// 7. i18n parity & architecture guards (shared send path + storage cleanup).
+// ---------------------------------------------------------------------------
+{
+  const i18nSrc = readSrc('../src/i18n.ts')
+  const requiredKeys = [
+    'gch.review.addLineAria',
+    'gch.review.editLineAria',
+    'gch.review.addTitle',
+    'gch.review.editTitle',
+    'gch.review.placeholder',
+    'gch.review.comment',
+    'gch.review.editComment',
+    'gch.review.lineChanged',
+    'gch.review.removedLine',
+    'gch.review.pendingCount',
+    'gch.review.staleCount',
+    'gch.review.fileCount',
+    'gch.review.send',
+    'gch.review.hintDesktop',
+    'gch.review.hintTouch',
+    'gch.review.orphanedTitle',
+    'gch.review.orphanedHint',
+    'gch.review.previewTitle',
+    'gch.review.previewSub',
+    'gch.review.confirmSend',
+    'gch.review.sending',
+    'gch.review.sendFailed',
+    'gch.review.sentToast',
+    'gch.review.queuedToast',
+    'broadcast.entry',
+    'broadcast.title',
+    'broadcast.sub',
+    'broadcast.selectedCount',
+    'broadcast.selectAll',
+    'broadcast.clearSelection',
+    'broadcast.searchPlaceholder',
+    'broadcast.targetListAria',
+    'broadcast.none',
+    'broadcast.willQueue',
+    'broadcast.messageLabel',
+    'broadcast.placeholder',
+    'broadcast.sendBtn',
+    'broadcast.sendingProgress',
+    'broadcast.summary',
+    'broadcast.status.pending',
+    'broadcast.status.sending',
+    'broadcast.status.sent',
+    'broadcast.status.queued',
+    'broadcast.status.rejected',
+    'broadcast.retryFailed',
+    'broadcast.sendAnother',
+    'broadcast.sendFailed',
+    'broadcast.reason.reconnecting',
+    'broadcast.reason.offline',
+    'broadcast.reason.readOnly',
+    'broadcast.reason.waitingCard',
+    'broadcast.reason.dialogOpen',
+    'broadcast.reason.noInput',
+    'broadcast.reason.terminalDraft',
+    'broadcast.reason.noAgent',
+    'broadcast.reason.unsupported',
+    'broadcast.reason.sending',
+  ]
+  for (const key of requiredKeys) {
+    const escaped = key.replace(/\./g, '\\.')
+    const matches = i18nSrc.match(new RegExp(`'${escaped}':`, 'g')) ?? []
+    assert.equal(matches.length, 2, `i18n.ts must define '${key}' in both zh and en`)
+  }
+  assert.ok(!i18nSrc.includes('子代理'), 'i18n.ts must not use legacy term 子代理')
+
+  // Every broadcastIneligibleI18nKey maps to a defined key.
+  const allReasons = [
+    'reconnecting',
+    'offline',
+    'read_only',
+    'waiting_card',
+    'dialog_open',
+    'no_input',
+    'terminal_draft',
+    'no_agent',
+    'unsupported',
+    'sending',
+  ]
+  for (const reason of allReasons) {
+    const key = broadcast.broadcastIneligibleI18nKey(reason)
+    assert.ok(requiredKeys.includes(key), `missing i18n key check for reason ${reason}: ${key}`)
+  }
+
+  // Only conversationSend.ts posts directly to /conversation/send.
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const changesViewSrc = readSrc('../src/terminal/changesView.tsx')
+  const broadcastDlgSrc = readSrc('../src/terminal/BroadcastDialog.tsx')
+  const convoSendSrc = readSrc('../src/terminal/conversationSend.ts')
+  assert.ok(convoSendSrc.includes('/conversation/send'), 'conversationSend.ts must own POST /conversation/send')
+  assert.ok(!agentsChatSrc.includes('/conversation/send\'') && !agentsChatSrc.includes('/conversation/send`'), 'AgentsChat.tsx must route sends through conversationSend.ts')
+  assert.ok(!changesViewSrc.includes('/conversation/send'), 'changesView.tsx must not issue its own send request')
+  assert.ok(!broadcastDlgSrc.includes('/conversation/send'), 'BroadcastDialog.tsx must not issue its own send request')
+
+  // storage.ts registers corral.reviewComments. for per-user isolation and logout cleanup.
+  const storageSrc = readSrc('../src/storage.ts')
+  assert.ok(storageSrc.includes("'corral.reviewComments.'"), 'storage.ts must register corral.reviewComments. prefix')
+}
+
+console.log('review-broadcast: all tests passed')
