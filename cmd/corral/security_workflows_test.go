@@ -20,16 +20,25 @@ func repoRootFile(t *testing.T, rel string) string {
 func TestReleaseAndCIWorkflowSupplyChain(t *testing.T) {
 	pinSHARe := regexp.MustCompile(`@[0-9a-f]{40}\b`)
 
+	// CI, releases and the image build with one Go minor line: the image's
+	// golang:<minor>-alpine decides it, so a version bump of only one of
+	// them (as dependabot proposes for the image) fails here.
+	m := regexp.MustCompile(`(?m)^FROM .*golang:(1\.\d+)-alpine`).FindStringSubmatch(repoRootFile(t, "Dockerfile"))
+	if m == nil {
+		t.Fatal("Dockerfile must build with golang:<minor>-alpine")
+	}
+	wantGo := "go-version: '" + m[1] + ".x'"
+
 	for _, wf := range []string{".github/workflows/ci.yml", ".github/workflows/release.yml"} {
 		body := repoRootFile(t, wf)
 		if !strings.Contains(body, "permissions:\n  contents: read") {
 			t.Errorf("%s must declare top-level permissions: contents: read", wf)
 		}
 		if strings.Contains(body, "go-version-file: go.mod") {
-			t.Errorf("%s must not pin Go to go.mod exact version; use go-version: '1.26.x' with check-latest: true", wf)
+			t.Errorf("%s must not pin Go to go.mod exact version; use %s with check-latest: true", wf, wantGo)
 		}
-		if !strings.Contains(body, "go-version: '1.26.x'") || !strings.Contains(body, "check-latest: true") {
-			t.Errorf("%s must configure actions/setup-go with go-version: '1.26.x' and check-latest: true", wf)
+		if strings.Count(body, "go-version: '") != strings.Count(body, wantGo) || !strings.Contains(body, wantGo) || !strings.Contains(body, "check-latest: true") {
+			t.Errorf("%s must configure every actions/setup-go with %s (the Dockerfile's Go line) and check-latest: true", wf, wantGo)
 		}
 		for i, line := range strings.Split(body, "\n") {
 			trimmed := strings.TrimSpace(line)

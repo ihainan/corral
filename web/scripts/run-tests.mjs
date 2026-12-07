@@ -17,7 +17,7 @@ const files = readdirSync(scriptsDir)
 
 // TypeScript 7 (the native compiler, used for tsc) ships no JavaScript
 // compiler API; the tests transpile with 5.9 under the alias typescript-api.
-const directTs = files.filter((f) => /from\s+['"]typescript['"]/.test(readFileSync(join(scriptsDir, f), 'utf8')))
+const directTs = files.filter((f) => /(?:from\s+|import\s*\(\s*)['"]typescript['"]/.test(readFileSync(join(scriptsDir, f), 'utf8')))
 if (directTs.length > 0) {
   console.error(`这些测试直接导入了 'typescript'，请改为 'typescript-api'（TypeScript 7 不再提供编译器接口）：${directTs.join('、')}`)
   process.exit(1)
