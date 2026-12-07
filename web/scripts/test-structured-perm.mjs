@@ -28,6 +28,8 @@ const {
   initialSubagentDeadlineMs,
   remainingSubagentSeconds,
   formatPermissionCardHeading,
+  promptHeadToolName,
+  formatScreenSubagentHeading,
   parseStructuredAskQuestions,
   formatToolApprovalView,
   createQuestionDrafts,
@@ -770,6 +772,65 @@ assert.ok(chatSrc.includes('<StructuredPermissionStack'), 'AgentsChat must rende
     const count = i18nSrc.split(`'${key}':`).length - 1
     assert.equal(count, 2, `${key} must be defined in both zh and en (found ${count})`)
   }
+}
+
+// 11. Round 2: screen card subagent attribution heading matches structured card wording.
+{
+  const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8')
+  const { promptBlock } = await import(toDataUrl(menuSrc))
+
+  const subScreen = [
+    '────────────────────────────────────────────────────────────────────────',
+    ' Bash command · from the general-purpose agent',
+    ' Tip: auto mode handles these prompts for you — choose "switch to auto mode" below',
+    ' Sub marker',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    ' touch /home/alice/ccprobe/sub-approved',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    ' Do you want to proceed?',
+    ' ❯ 1. Yes',
+    '   2. No',
+    ' Esc to cancel · Tab to amend',
+  ].join('\n')
+  const block = promptBlock(subScreen)
+  assert.ok(block && block.head === 'Bash command' && block.agent === 'general-purpose')
+
+  i18n.setLang('zh-CN')
+  assert.equal(formatScreenSubagentHeading(block, i18n.t), '子智能体（general-purpose）请求运行 Bash')
+  assert.equal(
+    formatScreenSubagentHeading(block, i18n.t),
+    formatPermissionCardHeading({ id: 'r1', tool_name: 'Bash', agent_id: 'a1', agent_type: 'general-purpose', created_at_ms: 1, expires_at_ms: 2 }, 'Bash', false, i18n.t),
+    'screen card attribution must match structured card heading in zh-CN',
+  )
+
+  i18n.setLang('en')
+  assert.equal(formatScreenSubagentHeading(block, i18n.t), 'Subagent (general-purpose) wants to run Bash')
+  assert.equal(
+    formatScreenSubagentHeading(block, i18n.t),
+    formatPermissionCardHeading({ id: 'r1', tool_name: 'Bash', agent_id: 'a1', agent_type: 'general-purpose', created_at_ms: 1, expires_at_ms: 2 }, 'Bash', false, i18n.t),
+    'screen card attribution must match structured card heading in en',
+  )
+
+  // Head-to-tool mapping across Claude Code prompt heads.
+  assert.equal(promptHeadToolName('Bash command'), 'Bash')
+  assert.equal(promptHeadToolName('Edit file'), 'Edit')
+  assert.equal(promptHeadToolName('Write file'), 'Write')
+  assert.equal(promptHeadToolName('Create file'), 'Write')
+  assert.equal(promptHeadToolName('Overwrite file'), 'Write')
+  assert.equal(promptHeadToolName('Read file'), 'Read')
+  assert.equal(promptHeadToolName('Edit notebook'), 'NotebookEdit')
+  assert.equal(promptHeadToolName('Web fetch'), 'WebFetch')
+  assert.equal(promptHeadToolName('Web search'), 'WebSearch')
+
+  // Main-agent promptBlock (no agent) produces empty subagent attribution heading.
+  const mainBlock = promptBlock(subScreen.replace(' Bash command · from the general-purpose agent', ' Bash command'))
+  assert.ok(mainBlock && !mainBlock.agent)
+  assert.equal(formatScreenSubagentHeading(mainBlock, i18n.t), '')
+
+  // ReplyDialog.tsx uses formatScreenSubagentHeading in both ReplyDialog and ReplyCard.
+  const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  const headingUses = replySrc.split('formatScreenSubagentHeading(block, t)').length - 1
+  assert.equal(headingUses, 2, `ReplyDialog.tsx must use formatScreenSubagentHeading(block, t) in both ReplyDialog and ReplyCard (found ${headingUses})`)
 }
 
 console.log('structured perm tests: all passed')

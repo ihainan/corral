@@ -227,6 +227,33 @@ export function formatPermissionCardHeading(
   return translate('permHook.toolApproval', { tool: toolHeading })
 }
 
+// Map a Claude Code terminal prompt head ("Bash command", "Edit file", ...)
+// to the tool name used in structured permission headings.
+export function promptHeadToolName(head: string): string {
+  const clean = head.replace(/:$/, '').trim()
+  if (/^Bash command$/i.test(clean)) return 'Bash'
+  if (/^Edit file$/i.test(clean)) return 'Edit'
+  if (/^(?:Create|Write|Overwrite) file$/i.test(clean)) return 'Write'
+  if (/^Read file$/i.test(clean)) return 'Read'
+  if (/^Edit notebook$/i.test(clean)) return 'NotebookEdit'
+  if (/^(?:Web )?fetch$/i.test(clean)) return 'WebFetch'
+  if (/^Web search$/i.test(clean)) return 'WebSearch'
+  return clean
+}
+
+// Attribution heading for a phase-1 screen card when promptBlock extracted a
+// subagent name ("· from the <agent> agent"), using the same wording as the
+// structured permission card.
+export function formatScreenSubagentHeading(
+  block: { head: string; agent?: string } | null | undefined,
+  translate: PermHeadingTranslate,
+): string {
+  const agent = (block?.agent ?? '').trim()
+  if (!block || !agent) return ''
+  const tool = promptHeadToolName(block.head)
+  return translate('permHook.subagentToolApproval', { agent_type: agent, tool })
+}
+
 // Parse AskUserQuestion tool_input into structured questions; returns null when
 // the request is not a valid AskUserQuestion payload.
 export function parseStructuredAskQuestions(req: ConvoPermissionRequest): StructuredAskQuestion[] | null {

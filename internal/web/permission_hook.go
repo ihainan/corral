@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/notify"
@@ -25,10 +27,13 @@ import (
 )
 
 const (
-	permOutcomeTTL          = 25 * time.Second
-	permResolvedKeepTTL     = 2 * time.Minute
-	maxPermResolvedPerKey   = 128
-	maxPermLaunches         = 4096
+	permOutcomeTTL               = 25 * time.Second
+	permResolvedKeepTTL          = 2 * time.Minute
+	maxPermResolvedPerKey        = 128
+	releasedSubagentTTL          = convo.DefaultReleasedSubagentTTL
+	maxReleasedSubagentPerAgent  = convo.DefaultReleasedSubagentMaxPerAgent
+	maxConsumedReleasedPerBucket = 256
+	maxPermLaunches              = 4096
 	maxPermAnswerText       = 4000
 	maxPermDenyMessage      = 2000
 	permLaunchTokenVersion1 = byte(1)
@@ -176,9 +181,18 @@ type permResolvedRec struct {
 	at       time.Time
 }
 
+type releasedSubagentEntry struct {
+	prompt      convo.ReleasedSubagentPrompt
+	launchToken string
+	target      permLaunchTarget
+	consumed    bool
+	consumedAt  time.Time
+}
+
 type permHostBucket struct {
-	pending  map[string]permPendingEntry
-	resolved map[string]permResolvedRec
+	pending          map[string]permPendingEntry
+	resolved         map[string]permResolvedRec
+	releasedSubagent map[string]releasedSubagentEntry
 }
 
 type permHookLookup struct {
@@ -542,6 +556,12 @@ func (p *permHookStore) updateTmuxLaunch(token, tmuxSessionID, tmuxPane string) 
 				b.resolved[id] = rec
 			}
 		}
+		for id, rel := range b.releasedSubagent {
+			if rel.launchToken == token {
+				rel.target = tgt
+				b.releasedSubagent[id] = rel
+			}
+		}
 	}
 }
 
@@ -686,8 +706,9 @@ func (p *permHookStore) bucketLocked(ownerID, hostID int64, create bool) *permHo
 	b := p.buckets[k]
 	if b == nil && create {
 		b = &permHostBucket{
-			pending:  make(map[string]permPendingEntry),
-			resolved: make(map[string]permResolvedRec),
+			pending:          make(map[string]permPendingEntry),
+			resolved:         make(map[string]permResolvedRec),
+			releasedSubagent: make(map[string]releasedSubagentEntry),
 		}
 		p.buckets[k] = b
 	}
@@ -719,6 +740,159 @@ func (p *permHookStore) pruneResolvedLocked(b *permHostBucket, now time.Time) {
 		}
 		delete(b.resolved, oldestID)
 	}
+}
+
+func permLaunchTargetKey(tgt permLaunchTarget) string {
+	if tgt.isTmux() {
+		sid := tgt.TmuxSessionID
+		if sid == "" {
+			sid = "name:" + tgt.TmuxSession
+		}
+		return "tmux:" + tgt.TmuxSocket + "\x00" + sid + "\x00" + tgt.TmuxPane
+	}
+	h := tgt.herdrSocketHash()
+	return "herdr:" + hex.EncodeToString(h[:]) + "\x00" + tgt.HerdrWorkspace + "\x00" + tgt.Pane
+}
+
+func (p *permHookStore) pruneReleasedSubagentLocked(b *permHostBucket, now time.Time) {
+	if b == nil || len(b.releasedSubagent) == 0 {
+		return
+	}
+	for id, rel := range b.releasedSubagent {
+		refTime := rel.prompt.ReleasedAt
+		if rel.consumed && !rel.consumedAt.IsZero() {
+			refTime = rel.consumedAt
+		}
+		if now.Sub(refTime) > releasedSubagentTTL {
+			delete(b.releasedSubagent, id)
+		}
+	}
+
+	// Enforce per-agent active cap (oldest ReleasedAt evicted first).
+	perAgent := make(map[string][]string)
+	var consumedIDs []string
+	for id, rel := range b.releasedSubagent {
+		if rel.consumed {
+			consumedIDs = append(consumedIDs, id)
+			continue
+		}
+		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
+		k := permLaunchTargetKey(tgt)
+		perAgent[k] = append(perAgent[k], id)
+	}
+	for _, ids := range perAgent {
+		if len(ids) <= maxReleasedSubagentPerAgent {
+			continue
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			ai := b.releasedSubagent[ids[i]].prompt.ReleasedAt
+			aj := b.releasedSubagent[ids[j]].prompt.ReleasedAt
+			if !ai.Equal(aj) {
+				return ai.Before(aj)
+			}
+			return ids[i] < ids[j]
+		})
+		for i := 0; i < len(ids)-maxReleasedSubagentPerAgent; i++ {
+			delete(b.releasedSubagent, ids[i])
+		}
+	}
+	if len(consumedIDs) > maxConsumedReleasedPerBucket {
+		sort.Slice(consumedIDs, func(i, j int) bool {
+			ai := b.releasedSubagent[consumedIDs[i]].consumedAt
+			aj := b.releasedSubagent[consumedIDs[j]].consumedAt
+			if !ai.Equal(aj) {
+				return ai.Before(aj)
+			}
+			return consumedIDs[i] < consumedIDs[j]
+		})
+		for i := 0; i < len(consumedIDs)-maxConsumedReleasedPerBucket; i++ {
+			delete(b.releasedSubagent, consumedIDs[i])
+		}
+	}
+}
+
+func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, target permLaunchTarget, reason string, now time.Time) {
+	if b == nil || req.ID == "" {
+		return
+	}
+	if reason == proto.PermissionReasonToTerminal || reason == proto.PermissionReasonTimeout {
+		if req.AgentID == "" {
+			return
+		}
+		if b.releasedSubagent == nil {
+			b.releasedSubagent = make(map[string]releasedSubagentEntry)
+		}
+		// Never overwrite or resurrect an existing (active or consumed) record
+		// when both the release RPC and the async resolved event report the same ID.
+		if _, exists := b.releasedSubagent[req.ID]; !exists {
+			if prompt, ok := convo.ExtractReleasedSubagentPrompt(req.ID, req.ToolName, req.ToolInput, req.CWD, req.AgentID, req.AgentType, now); ok {
+				b.releasedSubagent[req.ID] = releasedSubagentEntry{
+					prompt:      prompt,
+					launchToken: req.LaunchToken,
+					target:      target,
+				}
+			}
+		}
+		p.pruneReleasedSubagentLocked(b, now)
+		return
+	}
+	// Any non-release terminal state (corral, terminal, closed, shutdown) ends
+	// the request: drop any remembered release record for this ID.
+	delete(b.releasedSubagent, req.ID)
+	p.pruneReleasedSubagentLocked(b, now)
+}
+
+// matchReleasedSubagent matches a parsed subagent screen prompt against active,
+// unexpired, unconsumed released subagent requests for ctx's exact launch
+// target. Fail-closed: returns InstanceOK only when exactly one record matches.
+func (p *permHookStore) matchReleasedSubagent(ctx permSessionCtx, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
+	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" || sem == nil || strings.TrimSpace(sem.AgentType) == "" {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
+	if b == nil || len(b.releasedSubagent) == 0 {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
+	}
+	p.pruneReleasedSubagentLocked(b, now)
+	var cands []convo.ReleasedSubagentPrompt
+	for _, rel := range b.releasedSubagent {
+		if rel.consumed || now.Sub(rel.prompt.ReleasedAt) > releasedSubagentTTL {
+			continue
+		}
+		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
+		if !matchesLaunchTarget(ctx, tgt) {
+			continue
+		}
+		cands = append(cands, rel.prompt)
+	}
+	return convo.MatchReleasedSubagentPrompts(cands, sem)
+}
+
+// consumeReleasedSubagent marks a released subagent request as answered so it
+// can never authorize a second screen reply (one answer per release).
+func (p *permHookStore) consumeReleasedSubagent(ownerID, hostID int64, reqID string) bool {
+	if ownerID <= 0 || hostID <= 0 || reqID == "" {
+		return false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil || len(b.releasedSubagent) == 0 {
+		return false
+	}
+	rel, ok := b.releasedSubagent[reqID]
+	if !ok || rel.consumed {
+		return false
+	}
+	rel.consumed = true
+	rel.consumedAt = now
+	b.releasedSubagent[reqID] = rel
+	p.pruneReleasedSubagentLocked(b, now)
+	return true
 }
 
 func (p *permHookStore) upsertRequest(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) bool {
@@ -800,6 +974,7 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 		behavior: ev.Behavior,
 		at:       now,
 	}
+	p.updateReleasedSubagentLocked(b, req, target, reason, now)
 	p.pruneResolvedLocked(b, now)
 }
 
@@ -834,6 +1009,7 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 				continue
 			}
 			delete(b.pending, id)
+			delete(b.releasedSubagent, id)
 			b.resolved[id] = permResolvedRec{
 				req:    oldEnt.req,
 				target: oldEnt.target,

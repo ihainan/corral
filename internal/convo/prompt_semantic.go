@@ -69,6 +69,7 @@ type PromptSemantic struct {
 	Tabs          []PromptTab    `json:"tabs,omitempty"`
 	HasSubmitTab  bool           `json:"has_submit_tab,omitempty"`
 	ToolName      string         `json:"tool_name,omitempty"`
+	AgentType     string         `json:"agent_type,omitempty"`
 	Subject       string         `json:"subject,omitempty"`
 	Question      string         `json:"question,omitempty"`
 	ReviewSummary []string       `json:"review_summary,omitempty"`
@@ -85,9 +86,11 @@ type PromptSemantic struct {
 	// RegionText holds ONLY the prompt's own lines (never the full screen),
 	// excluded from JSON marshaling of PromptStruct and returned separately as
 	// refusal evidence.
-	RegionText  string `json:"-"`
-	RegionStart int    `json:"-"`
-	RegionEnd   int    `json:"-"`
+	RegionText      string `json:"-"`
+	RegionStart     int    `json:"-"`
+	RegionEnd       int    `json:"-"`
+	SubjectBody     string `json:"-"`
+	SubjectHasRules bool   `json:"-"`
 }
 
 var (
@@ -106,7 +109,10 @@ var (
 	semSubmitLineRe   = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
 	semChatLineRe     = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
 	semOwnTypeRe      = regexp.MustCompile(`(?i)^Type something\.?$`)
-	semPermToolHeadRe = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|WebFetch|WebSearch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semPermToolHeadRe   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semSubagentSuffixRe = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
+	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
+	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
 	semPermOptYesRe   = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
 	semPermOptNoRe    = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
 	semTipLineRe      = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
@@ -793,10 +799,20 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	tabIdx := -1
 	var tabs []PromptTab
 	var hasSubmit bool
-	if len(cleanHeader) > 0 && isAskTabBarLine(cleanHeader[0]) {
-		if t, hs, ok := parseAskTabBar(cleanHeader[0]); ok {
-			tabIdx = 0
-			tabs, hasSubmit = t, hs
+	askAgentType := ""
+	if len(cleanHeader) > 0 {
+		tabCand := cleanHeader[0]
+		if base, ag, ok := splitSubagentHeaderSuffix(tabCand); ok && isAskTabBarLine(base) {
+			if t, hs, parsed := parseAskTabBar(base); parsed {
+				tabIdx = 0
+				tabs, hasSubmit = t, hs
+				askAgentType = ag
+			}
+		} else if isAskTabBarLine(tabCand) {
+			if t, hs, ok := parseAskTabBar(tabCand); ok {
+				tabIdx = 0
+				tabs, hasSubmit = t, hs
+			}
 		}
 	}
 	isAsk := tabIdx >= 0 || blk.hasCheckbox || blk.hasOwnType || blk.hasChat
@@ -808,6 +824,12 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		var qLines []string
 		for _, l := range cleanHeader[qStart:] {
 			if t := strings.TrimSpace(l); t != "" && !semAnyRuleRe.MatchString(l) {
+				if askAgentType == "" && len(qLines) == 0 {
+					if base, ag, ok := splitSubagentHeaderSuffix(t); ok && !strings.HasSuffix(base, "?") && !strings.HasSuffix(base, "？") {
+						askAgentType = ag
+						continue
+					}
+				}
 				qLines = append(qLines, t)
 			}
 		}
@@ -822,6 +844,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 			Kind:          PromptKindClaudeAsk,
 			Tabs:          tabs,
 			HasSubmitTab:  hasSubmit,
+			AgentType:     askAgentType,
 			Question:      question,
 			Options:       opts,
 			SelectedIndex: blk.selectedIdx,
@@ -869,7 +892,9 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		return nil, false
 	}
 
-	hasPermTool := semPermToolHeadRe.MatchString(strings.TrimSpace(cleanHeader[firstNonBlank]))
+	headLine := normMenuText(cleanHeader[firstNonBlank])
+	headBase, headAgent, hasSubagentSuffix := splitSubagentHeaderSuffix(headLine)
+	hasPermTool := semPermToolHeadRe.MatchString(headBase)
 	hasPermOpts := semPermOptYesRe.MatchString(blk.rows[0].label) || semPermOptNoRe.MatchString(blk.rows[len(blk.rows)-1].label)
 	if qIdx < 0 && !(hasPermTool && hasPermOpts) {
 		return nil, false
@@ -879,9 +904,15 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	}
 
 	toolName := ""
+	agentType := ""
 	subjectStart := firstNonBlank
-	if hasPermTool || (qIdx > firstNonBlank && len(strings.TrimSpace(cleanHeader[firstNonBlank])) <= 64 && !strings.HasSuffix(strings.TrimSpace(cleanHeader[firstNonBlank]), "?")) {
-		toolName = normMenuText(cleanHeader[firstNonBlank])
+	if hasPermTool || (qIdx > firstNonBlank && len(headBase) <= 64 && !strings.HasSuffix(headBase, "?") && !strings.HasSuffix(headBase, "？")) {
+		if hasSubagentSuffix {
+			toolName = headBase
+			agentType = headAgent
+		} else {
+			toolName = headLine
+		}
 		subjectStart = firstNonBlank + 1
 	}
 
@@ -906,31 +937,43 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	}
 
 	var subjLines []string
+	var rawSubj []string
+	var dashIndices []int
 	for i := subjectStart; i < subjectEnd; i++ {
 		l := cleanHeader[i]
-		if semDashRuleRe.MatchString(l) || semAnyRuleRe.MatchString(l) || semTipLineRe.MatchString(l) {
+		if semDashRuleRe.MatchString(l) {
+			dashIndices = append(dashIndices, len(rawSubj))
+			rawSubj = append(rawSubj, l)
+			continue
+		}
+		if semAnyRuleRe.MatchString(l) || semTipLineRe.MatchString(l) {
 			continue
 		}
 		if t := normMenuText(l); t != "" {
 			subjLines = append(subjLines, t)
+			rawSubj = append(rawSubj, l)
 		}
 	}
 	subject := strings.Join(subjLines, "\n")
+	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines)
 
 	opts, checked := buildPromptOptions(blk, false, beside)
 	return &PromptSemantic{
-		Version:       PromptSemanticVersion,
-		Kind:          PromptKindClaudePermission,
-		ToolName:      toolName,
-		Subject:       subject,
-		Question:      question,
-		HasCountdown:  hasCountdown,
-		Options:       opts,
-		SelectedIndex: blk.selectedIdx,
-		CheckedSet:    checked,
-		RegionText:    joinRegionLines(rawLines, headerStart, blk.lastLine),
-		RegionStart:   headerStart,
-		RegionEnd:     blk.lastLine,
+		Version:         PromptSemanticVersion,
+		Kind:            PromptKindClaudePermission,
+		ToolName:        toolName,
+		AgentType:       agentType,
+		Subject:         subject,
+		SubjectBody:     subjectBody,
+		SubjectHasRules: subjectHasRules,
+		Question:        question,
+		HasCountdown:    hasCountdown,
+		Options:         opts,
+		SelectedIndex:   blk.selectedIdx,
+		CheckedSet:      checked,
+		RegionText:      joinRegionLines(rawLines, headerStart, blk.lastLine),
+		RegionStart:     headerStart,
+		RegionEnd:       blk.lastLine,
 	}, true
 }
 
@@ -1025,6 +1068,7 @@ func computePromptHashes(p *PromptSemantic) {
 		TabLabels     []string        `json:"tl,omitempty"`
 		HasSubmitTab  bool            `json:"hst,omitempty"`
 		ToolName      string          `json:"tn,omitempty"`
+		AgentType     string          `json:"at,omitempty"`
 		Subject       string          `json:"subj,omitempty"`
 		Question      string          `json:"q,omitempty"`
 		ReviewSummary []string        `json:"rs,omitempty"`
@@ -1054,6 +1098,7 @@ func computePromptHashes(p *PromptSemantic) {
 		TabLabels:     tabLabels,
 		HasSubmitTab:  p.HasSubmitTab,
 		ToolName:      p.ToolName,
+		AgentType:     p.AgentType,
 		Subject:       p.Subject,
 		Question:      p.Question,
 		ReviewSummary: p.ReviewSummary,
@@ -1078,4 +1123,70 @@ func computePromptHashes(p *PromptSemantic) {
 
 	fsum := sha256.Sum256([]byte(p.ContentHash + ":" + p.StateHash))
 	p.FullHash = hex.EncodeToString(fsum[:])
+}
+
+func splitSubagentHeaderSuffix(line string) (base, agent string, ok bool) {
+	s := normMenuText(line)
+	if s == "" {
+		return "", "", false
+	}
+	idx := semSubagentSuffixRe.FindStringSubmatchIndex(s)
+	if idx == nil {
+		return s, "", false
+	}
+	base = strings.TrimSpace(s[:idx[0]])
+	agent = strings.TrimSpace(s[idx[2]:idx[3]])
+	if base == "" || agent == "" {
+		return s, "", false
+	}
+	return base, agent, true
+}
+
+func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []string) (string, bool) {
+	stripGutter := func(lines []string) []string {
+		nonBlank := 0
+		allGutter := true
+		for _, l := range lines {
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			nonBlank++
+			if !semGutterRe.MatchString(l) {
+				allGutter = false
+				break
+			}
+		}
+		out := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if allGutter && nonBlank > 0 {
+				l = semGutterRe.ReplaceAllString(l, "")
+			}
+			if t := normMenuText(l); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+
+	if len(dashIndices) >= 2 {
+		first := dashIndices[0]
+		last := dashIndices[len(dashIndices)-1]
+		var between []string
+		for i := first + 1; i < last; i++ {
+			if semDashRuleRe.MatchString(rawSubj[i]) {
+				continue
+			}
+			between = append(between, rawSubj[i])
+		}
+		return strings.Join(stripGutter(between), "\n"), true
+	}
+
+	var filtered []string
+	for _, l := range subjLines {
+		if semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
+			continue
+		}
+		filtered = append(filtered, l)
+	}
+	return strings.Join(stripGutter(filtered), "\n"), false
 }

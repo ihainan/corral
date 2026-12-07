@@ -21,6 +21,7 @@ import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
+import { formatScreenSubagentHeading } from './structuredPermLogic'
 
 interface Screen {
   text: string
@@ -491,7 +492,15 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
           {/* (A menu read off it: its question and choices first, the screen
               behind a button; else the screen, to answer from.) */}
           {screen?.cut && <p className="reply-changed" role="alert">{t('reply.cut')}</p>}
-          {opts.length > 0 && q && <p className="reply-q">{block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q) ? t('convo.askRun') : questionText(q)}</p>}
+          {opts.length > 0 && (q || block?.agent) && (
+            <p className="reply-q">
+              {block?.agent
+                ? formatScreenSubagentHeading(block, t)
+                : block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q)
+                  ? t('convo.askRun')
+                  : questionText(q)}
+            </p>
+          )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {opts.length > 0 && block && <Asked lines={block.lines} head={block.head} reason={block.reason} />}
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
@@ -1366,7 +1375,15 @@ export function InlineReply({
     )
   }
   const q = cx ? cx.question : dv ? dv.title : screen ? question(screen.text) : ''
-  const shownQ = (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run' ? (/^Do you want to proceed\?$/i.test(q) || logged ? t('convo.askRun') : questionText(q)) : logged?.kind === 'edit' ? t('convo.askEdit') : questionText(q)
+  const shownQ = block?.agent
+    ? formatScreenSubagentHeading(block, t)
+    : (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run'
+      ? /^Do you want to proceed\?$/i.test(q) || logged
+        ? t('convo.askRun')
+        : questionText(q)
+      : logged?.kind === 'edit'
+        ? t('convo.askEdit')
+        : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
   // (A Codex question: its "None of the above", which takes the person's
   // own words; the words, where none, a note to the choice clicked.)

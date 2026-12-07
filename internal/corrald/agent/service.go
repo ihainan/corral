@@ -132,6 +132,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		SubagentHoldTimeout: opts.PermissionSubagentHoldTimeout,
 		PollInterval:        opts.PermissionPollInterval,
 	})
+	sender.SetPermissions(perms)
 
 	svc = &Service{
 		srv:        srv,

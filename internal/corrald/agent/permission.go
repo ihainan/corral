@@ -39,6 +39,9 @@ const (
 
 	maxResolvedHistory   = 256
 	maxPermMetadataBytes = 4096
+
+	releasedSubagentTTL         = convo.DefaultReleasedSubagentTTL
+	maxReleasedSubagentPerAgent = convo.DefaultReleasedSubagentMaxPerAgent
 )
 
 // PermissionRegistryOptions configures a PermissionRegistry (mainly for tests).
@@ -79,6 +82,12 @@ type resolvedPermRecord struct {
 	matchedID      string
 }
 
+type releasedSubagentRec struct {
+	prompt      convo.ReleasedSubagentPrompt
+	launchToken string
+	sessionID   string
+}
+
 type permAdmittedKey struct{}
 
 type permAdmission struct {
@@ -102,13 +111,14 @@ type PermissionRegistry struct {
 	fallbackScanInterval time.Duration
 	nowFn                func() time.Time
 
-	mu            sync.Mutex
-	closed        bool
-	admitted      int
-	pending       map[string]*pendingPermEntry
-	resolved      map[string]resolvedPermRecord
-	resOrder      []string
-	fallbackScans atomic.Int64
+	mu               sync.Mutex
+	closed           bool
+	admitted         int
+	pending          map[string]*pendingPermEntry
+	resolved         map[string]resolvedPermRecord
+	resOrder         []string
+	releasedSubagent map[string]releasedSubagentRec
+	fallbackScans    atomic.Int64
 }
 
 // NewPermissionRegistry creates a PermissionRegistry with safe defaults.
@@ -150,6 +160,7 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 		nowFn:                nowFn,
 		pending:              make(map[string]*pendingPermEntry),
 		resolved:             make(map[string]resolvedPermRecord),
+		releasedSubagent:     make(map[string]releasedSubagentRec),
 	}
 }
 
@@ -814,8 +825,138 @@ func (r *PermissionRegistry) Close() {
 func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, res proto.PermissionRegisterResult, reason, behavior string) proto.PermissionRequestInfo {
 	delete(r.pending, id)
 	r.recordResolvedLocked(id, entry.info.TranscriptPath, entry.info.SessionID, entry.tracker.MatchedID, reason, behavior)
+	r.recordReleasedSubagentLocked(entry.info, reason)
 	entry.resCh <- res
 	return entry.info
+}
+
+func releasedSubagentAgentScope(launchToken, sessionID string) string {
+	if launchToken != "" {
+		return "tok:" + launchToken
+	}
+	return "sid:" + sessionID
+}
+
+func (r *PermissionRegistry) pruneReleasedSubagentLocked(now time.Time) {
+	if len(r.releasedSubagent) == 0 {
+		return
+	}
+	for id, rec := range r.releasedSubagent {
+		if now.Sub(rec.prompt.ReleasedAt) > releasedSubagentTTL {
+			delete(r.releasedSubagent, id)
+		}
+	}
+	perScope := make(map[string][]string)
+	for id, rec := range r.releasedSubagent {
+		k := releasedSubagentAgentScope(rec.launchToken, rec.sessionID)
+		perScope[k] = append(perScope[k], id)
+	}
+	for _, ids := range perScope {
+		if len(ids) <= maxReleasedSubagentPerAgent {
+			continue
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			ai := r.releasedSubagent[ids[i]].prompt.ReleasedAt
+			aj := r.releasedSubagent[ids[j]].prompt.ReleasedAt
+			if !ai.Equal(aj) {
+				return ai.Before(aj)
+			}
+			return ids[i] < ids[j]
+		})
+		for i := 0; i < len(ids)-maxReleasedSubagentPerAgent; i++ {
+			delete(r.releasedSubagent, ids[i])
+		}
+	}
+}
+
+func (r *PermissionRegistry) recordReleasedSubagentLocked(info proto.PermissionRequestInfo, reason string) {
+	now := r.nowFn()
+	if reason == proto.PermissionReasonToTerminal || reason == proto.PermissionReasonTimeout {
+		if info.AgentID != "" {
+			if r.releasedSubagent == nil {
+				r.releasedSubagent = make(map[string]releasedSubagentRec)
+			}
+			if prompt, ok := convo.ExtractReleasedSubagentPrompt(info.ID, info.ToolName, info.ToolInput, info.CWD, info.AgentID, info.AgentType, now); ok {
+				r.releasedSubagent[info.ID] = releasedSubagentRec{
+					prompt:      prompt,
+					launchToken: info.LaunchToken,
+					sessionID:   info.SessionID,
+				}
+			}
+		}
+	} else {
+		delete(r.releasedSubagent, info.ID)
+	}
+	r.pruneReleasedSubagentLocked(now)
+}
+
+// VerifyReleasedSubagent checks whether reqID is an active, unexpired,
+// unconsumed released subagent request for sessionID, and when sem is non-nil,
+// verifies that sem matches reqID uniquely (exactly one active released record
+// in the same agent scope matches sem).
+func (r *PermissionRegistry) VerifyReleasedSubagent(reqID, sessionID string, sem *convo.PromptSemantic) convo.InstanceStatus {
+	if r == nil {
+		return convo.InstanceNotFound
+	}
+	reqID = strings.TrimSpace(reqID)
+	sessionID = strings.TrimSpace(sessionID)
+	if reqID == "" {
+		return convo.InstanceNotFound
+	}
+	now := r.nowFn()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneReleasedSubagentLocked(now)
+	target, ok := r.releasedSubagent[reqID]
+	if !ok || now.Sub(target.prompt.ReleasedAt) > releasedSubagentTTL {
+		return convo.InstanceNotFound
+	}
+	if sessionID != "" && target.sessionID != "" && target.sessionID != sessionID {
+		return convo.InstanceNotFound
+	}
+	if sem == nil {
+		return convo.InstanceOK
+	}
+	if !target.prompt.MatchesPromptSemantic(sem) {
+		return convo.InstanceNotFound
+	}
+	scope := releasedSubagentAgentScope(target.launchToken, target.sessionID)
+	var cands []convo.ReleasedSubagentPrompt
+	for _, rec := range r.releasedSubagent {
+		if now.Sub(rec.prompt.ReleasedAt) > releasedSubagentTTL {
+			continue
+		}
+		if releasedSubagentAgentScope(rec.launchToken, rec.sessionID) != scope {
+			continue
+		}
+		if sessionID != "" && rec.sessionID != "" && rec.sessionID != sessionID {
+			continue
+		}
+		cands = append(cands, rec.prompt)
+	}
+	match := convo.MatchReleasedSubagentPrompts(cands, sem)
+	if match.Status != convo.InstanceOK {
+		return match.Status
+	}
+	if match.ID != convo.FormatReleasedSubagentInstanceID(reqID) {
+		return convo.InstanceSuperseded
+	}
+	return convo.InstanceOK
+}
+
+// ConsumeReleasedSubagent drops reqID after keys have been sent so a released
+// subagent prompt can only be answered once.
+func (r *PermissionRegistry) ConsumeReleasedSubagent(reqID string) bool {
+	if r == nil || strings.TrimSpace(reqID) == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.releasedSubagent[reqID]; !ok {
+		return false
+	}
+	delete(r.releasedSubagent, reqID)
+	return true
 }
 
 func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo, reason, behavior string) {
