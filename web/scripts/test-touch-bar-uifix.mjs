@@ -47,12 +47,42 @@ function findRules(block, selectorRe) {
   return out
 }
 
-function parseVerticalInset(decls) {
+function parseInset(decls) {
   const m = /\binset\s*:\s*(-?\d+)px(?:\s+(-?\d+)px)?(?:\s+(-?\d+)px)?(?:\s+(-?\d+)px)?;/.exec(decls)
   if (!m) return null
   const top = Number(m[1])
+  const right = Number(m[2] ?? m[1])
   const bottom = Number(m[3] ?? m[1])
-  return { top, bottom }
+  const left = Number(m[4] ?? m[2] ?? m[1])
+  return { top, right, bottom, left }
+}
+
+function parseVerticalInset(decls) {
+  const ins = parseInset(decls)
+  return ins ? { top: ins.top, bottom: ins.bottom } : null
+}
+
+// Extract every @media block whose prelude is (or includes) hover: none.
+function extractHoverNoneBlocks(css) {
+  const blocks = []
+  const re = /@media\s+[^{]*\bhover\s*:\s*none\b[^{]*\{/g
+  let m
+  while ((m = re.exec(css)) !== null) {
+    const start = m.index
+    const open = css.indexOf('{', start)
+    let depth = 0
+    for (let i = open; i < css.length; i++) {
+      if (css[i] === '{') depth++
+      else if (css[i] === '}') {
+        depth--
+        if (depth === 0) {
+          blocks.push(css.slice(start, i + 1))
+          break
+        }
+      }
+    }
+  }
+  return blocks
 }
 
 // 1. Queue bar coarse-pointer guard (terminal.css)
@@ -225,6 +255,160 @@ function parseVerticalInset(decls) {
     assert.ok(zhVal !== null, `missing zh-CN key: ${key}`)
     assert.ok(enVal !== null, `missing en key: ${key}`)
     assert.ok(!enVal.includes('(s)'), `en key ${key} must not contain "(s)": ${enVal}`)
+  }
+}
+
+// 5. Compact 32px icon buttons in 44px bars with >= 44px ::after hit area (terminal.css)
+{
+  const coarseBlocks = extractCoarseMediaBlocks(termCss)
+  assert.ok(coarseBlocks.length > 0, 'expected coarse @media blocks in terminal.css')
+
+  const checkCompactIconBtn = (label, boxRe, afterRe) => {
+    let sawBox = false
+    let sawAfter = false
+    let boxW = 32
+    let boxH = 32
+
+    for (const block of coarseBlocks) {
+      for (const { selector, decls } of findRules(block, boxRe)) {
+        for (const prop of decls.matchAll(/\b(?:min-)?(width|height)\s*:\s*(\d+(?:\.\d+)?)px/g)) {
+          const px = Number(prop[2])
+          assert.ok(px < 40, `${label} (${selector}) in coarse @media must stay < 40px visually, got ${prop[1]}: ${px}px`)
+          if (prop[1] === 'width') boxW = px
+          if (prop[1] === 'height') boxH = px
+          sawBox = true
+        }
+      }
+      for (const { decls } of findRules(block, afterRe)) {
+        const ins = parseInset(decls)
+        if (!ins) continue
+        const hitW = boxW - ins.left - ins.right
+        const hitH = boxH - ins.top - ins.bottom
+        assert.ok(hitW >= 44 && hitH >= 44, `${label}::after touch hit area must reach >= 44x44, got ${hitW}x${hitH}`)
+        sawAfter = true
+      }
+    }
+
+    assert.ok(sawBox, `expected compact visual size rule for ${label} in coarse @media`)
+    assert.ok(sawAfter, `expected ::after >= 44px hit-area rule for ${label} in coarse @media`)
+  }
+
+  checkCompactIconBtn('.convo-tray-head > .icon-btn', /\.convo-tray-head\s*>\s*\.icon-btn$/, /\.convo-tray-head\s*>\s*\.icon-btn::after$/)
+  checkCompactIconBtn('.term-tab-x', /^\.term-tab-x$/, /^\.term-tab-x::after$/)
+  checkCompactIconBtn('.list-toolbar .list-order-btn', /\.list-toolbar\s+\.list-order-btn$/, /\.list-toolbar\s+\.list-order-btn::after$/)
+  checkCompactIconBtn('.list-toolbar .list-new-btn', /\.list-toolbar\s+\.list-new-btn$/, /\.list-toolbar\s+\.list-new-btn::after$/)
+  checkCompactIconBtn('.list-toolbar .list-search-btn', /\.list-toolbar\s+\.list-search-btn$/, /\.list-toolbar\s+\.list-search-btn::after$/)
+}
+
+// 6. @media (hover: none) sticky-hover suppression for shared base button classes (app.css & terminal.css)
+{
+  const appHoverNone = extractHoverNoneBlocks(appCss)
+  const termHoverNone = extractHoverNoneBlocks(termCss)
+  assert.ok(appHoverNone.length > 0, 'expected @media (hover: none) block in app.css')
+  assert.ok(termHoverNone.length > 0, 'expected @media (hover: none) block in terminal.css')
+
+  const assertCovered = (file, blocks, expected) => {
+    const joined = blocks.join('\n')
+    assert.ok(!/!important\b/.test(joined), `${file} @media (hover: none) must not use !important`)
+    for (const [label, re] of expected) {
+      const matched = blocks.some((b) => findRules(b, re).length > 0)
+      assert.ok(matched, `${file} @media (hover: none) must cover ${label}`)
+    }
+  }
+
+  assertCovered('app.css', appHoverNone, [
+    ['.icon-btn:hover', /^\.icon-btn:hover\b/],
+    ['.btn:hover', /^\.btn:hover\b/],
+    ['.btn-primary:hover', /^\.btn-primary:hover\b/],
+    ['.btn-danger:hover', /^\.btn-danger:hover\b/],
+    ['.btn-danger-ghost:hover', /^\.btn-danger-ghost:hover\b/],
+    ['.btn-ghost:hover', /^\.btn-ghost:hover\b/],
+    ['.link-btn:hover', /^\.link-btn:hover\b/],
+    ['.menu-item:hover', /^\.menu-item:hover\b/],
+    ['.menu-act-btn:hover', /^\.menu-act-btn:hover\b/],
+    ['.wb-rail-item:hover', /^\.wb-rail-item:hover\b/],
+    ['.wb-status-item.is-btn:hover', /^\.wb-status-item\.is-btn:hover\b/],
+    ['.nav-item:hover', /^\.nav-item:hover\b/],
+    ['.seg button:hover', /^\.seg\s+button:hover\b/],
+    ['.row-main:hover', /^\.row-main:hover\b/],
+  ])
+
+  assertCovered('terminal.css', termHoverNone, [
+    ['.term-root .icon-btn:hover', /^\.term-root\s+\.icon-btn:hover\b/],
+    ['.term-root .convo .btn-ghost:hover', /^\.term-root\s+\.convo\s+\.btn-ghost:hover\b/],
+    ['.term-root .term-ended .btn-ghost:hover', /^\.term-root\s+\.term-ended\s+\.btn-ghost:hover\b/],
+    ['.copy-bar .btn:hover', /^\.copy-bar\s+\.btn:hover\b/],
+    ['.convo-ask-text .btn:hover', /^\.convo-ask-text\s+\.btn:hover\b/],
+    ['.term-root .link-btn:hover', /^\.term-root\s+\.link-btn:hover\b/],
+    ['.term-root .menu-item:hover', /^\.term-root\s+\.menu-item:hover\b/],
+    ['.convo-tray-tab:hover', /^\.convo-tray-tab:hover\b/],
+    ['.term-tab-x:hover', /^\.term-tab-x:hover\b/],
+    ['.list-order-btn:hover', /^\.list-order-btn:hover\b/],
+    ['.list-new-btn:hover', /^\.list-new-btn:hover\b/],
+    ['.list-search-btn:hover', /^\.list-search-btn:hover\b/],
+  ])
+
+  // 7. @media (hover: none) rules must not clobber selected/checked/current/pressed states.
+  const collectHoverNoneSelectors = (blocks) => {
+    const out = []
+    for (const block of blocks) {
+      const body = block.slice(block.indexOf('{') + 1, block.lastIndexOf('}')).replace(/\/\*[\s\S]*?\*\//g, '')
+      const ruleRe = /([^{}]+)\{([^{}]*)\}/g
+      let m
+      while ((m = ruleRe.exec(body)) !== null) {
+        for (const sel of m[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+          out.push(sel)
+        }
+      }
+    }
+    return out
+  }
+
+  const allHoverNoneSelectors = [
+    ...collectHoverNoneSelectors(appHoverNone).map((sel) => ({ file: 'app.css', sel })),
+    ...collectHoverNoneSelectors(termHoverNone).map((sel) => ({ file: 'terminal.css', sel })),
+  ]
+
+  const stateGuards = [
+    ['.convo-ask-opt', /\.convo-ask-opt(?![\w-])/, /:not\(\.is-ticked\)/, '.is-ticked'],
+    ['.convo-list-row', /\.convo-list-row(?![\w-])/, /:not\(\[aria-current=['"]true['"]\]\)/, "[aria-current='true']"],
+    ['.convo-tray-tab', /\.convo-tray-tab(?![\w-])/, /:not\(\[aria-selected=['"]true['"]\]\)/, "[aria-selected='true']"],
+    ['.gch-tab', /\.gch-tab(?![\w-])/, /:not\(\[aria-selected=['"]true['"]\]\)/, "[aria-selected='true']"],
+    ['.list-order-btn', /\.list-order-btn(?![\w-])/, /:not\(\.is-active\)/, '.is-active'],
+    ['.seg button', /\.seg\s+button(?![\w-])/, /:not\(\[aria-pressed=['"]true['"]\]\)/, "[aria-pressed='true']"],
+    ['.wb-rail-item', /\.wb-rail-item(?![\w-])/, /:not\(\[aria-current=['"]page['"]\]\)/, "[aria-current='page']"],
+    ['.nav-item', /\.nav-item(?![\w-])/, /:not\(\[aria-current=['"]page['"]\]\)/, "[aria-current='page']"],
+  ]
+
+  const stripWhereAndNot = (sel) => {
+    let prev = sel
+    for (let i = 0; i < 4; i++) {
+      const next = prev.replace(/:(?:where|not)\([^()]*\)/g, '')
+      if (next === prev) break
+      prev = next
+    }
+    return prev
+  }
+
+  for (const { file, sel } of allHoverNoneSelectors) {
+    if (!/:hover\b/.test(sel)) continue
+    const target = stripWhereAndNot(sel)
+    for (const [label, targetRe, guardRe, requiredState] of stateGuards) {
+      if (targetRe.test(target)) {
+        assert.match(sel, guardRe, `${file} @media (hover: none) rule for ${label} must exclude ${requiredState}: ${sel}`)
+      }
+    }
+  }
+
+  // Base .icon-btn, .btn, and .btn-ghost rules must preserve [aria-pressed='true'].
+  for (const { file, sel } of allHoverNoneSelectors) {
+    if (/^(?:\.term-root\s+)?\.icon-btn:hover\b/.test(sel)) {
+      assert.match(sel, /:not\(\[aria-pressed=['"]true['"]\]\)/, `${file} base .icon-btn:hover must exclude [aria-pressed='true']: ${sel}`)
+      assert.match(sel, /:not\(\.is-open\)/, `${file} base .icon-btn:hover must exclude .is-open: ${sel}`)
+    }
+    if (/^\.btn(?:-ghost)?:hover\b/.test(sel) || /^\.term-root\s+\.convo\s+\.btn-ghost:hover\b/.test(sel)) {
+      assert.match(sel, /:not\(\[aria-pressed=['"]true['"]\]\)/, `${file} base .btn/.btn-ghost:hover must exclude [aria-pressed='true']: ${sel}`)
+    }
   }
 }
 

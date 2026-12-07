@@ -500,7 +500,8 @@ function row(partial) {
   const coarseBlocks = css.split('@media (pointer: coarse)').slice(1)
   assert.ok(coarseBlocks.length > 0)
   const inSomeCoarse = (re) => assert.ok(coarseBlocks.some((b) => re.test(b)), `no coarse-pointer block matches ${re}`)
-  inSomeCoarse(/\.list-toolbar \.list-order-btn,\s*\.list-toolbar \.list-broadcast-btn,\s*\.list-toolbar \.list-new-btn \{[^}]*width: 44px; height: 44px;/)
+  inSomeCoarse(/\.list-toolbar \.list-order-btn,\s*\.list-toolbar \.list-broadcast-btn,\s*\.list-toolbar \.list-new-btn \{[^}]*width: 32px; height: 32px;/)
+  inSomeCoarse(/\.list-toolbar \.list-order-btn::after,\s*\.list-toolbar \.list-broadcast-btn::after,\s*\.list-toolbar \.list-new-btn::after,\s*\.list-toolbar \.list-search-btn::after \{[^}]*inset: -6px;/)
   inSomeCoarse(/\.convo-list-head\.is-section,\s*\.convo-list-head\.is-tree,\s*\.convo-list-groups\.is-flat \.convo-list-head \{ min-height: 44px; \}/)
 
   // Desktop fine-pointer mode appearance remains untouched (28x28 toolbar buttons).

@@ -6113,3 +6113,27 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   .tokens-item { padding: 12px; }
   .tokens-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Touch / non-hover devices: suppress sticky :hover styles on shared base
+   buttons and interactive controls while preserving :active, :focus-visible,
+   and every stateful/variant appearance. */
+@media (hover: none) {
+  .icon-btn:hover:where(:not(:active):not([aria-pressed='true']):not(.is-open):not(.is-active):not(.crumb-edit)) { background: transparent; }
+  .icon-btn:hover:where(:not(:active):not([aria-pressed='true']):not(.is-open):not(.is-active):not(.settings-back-btn):not(.sm-close):not(.sm-sub-back)) { color: var(--fg-3); }
+  .dialog > .dialog-x:hover:where(:not(:active)) { color: var(--fg-3); }
+  .btn:hover:where(:not(:active):not(:disabled):not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-pressed='true']):not(.is-on):not(.scheme-btn):not(.files-upload)) { background: var(--bg); }
+  .btn-primary:hover:where(:not(:active):not(:disabled)) { background: var(--accent); border-color: var(--accent); }
+  .btn-danger:hover:where(:not(:active):not(:disabled)) { background: var(--bg); }
+  .dialog .btn-danger:hover:where(:not(:active):not(:disabled)) { background: var(--danger-fill); border-color: var(--danger-fill); }
+  .btn-danger-ghost:hover:where(:not(:active):not(:disabled)) { background: var(--bg); border-color: var(--line-strong); }
+  .btn-ghost:hover:where(:not(:active):not(:disabled):not([aria-pressed='true']):not(.is-on)) { background: transparent; }
+  .link-btn:hover:where(:not(:active)) { text-decoration: none; }
+  .menu-item:hover:where(:not(:active)) { background: none; }
+  .menu-act-btn:hover:not(:disabled):where(:not(:active):not(.is-on)) { background: transparent; color: var(--fg-2); }
+  .wb-rail-item:hover:where(:not(:active):not([aria-current='page'])) { background: none; color: var(--wb-fg-3, var(--fg-3)); }
+  .wb-status-item.is-btn:hover:where(:not(:active)) { background: none; }
+  .wb-status-item.is-btn:hover:where(:not(:active):not(.is-danger):not(.is-warn)) { color: inherit; }
+  .nav-item:hover:where(:not(:active):not([aria-current='page'])) { background: none; color: var(--fg-2); }
+  .seg button:hover:where(:not(:active):not([aria-pressed='true']):not([aria-selected='true']):not([aria-checked='true'])) { color: var(--fg-2); }
+  .row-main:hover:where(:not(:active)) { background: none; }
+}
