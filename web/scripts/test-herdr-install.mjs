@@ -156,7 +156,7 @@ const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
   assert.ok(css.includes('.overlay.sheet-mode > .dialog'), 'missing bottom sheet dialog styling')
   assert.ok(css.includes('.herdr-install-dialog .dialog-actions > .btn { min-height: 44px; min-width: 44px; }'), 'missing 44px touch target rule for installer dialog buttons')
   assert.ok(css.includes('.herdr-install-detail') && css.includes('overflow-wrap: anywhere'), 'missing wrapping for installer error details')
-  assert.ok(css.includes('.host-caps-herdr-btn { flex: none; min-height: 44px; min-width: 44px; }'), 'missing 44px touch target for host capabilities herdr button')
+  assert.ok(/@media \(pointer: coarse\) \{[^}]*\.host-caps-herdr-btn[^{]*\{ min-height: 44px; min-width: 44px; \}/.test(css), 'missing 44px touch target (touch only) for host capabilities herdr button')
 }
 
 // 8. Regression (fix1 #4): password input is ALWAYS cleared when POST fails (network error or API error).

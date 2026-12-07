@@ -2494,11 +2494,13 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 .convo-subwait-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 44px; min-width: 44px; padding: 0 12px;
+  min-height: 30px; padding: 0 10px;
   border: 1px solid var(--term-line-strong); border-radius: var(--r);
   background: var(--term-bg); color: var(--term-fg);
-  font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer;
+  font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; white-space: nowrap; cursor: pointer;
 }
+/* (As the answer card's buttons: 30px with a mouse, the 44px finger target on touch only — 1207.) */
+@media (pointer: coarse) { .convo-subwait-btn { min-height: 44px; min-width: 44px; padding: 0 14px; font-size: var(--fs-ui); line-height: var(--lh-ui); } }
 @media (hover: hover) {
   .convo-subwait-btn:hover { background: var(--term-hover); }
 }
