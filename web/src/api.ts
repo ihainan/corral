@@ -642,7 +642,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   }
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
-    if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable') mfaRequired(sentAt)
+    if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable' && !(method === 'POST' && path === '/api/me/tokens')) mfaRequired(sentAt)
     throw new ApiError(res.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra)
   }
   return data as T

@@ -342,6 +342,63 @@ func TestCorralctlURLBindingHTTPAndRedirects(t *testing.T) {
 		t.Fatalf("normalized matching origin should succeed: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
 	}
 
+	// 3c. Path comparison (normalized, trailing '/' stripped) prevents sending saved token
+	// to a different path on the same origin.
+	pathCfg := filepath.Join(t.TempDir(), "path.json")
+	if err := saveConfigFile(pathCfg, cliConfig{URL: "https://example.com/corral/", Token: tokA}); err != nil {
+		t.Fatal(err)
+	}
+	// Matching path with different case, default port, and no trailing slash succeeds.
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", pathCfg, "--url", "https://EXAMPLE.COM:443/corral", "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code != exitOK || normHits.Load() != 1 {
+		t.Fatalf("normalized matching path should succeed: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	// Different path on same origin via --url MUST fail and send 0 requests.
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", pathCfg, "--url", "https://example.com/other", "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code == exitOK || normHits.Load() != 0 {
+		t.Fatalf("different path on same origin should be rejected: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	// Path traversal normalizing to another path MUST also fail and send 0 requests.
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", pathCfg, "--url", "https://example.com/corral/../other", "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code == exitOK || normHits.Load() != 0 {
+		t.Fatalf("traversal path to different target should be rejected: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	// Different path via CORRAL_URL without CORRAL_TOKEN MUST also fail and send 0 requests.
+	t.Setenv("CORRAL_URL", "https://example.com/other")
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", pathCfg, "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code == exitOK || normHits.Load() != 0 {
+		t.Fatalf("different path via CORRAL_URL should be rejected: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	// Root saved config vs non-root override path MUST fail.
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", httpsCfg, "--url", "https://example.com/other", "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code == exitOK || normHits.Load() != 0 {
+		t.Fatalf("root config vs /other override should be rejected: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	// Explicit --token allows switching to a different path on the same origin.
+	normHits.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", pathCfg, "--url", "https://example.com/other", "--token", tokB, "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code != exitOK || normHits.Load() != 1 {
+		t.Fatalf("explicit --token with different path should succeed: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+	t.Setenv("CORRAL_URL", "")
+
 	// 4. Reject non-loopback http:// unless --insecure-http is explicitly set.
 	var httpHits atomic.Int32
 	fakeClient := &http.Client{
@@ -412,9 +469,9 @@ func TestCorralctlURLBindingHTTPAndRedirects(t *testing.T) {
 	}
 }
 
-// Item 4: Atomic CreateTemp config write (ignores fixed .tmp symlink, 0700 dir, 0600 file)
-// and non-blocking permission warning on read when wider than 0600.
-func TestCorralctlConfigAtomicWriteAndPermWarning(t *testing.T) {
+// Item 4 & Round 3 Item 3: Atomic CreateTemp config write (ignores fixed .tmp symlink, 0700 dir, 0600 file)
+// and refuse reading config files with permissions wider than 0600 with chmod 600 guidance.
+func TestCorralctlConfigAtomicWriteAndPermRejection(t *testing.T) {
 	const tok = "crl_ConfigPermTestToken1234567890"
 	dir := filepath.Join(t.TempDir(), "nested-corral")
 	cfgPath := filepath.Join(dir, "cli.json")
@@ -454,8 +511,11 @@ func TestCorralctlConfigAtomicWriteAndPermWarning(t *testing.T) {
 		t.Fatalf("created config dir mode = %04o err=%v, want 0700", dirInfo.Mode().Perm(), err)
 	}
 
-	// Reading a config file with permissions wider than 0600 warns on stderr without blocking.
+	// Reading a config file with permissions wider than 0600 MUST refuse to use it,
+	// send zero HTTP requests, and suggest "chmod 600 <path>".
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))
 	}))
@@ -465,16 +525,37 @@ func TestCorralctlConfigAtomicWriteAndPermWarning(t *testing.T) {
 	if err := saveConfigFile(wideCfg, cliConfig{URL: srv.URL, Token: tok}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(wideCfg, 0o644); err != nil {
-		t.Fatal(err)
+	for _, perm := range []os.FileMode{0o644, 0o640, 0o604} {
+		if err := os.Chmod(wideCfg, perm); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--config", wideCfg, "hosts"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+		if code == exitOK {
+			t.Fatalf("perm %04o: expected refusal, got exitOK; stdout=%q stderr=%q", perm, out.String(), errBuf.String())
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("perm %04o: server received %d requests, want 0", perm, hits.Load())
+		}
+		wantHint := "chmod 600 " + wideCfg
+		if !strings.Contains(errBuf.String(), wantHint) {
+			t.Fatalf("perm %04o: stderr missing %q, got %q", perm, wantHint, errBuf.String())
+		}
 	}
-	var out, errBuf bytes.Buffer
-	code := run([]string{"--config", wideCfg, "hosts"}, strings.NewReader(""), &out, &errBuf, srv.Client())
-	if code != exitOK {
-		t.Fatalf("broad-perm config should warn, not block: code=%d stderr=%s", code, errBuf.String())
+
+	// Tightening permissions back to 0600 (or 0400) allows reading again.
+	for _, perm := range []os.FileMode{0o600, 0o400} {
+		if err := os.Chmod(wideCfg, perm); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--config", wideCfg, "hosts"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+		if code != exitOK {
+			t.Fatalf("perm %04o: expected exitOK, got %d stderr=%q", perm, code, errBuf.String())
+		}
 	}
-	if !strings.Contains(strings.ToLower(errBuf.String()), "warning") || !strings.Contains(errBuf.String(), "0644") {
-		t.Fatalf("expected permission warning mentioning 0644, got stderr=%q", errBuf.String())
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 requests after tightening permissions, got %d", hits.Load())
 	}
 }
 
@@ -537,5 +618,33 @@ func TestCorralctlReadTargetAndSendExpect(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "agent_changed") {
 		t.Fatalf("expected agent_changed in stderr, got: %s", errBuf.String())
+	}
+
+	// 4. Round 3 Item 5: explicitly passing empty --expect "" / --expect= / whitespace errors out without sending.
+	var emptyExpectHits atomic.Int32
+	strictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		emptyExpectHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer strictSrv.Close()
+
+	for _, args := range [][]string{
+		{"--url", strictSrv.URL, "--token", tok, "send", "s1", "--pane", "w1:p1", "--expect", "", "hello"},
+		{"--url", strictSrv.URL, "--token", tok, "send", "s1", "--pane", "w1:p1", "--expect=", "hello"},
+		{"--url", strictSrv.URL, "--token", tok, "send", "s1", "--pane", "w1:p1", "--expect", "   ", "hello"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code = run(args, strings.NewReader(""), &out, &errBuf, strictSrv.Client())
+		if code == exitOK {
+			t.Fatalf("args %v: expected non-zero exit for empty --expect", args)
+		}
+		if !strings.Contains(errBuf.String(), "--expect") {
+			t.Fatalf("args %v: expected --expect error in stderr, got %q", args, errBuf.String())
+		}
+	}
+	if emptyExpectHits.Load() != 0 {
+		t.Fatalf("empty --expect sent %d HTTP requests, want 0", emptyExpectHits.Load())
 	}
 }

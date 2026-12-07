@@ -20,18 +20,19 @@ import (
 )
 
 const (
-	personalTokenPrefix          = "crl_"
-	personalTokenRawBytes        = 32
-	personalTokenPrefixLen       = 8
-	personalTokenMaxNameLen      = 64
-	personalTokenTouchWindow     = time.Minute
-	personalTokenRateLimit       = 120
-	personalTokenRateWindow      = time.Minute
-	personalTokenRateAuditWindow = time.Minute
-	personalTokenUnauthLogWindow = time.Minute
-	personalTokenTableMaxEntries = 10000
-	personalTokenTableShards     = 16
-	base62Alphabet               = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	personalTokenPrefix              = "crl_"
+	personalTokenRawBytes            = 32
+	personalTokenPrefixLen           = 8
+	personalTokenMaxNameLen          = 64
+	personalTokenTouchWindow         = time.Minute
+	personalTokenRateLimit           = 120
+	personalTokenRateWindow          = time.Minute
+	personalTokenRateAuditWindow     = time.Minute
+	personalTokenInactiveAuditWindow = time.Minute
+	personalTokenUnauthLogWindow     = time.Minute
+	personalTokenTableMaxEntries     = 10000
+	personalTokenTableShards         = 16
+	base62Alphabet                   = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
 
 var (
@@ -366,10 +367,20 @@ func (s *Server) logV1Unauthorized(r *http.Request, reason string) {
 }
 
 func (s *Server) auditV1Denied(r *http.Request, u *store.User, tok *store.PersonalAccessToken, status int, reason string) {
-	ctx := context.WithValue(r.Context(), userKey, u)
-	ctx = context.WithValue(ctx, tokenKey, tok)
+	ctx := r.Context()
+	target := ""
+	if u != nil {
+		ctx = context.WithValue(ctx, userKey, u)
+		target = u.Username
+	}
+	if tok != nil {
+		ctx = context.WithValue(ctx, tokenKey, tok)
+		if target == "" {
+			target = tok.Name
+		}
+	}
 	ar := r.WithContext(ctx)
-	s.audit(ar, "api.v1.denied", u.Username, map[string]any{
+	s.audit(ar, "api.v1.denied", target, map[string]any{
 		"status": status,
 		"reason": reason,
 		"route":  v1AuditRoute(r),
@@ -428,7 +439,15 @@ func (s *Server) authenticateBearer(w http.ResponseWriter, r *http.Request, acce
 	}
 	now := s.tokenNow()
 	if !tok.IsActive(now.Unix()) {
-		s.logV1Unauthorized(r, "inactive_token")
+		reason := "token_expired"
+		if tok.RevokedAt != nil {
+			reason = "token_revoked"
+		}
+		if s.tokenInactiveAudit == nil || s.tokenInactiveAudit.allow(tok.ID, now) {
+			u, _ := s.store.UserByID(r.Context(), tok.UserID)
+			s.auditV1Denied(r, u, tok, http.StatusUnauthorized, reason)
+		}
+		s.logV1Unauthorized(r, reason)
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 		return nil, nil, false
 	}
@@ -614,6 +633,14 @@ func (s *Server) apiCreateMyToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
+	switch s.sessionGate(r.Context(), u, "") {
+	case "password_change_required":
+		writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
+		return
+	case "mfa_required":
+		writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+		return
+	}
 	var b struct {
 		Name          string `json:"name"`
 		Scope         string `json:"scope"`
@@ -643,12 +670,38 @@ func (s *Server) apiCreateMyToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.afterCreateTokenBody != nil {
+		s.afterCreateTokenBody()
+	}
+	// Re-check cookie session validity, global switch, and account setup gate
+	// after reading the request body and before persisting the token.
+	freshUser, err := s.auth.CheckLogin(r.Context(), loginHash(r))
+	if err != nil {
+		if errors.Is(err, auth.ErrUnauthorized) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+			return
+		}
+		s.internalError(w, r, err)
+		return
+	}
+	if s.sysSettings != nil && !s.sysSettings.PersonalAccessTokens() {
+		writeError(w, http.StatusForbidden, "tokens_disabled", "personal access tokens are disabled by the administrator")
+		return
+	}
+	switch s.sessionGate(r.Context(), freshUser, "") {
+	case "password_change_required":
+		writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
+		return
+	case "mfa_required":
+		writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+		return
+	}
 	raw, hash, prefix, err := generatePersonalAccessToken()
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	tok, err := s.store.CreatePersonalAccessToken(r.Context(), u.ID, name, hash, prefix, b.Scope, expiresAt)
+	tok, err := s.store.CreatePersonalAccessToken(r.Context(), freshUser.ID, name, hash, prefix, b.Scope, expiresAt)
 	if err != nil {
 		if errors.Is(err, store.ErrTokenLimit) {
 			writeError(w, http.StatusBadRequest, "token_limit", "maximum of 20 active personal access tokens reached")

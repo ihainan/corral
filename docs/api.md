@@ -20,15 +20,18 @@ Authorization: Bearer crl_<random>
 - `/api/v1` endpoints accept **only** `Authorization: Bearer crl_...` and reject browser session cookies (`401`). Because no cookies are used, `/api/v1` requests do not require a same-origin `Origin` header.
 - Legacy `/api/*` and `/api/admin/*` endpoints **reject** Bearer tokens (`401`). A personal access token can never access administration, passwords, two-step authentication, SSH credentials, or token management itself.
 - Every `/api/v1` endpoint is strictly scoped to the token owner's own resources; requesting another user's session returns `404`.
-- Account setup gates apply to tokens just as they do to browser sessions: accounts that must change their password (`password_change_required`) or must enroll in two-step sign-in (`mfa_required`) receive `403`.
+- Account setup gates apply to tokens just as they do to browser sessions: accounts that must change their password (`password_change_required`) or must enroll in two-step sign-in (`mfa_required`) receive `403` both when calling `/api/v1` and when creating new tokens (`POST /api/me/tokens`).
 - Up to **20** active tokens are allowed per user.
 - Tokens immediately stop working (`401`) if revoked, expired, the owning user is disabled or deleted, or an administrator disables **Allow personal access tokens** in **Admin → System Settings** (disabling the global switch blocks all Bearer requests immediately without deleting records and also blocks creating new tokens with `403 tokens_disabled`).
 - Changing your own password or having an administrator reset your password revokes all of your existing personal access tokens.
-- Every `/api/v1` call — including valid-token denials (`403`, `404`, and `429` throttled to at most once per minute per token) — is recorded in the audit log with `auth: "token"`, `token_id`, and `token_name` (never the plaintext token or unvalidated pane strings). Unrecognized tokens (`401`) are not written to the audit database and instead emit an IP-throttled warning log without token contents. `last_used_at` updates are throttled to at most once per minute per token.
-- `/api/v1` request bodies are capped at **256 KiB**; `pane` identifiers must match the session's `herdr` or `tmux` pane format (at most 64 characters), and `send` text follows the web composer's **100 KiB** limit.
+- Every `/api/v1` call — including valid-token denials (`403`, `404`, and `429` throttled to at most once per minute per token) and `401` rejections for stored expired or revoked tokens (throttled to at most once per minute per token, with `reason` set to `token_expired` or `token_revoked`) — is recorded in the audit log with `auth: "token"`, `token_id`, and `token_name` (never the plaintext token or unvalidated pane strings). Unrecognized tokens (`401`) are not written to the audit database and instead emit an IP-throttled warning log without token contents. `last_used_at` updates are throttled to at most once per minute per token.
+- `/api/v1` request bodies are capped at **1 MiB**; `pane` identifiers must match the session's `herdr` or `tmux` pane format (at most 64 characters), and `send` text follows the web composer's **100 KiB** limit (the 1 MiB body limit accommodates JSON escaping overhead).
 
 ### Known limitations
 
+- **`corralctl read` prints conversation content verbatim**: `corralctl` redacts tokens from help and error output on `stderr`, but `read` (both text and `--json` modes) prints conversation content verbatim to `stdout`; if the conversation itself contains a token, it will be shown.
+- **Token mistakenly placed in `pane`**: `pane` is checked against the `herdr`/`tmux` pane format (at most 64 characters) before auditing, but because `herdr` pane identifiers allow alphanumeric and underscore characters within 64 characters, accidentally passing a token in `pane` can match the format and enter the audit log.
+- **Per-shard tracking capacity (625 entries per shard)**: the in-memory rate-limit and `last_used_at` tables hold up to 10,000 entries across 16 shards (625 per shard). When a shard is full with 625 active tokens in the same minute (which requires roughly ten thousand simultaneously active tokens), newly seen tokens landing in that shard receive `429` until idle entries expire.
 - **In-flight `send` during revocation or global disable**: revoking a token or disabling personal access tokens globally takes effect immediately for all new requests, but a `POST /api/v1/sessions/{id}/send` request that has already passed authentication and begun executing its remote SSH send sequence is not canceled mid-flight and may still complete.
 
 ## Scopes
@@ -244,7 +247,7 @@ Errors follow Corral's standard JSON error envelope:
 | `404` | `not_found` | Session does not exist or belongs to another user |
 | `409` | `agent_changed` | Agent process or conversation in the pane changed since `target` / `conversation` was read |
 | `409` | `unsupported` / `no_agent` / `agent_busy` / `waiting` | Session is not `herdr`/`tmux`, no active agent is in the pane, or the agent cannot accept a message right now |
-| `413` | `too_large` | Request body exceeds the 256 KiB `/api/v1` limit |
+| `413` | `too_large` | Request body exceeds the 1 MiB `/api/v1` limit |
 | `429` | `rate_limited` | Token exceeded 120 requests/minute (see `Retry-After` header) |
 | `502` | `host_error` | Remote host did not respond over SSH |
 
@@ -268,10 +271,10 @@ Global flags: `--json` (raw JSON output), `--url`, `--token`, `--config <path>`,
 
 #### CLI transport and credential safeguards
 
-- **Token bound to saved URL**: a token stored in `cli.json` is bound to its saved server origin (`scheme + host + port`). If you override `--url` or `CORRAL_URL` to a different server without also providing `--token` or `CORRAL_TOKEN`, `corralctl` exits with an error and sends no request.
+- **Token bound to saved URL**: a token stored in `cli.json` is bound to its normalized saved server URL (`scheme + host + port + path`, with trailing `/` stripped). If you override `--url` or `CORRAL_URL` to a different server or path without also providing `--token` or `CORRAL_TOKEN`, `corralctl` exits with an error and sends no request.
 - **HTTPS required for remote servers**: `corralctl` rejects `http://` URLs unless the host is loopback (`localhost`, `127.0.0.1`, or `::1`) or `--insecure-http` is explicitly passed.
 - **No redirects followed**: `corralctl` never follows HTTP `3xx` redirects; if a server redirects to a different address, `corralctl` stops and reports that the target address changed so your token is never forwarded elsewhere.
-- **Safe config file handling**: `cli.json` is written atomically via a random-named `0600` temporary file (in a `0700` directory). If an existing config file has permissions wider than `0600`, `corralctl` prints a warning to `stderr`.
+- **Safe config file handling**: `cli.json` is written atomically via a random-named `0600` temporary file (in a `0700` directory). If an existing config file has permissions wider than `0600`, `corralctl` refuses to use it and tells you to run `chmod 600 <path>`.
 - **Token redaction**: tokens are never registered as CLI flag defaults and are redacted from help and error output.
 
 ### Commands
@@ -287,10 +290,14 @@ printf 'Check git status\n' | corralctl send <session-id> --pane <pane-id> -
 corralctl wait <session-id> --pane <pane-id> [--timeout 30m] [--interval 2s]
 ```
 
-Recommended safe read-then-send pattern for scripts (prevents sending to a replaced agent or switched conversation):
+Recommended safe read-then-send pattern for scripts (prevents sending to a replaced agent or switched conversation; explicitly passing an empty `--expect ""` exits with an error):
 
 ```sh
 target=$(corralctl read <session-id> --pane <pane-id> --json | jq -r '.target // empty')
+if [ -z "$target" ]; then
+  echo "no active agent target in pane" >&2
+  exit 1
+fi
 corralctl send <session-id> --pane <pane-id> --expect "$target" "Run the test suite"
 ```
 

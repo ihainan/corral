@@ -544,7 +544,7 @@ func (c *v1SlogCapture) snapshot() []v1LogRecord {
 	return cp
 }
 
-// Item 1: send input limits, pane validation before audit, 256 KiB v1 body limit.
+// Item 1: send input limits, pane validation before audit, 1 MiB v1 body limit.
 func TestV1SendInputLimitsAndAuditSafety(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
@@ -565,14 +565,27 @@ func TestV1SendInputLimitsAndAuditSafety(t *testing.T) {
 	mustStatus(t, r, http.StatusCreated, "open alice session")
 	sessID := r.json()["id"].(string)
 
-	// 1a. Oversized request body (> 256 KiB) rejected before decoding full body.
+	// 1a. Oversized request body (> 1 MiB) rejected with 413 too_large before decoding full body.
 	bigBody := map[string]any{
 		"pane": "w1:p1",
-		"text": strings.Repeat("a", (256<<10)+1024),
+		"text": strings.Repeat("a", (1<<20)+1024),
 	}
 	res, _ := h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceTok, bigBody, nil)
-	if res.Status != http.StatusRequestEntityTooLarge && res.Status != http.StatusBadRequest {
-		t.Fatalf("oversized body status = %d, want 413 or 400 (body=%s)", res.Status, res.Body)
+	mustStatus(t, res, http.StatusRequestEntityTooLarge, "body over 1 MiB -> 413")
+	if res.code() != "too_large" {
+		t.Fatalf("code = %q, want too_large", res.code())
+	}
+
+	// 1a-escaped. A <= 100 KiB text whose JSON-escaped body exceeds 256 KiB (e.g. "<" -> "\u003c")
+	// MUST be accepted by the 1 MiB body limit (reaching downstream validation, not 413).
+	escapedText := strings.Repeat("<", 90<<10) // 90 KiB text -> ~540 KiB JSON body
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceTok, map[string]any{
+		"pane": "w1:p1",
+		"text": escapedText,
+	}, nil)
+	mustStatus(t, res, http.StatusConflict, "JSON-escaped >256 KiB body passes 1 MiB limit and hits plain-shell 409")
+	if res.code() != "unsupported" {
+		t.Fatalf("code = %q, want unsupported", res.code())
 	}
 
 	// 1b. Invalid pane (> 64 chars, or containing forbidden chars / accidental secret)
@@ -1096,4 +1109,252 @@ func TestCreateTokenBlockedWhenGloballyDisabled(t *testing.T) {
 		"scope": "read",
 	})
 	mustStatus(t, r, http.StatusCreated, "create token after re-enable -> 201")
+}
+
+// Round 3 Item 4: Stored expired or revoked tokens returning 401 write a throttled
+// audit entry (at most 1 per token per minute) containing token_id, token_name, and reason.
+func TestV1ExpiredAndRevokedTokenAuditThrottled(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) {
+		cfg.LoginIdleTimeout = 60 * 24 * time.Hour
+		cfg.LoginAbsoluteLimit = 60 * 24 * time.Hour
+	})
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	h.srv.tokenNowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+	h.auth.SetClock(func() time.Time { return now })
+
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	r := alice.do("POST", "/api/me/tokens", map[string]any{
+		"name":            "exp-audit-tok",
+		"scope":           "read",
+		"expires_in_days": 30,
+	})
+	mustStatus(t, r, http.StatusCreated, "create expiring token")
+	expTok := r.json()["token"].(string)
+	expID := int64(r.json()["id"].(float64))
+
+	r = alice.do("POST", "/api/me/tokens", map[string]any{
+		"name":  "rev-audit-tok",
+		"scope": "read",
+	})
+	mustStatus(t, r, http.StatusCreated, "create revocable token")
+	revTok := r.json()["token"].(string)
+	revID := int64(r.json()["id"].(float64))
+
+	countAudit := func(wantID int64, wantName, wantReason string) int {
+		entries, err := h.store.ListAudit(context.Background(), store.AuditQuery{Limit: 200})
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		n := 0
+		for _, e := range entries {
+			if e.Action != "api.v1.denied" {
+				continue
+			}
+			var d map[string]any
+			_ = json.Unmarshal(e.Detail, &d)
+			tid, _ := d["token_id"].(float64)
+			tname, _ := d["token_name"].(string)
+			status, _ := d["status"].(float64)
+			reason, _ := d["reason"].(string)
+			if int64(tid) == wantID && tname == wantName && int(status) == http.StatusUnauthorized && reason == wantReason {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. Expired token -> 401; 3 requests within 1 minute produce exactly 1 audit entry.
+	now = now.Add(31 * 24 * time.Hour)
+	for i := 0; i < 3; i++ {
+		res, _ := h.bearerDo("GET", "/api/v1/me", expTok, nil, nil)
+		mustStatus(t, res, http.StatusUnauthorized, fmt.Sprintf("expired req %d", i))
+	}
+	if got := countAudit(expID, "exp-audit-tok", "token_expired"); got != 1 {
+		t.Fatalf("expired token audit count within 1m = %d, want 1", got)
+	}
+
+	// Advancing > 1 minute allows a second throttled audit entry.
+	now = now.Add(61 * time.Second)
+	res, _ := h.bearerDo("GET", "/api/v1/me", expTok, nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "expired req after 1m")
+	if got := countAudit(expID, "exp-audit-tok", "token_expired"); got != 2 {
+		t.Fatalf("expired token audit count after 1m = %d, want 2", got)
+	}
+
+	// 2. Revoked token -> 401; 3 requests within 1 minute produce exactly 1 audit entry.
+	mustStatus(t, alice.do("DELETE", fmt.Sprintf("/api/me/tokens/%d", revID), nil), http.StatusOK, "revoke token")
+	for i := 0; i < 3; i++ {
+		res, _ := h.bearerDo("GET", "/api/v1/me", revTok, nil, nil)
+		mustStatus(t, res, http.StatusUnauthorized, fmt.Sprintf("revoked req %d", i))
+	}
+	if got := countAudit(revID, "rev-audit-tok", "token_revoked"); got != 1 {
+		t.Fatalf("revoked token audit count within 1m = %d, want 1", got)
+	}
+
+	// Advancing > 1 minute allows another audit entry for the revoked token.
+	now = now.Add(61 * time.Second)
+	res, _ = h.bearerDo("GET", "/api/v1/me", revTok, nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "revoked req after 1m")
+	if got := countAudit(revID, "rev-audit-tok", "token_revoked"); got != 2 {
+		t.Fatalf("revoked token audit count after 1m = %d, want 2", got)
+	}
+}
+
+// Round 3 Item 6: POST /api/me/tokens re-checks cookie session and global switch after
+// reading the request body, and enforces sessionGate (password_change_required, mfa_required).
+func TestCreateTokenPostBodyRecheckAndAccountGates(t *testing.T) {
+	t.Run("cookie_session_invalidated_after_body_read", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice1 := h.member(admin, "alice")
+		aliceID := h.userID(alice1)
+		alice2 := h.login("alice")
+
+		// While alice1's create request finishes reading its body, alice2 changes password
+		// (which invalidates alice1's cookie session).
+		h.srv.afterCreateTokenBody = func() {
+			h.srv.afterCreateTokenBody = nil
+			mustStatus(t, alice2.do("POST", "/api/me/password", map[string]any{
+				"current": "alice-password-1",
+				"next":    "alice-password-2",
+			}), http.StatusOK, "alice2 change password")
+		}
+		r := alice1.do("POST", "/api/me/tokens", map[string]any{
+			"name":  "race-pw-tok",
+			"scope": "read",
+		})
+		mustStatus(t, r, http.StatusUnauthorized, "invalidated session after body read -> 401")
+		list, err := h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("expected 0 tokens after session invalidation race, got %d", len(list))
+		}
+
+		// Also verify admin password reset with must_change=false invalidating the cookie session mid-body.
+		alice3 := &client{h: h}
+		mustStatus(t, alice3.do("POST", "/api/login", map[string]string{"username": "alice", "password": "alice-password-2"}), http.StatusOK, "login alice3")
+		h.srv.afterCreateTokenBody = func() {
+			h.srv.afterCreateTokenBody = nil
+			mustStatus(t, admin.do("POST", fmt.Sprintf("/api/admin/users/%d/password", aliceID), map[string]any{
+				"password":    "alice-password-3",
+				"must_change": false,
+			}), http.StatusOK, "admin reset password must_change=false")
+		}
+		r = alice3.do("POST", "/api/me/tokens", map[string]any{
+			"name":  "race-reset-tok",
+			"scope": "read",
+		})
+		mustStatus(t, r, http.StatusUnauthorized, "admin reset invalidated session after body read -> 401")
+		list, err = h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("expected 0 tokens after admin reset race, got %d", len(list))
+		}
+	})
+
+	t.Run("global_switch_disabled_after_body_read", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+
+		h.srv.afterCreateTokenBody = func() {
+			h.srv.afterCreateTokenBody = nil
+			mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+				"values": map[string]any{"personal_access_tokens": false},
+			}), http.StatusOK, "disable personal_access_tokens mid-body")
+		}
+		r := alice.do("POST", "/api/me/tokens", map[string]any{
+			"name":  "race-disabled-tok",
+			"scope": "read",
+		})
+		mustStatus(t, r, http.StatusForbidden, "disabled switch after body read -> 403")
+		if r.code() != "tokens_disabled" {
+			t.Fatalf("code = %q, want tokens_disabled", r.code())
+		}
+		list, err := h.store.ListPersonalAccessTokensByUser(context.Background(), h.userID(alice))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("expected 0 tokens after global disable race, got %d", len(list))
+		}
+	})
+
+	t.Run("account_gates_block_create_including_sso_and_mid_body", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		bob := h.member(admin, "bob")
+
+		// Enable TOTP on admin so require_totp can be toggled.
+		enableTOTP(t, admin, "root-password-1")
+
+		// Create an SSO-logged-in user (carol) who has no local TOTP.
+		// SSO browser sessions bypass guardRequest's require_totp check, so this
+		// directly exercises apiCreateMyToken's sessionGate(ctx, u, "") check.
+		carol, err := h.store.CreateSSOUser(context.Background(), &store.OIDCIdentity{
+			Issuer: "https://idp.example.test", Subject: "sub-carol", UsernameHint: "carol", Email: "carol@example.test", Name: "Carol",
+		}, "carol", "Carol", store.RoleMember)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ssoTok, ssoHash, err := auth.NewToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.CreateSSOLogin(context.Background(), ssoHash, carol.ID, "", "127.0.0.1", "test-ua", "https://idp.example.test", "sub-carol", "sid-1"); err != nil {
+			t.Fatal(err)
+		}
+		carolClient := &client{h: h, cookie: ssoTok}
+
+		// 1. Mid-body require_totp enable blocks bob's in-flight create with 403 mfa_required.
+		h.srv.afterCreateTokenBody = func() {
+			h.srv.afterCreateTokenBody = nil
+			mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": true}), http.StatusOK, "enable require_totp mid-body")
+		}
+		r := bob.do("POST", "/api/me/tokens", map[string]any{"name": "bob-mfa-race", "scope": "read"})
+		mustStatus(t, r, http.StatusForbidden, "mid-body require_totp -> 403")
+		if r.code() != "mfa_required" {
+			t.Fatalf("bob code = %q, want mfa_required", r.code())
+		}
+
+		// 2. SSO user without TOTP cannot create a token while require_totp is active -> 403 mfa_required.
+		r = carolClient.do("POST", "/api/me/tokens", map[string]any{"name": "carol-sso-tok", "scope": "read"})
+		mustStatus(t, r, http.StatusForbidden, "SSO user under require_totp -> 403")
+		if r.code() != "mfa_required" {
+			t.Fatalf("carol code = %q, want mfa_required", r.code())
+		}
+		carolList, err := h.store.ListPersonalAccessTokensByUser(context.Background(), carol.ID)
+		if err != nil || len(carolList) != 0 {
+			t.Fatalf("expected 0 tokens for carol, got %d err=%v", len(carolList), err)
+		}
+
+		// Turn off require_totp, then verify password_change_required blocks create.
+		mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": false}), http.StatusOK, "disable require_totp")
+
+		// 3. User with must_change_password=true gets 403 password_change_required.
+		aliceID := h.userID(alice)
+		mustStatus(t, admin.do("POST", fmt.Sprintf("/api/admin/users/%d/password", aliceID), map[string]any{
+			"password":    "alice-temp-pw",
+			"must_change": true,
+		}), http.StatusOK, "reset alice with must_change=true")
+		aliceTemp := &client{h: h}
+		mustStatus(t, aliceTemp.do("POST", "/api/login", map[string]string{"username": "alice", "password": "alice-temp-pw"}), http.StatusOK, "login alice temp")
+		r = aliceTemp.do("POST", "/api/me/tokens", map[string]any{"name": "alice-pw-gate", "scope": "read"})
+		mustStatus(t, r, http.StatusForbidden, "must_change_password user create token -> 403")
+		if r.code() != "password_change_required" {
+			t.Fatalf("alice code = %q, want password_change_required", r.code())
+		}
+		aliceList, err := h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
+		if err != nil || len(aliceList) != 0 {
+			t.Fatalf("expected 0 tokens for alice, got %d err=%v", len(aliceList), err)
+		}
+	})
 }

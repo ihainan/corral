@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	apiV1MaxBodyBytes  = 256 << 10
+	apiV1MaxBodyBytes  = 1 << 20
 	v1MaxPaneLen       = 64
 	v1MaxTargetLen     = 128
 	v1TargetPrefix     = "t1_"
@@ -499,7 +499,7 @@ func (s *Server) apiV1Send(w http.ResponseWriter, r *http.Request) {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "status": http.StatusRequestEntityTooLarge, "outcome": "refused", "reason": "too_large"})
-			writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body exceeds 256 KiB limit")
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body exceeds 1 MiB limit")
 			return
 		}
 		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "status": http.StatusBadRequest, "outcome": "refused", "reason": "bad_request"})

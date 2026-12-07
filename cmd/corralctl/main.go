@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -373,7 +374,7 @@ func (a *app) resolveConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "corral", "cli.json"), nil
 }
 
-func normalizeOrigin(rawURL string) (string, error) {
+func normalizeServerURL(rawURL string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return "", err
@@ -394,7 +395,23 @@ func normalizeOrigin(rawURL string) (string, error) {
 			port = "80"
 		}
 	}
-	return scheme + "://" + net.JoinHostPort(host, port), nil
+	p := parsed.EscapedPath()
+	if p != "" {
+		p = path.Clean(p)
+		if p == "." || p == "/" {
+			p = ""
+		} else {
+			p = strings.TrimRight(p, "/")
+			if p != "" && !strings.HasPrefix(p, "/") {
+				p = "/" + p
+			}
+		}
+	}
+	norm := scheme + "://" + net.JoinHostPort(host, port) + p
+	if parsed.RawQuery != "" {
+		norm += "?" + parsed.RawQuery
+	}
+	return norm, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -419,20 +436,6 @@ func validateServerURL(rawURL string, insecureHTTP bool) error {
 }
 
 func (a *app) loadConfig() (cliConfig, error) {
-	var fileCfg cliConfig
-	path, err := a.resolveConfigPath()
-	if err == nil {
-		if info, serr := os.Stat(path); serr == nil {
-			if perm := info.Mode().Perm(); perm&0o077 != 0 {
-				fmt.Fprintf(a.stderr, "warning: config file %s has permissions %04o (wider than 0600); recommend chmod 0600\n", path, perm)
-			}
-			if b, rerr := os.ReadFile(path); rerr == nil {
-				_ = json.Unmarshal(b, &fileCfg)
-				a.rememberSecret(fileCfg.Token)
-			}
-		}
-	}
-
 	overrideURL := strings.TrimSpace(a.urlFlag)
 	if overrideURL == "" {
 		overrideURL = strings.TrimSpace(a.getenv("CORRAL_URL"))
@@ -445,11 +448,29 @@ func (a *app) loadConfig() (cliConfig, error) {
 		a.rememberSecret(overrideToken)
 	}
 
+	var fileCfg cliConfig
+	if overrideURL == "" || overrideToken == "" || a.configPath != "" {
+		cfgPath, err := a.resolveConfigPath()
+		if err == nil {
+			if info, serr := os.Stat(cfgPath); serr == nil {
+				if perm := info.Mode().Perm(); perm&0o077 != 0 {
+					return cliConfig{}, fmt.Errorf("refusing to use config file %s: permissions %04o are too open; run: chmod 600 %s", cfgPath, perm, cfgPath)
+				}
+				b, rerr := os.ReadFile(cfgPath)
+				if rerr != nil {
+					return cliConfig{}, fmt.Errorf("reading config file %s: %w", cfgPath, rerr)
+				}
+				_ = json.Unmarshal(b, &fileCfg)
+				a.rememberSecret(fileCfg.Token)
+			}
+		}
+	}
+
 	cfg := fileCfg
 	if overrideURL != "" && overrideToken == "" && fileCfg.Token != "" {
-		savedOrigin, serr := normalizeOrigin(fileCfg.URL)
-		wantOrigin, werr := normalizeOrigin(overrideURL)
-		if serr != nil || werr != nil || savedOrigin != wantOrigin {
+		savedURL, serr := normalizeServerURL(fileCfg.URL)
+		wantURL, werr := normalizeServerURL(overrideURL)
+		if serr != nil || werr != nil || savedURL != wantURL {
 			return cliConfig{}, fmt.Errorf("refusing to send saved token for %s to a different server URL %s (pass --token or CORRAL_TOKEN explicitly)", fileCfg.URL, overrideURL)
 		}
 	}
@@ -833,6 +854,16 @@ func (a *app) cmdSend(args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
+		return exitError
+	}
+	expectSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "expect" {
+			expectSet = true
+		}
+	})
+	if expectSet && strings.TrimSpace(expect) == "" {
+		fmt.Fprintln(a.stderr, "error: --expect requires a non-empty target token")
 		return exitError
 	}
 	if fs.NArg() < 2 || pane == "" {

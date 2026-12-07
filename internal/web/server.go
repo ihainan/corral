@@ -180,12 +180,14 @@ type Server struct {
 	loginExpiryMu sync.Mutex
 	loginExpiryCh chan struct{} // closed and replaced whenever login timeouts change
 
-	tokenTouch          *tokenTouchTracker
-	tokenRate           *tokenRateLimiter
-	tokenRateAudit      *tokenWindowThrottle
-	tokenUnauthLog      *ipWindowThrottle
-	tokenNowFn          func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
-	v1TargetFallbackKey [32]byte         // fallback MAC key only when Vault is nil (tests)
+	tokenTouch           *tokenTouchTracker
+	tokenRate            *tokenRateLimiter
+	tokenRateAudit       *tokenWindowThrottle
+	tokenInactiveAudit   *tokenWindowThrottle
+	tokenUnauthLog       *ipWindowThrottle
+	tokenNowFn           func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
+	afterCreateTokenBody func()           // optional test hook called after decoding POST /api/me/tokens body, before re-checks and DB write
+	v1TargetFallbackKey  [32]byte         // fallback MAC key only when Vault is nil (tests)
 }
 
 type liveSocket struct {
@@ -214,11 +216,12 @@ func New(d Deps) *Server {
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
-		loginExpiryCh:  make(chan struct{}),
-		tokenTouch:     newTokenTouchTracker(),
-		tokenRate:      newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
-		tokenRateAudit: newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
-		tokenUnauthLog: newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
+		loginExpiryCh:      make(chan struct{}),
+		tokenTouch:         newTokenTouchTracker(),
+		tokenRate:          newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
+		tokenRateAudit:     newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
+		tokenInactiveAudit: newTokenWindowThrottle(personalTokenInactiveAuditWindow, personalTokenTableMaxEntries),
+		tokenUnauthLog:     newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
 	}
 	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s
