@@ -758,6 +758,9 @@ export const dashedRule = /^[\s╌┄┈]*[╌┄┈]{8,}[\s╌┄┈]*$/
 // The heads Claude Code puts on its permission prompts (any other line after
 // a rule may be a command's own).
 const promptHead = /^(?:Bash command|Edit file|Create file|Write file|Overwrite file|Read file|Edit notebook|Fetch|Web fetch|Web search|Requesting permission for:?)$/i
+// (A subagent's prompt names it after the head: "Bash command · from the
+// general-purpose agent" in Claude Code 2.1.334.)
+const subagentSuffix = /\s+·\s+from the (.+?) agent$/i
 const agyReqHead = /^Requesting permission for:?$/i
 const agyReasonHead = /^(?:Reason|Safety check|Warning):/i
 const trustWorkspaceHead = /^(?:Accessing workspace:?|Folder access:?)$/i
@@ -802,7 +805,7 @@ function trustPromptBlock(lines: string[], top: number): { head: string; lines: 
   return { head, lines: pathLines, ...(reason ? { reason } : {}) }
 }
 
-export function promptBlock(text: string): { head: string; lines: string[]; reason?: string } | null {
+export function promptBlock(text: string): { head: string; lines: string[]; reason?: string; agent?: string } | null {
   const lines = text.split('\n')
   const { top } = menuAt(lines)
   if (top < 0) return null
@@ -851,6 +854,14 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
       body = body.slice(reqIdx)
     }
   }
+  let agent = ''
+  if (body.length >= 2) {
+    const m = subagentSuffix.exec(body[0].trim())
+    if (m && promptHead.test(body[0].trim().slice(0, m.index))) {
+      agent = m[1]
+      body[0] = body[0].trim().slice(0, m.index)
+    }
+  }
   if (body.length < 2 || !promptHead.test(body[0].trim())) return null
   const firstRule = body.findIndex((l) => dashedRule.test(l))
   let lastRule = -1
@@ -859,7 +870,7 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
   const words = body.filter((l) => l.trim() && !dashedRule.test(l))
   const indent = Math.min(...words.map((l) => /^ */.exec(l)![0].length))
   body = body.map((l) => (dashedRule.test(l) ? l.trim() : l.slice(indent)))
-  return { head: body[0].trim(), lines: body.slice(1), ...(reason ? { reason } : {}) }
+  return { head: body[0].trim(), lines: body.slice(1), ...(reason ? { reason } : {}), ...(agent ? { agent } : {}) }
 }
 
 // What Codex (0.164) asks over the menu at the end of the screen: a command
