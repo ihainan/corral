@@ -4487,6 +4487,58 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 
 /* A shell command run with "!", and what it printed: in the terminal's letters, as a tool's output is */
 .convo-user-text.is-shell { font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); white-space: pre-wrap; overflow-wrap: anywhere; }
+.convo-user.is-shell-card { min-width: min(100%, 280px); max-width: min(88%, 620px); }
+.convo-shell-card {
+  width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+  border: 1px solid var(--term-line); border-radius: var(--r-md, var(--r));
+  background: var(--term-chrome); color: var(--term-fg); text-align: left;
+  overflow: hidden;
+}
+.convo-shell-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 12px 4px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3);
+}
+.convo-shell-card-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
+.convo-shell-card-title svg { flex: none; }
+.convo-shell-card-time { flex: none; font-variant-numeric: tabular-nums; }
+.convo-shell-card-cmd { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 2px 8px 8px 12px; }
+.convo-shell-card-cmd-body {
+  flex: 1; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--term-fg); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.convo-shell-card-prompt { color: var(--term-fg-3); user-select: none; }
+.convo-shell-card-cmd-text { font-family: inherit; font-size: inherit; line-height: inherit; background: none; padding: 0; color: inherit; }
+.convo-shell-card-copy {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--term-fg-3); cursor: pointer;
+}
+.convo-shell-card-copy:hover { background: var(--term-hover); color: var(--term-fg); }
+.convo-shell-card-copy:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
+.convo-shell-card-out { border-top: 1px solid var(--term-line); padding: 8px 8px 8px 12px; min-width: 0; }
+.convo-shell-card-out-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.convo-shell-card-streams { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.convo-shell-card-pre {
+  margin: 0; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--term-fg); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+}
+.convo-shell-card-pre.is-err { color: var(--term-danger-text); }
+.convo-shell-card-err-block { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.convo-shell-card-err-label { font-family: var(--font-ui); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-danger-text); }
+.convo-shell-card-empty { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
+.term-root .convo-shell-card-toggle { display: inline-block; margin-top: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
+@media (hover: hover) {
+  .convo-user.is-shell-card .convo-meta-acts { position: static; margin-right: 0; }
+}
+@media (pointer: coarse) {
+  .convo-shell-card-copy { width: 32px; height: 32px; margin: -4px 0; }
+  .term-root .convo-shell-card-toggle { padding: 8px 0; margin: 0; }
+}
+@media (max-width: 640px) {
+  .convo-user.is-shell-card { width: 100%; min-width: 0; max-width: 100%; }
+}
 .convo-shell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .convo-shell > .convo-pre-wrap { width: 100%; }
 .convo-shell-err { width: 100%; color: var(--term-danger-text); }
