@@ -148,12 +148,16 @@ const appCss = readSrc('../src/styles/app.css')
   )
   assert.equal(
     formatRunningWorkSummary(mixed, 1, 0, tEn),
-    'Waiting on 1 subagent(s) and 2 background command(s)',
+    'Waiting on 1 subagent and 2 background commands',
   )
   // Not waiting, mixed running
   assert.equal(
     formatRunningWorkSummary(mixed, 0, 0, tZh),
     '1 个子智能体、2 条后台命令运行中',
+  )
+  assert.equal(
+    formatRunningWorkSummary(mixed, 0, 0, tEn),
+    '1 subagent, 2 background commands running',
   )
   // Only 1 subagent waiting
   assert.equal(formatRunningWorkSummary([{ kind: 'agent' }], 1, 0, tZh), '在等 1 个子智能体')

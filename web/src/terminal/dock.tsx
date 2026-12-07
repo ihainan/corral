@@ -239,11 +239,13 @@ function DockChanges({ of, sid, pane, start, acts, review }: { of: string; sid: 
     if (c.against !== start.against) c.setAgainst(start.against)
   })
   useEffect(() => void against.set(of, c.against), [of, c.against])
+  const loading = !c.read && !c.error
+  const subText = loading ? t('common.loading') : c.sub ?? (c.root || '')
   return (
     <>
       <div className="convo-tray-bar">
-        <span className="convo-tray-sub" title={c.root}>
-          {c.sub ?? t('common.loading')}
+        <span className="convo-tray-sub" title={c.root || undefined}>
+          {subText}
         </span>
         <button type="button" className="link-btn" onClick={c.reload}>
           {t('preview.reload')}

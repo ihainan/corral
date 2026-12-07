@@ -150,12 +150,16 @@ export function formatRunningWorkSummary(
   let base: string
   if (waiting && waiting > 0) {
     if (cmdCount > 0) {
-      base = tr('convo.bgWaitingWithCmds', { n: waiting, c: cmdCount })
+      const agents = waiting === 1 ? tr('convo.bgSubagentCountOne') : tr('convo.bgSubagentCount', { n: waiting })
+      const cmds = cmdCount === 1 ? tr('convo.bgCmdCountOne') : tr('convo.bgCmdCount', { n: cmdCount })
+      base = tr('convo.bgWaitingWithCmds', { agents, cmds })
     } else {
       base = tr(waiting === 1 ? 'convo.bgWaiting1' : 'convo.bgWaiting', { n: waiting })
     }
   } else if (agentCount > 0 && cmdCount > 0) {
-    base = tr('convo.bgRunningMixed', { a: agentCount, c: cmdCount })
+    const agents = agentCount === 1 ? tr('convo.bgSubagentCountOne') : tr('convo.bgSubagentCount', { n: agentCount })
+    const cmds = cmdCount === 1 ? tr('convo.bgCmdCountOne') : tr('convo.bgCmdCount', { n: cmdCount })
+    base = tr('convo.bgRunningMixed', { agents, cmds })
   } else if (agentCount > 0) {
     base = tr(agentCount === 1 ? 'convo.bgRunningAgents1' : 'convo.bgRunningAgents', { n: agentCount })
   } else if (cmdCount > 0) {

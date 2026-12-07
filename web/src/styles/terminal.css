@@ -2880,6 +2880,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-queue-body { flex: 0 1 auto; min-height: 0; }
 .convo-queue-sum { flex: 1; min-width: 0; }
 .convo-queue-sum-btn {
+  position: relative;
   flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 4px 4px 0; border: 0; border-radius: var(--r-sm); background: none;
   color: inherit; font: inherit; text-align: left; cursor: pointer;
@@ -2889,12 +2890,16 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-queue-sum-btn .convo-queue-sum { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-queue-chev { flex: none; color: var(--term-fg-3); transition: transform 0.15s var(--ease); }
 .convo-queue-chev.is-open { transform: rotate(180deg); }
-@media (pointer: coarse) { .convo-queue-sum-btn { min-height: 44px; } }
-.term-root .convo-queue-now { flex: none; height: 28px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
+.term-root .convo-queue-now { position: relative; flex: none; height: 28px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
 .term-root .convo-queue-now:hover { background: var(--term-hover); }
 @media (pointer: coarse), (any-pointer: coarse) {
-  .convo-queue-sum-btn { min-height: 44px; }
-  .term-root .convo-queue-now { min-height: 44px; height: 44px; }
+  /* Keep compact bar controls visually 28px with 6px breathing room; expand hit targets to 44px via ::after. */
+  .convo-queue { overflow: visible; }
+  .convo-queue-head { min-height: 40px; padding: 6px 12px; }
+  .convo-queue-sum-btn { position: relative; }
+  .convo-queue-sum-btn::after { content: ''; position: absolute; inset: -8px -4px; }
+  .term-root .convo-queue-now { position: relative; height: 28px; }
+  .term-root .convo-queue-now::after { content: ''; position: absolute; inset: -9px -4px; }
 }
 .convo-queue-said { flex: none; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 /* (Three lines at most, cut at a whole line with "…": the padding is outside

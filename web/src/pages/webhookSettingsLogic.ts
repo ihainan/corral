@@ -836,7 +836,7 @@ export function formatPushTestOutcome(
   const chLabel = formatWebhookChannelLabel(firstErr.channel)
   const reason = formatDeliveryReason(firstErr.status, firstErr.reason || '')
   return {
-    text: t('push.testPartial', {
+    text: t(sent.length === 1 ? 'push.testPartialOne' : 'push.testPartial', {
       sent: sent.length,
       failed: failed.length + suppressed.length,
       channel: chLabel,

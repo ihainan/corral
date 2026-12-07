@@ -111,7 +111,7 @@ assert.equal(
 )
 assert.equal(
   askRefusalText(new ApiError(409, 'partial_sent', '', { keys_sent: 1, stage: 'after_key', key_index: 1 })),
-  'reply.partialSent:{"n":1,"stage":"reply.stage.after_key:{\\"n\\":1}"}',
+  'reply.partialSentOne:{"n":1,"stage":"reply.stage.after_key:{\\"n\\":1}"}',
 )
 
 assert.equal(refusalNeedsTerminal('cannot_verify'), true)
@@ -258,7 +258,7 @@ async function runInlineRefusalScenario(errToThrow) {
   assert.equal(alerts.length, 1)
   const textEls = findAll(
     alerts[0],
-    (el) => el.type === 'p' && el.props.children === 'reply.partialSent:{"n":1,"stage":"reply.stage.before_enter"}',
+    (el) => el.type === 'p' && el.props.children === 'reply.partialSentOne:{"n":1,"stage":"reply.stage.before_enter"}',
   )
   assert.equal(textEls.length, 1, 'must display partial_sent message with key count and stage')
   const termBtns = findAll(alerts[0], (el) => el.type === 'button' && el.props.children === 'reply.answerInTerminal')

@@ -1330,7 +1330,7 @@ export function AdminSystemSettingsPage() {
           })}
 
           {hasChanges && (
-            <div className="admin-sys-savebar" role="region" aria-label={t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
+            <div className="admin-sys-savebar" role="region" aria-label={pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
               {dirtyListOpen && pendingSummaries.length > 0 && (
                 <ul id="admin-sys-dirty-list" className="admin-sys-savebar-list">
                   {pendingSummaries.map((chg) => (
@@ -1360,7 +1360,7 @@ export function AdminSystemSettingsPage() {
                   aria-label={t('admin.sysSettings.toggleChangesList')}
                   onClick={() => setDirtyListOpen((v) => !v)}
                 >
-                  <span role="status">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+                  <span role="status">{pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
                   {dirtyListOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronUp size={15} aria-hidden="true" />}
                 </button>
                 <div className="spacer" />
