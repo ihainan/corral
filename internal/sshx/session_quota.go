@@ -296,13 +296,7 @@ func SessionClassInUse(c *ssh.Client, class SessionClass) int {
 	return defaultSessionLedger.classInUse(c, class)
 }
 
-// SetMaxSessionChannels updates MaxSessionChannels safely under the ledger
-// mutex and wakes any waiting callers so an increased cap takes effect immediately.
-func SetMaxSessionChannels(n int) {
-	if n < MinMaxSessionChannels {
-		return
-	}
-	defaultSessionLedger.mu.Lock()
+func setMaxSessionChannelsLocked(n int) int {
 	prev := MaxSessionChannels
 	MaxSessionChannels = n
 	if n > prev {
@@ -313,7 +307,28 @@ func SetMaxSessionChannels(n int) {
 			}
 		}
 	}
+	return prev
+}
+
+// SetMaxSessionChannels updates MaxSessionChannels safely under the ledger
+// mutex and wakes any waiting callers so an increased cap takes effect immediately.
+func SetMaxSessionChannels(n int) {
+	if n < MinMaxSessionChannels {
+		return
+	}
+	defaultSessionLedger.mu.Lock()
+	setMaxSessionChannelsLocked(n)
 	defaultSessionLedger.mu.Unlock()
+}
+
+// SetMaxSessionChannelsForTest updates MaxSessionChannels under the ledger
+// mutex without enforcing MinMaxSessionChannels, returning the previous value.
+// Intended for tests exercising ErrBusy below the minimum valid cap.
+func SetMaxSessionChannelsForTest(n int) int {
+	defaultSessionLedger.mu.Lock()
+	prev := setMaxSessionChannelsLocked(n)
+	defaultSessionLedger.mu.Unlock()
+	return prev
 }
 
 // GetMaxSessionChannels returns the current per-connection SSH session cap.

@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -30,7 +30,7 @@ import { useFlip } from '../flip'
 import { CodeSpanOf, FileLinkOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
-import { ChangesView, type ChangesAgainst } from './changesView'
+import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './changesView'
 import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
@@ -358,6 +358,8 @@ export interface ConvoLineageBar {
   onNewSubagent?: () => void
 }
 
+export const BROADCAST_AGENTS = 'corral:broadcast-agents'
+
 export interface ConvoSplitPane {
   node: ReactNode
   focused: 'primary' | 'secondary'
@@ -431,6 +433,7 @@ export function ConversationView({
   onClearSendError,
   diagHint,
   hostReconnect,
+  review,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -501,6 +504,7 @@ export function ConversationView({
     onRetryNow: () => void | Promise<void>
     onEndSession: () => void | Promise<void>
   } | null
+  review?: ChangesReviewSend
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -2916,6 +2920,7 @@ export function ConversationView({
           base={gitChanges.base}
           start={gitChanges.against}
           acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
+          review={review}
           onClose={() => setGitChanges(null)}
         />
       )}
@@ -3362,6 +3367,7 @@ export function ConversationView({
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
           acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
+          review={review}
           over={viewW < 1180 || viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD}
           expanded={dockBig ? viewW - (sideShown ? sideWidth : 0) : 0}
           canExpand={viewW - (sideShown ? sideWidth : 0) > dockW + 80}
@@ -6437,6 +6443,20 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               </button>
             )}
             {showOrder && <ListOrderMenu disabled={orderDisabled} />}
+            {showNew && Math.max(rows.length, totalCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="icon-btn list-broadcast-btn"
+                aria-label={t('broadcast.entry')}
+                title={t('broadcast.entry')}
+                onClick={() => {
+                  onPicked?.()
+                  window.dispatchEvent(new Event(BROADCAST_AGENTS))
+                }}
+              >
+                <Send size={14} strokeWidth={1.85} aria-hidden="true" />
+              </button>
+            )}
             {showNew && (
               <button
                 type="button"

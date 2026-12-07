@@ -9,15 +9,36 @@
 // the host's cap left out is read alone on asking.
 import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronRight, Eye, FolderOpen, GitCompareArrows, RotateCw } from 'lucide-react'
+import { ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { api, ApiError } from '../api'
-import { t, type I18nKey } from '../i18n'
-import { Dialog, DialogHead, HeadTool } from '../components/ui'
+import { t, type I18nKey, getLang } from '../i18n'
+import { Dialog, DialogHead, HeadTool, useMedia } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import type { ConvoHunk } from './conversation'
-import { Hunks } from './hunks'
+import type { ConversationSendOutcome } from './conversationSend'
+import { Hunks, type HunkLineInfo } from './hunks'
+import { MAX_SEND_TEXT, utf8ByteLength } from './sendText'
+import {
+  collectDiffLines,
+  formatReviewCommentsMessage,
+  reconcileReviewComments,
+  removeReviewComment,
+  REVIEW_COMMENTS_EVENT,
+  reviewCommentScopeKey,
+  reviewCommentSideKey,
+  reviewCommentStore,
+  sortReviewComments,
+  upsertReviewComment,
+  type ReviewComment,
+} from './reviewComments'
 
 export type ChangesAgainst = 'work' | 'base'
+
+export interface ChangesReviewSend {
+  onSend: (text: string) => Promise<ConversationSendOutcome>
+  disabledReason?: string | null
+  sending?: boolean
+}
 
 type ChangedFile = {
   path: string
@@ -179,11 +200,27 @@ export function useChanges(sid: string, pane: string, start: ChangesAgainst) {
   const root = read?.root ?? ''
   const full = (p: string) => root.replace(/\/+$/, '') + '/' + p
   const sub = read?.repo ? [root, t('card.filesN', { n: files.length }) + (read.more ? '+' : '')].join(' · ') : undefined
-  return { against, setAgainst, read, error, reload: () => setAgain((n) => n + 1), folded, setFolded, alone, put, files, foldAtFirst, loadAlone, add, del, root, full, sub }
+  return { sid, pane, against, setAgainst, read, error, reload: () => setAgain((n) => n + 1), folded, setFolded, alone, put, files, foldAtFirst, loadAlone, add, del, root, full, sub }
 }
 export type ChangesState = ReturnType<typeof useChanges>
 
-export function ChangesView({ sid, pane, base, start, acts, onClose }: { sid: string; pane: string; base?: string; start: ChangesAgainst; acts?: ChangesActs; onClose: () => void }) {
+export function ChangesView({
+  sid,
+  pane,
+  base,
+  start,
+  acts,
+  review,
+  onClose,
+}: {
+  sid: string
+  pane: string
+  base?: string
+  start: ChangesAgainst
+  acts?: ChangesActs
+  review?: ChangesReviewSend
+  onClose: () => void
+}) {
   usePrefs() // (its colours follow the theme)
   const c = useChanges(sid, pane, base ? start : 'work')
   return (
@@ -201,132 +238,660 @@ export function ChangesView({ sid, pane, base, start, acts, onClose }: { sid: st
         }
         onClose={onClose}
       />
-      <ChangesBody c={c} base={base} acts={acts} />
+      <ChangesBody c={c} base={base} acts={acts} review={review} />
     </Dialog>
+  )
+}
+
+interface EditingLine {
+  id: string
+  path: string
+  kind: ReviewComment['kind']
+  line: number
+  code: string
+  keepOriginalCode?: boolean
+}
+
+function ReviewCommentEditor({
+  existing,
+  code,
+  draft,
+  onChange,
+  onSave,
+  onCancel,
+  onDelete,
+}: {
+  existing?: ReviewComment
+  code: string
+  draft: string
+  onChange: (v: string) => void
+  onSave: () => void
+  onCancel: () => void
+  onDelete?: () => void
+}) {
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+  }, [])
+  return (
+    <div className="gch-cmt-editor" onClick={(e) => e.stopPropagation()}>
+      {existing?.stale && (
+        <div className="gch-cmt-stale-box">
+          <span className="gch-cmt-stale-tag">{t('gch.review.lineChanged')}</span>
+          <code className="gch-cmt-orig-code">{existing.code}</code>
+        </div>
+      )}
+      {!existing?.stale && code !== undefined && (
+        <div className="gch-cmt-editor-head">
+          <span>{t(existing ? 'gch.review.editTitle' : 'gch.review.addTitle')}</span>
+        </div>
+      )}
+      <textarea
+        ref={inputRef}
+        className="textarea gch-cmt-input"
+        rows={3}
+        value={draft}
+        placeholder={t('gch.review.placeholder')}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            onCancel()
+          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault()
+            e.stopPropagation()
+            if (draft.trim()) onSave()
+          }
+        }}
+      />
+      <div className="gch-cmt-actions">
+        {existing && onDelete && (
+          <button type="button" className="btn btn-ghost gch-cmt-del" onClick={onDelete}>
+            <Trash2 size={14} aria-hidden="true" />
+            <span>{t('common.delete')}</span>
+          </button>
+        )}
+        <div className="gch-cmt-actions-end">
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
+            {t('common.cancel')}
+          </button>
+          <button type="button" className="btn btn-primary" disabled={!draft.trim()} onClick={onSave}>
+            {t('common.save')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ReviewCommentCard({
+  comment,
+  showLocation,
+  onEdit,
+  onDelete,
+}: {
+  comment: ReviewComment
+  showLocation?: boolean
+  onEdit: () => void
+  onDelete: () => void
+}) {
+  const loc =
+    comment.kind === 'del'
+      ? `${comment.path}:${comment.line} (${t('gch.review.removedLine')})`
+      : `${comment.path}:${comment.line}`
+  return (
+    <div className={'gch-cmt-card' + (comment.stale ? ' is-stale' : '')} onClick={(e) => e.stopPropagation()}>
+      {(showLocation || comment.stale) && (
+        <div className="gch-cmt-card-head">
+          {showLocation && <span className="gch-cmt-loc">{loc}</span>}
+          {comment.stale && <span className="gch-cmt-stale-tag">{t('gch.review.lineChanged')}</span>}
+        </div>
+      )}
+      {(comment.stale || showLocation) && <code className="gch-cmt-orig-code">{'> ' + comment.code}</code>}
+      <p className="gch-cmt-text">{comment.text}</p>
+      <div className="gch-cmt-card-acts">
+        <button type="button" className="link-btn gch-cmt-act" onClick={onEdit}>
+          <Pencil size={13} aria-hidden="true" />
+          <span>{t('common.edit')}</span>
+        </button>
+        <button type="button" className="link-btn gch-cmt-act is-danger" onClick={onDelete}>
+          <Trash2 size={13} aria-hidden="true" />
+          <span>{t('common.delete')}</span>
+        </button>
+      </div>
+    </div>
   )
 }
 
 // The view's body: its two readings to choose from, the files, their diffs,
 // the untracked. (className: where it is — the dock's tab has its own.)
-export function ChangesBody({ c, base, acts, className = '' }: { c: ChangesState; base?: string; acts?: ChangesActs; className?: string }) {
-  const { against, setAgainst, read, error, folded, alone, put, files, foldAtFirst, loadAlone, add, del, full } = c
+export function ChangesBody({
+  c,
+  base,
+  acts,
+  review,
+  className = '',
+}: {
+  c: ChangesState
+  base?: string
+  acts?: ChangesActs
+  review?: ChangesReviewSend
+  className?: string
+}) {
+  const { sid, pane, against, setAgainst, read, error, folded, alone, put, files, foldAtFirst, loadAlone, add, del, full } = c
   const setFolded = c.setFolded
   const shownBase = base ?? read?.base // (the dock's: known from the card's git, or from a reading against it)
-  return (
-      <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (className ? ' ' + className : '')}>
-        <div className="gch-bar">
-          {shownBase ? (
-            <div className="gch-tabs" role="tablist" aria-label={t('gch.title')}>
-              {(['work', 'base'] as const).map((a) => (
-                <button key={a} type="button" role="tab" className="gch-tab" aria-selected={against === a} onClick={() => setAgainst(a)}>
-                  {a === 'work' ? t('gch.work') : t('card.vsBase', { base: shownBase })}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <span className="gch-what">{t('gch.work')}</span>
-          )}
-          {read?.repo && files.length > 0 && <Counts add={add} del={del} />}
-        </div>
-        <p className="gch-hint">{t(against === 'work' ? 'gch.workHint' : 'card.vsBaseHint')}</p>
-        {error ? (
-          <div className="gch-note" role="alert">
-            <p>{error}</p>
-            <button type="button" className="btn" onClick={c.reload}>{t('common.retry')}</button>
+  // Phone & tablet (< 1024px or coarse pointer) tap a row to reveal the Comment button rather than relying on hover.
+  const compactTouch = useMedia('(pointer: coarse), (max-width: 1023px)')
+
+  const scope = useMemo(() => ({ sid, pane, against }), [sid, pane, against])
+  const scopeKey = reviewCommentScopeKey(scope)
+  const [comments, setComments] = useState<ReviewComment[]>(() => reviewCommentStore.load(scope))
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null)
+  const [editing, setEditing] = useState<EditingLine | null>(null)
+  const [draftText, setDraftText] = useState('')
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewText, setPreviewText] = useState('')
+  const [previewError, setPreviewError] = useState('')
+  const [sendingReview, setSendingReview] = useState(false)
+
+  // Reload persisted comments when session, pane, or work/base scope changes.
+  useEffect(() => {
+    setComments(reviewCommentStore.load(scope))
+    setSelectedLineId(null)
+    setEditing(null)
+    setDraftText('')
+    setPreviewOpen(false)
+    setPreviewError('')
+  }, [scope])
+
+  // Stay synchronized across Dialog and Dock views showing the same scope.
+  useEffect(() => {
+    const onSync = (e: Event) => {
+      const detail = (e as CustomEvent<{ key?: string }>).detail
+      if (!detail?.key || detail.key === scopeKey) {
+        setComments(reviewCommentStore.load(scope))
+      }
+    }
+    window.addEventListener(REVIEW_COMMENTS_EVENT, onSync)
+    return () => window.removeEventListener(REVIEW_COMMENTS_EVENT, onSync)
+  }, [scope, scopeKey])
+
+  // Reconcile comments against refreshed diffs: keep comments intact and mark changed lines stale.
+  useEffect(() => {
+    if (!read?.repo) return
+    setComments((prev) => {
+      if (!prev.length) return prev
+      const next = reconcileReviewComments(prev, files, { more: read.more })
+      if (next !== prev) reviewCommentStore.save(scope, next)
+      return next
+    })
+  }, [read, files, scope])
+
+  const commentsById = useMemo(() => {
+    const m = new Map<string, ReviewComment>()
+    for (const item of comments) m.set(item.id, item)
+    return m
+  }, [comments])
+
+  const commentsByFile = useMemo(() => {
+    const m = new Map<string, ReviewComment[]>()
+    for (const item of comments) {
+      const list = m.get(item.path) ?? []
+      list.push(item)
+      m.set(item.path, list)
+    }
+    return m
+  }, [comments])
+
+  const filePathSet = useMemo(() => new Set(files.map((f) => f.path)), [files])
+  const orphanFileComments = useMemo(
+    () => (read?.repo ? sortReviewComments(comments.filter((item) => !filePathSet.has(item.path))) : []),
+    [read?.repo, comments, filePathSet],
+  )
+  const staleCount = useMemo(() => comments.filter((item) => item.stale).length, [comments])
+
+  const persist = (next: ReviewComment[]) => {
+    setComments(next)
+    reviewCommentStore.save(scope, next)
+  }
+
+  const openEditor = (target: EditingLine, existing?: ReviewComment) => {
+    setSelectedLineId(null)
+    setEditing(target)
+    setDraftText(existing?.text ?? '')
+  }
+
+  const saveEditor = () => {
+    if (!editing) return
+    const next = upsertReviewComment(comments, {
+      path: editing.path,
+      kind: editing.kind,
+      line: editing.line,
+      code: editing.code,
+      text: draftText,
+      keepOriginalCode: editing.keepOriginalCode,
+    })
+    persist(next)
+    setEditing(null)
+    setDraftText('')
+  }
+
+  const deleteComment = (id: string) => {
+    persist(removeReviewComment(comments, id))
+    if (editing?.id === id) {
+      setEditing(null)
+      setDraftText('')
+    }
+    if (selectedLineId === id) setSelectedLineId(null)
+  }
+
+  const openPreview = () => {
+    const formatted = formatReviewCommentsMessage(
+      comments,
+      files.map((f) => f.path),
+    )
+    setPreviewText(formatted)
+    setPreviewError('')
+    setPreviewOpen(true)
+  }
+
+  const previewBytes = useMemo(() => utf8ByteLength(previewText), [previewText])
+  const previewTooLong = previewBytes > MAX_SEND_TEXT
+
+  const confirmSendReview = async () => {
+    if (!review || sendingReview || !previewText.trim() || previewTooLong) return
+    setSendingReview(true)
+    setPreviewError('')
+    try {
+      const outcome = await review.onSend(previewText)
+      if (outcome.ok) {
+        reviewCommentStore.clear(scope)
+        setComments([])
+        setSelectedLineId(null)
+        setEditing(null)
+        setDraftText('')
+        setPreviewOpen(false)
+      } else {
+        setPreviewError(outcome.error)
+      }
+    } catch {
+      setPreviewError(t('gch.review.sendFailed'))
+    } finally {
+      setSendingReview(false)
+    }
+  }
+
+  const renderLineExtra = (info: HunkLineInfo, comment?: ReviewComment) => {
+    const isEditing = editing?.id === info.id
+    const isSelected = compactTouch && selectedLineId === info.id && !isEditing
+    if (!isEditing && !isSelected && !comment) return null
+    return (
+      <div className="gch-cmt-slot">
+        {isSelected && (
+          <div className="gch-cmt-tapbar" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="btn gch-cmt-tapbtn"
+              onClick={() => openEditor({ ...info, keepOriginalCode: !!comment?.stale }, comment)}
+            >
+              <MessageSquarePlus size={14} aria-hidden="true" />
+              <span>{t(comment ? 'gch.review.editComment' : 'gch.review.comment')}</span>
+            </button>
+            <button type="button" className="btn btn-ghost gch-cmt-tapcancel" onClick={() => setSelectedLineId(null)}>
+              {t('common.cancel')}
+            </button>
           </div>
-        ) : !read ? (
-          <p className="gch-note">{t('common.loading')}</p>
-        ) : !read.repo ? (
-          <p className="gch-note">{reasonText(read.reason ?? '', base)}</p>
+        )}
+        {isEditing ? (
+          <ReviewCommentEditor
+            existing={comment}
+            code={info.code}
+            draft={draftText}
+            onChange={setDraftText}
+            onSave={saveEditor}
+            onCancel={() => {
+              setEditing(null)
+              setDraftText('')
+            }}
+            onDelete={comment ? () => deleteComment(comment.id) : undefined}
+          />
+        ) : comment ? (
+          <ReviewCommentCard
+            comment={comment}
+            onEdit={() => openEditor({ ...info, keepOriginalCode: !!comment.stale }, comment)}
+            onDelete={() => deleteComment(comment.id)}
+          />
+        ) : null}
+      </div>
+    )
+  }
+
+  return (
+    <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (className ? ' ' + className : '')}>
+      <div className="gch-bar">
+        {shownBase ? (
+          <div className="gch-tabs" role="tablist" aria-label={t('gch.title')}>
+            {(['work', 'base'] as const).map((a) => (
+              <button key={a} type="button" role="tab" className="gch-tab" aria-selected={against === a} onClick={() => setAgainst(a)}>
+                {a === 'work' ? t('gch.work') : t('card.vsBase', { base: shownBase })}
+              </button>
+            ))}
+          </div>
         ) : (
-          <>
-            {files.length === 0 && !read.untracked?.length && read.untracked_more && <p className="gch-note">{t('gch.untrackedUnread')}</p>}
-            {files.length === 0 && !read.untracked?.length && !read.untracked_more && <p className="gch-note">{against === 'work' ? t('gch.none') : t('gch.noneBase', { base: read.base ?? base ?? '' })}</p>}
-            {files.map((f) => {
-              const st = alone.get(f.path)
-              const open = !(folded.get(f.path) ?? foldAtFirst.get(f.path))
-              const n = lineCount(f)
-              const slash = f.path.lastIndexOf('/')
-              const stKey = ('gch.st.' + (STATUS.has(f.status) ? f.status : 'M')) as I18nKey
-              return (
-                <section key={f.path} className="gch-file" data-status={f.status}>
-                  <div className="gch-file-head">
-                    <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
-                      <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
-                      <span className={'gch-st is-' + f.status} title={t(stKey)}>{STATUS.has(f.status) ? f.status : 'M'}</span>
-                      <span className="gch-path">
-                        {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
-                        <span className="gch-name">{f.path.slice(slash + 1)}</span>
-                        {f.from && <span className="gch-from">{t('gch.renamed', { from: f.from })}</span>}
+          <span className="gch-what">{t('gch.work')}</span>
+        )}
+        {read?.repo && files.length > 0 && <Counts add={add} del={del} />}
+      </div>
+      {comments.length > 0 && (
+        <div className="gch-review-bar" role="region" aria-label={t('gch.review.send')}>
+          <div className="gch-review-meta">
+            <MessageSquare size={15} aria-hidden="true" />
+            <span className="gch-review-count">{t('gch.review.pendingCount', { n: comments.length })}</span>
+            {staleCount > 0 && <span className="gch-cmt-stale-tag">{t('gch.review.staleCount', { n: staleCount })}</span>}
+          </div>
+          {review && (
+            <button
+              type="button"
+              className="btn btn-primary gch-review-send-btn"
+              disabled={sendingReview || !!review.sending}
+              onClick={openPreview}
+            >
+              <Send size={14} aria-hidden="true" />
+              <span>{t('gch.review.send')}</span>
+            </button>
+          )}
+        </div>
+      )}
+      <p className="gch-hint">
+        {t(against === 'work' ? 'gch.workHint' : 'card.vsBaseHint')}
+        {read?.repo && files.length > 0 && (getLang() === 'en' ? ' ' : '') + t(compactTouch ? 'gch.review.hintTouch' : 'gch.review.hintDesktop')}
+      </p>
+      {error ? (
+        <div className="gch-note" role="alert">
+          <p>{error}</p>
+          <button type="button" className="btn" onClick={c.reload}>{t('common.retry')}</button>
+        </div>
+      ) : !read ? (
+        <p className="gch-note">{t('common.loading')}</p>
+      ) : !read.repo ? (
+        <p className="gch-note">{reasonText(read.reason ?? '', base)}</p>
+      ) : (
+        <>
+          {files.length === 0 && !read.untracked?.length && read.untracked_more && <p className="gch-note">{t('gch.untrackedUnread')}</p>}
+          {files.length === 0 && !read.untracked?.length && !read.untracked_more && <p className="gch-note">{against === 'work' ? t('gch.none') : t('gch.noneBase', { base: read.base ?? base ?? '' })}</p>}
+          {files.map((f) => {
+            const st = alone.get(f.path)
+            const open = !(folded.get(f.path) ?? foldAtFirst.get(f.path))
+            const n = lineCount(f)
+            const slash = f.path.lastIndexOf('/')
+            const stKey = ('gch.st.' + (STATUS.has(f.status) ? f.status : 'M')) as I18nKey
+            const fileComments = commentsByFile.get(f.path) ?? []
+            const renderedKeys = open && !f.binary && f.hunks?.length ? collectDiffLines(f.hunks).lines : null
+            const detachedInFile =
+              open && !f.binary && renderedKeys
+                ? sortReviewComments(
+                    fileComments.filter((item) => !renderedKeys.has(reviewCommentSideKey(item.kind, item.line))),
+                  )
+                : []
+            return (
+              <section key={f.path} className="gch-file" data-status={f.status}>
+                <div className="gch-file-head">
+                  <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
+                    <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
+                    <span className={'gch-st is-' + f.status} title={t(stKey)}>{STATUS.has(f.status) ? f.status : 'M'}</span>
+                    <span className="gch-path">
+                      {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
+                      <span className="gch-name">{f.path.slice(slash + 1)}</span>
+                      {f.from && <span className="gch-from">{t('gch.renamed', { from: f.from })}</span>}
+                    </span>
+                    {fileComments.length > 0 && (
+                      <span className="gch-file-cmts" title={t('gch.review.fileCount', { n: fileComments.length })}>
+                        <MessageSquare size={12} aria-hidden="true" />
+                        <span>{fileComments.length}</span>
                       </span>
-                      {f.binary ? <span className="gch-bin">{t('gch.binaryTag')}</span> : <Counts add={f.add} del={f.del} />}
-                    </button>
-                    {acts?.view && f.status !== 'D' && (
-                      <button type="button" className="icon-btn gch-file-tool" onClick={() => acts.view!(full(f.path))} aria-label={t('gch.open')} title={t('gch.open')}>
-                        <Eye size={16} />
-                      </button>
                     )}
-                  </div>
-                  {open &&
-                    (f.binary ? (
-                      <p className="gch-file-note">{t('gch.binary')}</p>
-                    ) : (
-                      <>
-                        {!!f.hunks?.length && <Hunks hunks={f.hunks} className="is-whole" />}
-                        {/* (Left out, or cut with others — lines of it or none, a change of type's second
-                            half, say: said so whatever was read, and read alone on asking; asked again
-                            after a failure — review, 11-15. Read alone and still cut: said, no more to ask.) */}
-                        {f.omitted || f.cut ? (
-                          <div className="gch-file-note">
-                            <span>{typeof st === 'string' && st !== 'loading' ? st : t(f.omitted ? 'gch.omitted' : 'gch.cut')}</span>
-                            {typeof st !== 'object' && (
-                              <button type="button" className="btn" disabled={st === 'loading'} onClick={() => loadAlone(f)}>
-                                {st === 'loading' ? t('common.loading') : t(st ? 'common.retry' : 'gch.load')}
-                              </button>
-                            )}
-                          </div>
-                        ) : (
-                          !f.hunks?.length && <p className="gch-file-note">{t(f.from ? 'gch.movedOnly' : 'gch.noLines')}</p>
-                        )}
-                      </>
-                    ))}
-                  {!open && n > 0 && (
-                    <button type="button" className="gch-file-note gch-unfold" onClick={() => put(setFolded, f.path, false)}>
-                      {t('gch.folded', { n })}
+                    {f.binary ? <span className="gch-bin">{t('gch.binaryTag')}</span> : <Counts add={f.add} del={f.del} />}
+                  </button>
+                  {acts?.view && f.status !== 'D' && (
+                    <button type="button" className="icon-btn gch-file-tool" onClick={() => acts.view!(full(f.path))} aria-label={t('gch.open')} title={t('gch.open')}>
+                      <Eye size={16} />
                     </button>
                   )}
-                </section>
-              )
-            })}
-            {read.more && <p className="gch-note">{t('gch.more')}</p>}
-            {(!!read.untracked?.length || (read.untracked_more && files.length > 0)) && (
-              <section className="gch-untracked">
-                <h3 className="gch-head">{t('gch.untracked', { n: (read.untracked?.length ?? 0) + (read.untracked_more ? '+' : '') })}</h3>
-                <p className="gch-hint">{t('gch.untrackedHint')}</p>
-                <ul>
-                  {(read.untracked ?? []).map((p) => {
-                    const dir = p.endsWith('/')
-                    const go = dir ? acts?.open && (() => acts.open!(full(p).replace(/\/+$/, ''))) : acts?.view && (() => acts.view!(full(p)))
-                    return (
-                      <li key={p}>
-                        {go ? (
-                          <button type="button" className="gch-ut" onClick={go} title={full(p)}>
-                            {dir ? <FolderOpen size={14} /> : <Eye size={14} />} <span className="gch-path">{p}</span>
-                          </button>
-                        ) : (
-                          <span className="gch-ut">
-                            <span className="gch-path">{p}</span>
-                          </span>
-                        )}
-                      </li>
-                    )
-                  })}
-                </ul>
-                {read.untracked_more && <p className="gch-hint">{t('gch.untrackedMore')}</p>}
+                </div>
+                {open &&
+                  (f.binary ? (
+                    <p className="gch-file-note">{t('gch.binary')}</p>
+                  ) : (
+                    <>
+                      {!!f.hunks?.length && (
+                        <Hunks
+                          hunks={f.hunks}
+                          className="is-whole"
+                          review={{
+                            path: f.path,
+                            compactTouch,
+                            commentsById,
+                            selectedLineId,
+                            editingLineId: editing?.id ?? null,
+                            onSelectLine: (info) =>
+                              setSelectedLineId((cur) => (cur === info.id ? null : info.id)),
+                            onOpenEditor: (info) => {
+                              const existing = commentsById.get(info.id)
+                              openEditor({ ...info, keepOriginalCode: !!existing?.stale }, existing)
+                            },
+                            renderLineExtra,
+                          }}
+                        />
+                      )}
+                      {detachedInFile.length > 0 && (
+                        <div className="gch-orphans-in-file">
+                          {detachedInFile.map((item) =>
+                            editing?.id === item.id ? (
+                              <div key={item.id} className="gch-cmt-slot">
+                                <ReviewCommentEditor
+                                  existing={item}
+                                  code={item.code}
+                                  draft={draftText}
+                                  onChange={setDraftText}
+                                  onSave={saveEditor}
+                                  onCancel={() => {
+                                    setEditing(null)
+                                    setDraftText('')
+                                  }}
+                                  onDelete={() => deleteComment(item.id)}
+                                />
+                              </div>
+                            ) : (
+                              <div key={item.id} className="gch-cmt-slot">
+                                <ReviewCommentCard
+                                  comment={item}
+                                  showLocation
+                                  onEdit={() =>
+                                    openEditor(
+                                      {
+                                        id: item.id,
+                                        path: item.path,
+                                        kind: item.kind,
+                                        line: item.line,
+                                        code: item.code,
+                                        keepOriginalCode: true,
+                                      },
+                                      item,
+                                    )
+                                  }
+                                  onDelete={() => deleteComment(item.id)}
+                                />
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      )}
+                      {/* (Left out, or cut with others — lines of it or none, a change of type's second
+                          half, say: said so whatever was read, and read alone on asking; asked again
+                          after a failure — review, 11-15. Read alone and still cut: said, no more to ask.) */}
+                      {f.omitted || f.cut ? (
+                        <div className="gch-file-note">
+                          <span>{typeof st === 'string' && st !== 'loading' ? st : t(f.omitted ? 'gch.omitted' : 'gch.cut')}</span>
+                          {typeof st !== 'object' && (
+                            <button type="button" className="btn" disabled={st === 'loading'} onClick={() => loadAlone(f)}>
+                              {st === 'loading' ? t('common.loading') : t(st ? 'common.retry' : 'gch.load')}
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        !f.hunks?.length && <p className="gch-file-note">{t(f.from ? 'gch.movedOnly' : 'gch.noLines')}</p>
+                      )}
+                    </>
+                  ))}
+                {!open && n > 0 && (
+                  <button type="button" className="gch-file-note gch-unfold" onClick={() => put(setFolded, f.path, false)}>
+                    {t('gch.folded', { n })}
+                  </button>
+                )}
               </section>
+            )
+          })}
+          {orphanFileComments.length > 0 && (
+            <section className="gch-orphans">
+              <h3 className="gch-head">{t('gch.review.orphanedTitle', { n: orphanFileComments.length })}</h3>
+              <p className="gch-hint">{t('gch.review.orphanedHint')}</p>
+              <div className="gch-orphans-list">
+                {orphanFileComments.map((item) =>
+                  editing?.id === item.id ? (
+                    <div key={item.id} className="gch-cmt-slot">
+                      <ReviewCommentEditor
+                        existing={item}
+                        code={item.code}
+                        draft={draftText}
+                        onChange={setDraftText}
+                        onSave={saveEditor}
+                        onCancel={() => {
+                          setEditing(null)
+                          setDraftText('')
+                        }}
+                        onDelete={() => deleteComment(item.id)}
+                      />
+                    </div>
+                  ) : (
+                    <div key={item.id} className="gch-cmt-slot">
+                      <ReviewCommentCard
+                        comment={item}
+                        showLocation
+                        onEdit={() =>
+                          openEditor(
+                            {
+                              id: item.id,
+                              path: item.path,
+                              kind: item.kind,
+                              line: item.line,
+                              code: item.code,
+                              keepOriginalCode: true,
+                            },
+                            item,
+                          )
+                        }
+                        onDelete={() => deleteComment(item.id)}
+                      />
+                    </div>
+                  ),
+                )}
+              </div>
+            </section>
+          )}
+          {read.more && <p className="gch-note">{t('gch.more')}</p>}
+          {(!!read.untracked?.length || (read.untracked_more && files.length > 0)) && (
+            <section className="gch-untracked">
+              <h3 className="gch-head">{t('gch.untracked', { n: (read.untracked?.length ?? 0) + (read.untracked_more ? '+' : '') })}</h3>
+              <p className="gch-hint">{t('gch.untrackedHint')}</p>
+              <ul>
+                {(read.untracked ?? []).map((p) => {
+                  const dir = p.endsWith('/')
+                  const go = dir ? acts?.open && (() => acts.open!(full(p).replace(/\/+$/, ''))) : acts?.view && (() => acts.view!(full(p)))
+                  return (
+                    <li key={p}>
+                      {go ? (
+                        <button type="button" className="gch-ut" onClick={go} title={full(p)}>
+                          {dir ? <FolderOpen size={14} /> : <Eye size={14} />} <span className="gch-path">{p}</span>
+                        </button>
+                      ) : (
+                        <span className="gch-ut">
+                          <span className="gch-path">{p}</span>
+                        </span>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+              {read.untracked_more && <p className="gch-hint">{t('gch.untrackedMore')}</p>}
+            </section>
+          )}
+        </>
+      )}
+      {previewOpen && (
+        <Dialog
+          title={t('gch.review.previewTitle')}
+          onClose={() => {
+            if (!sendingReview) setPreviewOpen(false)
+          }}
+          guard={sendingReview}
+          busy={sendingReview}
+          wide
+          hideTitle
+          className="dlg gch-review-dialog"
+        >
+          <DialogHead
+            icon={<Send size={18} />}
+            title={t('gch.review.previewTitle')}
+            sub={t('gch.review.previewSub', { n: comments.length })}
+            onClose={() => {
+              if (!sendingReview) setPreviewOpen(false)
+            }}
+          />
+          <div className="dlg-body gch-review-body">
+            {review?.disabledReason && (
+              <p className="gch-review-err" role="alert">
+                {review.disabledReason}
+              </p>
             )}
-          </>
-        )}
-      </div>
+            {previewError && (
+              <p className="gch-review-err" role="alert">
+                {previewError}
+              </p>
+            )}
+            {previewTooLong && (
+              <p className="gch-review-err" role="alert">
+                {t('convo.err.textTooLong')}
+              </p>
+            )}
+            <textarea
+              className="textarea gch-review-preview"
+              rows={12}
+              value={previewText}
+              disabled={sendingReview}
+              aria-label={t('gch.review.previewTitle')}
+              onChange={(e) => setPreviewText(e.target.value)}
+            />
+          </div>
+          <div className="dlg-foot">
+            <button type="button" className="btn btn-ghost" disabled={sendingReview} onClick={() => setPreviewOpen(false)}>
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={sendingReview || !!review?.sending || !!review?.disabledReason || !previewText.trim() || previewTooLong}
+              onClick={() => void confirmSendReview()}
+            >
+              {sendingReview ? t('gch.review.sending') : t('gch.review.confirmSend')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </div>
   )
 }

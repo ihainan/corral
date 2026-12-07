@@ -50,16 +50,28 @@ func TestCorraldReview_SharedConnSSHRetentionAndIdentityVerification(t *testing.
 	// Item #2: Create Alice's host, open+CLOSE her terminal so no terminal SSH
 	// session exists, then install corrald. AcquireSSH must dial a fresh SSH conn
 	// and transfer ownership to sharedConn so corrald stays connected!
+	aliceUID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+	bobUID := int64(bob.do("GET", "/api/me", nil).json()["id"].(float64))
+	waitNoTerms := func(uid int64, who string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(h.terms.List(uid)) > 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s terminal session to close", who)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
 	aliceHost, aliceSess := createAndPinHost(t, alice, srvA, "boxA-alice")
 	mustStatus(t, alice.do("DELETE", "/api/sessions/"+aliceSess, nil), http.StatusOK, "close alice terminal")
-	time.Sleep(100 * time.Millisecond)
+	waitNoTerms(aliceUID, "alice")
 
 	startCorraldInstall(t, alice, aliceHost)
 	stA := waitCorraldState(t, alice, aliceHost, "running")
 	if stA["state"] != "running" {
 		t.Fatalf("expected running, got %v", stA)
 	}
-	aliceUID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
 	cl, ok := h.srv.CorraldClient(aliceUID, aliceHost, "locate")
 	if !ok || cl == nil {
 		t.Fatal("Item #2 regression: corrald client closed immediately after install without open terminal")
@@ -70,11 +82,14 @@ func TestCorraldReview_SharedConnSSHRetentionAndIdentityVerification(t *testing.
 		t.Fatalf("Item #2 regression: Health() on freshly-installed corrald failed: %v", err)
 	}
 
-	// Item #1: Bob shares srvA with Alice. Then Bob edits his host to point at srvB
-	// (a different machine with a different host key) while recovery runs.
+	// Item #1: Bob shares srvA with Alice. Wait for async OnHostConnected peer
+	// adoption to complete before closing Bob's terminal so DELETE does not tear
+	// down Bob's SSH connection mid-verification; then close his terminal so
+	// recovery after ForceDropConn must dial a fresh SSH connection.
 	bobHost, bobSess := createAndPinHost(t, bob, srvA, "boxA-bob")
-	mustStatus(t, bob.do("DELETE", "/api/sessions/"+bobSess, nil), http.StatusOK, "close bob terminal")
 	waitCorraldState(t, bob, bobHost, "running")
+	mustStatus(t, bob.do("DELETE", "/api/sessions/"+bobSess, nil), http.StatusOK, "close bob terminal")
+	waitNoTerms(bobUID, "bob")
 
 	// Also install corrald on srvB independently so srvB has its own daemon.
 	adminBHost, _ := createAndPinHost(t, admin, srvB, "boxB-admin")
@@ -85,7 +100,6 @@ func TestCorraldReview_SharedConnSSHRetentionAndIdentityVerification(t *testing.
 	// Repoint Bob's host record directly in store (simulating edit + re-pinning srvB's key
 	// while sharedConn still holds Bob's ref) and break Alice's host credential so recovery
 	// only succeeds if it wrongly accepts Bob's new host key!
-	bobUID := int64(bob.do("GET", "/api/me", nil).json()["id"].(float64))
 	hkA, _ := h.store.HostKey(context.Background(), aliceUID, aliceHost)
 	hkB, _ := h.store.HostKey(context.Background(), int64(admin.do("GET", "/api/me", nil).json()["id"].(float64)), adminBHost)
 

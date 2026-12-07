@@ -730,9 +730,11 @@ func TestPermissionRegistryRaceDecideVsTimeoutAndCloseMatchesHookOutput(t *testi
 		}
 
 		// Race Decide against timeout (even iters) or Close (odd iters).
+		closeDone := make(chan struct{})
 		if iter%2 == 1 {
-			go reg.Close()
+			go func() { reg.Close(); close(closeDone) }()
 		} else {
+			close(closeDone)
 			time.Sleep(time.Duration(iter%5) * time.Millisecond)
 		}
 		decRes, rpcErr := reg.Decide(proto.PermissionDecideParams{
@@ -741,6 +743,10 @@ func TestPermissionRegistryRaceDecideVsTimeoutAndCloseMatchesHookOutput(t *testi
 		})
 		hookRes := <-regDone
 		cancel()
+		// Close hands the hook its result under the lock and emits the
+		// resolved event after unlocking, so the event is certain only once
+		// Close has returned (as it is for Decide and the timeout).
+		<-closeDone
 
 		evMu.Lock()
 		evCount := len(resolved)

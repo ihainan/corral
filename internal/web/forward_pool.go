@@ -572,29 +572,33 @@ func (s *Server) revokeForwardGrants(id string, keepUser int64) {
 }
 
 // Close stops background work and closes the forwarding connections. Call it
-// once the HTTP server has stopped taking requests.
+// once the HTTP server has stopped taking requests. Concurrent callers block
+// until the single shutdown pass completes.
 func (s *Server) Close() {
-	s.closed.Store(true)
-	s.stopReconnects()
-	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
-	s.WaitReconnects(wctx)
-	wcancel()
-	if s.events != nil {
-		s.events.Close()
-	}
-	if s.corrald != nil {
-		s.corrald.Close()
-	}
-	if s.perfDaily != nil {
-		s.perfDaily.Close()
-	}
-	if s.diskUsage != nil {
-		s.diskUsage.Close()
-	}
-	s.stopRecordings()
-	s.files.shutdown()
-	s.code.shutdown()
-	s.herdrInstall.shutdown()
-	s.fwd.shutdown()
-	s.picks.shutdown()
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.stopReconnects()
+		wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		s.WaitReconnects(wctx)
+		wcancel()
+		s.tmuxWatch.shutdown()
+		if s.events != nil {
+			s.events.Close()
+		}
+		if s.corrald != nil {
+			s.corrald.Close()
+		}
+		if s.perfDaily != nil {
+			s.perfDaily.Close()
+		}
+		if s.diskUsage != nil {
+			s.diskUsage.Close()
+		}
+		s.stopRecordings()
+		s.files.shutdown()
+		s.code.shutdown()
+		s.herdrInstall.shutdown()
+		s.fwd.shutdown()
+		s.picks.shutdown()
+	})
 }

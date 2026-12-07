@@ -24,6 +24,9 @@ func defaultPathOptions() PathOptions {
 		opts.MachineID = mid
 		opts.MachineIDSource = MachineIDSourceOverride
 	}
+	if tb := os.Getenv("CORRALD_TEST_TMP_BASE"); tb != "" {
+		opts.TmpBase = tb
+	}
 	return opts
 }
 

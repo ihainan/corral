@@ -10,6 +10,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -674,9 +675,10 @@ type devinQuotaFlight struct {
 // singleflight deduplication across passive (convo/herdr), Subscriptions-view
 // background, and manual Devin local cache reads.
 type devinQuotaTracker struct {
-	mu     sync.Mutex
-	last   map[string]time.Time
-	flight map[string]*devinQuotaFlight
+	mu      sync.Mutex
+	last    map[string]time.Time
+	flight  map[string]*devinQuotaFlight
+	doneGen atomic.Uint64
 }
 
 func (d *devinQuotaTracker) lastRun(key string) time.Time {
@@ -730,6 +732,7 @@ func (d *devinQuotaTracker) startLocked(key string, now time.Time, fetch func(co
 		cancel()
 		d.mu.Lock()
 		fl.q, fl.accKey, fl.err = q, accKey, err
+		d.doneGen.Add(1)
 		delete(d.flight, key)
 		close(fl.done)
 		d.mu.Unlock()
@@ -796,8 +799,9 @@ type openCodeRefreshFlight struct {
 // openCodeRefreshTracker singleflights OpenCode quota refreshes per
 // (owner, host) across manual Refresh clicks and Subscriptions page views.
 type openCodeRefreshTracker struct {
-	mu     sync.Mutex
-	flight map[string]*openCodeRefreshFlight
+	mu      sync.Mutex
+	flight  map[string]*openCodeRefreshFlight
+	doneGen atomic.Uint64
 }
 
 func (o *openCodeRefreshTracker) inFlightAccount(hostKey string) (string, bool) {
@@ -809,41 +813,50 @@ func (o *openCodeRefreshTracker) inFlightAccount(hostKey string) (string, bool) 
 	return "", false
 }
 
-func (o *openCodeRefreshTracker) joinFlight(hostKey, accountKey string) *openCodeRefreshFlight {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if fl, ok := o.flight[hostKey]; ok && fl.expectedKey == accountKey {
-		return fl
-	}
-	return nil
-}
-
-func (o *openCodeRefreshTracker) startOrJoin(
+// claimAndStart atomically checks for an existing flight, runs claim to acquire
+// SQLite cooldowns, and registers a new flight under o.mu so no concurrent
+// reader (such as GET /api/subscriptions) can observe a claimed cooldown before
+// the flight is visible. When joinAny is true, any active flight on hostKey is
+// returned without running claim; when joinAny is false, only a flight for
+// expectedKey short-circuits claim.
+func (o *openCodeRefreshTracker) claimAndStart(
 	hostKey, expectedKey string,
+	joinAny bool,
+	claim func() (bool, error),
 	run func(context.Context) (string, error),
-) (*openCodeRefreshFlight, bool) {
+) (fl *openCodeRefreshFlight, started bool, err error) {
 	o.mu.Lock()
-	if fl, ok := o.flight[hostKey]; ok {
+	if cur, ok := o.flight[hostKey]; ok && (joinAny || cur.expectedKey == expectedKey) {
 		o.mu.Unlock()
-		return fl, false
+		return cur, false, nil
+	}
+	allowed, err := claim()
+	if err != nil || !allowed {
+		o.mu.Unlock()
+		return nil, false, err
+	}
+	if cur, ok := o.flight[hostKey]; ok {
+		o.mu.Unlock()
+		return cur, false, nil
 	}
 	if o.flight == nil {
 		o.flight = map[string]*openCodeRefreshFlight{}
 	}
-	fl := &openCodeRefreshFlight{done: make(chan struct{}), expectedKey: expectedKey}
+	fl = &openCodeRefreshFlight{done: make(chan struct{}), expectedKey: expectedKey}
 	o.flight[hostKey] = fl
 	o.mu.Unlock()
 	go func() {
 		fctx, cancel := context.WithTimeout(context.Background(), subscriptionManualTimeout)
-		resolved, err := run(fctx)
+		resolved, runErr := run(fctx)
 		cancel()
 		o.mu.Lock()
-		fl.resolvedKey, fl.err = resolved, err
+		fl.resolvedKey, fl.err = resolved, runErr
+		o.doneGen.Add(1)
 		delete(o.flight, hostKey)
 		close(fl.done)
 		o.mu.Unlock()
 	}()
-	return fl, true
+	return fl, true, nil
 }
 
 // readDevinQuotaCache performs the single read-only SSH probe of Devin CLI's

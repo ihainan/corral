@@ -36,9 +36,15 @@ func TestConvoPressRefusalsWorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chat, err := os.ReadFile("../../web/src/pages/AgentsChat.tsx")
-	if err != nil {
-		t.Fatal(err)
+	// (The page words a refusal in the shared send path, which the composer,
+	// review comments and broadcast use; AgentsChat keeps the rest.)
+	var chat []byte
+	for _, f := range []string{"../../web/src/pages/AgentsChat.tsx", "../../web/src/terminal/conversationSend.ts"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chat = append(chat, b...)
 	}
 	// (The Chinese block first, the English after it: each its own.)
 	locales := strings.SplitN(string(words), "\n}\n", 3)
@@ -60,7 +66,7 @@ func TestConvoPressRefusalsWorded(t *testing.T) {
 		}
 		for n, l := range locales[:2] {
 			if !strings.Contains(l, "'error."+code+"':") {
-				t.Errorf("%q: no words for it in locale %d (an 'error.%s' key, or a case in AgentsChat's refusal)", code, n, code)
+				t.Errorf("%q: no words for it in locale %d (an 'error.%s' key, or a case in the page's refusal wording)", code, n, code)
 			}
 		}
 	}

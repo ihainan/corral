@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:5ec679bacac4 -->
+<!-- i18n-source: docs/development.md sha256:d3ef68cc61e2 -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -100,4 +100,4 @@ make codex-bench  # 合成 Codex 日志解析基准测试
 
 ## 发布与 CI Go 工具链
 
-`go.mod` 指定了最低 Go 版本（`1.26.0`），而 CI 与发布工作流（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）通过 `actions/setup-go`（`go-version: '1.26.x'`、`check-latest: true`）安装该次版本线的最新补丁版，而非锁定在 `go.mod` 的精确补丁号。发布构建在编译发布产物前会先运行 `govulncheck ./...`，检测到任何可达漏洞即失败；同时生成 `SHA256SUMS` 并通过 `actions/attest-build-provenance` 发布 SLSA 构建来源证明。
+`go.mod` 指定了最低 Go 版本（`1.26.0`），而 CI 与发布工作流（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）通过 `actions/setup-go`（`go-version: '1.27.x'`、`check-latest: true`）安装该次版本线的最新补丁版，而非锁定在 `go.mod` 的精确补丁号。发布构建在编译发布产物前会先运行 `govulncheck ./...`，检测到任何可达漏洞即失败；同时生成 `SHA256SUMS` 并通过 `actions/attest-build-provenance` 发布 SLSA 构建来源证明。

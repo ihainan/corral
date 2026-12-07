@@ -160,6 +160,7 @@ for (const bad of ['-m', '--evil', 'opus; rm -rf /', 'gpt$(id)', 'gpt`id`', 'a |
 // 6. Static wiring checks on NewAgentDialog, AgentsChat, i18n, and responsive/touch CSS.
 const newAgentTsx = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+const sendTs = readFileSync(fileURLToPath(new URL('../src/terminal/conversationSend.ts', import.meta.url)), 'utf8') // refusal wording lives in the shared send path
 const i18nTs = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 
@@ -199,7 +200,7 @@ assert.match(newAgentTsx, /\}, \[tab, sessId, sessHostId, kind, noneInstalled\]\
 assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && closedKeys\.has\(a\.key\) \? null : a\)\)/)
 assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && a\.key === key \? null : a\)\)/)
 // - Stuck OpenCode picker reports explicit error instead of claiming exit.
-assert.match(agentsChatTsx, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
+assert.match(sendTs, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
 assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
 // - NewAgentDialog keeps dialog open on failure, displays prominent Chinese error alert,
 //   and preserves idempotency key on network/timeout/unknown/in_progress while resetting on clean retries.

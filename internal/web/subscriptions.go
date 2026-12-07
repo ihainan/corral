@@ -346,15 +346,47 @@ func (s *Server) sessionHasAgyPane(sessID string) bool {
 	return s.convos.hasAgy(sessID)
 }
 
-// refreshStaleAgyOnSubscriptionsView starts non-blocking on-demand Antigravity
-// quota refreshes when a user opens the Subscriptions page, strictly only for
+// refreshStaleAgyOnSubscriptionsView reports host IDs with an in-flight
+// Antigravity refresh and starts non-blocking on-demand refreshes strictly for
 // online hosts whose cached snapshot is missing (with an active agy pane) or
-// older than 15 minutes, and only when both gateway memory and SQLite host
-// cooldowns allow. Never waits for SSH; returns the set of host IDs that have
-// an in-flight refresh (newly started or already running).
+// older than 15 minutes, subject to both gateway memory and SQLite host
+// cooldowns. Never waits for SSH.
 func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
 	if s.terms == nil {
 		return nil
+	}
+	var refreshing map[int64]bool
+	markRefreshing := func(hid int64) {
+		if refreshing == nil {
+			refreshing = map[int64]bool{}
+		}
+		refreshing[hid] = true
+	}
+	checkedInFlight := map[int64]bool{}
+	checkInFlight := func(hid int64) {
+		if hid <= 0 || checkedInFlight[hid] {
+			return
+		}
+		checkedInFlight[hid] = true
+		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+		if s.agyQuota.isInFlight(cacheKey) {
+			markRefreshing(hid)
+		}
+	}
+	for _, sn := range snaps {
+		if sn.Provider != "agy" {
+			continue
+		}
+		checkInFlight(sn.HostID)
+		for _, h := range sn.Hosts {
+			checkInFlight(h.HostID)
+		}
+	}
+	runningAll := s.terms.RunningAll()
+	for _, sess := range runningAll {
+		if sess.OwnerID == ownerID && sess.State() == term.StateRunning && sess.HostID > 0 {
+			checkInFlight(sess.HostID)
+		}
 	}
 	nowSec := nowTime.Unix()
 	agyCooldownSec := int64(agyQuotaEvery / time.Second)
@@ -383,7 +415,7 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 			targets[sess.HostID] = sess
 		}
 	}
-	for _, sess := range s.terms.RunningAll() {
+	for _, sess := range runningAll {
 		if sess.OwnerID != ownerID || sess.State() != term.StateRunning || sess.HostID <= 0 {
 			continue
 		}
@@ -395,16 +427,12 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		}
 	}
 	if len(targets) == 0 {
-		return nil
-	}
-	var refreshing map[int64]bool
-	markRefreshing := func(hid int64) {
-		if refreshing == nil {
-			refreshing = map[int64]bool{}
-		}
-		refreshing[hid] = true
+		return refreshing
 	}
 	for _, sess := range targets {
+		if refreshing[sess.HostID] {
+			continue
+		}
 		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
 		if s.agyQuota.isInFlight(cacheKey) {
 			markRefreshing(sess.HostID)
@@ -476,8 +504,27 @@ func (s *Server) claimSubscriptionRefreshCooldowns(
 	return true, 0, nextAt, claimedAt, false, nil
 }
 
-// refreshStaleOpenCodeOnSubscriptionsView starts non-blocking background
-// OpenCode refreshes when a user opens the Subscriptions page, strictly for
+func (s *Server) openCodeSnapInFlight(ownerID int64, sn *store.SubscriptionSnapshot) bool {
+	checkHost := func(hid int64) bool {
+		if hid <= 0 {
+			return false
+		}
+		expKey, active := s.opencodeRefresh.inFlightAccount(fmt.Sprintf("%d\x00%d", ownerID, hid))
+		return active && expKey == sn.AccountKey
+	}
+	if checkHost(sn.HostID) {
+		return true
+	}
+	for _, h := range sn.Hosts {
+		if checkHost(h.HostID) {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshStaleOpenCodeOnSubscriptionsView reports OpenCode accounts with an
+// in-flight refresh and starts non-blocking background refreshes strictly for
 // accounts whose cached snapshot is missing or older than 15 minutes on an
 // online host. Uses the exact same SQLite per-account + per-host 5-minute
 // cooldowns, workspace account verification, and singleflight as manual Refresh.
@@ -501,45 +548,58 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 		if sn.Provider != "opencode" {
 			continue
 		}
-		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < staleSec {
-			continue
-		}
 		sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
-		if sess == nil {
-			continue
-		}
-		hostKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
-		if expKey, active := s.opencodeRefresh.inFlightAccount(hostKey); active {
-			if expKey == sn.AccountKey {
+		if sess != nil {
+			hostKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
+			if expKey, active := s.opencodeRefresh.inFlightAccount(hostKey); active {
+				if expKey == sn.AccountKey {
+					markRefreshing(sn.AccountKey)
+				}
+				continue
+			}
+		} else {
+			if s.openCodeSnapInFlight(ownerID, sn) {
 				markRefreshing(sn.AccountKey)
 			}
+			continue
+		}
+		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < staleSec {
 			continue
 		}
 		if sn.LastRefreshAt > 0 && nowSec-sn.LastRefreshAt < cooldownSec {
 			continue
 		}
-		rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
-		allowed, _, _, _, _, cerr := s.claimSubscriptionRefreshCooldowns(rctx, ownerID, "opencode", sn.AccountKey, sess.HostID, sn.LastRefreshAt, cooldownSec)
-		rcancel()
-		if cerr != nil || !allowed {
-			continue
-		}
+		hostKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
 		accountKey := sn.AccountKey
 		runSess := sess
-		fl, started := s.opencodeRefresh.startOrJoin(hostKey, accountKey, func(fctx context.Context) (string, error) {
-			resolved, err := s.fetchOpenCodeQuota(fctx, runSess, accountKey)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					s.subRefreshErrors.set(ownerID, "opencode", accountKey, subscriptionRefreshErrorCode(err), s.subscriptionNow().Unix())
+		fl, started, cerr := s.opencodeRefresh.claimAndStart(
+			hostKey, accountKey, true,
+			func() (bool, error) {
+				rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+				defer rcancel()
+				allowed, _, _, _, _, err := s.claimSubscriptionRefreshCooldowns(
+					rctx, ownerID, "opencode", accountKey, runSess.HostID, sn.LastRefreshAt, cooldownSec,
+				)
+				return allowed, err
+			},
+			func(fctx context.Context) (string, error) {
+				resolved, err := s.fetchOpenCodeQuota(fctx, runSess, accountKey)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						s.subRefreshErrors.set(ownerID, "opencode", accountKey, subscriptionRefreshErrorCode(err), s.subscriptionNow().Unix())
+					}
+					return "", err
 				}
-				return "", err
-			}
-			s.subRefreshErrors.clear(ownerID, "opencode", accountKey)
-			if resolved != "" {
-				s.subRefreshErrors.clear(ownerID, "opencode", resolved)
-			}
-			return resolved, nil
-		})
+				s.subRefreshErrors.clear(ownerID, "opencode", accountKey)
+				if resolved != "" {
+					s.subRefreshErrors.clear(ownerID, "opencode", resolved)
+				}
+				return resolved, nil
+			},
+		)
+		if cerr != nil || fl == nil {
+			continue
+		}
 		if started || fl.expectedKey == accountKey {
 			markRefreshing(accountKey)
 		}
@@ -547,14 +607,34 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 	return refreshing
 }
 
-// refreshDevinOnSubscriptionsView starts non-blocking read-only re-reads of
-// Devin CLI's local user_status.*.bin cache on online hosts that have a
-// recorded Devin subscription, subject to the shared 5-minute per-host limit
-// and singleflight. Never invokes any Devin API, credential file, or devin CLI.
+// refreshDevinOnSubscriptionsView reports host IDs with an in-flight Devin
+// cache refresh and starts non-blocking read-only re-reads of Devin CLI's local
+// user_status.*.bin cache on online hosts that have a recorded Devin
+// subscription, subject to the shared 5-minute per-host limit and singleflight.
+// Never invokes any Devin API, credential file, or devin CLI.
 func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
 	if s.terms == nil || s.store == nil {
 		return nil
 	}
+	var refreshing map[int64]bool
+	markRefreshing := func(hid int64) {
+		if refreshing == nil {
+			refreshing = map[int64]bool{}
+		}
+		refreshing[hid] = true
+	}
+	checkedInFlight := map[int64]bool{}
+	checkInFlight := func(hid int64) {
+		if hid <= 0 || checkedInFlight[hid] {
+			return
+		}
+		checkedInFlight[hid] = true
+		hostKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+		if s.devinQuota.isInFlight(hostKey) {
+			markRefreshing(hid)
+		}
+	}
+
 	nowSec := nowTime.Unix()
 	cooldownSec := int64(devinQuotaPassive / time.Second)
 	targets := map[int64]*term.Session{}
@@ -563,26 +643,26 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 		if sn.Provider != "devin" {
 			continue
 		}
+		checkInFlight(sn.HostID)
+		for _, h := range sn.Hosts {
+			checkInFlight(h.HostID)
+		}
 		sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
 		if sess == nil {
 			continue
 		}
+		checkInFlight(sess.HostID)
 		targets[sess.HostID] = sess
 		targetAccounts[sess.HostID] = append(targetAccounts[sess.HostID], sn.AccountKey)
 	}
 	if len(targets) == 0 {
-		return nil
-	}
-
-	var refreshing map[int64]bool
-	markRefreshing := func(hid int64) {
-		if refreshing == nil {
-			refreshing = map[int64]bool{}
-		}
-		refreshing[hid] = true
+		return refreshing
 	}
 
 	for hostID, sess := range targets {
+		if refreshing[hostID] {
+			continue
+		}
 		hostKey := fmt.Sprintf("%d\x00%d", ownerID, hostID)
 		if s.devinQuota.isInFlight(hostKey) {
 			markRefreshing(hostID)
@@ -645,22 +725,57 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 	return refreshing
 }
 
+func (s *Server) subscriptionDoneGen() [3]uint64 {
+	return [3]uint64{
+		s.agyQuota.doneGen.Load(),
+		s.opencodeRefresh.doneGen.Load(),
+		s.devinQuota.doneGen.Load(),
+	}
+}
+
 // GET /api/subscriptions — immediately returns all cached subscription snapshots
 // owned by the signed-in user. Launches non-blocking background singleflight
 // refreshes for online hosts when eligible (Antigravity >15m or missing,
 // OpenCode >15m or missing, Devin local cache re-read within 5m per-host limit),
 // marking `refreshing: true` on the response and affected items until complete.
+//
+// Known limitations: consistency is best-effort and does not guard against a
+// workspace refreshing across multiple online hosts, post-loop metadata/cooldown
+// drift, wall-clock jumps, SQLite write failures, or failed cooldown rollbacks.
 func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	snaps, err := s.store.ListSubscriptionSnapshots(r.Context(), u.ID)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
+	const maxConsistencyRounds = 3
+	var (
+		snaps                  []*store.SubscriptionSnapshot
+		nowTime                time.Time
+		refreshingAgyHosts     map[int64]bool
+		refreshingOpenCodeKeys map[string]bool
+		refreshingDevinHosts   map[int64]bool
+		forceRefreshing        bool
+	)
+	// Re-read snapshots and recompute refreshing sets if any background refresh
+	// finishes mid-request, so the response never combines stale snapshots with
+	// refreshing=false. Each round may start eligible refreshes (cooldowns and
+	// singleflight prevent duplicates); if completions are still churning after
+	// maxConsistencyRounds, force refreshing=true so the client keeps polling.
+	for round := 0; round < maxConsistencyRounds; round++ {
+		genBefore := s.subscriptionDoneGen()
+		var err error
+		snaps, err = s.store.ListSubscriptionSnapshots(r.Context(), u.ID)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		nowTime = s.subscriptionNow()
+		refreshingAgyHosts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingOpenCodeKeys = s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingDevinHosts = s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		if s.subscriptionDoneGen() == genBefore {
+			forceRefreshing = false
+			break
+		}
+		forceRefreshing = true
 	}
-	nowTime := s.subscriptionNow()
-	refreshingAgyHosts := s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
-	refreshingOpenCodeKeys := s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
-	refreshingDevinHosts := s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 	now := nowTime.Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
@@ -688,7 +803,7 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		Items:           items,
 		ServerTime:      now,
 		CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
-		Refreshing:      len(refreshingAgyHosts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0,
+		Refreshing:      forceRefreshing || len(refreshingAgyHosts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0,
 	})
 }
 
@@ -758,28 +873,70 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		unchanged  bool
 		claimedAt  int64
 		joined     bool
+		handled    bool
 	)
 
 	// Share singleflight with any in-flight background refresh for the same host/account.
+	// For OpenCode, cooldown claiming and flight registration happen under the same
+	// tracker mutex so GET /api/subscriptions never observes a claimed cooldown
+	// before the flight is registered.
 	if s.subscriptionRefreshFn == nil && sess != nil {
 		hostKey := fmt.Sprintf("%d\x00%d", u.ID, sess.HostID)
 		switch req.Provider {
 		case "opencode":
-			if fl := s.opencodeRefresh.joinFlight(hostKey, req.AccountKey); fl != nil {
-				joined = true
-				s.audit(r, "subscription.refresh", targetHost, map[string]any{
-					"provider": req.Provider,
-					"account":  req.AccountKey,
-				})
-				select {
-				case <-fl.done:
-					resolvedKey, refreshErr = fl.resolvedKey, fl.err
-				case <-ctx.Done():
-					refreshErr = ctx.Err()
+			var (
+				retryAfter  int64
+				nextAt      int64
+				hostBlocked bool
+			)
+			fl, started, cerr := s.opencodeRefresh.claimAndStart(
+				hostKey, req.AccountKey, false,
+				func() (bool, error) {
+					var allowed bool
+					var err error
+					allowed, retryAfter, nextAt, claimedAt, hostBlocked, err = s.claimSubscriptionRefreshCooldowns(
+						r.Context(), u.ID, req.Provider, req.AccountKey, targetHostID, prevRefreshAt, cooldownSec,
+					)
+					return allowed, err
+				},
+				func(fctx context.Context) (string, error) {
+					return s.fetchOpenCodeQuota(fctx, sess, req.AccountKey)
+				},
+			)
+			if errors.Is(cerr, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "subscription not found")
+				return
+			}
+			if cerr != nil {
+				s.internalError(w, r, cerr)
+				return
+			}
+			if fl == nil {
+				msg := "please wait before refreshing this account again"
+				if hostBlocked {
+					msg = "please wait before refreshing this host again"
 				}
+				writeErrorExtra(w, http.StatusTooManyRequests, "rate_limited", msg, map[string]any{
+					"retry_after":     retryAfter,
+					"next_refresh_at": nextAt,
+				})
+				return
+			}
+			handled = true
+			joined = !started
+			s.audit(r, "subscription.refresh", targetHost, map[string]any{
+				"provider": req.Provider,
+				"account":  req.AccountKey,
+			})
+			select {
+			case <-fl.done:
+				resolvedKey, refreshErr = fl.resolvedKey, fl.err
+			case <-ctx.Done():
+				refreshErr = ctx.Err()
 			}
 		case "devin":
 			if fl := s.devinQuota.joinFlight(hostKey); fl != nil {
+				handled = true
 				joined = true
 				s.audit(r, "subscription.refresh", targetHost, map[string]any{
 					"provider": req.Provider,
@@ -795,7 +952,7 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	if !joined {
+	if !handled {
 		// Antigravity is strictly capped at once every 15 minutes across all triggers
 		// (popover, Subscriptions open, manual Refresh, and gateway memory).
 		if req.Provider == "agy" {
@@ -882,17 +1039,6 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 			}
 		} else {
 			switch req.Provider {
-			case "opencode":
-				hostKey := fmt.Sprintf("%d\x00%d", u.ID, sess.HostID)
-				fl, _ := s.opencodeRefresh.startOrJoin(hostKey, req.AccountKey, func(fctx context.Context) (string, error) {
-					return s.fetchOpenCodeQuota(fctx, sess, req.AccountKey)
-				})
-				select {
-				case <-fl.done:
-					resolvedKey, refreshErr = fl.resolvedKey, fl.err
-				case <-ctx.Done():
-					refreshErr = ctx.Err()
-				}
 			case "devin":
 				hostKey := fmt.Sprintf("%d\x00%d", u.ID, sess.HostID)
 				q, accKey, throttled, throttledNext, derr := s.devinQuota.runSync(ctx, hostKey, nowTime, func(fctx context.Context) (quotaInfo, string, error) {
