@@ -321,10 +321,16 @@ func TestWatcherLogsBusyOnPostSubscribeRefresh(t *testing.T) {
 	<-subReady
 
 	// Occupy the remaining watch slot so the post-subscribe refresh DialWatch hits sshx.ErrBusy.
-	hog, err := DialWatch(ctx, c, "/run/herdr/busy.sock")
+	// Wait via AwaitSlot for the initial snapshot channel's async guardedConn teardown to
+	// release its watch slot before taking the second slot.
+	hog, err := sshx.DialVia(ctx, c, "unix", "/run/herdr/busy.sock", sshx.DialOptions{
+		Watch:     true,
+		AwaitSlot: time.Second,
+	})
 	if err != nil {
 		t.Fatalf("dial watch hog: %v", err)
 	}
+	defer hog.Close()
 	close(sendEvent)
 
 	_ = rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {

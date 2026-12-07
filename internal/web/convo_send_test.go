@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -801,6 +802,23 @@ func TestConvoGatedBangShellMode(t *testing.T) {
 		t.Skip("no /proc")
 	}
 
+	origSysRunBase := convoSystemRunBase
+	convoSystemRunBase = filepath.Join(t.TempDir(), "run-user")
+	t.Cleanup(func() { convoSystemRunBase = origSysRunBase })
+
+	cleanEnv := func(extra ...string) []string {
+		out := make([]string, 0, len(os.Environ())+len(extra))
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch k {
+			case "TMUX", "TMUX_PANE", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "CLAUDE_CONFIG_DIR", "HOME", "XDG_RUNTIME_DIR":
+				continue
+			}
+			out = append(out, kv)
+		}
+		return append(out, extra...)
+	}
+
 	readFixture := func(name string) []byte {
 		b, err := os.ReadFile(filepath.Join("testdata", "view", name))
 		if err != nil {
@@ -839,6 +857,7 @@ if pid == 0:
     while True:
         time.sleep(10)
 os.close(s)
+os.close(3)
 signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
 while True:
     time.sleep(10)
@@ -848,26 +867,25 @@ while True:
 		t.Fatal(err)
 	}
 	child.ExtraFiles = []*os.File{pw}
-	child.Env = append(os.Environ(), "HERDR_PANE_ID=p1", "TMUX_PANE=%1", "HOME="+homeDir)
+	child.Env = cleanEnv("HERDR_PANE_ID=p1", "TMUX_PANE=%1", "HOME="+homeDir)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	pw.Close()
-	defer func() {
+	t.Cleanup(func() {
 		_ = child.Process.Kill()
 		_ = child.Wait()
-	}()
-	buf := make([]byte, 32)
-	n, err := pr.Read(buf)
+	})
+	pidLine, err := bufio.NewReader(pr).ReadString('\n')
 	pr.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	pid, err := strconv.Atoi(strings.TrimSpace(pidLine))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 
 	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
@@ -989,7 +1007,7 @@ exit 0
 				}
 				cmd := convoGatedCommand("free", mode, sess, pane, sock, int64(pid), start, sidA, len(tc.msg), nil, 0)
 				c := exec.Command("sh", "-c", cmd)
-				c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+homeDir)
+				c.Env = cleanEnv("PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+homeDir)
 				c.Stdin = strings.NewReader(tc.msg)
 				out, err := c.CombinedOutput()
 				code := 0

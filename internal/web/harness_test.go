@@ -92,6 +92,7 @@ func (h *harness) restart() {
 	if !h.terms.WaitEnds(ctx) {
 		h.t.Fatal("ends of the old terminals not recorded")
 	}
+	h.srv.Close()
 	h.auth = auth.NewService(h.store, h.cfg.LoginIdleTimeout, h.cfg.LoginAbsoluteLimit)
 	h.terms = term.NewManager(h.cfg.DetachTimeout, h.cfg.MaxSessionsPerUser)
 	h.t.Cleanup(h.terms.Shutdown)
