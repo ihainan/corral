@@ -1567,3 +1567,228 @@ func TestPermissionTranscriptFallbackScanCachedPerRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestPermissionRegistrySubagentLifecycle(t *testing.T) {
+	t.Run("holds for subagent hold then times out without polling main transcript", func(t *testing.T) {
+		var (
+			evMu     sync.Mutex
+			resolved []proto.PermissionResolvedEventData
+		)
+		reg := NewPermissionRegistry(PermissionRegistryOptions{
+			HoldTimeout:         10 * time.Second,
+			SubagentHoldTimeout: 160 * time.Millisecond,
+			PollInterval:        10 * time.Millisecond,
+			Emit: func(eventName string, data any) (proto.Event, error) {
+				if eventName == proto.EventPermissionResolved {
+					if d, ok := data.(proto.PermissionResolvedEventData); ok {
+						evMu.Lock()
+						resolved = append(resolved, d)
+						evMu.Unlock()
+					}
+				}
+				return proto.Event{Event: eventName}, nil
+			},
+		})
+		defer reg.Close()
+
+		start := time.Now()
+		res, rpcErr := reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: "tok_sub_timeout_123456789012",
+			SessionID:   "main-sess-1",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"ls"}`),
+			AgentID:     "a50315160ce91a930",
+			AgentType:   "general-purpose",
+		})
+		elapsed := time.Since(start)
+		if rpcErr != nil {
+			t.Fatalf("Register err = %v", rpcErr)
+		}
+		if res.Action != proto.PermissionActionRelease || res.Reason != proto.PermissionReasonTimeout {
+			t.Fatalf("res = %+v, want release/timeout", res)
+		}
+		if elapsed < 120*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("elapsed = %v, want ~160ms", elapsed)
+		}
+		if reg.fallbackScans.Load() != 0 {
+			t.Fatalf("subagent request triggered %d transcript fallback scans, want 0", reg.fallbackScans.Load())
+		}
+		evMu.Lock()
+		defer evMu.Unlock()
+		if len(resolved) != 1 || resolved[0].Reason != proto.PermissionReasonTimeout || resolved[0].AgentID != "a50315160ce91a930" || resolved[0].AgentType != "general-purpose" {
+			t.Fatalf("resolved events = %+v", resolved)
+		}
+	})
+
+	t.Run("decide during hold writes decision and release button releases immediately", func(t *testing.T) {
+		var (
+			evMu     sync.Mutex
+			resolved []proto.PermissionResolvedEventData
+		)
+		reg := NewPermissionRegistry(PermissionRegistryOptions{
+			HoldTimeout:         10 * time.Second,
+			SubagentHoldTimeout: 5 * time.Second,
+			Emit: func(eventName string, data any) (proto.Event, error) {
+				if eventName == proto.EventPermissionResolved {
+					if d, ok := data.(proto.PermissionResolvedEventData); ok {
+						evMu.Lock()
+						resolved = append(resolved, d)
+						evMu.Unlock()
+					}
+				}
+				return proto.Event{Event: eventName}, nil
+			},
+		})
+		defer reg.Close()
+
+		// 1. Subagent decided during hold.
+		resCh1 := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			r, _ := reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_sub_decide_1234567890123",
+				SessionID:   "main-sess-2",
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(`{"command":"pwd"}`),
+				AgentID:     "sub-decide-1",
+				AgentType:   "Explore",
+				HoldSeconds: 30,
+			})
+			resCh1 <- r
+		}()
+		var id1 string
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if list := reg.List(); len(list) == 1 {
+				id1 = list[0].ID
+				if list[0].AgentID != "sub-decide-1" || list[0].AgentType != "Explore" {
+					t.Fatalf("pending info missing subagent metadata: %+v", list[0])
+				}
+				break
+			}
+		}
+		if id1 == "" {
+			t.Fatal("subagent request 1 did not register")
+		}
+		decRes, rpcErr := reg.Decide(proto.PermissionDecideParams{
+			ID:       id1,
+			Behavior: proto.PermissionBehaviorAllow,
+		})
+		if rpcErr != nil || !decRes.OK {
+			t.Fatalf("Decide err=%v res=%+v", rpcErr, decRes)
+		}
+		hr1 := <-resCh1
+		if hr1.Action != proto.PermissionActionDecision || !strings.Contains(string(hr1.Output), `"allow"`) {
+			t.Fatalf("hook 1 got %+v, want allow decision", hr1)
+		}
+
+		// 2. Subagent released immediately via Release (move-to-terminal button).
+		resCh2 := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			r, _ := reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_sub_release_123456789012",
+				SessionID:   "main-sess-2",
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(`{"command":"echo hi"}`),
+				AgentID:     "sub-release-2",
+				AgentType:   "general-purpose",
+				HoldSeconds: 30,
+			})
+			resCh2 <- r
+		}()
+		var id2 string
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if list := reg.List(); len(list) == 1 {
+				id2 = list[0].ID
+				break
+			}
+		}
+		if id2 == "" {
+			t.Fatal("subagent request 2 did not register")
+		}
+		relStart := time.Now()
+		relRes, rpcErr := reg.Release(proto.PermissionReleaseParams{ID: id2})
+		if rpcErr != nil || !relRes.OK || relRes.ResolvedBy != proto.PermissionReasonToTerminal {
+			t.Fatalf("Release err=%v res=%+v", rpcErr, relRes)
+		}
+		hr2 := <-resCh2
+		if hr2.Action != proto.PermissionActionRelease || hr2.Reason != proto.PermissionReasonToTerminal {
+			t.Fatalf("hook 2 got %+v, want release/to_terminal", hr2)
+		}
+		if time.Since(relStart) > 500*time.Millisecond {
+			t.Fatalf("Release did not unblock promptly: %v", time.Since(relStart))
+		}
+		// Second release / decide on already-released request fails with already_resolved.
+		if _, err2 := reg.Decide(proto.PermissionDecideParams{ID: id2, Behavior: proto.PermissionBehaviorAllow}); err2 == nil || err2.Code != proto.ErrAlreadyResolved {
+			t.Fatalf("second Decide after Release = %v, want already_resolved", err2)
+		}
+
+		evMu.Lock()
+		defer evMu.Unlock()
+		if len(resolved) != 2 || resolved[1].Reason != proto.PermissionReasonToTerminal || resolved[1].AgentID != "sub-release-2" {
+			t.Fatalf("resolved events = %+v", resolved)
+		}
+	})
+
+	t.Run("agent_type-only is main request and subagent counts toward pending cap", func(t *testing.T) {
+		reg := NewPermissionRegistry(PermissionRegistryOptions{
+			MaxPending:          2,
+			HoldTimeout:         5 * time.Second,
+			SubagentHoldTimeout: 5 * time.Second,
+		})
+		defer reg.Close()
+
+		// 1. agent_type without agent_id -> treated as main request (AgentType cleared).
+		go func() {
+			_, _ = reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_main_agenttype_123456789",
+				SessionID:   "main-sess-3",
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(`{"command":"ls"}`),
+				AgentType:   "code-reviewer",
+				HoldSeconds: 5,
+			})
+		}()
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if list := reg.List(); len(list) == 1 {
+				if list[0].AgentID != "" || list[0].AgentType != "" {
+					t.Fatalf("agent_type-only should be main request: %+v", list[0])
+				}
+				break
+			}
+		}
+
+		// 2. Subagent takes slot 2 (reaching MaxPending=2).
+		go func() {
+			_, _ = reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+				LaunchToken: "tok_sub_cap_slot2_1234567890",
+				SessionID:   "main-sess-3",
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(`{"command":"ls"}`),
+				AgentID:     "sub-cap-1",
+				AgentType:   "Explore",
+				HoldSeconds: 30,
+			})
+		}()
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if len(reg.List()) == 2 {
+				break
+			}
+		}
+		if len(reg.List()) != 2 {
+			t.Fatalf("expected 2 pending requests, got %d", len(reg.List()))
+		}
+
+		// 3. Third request (subagent) is immediately rejected by the shared cap.
+		capRes, rpcErr := reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: "tok_sub_cap_slot3_1234567890",
+			SessionID:   "main-sess-3",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"ls"}`),
+			AgentID:     "sub-cap-2",
+			AgentType:   "Explore",
+			HoldSeconds: 30,
+		})
+		if rpcErr != nil || capRes.Action != proto.PermissionActionRelease || capRes.Reason != proto.ErrCapacityFull {
+			t.Fatalf("cap rejection = (%+v, %v), want release/capacity_full", capRes, rpcErr)
+		}
+	})
+}

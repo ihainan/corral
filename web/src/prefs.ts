@@ -27,6 +27,7 @@ export interface Prefs {
   remoteClipboard: RemoteClipboardMode // programs on the host may write this device's clipboard (OSC 52): off, ask each time, or allow
   tapKeyboard: boolean // on touch screens, a tap on the terminal brings up the keyboard
   composerEnter: 'send' | 'newline' // what Enter does in the composer, on a computer (Shift+Enter, ⌘/Ctrl+Enter the other)
+  subagentPermHold: 0 | 15 | 30 | 60 | 120 | 300 | 600 // seconds to hold Claude Code subagent PermissionRequest hooks on the web (0 = terminal directly)
   customKeys: CustomKey[] // the user's own keys on the key bar, from before layouts (see keyLayout)
   keyLayout: KeyLayout | null // the key bar's keys, once the user arranged them; null: the default (see terminal/layout.ts)
   pinnedAgents: string[] // agents pinned at the top of the agents page, by their keys (terminal/sessionName.ts agentKey), in the order pinned
@@ -88,7 +89,7 @@ function serializeForStorage(s: Prefs): Record<string, unknown> {
   return out
 }
 
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', subagentPermHold: 30, customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -458,6 +459,7 @@ function sanitize(raw: unknown, opts?: { fromServer?: boolean }): Partial<Prefs>
     out.remoteClipboard = o.remoteClipboard ? (opts?.fromServer ? 'allow' : 'ask') : 'off'
   }
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter
+  if (o.subagentPermHold === 0 || o.subagentPermHold === 15 || o.subagentPermHold === 30 || o.subagentPermHold === 60 || o.subagentPermHold === 120 || o.subagentPermHold === 300 || o.subagentPermHold === 600) out.subagentPermHold = o.subagentPermHold
   if (o.keysFirst === 'terminal' || o.keysFirst === 'corral') out.keysFirst = o.keysFirst
   if (o.installHints === 'ask' || o.installHints === 'never') out.installHints = o.installHints
   if (o.chime === 'off' || o.chime === 'done' || o.chime === 'all') out.chime = o.chime

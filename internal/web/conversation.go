@@ -3182,10 +3182,11 @@ type convoAnswer struct {
 	// Peers maps "<pid>:<proc_start>" of verified cross-session peer messages in
 	// this conversation to currently-online Corral agent sessions/panes matched
 	// from the latest locate scan.
-	Peers             map[string]convo.PeerInfo `json:"peers,omitempty"`
-	PermissionRequest *convoPermissionRequest   `json:"permission_request,omitempty"`
-	PermissionOutcome *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
-	Entries           []convo.Entry             `json:"entries"`
+	Peers              map[string]convo.PeerInfo `json:"peers,omitempty"`
+	PermissionRequest  *convoPermissionRequest   `json:"permission_request,omitempty"`
+	PermissionRequests []convoPermissionRequest  `json:"permission_requests,omitempty"`
+	PermissionOutcome  *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
+	Entries            []convo.Entry             `json:"entries"`
 }
 
 // GET /api/sessions/{id}/conversation?pane=<herdr pane>&gen=<n>&rev=<n>[&older=1]
@@ -8636,7 +8637,7 @@ func (s *Server) subagentAnswer(w http.ResponseWriter, r *http.Request, sess *te
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
-	s.attachConversationPermission(sess, "", st, &ans)
+	s.attachConversationPermission(sess, strings.TrimSpace(r.URL.Query().Get("pane")), st, &ans)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
 

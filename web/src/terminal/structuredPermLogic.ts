@@ -120,10 +120,111 @@ export const COLLAPSE_PREVIEW_CHARS = 600
 export const COLLAPSE_PREVIEW_LINES = 14
 const MAX_STRUCTURED_DEPTH = 3
 
-// Screen-parsed card is suppressed whenever a structured PermissionRequest hook
-// is pending for the conversation.
-export function shouldSuppressScreenCard(req: ConvoPermissionRequest | undefined | null): boolean {
-  return !!req && !!req.id && !!req.tool_name
+export function isSubagentPermissionRequest(req: ConvoPermissionRequest | undefined | null): boolean {
+  return !!req && typeof req.agent_id === 'string' && req.agent_id.trim() !== ''
+}
+
+export function isPermissionRequestHeld(
+  req: ConvoPermissionRequest | undefined | null,
+  nowMs?: number,
+  releasedIds?: ReadonlySet<string>,
+): boolean {
+  if (!req || !req.id || !req.tool_name) return false
+  if (releasedIds?.has(req.id)) return false
+  if (isSubagentPermissionRequest(req) && nowMs !== undefined && req.expires_at_ms > 0) {
+    if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
+      return req.remaining_ms > 0
+    }
+    return req.expires_at_ms > nowMs
+  }
+  return true
+}
+
+export function activeHeldPermissionRequests(
+  reqs: readonly ConvoPermissionRequest[] | undefined | null,
+  nowMs?: number,
+  releasedIds?: ReadonlySet<string>,
+): ConvoPermissionRequest[] {
+  if (!reqs || reqs.length === 0) return []
+  return reqs.filter((r) => isPermissionRequestHeld(r, nowMs, releasedIds))
+}
+
+export function mergeSubagentPermRequests(
+  parentReqs: readonly ConvoPermissionRequest[] | undefined | null,
+  subReqs: readonly ConvoPermissionRequest[] | undefined | null,
+  agentId: string,
+  releasedIds?: ReadonlySet<string>,
+): ConvoPermissionRequest[] {
+  const id = agentId.trim()
+  if (!id) return []
+  const seen = new Set<string>()
+  const out: ConvoPermissionRequest[] = []
+  for (const list of [parentReqs, subReqs]) {
+    if (!list) continue
+    for (const r of list) {
+      if (!r || !r.id || r.agent_id !== id || seen.has(r.id)) continue
+      if (!isPermissionRequestHeld(r, undefined, releasedIds)) continue
+      seen.add(r.id)
+      out.push(r)
+    }
+  }
+  return out
+}
+
+// Screen-parsed card is suppressed only while at least one structured
+// PermissionRequest hook is actively held (not released or expired).
+export function shouldSuppressScreenCard(
+  reqOrReqs: ConvoPermissionRequest | readonly ConvoPermissionRequest[] | undefined | null,
+  nowMs?: number,
+  releasedIds?: ReadonlySet<string>,
+): boolean {
+  if (!reqOrReqs) return false
+  if (Array.isArray(reqOrReqs)) {
+    return activeHeldPermissionRequests(reqOrReqs, nowMs, releasedIds).length > 0
+  }
+  return isPermissionRequestHeld(reqOrReqs as ConvoPermissionRequest, nowMs, releasedIds)
+}
+
+export function initialSubagentDeadlineMs(req: ConvoPermissionRequest, nowMs: number): number {
+  if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
+    return nowMs + Math.max(0, req.remaining_ms)
+  }
+  return req.expires_at_ms
+}
+
+export function remainingSubagentSeconds(deadlineMs: number, nowMs: number): number {
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) return 0
+  return Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000))
+}
+
+export type PermHeadingI18nKey =
+  | 'permHook.toolApproval'
+  | 'permHook.subagentToolApproval'
+  | 'permHook.subagentToolApprovalAnon'
+  | 'permHook.subagentQuestion'
+  | 'permHook.subagentQuestionAnon'
+
+export type PermHeadingTranslate = (key: PermHeadingI18nKey, vars?: Record<string, string | number>) => string
+
+export function formatPermissionCardHeading(
+  req: ConvoPermissionRequest,
+  toolHeading: string,
+  isQuestion: boolean,
+  translate: PermHeadingTranslate,
+): string {
+  if (isSubagentPermissionRequest(req)) {
+    const agentType = (req.agent_type ?? '').trim()
+    if (isQuestion) {
+      return agentType
+        ? translate('permHook.subagentQuestion', { agent_type: agentType })
+        : translate('permHook.subagentQuestionAnon')
+    }
+    return agentType
+      ? translate('permHook.subagentToolApproval', { agent_type: agentType, tool: toolHeading })
+      : translate('permHook.subagentToolApprovalAnon', { tool: toolHeading })
+  }
+  if (isQuestion) return ''
+  return translate('permHook.toolApproval', { tool: toolHeading })
 }
 
 // Parse AskUserQuestion tool_input into structured questions; returns null when
@@ -627,7 +728,13 @@ export function buildQuestionAnswersPayload(
   })
 }
 
-export type PermissionOutcomeDisplayKind = 'answered_here' | 'answered_terminal' | 'fallback_timeout' | 'fallback_released' | 'fallback_disconnected'
+export type PermissionOutcomeDisplayKind =
+  | 'answered_here'
+  | 'answered_terminal'
+  | 'moved_to_terminal'
+  | 'fallback_timeout'
+  | 'fallback_released'
+  | 'fallback_disconnected'
 
 export function classifyPermissionOutcome(outcome: ConvoPermissionOutcome | undefined | null): PermissionOutcomeDisplayKind | null {
   if (!outcome || !outcome.reason) return null
@@ -636,6 +743,8 @@ export function classifyPermissionOutcome(outcome: ConvoPermissionOutcome | unde
       return 'answered_here'
     case 'terminal':
       return 'answered_terminal'
+    case 'to_terminal':
+      return 'moved_to_terminal'
     case 'timeout':
       return 'fallback_timeout'
     case 'disconnected':
@@ -650,5 +759,5 @@ export function classifyPermissionOutcome(outcome: ConvoPermissionOutcome | unde
 
 export function isFallbackOutcome(outcome: ConvoPermissionOutcome | undefined | null): boolean {
   const kind = classifyPermissionOutcome(outcome)
-  return kind === 'fallback_timeout' || kind === 'fallback_released' || kind === 'fallback_disconnected'
+  return kind === 'moved_to_terminal' || kind === 'fallback_timeout' || kind === 'fallback_released' || kind === 'fallback_disconnected'
 }

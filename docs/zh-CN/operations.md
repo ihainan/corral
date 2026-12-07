@@ -156,10 +156,11 @@ docker start corral
 
 ### 回答卡片被拒与排查
 
-- **结构化审批钩子（`permission_hook`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）和常规工具审批，不再依赖终端按键。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。`ExitPlanMode`、子智能体提示、在 Corral 之外启动的会话以及未启用 `corrald` 的主机保持终端屏幕路径不变（当钩子超时或断开时，卡片也会自动切回屏幕路径）。
+- **结构化审批钩子（`permission_hook` / `permission_hook_subagent`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）和常规工具审批，不再依赖终端按键。当 `corrald` 同时声明 `permission_hook_subagent` 时，Corral 会传入 `--subagent-hold <秒>`（可在**设置 → 对话与智能体 → 子智能体审批在网页等待**中按用户配置，默认 `30` 秒，`0` 为不等待、上限 `600` 秒，修改后对之后启动的智能体生效），让子智能体的审批与提问也以带来源标识的卡片形式出现在父对话（及已打开的子智能体线程）中，附带倒计时与**转到终端处理**按钮，并在等待期间发送提醒通知。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。`ExitPlanMode`、在 Corral 之外启动的会话以及未启用 `corrald` 的主机（以及未声明 `permission_hook_subagent` 的旧版 `corrald` 或将子智能体等待设为 `0` 时的子智能体提示）保持终端屏幕路径不变（当钩子超时、点击转到终端处理或断开时，卡片也会自动切回屏幕路径）。
 
   已知限制：
   - 主机上同一账号下的进程可以通过本地 `corrald` 套接字读取并作答待处理请求。
+  - 子智能体请求在网页等待期间，终端里不会出现该请求的提示，直到等待结束或按下**转到终端处理**。
   - 当终端与网页卡片在同一瞬间作答时，最终以哪一方为准由 Claude Code 决定。
   - 如果智能体所在窗口被移到另一个 `tmux` 会话，它的卡片仍留在原 `tmux` 会话中。
   - 题干完全相同的多个问题会共用同一个答案，因为 Claude Code 以题干文本作为答案的键。
@@ -168,7 +169,7 @@ docker start corral
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
 - **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。
-- **已知限制**：子智能体发起的批准请求暂不显示为卡片，对话页会改为显示终端视图，用方向键和回车作答。内容完全相同的两个连续提示（例如同一条命令连续申请两次批准）只能靠日志区分；如果第一个恰好同时在终端里被答掉，卡片上的选择可能落到第二个上。`corrald` 早于 `reply_semantic_gate` 的主机，在升级前仍沿用原来的屏幕比对。
+- **已知限制**：在走屏幕路径时（未启用 `permission_hook_subagent` 的主机、在 Corral 之外启动的会话，或子智能体请求转到终端后），子智能体发起的批准请求会回退到终端对话框处理。内容完全相同的两个连续提示（例如同一条命令连续申请两次批准）只能靠日志区分；如果第一个恰好同时在终端里被答掉，卡片上的选择可能落到第二个上。`corrald` 早于 `reply_semantic_gate` 的主机，在升级前仍沿用原来的屏幕比对。
 
 ### 未收到推送通知或 Webhook
 

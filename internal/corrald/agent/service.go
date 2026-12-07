@@ -42,9 +42,10 @@ type ServiceOptions struct {
 	PollInterval           time.Duration
 	HerdrKickSettle        time.Duration
 	HerdrRetryBase         time.Duration
-	PermissionMaxPending   int
-	PermissionHoldTimeout  time.Duration
-	PermissionPollInterval time.Duration
+	PermissionMaxPending          int
+	PermissionHoldTimeout         time.Duration
+	PermissionSubagentHoldTimeout time.Duration
+	PermissionPollInterval        time.Duration
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -122,13 +123,14 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	})
 
 	perms := NewPermissionRegistry(PermissionRegistryOptions{
-		Validator:    val,
-		Reader:       loc.rd,
-		Emit:         srv.EmitToGateways,
-		Logger:       srv.Logger(),
-		MaxPending:   opts.PermissionMaxPending,
-		HoldTimeout:  opts.PermissionHoldTimeout,
-		PollInterval: opts.PermissionPollInterval,
+		Validator:           val,
+		Reader:              loc.rd,
+		Emit:                srv.EmitToGateways,
+		Logger:              srv.Logger(),
+		MaxPending:          opts.PermissionMaxPending,
+		HoldTimeout:         opts.PermissionHoldTimeout,
+		SubagentHoldTimeout: opts.PermissionSubagentHoldTimeout,
+		PollInterval:        opts.PermissionPollInterval,
 	})
 
 	svc = &Service{
@@ -150,6 +152,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodPermissionRegister, daemon.MethodOptions{Admit: perms.Admit}, svc.handlePermissionRegister)
 	srv.Register(proto.MethodPermissionList, daemon.MethodOptions{}, svc.handlePermissionList)
 	srv.Register(proto.MethodPermissionDecide, daemon.MethodOptions{}, svc.handlePermissionDecide)
+	srv.Register(proto.MethodPermissionRelease, daemon.MethodOptions{}, svc.handlePermissionRelease)
 
 	srv.RegisterHealthCheck("locate", svc.healthLocate)
 	srv.RegisterHealthCheck("tails", svc.healthTails)
@@ -226,6 +229,17 @@ func (s *Service) handlePermissionDecide(_ context.Context, _ *daemon.Conn, raw 
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 	}
 	return s.perms.Decide(p)
+}
+
+func (s *Service) handlePermissionRelease(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	var p proto.PermissionReleaseParams
+	if len(raw) == 0 {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.perms.Release(p)
 }
 
 func (s *Service) handlePaneSend(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {

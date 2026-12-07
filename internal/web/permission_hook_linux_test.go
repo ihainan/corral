@@ -20,6 +20,7 @@ import (
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -329,5 +330,359 @@ func TestConversationPermissionTmuxTwoWebSessionsEitherCanAnswer(t *testing.T) {
 	rawAudit := string(auditResp.Body)
 	if !strings.Contains(rawAudit, sess2) || !strings.Contains(rawAudit, `"outcome":"answered"`) || !strings.Contains(rawAudit, `"tmux_session_id":"$7"`) {
 		t.Fatalf("audit missing answering web session (%s) or tmux_session_id $7: %s", sess2, rawAudit)
+	}
+}
+
+func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	sshSrv := h.sshServer(t.TempDir())
+	sshSrv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != "direct-streamlocal@openssh.com" {
+			return false
+		}
+		var payload struct {
+			SocketPath string
+			Reserved0  string
+			Reserved1  uint32
+		}
+		if err := ssh.Unmarshal(nc.ExtraData(), &payload); err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+			return true
+		}
+		uconn, err := net.Dial("unix", payload.SocketPath)
+		if err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, err.Error())
+			return true
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			_ = uconn.Close()
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			defer uconn.Close()
+			buf := make([]byte, 32<<10)
+			for {
+				n, rerr := ch.Read(buf)
+				if n > 0 {
+					if _, werr := uconn.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer ch.Close()
+			defer uconn.Close()
+			buf := make([]byte, 32<<10)
+			for {
+				n, rerr := uconn.Read(buf)
+				if n > 0 {
+					if _, werr := ch.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}()
+		return true
+	})
+
+	hr := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "subperm-e2e-host", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, hr, 201, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	home, err := os.MkdirTemp("", "cp-sub-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	uid := uint32(os.Geteuid())
+	layout, err := daemon.ResolveLayout(daemon.PathOptions{
+		Home:      home,
+		UID:       &uid,
+		MachineID: "aabbccddeeff",
+		TmpBase:   home,
+	})
+	if err != nil {
+		t.Fatalf("daemon.ResolveLayout: %v", err)
+	}
+	if err := os.MkdirAll(layout.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(layout.SocketDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dsrv, err := daemon.NewServer(daemon.ServerConfig{
+		Layout:      layout,
+		ExpectedUID: &uid,
+		Build:       proto.BuildInfo{Version: "0.4.0", Release: 2000, Commit: "test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := agent.Register(dsrv, agent.ServiceOptions{
+		LocatorOpts:                   agent.LocatorOptions{Home: home, UID: &uid},
+		PermissionHoldTimeout:         15 * time.Second,
+		PermissionSubagentHoldTimeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = dsrv.Serve(serveCtx)
+	}()
+	t.Cleanup(func() {
+		serveCancel()
+		<-serveDone
+	})
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
+		if _, err := os.Stat(layout.SocketPath); err == nil {
+			break
+		}
+	}
+
+	openResp := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, openResp, 201, "open tmux session")
+	sessID := openResp.json()["id"].(string)
+	s1, err := h.srv.terms.Get(aliceID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.Persistence = store.PersistTmux
+	s1.TmuxSession = "claude-sub"
+	s1.TmuxSocket = "/tmp/tmux.sock"
+	s1.SetTmuxSessionID("$9")
+
+	sshClient := s1.Client()
+	ctx := context.Background()
+	fp := "fp-subperm"
+	if k, kerr := h.srv.store.HostKey(ctx, aliceID, hostID); kerr == nil && k.Fingerprint != "" {
+		fp = k.Fingerprint
+	}
+	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
+	if err := h.srv.store.UpsertCorraldHost(ctx, &store.CorraldHost{
+		HostID: hostID, State: gw.StateRunning, BoundFingerprint: fp,
+		BoundUsername: "alice", BoundGateway: "gw-subperm", ManifestJSON: string(mb),
+		Version: "0.4.0", Release: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.srv.store.RecordSSHVerified(ctx, hostID, fp, "alice")
+
+	mgr := gw.NewManager(gw.ManagerConfig{
+		Store:          h.srv.store,
+		SSH:            &testGatedSSHProvider{client: sshClient, fp: fp, user: "alice"},
+		Dist:           &gw.Dist{Version: "0.4.0", Release: 2000, Manifest: proto.DefaultManifest(), ManifestHash: "mh"},
+		GatewayID:      "gw-subperm",
+		GatewayVersion: "0.4.0",
+		ProbeOverride: func(ctx context.Context, c *ssh.Client) (*gw.HostProbe, error) {
+			return &gw.HostProbe{
+				OS: "Linux", Arch: runtime.GOARCH, MachineID: "aabbccddeeff", Home: home, UID: strconv.Itoa(int(uid)),
+				HomeWritable: true, LibDir: layout.LibDir, StateDir: layout.StateDir, SocketPath: layout.SocketPath,
+				HasSymlink: true, HasInstall: true,
+			}, nil
+		},
+	})
+	t.Cleanup(func() { mgr.Close() })
+	mgr.SetPermissionCallbacks(
+		h.srv.onCorraldPermissionRequest,
+		h.srv.onCorraldPermissionResolved,
+		h.srv.permHooks.currentSeq,
+		h.srv.onCorraldPermissionSync,
+	)
+	h.srv.corrald = mgr
+	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sshClient)
+
+	var hookTarget gw.PermissionHookTarget
+	var targetOK bool
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(25 * time.Millisecond) {
+		if hookTarget, targetOK = mgr.PermissionHookTargetForHost(aliceID, hostID); targetOK {
+			break
+		}
+	}
+	if !targetOK || !hookTarget.SupportsSubagent {
+		t.Fatalf("PermissionHookTargetForHost ok=%v target=%+v, want SupportsSubagent=true", targetOK, hookTarget)
+	}
+
+	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:     aliceID,
+		HostID:      hostID,
+		TmuxSession: "claude-sub",
+		TmuxSocket:  "/tmp/tmux.sock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv.permHooks.updateTmuxLaunch(launchTok, "$9", "%1")
+
+	gotNotifyCh := make(chan notify.Note, 8)
+	origSendHook := sendAlertHook
+	sendAlertHook = func(userID int64, note notify.Note) bool {
+		if userID == aliceID {
+			gotNotifyCh <- note
+			return true
+		}
+		return false
+	}
+	t.Cleanup(func() { sendAlertHook = origSendHook })
+
+	// 1. Subagent request answered via web endpoint -> writes decision & audits subagent+agent_type.
+	hookRes1 := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := svc.Permissions().Register(serveCtx, nil, proto.PermissionRegisterParams{
+			LaunchToken: launchTok,
+			SessionID:   "main-cc-1",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"echo sub1"}`),
+			AgentID:     "sub-e2e-1",
+			AgentType:   "Explore",
+			HoldSeconds: 30,
+		})
+		hookRes1 <- res
+	}()
+	var reqID1 string
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		var ans convoAnswer
+		h.srv.attachConversationPermission(s1, "", &convoState{agent: "claude"}, &ans)
+		if len(ans.PermissionRequests) == 1 && ans.PermissionRequests[0].AgentID == "sub-e2e-1" {
+			reqID1 = ans.PermissionRequests[0].ID
+			break
+		}
+	}
+	if reqID1 == "" {
+		t.Fatal("subagent request 1 did not arrive in conversation")
+	}
+	// Drain its notification.
+	select {
+	case <-gotNotifyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing notification for subagent request 1")
+	}
+
+	mustStatus(t, alice.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": reqID1,
+		"behavior":   "allow",
+	}), http.StatusOK, "answer subagent 1")
+	select {
+	case hr := <-hookRes1:
+		if hr.Action != proto.PermissionActionDecision || hr.Reason != proto.PermissionReasonCorral {
+			t.Fatalf("subagent 1 hook result = %+v", hr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subagent 1 hook did not unblock")
+	}
+
+	// 2. Subagent request released via "Move to terminal" button -> releases immediately & audits session.permission_to_terminal.
+	hookRes2 := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := svc.Permissions().Register(serveCtx, nil, proto.PermissionRegisterParams{
+			LaunchToken: launchTok,
+			SessionID:   "main-cc-1",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"echo sub2"}`),
+			AgentID:     "sub-e2e-2",
+			AgentType:   "general-purpose",
+			HoldSeconds: 30,
+		})
+		hookRes2 <- res
+	}()
+	var reqID2 string
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		var ans convoAnswer
+		h.srv.attachConversationPermission(s1, "", &convoState{agent: "claude"}, &ans)
+		if len(ans.PermissionRequests) == 1 && ans.PermissionRequests[0].AgentID == "sub-e2e-2" {
+			reqID2 = ans.PermissionRequests[0].ID
+			break
+		}
+	}
+	if reqID2 == "" {
+		t.Fatal("subagent request 2 did not arrive in conversation")
+	}
+	select {
+	case <-gotNotifyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing notification for subagent request 2")
+	}
+
+	relResp := alice.do("POST", "/api/sessions/"+sessID+"/conversation/permission/release", map[string]any{
+		"request_id": reqID2,
+	})
+	mustStatus(t, relResp, http.StatusOK, "release subagent 2 to terminal")
+	select {
+	case hr := <-hookRes2:
+		if hr.Action != proto.PermissionActionRelease || hr.Reason != proto.PermissionReasonToTerminal {
+			t.Fatalf("subagent 2 hook result = %+v, want release/to_terminal", hr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subagent 2 hook did not release immediately")
+	}
+
+	// 3. Subagent request answered via push quick-reply button (POST /api/alerts/answer).
+	hookRes3 := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := svc.Permissions().Register(serveCtx, nil, proto.PermissionRegisterParams{
+			LaunchToken: launchTok,
+			SessionID:   "main-cc-1",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"echo sub3"}`),
+			AgentID:     "sub-e2e-3",
+			AgentType:   "Explore",
+			HoldSeconds: 30,
+		})
+		hookRes3 <- res
+	}()
+	var n3 notify.Note
+	select {
+	case n3 = <-gotNotifyCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing notification for subagent request 3")
+	}
+	if n3.Answer == "" {
+		t.Fatalf("subagent 3 notification missing quick-reply token: %+v", n3)
+	}
+	pushResp := alice.do("POST", "/api/alerts/answer", map[string]any{
+		"token": n3.Answer,
+		"key":   "1",
+	})
+	mustStatus(t, pushResp, http.StatusOK, "quick-reply allow subagent 3")
+	select {
+	case hr := <-hookRes3:
+		if hr.Action != proto.PermissionActionDecision || !strings.Contains(string(hr.Output), `"allow"`) {
+			t.Fatalf("subagent 3 hook result = %+v, want allow decision", hr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subagent 3 hook did not unblock after push quick-reply")
+	}
+
+	// Verify audit logs for both session.permission_answer (subagent + agent_type) and session.permission_to_terminal.
+	ansAudit := admin.do("GET", "/api/admin/audit?action=session.permission_answer", nil)
+	mustStatus(t, ansAudit, http.StatusOK, "audit permission_answer")
+	rawAns := string(ansAudit.Body)
+	if !strings.Contains(rawAns, `"subagent":true`) || !strings.Contains(rawAns, `"agent_type":"Explore"`) {
+		t.Fatalf("permission_answer audit missing subagent/agent_type: %s", rawAns)
+	}
+	relAudit := admin.do("GET", "/api/admin/audit?action=session.permission_to_terminal", nil)
+	mustStatus(t, relAudit, http.StatusOK, "audit permission_to_terminal")
+	rawRel := string(relAudit.Body)
+	if !strings.Contains(rawRel, `"session.permission_to_terminal"`) || !strings.Contains(rawRel, `"subagent":true`) || !strings.Contains(rawRel, `"agent_type":"general-purpose"`) {
+		t.Fatalf("permission_to_terminal audit missing expected fields: %s", rawRel)
 	}
 }

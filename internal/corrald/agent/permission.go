@@ -49,6 +49,7 @@ type PermissionRegistryOptions struct {
 	Logger               *slog.Logger
 	MaxPending           int
 	HoldTimeout          time.Duration
+	SubagentHoldTimeout  time.Duration
 	PollInterval         time.Duration
 	FallbackScanInterval time.Duration
 	NowFn                func() time.Time
@@ -84,10 +85,11 @@ type permAdmission struct {
 	params proto.PermissionRegisterParams
 }
 
-// PermissionRegistry holds pending main-agent Claude Code PermissionRequest
-// hooks on the host, broadcasts request/resolved events to gateways, accepts
-// first-decision-wins answers, and releases hooks when answered in the
-// terminal, when the hook connection closes, or when the hold deadline expires.
+// PermissionRegistry holds pending Claude Code PermissionRequest hooks
+// (main agent and subagent) on the host, broadcasts request/resolved events to
+// gateways, accepts first-decision-wins answers, supports explicit release to
+// the terminal, and releases hooks when answered in the terminal (main agent),
+// when the hook connection closes, or when the hold deadline expires.
 type PermissionRegistry struct {
 	val                  *PathValidator
 	rd                   *capReader
@@ -95,6 +97,7 @@ type PermissionRegistry struct {
 	log                  *slog.Logger
 	maxPending           int
 	holdTimeout          time.Duration
+	subagentHoldTimeout  time.Duration
 	pollInterval         time.Duration
 	fallbackScanInterval time.Duration
 	nowFn                func() time.Time
@@ -118,6 +121,10 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 	if holdTimeout <= 0 {
 		holdTimeout = DefaultPermissionHoldTimeout
 	}
+	subagentHoldTimeout := opts.SubagentHoldTimeout
+	if subagentHoldTimeout <= 0 {
+		subagentHoldTimeout = time.Duration(proto.DefaultPermissionSubagentHoldSec) * time.Second
+	}
 	pollInterval := opts.PollInterval
 	if pollInterval <= 0 {
 		pollInterval = DefaultPermissionPollInterval
@@ -137,6 +144,7 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 		log:                  opts.Logger,
 		maxPending:           maxPending,
 		holdTimeout:          holdTimeout,
+		subagentHoldTimeout:  subagentHoldTimeout,
 		pollInterval:         pollInterval,
 		fallbackScanInterval: fallbackScanInterval,
 		nowFn:                nowFn,
@@ -181,6 +189,27 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	if len(toolInput) > 0 && !json.Valid(toolInput) {
 		return proto.PermissionRegisterParams{}, "invalid_tool_input"
 	}
+	agentID := strings.TrimSpace(params.AgentID)
+	agentType := strings.TrimSpace(params.AgentType)
+	holdSeconds := params.HoldSeconds
+	if agentID == "" {
+		// Main-session --agent runs carry agent_type without agent_id; treat as main agent.
+		agentType = ""
+		holdSeconds = 0
+	} else {
+		if len(agentID) > proto.MaxPermissionAgentIDBytes || len(agentType) > proto.MaxPermissionAgentTypeBytes {
+			return proto.PermissionRegisterParams{}, "input_too_large"
+		}
+		if hasPermControlChar(agentID) || hasPermControlChar(agentType) {
+			return proto.PermissionRegisterParams{}, "invalid_agent_metadata"
+		}
+		if holdSeconds < 0 {
+			return proto.PermissionRegisterParams{}, "invalid_hold_seconds"
+		}
+		if holdSeconds > proto.MaxPermissionSubagentHoldSec {
+			holdSeconds = proto.MaxPermissionSubagentHoldSec
+		}
+	}
 	return proto.PermissionRegisterParams{
 		LaunchToken:           launchToken,
 		SessionID:             sessionID,
@@ -192,7 +221,19 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		ToolName:              toolName,
 		ToolInput:             toolInput,
 		PermissionSuggestions: params.PermissionSuggestions,
+		AgentID:               agentID,
+		AgentType:             agentType,
+		HoldSeconds:           holdSeconds,
 	}, ""
+}
+
+func hasPermControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // Admit runs synchronously on the daemon connection reader loop BEFORE starting
@@ -275,19 +316,38 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		}
 	}()
 
-	// Capture the transcript baseline after passing admission limits so earlier
-	// answered calls with the same tool_name/tool_input in the same turn never
-	// falsely resolve this hook.
-	tracker := convo.ClaudePermissionTracker{
-		ToolName:  clean.ToolName,
-		ToolInput: clean.ToolInput,
-		ToolUseID: clean.ToolUseID,
+	isSubagent := clean.AgentID != ""
+	holdDur := r.holdTimeout
+	if isSubagent {
+		if clean.HoldSeconds > 0 {
+			holdDur = time.Duration(clean.HoldSeconds) * time.Second
+		} else {
+			holdDur = r.subagentHoldTimeout
+		}
 	}
-	txCache := &permTranscriptCache{}
-	tail, tailOK := r.readTranscriptTailCached(clean.TranscriptPath, clean.SessionID, txCache)
+
+	// Capture the transcript baseline for main-agent requests so earlier
+	// answered calls with the same tool_name/tool_input in the same turn never
+	// falsely resolve this hook. Subagent requests cannot be answered in the
+	// terminal while held and do not read sidechain transcripts.
+	var (
+		tracker convo.ClaudePermissionTracker
+		txCache *permTranscriptCache
+		tail    []byte
+		tailOK  bool
+	)
+	if !isSubagent {
+		tracker = convo.ClaudePermissionTracker{
+			ToolName:  clean.ToolName,
+			ToolInput: clean.ToolInput,
+			ToolUseID: clean.ToolUseID,
+		}
+		txCache = &permTranscriptCache{}
+		tail, tailOK = r.readTranscriptTailCached(clean.TranscriptPath, clean.SessionID, txCache)
+	}
 
 	now := r.nowFn()
-	expiresAt := now.Add(r.holdTimeout)
+	expiresAt := now.Add(holdDur)
 	id := daemon.RandomHex(16)
 	info := proto.PermissionRequestInfo{
 		ID:             id,
@@ -299,17 +359,21 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		PermissionMode: clean.PermissionMode,
 		ToolName:       clean.ToolName,
 		ToolInput:      clean.ToolInput,
+		AgentID:        clean.AgentID,
+		AgentType:      clean.AgentType,
 		CreatedAtMs:    now.UnixMilli(),
 		ExpiresAtMs:    expiresAt.UnixMilli(),
 	}
 
-	r.mu.Lock()
-	claimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID)
-	r.mu.Unlock()
-	if tailOK {
-		tracker.InitExcluding(tail, claimed)
-	} else {
-		tracker.InitExcluding(nil, claimed)
+	if !isSubagent {
+		r.mu.Lock()
+		claimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID)
+		r.mu.Unlock()
+		if tailOK {
+			tracker.InitExcluding(tail, claimed)
+		} else {
+			tracker.InitExcluding(nil, claimed)
+		}
 	}
 
 	entry := &pendingPermEntry{
@@ -334,7 +398,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		r.mu.Unlock()
 		return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}, nil
 	}
-	if entry.tracker.MatchedID != "" && entry.tracker.ToolUseID == "" {
+	if !isSubagent && entry.tracker.MatchedID != "" && entry.tracker.ToolUseID == "" {
 		if latestClaimed := r.claimedToolUseIDsLocked("", clean.TranscriptPath, clean.SessionID); latestClaimed[entry.tracker.MatchedID] {
 			// Another concurrent hook claimed this tool_use_id while we parsed;
 			// re-init with the updated exclusion set so they do not share an ID.
@@ -348,8 +412,8 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	r.mu.Unlock()
 
 	if r.log != nil {
-		// Never log tool_input or launch_token; log only request id and validated tool name.
-		r.log.Info("permission request registered", "id", id, "tool", clean.ToolName)
+		// Never log tool_input or launch_token; log only request id, tool name, and subagent metadata.
+		r.log.Info("permission request registered", "id", id, "tool", clean.ToolName, "subagent", isSubagent, "agent_type", clean.AgentType)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionRequest, info)
@@ -361,12 +425,12 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		connDone = conn.Done()
 		connReadClosed = conn.ReadClosed()
 	}
-	timer := time.NewTimer(r.holdTimeout)
+	timer := time.NewTimer(holdDur)
 	defer timer.Stop()
 
 	var pollC <-chan time.Time
 	var ticker *time.Ticker
-	if info.TranscriptPath != "" || isSafeSessionLogID(info.SessionID) {
+	if !isSubagent && (info.TranscriptPath != "" || isSafeSessionLogID(info.SessionID)) {
 		ticker = time.NewTicker(r.pollInterval)
 		defer ticker.Stop()
 		pollC = ticker.C
@@ -597,7 +661,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	transcriptPath := entry.info.TranscriptPath
 	sessionID := entry.info.SessionID
 	txCache := entry.txCache
-	if transcriptPath != "" || sessionID != "" {
+	if entry.info.AgentID == "" && (transcriptPath != "" || sessionID != "") {
 		r.mu.Unlock()
 		tail, tailOK := r.readTranscriptTailCached(transcriptPath, sessionID, txCache)
 		r.mu.Lock()
@@ -649,7 +713,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	r.mu.Unlock()
 
 	if r.log != nil {
-		r.log.Info("permission request decided", "id", id, "tool", info.ToolName, "behavior", behavior)
+		r.log.Info("permission request decided", "id", id, "tool", info.ToolName, "behavior", behavior, "subagent", info.AgentID != "", "agent_type", info.AgentType)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
@@ -658,6 +722,8 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
 			ToolName:       info.ToolName,
+			AgentID:        info.AgentID,
+			AgentType:      info.AgentType,
 			Reason:         proto.PermissionReasonCorral,
 			Behavior:       behavior,
 		})
@@ -666,6 +732,58 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		OK:         true,
 		ID:         id,
 		ResolvedBy: proto.PermissionReasonCorral,
+	}, nil
+}
+
+// Release releases a pending PermissionRequest hook immediately with no output
+// so Claude Code falls back to its terminal dialog.
+func (r *PermissionRegistry) Release(params proto.PermissionReleaseParams) (*proto.PermissionReleaseResult, *proto.RPCError) {
+	id := strings.TrimSpace(params.ID)
+	if id == "" {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing request id"}
+	}
+	assertDeclaredAction(proto.ActionAnswerCard)
+
+	r.mu.Lock()
+	entry, ok := r.pending[id]
+	if !ok {
+		rec, wasResolved := r.resolved[id]
+		r.mu.Unlock()
+		if wasResolved {
+			return nil, alreadyResolvedRPCError(rec.reason)
+		}
+		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
+	}
+	if connIsDead(entry.conn) {
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: proto.PermissionReasonClosed,
+		}, proto.PermissionReasonClosed, "")
+		r.mu.Unlock()
+		r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
+		return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
+	}
+	if !r.nowFn().Before(entry.expiresAt) {
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: proto.PermissionReasonTimeout,
+		}, proto.PermissionReasonTimeout, "")
+		r.mu.Unlock()
+		r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+		return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+	}
+
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+		Action: proto.PermissionActionRelease,
+		Reason: proto.PermissionReasonToTerminal,
+	}, proto.PermissionReasonToTerminal, "")
+	r.mu.Unlock()
+
+	r.logAndEmitResolved(info, proto.PermissionReasonToTerminal, "")
+	return &proto.PermissionReleaseResult{
+		OK:         true,
+		ID:         id,
+		ResolvedBy: proto.PermissionReasonToTerminal,
 	}, nil
 }
 
@@ -702,7 +820,7 @@ func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, re
 
 func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo, reason, behavior string) {
 	if r.log != nil {
-		r.log.Info("permission request released", "id", info.ID, "tool", info.ToolName, "reason", reason)
+		r.log.Info("permission request released", "id", info.ID, "tool", info.ToolName, "reason", reason, "subagent", info.AgentID != "", "agent_type", info.AgentType)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
@@ -711,6 +829,8 @@ func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
 			ToolName:       info.ToolName,
+			AgentID:        info.AgentID,
+			AgentType:      info.AgentType,
 			Reason:         reason,
 			Behavior:       behavior,
 		})

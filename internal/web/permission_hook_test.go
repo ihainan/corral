@@ -2,16 +2,19 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ihainan/corral/internal/askhook"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/vault"
@@ -1241,4 +1244,300 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		"behavior":   "allow",
 	})
 	mustStatus(t, respWrong, http.StatusNotFound, "wrong pane on restored herdr tab refused")
+}
+
+func TestPermissionHookSubagentSettingsAndLaunchFlag(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Default value is 30 seconds before any setting is saved.
+	if got := h.srv.subagentPermHoldSeconds(context.Background(), uid); got != 30 {
+		t.Fatalf("default subagentPermHoldSeconds = %d, want 30", got)
+	}
+
+	patch := func(seq int, val any) resp {
+		return admin.do("PATCH", "/api/me/settings", map[string]any{
+			"user":   uid,
+			"writer": "subperm-test",
+			"seq":    seq,
+			"set":    map[string]any{"subagentPermHold": val},
+		})
+	}
+
+	// All allowed choices round-trip cleanly through PATCH + GET + server reader.
+	seq := 1
+	for _, want := range []int{0, 15, 30, 60, 120, 300, 600} {
+		mustStatus(t, patch(seq, want), http.StatusOK, "valid subagentPermHold")
+		seq++
+		gotJSON := admin.do("GET", "/api/me/settings", nil).json()
+		if gotJSON["subagentPermHold"] != float64(want) {
+			t.Fatalf("GET /api/me/settings subagentPermHold = %v, want %d", gotJSON["subagentPermHold"], want)
+		}
+		if got := h.srv.subagentPermHoldSeconds(context.Background(), uid); got != want {
+			t.Fatalf("subagentPermHoldSeconds = %d, want %d", got, want)
+		}
+	}
+
+	// Invalid values are rejected with 400.
+	for _, bad := range []any{-1, 10, 45, 900, "30", true} {
+		if r := patch(seq, bad); r.Status != http.StatusBadRequest {
+			t.Fatalf("subagentPermHold=%v status=%d, want 400", bad, r.Status)
+		}
+		seq++
+	}
+
+	// Gateway passes --subagent-hold ONLY when corrald advertises permission_hook_subagent.
+	tok := "abcdefghijklmnopqrstuvwxyz012345"
+	withoutCap := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     false,
+		permHookSubagentHold: 60,
+	})
+	joinedWithout := strings.Join(withoutCap, " ")
+	if strings.Contains(joinedWithout, "--subagent-hold") {
+		t.Fatalf("agentArgs passed --subagent-hold without permission_hook_subagent capability: %s", joinedWithout)
+	}
+	if !strings.Contains(joinedWithout, "hook permission-request") {
+		t.Fatalf("agentArgs missing base hook command: %s", joinedWithout)
+	}
+
+	withCap := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     true,
+		permHookSubagentHold: 120,
+	})
+	joinedWith := strings.Join(withCap, " ")
+	if !strings.Contains(joinedWith, "--subagent-hold 120") {
+		t.Fatalf("agentArgs missing --subagent-hold 120 when capability advertised: %s", joinedWith)
+	}
+
+	withZero := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     true,
+		permHookSubagentHold: 0,
+	})
+	joinedZero := strings.Join(withZero, " ")
+	if !strings.Contains(joinedZero, "--subagent-hold 0") {
+		t.Fatalf("agentArgs missing --subagent-hold 0 when hold is 0: %s", joinedZero)
+	}
+}
+
+func TestPermissionHookSubagentMultiCardAndSubThread(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var storeObj permHookStore
+	storeObj.signer = testPermVault(t, 0x33)
+	storeObj.nowFn = func() time.Time { return now }
+
+	tgt := permLaunchTarget{
+		OwnerID:        1,
+		HostID:         2,
+		HerdrSocket:    "/tmp/h-sub.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+		CreatedAt:      now,
+	}
+	tok, err := storeObj.mintLaunchToken(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register two concurrent subagent requests out of ID order (arrival order: req-b then req-a).
+	storeObj.upsertRequest(1, 2, proto.PermissionRequestInfo{
+		ID:          "req-b",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		AgentID:     "sub-111",
+		AgentType:   "Explore",
+		CreatedAtMs: now.UnixMilli(),
+		ExpiresAtMs: now.Add(30 * time.Second).UnixMilli(),
+	}, tgt)
+	now = now.Add(2 * time.Second)
+	storeObj.upsertRequest(1, 2, proto.PermissionRequestInfo{
+		ID:          "req-a",
+		LaunchToken: tok,
+		ToolName:    "AskUserQuestion",
+		ToolInput:   json.RawMessage(`{"questions":[{"question":"Proceed?"}]}`),
+		AgentID:     "sub-222",
+		AgentType:   "general-purpose",
+		CreatedAtMs: now.UnixMilli(),
+		ExpiresAtMs: now.Add(30 * time.Second).UnixMilli(),
+	}, tgt)
+
+	ctx := herdrPermCtx(1, 2, "sess-1", "/tmp/h-sub.sock", "w1", "w1:p1")
+
+	// Parent conversation sees both cards ordered by arrival (req-b first, req-a second).
+	parentReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "")
+	if len(parentReqs) != 2 || parentReqs[0].ID != "req-b" || parentReqs[1].ID != "req-a" {
+		t.Fatalf("parentReqs = %+v, want [req-b, req-a]", parentReqs)
+	}
+	if parentReqs[0].AgentType != "Explore" || parentReqs[0].RemainingMs == nil || *parentReqs[0].RemainingMs != 28000 {
+		t.Fatalf("req-b metadata/remaining = %+v", parentReqs[0])
+	}
+
+	// Subagent sub-222 thread sees ONLY its own card (req-a).
+	subReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "sub-222")
+	if len(subReqs) != 1 || subReqs[0].ID != "req-a" || subReqs[0].AgentID != "sub-222" {
+		t.Fatalf("sub-222 reqs = %+v, want [req-a]", subReqs)
+	}
+	// Unrelated subagent thread sees none.
+	otherReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "sub-999")
+	if len(otherReqs) != 0 {
+		t.Fatalf("sub-999 reqs = %+v, want empty", otherReqs)
+	}
+}
+
+func TestPermissionHookSubagentNotificationOnRegistration(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sshSrv := h.sshServer(t.TempDir())
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "subnotify-host", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, hr, 201, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	var (
+		mu    sync.Mutex
+		notes []notify.Note
+		gotCh = make(chan notify.Note, 8)
+	)
+	origSendHook := sendAlertHook
+	sendAlertHook = func(userID int64, note notify.Note) bool {
+		if userID != uid {
+			return false
+		}
+		mu.Lock()
+		notes = append(notes, note)
+		mu.Unlock()
+		gotCh <- note
+		return true
+	}
+	t.Cleanup(func() { sendAlertHook = origSendHook })
+
+	tgt := permLaunchTarget{
+		OwnerID:        uid,
+		HostID:         hostID,
+		HerdrSocket:    "/tmp/h-notify.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+		CreatedAt:      time.Now(),
+	}
+	tok, err := h.srv.permHooks.mintLaunchToken(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []gw.HostUserRef{{UserID: uid, HostID: hostID}}
+
+	// 1. Main-agent request does NOT fire the subagent registration notification.
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-main-no-notify",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	select {
+	case n := <-gotCh:
+		t.Fatalf("unexpected notification for main-agent request: %+v", n)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 2. Subagent tool approval fires notification with quick-reply actions (1=Allow, 2=Deny).
+	subReq := proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-1",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"git status"}`),
+		AgentID:     "sub-abc",
+		AgentType:   "Explore",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	}
+	h.srv.onCorraldPermissionRequest(refs, subReq)
+	var n1 notify.Note
+	select {
+	case n1 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent registration notification")
+	}
+	if !n1.Subagent || n1.Kind != "needs" || n1.SummaryKind != notify.SummaryNeeds {
+		t.Fatalf("unexpected subagent note metadata: %+v", n1)
+	}
+	if !strings.Contains(n1.Title, "Explore") || !strings.Contains(n1.Body, "git status") {
+		t.Fatalf("subagent note missing agent_type or command: title=%q body=%q", n1.Title, n1.Body)
+	}
+	if len(n1.Actions) != 2 || n1.Actions[0].Action != "1" || n1.Actions[1].Action != "2" || n1.Answer == "" {
+		t.Fatalf("expected Allow/Deny quick-reply actions on verbatim Bash approval, got actions=%+v answer=%q", n1.Actions, n1.Answer)
+	}
+
+	// Duplicate event for the same req ID must NOT re-notify.
+	h.srv.onCorraldPermissionRequest(refs, subReq)
+	select {
+	case dup := <-gotCh:
+		t.Fatalf("duplicate notification sent on replay: %+v", dup)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 3. Subagent AskUserQuestion fires notification WITHOUT quick-reply actions (tapping opens conversation).
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-q",
+		LaunchToken: tok,
+		ToolName:    "AskUserQuestion",
+		ToolInput:   json.RawMessage(`{"questions":[{"question":"Which database engine?"}]}`),
+		AgentID:     "sub-def",
+		AgentType:   "Plan",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	})
+	var n2 notify.Note
+	select {
+	case n2 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent question notification")
+	}
+	if len(n2.Actions) != 0 || n2.Answer != "" {
+		t.Fatalf("AskUserQuestion notification should not carry quick-reply buttons: actions=%+v answer=%q", n2.Actions, n2.Answer)
+	}
+	if !strings.Contains(n2.Body, "Which database engine?") {
+		t.Fatalf("question text missing from body: %q", n2.Body)
+	}
+
+	// 4. Respects user notification settings: notifySubagents="off" suppresses notification.
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user":   uid,
+		"writer": "subnotify-test",
+		"seq":    1,
+		"set":    map[string]any{"notifySubagents": "off"},
+	}), http.StatusOK, "disable subagent notifications")
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-off",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		AgentID:     "sub-ghi",
+		AgentType:   "Explore",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	})
+	select {
+	case sup := <-gotCh:
+		t.Fatalf("notification sent despite notifySubagents=off: %+v", sup)
+	case <-time.After(150 * time.Millisecond):
+	}
 }
