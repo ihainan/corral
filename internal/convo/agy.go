@@ -92,8 +92,8 @@ const (
 
 func NewAgy() *Agy { return &Agy{} }
 
-func (c *Agy) Rev() int         { return c.rev }
-func (c *Agy) Title() string    { return c.title }
+func (c *Agy) Rev() int      { return c.rev }
+func (c *Agy) Title() string { return c.title }
 func (c *Agy) SetTitle(t string) {
 	if c.title == "" && t != "" {
 		c.title = clip(clean(firstLineOf(t)), maxTitle)

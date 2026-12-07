@@ -79,8 +79,8 @@ func worktreeBranchOK(b string) bool {
 }
 
 const (
-	newAgentWait  = 45 * time.Second // herdr's wait for the agent to be ready
-	newAgentKept  = 10 * time.Minute // a request's answer, kept for it said again
+	newAgentWait   = 45 * time.Second // herdr's wait for the agent to be ready
+	newAgentKept   = 10 * time.Minute // a request's answer, kept for it said again
 	maxAgentLabel  = 40
 	maxAgentDir    = 1024
 	maxDevinPrompt = 32 << 10
@@ -115,8 +115,8 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
 		// (fork, Codex's: rewound in its own terminal to before the person's
 		// message back-th from the last, its words at_text — codexRewind.)
-		Back     int    `json:"back"`
-		AtText   string `json:"at_text"`
+		Back           int    `json:"back"`
+		AtText         string `json:"at_text"`
 		Clear          bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
 		Worktree       bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
 		WorktreeBranch string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
@@ -231,21 +231,21 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 // not), taking up a session of before (resume), or a copy of one (fork; of
 // it up to the message at, where at is given).
 type agentStart struct {
-	resume         string
-	fork           bool
-	at             string
-	worktree       bool
-	worktreeBranch string // optional custom branch for Herdr worktree.create
-	herdrWorktree  bool   // true when Herdr already created the git worktree workspace
-	back           int    // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
-	atText         string // (its words)
-	clear          bool   // (its input emptied once seen holding them)
-	parentPane     string // (optional herdr parent pane for corral_spawn lineage)
-	placement      string // ("workspace" or "split")
-	prompt         string // (optional initial prompt for new Devin sessions, passed after "--")
-	model          string // (optional validated startup model, passed via modelFlag[kind])
-	key            string // (idempotency key, reused as spawn evidence_key)
-	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
+	resume               string
+	fork                 bool
+	at                   string
+	worktree             bool
+	worktreeBranch       string // optional custom branch for Herdr worktree.create
+	herdrWorktree        bool   // true when Herdr already created the git worktree workspace
+	back                 int    // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
+	atText               string // (its words)
+	clear                bool   // (its input emptied once seen holding them)
+	parentPane           string // (optional herdr parent pane for corral_spawn lineage)
+	placement            string // ("workspace" or "split")
+	prompt               string // (optional initial prompt for new Devin sessions, passed after "--")
+	model                string // (optional validated startup model, passed via modelFlag[kind])
+	key                  string // (idempotency key, reused as spawn evidence_key)
+	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
 	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
 	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
@@ -434,10 +434,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	}
 	var (
-		spawnEnv    map[string]string
-		parentTerm  string
-		parentSess  string
-		hasParent   bool
+		spawnEnv   map[string]string
+		parentTerm string
+		parentSess string
+		hasParent  bool
 	)
 	if how.parentPane != "" {
 		if p, ok := s.herdrSocks.paneOf(sess.ID, how.parentPane); ok {

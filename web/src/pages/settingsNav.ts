@@ -9,7 +9,7 @@ export type SettingsCatId =
   | 'account'
   | 'subscriptions'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries' | 'keybar'
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries' | 'keybar' | 'tokens'
 
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
@@ -163,7 +163,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'account',
     group: 'account',
     labelKey: 'settings.cat.account',
-    keywords: 'account profile avatar display name password 2fa totp two step sign out logout 账户 账号 头像 个人资料 显示名称 密码 登录 两步验证 退出',
+    keywords: 'account profile avatar display name password 2fa totp two step sign out logout token pat api cli corralctl 账户 账号 头像 个人资料 显示名称 密码 登录 两步验证 退出 访问令牌 个人访问令牌 令牌 脚本',
     iconKey: 'user',
   },
   {
@@ -242,6 +242,12 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     labelKey: 'keybar.customizeTitle',
     keywords: 'custom keys keybar layout macro preset tmux long press builtin 自定义 按键栏 按键 布局 宏 预设 长按 内置',
   },
+  {
+    cat: 'account',
+    id: 'tokens',
+    labelKey: 'settings.sub.tokens',
+    keywords: 'token personal access token pat api v1 cli corralctl bearer script revoke 访问令牌 个人访问令牌 令牌 脚本 吊销',
+  },
 ]
 
 export const SETTINGS_ITEMS: SettingsItemDef[] = [
@@ -304,6 +310,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'password', cat: 'account', labelKey: 'settings.passwordRow', keywords: 'password change 修改密码 密码' },
   { id: 'sso', cat: 'account', labelKey: 'sso.row', keywords: 'sso oidc single sign on link unlink 单点登录 绑定' },
   { id: 'twoStep', cat: 'account', labelKey: 'totp.title', keywords: 'two step 2fa totp authenticator recovery 两步验证 验证码 恢复码' },
+  { id: 'accessTokens', cat: 'account', sub: 'tokens', labelKey: 'settings.sub.tokens', keywords: 'token personal access token pat api cli corralctl bearer script 访问令牌 个人访问令牌 令牌 脚本' },
   { id: 'signOut', cat: 'account', labelKey: 'nav.signOut', keywords: 'sign out logout log out exit session account 退出登录 退出 登出 注销 登录状态' },
 
   // Subscriptions

@@ -568,14 +568,12 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 
 	var sentMu sync.Mutex
 	var sentNotes []notify.Note
-	origHook := sendAlertHook
-	sendAlertHook = func(_ int64, note notify.Note) bool {
+	setSendAlertHook(t, func(_ int64, note notify.Note) bool {
 		sentMu.Lock()
 		sentNotes = append(sentNotes, note)
 		sentMu.Unlock()
 		return true
-	}
-	t.Cleanup(func() { sendAlertHook = origHook })
+	})
 
 	startCorraldInstall(t, admin, hostID)
 	waitCorraldState(t, admin, hostID, "running")
@@ -679,14 +677,12 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 
 	var sentMu sync.Mutex
 	var sentNotes []notify.Note
-	origHook := sendAlertHook
-	sendAlertHook = func(_ int64, note notify.Note) bool {
+	setSendAlertHook(t, func(_ int64, note notify.Note) bool {
 		sentMu.Lock()
 		sentNotes = append(sentNotes, note)
 		sentMu.Unlock()
 		return true
-	}
-	t.Cleanup(func() { sendAlertHook = origHook })
+	})
 
 	startCorraldInstall(t, admin, hostID)
 	waitCorraldState(t, admin, hostID, "running")
@@ -833,8 +829,7 @@ func TestCorraldScopeNotificationDedupByHashAndRetryOnDrop(t *testing.T) {
 	var mu sync.Mutex
 	allowSend := false
 	var delivered []notify.Note
-	origHook := sendAlertHook
-	sendAlertHook = func(_ int64, note notify.Note) bool {
+	setSendAlertHook(t, func(_ int64, note notify.Note) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		if !allowSend {
@@ -842,8 +837,7 @@ func TestCorraldScopeNotificationDedupByHashAndRetryOnDrop(t *testing.T) {
 		}
 		delivered = append(delivered, note)
 		return true
-	}
-	t.Cleanup(func() { sendAlertHook = origHook })
+	})
 
 	// 1. First attempt drops -> claim must be released so retry succeeds!
 	h.srv.onCorraldScopeConsentNeeded(uid, host.ID, "notif-box", "0.4.0", "hash-aaaa11112222", []string{"writes:extra"})
@@ -1215,10 +1209,10 @@ func TestCorraldMultiUserSharedDaemonAndAccountCleanup(t *testing.T) {
 	pidA := int(stA["running"].(map[string]any)["pid"].(float64))
 
 	// Bob checks status and connects -> shares the EXACT SAME daemon PID and single shared connection!
-	stB := waitCorraldState(t, bob, bobHost, "running")
+	_ = waitCorraldState(t, bob, bobHost, "running")
 	mustStatus(t, bob.do("POST", "/api/sessions", map[string]any{"host_id": bobHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "bob connect")
 	time.Sleep(200 * time.Millisecond)
-	stB = waitCorraldState(t, bob, bobHost, "running")
+	stB := waitCorraldState(t, bob, bobHost, "running")
 	pidB := int(stB["running"].(map[string]any)["pid"].(float64))
 	if pidA != pidB {
 		t.Fatalf("alice pid %d != bob pid %d; expected shared daemon", pidA, pidB)

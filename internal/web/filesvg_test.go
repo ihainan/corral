@@ -13,14 +13,14 @@ import (
 )
 
 // TestFilesSVG verifies the sandboxed SVG preview endpoint:
-// - only .svg regular files up to 1 MiB are served
-// - every security header enforces a scriptless opaque-origin sandbox
-//   (sandbox without allow-scripts/allow-same-origin, default-src 'none',
-//   style-src 'unsafe-inline', img-src data:, frame-ancestors 'none',
-//   X-Frame-Options: DENY, nosniff, no-store, no-referrer)
-// - unauthorized / cross-user / must-change-password / ended-session / invalid
-//   path / directory / FIFO responses match /files/text
-// - each served SVG is audited as file.svg
+//   - only .svg regular files up to 1 MiB are served
+//   - every security header enforces a scriptless opaque-origin sandbox
+//     (sandbox without allow-scripts/allow-same-origin, default-src 'none',
+//     style-src 'unsafe-inline', img-src data:, frame-ancestors 'none',
+//     X-Frame-Options: DENY, nosniff, no-store, no-referrer)
+//   - unauthorized / cross-user / must-change-password / ended-session / invalid
+//     path / directory / FIFO responses match /files/text
+//   - each served SVG is audited as file.svg
 func TestFilesSVG(t *testing.T) {
 	e := newFileEnv(t)
 

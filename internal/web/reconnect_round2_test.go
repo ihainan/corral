@@ -382,8 +382,8 @@ func TestReconnectWebSocketRejectsInputWhileReconnecting(t *testing.T) {
 // and prevents Reattach from restoring the session.
 func TestReconnectStopsOnLastLoginLogoutAndAdminLogoutAll(t *testing.T) {
 	cases := []struct {
-		name     string
-		signOut  func(t *testing.T, h *harness, admin, member *client, memberID int64)
+		name    string
+		signOut func(t *testing.T, h *harness, admin, member *client, memberID int64)
 	}{
 		{
 			name: "last_login_logout",

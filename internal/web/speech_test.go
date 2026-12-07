@@ -477,11 +477,11 @@ func TestSpeechUserAddressRules(t *testing.T) {
 		"http://10.0.0.5/v1",
 		"http://192.168.1.10/v1",
 		"http://172.16.0.1/v1",
-		"http://100.64.0.1/v1",          // CGNAT
-		"http://100.100.100.200/v1",     // Alibaba metadata
-		"http://169.254.169.254/v1",     // AWS/GCP/Azure metadata
-		"http://[fd00::1]/v1",           // IPv6 ULA
-		"http://[fd00:ec2::254]/v1",     // AWS IPv6 metadata
+		"http://100.64.0.1/v1",      // CGNAT
+		"http://100.100.100.200/v1", // Alibaba metadata
+		"http://169.254.169.254/v1", // AWS/GCP/Azure metadata
+		"http://[fd00::1]/v1",       // IPv6 ULA
+		"http://[fd00:ec2::254]/v1", // AWS IPv6 metadata
 	}
 	for _, u := range blockedURLs {
 		r := alice.do("PUT", "/api/speech/user-connection", map[string]any{
@@ -614,14 +614,14 @@ func makeSelfSignedCertForHost(t *testing.T, dnsName string) (tls.Certificate, *
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: dnsName},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{dnsName},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: dnsName},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{dnsName},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
@@ -971,12 +971,12 @@ func TestSpeechEnvLockedKeyBlocksURLChange(t *testing.T) {
 
 func TestSpeechConcurrentSaveConflict(t *testing.T) {
 	const (
-		urlA       = "https://speech-a.example.com/v1"
-		urlB       = "https://speech-b.example.com/v1"
-		keyA       = "sk-speech-key-A-1111"
-		keyB       = "sk-speech-key-B-2222"
-		orgKeyA    = "sk-org-speech-key-A-3333"
-		orgKeyB    = "sk-org-speech-key-B-4444"
+		urlA        = "https://speech-a.example.com/v1"
+		urlB        = "https://speech-b.example.com/v1"
+		keyA        = "sk-speech-key-A-1111"
+		keyB        = "sk-speech-key-B-2222"
+		orgKeyA     = "sk-org-speech-key-A-3333"
+		orgKeyB     = "sk-org-speech-key-B-4444"
 		conflictMsg = "settings were modified elsewhere; please reopen and try again"
 	)
 

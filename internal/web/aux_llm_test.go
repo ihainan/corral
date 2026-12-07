@@ -989,25 +989,25 @@ func TestAuxLLMIPv6ZoneGlobalUnicastAndProxyValidation(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		"0.0.0.1",           // RFC 1122 "this network" (0.0.0.0/8)
-		"0.0.0.0",           // unspecified
-		"fec0::1",           // deprecated IPv6 site-local
-		"100::1",            // RFC 6666 discard-only
-		"5f00::1",           // SRv6
-		"100.64.0.1",        // CGNAT
-		"168.63.129.16",     // Azure WireServer
-		"240.0.0.1",         // reserved
-		"2001:db8::1",       // documentation
-		"3fff::1",           // documentation
-		"192.0.2.1",         // TEST-NET-1
-		"10.0.0.1",          // RFC1918
-		"127.0.0.1",         // loopback
-		"169.254.169.254",   // link-local metadata
-		"64:ff9b::a00:1",    // NAT64 embedding private 10.0.0.1
-		"64:ff9b::0:1",      // NAT64 embedding 0.0.0.1
-		"64:ff9b::7f00:1",   // NAT64 embedding 127.0.0.1
+		"0.0.0.1",            // RFC 1122 "this network" (0.0.0.0/8)
+		"0.0.0.0",            // unspecified
+		"fec0::1",            // deprecated IPv6 site-local
+		"100::1",             // RFC 6666 discard-only
+		"5f00::1",            // SRv6
+		"100.64.0.1",         // CGNAT
+		"168.63.129.16",      // Azure WireServer
+		"240.0.0.1",          // reserved
+		"2001:db8::1",        // documentation
+		"3fff::1",            // documentation
+		"192.0.2.1",          // TEST-NET-1
+		"10.0.0.1",           // RFC1918
+		"127.0.0.1",          // loopback
+		"169.254.169.254",    // link-local metadata
+		"64:ff9b::a00:1",     // NAT64 embedding private 10.0.0.1
+		"64:ff9b::0:1",       // NAT64 embedding 0.0.0.1
+		"64:ff9b::7f00:1",    // NAT64 embedding 127.0.0.1
 		"64:ff9b::a9fe:a9fe", // NAT64 embedding 169.254.169.254
-		"64:ff9b::6440:1",   // NAT64 embedding CGNAT 100.64.0.1
+		"64:ff9b::6440:1",    // NAT64 embedding CGNAT 100.64.0.1
 		"64:ff9b::808:808%eth0",
 	} {
 		a := netip.MustParseAddr(raw)
@@ -1727,12 +1727,12 @@ func TestAuxLLMEnvLockedKeyBlocksURLChange(t *testing.T) {
 
 func TestAuxLLMConcurrentSaveConflict(t *testing.T) {
 	const (
-		urlA       = "https://aux-a.example.com/v1"
-		urlB       = "https://aux-b.example.com/v1"
-		keyA       = "sk-aux-key-A-1111"
-		keyB       = "sk-aux-key-B-2222"
-		orgKeyA    = "sk-org-aux-key-A-3333"
-		orgKeyB    = "sk-org-aux-key-B-4444"
+		urlA        = "https://aux-a.example.com/v1"
+		urlB        = "https://aux-b.example.com/v1"
+		keyA        = "sk-aux-key-A-1111"
+		keyB        = "sk-aux-key-B-2222"
+		orgKeyA     = "sk-org-aux-key-A-3333"
+		orgKeyB     = "sk-org-aux-key-B-4444"
 		conflictMsg = "settings were modified elsewhere; please reopen and try again"
 	)
 

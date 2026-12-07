@@ -44,10 +44,6 @@ type fakeNotifyCorrald struct {
 	unwatchCh    chan struct{}
 }
 
-func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
-	return startFakeNotifyCorraldWithToken(t, "")
-}
-
 func startFakeNotifyCorraldWithToken(t *testing.T, instanceToken string) *fakeNotifyCorrald {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "corral-wn-*")

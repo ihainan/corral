@@ -294,10 +294,6 @@ func convoLocateCommand(mode, tmuxName, tmuxPane string) string {
 	return convoLocateWith(mode, tmuxName, tmuxPane, "", "")
 }
 
-func convoLocateTmuxCommand(tmuxName, tmuxSessionID, tmuxPane string) string {
-	return convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, "", "", tmuxPane)
-}
-
 func convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, tmuxServerPID, tmuxSocketPath, tmuxPane string) string {
 	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
 		tmuxSessionID = ""
@@ -2240,12 +2236,8 @@ func (c *convoClaims) ownsOn(hostKey, sid string, p procID) bool {
 	return ok && was.pid != 0 && was.of() == p
 }
 
-// ownedByAnother: the conversation was found to be another Codex's, one
+// ownedByAnotherOn: the conversation was found to be another Codex's, one
 // running now.
-func (c *convoClaims) ownedByAnother(sid string, p procID, alive map[procID]bool) bool {
-	return c.ownedByAnotherOn("", sid, p, alive)
-}
-
 func (c *convoClaims) ownedByAnotherOn(hostKey, sid string, p procID, alive map[procID]bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2290,11 +2282,7 @@ func (c *convoClaims) takeOn(hostKey, sid string, p procID, started int64, alive
 	return c.set(k, convoClaim{pid: p.pid, start: p.start, seen: now, disputed: ok && (was.pid == 0 || was.disputed), host: hostKey})
 }
 
-// contested: it could be either of two (and is of none yet, or was once).
-func (c *convoClaims) contested(sid string) bool {
-	return c.contestedOn("", sid)
-}
-
+// contestedOn: it could be either of two (and is of none yet, or was once).
 func (c *convoClaims) contestedOn(hostKey, sid string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2327,12 +2315,6 @@ func (c *convoClaims) hostStateLocked(hostKey string) *convoHostAlive {
 		c.hosts[hostKey] = st
 	}
 	return st
-}
-
-// seeAlive: the Codexes a conversation the host's daemons hold is of, seen
-// running now (now: the host's clock), whichever is read.
-func (c *convoClaims) seeAlive(l convoLocated, alive map[procID]bool, now int64) {
-	c.seeAliveOn("", l, alive, now)
 }
 
 // seeAliveOn updates liveness for claims belonging to hostKey and records
@@ -3251,6 +3233,24 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	q := r.URL.Query()
+	pane := q.Get("pane")
+	gen, _ := strconv.ParseInt(q.Get("gen"), 10, 64)
+	rev, _ := strconv.Atoi(q.Get("rev"))
+	older := q.Get("older") == "1"
+	look := q.Get("look")
+	ans, ok := s.readConversation(w, r, sess, pane, gen, rev, older, look)
+	if !ok {
+		return
+	}
+	if !ans.Available {
+		writeJSON(w, http.StatusOK, ans)
+		return
+	}
+	writeJSONCompressed(w, r, http.StatusOK, ans)
+}
+
+func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *term.Session, pane string, gen int64, rev int, older bool, look string) (*convoAnswer, bool) {
 	perfStart := time.Now()
 	perfOutcome := "ok"
 	q := r.URL.Query()
@@ -3261,21 +3261,15 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			s.perf.Count("convo.read.trigger", perfTrigger, sess.HostID)
 		}
 	}()
-	pane := q.Get("pane")
 	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
 		perfOutcome = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
-		return
+		return nil, false
 	}
-	gen, _ := strconv.ParseInt(q.Get("gen"), 10, 64)
-	rev, _ := strconv.Atoi(q.Get("rev"))
-	older := q.Get("older") == "1"
-	look := q.Get("look")
 	w.Header().Set("Cache-Control", "no-store")
 	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
-		writeJSON(w, http.StatusOK, convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}})
-		return
+		return &convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}}, true
 	}
 	// For explicit tmux pane reads, reject immediately if a fresh watcher
 	// snapshot already knows the pane moved out; if we hold cached binding/log
@@ -3300,12 +3294,12 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
 					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
-					return
+					return nil, false
 				}
 				if errors.Is(err, errPaneMissing) {
 					perfOutcome = convoNoAgent
 					writeJSON(w, http.StatusOK, convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}})
-					return
+					return nil, false
 				}
 				if needCachedCheck {
 					s.recordCorraldHintSessionError(sess, HintOpStatus, err)
@@ -3317,7 +3311,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 						perfOutcome = "host_error"
 						writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
 					}
-					return
+					return nil, false
 				}
 				// Live check could not be confirmed: fail closed by hiding Codex cards
 				// without returning 500 for the conversation read.
@@ -3330,12 +3324,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
 					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
-					return
+					return nil, false
 				}
 				if errors.Is(err, errPaneMissing) {
 					perfOutcome = convoNoAgent
-					writeJSON(w, http.StatusOK, convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}})
-					return
+					return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
 				}
 				s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 				s.logConvoReadWarn(sess, pane, "", "verify_pane", perfStart, err)
@@ -3346,7 +3339,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 					perfOutcome = "host_error"
 					writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
 				}
-				return
+				return nil, false
 			}
 		}
 	}
@@ -3396,7 +3389,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err := r.Context().Err(); err != nil {
 		s.logConvoReadWarn(sess, pane, st.agent, "lock", reqStart, err)
-		return
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
@@ -3437,7 +3430,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errPaneForbidden) {
 				perfOutcome = "forbidden"
 				writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
-				return
+				return nil, false
 			}
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 			s.logConvoReadWarn(sess, pane, st.agent, "locate", reqStart, err)
@@ -3448,7 +3441,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				perfOutcome = "host_error"
 				writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
 			}
-			return
+			return nil, false
 		}
 	}
 	s.recordConvoHintBinding(sess, pane, st)
@@ -3506,8 +3499,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.attachConversationPermission(sess, pane, st, &ans)
-		writeJSON(w, http.StatusOK, ans)
-		return
+		return &ans, true
 	}
 	prevRev := 0
 	if st.parser != nil {
@@ -3529,13 +3521,12 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		perfOutcome = convoReadErrOutcome(err)
 		s.logConvoReadWarn(sess, pane, st.agent, readStage, reqStart, err)
 		writeFileError(w, err)
-		return
+		return nil, false
 	}
 	if st.reason != "" { // (found reading: OpenCode's, with no python3)
 		perfOutcome = st.reason
 		ans.Reason = st.reason
-		writeJSON(w, http.StatusOK, ans)
-		return
+		return &ans, true
 	}
 	grew := st.parser != nil && st.parser.Rev() != prevRev
 	if grew {
@@ -3739,18 +3730,17 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
 					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
-					return
+					return nil, false
 				}
 				if errors.Is(err, errPaneMissing) {
 					perfOutcome = convoNoAgent
-					writeJSON(w, http.StatusOK, convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}})
-					return
+					return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
 				}
 				stripCodexPermissionRequests(&ans)
 			}
 		}
 	}
-	writeJSONCompressed(w, r, http.StatusOK, ans)
+	return &ans, true
 }
 
 // safeConvoErrKind maps a conversation read/locate failure to a stable,
@@ -3816,16 +3806,6 @@ type convoScans struct {
 	m    map[string]*convoScan
 	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
 	now  func() time.Time      // optional clock override for tests
-}
-
-func (c *convoScans) nowTime() time.Time {
-	c.mu.Lock()
-	fn := c.now
-	c.mu.Unlock()
-	if fn != nil {
-		return fn()
-	}
-	return time.Now()
 }
 
 type convoScan struct {
@@ -3916,19 +3896,10 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 // scan is available and the caller's rate-limit gate declines starting one.
 var errScanRateLimited = errors.New("conversation scan rate-limited")
 
-// run gives the output of the scan cmd on sess's host, when it was made
+// runWithGate gives the output of the scan cmd on sess's host, when it was made
 // and when it began: one made within convoScanShared, or the one under
 // way, else a new one (not bound to the asking request: others may be
 // waiting on it).
-func (c *convoScans) run(ctx context.Context, sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool, error) {
-	return c.runWith(ctx, sess, cmd, after, nil)
-}
-
-func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool)) ([]byte, time.Time, time.Time, bool, error) {
-	out, at, began, shared, _, err := c.runWithGate(ctx, sess, cmd, after, tryAlt, nil)
-	return out, at, began, shared, err
-}
-
 func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
 	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
@@ -6781,50 +6752,56 @@ func (s *Server) apiConversationSend(w http.ResponseWriter, r *http.Request) {
 	s.convoPress(w, r, "send")
 }
 
+type convoPressBody struct {
+	Pane    string `json:"pane"`
+	PID     int64  `json:"pid"`
+	Start   int64  `json:"start"`
+	Session string `json:"session"`
+	Text    string `json:"text"`   // (send)
+	Model   string `json:"model"`  // (model: as the picker names it)
+	Effort  string `json:"effort"` // (effort: a level of effortLevels)
+	Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
+	// (reply: the screen answered, as screen gave it, and the keys
+	// pressed (of replyKeys, up to 4) or the text typed and Enter.)
+	Digest     string   `json:"digest"`
+	Keys       []string `json:"keys"`
+	Choice     string   `json:"choice"`
+	InstanceID string   `json:"instance_id"`
+	// (reply, Claude Code's: the text pasted into the row its prompt
+	// lets the person write in — a question's "Type something.", a
+	// permission's amend, a plan's "Tell Claude what to change" — and
+	// no Enter: the page looks, then presses it. plans/5-claude-own-words.md)
+	Fill bool `json:"fill"`
+	// Queue: (a message to Codex) queued after its turn, not into it.
+	Queue bool `json:"queue"`
+	// Immediate: (a message to Antigravity CLI) submitted with Alt+M to
+	// bypass queuing and join the current turn right away.
+	Immediate bool `json:"immediate"`
+	Live      bool `json:"live"` // (panel: the terminal shown as it is, not a panel of its own)
+	// (card: its key, and the card as the page shows it.)
+	Key  string     `json:"key"`
+	Card *convoCard `json:"card"`
+	// (box_draft: "send" or "clear", with the digest of the box/screen shown.)
+	Action string `json:"action"`
+	// (sent_missing: how long ago it was sent (ms, by the page's clock),
+	// and "log" to look only in the subagents' logs for where it went,
+	// not at the screen.)
+	Ago  int64  `json:"ago"`
+	Only string `json:"only"`
+}
+
 func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string) {
-	keys := convoKeys[what]
 	sess, ok := s.runningSession(w, r)
 	if !ok {
 		return
 	}
-	var b struct {
-		Pane    string `json:"pane"`
-		PID     int64  `json:"pid"`
-		Start   int64  `json:"start"`
-		Session string `json:"session"`
-		Text    string `json:"text"`   // (send)
-		Model   string `json:"model"`  // (model: as the picker names it)
-		Effort  string `json:"effort"` // (effort: a level of effortLevels)
-		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
-		// (reply: the screen answered, as screen gave it, and the keys
-		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
-		Digest     string   `json:"digest"`
-		Keys       []string `json:"keys"`
-		Choice     string   `json:"choice"`
-		InstanceID string   `json:"instance_id"`
-		// (reply, Claude Code's: the text pasted into the row its prompt
-		// lets the person write in — a question's "Type something.", a
-		// permission's amend, a plan's "Tell Claude what to change" — and
-		// no Enter: the page looks, then presses it. plans/5-claude-own-words.md)
-		Fill bool `json:"fill"`
-		// Queue: (a message to Codex) queued after its turn, not into it.
-		Queue bool `json:"queue"`
-		// Immediate: (a message to Antigravity CLI) submitted with Alt+M to
-		// bypass queuing and join the current turn right away.
-		Immediate bool `json:"immediate"`
-		Live      bool `json:"live"` // (panel: the terminal shown as it is, not a panel of its own)
-		// (card: its key, and the card as the page shows it.)
-		Key  string     `json:"key"`
-		Card *convoCard `json:"card"`
-		// (box_draft: "send" or "clear", with the digest of the box/screen shown.)
-		Action string `json:"action"`
-		// (sent_missing: how long ago it was sent (ms, by the page's clock),
-		// and "log" to look only in the subagents' logs for where it went,
-		// not at the screen.)
-		Ago  int64  `json:"ago"`
-		Only string `json:"only"`
-	}
+	var b convoPressBody
 	err := readJSON(r, &b)
+	s.convoPressWithBody(w, r, what, sess, b, err)
+}
+
+func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	keys := convoKeys[what]
 	var text string
 	var textCode string
 	textOK := true
@@ -6983,7 +6960,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		}
 		s.audit(r.WithContext(actx), keys.audit, sess.HostName, detail)
 	}()
-	expiry, err := s.auth.LoginExpiry(r.Context(), loginHash(r))
+	expiry, err := s.requestAuthDeadline(r)
 	if err != nil {
 		reason = "signed_out"
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
@@ -7011,7 +6988,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	defer untrack()
 	// A login ended meanwhile cancels the request: say that, not "the host".
 	signedOut := func() bool {
-		if _, err := s.auth.CheckLogin(context.WithoutCancel(r.Context()), loginHash(r)); err != nil {
+		if !s.requestAuthValid(context.WithoutCancel(r.Context()), r) {
 			reason = "signed_out"
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 			return true
@@ -7667,7 +7644,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				}
 				if instStatus != convo.InstanceOK || instID == "" {
 					ended.Done()
-					detail := string(instStatus)
+					var detail string
 					switch instStatus {
 					case convo.InstanceAmbiguous:
 						detail = "multiple_candidates"

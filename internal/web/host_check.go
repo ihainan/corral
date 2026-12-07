@@ -44,17 +44,17 @@ type hostCheckBody struct {
 // first connect). LoginTested: signing in was tried (not for a host whose
 // password is asked each time); Open: such a host let it in with nothing.
 type hostCheck struct {
-	OK           bool                    `json:"ok"`
-	Stage        string                  `json:"stage,omitempty"`
-	Reason       string                  `json:"reason,omitempty"`
-	Field        string                  `json:"field,omitempty"`
-	Fingerprint  string                  `json:"fingerprint,omitempty"`
-	Expected     string                  `json:"expected,omitempty"`
-	LoginTested  bool                    `json:"login_tested"`
-	Open         bool                    `json:"open,omitempty"`
-	Installed    string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
-	Switched     bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
-	Host           *store.Host             `json:"host,omitempty"` // (updated host when Switched is true)
+	OK             bool                    `json:"ok"`
+	Stage          string                  `json:"stage,omitempty"`
+	Reason         string                  `json:"reason,omitempty"`
+	Field          string                  `json:"field,omitempty"`
+	Fingerprint    string                  `json:"fingerprint,omitempty"`
+	Expected       string                  `json:"expected,omitempty"`
+	LoginTested    bool                    `json:"login_tested"`
+	Open           bool                    `json:"open,omitempty"`
+	Installed      string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
+	Switched       bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
+	Host           *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
 	Capabilities   *store.HostCapabilities `json:"capabilities,omitempty"`
 	Diagnostics    *store.HostDiagnostics  `json:"diagnostics,omitempty"`
 	JumpHostID     int64                   `json:"jump_host_id,omitempty"`

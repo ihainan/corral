@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:268bd23d27cd -->
+<!-- i18n-source: docs/development.md sha256:5ec679bacac4 -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -66,8 +66,9 @@ docker build \
 提交更改前请运行完整验证套件：
 
 ```sh
-make check    # go vet、Go 测试（含安全套件）、前端类型检查、前端测试、第三方声明与样式检查
+make check    # go vet、staticcheck、Go 测试（含安全套件）、前端类型检查、前端测试、第三方声明与样式检查
 make test     # 仅运行 go vet 与 Go 测试
+make lint     # 对全部 Go 包运行 staticcheck 静态检查
 make notices  # 变更依赖后重新生成 web/public/THIRD-PARTY-NOTICES.txt
 ```
 

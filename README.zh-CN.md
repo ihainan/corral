@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:b09dc7a43279 -->
+<!-- i18n-source: README.md sha256:55a13c0f9b5f -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="88" height="88" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -46,6 +46,7 @@ Corral 在你控制的网关上保持持久化 SSH 连接，同时向浏览器�
 - **不抢占终端焦点的直接交互**——直接向目标 `herdr` 或 `tmux` 窗格发送提示词、排队发送消息（「打断并发送」）、中断正在运行的轮次，或在对话中直接回答权限审批与提问卡片，不影响其他终端标签页当前显示的内容。由 Corral 启动、且主机上的 `corrald` 已更新的 Claude Code，其主智能体与子智能体的提问和审批均以结构化数据送达、原路返回，不依赖读取屏幕或模拟按键；主智能体的终端对话框照常可用（以先作答一方为准），子智能体请求则会在网页等待可配置的时长后转到终端处理（详见[运维](docs/zh-CN/operations.md)）。
 - **输入框、语音输入与智能体操作**——支持 `@` 文件补全、`/` 命令补全与 `$` 技能补全；支持附加图片、PDF 或文本文件；支持可配置的服务端语音识别听写（`CORRAL_SPEECH_*` 或个人设置）；支持切换模型、推理强度与权限模式；支持追问旁白问题（Claude Code 的 `/btw`）；支持从浏览器分叉或回溯对话，以及新建或恢复智能体（含 git worktree）。
 - **会话侧栏与工作台工具**——在对话旁查看 git 分支、工作区及基准分支差异、Pull Request 状态、窗格进程、环境变量、任务列表、上下文用量、费用、文件与窗格终端；内置图标导航栏、命令面板（`⌘K` / `Ctrl+K`）、全局等你处理/工作中状态栏、可选的思考过程翻译或摘要（`CORRAL_AUX_LLM_*`）以及支持快捷回复的 Web Push 或 Webhook 提醒。
+- **脚本接口与 `corralctl` 命令行**——签发分级个人访问令牌（`read` 只读或 `write` 读写，仅存 SHA-256 哈希，每令牌每分钟 120 次限流，支持管理员全局开关），通过 `/api/v1` 与独立命令行工具 `corralctl`（`login`、`hosts`、`sessions`、`read`、`send`、`wait`）读取自己的主机、会话与对话并向智能体发送消息；详见[脚本接口](docs/zh-CN/api.md)。
 
 ### 终端与主机
 
@@ -152,6 +153,7 @@ volumes:
 - [安全说明](docs/zh-CN/security.md)——信任模型、凭据加密、网络暴露（含 Tailscale）、`corrald` 安全保障、常见问题与已知限制。
 - [单点登录](docs/zh-CN/single-sign-on.md)——OpenID Connect 配置、账户关联、用户组映射、后端通道登出与 Keycloak / Google Workspace 示例。
 - [一键安装 `herdr`](docs/zh-CN/herdr-install.md)——内置 `herdr` 版本、SHA-256 校验、安装路径与卸载方法。
+- [脚本接口与 `corralctl`](docs/zh-CN/api.md)——个人访问令牌、`/api/v1` 接口示例、权限档位、限流、错误码与 `corralctl` 命令行用法。
 - [开发指南](docs/zh-CN/development.md)——本地测试环境、构建目标与验证套件。
 - [更新日志](CHANGELOG.md)（英文）——版本发布说明与变更历史。
 

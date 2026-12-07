@@ -1114,16 +1114,6 @@ func (s *Server) probeSubagentWaitKind(sess *term.Session, tr herdr.Transition, 
 	s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
 }
 
-func (s *Server) paneFailed(sessionID, pane string, round int64) string {
-	if s == nil {
-		return ""
-	}
-	if p := s.herdrSocks.bgOf(sessionID); p != nil {
-		return p.failed(pane, round)
-	}
-	return ""
-}
-
 // onHerdrTransition alerts on "needs you", error stops, and finishing work,
 // and replaces a "needs you" alert once the agent no longer waits.
 func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
@@ -1671,13 +1661,6 @@ func stripMarkdown(s string) string {
 	s = mdStrongRe.ReplaceAllString(s, "")
 	s = mdItalicStarRe.ReplaceAllString(s, "$1$2$3")
 	return s
-}
-
-// doneReason returns body line 1 for a finished alert — the agent's last words
-// (stripped of Markdown), else its terminal title when meaningful, else "".
-// Read after bgAwait (lastAnswer's read is that one's).
-func (s *Server) doneReason(sess *term.Session, tr herdr.Transition, round int64) string {
-	return doneReasonFromSaid(s.lastAnswer(sess, tr, round), tr.Pane.Title, tr.Pane.Agent)
 }
 
 const doneSaidMax = 120

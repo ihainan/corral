@@ -651,18 +651,6 @@ func (c *agyQuotaCache) getCached(key string) (agyQuotaEntry, bool) {
 	return ent, ok
 }
 
-func (c *agyQuotaCache) putCached(key string, q quotaInfo, at time.Time) {
-	if !q.Known {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cache == nil {
-		c.cache = map[string]agyQuotaEntry{}
-	}
-	c.cache[key] = agyQuotaEntry{q: q, at: at}
-}
-
 func (c *agyQuotaCache) lastRun(key string) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -32,7 +32,7 @@ type fakeHerdr struct {
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
 	onSend   string
-	onKeys   func(keys []any) // optional hook invoked under f.mu after pane.send_keys
+	onKeys   func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
 	tabs     []any                                  // the snapshot's tabs
 	panes    []any                                  // the snapshot's panes
 	agents   []any                                  // the snapshot's agent panes

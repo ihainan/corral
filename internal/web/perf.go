@@ -36,10 +36,6 @@ func (s *Server) perfObserve(op string, start time.Time, outcome string, hostID 
 	s.perf.Observe(op, time.Since(start), outcome, hostID, bucket)
 }
 
-func (s *Server) perfGated(what string, start time.Time, err error, hostID int64) {
-	s.perfGatedVia(what, "ssh", start, err, hostID)
-}
-
 func (s *Server) perfGatedVia(what, via string, start time.Time, err error, hostID int64) {
 	if s == nil {
 		return

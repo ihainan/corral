@@ -90,19 +90,19 @@ func ccConfirmScreen(above string, quoted []string, opts []string, selected int)
 // fakeClaudeRewindPane simulates Claude Code 2.1.330 TUI transitions and
 // identity checks for deterministic testing.
 type fakeClaudeRewindPane struct {
-	mu            sync.Mutex
-	curScreen     string
-	curColor      string
-	keys          []string
-	verifyErr     error
-	inFlight      *inFlightCounter
+	mu               sync.Mutex
+	curScreen        string
+	curColor         string
+	keys             []string
+	verifyErr        error
+	inFlight         *inFlightCounter
 	onPress          func(ctx context.Context, p *fakeClaudeRewindPane, keys []string) error
 	onPickerEnter    func(ctx context.Context, p *fakeClaudeRewindPane, targetText string) error
 	onCommitEnter    func(ctx context.Context, p *fakeClaudeRewindPane, targetText string) (claudeRewindCommit, error)
 	onCommitEnterOpt func(ctx context.Context, p *fakeClaudeRewindPane, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error)
 	onScreen         func(ctx context.Context, p *fakeClaudeRewindPane) (string, error)
-	screenReads   int
-	pressCounter  int
+	screenReads      int
+	pressCounter     int
 }
 
 func (f *fakeClaudeRewindPane) verify(ctx context.Context) error {
@@ -1075,10 +1075,10 @@ func runRewindSh(t *testing.T, sh, binDir, homeDir, fakeProc string) (string, in
 // in the same shell invocation before issuing Enter.
 func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 	const (
-		sid  = "11111111-2222-3333-4444-555555555555"
-		pid  = int64(4242)
+		sid   = "11111111-2222-3333-4444-555555555555"
+		pid   = int64(4242)
 		start = int64(987654)
-		sock = "/tmp/test-herdr.sock"
+		sock  = "/tmp/test-herdr.sock"
 	)
 	opts := []string{"Restore code and conversation", "Restore conversation", "Restore code", "Never mind"}
 
@@ -3702,9 +3702,9 @@ func TestClaudeRewindVerifyCodePathsAgainstLog(t *testing.T) {
 		mkTool(5, "Edit", "/repo/src/b.txt", false, false),
 		mkTool(6, "MultiEdit", "/repo/test/b.txt", false, false),
 		mkTool(7, "NotebookEdit", "/repo/nb/demo.ipynb", false, false),
-		mkTool(8, "Edit", "/repo/a.txt", false, false),           // duplicate path
-		mkTool(9, "Write", "/repo/failed.txt", true, false),      // errored edit -> ignored
-		mkTool(10, "Write", "/repo/gone.txt", false, true),       // gone entry -> ignored
+		mkTool(8, "Edit", "/repo/a.txt", false, false),      // duplicate path
+		mkTool(9, "Write", "/repo/failed.txt", true, false), // errored edit -> ignored
+		mkTool(10, "Write", "/repo/gone.txt", false, true),  // gone entry -> ignored
 		mkTool(11, "Bash", "echo hi > /repo/bash.txt", false, false),
 		mkTool(12, "Read", "/repo/read.txt", false, false),
 	}

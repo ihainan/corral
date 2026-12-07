@@ -534,15 +534,13 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 	h.srv.permHooks.updateTmuxLaunch(launchTok, "$9", "%1")
 
 	gotNotifyCh := make(chan notify.Note, 8)
-	origSendHook := sendAlertHook
-	sendAlertHook = func(userID int64, note notify.Note) bool {
+	setSendAlertHook(t, func(userID int64, note notify.Note) bool {
 		if userID == aliceID {
 			gotNotifyCh <- note
 			return true
 		}
 		return false
-	}
-	t.Cleanup(func() { sendAlertHook = origSendHook })
+	})
 
 	// 1. Subagent request answered via web endpoint -> writes decision & audits subagent+agent_type.
 	hookRes1 := make(chan proto.PermissionRegisterResult, 1)

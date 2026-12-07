@@ -241,10 +241,6 @@ type connKey struct {
 	IsolatedHostID int64
 }
 
-func (k connKey) valid() bool {
-	return k.Fingerprint != "" && k.Username != "" && (k.SharedID > 0 || k.IsolatedHostID > 0)
-}
-
 func (k connKey) shareable() bool {
 	return k.Fingerprint != "" && k.Username != "" && k.SharedID > 0 && k.IsolatedHostID == 0
 }
@@ -1355,11 +1351,10 @@ func (m *Manager) Resume(ctx context.Context, userID, hostID int64, corralUser s
 	if m.AdminDisabled() {
 		return ErrAdminDisabled
 	}
-	ch, err := m.store.CorraldHost(ctx, userID, hostID)
-	if err != nil {
+	if _, err := m.store.CorraldHost(ctx, userID, hostID); err != nil {
 		return ErrInvalidState
 	}
-	ch, err = m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
+	ch, err := m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
 	if err != nil {
 		return err
 	}
@@ -4867,7 +4862,6 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	prevVer := sc.prevVersion
 	prevRel := sc.prevRelease
 	prevRelTarget := sc.prevRelTarget
-	libDir := sc.libDir
 	stateDir := sc.stateDir
 	homeDir := sc.homeDir
 	uid := sc.uid
@@ -4923,7 +4917,7 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	m.notifyCoverageForConn(sc)
 
 	if triggerRollback {
-		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, libDir, stateDir, sockPath, machineID) {
+		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, stateDir, sockPath, machineID) {
 			return
 		}
 	}
@@ -5007,7 +5001,7 @@ func (m *Manager) attemptPostUpdateRollback(
 	prevRel int64,
 	prevRelTarget, homeDir string,
 	uid int64,
-	libDir, stateDir, sockPath, machineID string,
+	stateDir, sockPath, machineID string,
 ) bool {
 	rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -5066,13 +5060,14 @@ func (m *Manager) attemptPostUpdateRollback(
 		if freshProbe.MachineID != "" {
 			machineID = freshProbe.MachineID
 		}
-		if freshProbe.LibDir != "" {
-			libDir = freshProbe.LibDir
-		}
-		if freshProbe.StateDir != "" {
-			stateDir = freshProbe.StateDir
+		if freshProbe.LibDir != "" || freshProbe.StateDir != "" {
 			sc.mu.Lock()
-			sc.stateDir = freshProbe.StateDir
+			if freshProbe.LibDir != "" {
+				sc.libDir = freshProbe.LibDir
+			}
+			if freshProbe.StateDir != "" {
+				sc.stateDir = freshProbe.StateDir
+			}
 			sc.mu.Unlock()
 		}
 	}
@@ -6328,17 +6323,6 @@ func (m *Manager) waitAndClaimInstallAccount(ctx context.Context, rop *runningOp
 	}
 }
 
-func (m *Manager) attachOpAccount(rop *runningOp, acct accountKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if prev, exists := m.opsByAcct[acct]; exists && prev != rop {
-		return store.ErrOpInProgress
-	}
-	rop.acct = acct
-	m.opsByAcct[acct] = rop
-	return nil
-}
-
 func (m *Manager) clearRunningOp(rop *runningOp) {
 	m.mu.Lock()
 	if m.opsByHost[rop.hostID] == rop {
@@ -6407,15 +6391,6 @@ func (m *Manager) cancelAndWaitOps(ctx context.Context, hostID int64, acct accou
 		case <-time.After(15 * time.Second):
 		}
 	}
-}
-
-func (m *Manager) getSharedConn(key connKey) *sharedConn {
-	if !key.valid() {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.conns[key]
 }
 
 func (m *Manager) sharedConnForHost(hostID int64, _, _ string) *sharedConn {

@@ -6004,3 +6004,100 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 
 
 
+
+/* Personal access tokens (Settings -> Account -> Access tokens & Admin tokens) */
+.tokens-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  margin-bottom: 12px; min-width: 0;
+}
+.tokens-head h2 { margin: 0; }
+.tokens-notice {
+  margin: 0 0 12px; padding: 10px 12px;
+  border-radius: var(--r); border: 1px solid var(--line);
+  background: var(--bg-subtle); color: var(--fg-2);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.tokens-list {
+  list-style: none; margin: 0; padding: 0;
+  border: 1px solid var(--line); border-radius: var(--r-lg);
+  background: var(--surface); overflow: hidden;
+}
+.tokens-item {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 16px; min-width: 0;
+}
+.tokens-item + .tokens-item { border-top: 1px solid var(--line); }
+.tokens-item-top {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; min-width: 0;
+}
+.tokens-item-title {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0;
+}
+.tokens-item-name {
+  font-size: var(--fs-body); line-height: var(--lh-body);
+  font-weight: 600; color: var(--fg); overflow-wrap: anywhere;
+}
+.tokens-badge {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--bg-subtle); border: 1px solid var(--line);
+  color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
+  font-weight: 500;
+}
+.tokens-status {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+}
+.tokens-status.is-active {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--ok);
+}
+.tokens-status.is-expired {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+}
+.tokens-status.is-revoked {
+  background: var(--bg-subtle);
+  color: var(--fg-3);
+}
+.tokens-meta {
+  margin: 0; display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px 12px; min-width: 0;
+}
+.tokens-meta-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tokens-meta-cell dt {
+  margin: 0; color: var(--fg-3);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+}
+.tokens-meta-cell dd {
+  margin: 0; color: var(--fg);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+  overflow-wrap: anywhere;
+}
+.tokens-revoke-btn { flex: none; }
+.tokens-once-warn {
+  margin: 0 0 12px; padding: 10px 12px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
+}
+.tokens-secret-box {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 10px 12px; margin-bottom: 16px;
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--bg-subtle); min-width: 0;
+}
+.tokens-secret-code {
+  flex: 1 1 200px; min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--fg); word-break: break-all; user-select: all;
+}
+@media (max-width: 520px) {
+  .tokens-item { padding: 12px; }
+  .tokens-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

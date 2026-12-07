@@ -278,13 +278,13 @@ type Recorder interface {
 
 // StartOptions describes what to run once the SSH connection is up.
 type StartOptions struct {
-	Cols, Rows   int
+	Cols, Rows    int
 	Persistence   string // "none", "tmux" or "herdr"
 	TmuxSession   string // validated by the caller: 1..256 UTF-8 bytes, no control chars
 	TmuxSessionID string // optional immutable tmux #{session_id} (e.g. "$0")
 	TmuxSocket    string // optional host tmux socket (-L name or -S /abs/path; "" = default)
 	HerdrSession  string // validated by the caller; "" attaches herdr's default session
-	DisplayName  string // optional Corral display name (e.g. saved herdr alias)
+	DisplayName   string // optional Corral display name (e.g. saved herdr alias)
 	// TmuxNew starts TmuxSession as a new session: it fails if one of that
 	// name exists, instead of attaching it.
 	TmuxNew bool
@@ -486,7 +486,10 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		}
 		s.lastActivity.Store(s.Created.Unix())
 		if m.NewRecorder != nil {
-			s.rec = m.NewRecorder(s)
+			rec := m.NewRecorder(s)
+			s.mu.Lock()
+			s.rec = rec
+			s.mu.Unlock()
 		}
 		pumps.Add(2)
 		go s.pumpStream(stdout, pumps, 1, true)
@@ -496,9 +499,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 
 	// abandon drops a session set up after we gave up on it, recording included.
 	abandon := func(st setup) {
+		var rec Recorder
 		if st.s != nil {
 			st.s.mu.Lock()
 			st.s.finishMuxProbeLocked()
+			rec = st.s.rec
 			st.s.mu.Unlock()
 		}
 		if st.sess != nil {
@@ -507,8 +512,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 				releaseTerm()
 			}()
 		}
-		if st.s != nil && st.s.rec != nil {
-			st.s.rec.Close()
+		if rec != nil {
+			rec.Close()
 		}
 	}
 	var st setup

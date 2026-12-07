@@ -127,10 +127,10 @@ func ValidateNtfyTopic(topic string) error {
 func ValidateTelegramToken(tok string) error {
 	t := strings.TrimSpace(tok)
 	if t == "" || len(t) > 256 {
-		return errors.New("Telegram bot token is required")
+		return errors.New("telegram bot token is required")
 	}
 	if strings.ContainsAny(t, "/\\?# \t\r\n@") || strings.ContainsFunc(t, unicode.IsControl) {
-		return errors.New("Telegram bot token contains invalid characters")
+		return errors.New("telegram bot token contains invalid characters")
 	}
 	return nil
 }
@@ -139,10 +139,10 @@ func ValidateTelegramToken(tok string) error {
 func ValidateTelegramChatID(chatID string) error {
 	c := strings.TrimSpace(chatID)
 	if c == "" || len(c) > 128 {
-		return errors.New("Telegram chat ID is required")
+		return errors.New("telegram chat ID is required")
 	}
 	if strings.ContainsAny(c, " \t\r\n") || strings.ContainsFunc(c, unicode.IsControl) {
-		return errors.New("Telegram chat ID contains invalid characters")
+		return errors.New("telegram chat ID contains invalid characters")
 	}
 	return nil
 }

@@ -605,11 +605,6 @@ func ocCleanScreenModel(rawModel string) string {
 	return s
 }
 
-func (s *Server) ocResolveScreenModel(ctx context.Context, hostID int64, rawModel string) string {
-	model, _ := s.ocResolveScreenModelWithName(ctx, hostID, rawModel)
-	return model
-}
-
 func (s *Server) ocResolveScreenModelWithName(ctx context.Context, hostID int64, rawModel string) (model, displayName string) {
 	models, provs, provNames := s.ocCachedModels(ctx, hostID)
 	if m, ok := ocMatchScreenModelWithNames(rawModel, models, provs, provNames); ok {
