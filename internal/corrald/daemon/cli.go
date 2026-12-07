@@ -272,9 +272,14 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	gateway := fs.String("gateway", "", "gateway identifier")
 	by := fs.String("by", "", "enabling user")
 	upgrade := fs.Bool("upgrade", false, "stage new version without switching symlink")
+	replace := fs.Bool("replace", false, "switch shared symlink to this version even if its release is lower")
 	forUninstallRecovery := fs.Bool("for-uninstall-recovery", false, "internal: place binary in lib dir for locked uninstall recovery when removing tombstone exists")
 	if err := fs.Parse(args); err != nil {
 		writeErr(stdout, "invalid_args", err.Error())
+		return 2
+	}
+	if *replace && (*upgrade || *forUninstallRecovery) {
+		writeErr(stdout, "invalid_args", "--replace cannot be combined with --upgrade or --for-uninstall-recovery")
 		return 2
 	}
 	if *stageDir == "" || *opID == "" || ((*gateway == "" || *by == "") && !*forUninstallRecovery) {
@@ -645,6 +650,9 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 			writeErr(stdout, "symlink_failed", serr.Error())
 			return 1
 		}
+		if *replace {
+			updateLink = true
+		}
 		if updateLink {
 			relTarget, err := filepath.Rel(layout.LibDir, dstBin)
 			if err != nil {
@@ -690,6 +698,8 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	kind := "install"
 	if *upgrade {
 		kind = "upgrade"
+	} else if *replace {
+		kind = "replace"
 	}
 	if err := WriteOpRecord(opPath, &OpRecordFile{
 		ID:      *opID,
