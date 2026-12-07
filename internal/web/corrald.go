@@ -659,8 +659,10 @@ func formatCorraldScopeItem(item string, zh bool) string {
 		"reads:env:OPENAI_BASE_URL":                 {"OpenAI 接口地址环境变量", "OpenAI base URL env"},
 		"actions:pane-input":                        {"向窗格发送输入", "send input to panes"},
 		"actions:answer-card":                       {"回答提问和审批卡片", "answer prompt and approval cards"},
-		"writes:self":                               {"写入辅助组件自身文件", "write helper daemon files"},
+		"writes:self":                               {"写入辅助进程自身文件", "write helper daemon files"},
 		"egress:gateway":                            {"连接当前 Corral 网关", "connect to this Corral gateway"},
+		"reads:codex-app-server":                    {"查看 Codex 正在等你确认的操作和提问", "see what Codex is waiting for you to approve or answer"},
+		"egress:codex-app-server":                   {"在网页上回答 Codex 的确认和提问", "answer Codex's approvals and questions from the web"},
 		"budget:rss_mb":                             {"提高内存占用上限", "higher memory budget"},
 		"budget:disk_mb":                            {"提高磁盘占用上限", "higher disk budget"},
 		"budget:log_mb":                             {"提高日志大小上限", "higher log budget"},
@@ -688,6 +690,13 @@ func formatCorraldScopeItem(item string, zh bool) string {
 			return "环境变量 " + rest
 		}
 		return "env " + rest
+	}
+	// (Any other read without its own label: a phrase, never the raw id — as the web app does.)
+	if rest, ok := strings.CutPrefix(item, "reads:"); ok && rest != "" {
+		if zh {
+			return "读取：" + rest
+		}
+		return "reads " + rest
 	}
 	return item
 }
@@ -739,9 +748,9 @@ func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, from
 	}
 	note := notify.Note{
 		Title:   fmt.Sprintf("Helper updated on %s", hostName),
-		TitleZh: fmt.Sprintf("主机「%s」的辅助组件已自动更新", hostName),
+		TitleZh: fmt.Sprintf("主机「%s」的辅助进程已自动更新", hostName),
 		Body:    fmt.Sprintf("Helper daemon on %s updated automatically (%s). Added read scope: %s.", hostName, toVer, formatCorraldScopeList(added, false)),
-		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件已自动更新到新版本，新增读取：%s。", hostName, formatCorraldScopeList(added, true)),
+		BodyZh:  fmt.Sprintf("主机「%s」的辅助进程已自动更新到新版本，新增读取：%s。", hostName, formatCorraldScopeList(added, true)),
 		Host:    hostName,
 		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
 		Tag:     fmt.Sprintf("corrald-auto-%d-%s%s", hostID, toVer, scopeNotifyTagSuffix(manifestHash)),
@@ -772,9 +781,9 @@ func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, tar
 	}
 	note := notify.Note{
 		Title:   fmt.Sprintf("Helper update needs approval on %s", hostName),
-		TitleZh: fmt.Sprintf("主机「%s」的辅助组件更新需要确认", hostName),
-		Body:    fmt.Sprintf("A new helper daemon version (%s) for %s requires your confirmation for added permissions: %s.", targetVer, hostName, formatCorraldScopeList(added, false)),
-		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件有新版本（%s），需要你确认新增的权限后才会更新：%s。", hostName, targetVer, formatCorraldScopeList(added, true)),
+		TitleZh: fmt.Sprintf("主机「%s」的辅助进程更新需要确认", hostName),
+		Body:    fmt.Sprintf("The helper daemon on %s has a new version that needs your OK for new permissions: %s.", hostName, formatCorraldScopeList(added, false)),
+		BodyZh:  fmt.Sprintf("主机「%s」的辅助进程有新版本，需要你同意新增的权限后才会更新：%s。", hostName, formatCorraldScopeList(added, true)),
 		Host:    hostName,
 		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
 		Tag:     fmt.Sprintf("corrald-consent-%d-%s%s", hostID, targetVer, scopeNotifyTagSuffix(manifestHash)),
