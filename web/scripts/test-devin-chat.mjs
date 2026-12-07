@@ -142,8 +142,10 @@ assert.match(i18nSrc, /'convo\.err\.devinPicker':/, 'zh/en i18n must include Dev
 assert.match(i18nSrc, /'convo\.err\.devinModelTimeout':/, 'zh/en i18n must include Devin timeout error text')
 assert.match(i18nSrc, /'convo\.err\.devinCheckTerminal':/, 'zh/en i18n must include Devin check-terminal cleanup error text')
 assert.match(i18nSrc, /'convo\.err\.devinConfirmUncertain':/, 'zh/en i18n must include Devin uncertain confirmation error text')
-assert.match(chatSrc, /e\.code === 'devin_check_terminal'/, 'AgentsChat refusal must map devin_check_terminal')
-assert.match(chatSrc, /e\.code === 'devin_confirm_uncertain'/, 'AgentsChat refusal must map devin_confirm_uncertain')
+// The refusal wording moved to the shared send path (composer, review, broadcast).
+const sendSrc = readFileSync(fileURLToPath(new URL('../src/terminal/conversationSend.ts', import.meta.url)), 'utf8')
+assert.match(sendSrc, /e\.code === 'devin_check_terminal'/, 'conversation send refusal must map devin_check_terminal')
+assert.match(sendSrc, /e\.code === 'devin_confirm_uncertain'/, 'conversation send refusal must map devin_confirm_uncertain')
 assert.match(i18nSrc, /'convo\.effort\.none':/, 'i18n must include none effort label')
 assert.match(i18nSrc, /'convo\.effort\.minimal':/, 'i18n must include minimal effort label')
 

@@ -77,8 +77,11 @@ assert.ok(NOTHING_PRESSED.includes('text_too_long'))
 assert.equal(isNothingPressedCode('text_invalid'), true)
 assert.equal(isNothingPressedCode('text_too_long'), true)
 
-// 4. AgentsChat.tsx refusal mapping & i18n coverage (both zh-CN and en).
-const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+// 4. Refusal mapping (the shared send path used by the composer, review comments
+//    and broadcast) & i18n coverage (both zh-CN and en).
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/terminal/conversationSend.ts', import.meta.url)), 'utf8')
+const agentsChatOnly = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.equal([...agentsChatOnly.matchAll(/convo\.err\.other/g)].length, 0, 'AgentsChat must use the shared refusal mapping, not its own convo.err.other')
 assert.ok(chatSrc.includes("if (e.code === 'text_invalid') return t('convo.err.textInvalid')"), 'text_invalid must map to convo.err.textInvalid')
 assert.ok(chatSrc.includes("if (e.code === 'text_too_long') return t('convo.err.textTooLong')"), 'text_too_long must map to convo.err.textTooLong')
 assert.ok(chatSrc.includes("if (e.code === 'bad_request') return t('convo.err.badRequest')"), 'bad_request must map to convo.err.badRequest')
@@ -144,9 +147,10 @@ for (const key of [
   assert.equal(expandLabelsNormalized('中'.repeat(34133) + 'ab', emptyLabels, MAX_SEND_TEXT), null)
 
   // AgentsChat.tsx must use the normalized byte-capped expanders (not raw expandPastes/expandForClaude).
-  assert.ok(chatSrc.includes('expandForClaudeNormalized(draft, MAX_SEND_TEXT)'), 'AgentsChat must use expandForClaudeNormalized')
-  assert.ok(chatSrc.includes('expandPastesNormalized(draft, MAX_SEND_TEXT)'), 'AgentsChat must use expandPastesNormalized')
-  assert.ok(chatSrc.includes('unsendable(draft, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)'), 'AgentsChat must pass normalized=true to unsendable')
+  assert.ok(chatSrc.includes('expandForClaudeNormalized(opts.rawText, MAX_SEND_TEXT)'), 'the send path must use expandForClaudeNormalized')
+  assert.ok(chatSrc.includes('expandPastesNormalized(opts.rawText, MAX_SEND_TEXT)'), 'the send path must use expandPastesNormalized')
+  assert.ok(chatSrc.includes('unsendable(opts.rawText, opts.hostId, ATTACH_LABEL, MAX_SEND_TEXT, true)'), 'the send path must pass normalized=true to unsendable')
+  assert.ok(agentsChatOnly.includes('prepareConversationSendText('), 'AgentsChat must send through the shared prepareConversationSendText')
 }
 
 // 6. Regression test (Issue 2): Codex request_user_input reply normalization and
