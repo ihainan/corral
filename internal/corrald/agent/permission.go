@@ -169,7 +169,7 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	if !proto.ValidPermissionToolName(toolName) {
 		return proto.PermissionRegisterParams{}, "invalid_tool_name"
 	}
-	if toolName == "ExitPlanMode" || toolName == "EnterPlanMode" {
+	if toolName == "EnterPlanMode" {
 		return proto.PermissionRegisterParams{}, "unsupported_tool"
 	}
 	launchToken := strings.TrimSpace(params.LaunchToken)
@@ -200,6 +200,17 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	if len(toolInput) > 0 && !json.Valid(toolInput) {
 		return proto.PermissionRegisterParams{}, "invalid_tool_input"
 	}
+	if toolName == "ExitPlanMode" {
+		if len(toolInput) == 0 || bytes.Equal(toolInput, []byte("null")) {
+			toolInput = json.RawMessage(`{}`)
+		} else if toolInput[0] != '{' {
+			return proto.PermissionRegisterParams{}, "invalid_tool_input"
+		}
+	}
+	permSuggestions := bytes.TrimSpace(params.PermissionSuggestions)
+	if len(permSuggestions) > proto.MaxPermissionSuggestionsBytes || (len(permSuggestions) > 0 && !json.Valid(permSuggestions)) {
+		permSuggestions = nil
+	}
 	agentID := strings.TrimSpace(params.AgentID)
 	agentType := strings.TrimSpace(params.AgentType)
 	holdSeconds := params.HoldSeconds
@@ -208,6 +219,9 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		agentType = ""
 		holdSeconds = 0
 	} else {
+		if toolName == "ExitPlanMode" {
+			return proto.PermissionRegisterParams{}, "unsupported_tool"
+		}
 		if len(agentID) > proto.MaxPermissionAgentIDBytes || len(agentType) > proto.MaxPermissionAgentTypeBytes {
 			return proto.PermissionRegisterParams{}, "input_too_large"
 		}
@@ -231,7 +245,8 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		ToolUseID:             toolUseID,
 		ToolName:              toolName,
 		ToolInput:             toolInput,
-		PermissionSuggestions: params.PermissionSuggestions,
+		PermissionSuggestions: permSuggestions,
+		PlanTruncated:         params.PlanTruncated && toolName == "ExitPlanMode",
 		AgentID:               agentID,
 		AgentType:             agentType,
 		HoldSeconds:           holdSeconds,
@@ -361,19 +376,21 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	expiresAt := now.Add(holdDur)
 	id := daemon.RandomHex(16)
 	info := proto.PermissionRequestInfo{
-		ID:             id,
-		LaunchToken:    clean.LaunchToken,
-		SessionID:      clean.SessionID,
-		TranscriptPath: clean.TranscriptPath,
-		CWD:            clean.CWD,
-		PromptID:       clean.PromptID,
-		PermissionMode: clean.PermissionMode,
-		ToolName:       clean.ToolName,
-		ToolInput:      clean.ToolInput,
-		AgentID:        clean.AgentID,
-		AgentType:      clean.AgentType,
-		CreatedAtMs:    now.UnixMilli(),
-		ExpiresAtMs:    expiresAt.UnixMilli(),
+		ID:                    id,
+		LaunchToken:           clean.LaunchToken,
+		SessionID:             clean.SessionID,
+		TranscriptPath:        clean.TranscriptPath,
+		CWD:                   clean.CWD,
+		PromptID:              clean.PromptID,
+		PermissionMode:        clean.PermissionMode,
+		ToolName:              clean.ToolName,
+		ToolInput:             clean.ToolInput,
+		PermissionSuggestions: clean.PermissionSuggestions,
+		PlanTruncated:         clean.PlanTruncated,
+		AgentID:               clean.AgentID,
+		AgentType:             clean.AgentType,
+		CreatedAtMs:           now.UnixMilli(),
+		ExpiresAtMs:           expiresAt.UnixMilli(),
 	}
 
 	if !isSubagent {
@@ -644,7 +661,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 	}
 
-	out, err := proto.BuildPermissionHookOutput(entry.info.ToolName, params.Behavior, params.Message, params.UpdatedInput)
+	out, err := proto.BuildPermissionHookOutputWithPermissions(entry.info.ToolName, params.Behavior, params.Message, params.UpdatedInput, params.UpdatedPermissions)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}

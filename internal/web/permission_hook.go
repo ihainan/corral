@@ -45,15 +45,18 @@ const (
 // convoPermissionRequest is the structured pending PermissionRequest exposed to
 // the conversation view when a corrald hook is waiting for a decision.
 type convoPermissionRequest struct {
-	ID             string          `json:"id"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
-	PermissionMode string          `json:"permission_mode,omitempty"`
-	AgentID        string          `json:"agent_id,omitempty"`
-	AgentType      string          `json:"agent_type,omitempty"`
-	CreatedAtMs    int64           `json:"created_at_ms"`
-	ExpiresAtMs    int64           `json:"expires_at_ms"`
-	RemainingMs    *int64          `json:"remaining_ms,omitempty"`
+	ID                    string          `json:"id"`
+	ToolName              string          `json:"tool_name"`
+	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
+	PermissionMode        string          `json:"permission_mode,omitempty"`
+	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
+	AvailableModes        []string        `json:"available_modes,omitempty"`
+	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
+	AgentID               string          `json:"agent_id,omitempty"`
+	AgentType             string          `json:"agent_type,omitempty"`
+	CreatedAtMs           int64           `json:"created_at_ms"`
+	ExpiresAtMs           int64           `json:"expires_at_ms"`
+	RemainingMs           *int64          `json:"remaining_ms,omitempty"`
 }
 
 // convoPermissionOutcome reports the recent resolution of a structured
@@ -1211,14 +1214,16 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 		out := make([]convoPermissionRequest, 0, len(matches))
 		for _, m := range matches {
 			item := convoPermissionRequest{
-				ID:             m.req.ID,
-				ToolName:       m.req.ToolName,
-				ToolInput:      m.req.ToolInput,
-				PermissionMode: m.req.PermissionMode,
-				AgentID:        m.req.AgentID,
-				AgentType:      m.req.AgentType,
-				CreatedAtMs:    m.req.CreatedAtMs,
-				ExpiresAtMs:    m.req.ExpiresAtMs,
+				ID:                    m.req.ID,
+				ToolName:              m.req.ToolName,
+				ToolInput:             m.req.ToolInput,
+				PermissionMode:        m.req.PermissionMode,
+				PermissionSuggestions: m.req.PermissionSuggestions,
+				PlanTruncated:         m.req.PlanTruncated,
+				AgentID:               m.req.AgentID,
+				AgentType:             m.req.AgentType,
+				CreatedAtMs:           m.req.CreatedAtMs,
+				ExpiresAtMs:           m.req.ExpiresAtMs,
 			}
 			if m.req.AgentID != "" && m.req.ExpiresAtMs > 0 {
 				var remMs int64
@@ -1467,6 +1472,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	}
 	reqs, outcome := s.permHooks.matchAllForConversation(s.permSessionCtx(sess, pane), agent, subagentID)
 	if len(reqs) > 0 {
+		enrichPlanPermissionRequests(st, reqs)
 		ans.PermissionRequests = reqs
 		first := reqs[0]
 		ans.PermissionRequest = &first
@@ -1884,6 +1890,7 @@ type permissionAnswerBody struct {
 	Behavior  string                     `json:"behavior"` // "allow" or "deny"
 	Message   string                     `json:"message,omitempty"`
 	Answers   []permissionQuestionAnswer `json:"answers,omitempty"`
+	Mode      string                     `json:"mode,omitempty"` // ExitPlanMode allow target mode
 }
 
 // formatPermissionDecision validates the user's submission and constructs the
@@ -1911,6 +1918,9 @@ func formatPermissionDecision(req proto.PermissionRequestInfo, behavior, message
 		}, nil
 	}
 
+	if req.ToolName == "ExitPlanMode" {
+		return proto.PermissionDecideParams{}, fmt.Errorf("ExitPlanMode allow requires mode (acceptEdits, default, auto, or bypassPermissions)")
+	}
 	if req.ToolName != "AskUserQuestion" {
 		return proto.PermissionDecideParams{
 			ID:       req.ID,
@@ -2081,8 +2091,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 		return
 	}
+	var sessionModes []string
 	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
 		st.mu.Lock()
+		sessionModes = sessionPlanModes(st)
 		convAgent := st.agent
 		if convAgent == "" && st.bind != nil {
 			convAgent = st.bind.Agent
@@ -2095,14 +2107,19 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Audit records the web session the decision came from and the tmux session
-	// ID (for tmux launches), plus validated tool name, subagent metadata, and
-	// decision — never tool_input, launch_token, or answer content.
+	// ID (for tmux launches), plus validated tool name, subagent metadata,
+	// ExitPlanMode choice, and decision — never tool_input, launch_token, or
+	// answer/feedback content.
+	choice := exitPlanAuditChoice(lookup.req.ToolName, behavior, b.Mode)
 	auditDetail := func(decision, outcome, resolvedBy string) map[string]any {
 		d := map[string]any{
 			"session":  sess.ID,
 			"tool":     lookup.req.ToolName,
 			"decision": decision,
 			"outcome":  outcome,
+		}
+		if choice != "" {
+			d["choice"] = choice
 		}
 		if resolvedBy != "" {
 			d["resolved_by"] = resolvedBy
@@ -2133,7 +2150,17 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	decideParams, err := formatPermissionDecision(lookup.req, behavior, b.Message, b.Answers)
+	var (
+		decideParams proto.PermissionDecideParams
+		err          error
+	)
+	if lookup.req.ToolName == "ExitPlanMode" {
+		decideParams, choice, err = formatExitPlanDecision(lookup.req, behavior, b.Message, b.Mode, sessionModes)
+	} else if strings.TrimSpace(b.Mode) != "" {
+		err = fmt.Errorf("mode is only allowed for ExitPlanMode")
+	} else {
+		decideParams, err = formatPermissionDecision(lookup.req, behavior, b.Message, b.Answers)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
@@ -2224,12 +2251,16 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if res != nil && res.ResolvedBy != "" {
 		resolvedBy = res.ResolvedBy
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":          true,
 		"id":          lookup.req.ID,
 		"resolved_by": resolvedBy,
 		"behavior":    decideParams.Behavior,
-	})
+	}
+	if choice != "" {
+		resp["choice"] = choice
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type permissionReleaseBody struct {

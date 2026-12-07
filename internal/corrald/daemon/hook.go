@@ -102,8 +102,8 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	if stdin == nil {
 		return 0
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxHookStdinBytes {
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxExitPlanHookStdinBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxExitPlanHookStdinBytes {
 		return 0
 	}
 
@@ -148,12 +148,31 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		return 0
 	}
 	toolName := strings.TrimSpace(in.ToolName)
+	if toolName != "ExitPlanMode" && len(raw) > maxHookStdinBytes {
+		return 0
+	}
+	if isSubagent && toolName == "ExitPlanMode" {
+		return 0
+	}
 	if !proto.ValidPermissionToolName(toolName) || !hookToolHandled(toolName, in.ToolInput) {
 		return 0
 	}
-	compactInput := compactRaw(in.ToolInput)
-	if len(compactInput) > proto.MaxPermissionToolInputBytes {
-		return 0
+	var (
+		compactInput  json.RawMessage
+		origPlanInput json.RawMessage
+		planTruncated bool
+	)
+	if toolName == "ExitPlanMode" {
+		var ok bool
+		compactInput, origPlanInput, planTruncated, ok = prepareExitPlanToolInput(in.ToolInput, proto.MaxPermissionToolInputBytes)
+		if !ok {
+			return 0
+		}
+	} else {
+		compactInput = compactRaw(in.ToolInput)
+		if len(compactInput) > proto.MaxPermissionToolInputBytes {
+			return 0
+		}
 	}
 
 	deadline := time.Now().Add(waitTimeout)
@@ -189,7 +208,8 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		ToolUseID:             strings.TrimSpace(in.ToolUseID),
 		ToolName:              toolName,
 		ToolInput:             compactInput,
-		PermissionSuggestions: compactRaw(in.PermissionSuggestions),
+		PermissionSuggestions: boundedPermissionSuggestions(in.PermissionSuggestions),
+		PlanTruncated:         planTruncated,
 	}
 	if isSubagent {
 		params.AgentID = agentID
@@ -241,6 +261,9 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		if len(out) == 0 {
 			return 0
 		}
+		if toolName == "ExitPlanMode" && planTruncated {
+			out = restoreExitPlanUpdatedInput(out, origPlanInput)
+		}
 		_, _ = stdout.Write(append(out, '\n'))
 		return 0
 	}
@@ -274,18 +297,21 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// hookToolHandled reports whether a PermissionRequest tool is handled in phase
-// 2a (main-agent AskUserQuestion and ordinary tool approvals). Plan-mode tools
-// (ExitPlanMode, EnterPlanMode) and malformed AskUserQuestion payloads return
-// false so the hook exits immediately with no output.
+// hookToolHandled reports whether a PermissionRequest tool is handled through
+// the structured hook channel (AskUserQuestion, main-agent ExitPlanMode, and
+// ordinary tool approvals). EnterPlanMode and malformed AskUserQuestion /
+// ExitPlanMode payloads return false so the hook exits immediately with no
+// output.
 func hookToolHandled(toolName string, toolInput json.RawMessage) bool {
 	name := strings.TrimSpace(toolName)
 	if name == "" {
 		return false
 	}
 	switch name {
-	case "ExitPlanMode", "EnterPlanMode":
+	case "EnterPlanMode":
 		return false
+	case "ExitPlanMode":
+		return isExitPlanToolInputValid(toolInput)
 	case "AskUserQuestion":
 		var q struct {
 			Questions []struct {

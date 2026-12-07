@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:22b4d0b20a05 -->
+<!-- i18n-source: docs/operations.md sha256:889d1d6099b1 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -156,7 +156,7 @@ docker start corral
 
 ### 回答卡片被拒与排查
 
-- **结构化审批钩子（`permission_hook` / `permission_hook_subagent`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）和常规工具审批，不再依赖终端按键。当 `corrald` 同时声明 `permission_hook_subagent` 时，Corral 会传入 `--subagent-hold <秒>`（可在**设置 → 对话与智能体 → 子智能体审批在网页等待**中按用户配置，默认 `30` 秒，`0` 为不等待、上限 `600` 秒，修改后对之后启动的智能体生效），让子智能体的审批与提问也以带来源标识的卡片形式出现在父对话（及已打开的子智能体线程）中，附带倒计时与**转到终端处理**按钮，并在等待期间发送提醒通知。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。`ExitPlanMode`、在 Corral 之外启动的会话以及未启用 `corrald` 的主机（以及未声明 `permission_hook_subagent` 的旧版 `corrald` 或将子智能体等待设为 `0` 时的子智能体提示）保持终端屏幕路径不变（当钩子超时、点击转到终端处理或断开时，卡片也会自动切回屏幕路径）。已由钩子拦截并在超时或点击**转到终端处理**后移交终端的子智能体请求，在 15 分钟内仍可通过带来源标识的屏幕卡片作答（每次释放限作答一次，按工具、关键输入与子智能体类型精确匹配；若有两条已释放请求同时匹配同一提示，则在终端中作答）。
+- **结构化审批钩子（`permission_hook` / `permission_hook_subagent`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）、计划确认（`ExitPlanMode`）和常规工具审批，不再依赖终端按键。对于主智能体的 `ExitPlanMode`，Corral 会在可折叠的 Markdown 卡片中渲染计划正文，将批准选项映射为带 `updatedInput` 和会话级 `setMode`（按会话可用模式提供 `acceptEdits`、`default`、`auto` 或 `bypassPermissions`）的 `allow`，将**继续规划**映射为带可选修改意见的 `deny`；计划超过 256 KiB 钩子上限时仅展示开头并提示其余部分在终端查看（批准时仍回传完整未截断的原始计划输入）。当 `corrald` 同时声明 `permission_hook_subagent` 时，Corral 会传入 `--subagent-hold <秒>`（可在**设置 → 对话与智能体 → 子智能体审批在网页等待**中按用户配置，默认 `30` 秒，`0` 为不等待、上限 `600` 秒，修改后对之后启动的智能体生效），让子智能体的审批与提问也以带来源标识的卡片形式出现在父对话（及已打开的子智能体线程）中，附带倒计时与**转到终端处理**按钮，并在等待期间发送提醒通知。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。子智能体的 `ExitPlanMode`、`EnterPlanMode`、在 Corral 之外启动的会话以及未启用 `corrald` 的主机（以及未声明 `permission_hook_subagent` 的旧版 `corrald` 或将子智能体等待设为 `0` 时的子智能体提示）保持终端屏幕路径不变（当钩子超时、点击转到终端处理或断开时，卡片也会自动切回屏幕路径）。已由钩子拦截并在超时或点击**转到终端处理**后移交终端的子智能体请求，在 15 分钟内仍可通过带来源标识的屏幕卡片作答（每次释放限作答一次，按工具、关键输入与子智能体类型精确匹配；若有两条已释放请求同时匹配同一提示，则在终端中作答）。
 
   已知限制：
   - 主机上同一账号下的进程可以通过本地 `corrald` 套接字读取并作答待处理请求。
@@ -165,6 +165,7 @@ docker start corral
   - 如果智能体所在窗口被移到另一个 `tmux` 会话，它的卡片仍留在原 `tmux` 会话中。
   - 题干完全相同的多个问题会共用同一个答案，因为 Claude Code 以题干文本作为答案的键。
   - 同一轮次中并行发起的两条完全相同的命令，它们的卡片可能会互相错位。
+  - `ExitPlanMode` 的终端专属操作（例如按 `Ctrl+G` 用编辑器修改计划文件，或开启 `showClearContextOnPlanAccept` 时的清空上下文并批准）无法通过钩子触发；需要时可点击**转到终端处理**。超过 256 KiB 的计划在卡片中只显示开头，超过 2 MiB 的计划直接回退到终端屏幕路径。
   - 主密钥轮换完成并移除旧密钥后，轮换前启动的智能体会继续正常运行，但它们的提问会改为显示基于终端屏幕的卡片，直到重启这些智能体为止。
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。

@@ -50,9 +50,9 @@ func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
 			in:   `{"session_id":"sess-1","agent_id":"sub-123","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"ls"}}`,
 		},
 		{
-			name: "ExitPlanMode",
-			args: []string{"--socket", sock},
-			in:   `{"session_id":"sess-1","tool_name":"ExitPlanMode","tool_input":{"plan":"step 1"}}`,
+			name: "subagent ExitPlanMode",
+			args: []string{"--socket", sock, "--subagent-hold", "30"},
+			in:   `{"session_id":"sess-1","agent_id":"sub-plan-1","agent_type":"Plan","tool_name":"ExitPlanMode","tool_input":{"plan":"step 1"}}`,
 		},
 		{
 			name: "EnterPlanMode",
