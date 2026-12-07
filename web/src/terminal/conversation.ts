@@ -689,6 +689,56 @@ export async function conversationReadable(sessionId: string, pane: string | und
   return a.available
 }
 
+export interface FetchedConversationBind {
+  available: boolean
+  reason?: string
+  bind?: ConvoBind
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  asking: boolean
+  gen: number
+  lastSeq: number
+  lastTs?: string
+  queued?: ConvoQueued[]
+}
+
+// Read the latest conversation bind and tail metadata for an unmounted pane
+// (used by multi-agent broadcast before calling POST .../conversation/send).
+export async function fetchConversationBind(
+  sessionId: string,
+  pane: string | undefined,
+  signal?: AbortSignal,
+): Promise<FetchedConversationBind> {
+  const key = keyOf(sessionId, pane)
+  const account = authGen()
+  const snapBefore = currentHerdrSnapshot(sessionId, pane)
+  const q = new URLSearchParams({ gen: '0', rev: '0' })
+  if (pane) q.set('pane', pane)
+  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+    signal,
+    timeoutMs: 25000,
+  })
+  if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
+  const entries = a.available ? a.entries.slice(-MAX) : []
+  const snapAfter = currentHerdrSnapshot(sessionId, pane)
+  if (shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) {
+    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+  }
+  const last = entries.length ? entries[entries.length - 1] : undefined
+  return {
+    available: a.available,
+    reason: a.reason,
+    bind: a.bind,
+    agentStatus: a.agent_status,
+    waitingFor: a.waiting_for,
+    asking: asking(entries.slice(-TAIL)),
+    gen: a.gen,
+    lastSeq: last ? last.seq : 0,
+    lastTs: last?.ts,
+    queued: a.queued,
+  }
+}
+
 // The last entries kept of a pane's conversation (read by a view or a
 // prefetch), oldest first; null when none is kept. For a glance at what it
 // is doing from the list: nothing read for it.
