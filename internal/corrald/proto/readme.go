@@ -8,12 +8,12 @@ import (
 // ReadmeData holds installation metadata interpolated into the bilingual
 // README.txt placed on target hosts and served by the gateway detail page.
 type ReadmeData struct {
-	Version    string
-	Release    int64
-	Gateway    string
-	EnabledBy  string
-	EnabledAt  string
-	MachineID  string
+	Version         string
+	Release         int64
+	Gateway         string
+	EnabledBy       string
+	EnabledAt       string
+	MachineID       string
 	LibDir          string
 	StateDir        string
 	SocketPath      string

@@ -88,40 +88,40 @@ type LeftItem struct {
 
 // HostProbe holds the parsed result of ProbeCommand.
 type HostProbe struct {
-	OS            string // uname -s: Linux, Darwin, ...
-	Machine       string // uname -m: x86_64, aarch64, ...
-	Arch          string // mapped: amd64, arm64, or ""
-	UID           string
-	Home          string
-	FreeKB        int64 // -1 if unknown
+	OS                string // uname -s: Linux, Darwin, ...
+	Machine           string // uname -m: x86_64, aarch64, ...
+	Arch              string // mapped: amd64, arm64, or ""
+	UID               string
+	Home              string
+	FreeKB            int64 // -1 if unknown
 	MachineID         string
 	MachineIDSrc      string
 	VerifiedMachineID string
 	HomeWritable      bool
-	HasTombstone  bool
-	HasSymlink    bool
-	HasInstall    bool
-	HasClients    bool
-	HasStateFiles bool
-	HasLibFiles   bool
-	HasRunDir     bool
-	CurrentTarget string
-	Stages        []string
-	Versions      []string
+	HasTombstone      bool
+	HasSymlink        bool
+	HasInstall        bool
+	HasClients        bool
+	HasStateFiles     bool
+	HasLibFiles       bool
+	HasRunDir         bool
+	CurrentTarget     string
+	Stages            []string
+	Versions          []string
 
 	// Computed paths mirroring internal/corrald/daemon/paths.go.
-	LibDir        string
-	CurrentBin    string
-	StateRoot     string
-	StateDir      string
+	LibDir            string
+	CurrentBin        string
+	StateRoot         string
+	StateDir          string
 	InstallJSON       string
 	MetaJSON          string
 	InstanceTokenPath string
 	ClientsJSON       string
-	FailedJSON    string
-	OpsDir        string
-	TombstonePath string
-	SocketPath    string
+	FailedJSON        string
+	OpsDir            string
+	TombstonePath     string
+	SocketPath        string
 }
 
 // HasAnyOwnedFiles reports whether the host probe observed any corrald-owned

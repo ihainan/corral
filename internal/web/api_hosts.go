@@ -161,14 +161,14 @@ func (s *Server) markHostCredentialState(ctx context.Context, ownerID int64, hos
 // Hosts --------------------------------------------------------------------
 
 type hostBody struct {
-	Name         string `json:"name"`
-	Address      string `json:"address"`
-	Port         int    `json:"port"`
-	Username     string `json:"username"`
-	Auth         string `json:"auth"`
-	Password     string `json:"password"`      // auth=password: new password (empty keeps the stored one)
-	CredentialID *int64 `json:"credential_id"` // auth=key
-	JumpHostID   *int64 `json:"jump_host_id"`  // reached through this host of the user's, or null
+	Name         string  `json:"name"`
+	Address      string  `json:"address"`
+	Port         int     `json:"port"`
+	Username     string  `json:"username"`
+	Auth         string  `json:"auth"`
+	Password     string  `json:"password"`      // auth=password: new password (empty keeps the stored one)
+	CredentialID *int64  `json:"credential_id"` // auth=key
+	JumpHostID   *int64  `json:"jump_host_id"`  // reached through this host of the user's, or null
 	Persistence  string  `json:"persistence"`
 	TmuxSession  string  `json:"tmux_session"`
 	TmuxSocket   *string `json:"tmux_socket"`

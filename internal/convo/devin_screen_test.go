@@ -589,13 +589,13 @@ func TestDevinSessionModelAuthorityAndEffort(t *testing.T) {
 	}
 	// DevinEffortOfModel handles fast-mode and fusion suffixes.
 	for slug, want := range map[string]string{
-		"swe-2-high":                                         "high",
-		"swe-2-high-lightning":                               "high",
-		"claude-opus-5-5-xhigh-fast":                         "xhigh",
-		"gpt-6-sol-none-priority":                            "none",
-		"muse-wonder-1-0-minimal":                            "minimal",
-		"fusion-claude-opus-5-5-medium-sidekick-swe-2-high":  "medium",
-		"adaptive":                                           "",
+		"swe-2-high":                                        "high",
+		"swe-2-high-lightning":                              "high",
+		"claude-opus-5-5-xhigh-fast":                        "xhigh",
+		"gpt-6-sol-none-priority":                           "none",
+		"muse-wonder-1-0-minimal":                           "minimal",
+		"fusion-claude-opus-5-5-medium-sidekick-swe-2-high": "medium",
+		"adaptive":                                          "",
 	} {
 		if got := DevinEffortOfModel(slug); got != want {
 			t.Errorf("DevinEffortOfModel(%q) = %q, want %q", slug, got, want)

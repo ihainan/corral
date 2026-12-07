@@ -278,13 +278,13 @@ type Recorder interface {
 
 // StartOptions describes what to run once the SSH connection is up.
 type StartOptions struct {
-	Cols, Rows   int
+	Cols, Rows    int
 	Persistence   string // "none", "tmux" or "herdr"
 	TmuxSession   string // validated by the caller: 1..256 UTF-8 bytes, no control chars
 	TmuxSessionID string // optional immutable tmux #{session_id} (e.g. "$0")
 	TmuxSocket    string // optional host tmux socket (-L name or -S /abs/path; "" = default)
 	HerdrSession  string // validated by the caller; "" attaches herdr's default session
-	DisplayName  string // optional Corral display name (e.g. saved herdr alias)
+	DisplayName   string // optional Corral display name (e.g. saved herdr alias)
 	// TmuxNew starts TmuxSession as a new session: it fails if one of that
 	// name exists, instead of attaching it.
 	TmuxNew bool

@@ -568,8 +568,8 @@ func TestWebhookPrefixVisibilityAdminVsMemberAndOptimisticConcurrency(t *testing
 
 func TestCorraldTitleOnlyAndFailClosedPrefs(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		gotBody  []byte
+		mu      sync.Mutex
+		gotBody []byte
 	)
 	hookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)

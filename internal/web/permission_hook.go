@@ -34,12 +34,12 @@ const (
 	maxReleasedSubagentPerAgent  = convo.DefaultReleasedSubagentMaxPerAgent
 	maxConsumedReleasedPerBucket = 256
 	maxPermLaunches              = 4096
-	maxPermAnswerText       = 4000
-	maxPermDenyMessage      = 2000
-	permLaunchTokenVersion1 = byte(1)
-	permLaunchKindHerdr     = byte(1)
-	permLaunchKindTmux      = byte(2)
-	permLaunchTokenPurpose  = "permission-launch-token-v1"
+	maxPermAnswerText            = 4000
+	maxPermDenyMessage           = 2000
+	permLaunchTokenVersion1      = byte(1)
+	permLaunchKindHerdr          = byte(1)
+	permLaunchKindTmux           = byte(2)
+	permLaunchTokenPurpose       = "permission-launch-token-v1"
 )
 
 // convoPermissionRequest is the structured pending PermissionRequest exposed to

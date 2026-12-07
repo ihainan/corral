@@ -31,14 +31,14 @@ import (
 )
 
 const (
-	ringSize     = 2 << 20 // recent output kept per session
-	subBuffer    = 64      // queued chunks per viewer (≤ 2 MiB) before it is dropped as too slow
-	readChunk    = 32 << 10
-	inputQueue   = 64       // pending input chunks per session
-	inputChunk   = 32 << 10 // so the queue holds at most ~2 MiB
-	inputWait    = 10 * time.Second
-	maxViewers   = 8 // open sockets per session, of its owner
-	maxWatchers  = 4 // and of others watching
+	ringSize          = 2 << 20 // recent output kept per session
+	subBuffer         = 64      // queued chunks per viewer (≤ 2 MiB) before it is dropped as too slow
+	readChunk         = 32 << 10
+	inputQueue        = 64       // pending input chunks per session
+	inputChunk        = 32 << 10 // so the queue holds at most ~2 MiB
+	inputWait         = 10 * time.Second
+	maxViewers        = 8 // open sockets per session, of its owner
+	maxWatchers       = 4 // and of others watching
 	StateRunning      = "running"
 	StateReconnecting = "reconnecting"
 	StateExited       = "exited" // the remote program ended normally
@@ -269,7 +269,7 @@ type Session struct {
 	exitCode           int
 	reason             string
 	reasonCode         string
-	pendingCloseReason string // if non-empty, remote exit/drop ends as StateClosed with this reason
+	pendingCloseReason string        // if non-empty, remote exit/drop ends as StateClosed with this reason
 	connGen            uint64        // increments on Start and each Reattach
 	connStop           chan struct{} // closed when current transport drops or session ends
 	lostHandling       bool          // guards OnLost so Wait() goroutines handle a drop once

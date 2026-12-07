@@ -31,6 +31,7 @@ race:
 	go test -race -timeout 40m ./...
 
 lint:
+	@out=$$(gofmt -l $$(git ls-files '*.go')); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 	go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
 check: test lint web-deps

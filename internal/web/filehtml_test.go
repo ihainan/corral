@@ -13,12 +13,12 @@ import (
 )
 
 // TestFilesHTML verifies the sandboxed HTML preview endpoint:
-// - only .html/.htm regular files up to 2 MB are served
-// - unauthorized / cross-user / ended-session responses match /files/text
-// - every security header matches the isolation contract (opaque-origin sandbox,
-//   no connect-src, frame-ancestors 'self', SAMEORIGIN, nosniff, no-store, no-referrer)
-// - other endpoints keep frame-ancestors 'none' and X-Frame-Options: DENY
-// - each served preview is audited as file.html
+//   - only .html/.htm regular files up to 2 MB are served
+//   - unauthorized / cross-user / ended-session responses match /files/text
+//   - every security header matches the isolation contract (opaque-origin sandbox,
+//     no connect-src, frame-ancestors 'self', SAMEORIGIN, nosniff, no-store, no-referrer)
+//   - other endpoints keep frame-ancestors 'none' and X-Frame-Options: DENY
+//   - each served preview is audited as file.html
 func TestFilesHTML(t *testing.T) {
 	e := newFileEnv(t)
 

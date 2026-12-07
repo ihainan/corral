@@ -1005,11 +1005,11 @@ exit 0
 }
 
 // #12: After switching host socket from sockA to sockB:
-// - Picker returns choose.tmux_socket="sockB" and running[].tmux_socket="sockA".
-// - Launching a new agent from the old sockA terminal creates on sockA and returns
-//   tmux_socket="sockA" + tmux_session_id="$9".
-// - Opening that new agent with explicit tmux_socket="sockA" + session_id="$9"
-//   attaches on sockA rather than the host's new sockB.
+//   - Picker returns choose.tmux_socket="sockB" and running[].tmux_socket="sockA".
+//   - Launching a new agent from the old sockA terminal creates on sockA and returns
+//     tmux_socket="sockA" + tmux_session_id="$9".
+//   - Opening that new agent with explicit tmux_socket="sockA" + session_id="$9"
+//     attaches on sockA rather than the host's new sockB.
 func TestTmuxSwitchSocketPickerAndNewAgentIsolation(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()

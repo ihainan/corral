@@ -37,11 +37,11 @@ type Service struct {
 // ServiceOptions overrides default host paths or watcher parameters (mainly for
 // tests).
 type ServiceOptions struct {
-	LocatorOpts            LocatorOptions
-	MaxWatches             int
-	PollInterval           time.Duration
-	HerdrKickSettle        time.Duration
-	HerdrRetryBase         time.Duration
+	LocatorOpts                   LocatorOptions
+	MaxWatches                    int
+	PollInterval                  time.Duration
+	HerdrKickSettle               time.Duration
+	HerdrRetryBase                time.Duration
 	PermissionMaxPending          int
 	PermissionHoldTimeout         time.Duration
 	PermissionSubagentHoldTimeout time.Duration

@@ -15,13 +15,13 @@ const (
 	MethodDaemonForget   = "daemon.forget"
 
 	// Stage 1 agent methods (implemented by T3).
-	MethodAgentLocate       = "agent.locate"
-	MethodAgentWatch        = "agent.watch"
-	MethodAgentUnwatch      = "agent.unwatch"
-	MethodConvoTails        = "convo.tails"
-	MethodConvoMessageTails = "convo.message_tails"
-	MethodConvoSubscribe    = "convo.subscribe"
-	MethodConvoUnsubscribe  = "convo.unsubscribe"
+	MethodAgentLocate        = "agent.locate"
+	MethodAgentWatch         = "agent.watch"
+	MethodAgentUnwatch       = "agent.unwatch"
+	MethodConvoTails         = "convo.tails"
+	MethodConvoMessageTails  = "convo.message_tails"
+	MethodConvoSubscribe     = "convo.subscribe"
+	MethodConvoUnsubscribe   = "convo.unsubscribe"
 	MethodPaneSend           = "pane.send"
 	MethodPaneAnswer         = "pane.answer"
 	MethodPermissionRegister = "permission.register"
@@ -59,11 +59,11 @@ const (
 	ErrUnauthorized      = "unauthorized"
 	ErrNotSupported      = "not_supported"
 	ErrPaneNotLocated    = "pane_not_located"
-	ErrOtherGateways   = "other_gateways"
-	ErrShuttingDown    = "shutting_down"
-	ErrAlreadyResolved = "already_resolved"
-	ErrNotFound        = "not_found"
-	ErrCapacityFull    = "capacity_full"
+	ErrOtherGateways     = "other_gateways"
+	ErrShuttingDown      = "shutting_down"
+	ErrAlreadyResolved   = "already_resolved"
+	ErrNotFound          = "not_found"
+	ErrCapacityFull      = "capacity_full"
 )
 
 // Feature flags advertised in HelloResult.Features so gateways can safely
@@ -248,16 +248,16 @@ type HelloParams struct {
 // missed while frozen. Gateways must treat any unacknowledged write from an
 // earlier epoch as outcome-unknown and never retry it with the same op_id.
 type HelloResult struct {
-	Version   string       `json:"version"`
-	Release   int64        `json:"release"`
-	Commit    string       `json:"commit"`
-	Protocol  int          `json:"protocol"`
-	Epoch     string       `json:"epoch"`
-	Seq       uint64       `json:"seq"`
-	PID       int          `json:"pid"`
-	StartTime string       `json:"start_time"`
-	Manifest  Manifest     `json:"manifest"`
-	Clients   []ClientInfo `json:"clients"`
+	Version       string       `json:"version"`
+	Release       int64        `json:"release"`
+	Commit        string       `json:"commit"`
+	Protocol      int          `json:"protocol"`
+	Epoch         string       `json:"epoch"`
+	Seq           uint64       `json:"seq"`
+	PID           int          `json:"pid"`
+	StartTime     string       `json:"start_time"`
+	Manifest      Manifest     `json:"manifest"`
+	Clients       []ClientInfo `json:"clients"`
 	State         string       `json:"state"`
 	Features      []string     `json:"features,omitempty"`
 	MachineID     string       `json:"machine_id,omitempty"`

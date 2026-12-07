@@ -431,7 +431,7 @@ type CorraldAutoScopeAudit struct {
 }
 
 // FinalizeCorraldOpWithHost atomically updates corrald_hosts (clearing
-// active_op_id = '' only if it still matches op.ID) AND updates corrald_ops
+// active_op_id = ” only if it still matches op.ID) AND updates corrald_ops
 // (only if still pending/running) within a single SQLite transaction.
 // Prevents a crash between the two writes from leaving a permanent active_op_id.
 func (s *Store) FinalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch *CorraldHost) (bool, error) {
@@ -447,7 +447,7 @@ func (s *Store) FinalizeCorraldOpWithHostAndAutoScope(ctx context.Context, op *C
 }
 
 // FinalizeCorraldOpErrorWithHost is like FinalizeCorraldOpWithHost, except it
-// matches active_op_id IN ('', op.ID) (while still excluding off/removing/
+// matches active_op_id IN (”, op.ID) (while still excluding off/removing/
 // remove_pending) so error/rollback finalization still succeeds if an earlier
 // step (such as attachAndHello encountering proto_mismatch) already cleared
 // active_op_id.
@@ -581,7 +581,7 @@ func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 }
 
 // CommitCorraldManifestAndOp atomically commits manifest_json, clears
-// active_op_id = '' (when active_op_id still equals op.ID and state is not
+// active_op_id = ” (when active_op_id still equals op.ID and state is not
 // off/removing/remove_pending/rebind), and marks op done (or cancelled if
 // superseded) in a single transaction.
 // CommitCorraldManifestAndOp records consent to the manifest of the daemon
