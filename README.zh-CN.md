@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:40fa86c427ac -->
+<!-- i18n-source: README.md sha256:b09dc7a43279 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="88" height="88" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
