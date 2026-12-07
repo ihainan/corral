@@ -697,6 +697,7 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 	if sc.hello != nil {
 		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
 		isCodexCap := capName == proto.MethodCodexWatchThreads || capName == proto.ReadCodexAppServer
+		isOpenCodeCap := capName == proto.ReadOpenCodeService || capName == proto.EgressOpenCodeLocal
 		if hasConsented {
 			if !CapAllowedByScope(consented, sc.hello.Manifest, capName) {
 				return nil, nil, false
@@ -704,9 +705,12 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 			if isCodexCap && !manifestHasCodexAppServer(consented) {
 				return nil, nil, false
 			}
-		} else if isCodexCap {
+			if isOpenCodeCap && !manifestHasOpenCodeService(consented) {
+				return nil, nil, false
+			}
+		} else if isCodexCap || isOpenCodeCap {
 			// Missing or unparseable consented manifest must never silently
-			// authorize reads/egress:codex-app-server.
+			// authorize Codex app-server or OpenCode local service capabilities.
 			return nil, nil, false
 		}
 	}
@@ -4140,6 +4144,9 @@ func (m *Manager) attachAndHelloOpt(
 	cl.SetEventHandler(func(ev proto.Event) {
 		m.handleDaemonEvent(sc, cl, ev)
 	})
+	cl.SetEventOverflowHandler(func(dropped uint64) {
+		m.handleDaemonEventOverflow(sc, cl, dropped)
+	})
 
 	if m.cfg.AfterAttachHello != nil {
 		m.cfg.AfterAttachHello(hostID)
@@ -4268,6 +4275,9 @@ func (m *Manager) attachAndHelloOpt(
 		targetSC := sc
 		cl.SetEventHandler(func(ev proto.Event) {
 			m.handleDaemonEvent(targetSC, cl, ev)
+		})
+		cl.SetEventOverflowHandler(func(dropped uint64) {
+			m.handleDaemonEventOverflow(targetSC, cl, dropped)
 		})
 	}
 
@@ -4483,6 +4493,24 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event)
 	}
 }
 
+func (m *Manager) handleDaemonEventOverflow(sc *sharedConn, cl *Client, dropped uint64) {
+	if m == nil || sc == nil || cl == nil {
+		return
+	}
+	sc.mu.Lock()
+	active := sc.client == cl && !cl.Closed()
+	hello := sc.hello
+	sc.mu.Unlock()
+	if !active {
+		return
+	}
+	if m.log != nil {
+		m.log.Warn("corrald client event queue overflow; resyncing permissions", "dropped", dropped)
+	}
+	m.syncPermissionsAsync(sc, cl, hello)
+	m.notifyCoverageForConn(sc)
+}
+
 func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overrideSSH *ssh.Client, overrideOwn *sshOwnership) error {
 	if m.AdminDisabled() {
 		return ErrAdminDisabled
@@ -4539,6 +4567,9 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	nc := newClient
 	nc.SetEventHandler(func(ev proto.Event) {
 		m.handleDaemonEvent(sc, nc, ev)
+	})
+	nc.SetEventOverflowHandler(func(dropped uint64) {
+		m.handleDaemonEventOverflow(sc, nc, dropped)
 	})
 
 	var hello *proto.HelloResult

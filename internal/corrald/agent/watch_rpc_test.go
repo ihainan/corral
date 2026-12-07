@@ -171,7 +171,10 @@ func startTestDaemonWithAgent(t *testing.T, home string, opts ServiceOptions, lo
 
 	sockTmp, err := os.MkdirTemp("/tmp", "cd-ag-*")
 	if err != nil {
-		t.Fatal(err)
+		sockTmp, err = os.MkdirTemp("", "cd-ag-*")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockTmp) })
 	layout, err := daemon.ResolveLayout(daemon.PathOptions{

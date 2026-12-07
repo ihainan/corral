@@ -1252,6 +1252,12 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	}
 
 	// --- Case 3: External rename + name reuse must be refused via bound #{session_id} ---
+	// Keep the tmux watcher from following the external rename for this case:
+	// the property is what Corral does while it still believes the name is
+	// "work" (refuse what it finds behind that name); once the watcher has
+	// followed by #{session_id}, a rename of the original session is correct.
+	// With the watcher on, which of the two a request saw depended on timing.
+	h.srv.stopTmuxWatch(workSess)
 	runTmux("rename-session", "-t", "=work:", "archive")
 	runTmux("new-session", "-d", "-s", "work", "-n", "hijack",
 		"sh", "-c", "export CORRAL_HIJACK_SECRET=from-new-work; exec sleep 60")
