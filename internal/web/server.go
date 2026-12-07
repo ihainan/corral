@@ -820,6 +820,7 @@ func (s *Server) syncSessionCookieExpiry(w http.ResponseWriter, r *http.Request,
 func (s *Server) withDynamicLoginExpiry(parent context.Context, hash string) (context.Context, context.CancelFunc, func() bool) {
 	ctx, cancel := context.WithCancel(parent)
 	var expired atomic.Bool
+	recheck := loginRecheck
 	go func() {
 		for {
 			sig := s.loginTimeoutSignal()
@@ -837,7 +838,7 @@ func (s *Server) withDynamicLoginExpiry(parent context.Context, hash string) (co
 				cancel()
 				return
 			}
-			wait := min(rem, loginRecheck)
+			wait := min(rem, recheck)
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():

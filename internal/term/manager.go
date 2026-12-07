@@ -486,7 +486,10 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		}
 		s.lastActivity.Store(s.Created.Unix())
 		if m.NewRecorder != nil {
-			s.rec = m.NewRecorder(s)
+			rec := m.NewRecorder(s)
+			s.mu.Lock()
+			s.rec = rec
+			s.mu.Unlock()
 		}
 		pumps.Add(2)
 		go s.pumpStream(stdout, pumps, 1, true)
@@ -496,9 +499,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 
 	// abandon drops a session set up after we gave up on it, recording included.
 	abandon := func(st setup) {
+		var rec Recorder
 		if st.s != nil {
 			st.s.mu.Lock()
 			st.s.finishMuxProbeLocked()
+			rec = st.s.rec
 			st.s.mu.Unlock()
 		}
 		if st.sess != nil {
@@ -507,8 +512,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 				releaseTerm()
 			}()
 		}
-		if st.s != nil && st.s.rec != nil {
-			st.s.rec.Close()
+		if rec != nil {
+			rec.Close()
 		}
 	}
 	var st setup

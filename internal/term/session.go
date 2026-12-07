@@ -291,7 +291,7 @@ type Session struct {
 
 	onEnd        func(*Session)
 	ends         *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
-	rec          Recorder        // nil when the session is not recorded; fixed before output starts
+	rec          Recorder        // nil when the session is not recorded; guarded by mu, fixed before output starts
 	uploads      chan struct{}   // limits concurrent file transfers on this connection
 	meta         []byte          // latest side information, replayed to new viewers
 	preview      *Preview        // what a window last showed; nil until one sent it
@@ -1542,11 +1542,10 @@ func (s *Session) sendSize(cols, rows int) error {
 // recordSize notes a size in the recording, in order with output (both
 // under mu).
 func (s *Session) recordSize(cols, rows int) {
-	if s.rec == nil {
-		return
-	}
 	s.mu.Lock()
-	s.rec.Resize(cols, rows)
+	if s.rec != nil {
+		s.rec.Resize(cols, rows)
+	}
 	s.mu.Unlock()
 }
 
