@@ -451,52 +451,60 @@ func ocTitleFromPane(raw string) (string, bool) {
 	return title, true
 }
 
-// ocPaneTitle returns pane's OpenCode session title when it can be read from
-// herdr/tmux and does not collide with another live OpenCode pane in the same
-// directory.
-func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocated) (string, bool) {
-	if sess.CurrentPersistence() == "herdr" {
-		snap, ok := s.herdrSocks.snapshotOf(sess.ID)
-		if !ok || snap == nil {
-			return "", false
-		}
-		var target herdr.Pane
-		found := false
-		for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
-			for _, hp := range list {
-				if hp.ID == pane {
-					target, found = hp, true
-					break
-				}
-			}
-			if found {
+func ocPaneTitleFromHerdrSnap(snap *herdr.Snapshot, pane, cwd string) (string, bool) {
+	if snap == nil || pane == "" {
+		return "", false
+	}
+	var target herdr.Pane
+	found := false
+	for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
+		for _, hp := range list {
+			if hp.ID == pane {
+				target, found = hp, true
 				break
 			}
 		}
-		if !found {
-			return "", false
+		if found {
+			break
 		}
-		title, ok := ocTitleFromPane(target.Title)
-		if !ok {
-			return "", false
-		}
-		// Reject if another OpenCode pane in the same folder displays the exact same title.
-		seenPanes := map[string]bool{pane: true}
-		for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
-			for _, hp := range list {
-				if hp.ID == "" || seenPanes[hp.ID] {
-					continue
-				}
-				seenPanes[hp.ID] = true
-				if hp.Cwd != cwd && hp.Cwd != "" {
-					continue
-				}
-				if other, ok := ocTitleFromPane(hp.Title); ok && other == title {
-					return "", false
-				}
+	}
+	if !found {
+		return "", false
+	}
+	title, ok := ocTitleFromPane(target.Title)
+	if !ok {
+		return "", false
+	}
+	// Reject if another OpenCode pane in the same folder displays the exact same title.
+	seenPanes := map[string]bool{pane: true}
+	for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
+		for _, hp := range list {
+			if hp.ID == "" || seenPanes[hp.ID] {
+				continue
+			}
+			seenPanes[hp.ID] = true
+			if hp.Cwd != cwd && hp.Cwd != "" {
+				continue
+			}
+			if other, ok := ocTitleFromPane(hp.Title); ok && other == title {
+				return "", false
 			}
 		}
-		return title, true
+	}
+	return title, true
+}
+
+func (s *Server) ocPaneTitleWithHerdrSnap(sess *term.Session, pane, cwd string, l convoLocated, liveSnap *herdr.Snapshot) (string, bool) {
+	if sess.CurrentPersistence() == "herdr" {
+		snap := liveSnap
+		if snap == nil {
+			var ok bool
+			snap, ok = s.herdrSocks.snapshotOf(sess.ID)
+			if !ok || snap == nil {
+				return "", false
+			}
+		}
+		return ocPaneTitleFromHerdrSnap(snap, pane, cwd)
 	}
 	if sess.CurrentPersistence() == "tmux" {
 		if pane != "" && l.paneTitle != "" {
@@ -522,6 +530,10 @@ func (s *Server) ocSessionOf(ctx context.Context, sess *term.Session, p *convoPr
 }
 
 func (s *Server) ocSessionOfInteractive(ctx context.Context, sess *term.Session, p *convoProc, pane string, l convoLocated, interactive bool) (sid, why string, err error) {
+	return s.ocSessionOfInteractiveWithHerdrSnap(ctx, sess, p, pane, l, nil, interactive)
+}
+
+func (s *Server) ocSessionOfInteractiveWithHerdrSnap(ctx context.Context, sess *term.Session, p *convoProc, pane string, l convoLocated, liveSnap *herdr.Snapshot, interactive bool) (sid, why string, err error) {
 	// (OpenCode 2's: herdr is told by its background service, as the pane
 	// that began it — another's session, maybe: not taken.)
 	if sess.CurrentPersistence() == "herdr" && !p.ocService {
@@ -555,7 +567,7 @@ func (s *Server) ocSessionOfInteractive(ctx context.Context, sess *term.Session,
 	if interactive {
 		await = 2 * time.Second
 	}
-	if title, ok := s.ocPaneTitle(sess, pane, p.cwd, l); ok {
+	if title, ok := s.ocPaneTitleWithHerdrSnap(sess, pane, p.cwd, l, liveSnap); ok {
 		res, qerr := sshx.Exec(ctx, sess.Client(), ocQueryCommand(p.log, "find_title", p.cwd, title), 4096, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})
 		out := res.Out
 		if errors.Is(qerr, sshx.ErrBusy) {

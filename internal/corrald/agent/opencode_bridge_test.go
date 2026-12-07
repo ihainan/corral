@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,7 +142,6 @@ func (f *fakeOpenCodeServer) addForm(form ocFormInfo, emitEvent bool) {
 		f.broadcastSSE("form.created", map[string]any{"form": form})
 	}
 }
-
 
 func (f *fakeOpenCodeServer) deleteSession(sid string) {
 	f.mu.Lock()
@@ -437,13 +439,14 @@ func findOCPendingID(perms *PermissionRegistry, kind, rawID string) (string, boo
 
 func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 	const secretPass = "super-secret-oc-password-xyz"
-	fake := newFakeOpenCodeServer(t, "2.2.6", 34392, secretPass)
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, secretPass)
 	fake.rejectBadForm = true
 
 	stateDir := t.TempDir()
 	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
 		URL:      fake.URL(),
-		PID:      34392,
+		PID:      selfPID,
 		Version:  "2.2.6",
 		Password: secretPass,
 	})
@@ -707,11 +710,12 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 func TestOpenCodeBridgeVersionGateAndLoopbackValidation(t *testing.T) {
 	// 1. Version 1.x must be rejected (screen path stays active).
 	t.Run("rejects 1.x", func(t *testing.T) {
-		fake := newFakeOpenCodeServer(t, "1.9.2", 1111, "pw")
+		selfPID := os.Getpid()
+		fake := newFakeOpenCodeServer(t, "1.9.2", selfPID, "pw")
 		stateDir := t.TempDir()
 		writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
 			URL:      fake.URL(),
-			PID:      1111,
+			PID:      selfPID,
 			Version:  "1.9.2",
 			Password: "pw",
 		})
@@ -730,12 +734,13 @@ func TestOpenCodeBridgeVersionGateAndLoopbackValidation(t *testing.T) {
 
 	// 2. Version 2.x without 2.x endpoints (404) must fail probe.
 	t.Run("rejects 2.x missing endpoints", func(t *testing.T) {
-		fake := newFakeOpenCodeServer(t, "2.2.6", 2222, "pw")
+		selfPID := os.Getpid()
+		fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw")
 		fake.hideV2List = true
 		stateDir := t.TempDir()
 		writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
 			URL:      fake.URL(),
-			PID:      2222,
+			PID:      selfPID,
 			Version:  "2.2.6",
 			Password: "pw",
 		})
@@ -791,11 +796,12 @@ func TestOpenCodeBridgeVersionGateAndLoopbackValidation(t *testing.T) {
 }
 
 func TestOpenCodeBridgeStaleAnswerRejectedAcrossReconnect(t *testing.T) {
-	fake := newFakeOpenCodeServer(t, "2.2.6", 55001, "pw-stale")
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-stale")
 	stateDir := t.TempDir()
 	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
 		URL:      fake.URL(),
-		PID:      55001,
+		PID:      selfPID,
 		Version:  "2.2.6",
 		Password: "pw-stale",
 	})
@@ -868,7 +874,8 @@ func TestOpenCodeBridgeStaleAnswerRejectedAcrossReconnect(t *testing.T) {
 }
 
 func TestOpenCodeBridgeSymlinkOutsideStateDirRejected(t *testing.T) {
-	fake := newFakeOpenCodeServer(t, "2.2.6", 55002, "pw-sym")
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-sym")
 	baseDir := t.TempDir()
 	stateDir := filepath.Join(baseDir, "opencode")
 	siblingDir := filepath.Join(baseDir, "opencode2")
@@ -882,7 +889,7 @@ func TestOpenCodeBridgeSymlinkOutsideStateDirRejected(t *testing.T) {
 
 	regBytes, _ := json.Marshal(ocServiceRegistration{
 		URL:      fake.URL(),
-		PID:      55002,
+		PID:      selfPID,
 		Version:  "2.2.6",
 		Password: "pw-sym",
 	})
@@ -934,7 +941,7 @@ func TestOpenCodeBridgeSymlinkOutsideStateDirRejected(t *testing.T) {
 	if err := os.Symlink(insideFile, svcLink); err != nil {
 		t.Fatal(err)
 	}
-	if ep, ok := bridge.discoverService(context.Background()); !ok || ep == nil || ep.pid != 55002 {
+	if ep, ok := bridge.discoverService(context.Background()); !ok || ep == nil || ep.pid != selfPID {
 		t.Fatalf("expected symlink inside state dir to succeed, got ep=%+v ok=%v", ep, ok)
 	}
 }
@@ -1005,31 +1012,631 @@ func TestOpenCodeBridgeKnownSessionsBoundedAndExactIntValidation(t *testing.T) {
 		t.Fatalf("knownSessions grew unbounded: got %d, want <= %d", n, ocMaxKnownSessions)
 	}
 
-	// Exact int64 bounds validation (C4b/B9): min=9007199254740993 must reject 9007199254740992 and accept 9007199254740993.
+	// Safe integer bounds validation (#11): JS MAX_SAFE_INTEGER (9007199254740991)
+	// is accepted, while anything outside ±(2^53-1) is rejected consistently with web/JS.
 	var fields []ocHostFormField
 	if err := json.Unmarshal([]byte(`[
-		{"key":"big","type":"integer","required":true,"minimum":9007199254740993},
+		{"key":"big","type":"integer","required":true,"minimum":9007199254740990},
 		{"key":"opt","type":"string","required":false,"options":[{"value":" x ","label":"X"}]}
 	]`), &fields); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{
+		`{"big":9007199254740989}`,
 		`{"big":9007199254740992}`,
+		`{"big":9007199254740993}`,
+		`{"big":-9007199254740992}`,
 		`{"big":9223372036854775808}`,
-		`{"big":9007199254740993.5}`,
-		`{"big":9007199254740993,"opt":null}`,
-		`{"big":9007199254740993,"opt":"x"}`,
-		`{"big":9007199254740993,"extra":1}`,
+		`{"big":9007199254740991.5}`,
+		`{"big":9007199254740991,"opt":null}`,
+		`{"big":9007199254740991,"opt":"x"}`,
+		`{"big":9007199254740991,"extra":1}`,
 	} {
 		if _, err := validateHostOpenCodeFormAnswer(fields, json.RawMessage(bad)); err == nil {
 			t.Fatalf("expected %s to be rejected", bad)
 		}
 	}
-	got, err := validateHostOpenCodeFormAnswer(fields, json.RawMessage(`{"big":9007199254740993,"opt":" x "}`))
+	got, err := validateHostOpenCodeFormAnswer(fields, json.RawMessage(`{"big":9007199254740991,"opt":" x "}`))
 	if err != nil {
-		t.Fatalf("expected exact int64 + spaced option to pass, got %v", err)
+		t.Fatalf("expected max safe int + spaced option to pass, got %v", err)
 	}
-	if got["big"] != int64(9007199254740993) || got["opt"] != " x " {
+	if got["big"] != int64(9007199254740991) || got["opt"] != " x " {
 		t.Fatalf("unexpected parsed values: %#v", got)
 	}
+}
+
+func TestOpenCodeBridgeListenerVerificationBlocksHijackedPort(t *testing.T) {
+	// 1a. Live port hijacked when service.json's PID does not exist:
+	//     probe must fail BEFORE sending any HTTP request or Basic auth credentials.
+	t.Run("dead pid receives zero requests", func(t *testing.T) {
+		var hits atomic.Int32
+		hijacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer hijacker.Close()
+
+		stateDir := t.TempDir()
+		writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+			URL:      hijacker.URL,
+			PID:      999999,
+			Version:  "2.2.6",
+			Password: "do-not-leak-this-password",
+		})
+		perms := NewPermissionRegistry(PermissionRegistryOptions{})
+		defer perms.Close()
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			Perms:           perms,
+			ServiceStateDir: stateDir,
+			SkipPIDCheck:    true,
+			SkipUIDCheck:    true,
+		})
+		if _, ok := bridge.discoverService(context.Background()); ok {
+			t.Fatal("expected discoverService to reject hijacked port with dead PID")
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("hijacker server received %d requests (credentials leaked!), want 0", got)
+		}
+	})
+
+	// 1b. Live port hijacked by another process while service.json's PID is alive
+	//     but does not own that listening socket -> zero HTTP requests sent.
+	t.Run("live unrelated pid receives zero requests", func(t *testing.T) {
+		var hits atomic.Int32
+		hijacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer hijacker.Close()
+
+		addr, ok := hijacker.Listener.Addr().(*net.TCPAddr)
+		if !ok {
+			t.Fatalf("unexpected listener addr %T", hijacker.Listener.Addr())
+		}
+		procRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(procRoot, "500", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (opencode) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Hijacker's actual loopback port is bound to inode 99999, which PID 500 does not hold.
+		myUID := uint32(os.Geteuid())
+		tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 0100007F:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000 %d        0 99999 1 0 100 0 0 10 0\n", addr.Port, myUID)
+		if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		stateDir := t.TempDir()
+		writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+			URL:      hijacker.URL,
+			PID:      500,
+			Version:  "2.2.6",
+			Password: "do-not-leak-this-password",
+		})
+		perms := NewPermissionRegistry(PermissionRegistryOptions{})
+		defer perms.Close()
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			Perms:           perms,
+			ServiceStateDir: stateDir,
+			ProcRoot:        procRoot,
+			UID:             &myUID,
+			SkipPIDCheck:    true,
+		})
+		if _, ok := bridge.discoverService(context.Background()); ok {
+			t.Fatal("expected discoverService to reject hijacked port with unrelated live PID")
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("hijacker server received %d requests (credentials leaked!), want 0", got)
+		}
+	})
+
+	// 2. Synthetic /proc: listening socket owned by another UID is rejected.
+	t.Run("wrong uid in proc net tcp rejected", func(t *testing.T) {
+		procRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(procRoot, "500", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (opencode) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[77777]", filepath.Join(procRoot, "500", "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+		// Port 0x1000 = 4096, 127.0.0.1 = 0100007F (LE), state 0A (LISTEN), uid 999999 (mismatch!).
+		tcpLine := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+			"   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 999999        0 77777 1 0 100 0 0 10 0\n"
+		if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		myUID := uint32(os.Geteuid())
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			ProcRoot:     procRoot,
+			UID:          &myUID,
+			SkipPIDCheck: true,
+		})
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4096, 500); err == nil {
+			t.Fatal("expected listener with mismatched UID to be rejected")
+		}
+	})
+
+	// 3. Synthetic /proc: child process of registered PID holding listening socket succeeds.
+	t.Run("descendant process socket accepted", func(t *testing.T) {
+		procRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(procRoot, "500", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(procRoot, "501", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (opencode) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte("501 (opencode serve) S 500 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 101 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[88888]", filepath.Join(procRoot, "501", "fd", "4")); err != nil {
+			t.Fatal(err)
+		}
+		myUID := uint32(os.Geteuid())
+		tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 0100007F:1001 00000000:0000 0A 00000000:00000000 00:00000000 00000000 %d        0 88888 1 0 100 0 0 10 0\n", myUID)
+		if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			ProcRoot:     procRoot,
+			UID:          &myUID,
+			SkipPIDCheck: true,
+		})
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4097, 500); err != nil {
+			t.Fatalf("expected descendant listening socket to pass verification, got: %v", err)
+		}
+	})
+}
+
+func TestOpenCodeBridgeInFlightReplyCancelledAcrossReconnect(t *testing.T) {
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-inflight")
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      selfPID,
+		Version:  "2.2.6",
+		Password: "pw-inflight",
+	})
+
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+		RetryBase:       30 * time.Millisecond,
+		RetryMax:        120 * time.Millisecond,
+	})
+	defer bridge.Stop()
+
+	enteredReply := make(chan struct{})
+	releaseReply := make(chan struct{})
+	var hooked atomic.Bool
+	bridge.beforeReplyFn = func() {
+		if hooked.CompareAndSwap(false, true) {
+			close(enteredReply)
+			<-releaseReply
+		}
+	}
+
+	bridge.UpdatePIDs([]int{selfPID})
+	waitForCondition(t, 3*time.Second, "SSE connected", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.sseConnects >= 1
+	})
+
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_inflight_1",
+		SessionID: "ses_inflight1",
+		Action:    "shell",
+		Resources: []string{"echo hi"},
+	}, true)
+
+	var reqID string
+	waitForCondition(t, 2*time.Second, "perm_inflight_1 registered", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_inflight_1")
+		if ok {
+			reqID = id
+		}
+		return ok
+	})
+
+	// Start Decide on conn gen 1; it pauses inside beforeReplyFn AFTER passing isConnActive.
+	decideDone := make(chan *proto.RPCError, 1)
+	go func() {
+		_, rpcErr := perms.Decide(proto.PermissionDecideParams{
+			ID:       reqID,
+			Behavior: proto.PermissionBehaviorOnce,
+		})
+		decideDone <- rpcErr
+	}()
+
+	<-enteredReply
+	// Drop SSE while the reply is in flight, then release the paused reply.
+	fake.dropAllSSE()
+	// Give streamEvents defer a moment to cancel streamCtx while waiting in closeAndDrain.
+	time.Sleep(40 * time.Millisecond)
+	close(releaseReply)
+
+	rpcErr := <-decideDone
+	if rpcErr == nil {
+		t.Fatal("expected in-flight reply from conn gen 1 to fail when SSE dropped")
+	}
+	// Wait for conn gen 2 to reconnect and confirm fake server received ZERO replies.
+	waitForCondition(t, 3*time.Second, "SSE reconnected as gen 2", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.sseConnects >= 2
+	})
+	fake.mu.Lock()
+	nReplies := len(fake.replies)
+	fake.mu.Unlock()
+	if nReplies != 0 {
+		t.Fatalf("in-flight stale reply crossed reconnect and reached server: %+v", fake.replies)
+	}
+}
+
+func TestOpenCodeBridgeResyncCannotResurrectSettledOrDeletedSession(t *testing.T) {
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-resync")
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      selfPID,
+		Version:  "2.2.6",
+		Password: "pw-resync",
+	})
+
+	// Pre-populate a pending permission and a pending form in a second session before connect.
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_race_1",
+		SessionID: "ses_race0001",
+		Action:    "shell",
+		Resources: []string{"ls"},
+	}, false)
+	fake.addForm(ocFormInfo{
+		ID:        "form_race_2",
+		SessionID: "ses_race0002",
+		Title:     "Pick",
+		Fields:    json.RawMessage(`[{"key":"ok","type":"boolean","required":true}]`),
+	}, false)
+
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+	})
+	defer bridge.Stop()
+
+	resyncPaused := make(chan struct{})
+	resyncRelease := make(chan struct{})
+	var pausedOnce atomic.Bool
+	bridge.beforeRegisterFn = func() {
+		if pausedOnce.CompareAndSwap(false, true) {
+			close(resyncPaused)
+			<-resyncRelease
+		}
+	}
+
+	bridge.UpdatePIDs([]int{selfPID})
+	select {
+	case <-resyncPaused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for resync to reach beforeRegisterFn")
+	}
+
+	// While resync holds the stale snapshot, settle perm_race_1 and delete ses_race0002 via SSE.
+	fake.settlePermissionElsewhere("perm_race_1", "once")
+	fake.deleteSession("ses_race0002")
+	time.Sleep(80 * time.Millisecond)
+
+	// Unblock resync: stale snapshot MUST NOT resurrect either item.
+	close(resyncRelease)
+	time.Sleep(150 * time.Millisecond)
+
+	if list := perms.List(); len(list) != 0 {
+		t.Fatalf("resync resurrected settled/deleted requests: %+v", list)
+	}
+}
+
+func TestOpenCodeBridgePIDStopRegistrationRaceLeavesNoOrphans(t *testing.T) {
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-stoprace")
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      selfPID,
+		Version:  "2.2.6",
+		Password: "pw-stoprace",
+	})
+
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+	})
+	defer bridge.Stop()
+
+	bridge.UpdatePIDs([]int{selfPID})
+	waitForCondition(t, 3*time.Second, "SSE connected", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.sseConnects >= 1
+	})
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var once atomic.Bool
+	bridge.beforeRegisterFn = func() {
+		if once.CompareAndSwap(false, true) {
+			close(paused)
+			<-release
+		}
+	}
+
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_orphan_1",
+		SessionID: "ses_orphan01",
+		Action:    "shell",
+		Resources: []string{"ls"},
+	}, true)
+
+	select {
+	case <-paused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for registerPermission pause")
+	}
+
+	// PID-driven stop runs while registerPermission is paused right before RegisterExternal.
+	bridge.UpdatePIDs(nil)
+	close(release)
+
+	// Wait briefly for streamEvents goroutine to finish teardown.
+	time.Sleep(120 * time.Millisecond)
+	if list := perms.List(); len(list) != 0 {
+		t.Fatalf("PID-driven stop left orphan OpenCode entries: %+v", list)
+	}
+}
+
+func TestOpenCodeBridgeSSEBoundsNon2xxHangAndMultilineOverflow(t *testing.T) {
+	// 1. Non-2xx SSE response that sends headers and stalls the body MUST NOT hang openStream.
+	t.Run("non-2xx hanging body does not block", func(t *testing.T) {
+		holdBody := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fl, _ := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if fl != nil {
+				fl.Flush()
+			}
+			<-holdBody
+		}))
+		defer func() {
+			close(holdBody)
+			srv.Close()
+		}()
+
+		cl := newOpenCodeLoopbackClient(0, 2*time.Second, 2*time.Second)
+		start := time.Now()
+		status, _, err := cl.openStream(context.Background(), srv.URL, "", "/api/event")
+		if err == nil || status != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 error, got status=%d err=%v", status, err)
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("openStream blocked on hanging non-2xx body for %v", elapsed)
+		}
+	})
+
+	// 2. Multi-line SSE frame exceeding ocMaxSSELineBytes is bounded/discarded,
+	//    and the subsequent valid SSE frame is still processed normally.
+	t.Run("multiline SSE overflow discarded cleanly", func(t *testing.T) {
+		selfPID := os.Getpid()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"version": "2.2.6", "pid": selfPID})
+			case "/api/session/active":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+			case "/api/permission/request", "/api/form":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+			case "/api/event":
+				fl, _ := w.(http.Flusher)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				// Send > 512 KiB of multi-line data: lines without blank line.
+				chunk := "data: " + strings.Repeat("A", 1024) + "\n"
+				for i := 0; i < 600; i++ {
+					_, _ = w.Write([]byte(chunk))
+				}
+				// Send many tiny lines after overflow (previously appended '\n' unboundedly).
+				for i := 0; i < 2000; i++ {
+					_, _ = w.Write([]byte("data: x\n"))
+				}
+				_, _ = w.Write([]byte("\n"))
+				// Now send a valid permission.asked event.
+				ev := `{"type":"permission.asked","data":{"id":"perm_after_ovf","sessionID":"ses_ovf00001","action":"shell","resources":["ls"]}}`
+				_, _ = w.Write([]byte("data: " + ev + "\n\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+			URL:     srv.URL,
+			PID:     selfPID,
+			Version: "2.2.6",
+		})
+		perms := NewPermissionRegistry(PermissionRegistryOptions{})
+		defer perms.Close()
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			Perms:           perms,
+			ServiceStateDir: stateDir,
+			SkipPIDCheck:    true,
+			SkipUIDCheck:    true,
+		})
+		defer bridge.Stop()
+
+		bridge.UpdatePIDs([]int{selfPID})
+		waitForCondition(t, 3*time.Second, "valid event after oversized SSE frame", func() bool {
+			_, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_after_ovf")
+			return ok
+		})
+	})
+}
+
+func TestOpenCodeBridgeAlwaysSaveGateAndStrictFormDecodeWithoutConsumingCard(t *testing.T) {
+	selfPID := os.Getpid()
+	fake := newFakeOpenCodeServer(t, "2.2.6", selfPID, "pw-strict")
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      selfPID,
+		Version:  "2.2.6",
+		Password: "pw-strict",
+	})
+
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+	})
+	defer bridge.Stop()
+
+	bridge.UpdatePIDs([]int{selfPID})
+	waitForCondition(t, 3*time.Second, "SSE connected", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.sseConnects >= 1
+	})
+
+	// #12: Permission without save rejects "always" without consuming card, then accepts "once".
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_nosave",
+		SessionID: "ses_save0001",
+		Action:    "shell",
+		Resources: []string{"ls"},
+	}, true)
+	var noSaveID string
+	waitForCondition(t, 2*time.Second, "perm_nosave registered", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_nosave")
+		if ok {
+			noSaveID = id
+		}
+		return ok
+	})
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       noSaveID,
+		Behavior: proto.PermissionBehaviorAlways,
+	}); rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
+		t.Fatalf("expected ErrInvalidParams for always without save, got %+v", rpcErr)
+	}
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       noSaveID,
+		Behavior: proto.PermissionBehaviorOnce,
+	}); rpcErr != nil {
+		t.Fatalf("expected card to remain pending and accept once, got %+v", rpcErr)
+	}
+
+	// #12: Permission WITH save accepts "always".
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_withsave",
+		SessionID: "ses_save0001",
+		Action:    "shell",
+		Resources: []string{"git status"},
+		Save:      []string{"git *"},
+	}, true)
+	var withSaveID string
+	waitForCondition(t, 2*time.Second, "perm_withsave registered", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_withsave")
+		if ok {
+			withSaveID = id
+		}
+		return ok
+	})
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       withSaveID,
+		Behavior: proto.PermissionBehaviorAlways,
+	}); rpcErr != nil {
+		t.Fatalf("expected always with non-empty save to succeed, got %+v", rpcErr)
+	}
+
+	// #14: Direct corrald Decide with duplicate JSON keys or null in custom multiselect
+	//      rejects with ErrInvalidParams without forwarding or consuming the form card.
+	fake.addForm(ocFormInfo{
+		ID:        "form_strict_14",
+		SessionID: "ses_save0001",
+		Title:     "Tags",
+		Fields: json.RawMessage(`[
+			{"key":"tags","type":"multiselect","required":true,"options":[{"value":"a","label":"A"}],"custom":true},
+			{"key":"rate","type":"number"},
+			{"key":"note","type":"string","required":true,"when":[{"key":"rate","op":"eq","value":0.1}]}
+		]`),
+	}, true)
+	var formID string
+	waitForCondition(t, 2*time.Second, "form_strict_14 registered", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindForm, "form_strict_14")
+		if ok {
+			formID = id
+		}
+		return ok
+	})
+
+	for _, bad := range []string{
+		`{"tags":["a"],"tags":["b"]}`,
+		`{"tags":["a",null]}`,
+		`{"tags":null}`,
+		`{"tags":["a"],"rate":0.1}`, // #10 decimal when requires note
+	} {
+		if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+			ID:       formID,
+			Behavior: proto.PermissionBehaviorAnswer,
+			Answer:   json.RawMessage(bad),
+		}); rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
+			t.Fatalf("bad answer %s: want ErrInvalidParams, got %+v", bad, rpcErr)
+		}
+	}
+	// Card MUST still be pending and accept a subsequent valid answer (#10 + #14).
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       formID,
+		Behavior: proto.PermissionBehaviorAnswer,
+		Answer:   json.RawMessage(`{"tags":["a"],"rate":0.1,"note":"ok"}`),
+	}); rpcErr != nil {
+		t.Fatalf("expected valid form answer after rejected invalid inputs to succeed, got %+v", rpcErr)
+	}
+	_ = strconv.Itoa(selfPID)
 }

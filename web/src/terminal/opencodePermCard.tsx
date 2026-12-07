@@ -12,10 +12,12 @@ import {
   isSinglePickOpenCodeForm,
   openCodeFieldDraftKey,
   openCodePermDeadlineMs,
+  openCodePermissionCanAlways,
   parseNumberInput,
   parseOpenCodeForm,
   parseOpenCodePermission,
   setOpenCodeMultiselectCustom,
+  shouldAutoSubmitOpenCodePick,
   toggleOpenCodeMultiselect,
   visibleOpenCodeFormFields,
   type OpenCodeFieldErrorCode,
@@ -260,7 +262,7 @@ export function OpenCodePermissionCard({
             values: { ...draft.values, [field.key]: b },
           }
           setDraft(nextDraft)
-          if (singlePick) {
+          if (shouldAutoSubmitOpenCodePick(form.fields, visible, nextDraft.values, field.key)) {
             handleFormSubmit(nextDraft)
           } else {
             onAct?.()
@@ -317,7 +319,7 @@ export function OpenCodePermissionCard({
             customText: { ...draft.customText, [field.key]: '' },
           }
           setDraft(nextDraft)
-          if (singlePick) {
+          if (shouldAutoSubmitOpenCodePick(form.fields, visible, nextDraft.values, field.key)) {
             handleFormSubmit(nextDraft)
           } else {
             onAct?.()
@@ -576,6 +578,7 @@ export function OpenCodePermissionCard({
   const action = perm?.action || ''
   const resources = perm?.resources ?? []
   const save = perm?.save ?? []
+  const canAlways = openCodePermissionCanAlways(perm)
   const message = perm?.message
   const heading = action ? t('permHook.toolApproval', { tool: action }) : t('permHook.oc.fallbackTitle')
   const resourceText = resources.join('\n')
@@ -641,25 +644,27 @@ export function OpenCodePermissionCard({
             <span className="convo-ask-label">{t('permHook.oc.allowOnce')}</span>
           </span>
         </button>
-        <button
-          type="button"
-          className="convo-ask-opt"
-          disabled={controlsDisabled}
-          onClick={() => void submit({ behavior: 'always' })}
-        >
-          <span className="convo-ask-key is-num" aria-hidden="true">2</span>
-          <span className="convo-ask-what">
-            <span className="convo-ask-label">{t('permHook.oc.allowAlways')}</span>
-            {save.length > 0 && <span className="convo-ask-desc is-lasting">{t('permHook.oc.alwaysCovers', { patterns: save.join(', ') })}</span>}
-          </span>
-        </button>
+        {canAlways && (
+          <button
+            type="button"
+            className="convo-ask-opt"
+            disabled={controlsDisabled}
+            onClick={() => void submit({ behavior: 'always' })}
+          >
+            <span className="convo-ask-key is-num" aria-hidden="true">2</span>
+            <span className="convo-ask-what">
+              <span className="convo-ask-label">{t('permHook.oc.allowAlways')}</span>
+              <span className="convo-ask-desc is-lasting">{t('permHook.oc.alwaysCovers', { patterns: save.join(', ') })}</span>
+            </span>
+          </button>
+        )}
         <button
           type="button"
           className="convo-ask-opt"
           disabled={controlsDisabled}
           onClick={() => void submit({ behavior: 'reject', ...(cleanNote ? { message: cleanNote } : {}) })}
         >
-          <span className="convo-ask-key is-num" aria-hidden="true">3</span>
+          <span className="convo-ask-key is-num" aria-hidden="true">{canAlways ? 3 : 2}</span>
           <span className="convo-ask-what">
             <span className="convo-ask-label">{t('permHook.oc.reject')}</span>
           </span>

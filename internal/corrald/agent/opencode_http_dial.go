@@ -24,6 +24,12 @@ type ocLoopbackClient struct {
 	client *http.Client
 }
 
+type ocVerifyPIDKey struct{}
+
+func withOpenCodeVerifyPID(ctx context.Context, pid int) context.Context {
+	return context.WithValue(ctx, ocVerifyPIDKey{}, pid)
+}
+
 var errNoTLSToOpenCodeService = &net.OpError{Op: "dial", Net: "tcp", Err: errOpenCodeNoTLS{}}
 
 type errOpenCodeNoTLS struct{}
@@ -31,6 +37,13 @@ type errOpenCodeNoTLS struct{}
 func (errOpenCodeNoTLS) Error() string { return "opencode service is plain loopback HTTP; no TLS dial" }
 
 func newOpenCodeLoopbackClient(requestTimeout, dialTimeout, responseHeaderTimeout time.Duration) *ocLoopbackClient {
+	return newOpenCodeLoopbackClientWithVerifier(requestTimeout, dialTimeout, responseHeaderTimeout, nil)
+}
+
+func newOpenCodeLoopbackClientWithVerifier(
+	requestTimeout, dialTimeout, responseHeaderTimeout time.Duration,
+	verifyListener func(ip net.IP, port int, wantPID int) error,
+) *ocLoopbackClient {
 	if dialTimeout <= 0 {
 		dialTimeout = 3 * time.Second
 	}
@@ -40,7 +53,7 @@ func newOpenCodeLoopbackClient(requestTimeout, dialTimeout, responseHeaderTimeou
 		Transport: &http.Transport{
 			Proxy: nil,
 			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-				return dialOpenCodeLoopback(dctx, nd, addr)
+				return dialOpenCodeLoopback(dctx, nd, addr, verifyListener)
 			},
 			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
 				return nil, errNoTLSToOpenCodeService
@@ -54,17 +67,32 @@ func newOpenCodeLoopbackClient(requestTimeout, dialTimeout, responseHeaderTimeou
 	return &ocLoopbackClient{client: client}
 }
 
-func dialOpenCodeLoopback(ctx context.Context, nd *net.Dialer, addr string) (net.Conn, error) {
+func dialOpenCodeLoopback(
+	ctx context.Context,
+	nd *net.Dialer,
+	addr string,
+	verifyListener func(ip net.IP, port int, wantPID int) error,
+) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid opencode loopback address: %w", err)
 	}
-	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+	portInt, err := strconv.Atoi(port)
+	if err != nil || portInt < 1 || portInt > 65535 {
 		return nil, errors.New("invalid opencode loopback port")
 	}
 	lowerHost := strings.ToLower(strings.TrimSpace(host))
 	if lowerHost != "127.0.0.1" && lowerHost != "::1" && lowerHost != "localhost" {
 		return nil, errors.New("opencode dial refused: non-loopback host")
+	}
+
+	var wantPID int
+	if verifyListener != nil {
+		pid, ok := ctx.Value(ocVerifyPIDKey{}).(int)
+		if !ok || pid <= 0 {
+			return nil, errors.New("opencode dial refused: missing target service pid")
+		}
+		wantPID = pid
 	}
 
 	var ips []net.IP
@@ -94,6 +122,12 @@ func dialOpenCodeLoopback(ctx context.Context, nd *net.Dialer, addr string) (net
 		if !ip.IsLoopback() {
 			return nil, errors.New("opencode dial refused: IP is not loopback")
 		}
+		if verifyListener != nil {
+			if err := verifyListener(ip, portInt, wantPID); err != nil {
+				lastErr = err
+				continue
+			}
+		}
 		conn, err := nd.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
 		if err != nil {
 			lastErr = err
@@ -103,6 +137,12 @@ func dialOpenCodeLoopback(ctx context.Context, nd *net.Dialer, addr string) (net
 		if !ok || tcpAddr == nil || !tcpAddr.IP.IsLoopback() {
 			_ = conn.Close()
 			return nil, errors.New("opencode dial refused: peer address is not loopback")
+		}
+		if verifyListener != nil {
+			if err := verifyListener(tcpAddr.IP, tcpAddr.Port, wantPID); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
 		}
 		return conn, nil
 	}
@@ -196,7 +236,9 @@ func (c *ocLoopbackClient) openStream(ctx context.Context, baseURL, password, pa
 		return 0, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		// Close immediately instead of draining resp.Body: the stream client
+		// has no overall request timeout, so a wedged non-2xx body would hang
+		// the bridge indefinitely.
 		_ = resp.Body.Close()
 		return resp.StatusCode, nil, fmt.Errorf("opencode %s status %d", path, resp.StatusCode)
 	}

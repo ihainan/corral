@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:cda27b7b4147 -->
+<!-- i18n-source: docs/operations.md sha256:2409cd3a4735 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -177,13 +177,15 @@ docker start corral
   - 低于 `0.164` 版本的 Codex、控制套接字不可用或出现任何协议错误时，都会自动回退到屏幕路径，不会阻塞在终端作答。
   - 主机上同一账号下的其他进程同样可以访问 Codex 控制套接字和本地 `corrald` 套接字。
   - 当终端与网页卡片在同一瞬间作答时，最终以哪一方为准由 Codex app-server 守护进程决定。
-- **OpenCode 2.x 结构化权限与提问表单（`permission_opencode`）**：当主机上的 `corrald` 声明支持 `permission_opencode` 能力，且用户已在主机页面同意清单中的 `reads:opencode-service`、`reads:env:XDG_STATE_HOME` 与 `egress:opencode-local` 权限项时，**仅在主机上有至少一个 Corral 已知的共享服务模式 OpenCode 智能体运行期间**，`corrald` 会读取 `~/.local/state/opencode/service.json`（或 `$XDG_STATE_HOME` 下的对应路径，解析符号链接后确认仍位于 OpenCode 状态目录内），并以 HTTP Basic 认证通过仅限本机回环的明文 HTTP（`127.0.0.1` / `::1` / `localhost`，不跟随重定向）连接本机 OpenCode 2.x 共享服务（校验 2.x 版本及 2.x 接口可用）。每用户共享服务仅保持一条 `/api/event` 事件流，在连接或重连后通过 `/api/session/{sid}/permission` 与 `/api/session/{sid}/form` 重新拉取待处理列表，并将每条待处理请求绑定到当前连接世代；网关按 OpenCode 会话 ID 与窗格归属严格核对后映射到对应的对话窗格，展示权限审批卡（**允许一次** / **总是允许** / **拒绝**，可选拒绝说明，对应 `once` / `always` / `reject`）与提问表单卡（支持 `string`、`number`、`integer`、`boolean`、`multiselect` 选项与自定义输入），在结构化请求待答期间抑制屏幕卡片，在终端或其他客户端作答后自动撤下卡片，并以 `session.permission_answer`（`agent: "opencode"`）记录审计日志（不含具体内容）。不写入任何 OpenCode 配置文件。
+- **OpenCode 2.x 结构化权限与提问表单（`permission_opencode`）**：当主机上的 `corrald` 声明支持 `permission_opencode` 能力，且用户已在主机页面同意清单中的 `reads:opencode-service`、`reads:env:XDG_STATE_HOME` 与 `egress:opencode-local` 权限项时，**仅在主机上有至少一个 Corral 已知的共享服务模式 OpenCode 智能体运行期间**，`corrald` 会读取 `~/.local/state/opencode/service.json`（或 `$XDG_STATE_HOME` 下的对应路径，解析符号链接后确认仍位于 OpenCode 状态目录内），在发送任何带 Basic 认证的请求前先通过 `/proc` 核对回环端口监听者属于同一 UID 下登记的 OpenCode 进程，再以仅限本机回环的明文 HTTP（`127.0.0.1` / `::1` / `localhost`，不跟随重定向）连接本机 OpenCode 2.x 共享服务（校验 2.x 版本及 2.x 接口可用）。每用户共享服务仅保持一条 `/api/event` 事件流，在连接或重连后通过 `/api/session/{sid}/permission` 与 `/api/session/{sid}/form` 重新拉取待处理列表，并将每条待处理请求绑定到当前连接世代；网关在展示、提交和转终端前都会实时核对窗格当前的 OpenCode 会话归属，展示权限审批卡（**允许一次** / 仅在请求带有 `save` 规则时提供**总是允许** / **拒绝**，可选拒绝说明，对应 `once` / `always` / `reject`）与提问表单卡（支持 `string`、`number`、`integer`、`boolean`、`multiselect` 选项与自定义输入），在结构化请求待答期间抑制屏幕卡片，在终端或其他客户端作答后自动撤下卡片，并以 `session.permission_answer`（`agent: "opencode"`）记录审计日志（不含具体内容）。不写入任何 OpenCode 配置文件。
 
   已知限制：
   - 使用 `--standalone` 启动的 OpenCode 会话、OpenCode 1.x，或共享服务未启用/版本不兼容的主机，继续走现有的终端屏幕卡片路径。
   - `external` 类型的表单字段（例如需在外部打开的登录/授权步骤）不在网页端提交，卡片提供**在终端处理**（释放结构化卡片）以及取消选项，并在终端完成后自动消失。
+  - `integer` 类型的表单字段限制在 JavaScript 安全整数范围（`-(2^53 - 1)` 至 `2^53 - 1`）内，以与 OpenCode 的 JSON 解析保持一致并避免静默舍入。
   - 当两个 OpenCode 2.x 窗格位于同一工作目录且缺乏唯一窗格标题或 `herdr` 会话 ID 时，对话无法消歧映射，期间保持屏幕路径直至消歧。
   - 若 OpenCode 共享服务或 `corrald` 连接断开，待处理卡片会标记为连接已断开并立即回退到屏幕路径，待重连并重新拉取后恢复。
+  - 主机上同一账号下的其他进程同样可以访问 OpenCode 状态目录（`service.json`）和本地 `corrald` 套接字；`service.json` 的路径校验依赖默认状态目录仅对当前用户可写。
 - **语义与实例核对（`reply_semantic_gate`）**：当 `corrald` 声明支持 `reply_semantic_gate` 能力时，Claude Code 问题卡与工具权限卡使用 `sem:` 门控，同时核对会话 JSONL 日志中待答的 `tool_use` 实例 ID 与解析出的提示语义，不再因状态栏、计时器、后台任务行或页脚变化而误拒。未启用 `corrald` 或运行旧版 `corrald` 的主机保持原有 `reply:` / `replycd:` 路径不变。
 - **无法确认提示（`cannot_verify`）**：当会话日志不可读、找不到对应待答 `tool_use` 或存在多个同类型待答候选时，卡片仍可展示，但提交会被安全拒绝，并给出**在终端作答**入口。
 - **查看拒绝记录**：管理员可在**审计日志 → 回答卡片拒绝记录**（`/admin/audit?tab=refusals`，对应 `GET /api/admin/reply-refusals`）中查看近期拒绝列表与展开详情，并在 `GET /api/admin/perf` 中查看按原因细分的 `reply.refused` 统计。拒绝记录仅保留在网关内存中（最多 200 条、最长 24 小时，不落盘），且仅保存提示区域文本而非整屏内容。

@@ -2985,28 +2985,36 @@ func (s *Server) verifyTmuxPaneAccessMode(ctx context.Context, sess *term.Sessio
 		}
 		return nil
 	}
+	_, err := s.checkTmuxPaneLive(ctx, sess, pane, useCache)
+	return err
+}
+
+func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane string, allowUnverified bool) (convoLocated, error) {
+	if s == nil || sess == nil || sess.Client() == nil {
+		return convoLocated{}, errPaneUnverified
+	}
 	id := s.ensureTmuxTarget(ctx, sess)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	chkRes, chkErr := sshx.Exec(cctx, sess.Client(), tmuxCheckPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, pane), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if chkErr != nil {
-		return chkErr
+		return convoLocated{}, chkErr
 	}
 	chk := parseConvoLocate(string(chkRes.Out))
 	if chk.paneOther {
 		s.revokeTmuxPaneState(sess, pane)
 		s.nudgeTmuxWatch(sess)
-		return errPaneForbidden
+		return chk, errPaneForbidden
 	}
 	if chk.paneMissing {
 		s.revokeTmuxPaneState(sess, pane)
 		s.nudgeTmuxWatch(sess)
-		return errPaneMissing
+		return chk, errPaneMissing
 	}
-	if !useCache && chk.tmuxActive != pane && chk.paneTTY == "" {
-		return errPaneUnverified
+	if !allowUnverified && chk.tmuxActive != pane && chk.paneTTY == "" {
+		return chk, errPaneUnverified
 	}
-	return nil
+	return chk, nil
 }
 
 // claudeVersions returns the Claude Code versions observed in active
@@ -3722,8 +3730,30 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	s.attachConversationPermission(sess, pane, st, &ans)
+	ocBoundSID := strings.TrimSpace(st.sid)
+	if ocBoundSID == "" && st.bind != nil {
+		ocBoundSID = strings.TrimSpace(st.bind.Session)
+	}
 	st.mu.Unlock()
 	stLocked = false
+	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
+		if liveStrictPaneFailed {
+			stripOpenCodePermissionRequests(&ans)
+		} else if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, ocBoundSID); err != nil {
+			if errors.Is(err, errPaneForbidden) {
+				perfOutcome = "forbidden"
+				writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+				return nil, false
+			}
+			if errors.Is(err, errPaneMissing) {
+				perfOutcome = convoNoAgent
+				return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
+			}
+			stripOpenCodePermissionRequests(&ans)
+		} else if sess.CurrentPersistence() == "tmux" {
+			liveStrictPaneOK = true
+		}
+	}
 	if sess.CurrentPersistence() == "tmux" && pane != "" && hasStrictPanePermissionRequests(ans.PermissionRequests) {
 		if liveStrictPaneFailed {
 			stripStrictPanePermissionRequests(&ans)

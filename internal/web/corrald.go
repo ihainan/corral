@@ -664,7 +664,7 @@ func formatCorraldScopeItem(item string, zh bool) string {
 		"egress:gateway":                            {"连接当前 Corral 网关", "connect to this Corral gateway"},
 		"reads:codex-app-server":                    {"查看 Codex 正在等你确认的操作和提问", "see what Codex is waiting for you to approve or answer"},
 		"egress:codex-app-server":                   {"在网页上回答 Codex 的确认和提问", "answer Codex's approvals and questions from the web"},
-		"reads:opencode-service":                    {"查看 OpenCode 正在等你确认的操作和提问", "see what OpenCode is waiting for you to approve or answer"},
+		"reads:opencode-service":                    {"查看 OpenCode 正在等你确认的操作和提问（并核对它的本机端口确实属于 OpenCode）", "see what OpenCode is waiting for you to approve or answer (and check its local port really belongs to OpenCode)"},
 		"egress:opencode-local":                     {"在网页上回答 OpenCode 的确认和提问", "answer OpenCode's approvals and questions from the web"},
 		"budget:rss_mb":                             {"提高内存占用上限", "higher memory budget"},
 		"budget:disk_mb":                            {"提高磁盘占用上限", "higher disk budget"},

@@ -133,7 +133,7 @@ export function parseOpenCodePermission(req: ConvoPermissionRequest | undefined 
       ? input.request_id.trim()
       : req.id
   const resources = stringList(input?.resources)
-  const save = stringList(input?.save)
+  const save = stringList(input?.save).filter((s) => s.trim() !== '')
   const message = typeof input?.message === 'string' && input.message.trim() ? input.message.trim() : undefined
   return {
     requestId,
@@ -142,6 +142,10 @@ export function parseOpenCodePermission(req: ConvoPermissionRequest | undefined 
     save,
     ...(message ? { message } : {}),
   }
+}
+
+export function openCodePermissionCanAlways(perm: OpenCodePermissionData | undefined | null): boolean {
+  return !!perm && perm.save.length > 0
 }
 
 function parseFormOptions(raw: unknown): OpenCodeFormOption[] {
@@ -319,6 +323,17 @@ export function isSinglePickOpenCodeForm(visible: readonly OpenCodeFormField[]):
   return false
 }
 
+export function shouldAutoSubmitOpenCodePick(
+  fields: readonly OpenCodeFormField[],
+  prevVisible: readonly OpenCodeFormField[],
+  nextValues: Readonly<Record<string, OpenCodeFormValue | undefined>>,
+  pickedKey: string,
+): boolean {
+  if (formHasExternalField(fields) || !isSinglePickOpenCodeForm(prevVisible)) return false
+  const nextVisible = visibleOpenCodeFormFields(fields, nextValues)
+  return isSinglePickOpenCodeForm(nextVisible) && nextVisible.length === 1 && nextVisible[0].key === pickedKey
+}
+
 export function toggleOpenCodeMultiselect(
   current: OpenCodeFormValue | undefined,
   optionValue: string,
@@ -387,7 +402,7 @@ export function validateOpenCodeFieldValue(
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       return field.type === 'integer' ? 'invalid_integer' : 'invalid_number'
     }
-    if (field.type === 'integer' && !Number.isInteger(value)) {
+    if (field.type === 'integer' && !Number.isSafeInteger(value)) {
       return 'invalid_integer'
     }
     if (field.minimum !== undefined && value < field.minimum) return 'too_small'

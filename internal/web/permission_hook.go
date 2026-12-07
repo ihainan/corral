@@ -424,12 +424,22 @@ func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
 // only (including in-process tmux $N/%N upgrades); routing verifies and decodes
 // tokens statelessly via signer so tokens survive gateway restarts.
 type permHookStore struct {
-	mu       sync.Mutex
-	signer   permTokenMAC
-	seq      uint64
-	launches map[string]permLaunchTarget // bounded cache only; not required for routing
-	buckets  map[permScopeKey]*permHostBucket
-	nowFn    func() time.Time
+	mu               sync.Mutex
+	signer           permTokenMAC
+	seq              uint64
+	launches         map[string]permLaunchTarget // bounded cache only; not required for routing
+	buckets          map[permScopeKey]*permHostBucket
+	deletedHosts     map[permScopeKey]struct{} // hosts removed via forgetHost; late syncs/events cannot recreate buckets
+	forgottenUserSeq map[int64]uint64          // seq at last forgetUser(ownerID); older sync snapshots are ignored
+	nowFn            func() time.Time
+}
+
+func (p *permHookStore) isHostDeletedLocked(ownerID, hostID int64) bool {
+	if p.deletedHosts == nil {
+		return false
+	}
+	_, deleted := p.deletedHosts[permScopeKey{ownerID: ownerID, hostID: hostID}]
+	return deleted
 }
 
 func (p *permHookStore) now() time.Time {
@@ -921,6 +931,9 @@ func (p *permHookStore) consumeReleasedSubagent(ownerID, hostID int64, reqID str
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false
+	}
 	b := p.bucketLocked(ownerID, hostID, false)
 	if b == nil || len(b.releasedSubagent) == 0 {
 		return false
@@ -956,6 +969,9 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false, false
+	}
 	b := p.bucketLocked(ownerID, hostID, true)
 	if rec, alreadyResolved := b.resolved[req.ID]; alreadyResolved {
 		if rec.reason != proto.PermissionReasonDisconnected {
@@ -987,6 +1003,9 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return ""
+	}
 	b := p.bucketLocked(ownerID, hostID, true)
 	ent, existed := b.pending[ev.ID]
 	delete(b.pending, ev.ID)
@@ -1040,6 +1059,14 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return nil, nil
+	}
+	if p.forgottenUserSeq != nil {
+		if fseq := p.forgottenUserSeq[ownerID]; fseq > 0 && syncBeforeSeq < fseq {
+			return nil, nil
+		}
+	}
 	b := p.bucketLocked(ownerID, hostID, len(reqs) > 0)
 	if b == nil {
 		return nil, nil
@@ -1115,6 +1142,9 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return nil, nil
+	}
 	b := p.bucketLocked(ownerID, hostID, false)
 	if b == nil || len(b.pending) == 0 {
 		return nil, nil
@@ -1149,7 +1179,13 @@ func (p *permHookStore) forgetHost(ownerID, hostID int64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.buckets, permScopeKey{ownerID: ownerID, hostID: hostID})
+	p.seq++
+	key := permScopeKey{ownerID: ownerID, hostID: hostID}
+	if p.deletedHosts == nil {
+		p.deletedHosts = make(map[permScopeKey]struct{})
+	}
+	p.deletedHosts[key] = struct{}{}
+	delete(p.buckets, key)
 	for tok, tgt := range p.launches {
 		if tgt.OwnerID == ownerID && tgt.HostID == hostID {
 			delete(p.launches, tok)
@@ -1163,6 +1199,11 @@ func (p *permHookStore) forgetUser(ownerID int64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.seq++
+	if p.forgottenUserSeq == nil {
+		p.forgottenUserSeq = make(map[int64]uint64)
+	}
+	p.forgottenUserSeq[ownerID] = p.seq
 	for k := range p.buckets {
 		if k.ownerID == ownerID {
 			delete(p.buckets, k)
@@ -1592,7 +1633,7 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 			return
 		}
 		for _, ref := range refs {
-			if ref.UserID <= 0 || ref.HostID <= 0 {
+			if ref.UserID <= 0 || ref.HostID <= 0 || !s.openCodePermissionAllowed(ref.UserID, ref.HostID) {
 				continue
 			}
 			if stored, _ := s.permHooks.upsertRequestTracked(ref.UserID, ref.HostID, req, permLaunchTarget{}); stored {
@@ -1672,8 +1713,10 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		}
 		k := permScopeKey{ownerID: ref.UserID, hostID: ref.HostID}
 		items := append([]resolvedLaunchReq(nil), grouped[k]...)
-		for _, ocReq := range ocReqs {
-			items = append(items, resolvedLaunchReq{req: ocReq})
+		if s.openCodePermissionAllowed(ref.UserID, ref.HostID) {
+			for _, ocReq := range ocReqs {
+				items = append(items, resolvedLaunchReq{req: ocReq})
+			}
 		}
 		changed, changedOCSessions := s.permHooks.syncHost(ref.UserID, ref.HostID, items, syncSeq)
 		for _, tgt := range changed {
@@ -1695,6 +1738,7 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 			continue
 		}
 		s.codexPerms.onHostDisconnected(ref.UserID, ref.HostID)
+		s.ocBridgeNudge.forgetHost(ref.UserID, ref.HostID)
 		affected, affectedOCSessions := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
@@ -1866,12 +1910,17 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 		pctx.ThreadID = sid
 	}
 	if agent == proto.PermissionAgentOpenCode && st.reason == "" && st.ocService {
-		ocSID := strings.TrimSpace(st.sid)
-		if ocSID == "" && st.bind != nil {
-			ocSID = strings.TrimSpace(st.bind.Session)
+		if s.openCodePermissionAllowed(sess.OwnerID, sess.HostID) {
+			ocSID := strings.TrimSpace(st.sid)
+			if ocSID == "" && st.bind != nil {
+				ocSID = strings.TrimSpace(st.bind.Session)
+			}
+			pctx.OCService = true
+			pctx.OCSessionID = ocSID
+			if sess.CurrentPersistence() == "tmux" {
+				s.nudgeOpenCodeBridge(sess.OwnerID, sess.HostID)
+			}
 		}
-		pctx.OCService = true
-		pctx.OCSessionID = ocSID
 	}
 	reqs, outcome := s.permHooks.matchAllForConversation(pctx, agent, subagentID)
 	if len(reqs) > 0 {
@@ -2658,7 +2707,15 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, lookup.req.SessionID); err != nil {
+			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
+	} else if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
 		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
@@ -2900,7 +2957,15 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		})
 		return
 	}
-	if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, lookup.req.SessionID); err != nil {
+			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
+	} else if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
 		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{

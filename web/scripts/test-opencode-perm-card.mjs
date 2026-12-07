@@ -255,4 +255,58 @@ assert.equal(oc.parseNumberInput('9007199254740993', true), undefined)
 assert.equal(oc.parseNumberInput('42', true), 42)
 assert.notEqual(oc.openCodeFieldDraftKey('req-1', 'env'), oc.openCodeFieldDraftKey('req-2', 'env'))
 
+// 6. Round-3 regressions (#11 unsafe integer default, #12 save-gated Always allow, #13 single-pick conditional reveal).
+assert.equal(oc.openCodePermissionCanAlways(parsedPerm), true)
+assert.equal(
+  oc.openCodePermissionCanAlways(
+    oc.parseOpenCodePermission({ ...permReq, tool_input: { request_id: 'p2', action: 'shell', resources: ['ls'] } }),
+  ),
+  false,
+)
+assert.equal(
+  oc.openCodePermissionCanAlways(
+    oc.parseOpenCodePermission({ ...permReq, tool_input: { request_id: 'p3', action: 'shell', resources: ['ls'], save: ['  '] } }),
+  ),
+  false,
+)
+
+const unsafeDefaultForm = oc.parseOpenCodeForm({
+  id: 'oc:form:fint',
+  agent_kind: 'opencode',
+  kind: 'form',
+  tool_name: 'opencode_form',
+  tool_input: {
+    form_id: 'fint',
+    title: 'Big ID',
+    fields: [{ key: 'big', type: 'integer', required: true, default: 9007199254740992 }],
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(unsafeDefaultForm)
+const unsafeBuild = oc.buildOpenCodeFormAnswer(unsafeDefaultForm.fields, oc.createOpenCodeFormDraft(unsafeDefaultForm.fields))
+assert.deepEqual(unsafeBuild.errors, [{ key: 'big', code: 'invalid_integer' }])
+
+const condRevealForm = oc.parseOpenCodeForm({
+  id: 'oc:form:fcond',
+  agent_kind: 'opencode',
+  kind: 'form',
+  tool_name: 'opencode_form',
+  tool_input: {
+    form_id: 'fcond',
+    title: 'Confirm with optional note',
+    fields: [
+      { key: 'enable', type: 'boolean', required: true },
+      { key: 'note', type: 'string', required: false, when: [{ key: 'enable', op: 'eq', value: true }] },
+    ],
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(condRevealForm)
+const initialVisible = oc.visibleOpenCodeFormFields(condRevealForm.fields, {})
+assert.equal(oc.isSinglePickOpenCodeForm(initialVisible), true)
+assert.equal(oc.shouldAutoSubmitOpenCodePick(condRevealForm.fields, initialVisible, { enable: true }, 'enable'), false)
+assert.equal(oc.shouldAutoSubmitOpenCodePick(condRevealForm.fields, initialVisible, { enable: false }, 'enable'), true)
+
 console.log('opencode perm card logic tests passed')
