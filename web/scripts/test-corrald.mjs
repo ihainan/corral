@@ -15,6 +15,8 @@ const {
   buildStopCommand,
   canClaimCorraldHint,
   classifyDeleteHostResult,
+  collapseAutoScopeNotices,
+  collapsePendingScopeChanges,
   corraldFailureKind,
   corraldHintMessageKey,
   corraldSectionModel,
@@ -24,17 +26,24 @@ const {
   createCorraldNoticeFetcher,
   degradedCaps,
   detectCorraldTransition,
+  dismissScopeChangeVersion,
+  filterVisibleScopeChanges,
   formatPerfSeconds,
   formatRssMb,
+  formatScopeItem,
   groupCorraldUpdateNotices,
   hasInstalledCorrald,
   isCorraldStatusHintEligible,
   isCorraldUnknownResult,
   isOpActive,
   isOpCancellable,
+  isScopeChangeDismissed,
   opProgress,
   otherUsersCount,
+  parseDismissedScopeMap,
+  scopeItemLabelSpec,
   shouldPollCorrald,
+  splitCorraldUpdateNotices,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 function baseStatus(overrides = {}) {
@@ -1742,6 +1751,180 @@ function baseStatus(overrides = {}) {
     2,
     'item 9: both Picker call sites must pass showHintBanner={!sideShown}',
   )
+}
+
+// Auto-scope formatting, banner dismissal/filtering, notice splitting, and host section auto-added scopes.
+{
+  // 1. formatScopeItem uses exact key first, then generic fallback, then raw item.
+  const dict = {
+    'corrald.scope.reads:agent-logs:pi': 'Pi 的会话日志',
+    'corrald.scope.reads:env:PI_CODING_AGENT_DIR': 'Pi 的配置目录',
+    'corrald.scope.generic.agentLogs': '{name} 的会话日志',
+    'corrald.scope.generic.paneScreen': '{name} 窗格屏幕',
+    'corrald.scope.generic.env': '环境变量 {name}',
+    'corrald.scope.generic.action': '操作权限：{name}',
+  }
+  const lookup = (key, params) => {
+    const raw = dict[key]
+    if (!raw) return null
+    if (!params) return raw
+    return raw.replace(/\{(\w+)\}/g, (_, k) => params[k] ?? '')
+  }
+  assert.equal(formatScopeItem('reads:agent-logs:pi', lookup), 'Pi 的会话日志')
+  assert.equal(formatScopeItem('reads:env:PI_CODING_AGENT_DIR', lookup), 'Pi 的配置目录')
+  assert.equal(formatScopeItem('reads:agent-logs:cursor', lookup), 'cursor 的会话日志')
+  assert.equal(formatScopeItem('reads:pane-screen:zellij', lookup), 'zellij 窗格屏幕')
+  assert.equal(formatScopeItem('reads:env:CUSTOM_DIR', lookup), '环境变量 CUSTOM_DIR')
+  assert.equal(formatScopeItem('actions:new-op', lookup), '操作权限：new-op')
+  assert.equal(formatScopeItem('unknown:thing', lookup), 'unknown:thing')
+  assert.equal(scopeItemLabelSpec('schema:2').genericKey, 'corrald.scope.generic.schema')
+
+  // Verify zh + en i18n keys exist for Pi and banner strings.
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  for (const key of [
+    'corrald.scope.reads:agent-logs:pi',
+    'corrald.scope.reads:env:PI_CODING_AGENT_DIR',
+    'corrald.scope.reads:env:PI_CODING_AGENT_SESSION_DIR',
+    'corrald.banner.autoExtended',
+    'corrald.banner.needConsent',
+    'corrald.banner.needConsentReadOnly',
+    'corrald.banner.reviewConfirm',
+    'corrald.banner.later',
+    'corrald.row.autoAddedScope',
+    'auditAction.corrald.scope_auto_extended',
+  ]) {
+    const matches = i18nSrc.match(new RegExp(`'${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}':`, 'g')) ?? []
+    assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh and en`)
+  }
+
+  // 2. splitCorraldUpdateNotices separates auto-extended scope notices from standard update toasts.
+  const split = splitCorraldUpdateNotices([
+    { id: 1, host_id: 10, host_name: 'a', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true },
+    {
+      id: 2,
+      host_id: 11,
+      host_name: 'b',
+      old_version: '0.3.1',
+      new_version: '0.3.2',
+      new_release: 2,
+      success: true,
+      added_scope: ['reads:agent-logs:pi', 'reads:env:PI_CODING_AGENT_DIR'],
+    },
+    { id: 3, host_id: 12, host_name: 'c', old_version: '0.3.1', new_version: '0.3.2', new_release: 0, success: false },
+  ])
+  assert.deepEqual(split.autoScope.map((n) => n.id), [2])
+  assert.deepEqual(split.standard.map((n) => n.id), [1, 3])
+
+  // 3. Per-device scope consent dismissal hides (host, version, manifest_hash)
+  // and returns on either a newer version OR a different manifest_hash.
+  assert.deepEqual(parseDismissedScopeMap('not-json'), {})
+  assert.deepEqual(parseDismissedScopeMap('[]'), {})
+  let dismissed = parseDismissedScopeMap(null)
+  const pending = [
+    { host_id: 10, host_name: 'prod', target_version: '0.4.0', manifest_hash: 'hash-a', added: ['actions:exec'], can_consent: true },
+    { host_id: 20, host_name: 'shared', target_version: '0.4.0', manifest_hash: 'hash-a', added: ['reads:env:API_KEY'], can_consent: false },
+  ]
+  assert.equal(filterVisibleScopeChanges(pending, dismissed).length, 2)
+  dismissed = dismissScopeChangeVersion(dismissed, 10, '0.4.0', 'hash-a')
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.0', 'hash-a'), true)
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.0', 'hash-b'), false)
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.1', 'hash-a'), false)
+  assert.deepEqual(
+    filterVisibleScopeChanges(pending, dismissed).map((c) => c.host_id),
+    [20],
+  )
+  // Same version string with a different manifest_hash comes back immediately!
+  const diffHash = [{ ...pending[0], manifest_hash: 'hash-b' }, pending[1]]
+  assert.deepEqual(
+    filterVisibleScopeChanges(diffHash, dismissed).map((c) => c.host_id),
+    [10, 20],
+  )
+  // Newer target version also comes back automatically.
+  const newer = [{ ...pending[0], target_version: '0.4.1' }, pending[1]]
+  assert.deepEqual(
+    filterVisibleScopeChanges(newer, dismissed).map((c) => c.host_id),
+    [10, 20],
+  )
+
+  // 4. Multi-host collapsing for auto-scope and consent banners (Item 10).
+  const singleAuto = collapseAutoScopeNotices([
+    { id: 1, host_id: 10, host_name: 'alpha', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+  ])
+  assert.equal(singleAuto?.kind, 'single')
+  assert.equal(singleAuto?.hostId, 10)
+  assert.deepEqual(singleAuto?.noticeIds, [1])
+
+  const multiAuto = collapseAutoScopeNotices([
+    { id: 1, host_id: 10, host_name: 'alpha', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+    { id: 2, host_id: 11, host_name: 'beta', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+    { id: 3, host_id: 12, host_name: 'gamma', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+  ])
+  assert.equal(multiAuto?.kind, 'multi')
+  assert.equal(multiAuto?.hostCount, 3)
+  assert.deepEqual(multiAuto?.noticeIds, [1, 2, 3])
+
+  const singleConsent = collapsePendingScopeChanges([pending[0]])
+  assert.equal(singleConsent?.kind, 'single')
+  assert.equal(singleConsent?.hostCount, 1)
+  const multiConsent = collapsePendingScopeChanges(pending)
+  assert.equal(multiConsent?.kind, 'multi')
+  assert.equal(multiConsent?.hostCount, 2)
+
+  // 5. corraldSectionModel exposes autoAddedScopes when active and hides when off/admin_disabled.
+  const autoEntry = { version: '0.3.2', added: ['reads:agent-logs:pi'], at: 1733500000 }
+  const mActive = corraldSectionModel(baseStatus({ state: 'running', version: '0.3.2', auto_added_scopes: [autoEntry] }))
+  assert.equal(mActive.autoAddedScopes.length, 1)
+  assert.deepEqual(mActive.autoAddedScopes[0].added, ['reads:agent-logs:pi'])
+  assert.equal(corraldSectionModel(baseStatus({ state: 'off', auto_added_scopes: [autoEntry] })).autoAddedScopes.length, 0)
+  assert.equal(
+    corraldSectionModel(baseStatus({ state: 'running', admin_disabled: true, auto_added_scopes: [autoEntry] })).autoAddedScopes.length,
+    0,
+  )
+
+  // 6. UI component & layout wiring checks for docked push-down banners (Item 10).
+  const noticesCompSrc = readFileSync(fileURLToPath(new URL('../src/components/CorraldUpdateNotices.tsx', import.meta.url)), 'utf8')
+  assert.ok(!noticesCompSrc.includes('observeMainContentAnchor'), 'CorraldUpdateNotices must NOT float over content via observeMainContentAnchor')
+  assert.ok(noticesCompSrc.includes('--corrald-banner-h'), 'CorraldUpdateNotices must publish height to --corrald-banner-h so content shifts down')
+  assert.ok(noticesCompSrc.includes('collapseAutoScopeNotices'), 'CorraldUpdateNotices must collapse multi-host auto-scope notices')
+  assert.ok(noticesCompSrc.includes('collapsePendingScopeChanges'), 'CorraldUpdateNotices must collapse multi-host consent notices')
+  assert.ok(noticesCompSrc.includes('href="/hosts"'), 'collapsed multi-host banner must link to /hosts')
+  assert.ok(noticesCompSrc.includes('item.can_consent'), 'CorraldUpdateNotices must gate consent button on can_consent')
+  assert.ok(noticesCompSrc.includes('<CorraldScopeAlert'), 'CorraldUpdateNotices must open existing CorraldScopeAlert dialog')
+  assert.ok(noticesCompSrc.includes('markCorraldNoticesSeen(ids)'), 'dismissing auto-scope banner must mark all collapsed notice ids seen')
+  const appCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  const termCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.ok(appCssSrc.includes('-webkit-line-clamp: 2'), 'banner text must be clamped to at most 2 lines on desktop')
+  assert.ok(appCssSrc.includes('.shell.wb-shell { display: block; padding: var(--corrald-banner-h, 0px)'), 'desktop workbench shell must shift down by --corrald-banner-h')
+  assert.ok(termCssSrc.includes('padding-top: var(--corrald-banner-h, 0px)'), 'terminal/conversation root must shift down by --corrald-banner-h')
+  const sectionCompSrc = readFileSync(fileURLToPath(new URL('../src/components/CorraldSection.tsx', import.meta.url)), 'utf8')
+  assert.ok(sectionCompSrc.includes('corrald.row.autoAddedScope'), 'CorraldSection must display auto-added read scope history')
+
+  // 7. Round 3 checks: base_manifest_hash propagated & sent by both banner and host-page dialog,
+  // and op_in_progress keeps banner visible with inline retryable error (Items A & B).
+  const mBase = corraldSectionModel(
+    baseStatus({
+      state: 'running',
+      version: '0.3.1',
+      scope_change: {
+        target_version: '0.3.2',
+        added: ['writes:extra'],
+        manifest_hash: 'target-h',
+        base_manifest_hash: 'base-h',
+      },
+    }),
+  )
+  assert.equal(mBase.scopeChange?.manifestHash, 'target-h')
+  assert.equal(mBase.scopeChange?.baseManifestHash, 'base-h')
+
+  assert.ok(noticesCompSrc.includes('base_manifest_hash'), 'CorraldUpdateNotices must send base_manifest_hash on consent submit')
+  assert.ok(noticesCompSrc.includes("e.code === 'op_in_progress'"), 'CorraldUpdateNotices must handle op_in_progress specifically')
+  assert.ok(noticesCompSrc.includes('corrald.banner.opInProgress'), 'CorraldUpdateNotices must display retryable op_in_progress banner text')
+  assert.ok(noticesCompSrc.includes('corrald-banner-err'), 'CorraldUpdateNotices must render inline error text inside the banner')
+  assert.ok(sectionCompSrc.includes('base_manifest_hash'), 'CorraldSection host-page dialog must send base_manifest_hash on consent submit')
+  assert.ok(sectionCompSrc.includes("e.code === 'manifest_changed'"), 'CorraldSection host-page dialog must re-show current delta on manifest_changed')
+  const i18nR3Src = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  assert.ok(i18nR3Src.includes("'corrald.banner.opInProgress': '另一项操作进行中，稍后再试'"), 'zh-CN opInProgress banner text must match spec')
+  assert.ok(i18nR3Src.includes("'corrald.banner.opInProgress': 'Another operation is in progress."), 'en opInProgress banner text must be present')
 }
 
 console.log('test-corrald.mjs: all assertions passed')

@@ -226,15 +226,21 @@ func TestAgentChangedEventAcceptedAndCursorTracksEpoch(t *testing.T) {
 
 func TestCapAllowedByScopeCoversAgentCaps(t *testing.T) {
 	base := proto.DefaultManifest()
-	grown := proto.DefaultManifest()
-	grown.Reads = append(grown.Reads, "agent-logs:newagent")
+	lowRiskGrown := proto.DefaultManifest()
+	lowRiskGrown.Reads = append(lowRiskGrown.Reads, "agent-logs:newagent", "env:NEWAGENT_DIR")
+
+	highRiskGrown := proto.DefaultManifest()
+	highRiskGrown.Reads = append(highRiskGrown.Reads, "env:NEWAGENT_API_KEY")
 
 	for _, capName := range []string{"locate", "tails", "watch", "agent.locate", "convo.tails", "convo.message_tails"} {
 		if !CapAllowedByScope(base, base, capName) {
 			t.Fatalf("CapAllowedByScope(base, base, %q) = false, want true", capName)
 		}
-		if CapAllowedByScope(base, grown, capName) {
-			t.Fatalf("CapAllowedByScope(base, grown, %q) = true, want false", capName)
+		if !CapAllowedByScope(base, lowRiskGrown, capName) {
+			t.Fatalf("CapAllowedByScope(base, lowRiskGrown, %q) = false, want true", capName)
+		}
+		if CapAllowedByScope(base, highRiskGrown, capName) {
+			t.Fatalf("CapAllowedByScope(base, highRiskGrown, %q) = true, want false", capName)
 		}
 	}
 }

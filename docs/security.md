@@ -111,7 +111,7 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - Accepts only predefined user-initiated operations (reading process/agent status, conversation logs, and pane screens; sending text/keys and answering prompt cards); never executes arbitrary shell commands.
 - Does not modify agent configuration files, shell rc files, `PATH`, `crontab`, systemd units, or `~/.ssh/`.
 - Logs operations and errors only (`corrald.log`, capped at 5 MB with one backup), never conversations or screen contents.
-- Exits automatically after 10 minutes without a connected gateway. Any future release that expands its read/action/write scope requires renewed user consent.
+- Exits automatically after 10 minutes without a connected gateway. Releases that add only low-risk read items (`agent-logs:<agent>`, `pane-screen:<kind>`, or non-secret `env:<NAME>` not containing `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `COOKIE`, or `SESSION_ID`) update automatically, record a system `corrald.scope_auto_extended` audit entry, list the additions with dates in host settings, and notify affected users via a dismissible app-wide banner and one Web Push/webhook notification. All other scope expansions (schema bumps, actions, writes, egress, budget increases, optional capabilities, other read categories, and secret-looking environment variables) wait for explicit user consent surfaced in an app-wide banner and one Web Push/webhook notification per host and target version.
 - Administrators can disable `corrald` globally with `CORRAL_CORRALD_DISABLED=on`.
 
 ## Known limitations
@@ -130,6 +130,9 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - Queued messages shown above the composer reflect what the log recorded for the current process since it started; a process of the same session restarted within one second of the previous one cannot be distinguished (host boot time has one-second resolution).
 - Multiple tabs viewing the same `tmux` or `herdr` session are ordered by when they were opened; closing one can shift the positions of the other tabs for that session.
 - Claude Code's suggested next prompt is read from greyed placeholder text in its terminal input box; another program rendering a matching input box could also be offered in the composer, though it is only inserted as a draft and never sent automatically.
+- For `corrald` shared-daemon updates, a gateway only checks the hosts attached to it; when several gateways share one host, a host attached to another gateway is not part of the check.
+- A `corrald` scope-update notice can be lost if the gateway stops between committing the consent change and writing or sending the notice.
+- A new `corrald` release that keeps the same version string and capability manifest is not announced again.
 
 ## Frequently Asked Questions
 
