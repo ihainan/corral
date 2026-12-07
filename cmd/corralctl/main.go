@@ -9,14 +9,19 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 )
+
+var patTokenRe = regexp.MustCompile(`crl_[A-Za-z0-9]+`)
 
 var (
 	version = "dev"
@@ -116,27 +121,97 @@ type v1ConvoEntry struct {
 }
 
 type v1Conversation struct {
-	SessionID   string         `json:"session_id"`
-	Pane        string         `json:"pane"`
-	Available   bool           `json:"available"`
-	Reason      string         `json:"reason"`
-	Agent       string         `json:"agent"`
-	AgentStatus string         `json:"agent_status"`
-	WaitingFor  string         `json:"waiting_for"`
-	Title       string         `json:"title"`
-	Entries     []v1ConvoEntry `json:"entries"`
+	SessionID    string         `json:"session_id"`
+	Pane         string         `json:"pane"`
+	Available    bool           `json:"available"`
+	Reason       string         `json:"reason"`
+	Agent        string         `json:"agent"`
+	Conversation string         `json:"conversation"`
+	Target       string         `json:"target"`
+	AgentStatus  string         `json:"agent_status"`
+	WaitingFor   string         `json:"waiting_for"`
+	Title        string         `json:"title"`
+	Entries      []v1ConvoEntry `json:"entries"`
 }
 
 type app struct {
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
-	httpClient *http.Client
-	getenv     func(string) string
-	configPath string
-	jsonOut    bool
-	urlFlag    string
-	tokenFlag  string
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	httpClient   *http.Client
+	getenv       func(string) string
+	configPath   string
+	jsonOut      bool
+	insecureHTTP bool
+	urlFlag      string
+	tokenFlag    string
+
+	secretsMu sync.Mutex
+	secrets   []string
+}
+
+type redactWriter struct {
+	a *app
+	w io.Writer
+}
+
+func (rw *redactWriter) Write(p []byte) (int, error) {
+	redacted := rw.a.redact(string(p))
+	if _, err := io.WriteString(rw.w, redacted); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (a *app) rememberSecret(tok string) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return
+	}
+	a.secretsMu.Lock()
+	defer a.secretsMu.Unlock()
+	for _, s := range a.secrets {
+		if s == tok {
+			return
+		}
+	}
+	a.secrets = append(a.secrets, tok)
+}
+
+func (a *app) redact(s string) string {
+	a.secretsMu.Lock()
+	secrets := make([]string, len(a.secrets))
+	copy(secrets, a.secrets)
+	a.secretsMu.Unlock()
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[REDACTED]")
+		}
+	}
+	return patTokenRe.ReplaceAllString(s, "[REDACTED]")
+}
+
+func scanTokenArgs(args []string) []string {
+	var found []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--token" || arg == "-token" {
+			if i+1 < len(args) {
+				found = append(found, args[i+1])
+				i++
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, "--token="); ok {
+			found = append(found, v)
+		} else if v, ok := strings.CutPrefix(arg, "-token="); ok {
+			found = append(found, v)
+		}
+	}
+	return found
 }
 
 func main() {
@@ -144,23 +219,37 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second}
+	if httpClient != nil {
+		cp := *httpClient
+		client = &cp
+	}
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	a := &app{
 		stdin:      stdin,
 		stdout:     stdout,
-		stderr:     stderr,
-		httpClient: httpClient,
+		httpClient: client,
 		getenv:     os.Getenv,
+	}
+	a.stderr = &redactWriter{a: a, w: stderr}
+	a.rememberSecret(a.getenv("CORRAL_TOKEN"))
+	for _, tok := range scanTokenArgs(args) {
+		a.rememberSecret(tok)
 	}
 
 	// Parse leading global flags before the subcommand.
 	gf := flag.NewFlagSet("corralctl", flag.ContinueOnError)
-	gf.SetOutput(stderr)
+	gf.SetOutput(a.stderr)
 	gf.BoolVar(&a.jsonOut, "json", false, "output raw JSON")
+	gf.BoolVar(&a.insecureHTTP, "insecure-http", false, "allow plaintext http:// to non-loopback hosts")
 	gf.StringVar(&a.urlFlag, "url", "", "Corral server URL (overrides CORRAL_URL and config)")
-	gf.StringVar(&a.tokenFlag, "token", "", "personal access token (overrides CORRAL_TOKEN and config)")
+	gf.Func("token", "personal access token (overrides CORRAL_TOKEN and config)", func(v string) error {
+		a.tokenFlag = v
+		a.rememberSecret(v)
+		return nil
+	})
 	gf.StringVar(&a.configPath, "config", "", "config file path (default ~/.config/corral/cli.json)")
 	gf.Usage = func() { a.printUsage() }
 
@@ -198,7 +287,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *h
 		a.printUsage()
 		return exitOK
 	default:
-		fmt.Fprintf(stderr, "unknown command: %s\n", sub)
+		fmt.Fprintf(a.stderr, "unknown command: %s\n", sub)
 		a.printUsage()
 		return exitError
 	}
@@ -213,22 +302,36 @@ Global flags:
   --url <url>       Corral server URL (env: CORRAL_URL)
   --token <token>   Personal access token (env: CORRAL_TOKEN)
   --config <path>   Config file path (default ~/.config/corral/cli.json)
+  --insecure-http   Allow plaintext http:// to non-loopback hosts
 
 Commands:
   login    --url <url> --token <token>
   hosts
   sessions
   read     <session> [--pane <pane>]
-  send     <session> --pane <pane> <text|->
+  send     <session> --pane <pane> [--expect <target>] <text|->
   wait     <session> --pane <pane> [--timeout 30m] [--interval 2s]
   version
 `)
 }
 
+func commonBoolFlags() map[string]bool {
+	return map[string]bool{
+		"json":          true,
+		"insecure-http": true,
+	}
+}
+
 func (a *app) bindCommonFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&a.jsonOut, "json", a.jsonOut, "output raw JSON")
+	fs.BoolVar(&a.insecureHTTP, "insecure-http", a.insecureHTTP, "allow plaintext http:// to non-loopback hosts")
 	fs.StringVar(&a.urlFlag, "url", a.urlFlag, "Corral server URL")
-	fs.StringVar(&a.tokenFlag, "token", a.tokenFlag, "personal access token")
+	// Never register any token value as a flag default so help and error outputs cannot leak it.
+	fs.Func("token", "personal access token", func(v string) error {
+		a.tokenFlag = v
+		a.rememberSecret(v)
+		return nil
+	})
 	fs.StringVar(&a.configPath, "config", a.configPath, "config file path")
 }
 
@@ -270,29 +373,98 @@ func (a *app) resolveConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "corral", "cli.json"), nil
 }
 
-func (a *app) loadConfig() (cliConfig, error) {
-	var cfg cliConfig
-	path, err := a.resolveConfigPath()
-	if err == nil {
-		if b, rerr := os.ReadFile(path); rerr == nil {
-			_ = json.Unmarshal(b, &cfg)
+func normalizeOrigin(rawURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported scheme %q", parsed.Scheme)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", errors.New("missing host")
+	}
+	port := parsed.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
 		}
 	}
-	if v := strings.TrimSpace(a.getenv("CORRAL_URL")); v != "" {
-		cfg.URL = v
+	return scheme + "://" + net.JoinHostPort(host, port), nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(host)
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func validateServerURL(rawURL string, insecureHTTP bool) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid server URL: %s", rawURL)
 	}
-	if v := strings.TrimSpace(a.getenv("CORRAL_TOKEN")); v != "" {
-		cfg.Token = v
+	scheme := strings.ToLower(parsed.Scheme)
+	host := parsed.Hostname()
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return fmt.Errorf("invalid server URL: %s", rawURL)
 	}
-	if v := strings.TrimSpace(a.urlFlag); v != "" {
-		cfg.URL = v
+	if scheme == "http" && !insecureHTTP && !isLoopbackHost(host) {
+		return fmt.Errorf("refusing plaintext http:// for non-loopback host %q (use https:// or pass --insecure-http)", host)
 	}
-	if v := strings.TrimSpace(a.tokenFlag); v != "" {
-		cfg.Token = v
+	return nil
+}
+
+func (a *app) loadConfig() (cliConfig, error) {
+	var fileCfg cliConfig
+	path, err := a.resolveConfigPath()
+	if err == nil {
+		if info, serr := os.Stat(path); serr == nil {
+			if perm := info.Mode().Perm(); perm&0o077 != 0 {
+				fmt.Fprintf(a.stderr, "warning: config file %s has permissions %04o (wider than 0600); recommend chmod 0600\n", path, perm)
+			}
+			if b, rerr := os.ReadFile(path); rerr == nil {
+				_ = json.Unmarshal(b, &fileCfg)
+				a.rememberSecret(fileCfg.Token)
+			}
+		}
+	}
+
+	overrideURL := strings.TrimSpace(a.urlFlag)
+	if overrideURL == "" {
+		overrideURL = strings.TrimSpace(a.getenv("CORRAL_URL"))
+	}
+	overrideToken := strings.TrimSpace(a.tokenFlag)
+	if overrideToken == "" {
+		overrideToken = strings.TrimSpace(a.getenv("CORRAL_TOKEN"))
+	}
+	if overrideToken != "" {
+		a.rememberSecret(overrideToken)
+	}
+
+	cfg := fileCfg
+	if overrideURL != "" && overrideToken == "" && fileCfg.Token != "" {
+		savedOrigin, serr := normalizeOrigin(fileCfg.URL)
+		wantOrigin, werr := normalizeOrigin(overrideURL)
+		if serr != nil || werr != nil || savedOrigin != wantOrigin {
+			return cliConfig{}, fmt.Errorf("refusing to send saved token for %s to a different server URL %s (pass --token or CORRAL_TOKEN explicitly)", fileCfg.URL, overrideURL)
+		}
+	}
+	if overrideURL != "" {
+		cfg.URL = overrideURL
+	}
+	if overrideToken != "" {
+		cfg.Token = overrideToken
 	}
 	cfg.URL = strings.TrimRight(cfg.URL, "/")
 	if cfg.URL == "" || cfg.Token == "" {
 		return cfg, errors.New("not configured: run 'corralctl login --url <url> --token <token>' or set CORRAL_URL and CORRAL_TOKEN")
+	}
+	if err := validateServerURL(cfg.URL, a.insecureHTTP); err != nil {
+		return cliConfig{}, err
 	}
 	return cfg, nil
 }
@@ -307,44 +479,55 @@ func saveConfigFile(path string, cfg cliConfig) error {
 		return err
 	}
 	b = append(b, '\n')
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".cli-*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return err
 	}
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
-	if err := f.Chmod(0o600); err != nil {
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	success = true
+	return nil
 }
 
 func (a *app) apiDo(ctx context.Context, cfg cliConfig, method, path string, body any) ([]byte, int, error) {
+	if err := validateServerURL(cfg.URL, a.insecureHTTP); err != nil {
+		return nil, 0, errors.New(a.redact(err.Error()))
+	}
+	a.rememberSecret(cfg.Token)
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, errors.New(a.redact(err.Error()))
 		}
 		rdr = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, cfg.URL+path, rdr)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New(a.redact(err.Error()))
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	req.Header.Set("Accept", "application/json")
@@ -353,19 +536,29 @@ func (a *app) apiDo(ctx context.Context, cfg cliConfig, method, path string, bod
 	}
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, err
+		}
+		return nil, 0, errors.New(a.redact(err.Error()))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc != "" {
+			return nil, resp.StatusCode, errors.New(a.redact(fmt.Sprintf("HTTP %d redirect: target address changed to %s (redirects are not followed to protect your token)", resp.StatusCode, loc)))
+		}
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d redirect: target address changed (redirects are not followed to protect your token)", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, errors.New(a.redact(err.Error()))
 	}
 	if resp.StatusCode >= 400 {
 		var eb apiErrorBody
 		if json.Unmarshal(raw, &eb) == nil && (eb.Error != "" || eb.Message != "") {
-			return raw, resp.StatusCode, fmt.Errorf("HTTP %d (%s): %s", resp.StatusCode, eb.Error, eb.Message)
+			return raw, resp.StatusCode, errors.New(a.redact(fmt.Sprintf("HTTP %d (%s): %s", resp.StatusCode, eb.Error, eb.Message)))
 		}
-		return raw, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return raw, resp.StatusCode, errors.New(a.redact(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))))
 	}
 	return raw, resp.StatusCode, nil
 }
@@ -382,7 +575,10 @@ func (a *app) cmdLogin(args []string) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	a.bindCommonFlags(fs)
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	rawURL := strings.TrimSpace(a.urlFlag)
@@ -393,13 +589,13 @@ func (a *app) cmdLogin(args []string) int {
 	if rawToken == "" {
 		rawToken = strings.TrimSpace(a.getenv("CORRAL_TOKEN"))
 	}
+	a.rememberSecret(rawToken)
 	if rawURL == "" || rawToken == "" {
 		fmt.Fprintln(a.stderr, "error: --url and --token (or CORRAL_URL and CORRAL_TOKEN) are required")
 		return exitError
 	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		fmt.Fprintf(a.stderr, "error: invalid server URL: %s\n", rawURL)
+	if err := validateServerURL(rawURL, a.insecureHTTP); err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return exitError
 	}
 	cfg := cliConfig{
@@ -436,7 +632,10 @@ func (a *app) cmdHosts(args []string) int {
 	fs := flag.NewFlagSet("hosts", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	a.bindCommonFlags(fs)
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	cfg, err := a.loadConfig()
@@ -477,7 +676,10 @@ func (a *app) cmdSessions(args []string) int {
 	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	a.bindCommonFlags(fs)
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	cfg, err := a.loadConfig()
@@ -529,7 +731,10 @@ func (a *app) cmdRead(args []string) int {
 	a.bindCommonFlags(fs)
 	var pane string
 	fs.StringVar(&pane, "pane", "", "pane identifier")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	if fs.NArg() < 1 {
@@ -621,12 +826,17 @@ func (a *app) cmdSend(args []string) int {
 	fs.SetOutput(a.stderr)
 	a.bindCommonFlags(fs)
 	var pane string
+	var expect string
 	fs.StringVar(&pane, "pane", "", "pane identifier (required)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	fs.StringVar(&expect, "expect", "", "expected target token from 'read --json' to prevent sending to a changed agent")
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	if fs.NArg() < 2 || pane == "" {
-		fmt.Fprintln(a.stderr, "usage: corralctl send <session> --pane <pane> <text|->")
+		fmt.Fprintln(a.stderr, "usage: corralctl send <session> --pane <pane> [--expect <target>] <text|->")
 		return exitError
 	}
 	sessID := fs.Arg(0)
@@ -648,10 +858,14 @@ func (a *app) cmdSend(args []string) int {
 		return exitError
 	}
 	endpoint := "/api/v1/sessions/" + url.PathEscape(sessID) + "/send"
-	raw, _, err := a.apiDo(context.Background(), cfg, http.MethodPost, endpoint, map[string]string{
+	payload := map[string]string{
 		"pane": pane,
 		"text": text,
-	})
+	}
+	if expect != "" {
+		payload["target"] = expect
+	}
+	raw, _, err := a.apiDo(context.Background(), cfg, http.MethodPost, endpoint, payload)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return exitError
@@ -676,7 +890,10 @@ func (a *app) cmdWait(args []string) int {
 	fs.StringVar(&pane, "pane", "", "pane identifier (required)")
 	fs.DurationVar(&timeout, "timeout", 30*time.Minute, "maximum time to wait")
 	fs.DurationVar(&interval, "interval", 2*time.Second, "polling interval")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, commonBoolFlags())); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitError
 	}
 	if fs.NArg() < 1 || pane == "" {

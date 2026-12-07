@@ -1,12 +1,26 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
+)
+
+const (
+	apiV1MaxBodyBytes  = 256 << 10
+	v1MaxPaneLen       = 64
+	v1MaxTargetLen     = 128
+	v1TargetPrefix     = "t1_"
+	v1TargetMACPurpose = "api-v1-send-target-v1"
 )
 
 // /api/v1 endpoints: Bearer personal access token only, returning only the
@@ -65,15 +79,17 @@ type v1Pane struct {
 }
 
 type v1ConversationResponse struct {
-	SessionID   string         `json:"session_id"`
-	Pane        string         `json:"pane,omitempty"`
-	Available   bool           `json:"available"`
-	Reason      string         `json:"reason,omitempty"`
-	Agent       string         `json:"agent,omitempty"`
-	AgentStatus string         `json:"agent_status,omitempty"`
-	WaitingFor  string         `json:"waiting_for,omitempty"`
-	Title       string         `json:"title,omitempty"`
-	Entries     []v1ConvoEntry `json:"entries"`
+	SessionID    string         `json:"session_id"`
+	Pane         string         `json:"pane,omitempty"`
+	Available    bool           `json:"available"`
+	Reason       string         `json:"reason,omitempty"`
+	Agent        string         `json:"agent,omitempty"`
+	Conversation string         `json:"conversation,omitempty"`
+	Target       string         `json:"target,omitempty"`
+	AgentStatus  string         `json:"agent_status,omitempty"`
+	WaitingFor   string         `json:"waiting_for,omitempty"`
+	Title        string         `json:"title,omitempty"`
+	Entries      []v1ConvoEntry `json:"entries"`
 }
 
 type v1ConvoEntry struct {
@@ -270,15 +286,168 @@ func toV1ConvoEntries(entries []convo.Entry) []v1ConvoEntry {
 	return out
 }
 
+type v1StatusCapture struct {
+	http.ResponseWriter
+	status int
+}
+
+func (c *v1StatusCapture) WriteHeader(code int) {
+	c.status = code
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func (c *v1StatusCapture) Write(b []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	return c.ResponseWriter.Write(b)
+}
+
+func validV1Pane(pers, pane string) bool {
+	if len(pane) == 0 || len(pane) > v1MaxPaneLen {
+		return false
+	}
+	switch pers {
+	case "herdr":
+		return herdrPane.MatchString(pane)
+	case "tmux":
+		return tmuxPane.MatchString(pane)
+	default:
+		return herdrPane.MatchString(pane) || tmuxPane.MatchString(pane)
+	}
+}
+
+func validV1OpaqueToken(v string) bool {
+	if len(v) > v1MaxTargetLen {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] <= 0x20 || v[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func v1TargetCanonical(sessID, pane string, bind *convoBind) []byte {
+	return []byte(fmt.Sprintf("v1\x00%s\x00%s\x00%s\x00%d\x00%d\x00%s",
+		sessID, pane, bind.Agent, bind.PID, bind.Start, bind.Session))
+}
+
+func (s *Server) encodeV1Target(sessID, pane string, bind *convoBind) string {
+	if bind == nil || bind.PID <= 0 || bind.Start <= 0 || bind.Session == "" || bind.Session == convoNoSession {
+		return ""
+	}
+	data := v1TargetCanonical(sessID, pane, bind)
+	var tag []byte
+	if s.vault != nil {
+		var err error
+		tag, err = s.vault.SignMAC(v1TargetMACPurpose, data)
+		if err != nil {
+			return ""
+		}
+	} else {
+		mac := hmac.New(sha256.New, s.v1TargetFallbackKey[:])
+		_, _ = mac.Write([]byte(v1TargetMACPurpose))
+		_, _ = mac.Write([]byte{0})
+		_, _ = mac.Write(data)
+		tag = mac.Sum(nil)
+	}
+	return v1TargetPrefix + base64.RawURLEncoding.EncodeToString(tag)
+}
+
+func (s *Server) verifyV1Target(sessID, pane string, bind *convoBind, target string) bool {
+	if bind == nil || bind.PID <= 0 || bind.Start <= 0 || bind.Session == "" || bind.Session == convoNoSession {
+		return false
+	}
+	if !strings.HasPrefix(target, v1TargetPrefix) {
+		return false
+	}
+	tag, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(target, v1TargetPrefix))
+	if err != nil || len(tag) != sha256.Size {
+		return false
+	}
+	data := v1TargetCanonical(sessID, pane, bind)
+	if s.vault != nil {
+		return s.vault.VerifyMAC(v1TargetMACPurpose, data, tag)
+	}
+	mac := hmac.New(sha256.New, s.v1TargetFallbackKey[:])
+	_, _ = mac.Write([]byte(v1TargetMACPurpose))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(data)
+	return hmac.Equal(mac.Sum(nil), tag)
+}
+
+func (s *Server) v1RunningSession(w http.ResponseWriter, r *http.Request, action string) (*term.Session, bool) {
+	u := currentUser(r)
+	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	if err != nil {
+		s.audit(r, action, u.Username, map[string]any{
+			"status":  http.StatusNotFound,
+			"outcome": "refused",
+			"reason":  "not_found",
+		})
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return nil, false
+	}
+	if sess.State() != term.StateRunning {
+		s.audit(r, action, sess.HostName, map[string]any{
+			"session": sess.ID,
+			"status":  http.StatusConflict,
+			"outcome": "refused",
+			"reason":  "session_ended",
+		})
+		writeError(w, http.StatusConflict, "session_ended", "this session has ended")
+		return nil, false
+	}
+	return sess, true
+}
+
 // GET /api/v1/sessions/{id}/conversation?pane=
 func (s *Server) apiV1Conversation(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.runningSession(w, r)
+	sess, ok := s.v1RunningSession(w, r, "api.v1.conversation")
 	if !ok {
 		return
 	}
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
-	ans, ok := s.readConversation(w, r, sess, pane, 0, 0, false, "")
+	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
+		s.audit(r, "api.v1.conversation", sess.HostName, map[string]any{
+			"session": sess.ID,
+			"status":  http.StatusBadRequest,
+			"outcome": "refused",
+			"reason":  "bad_pane",
+		})
+		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
+		return
+	}
+	sw := &v1StatusCapture{ResponseWriter: w}
+	ans, ok := s.readConversation(sw, r, sess, pane, 0, 0, false, "")
 	if !ok {
+		status := sw.status
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		reason := "read_failed"
+		switch status {
+		case http.StatusForbidden:
+			reason = "pane_not_in_session"
+		case http.StatusBadRequest:
+			reason = "bad_request"
+		case http.StatusBadGateway:
+			reason = "host_error"
+		case http.StatusServiceUnavailable:
+			reason = "ssh_busy"
+		}
+		detail := map[string]any{
+			"session": sess.ID,
+			"status":  status,
+			"outcome": "refused",
+			"reason":  reason,
+		}
+		if pane != "" {
+			detail["pane"] = pane
+		}
+		s.audit(r, "api.v1.conversation", sess.HostName, detail)
 		return
 	}
 	resp := v1ConversationResponse{
@@ -296,6 +465,14 @@ func (s *Server) apiV1Conversation(w http.ResponseWriter, r *http.Request) {
 		if resp.Pane == "" && ans.Bind.Pane != "" {
 			resp.Pane = ans.Bind.Pane
 		}
+		if ans.Bind.PID > 0 && ans.Bind.Start > 0 && ans.Bind.Session != "" && ans.Bind.Session != convoNoSession {
+			resp.Conversation = ans.Bind.Session
+			bindPane := ans.Bind.Pane
+			if bindPane == "" {
+				bindPane = resp.Pane
+			}
+			resp.Target = s.encodeV1Target(sess.ID, bindPane, ans.Bind)
+		}
 	}
 	s.audit(r, "api.v1.conversation", sess.HostName, map[string]any{
 		"session":   sess.ID,
@@ -308,21 +485,42 @@ func (s *Server) apiV1Conversation(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/sessions/{id}/send
 func (s *Server) apiV1Send(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.runningSession(w, r)
+	sess, ok := s.v1RunningSession(w, r, "api.v1.send")
 	if !ok {
 		return
 	}
 	var b struct {
-		Pane string `json:"pane"`
-		Text string `json:"text"`
+		Pane         string `json:"pane"`
+		Text         string `json:"text"`
+		Target       string `json:"target"`
+		Conversation string `json:"conversation"`
 	}
 	if err := readJSON(r, &b); err != nil {
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "outcome": "refused", "reason": "bad_request"})
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "status": http.StatusRequestEntityTooLarge, "outcome": "refused", "reason": "too_large"})
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body exceeds 256 KiB limit")
+			return
+		}
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "status": http.StatusBadRequest, "outcome": "refused", "reason": "bad_request"})
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	pers := sess.CurrentPersistence()
+	// Validate pane format before any audit entry so unvalidated/oversized pane
+	// values can never enter the audit database.
+	if !validV1Pane(pers, b.Pane) {
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "status": http.StatusBadRequest, "outcome": "refused", "reason": "bad_pane"})
+		writeError(w, http.StatusBadRequest, "bad_request", "a valid pane is required")
+		return
+	}
+	if (b.Target != "" && !validV1OpaqueToken(b.Target)) || (b.Conversation != "" && !validV1OpaqueToken(b.Conversation)) {
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusBadRequest, "outcome": "refused", "reason": "bad_target"})
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid target or conversation identifier")
+		return
+	}
 	if _, code := sendTextCheck(b.Text); code != "" {
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "outcome": "refused", "reason": code})
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusBadRequest, "outcome": "refused", "reason": code})
 		switch code {
 		case "text_too_long":
 			writeError(w, http.StatusBadRequest, "text_too_long", "the message exceeds the length limit")
@@ -333,30 +531,48 @@ func (s *Server) apiV1Send(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	pers := sess.CurrentPersistence()
 	if pers != "herdr" && pers != "tmux" {
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "outcome": "refused", "reason": "unsupported"})
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusConflict, "outcome": "refused", "reason": "unsupported"})
 		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
 		return
 	}
-	if (pers == "herdr" && !herdrPane.MatchString(b.Pane)) || (pers == "tmux" && !tmuxPane.MatchString(b.Pane)) {
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "outcome": "refused", "reason": "bad_pane"})
-		writeError(w, http.StatusBadRequest, "bad_request", "a valid pane is required")
-		return
-	}
 	// Resolve the pane's active agent binding via the existing conversation locate logic.
-	ans, ok := s.readConversation(w, r, sess, b.Pane, 0, 0, false, "")
+	sw := &v1StatusCapture{ResponseWriter: w}
+	ans, ok := s.readConversation(sw, r, sess, b.Pane, 0, 0, false, "")
 	if !ok {
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "outcome": "refused", "reason": "locate_failed"})
+		status := sw.status
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		reason := "locate_failed"
+		if status == http.StatusForbidden {
+			reason = "pane_not_in_session"
+		}
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": status, "outcome": "refused", "reason": reason})
 		return
 	}
 	if ans.Bind == nil || ans.Bind.PID <= 0 || ans.Bind.Start <= 0 || ans.Bind.Session == "" || ans.Bind.Session == convoNoSession {
+		if b.Target != "" || b.Conversation != "" {
+			s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusConflict, "outcome": "refused", "reason": "agent_changed"})
+			writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
+			return
+		}
 		reason := ans.Reason
 		if reason == "" {
 			reason = convoNoAgent
 		}
-		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "outcome": "refused", "reason": reason})
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusConflict, "outcome": "refused", "reason": reason})
 		writeError(w, http.StatusConflict, reason, "no active agent conversation in this pane")
+		return
+	}
+	bindPane := ans.Bind.Pane
+	if bindPane == "" {
+		bindPane = b.Pane
+	}
+	if (b.Target != "" && !s.verifyV1Target(sess.ID, bindPane, ans.Bind, b.Target)) ||
+		(b.Conversation != "" && b.Conversation != ans.Bind.Session) {
+		s.audit(r, "api.v1.send", sess.HostName, map[string]any{"session": sess.ID, "pane": b.Pane, "status": http.StatusConflict, "outcome": "refused", "reason": "agent_changed"})
+		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
 		return
 	}
 	// Delegate to the existing conversation send flow with all validations and audit logging.

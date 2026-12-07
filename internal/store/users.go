@@ -156,17 +156,21 @@ func (s *Store) ChangePasswordIf(ctx context.Context, userID int64, verifiedHash
 	if n == 0 {
 		return ErrNotFound
 	}
+	now := s.unix()
 	if err := affectedOrNotFound(tx.ExecContext(ctx,
 		`UPDATE users SET password_hash = ?, password_changed_at = ?, failed_logins = 0, locked_until = 0, must_change_password = 0
-		 WHERE id = ? AND password_hash = ? AND disabled = 0`, newHash, s.unix(), userID, verifiedHash)); err != nil {
+		 WHERE id = ? AND password_hash = ? AND disabled = 0`, newHash, now, userID, verifiedHash)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ? AND token_hash != ?`, userID, keepSession); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE personal_access_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`, now, userID); err != nil {
+		return err
+	}
 	// The browser that changed the password stays signed in; its login counts
 	// as created now so it passes the "older than the password" check.
-	if _, err := tx.ExecContext(ctx, `UPDATE login_sessions SET created_at = ? WHERE token_hash = ?`, s.unix(), keepSession); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE login_sessions SET created_at = ? WHERE token_hash = ?`, now, keepSession); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -181,11 +185,15 @@ func (s *Store) ResetPasswordTx(ctx context.Context, userID int64, hash string, 
 		return err
 	}
 	defer tx.Rollback()
+	now := s.unix()
 	if err := affectedOrNotFound(tx.ExecContext(ctx,
-		`UPDATE users SET password_hash = ?, password_changed_at = ?, failed_logins = 0, locked_until = 0, must_change_password = ? WHERE id = ?`, hash, s.unix(), boolInt(mustChange), userID)); err != nil {
+		`UPDATE users SET password_hash = ?, password_changed_at = ?, failed_logins = 0, locked_until = 0, must_change_password = ? WHERE id = ?`, hash, now, boolInt(mustChange), userID)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE personal_access_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`, now, userID); err != nil {
 		return err
 	}
 	// (Nothing of theirs opened again after a restart: with the logins, at once.)

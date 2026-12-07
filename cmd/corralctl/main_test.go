@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -208,5 +209,333 @@ func TestCorralctlWaitExitCodes(t *testing.T) {
 				t.Fatalf("wait (%s) exited %d, want %d; stdout=%q stderr=%q", tc.name, code, tc.wantExit, out.String(), errBuf.String())
 			}
 		})
+	}
+}
+
+// Item 2: Never register token as flag default; redact token plaintext and crl_... in errors/help.
+func TestCorralctlNeverPrintsToken(t *testing.T) {
+	const patTok = "crl_SecretTokenValue1234567890abcdef"
+	const rawTok = "custom-raw-secret-token-98765"
+
+	for _, sub := range []string{"login", "hosts", "sessions", "read", "send", "wait"} {
+		for _, tok := range []string{patTok, rawTok} {
+			for _, trigger := range []string{"-h", "--no-such-flag"} {
+				var out, errBuf bytes.Buffer
+				_ = run([]string{"--token", tok, sub, trigger}, strings.NewReader(""), &out, &errBuf, nil)
+				combined := out.String() + "\n" + errBuf.String()
+				if strings.Contains(combined, tok) {
+					t.Fatalf("sub=%s trigger=%s leaked token %q in output:\n%s", sub, trigger, tok, combined)
+				}
+			}
+		}
+	}
+
+	// Server error responses echoing both the caller's token and another crl_ token must be redacted.
+	const otherPAT = "crl_AnotherLeakedToken9876543210XYZ"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"echo","message":"bad bearer ` + patTok + ` and ` + otherPAT + `"}`))
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--url", srv.URL, "--token", patTok, "hosts"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code == exitOK {
+		t.Fatal("expected non-zero exit on 500 error")
+	}
+	combined := out.String() + "\n" + errBuf.String()
+	if strings.Contains(combined, patTok) || strings.Contains(combined, otherPAT) {
+		t.Fatalf("echoed token leaked in error output:\n%s", combined)
+	}
+	if !strings.Contains(combined, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in error output:\n%s", combined)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Item 3: Token bound to saved URL, reject plaintext http:// except loopback/--insecure-http,
+// and refuse HTTP 3xx redirects without following.
+func TestCorralctlURLBindingHTTPAndRedirects(t *testing.T) {
+	const tokA = "crl_TokenForServerA1234567890abcdef"
+	const tokB = "crl_TokenForServerB1234567890abcdef"
+
+	var srvBHits atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvBHits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+tokB {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "cli.json")
+	if err := saveConfigFile(cfgPath, cliConfig{URL: srvA.URL, Token: tokA}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Overriding --url to a different server without --token/CORRAL_TOKEN MUST fail and NOT send a request.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--config", cfgPath, "--url", srvB.URL, "hosts"}, strings.NewReader(""), &out, &errBuf, srvB.Client())
+	if code == exitOK {
+		t.Fatalf("expected failure when overriding --url without token; stdout=%s stderr=%s", out.String(), errBuf.String())
+	}
+	if srvBHits.Load() != 0 {
+		t.Fatalf("server B received %d requests with server A's token, want 0", srvBHits.Load())
+	}
+
+	// 2. Overriding CORRAL_URL without CORRAL_TOKEN MUST also fail and NOT send a request.
+	t.Setenv("CORRAL_URL", srvB.URL)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", cfgPath, "hosts"}, strings.NewReader(""), &out, &errBuf, srvB.Client())
+	if code == exitOK {
+		t.Fatalf("expected failure when overriding CORRAL_URL without token; stderr=%s", errBuf.String())
+	}
+	if srvBHits.Load() != 0 {
+		t.Fatalf("server B received %d requests via CORRAL_URL override, want 0", srvBHits.Load())
+	}
+
+	// 3. Providing explicit --token with the different --url IS allowed.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", cfgPath, "--url", srvB.URL, "--token", tokB, "hosts"}, strings.NewReader(""), &out, &errBuf, srvB.Client())
+	if code != exitOK {
+		t.Fatalf("expected success when both --url and --token provided: code=%d stderr=%s", code, errBuf.String())
+	}
+	if srvBHits.Load() != 1 {
+		t.Fatalf("server B hits = %d, want 1", srvBHits.Load())
+	}
+
+	// 3b. Normalized equivalent scheme+host+port (case + default port + trailing slash) matches saved config.
+	httpsCfg := filepath.Join(t.TempDir(), "https.json")
+	if err := saveConfigFile(httpsCfg, cliConfig{URL: "https://EXAMPLE.COM:443/", Token: tokA}); err != nil {
+		t.Fatal(err)
+	}
+	var normHits atomic.Int32
+	normClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			normHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`[]`)),
+			}, nil
+		}),
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", httpsCfg, "--url", "https://example.com", "hosts"}, strings.NewReader(""), &out, &errBuf, normClient)
+	if code != exitOK || normHits.Load() != 1 {
+		t.Fatalf("normalized matching origin should succeed: code=%d hits=%d stderr=%s", code, normHits.Load(), errBuf.String())
+	}
+
+	// 4. Reject non-loopback http:// unless --insecure-http is explicitly set.
+	var httpHits atomic.Int32
+	fakeClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			httpHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`[]`)),
+			}, nil
+		}),
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--url", "http://corral.example.com", "--token", tokA, "hosts"}, strings.NewReader(""), &out, &errBuf, fakeClient)
+	if code == exitOK {
+		t.Fatalf("expected non-loopback http:// to be rejected without --insecure-http")
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("non-loopback http:// sent %d requests, want 0", httpHits.Load())
+	}
+
+	// With --insecure-http it is allowed.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--insecure-http", "--url", "http://corral.example.com", "--token", tokA, "hosts"}, strings.NewReader(""), &out, &errBuf, fakeClient)
+	if code != exitOK {
+		t.Fatalf("expected --insecure-http to allow http://, got code=%d stderr=%s", code, errBuf.String())
+	}
+	if httpHits.Load() != 1 {
+		t.Fatalf("expected 1 request with --insecure-http, got %d", httpHits.Load())
+	}
+
+	// Loopback http:// (localhost, 127.0.0.1, [::1]) is allowed without --insecure-http.
+	for _, u := range []string{"http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"} {
+		out.Reset()
+		errBuf.Reset()
+		code = run([]string{"--url", u, "--token", tokA, "hosts"}, strings.NewReader(""), &out, &errBuf, fakeClient)
+		if code != exitOK {
+			t.Fatalf("loopback %s should be allowed without --insecure-http, got code=%d stderr=%s", u, code, errBuf.String())
+		}
+	}
+
+	// 5. HTTP 3xx redirect MUST NOT be followed and MUST error explaining target changed.
+	var redirectTargetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/api/v1/hosts", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--url", redirSrv.URL, "--token", tokA, "hosts"}, strings.NewReader(""), &out, &errBuf, redirSrv.Client())
+	if code == exitOK {
+		t.Fatalf("expected 302 redirect to fail, stdout=%s stderr=%s", out.String(), errBuf.String())
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", redirectTargetHits.Load())
+	}
+	if !strings.Contains(strings.ToLower(errBuf.String()), "redirect") {
+		t.Fatalf("expected redirect explanation in stderr, got: %s", errBuf.String())
+	}
+}
+
+// Item 4: Atomic CreateTemp config write (ignores fixed .tmp symlink, 0700 dir, 0600 file)
+// and non-blocking permission warning on read when wider than 0600.
+func TestCorralctlConfigAtomicWriteAndPermWarning(t *testing.T) {
+	const tok = "crl_ConfigPermTestToken1234567890"
+	dir := filepath.Join(t.TempDir(), "nested-corral")
+	cfgPath := filepath.Join(dir, "cli.json")
+
+	// Pre-create directory and a symlink at the old fixed "<path>.tmp" name pointing to a canary file.
+	canary := filepath.Join(t.TempDir(), "canary.txt")
+	if err := os.WriteFile(canary, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canary, cfgPath+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := saveConfigFile(cfgPath, cliConfig{URL: "https://corral.example.com", Token: tok}); err != nil {
+		t.Fatalf("saveConfigFile: %v", err)
+	}
+	gotCanary, err := os.ReadFile(canary)
+	if err != nil || string(gotCanary) != "untouched" {
+		t.Fatalf("fixed .tmp symlink was followed! canary=%q err=%v", string(gotCanary), err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("config perm = %v err=%v, want 0600", info, err)
+	}
+
+	// Creating a brand-new config directory sets mode 0700.
+	newDir := filepath.Join(t.TempDir(), "brand-new-dir")
+	newCfg := filepath.Join(newDir, "cli.json")
+	if err := saveConfigFile(newCfg, cliConfig{URL: "https://corral.example.com", Token: tok}); err != nil {
+		t.Fatalf("saveConfigFile newDir: %v", err)
+	}
+	dirInfo, err := os.Stat(newDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("created config dir mode = %04o err=%v, want 0700", dirInfo.Mode().Perm(), err)
+	}
+
+	// Reading a config file with permissions wider than 0600 warns on stderr without blocking.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	wideCfg := filepath.Join(t.TempDir(), "wide.json")
+	if err := saveConfigFile(wideCfg, cliConfig{URL: srv.URL, Token: tok}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wideCfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--config", wideCfg, "hosts"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code != exitOK {
+		t.Fatalf("broad-perm config should warn, not block: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(strings.ToLower(errBuf.String()), "warning") || !strings.Contains(errBuf.String(), "0644") {
+		t.Fatalf("expected permission warning mentioning 0644, got stderr=%q", errBuf.String())
+	}
+}
+
+// Item 6 (CLI): read --json includes target; send --expect sends target in body.
+func TestCorralctlReadTargetAndSendExpect(t *testing.T) {
+	const tok = "crl_TargetTestToken1234567890abcdef"
+	const wantTarget = "t1_AbCdEf0123456789"
+	var gotPayload map[string]string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/s1/conversation":
+			_, _ = w.Write([]byte(`{"session_id":"s1","pane":"w1:p1","available":true,"agent":"claude","conversation":"11111111-1111-1111-1111-111111111111","target":"` + wantTarget + `","entries":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/s1/send":
+			_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+			if gotPayload["target"] != wantTarget {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"agent_changed","message":"that pane no longer runs this agent"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. read --json outputs target.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--url", srv.URL, "--token", tok, "read", "s1", "--pane", "w1:p1", "--json"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code != exitOK {
+		t.Fatalf("read --json exited %d: %s", code, errBuf.String())
+	}
+	var conv v1Conversation
+	if err := json.Unmarshal(out.Bytes(), &conv); err != nil {
+		t.Fatalf("unmarshal read --json: %v", err)
+	}
+	if conv.Target != wantTarget {
+		t.Fatalf("read --json target = %q, want %q", conv.Target, wantTarget)
+	}
+
+	// 2. send --expect <target> forwards target in JSON body.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--url", srv.URL, "--token", tok, "send", "s1", "--pane", "w1:p1", "--expect", wantTarget, "hello"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code != exitOK {
+		t.Fatalf("send --expect exited %d: %s", code, errBuf.String())
+	}
+	if gotPayload["target"] != wantTarget || gotPayload["pane"] != "w1:p1" || gotPayload["text"] != "hello" {
+		t.Fatalf("unexpected send payload: %+v", gotPayload)
+	}
+
+	// 3. send --expect <wrong> returns non-zero on 409 agent_changed.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--url", srv.URL, "--token", tok, "send", "s1", "--pane", "w1:p1", "--expect", "t1_stale", "hello"}, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code == exitOK {
+		t.Fatal("expected non-zero exit on 409 agent_changed")
+	}
+	if !strings.Contains(errBuf.String(), "agent_changed") {
+		t.Fatalf("expected agent_changed in stderr, got: %s", errBuf.String())
 	}
 }

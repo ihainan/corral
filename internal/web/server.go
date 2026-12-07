@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -178,9 +179,12 @@ type Server struct {
 	loginExpiryMu sync.Mutex
 	loginExpiryCh chan struct{} // closed and replaced whenever login timeouts change
 
-	tokenTouch tokenTouchTracker
-	tokenRate  *tokenRateLimiter
-	tokenNowFn func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
+	tokenTouch          *tokenTouchTracker
+	tokenRate           *tokenRateLimiter
+	tokenRateAudit      *tokenWindowThrottle
+	tokenUnauthLog      *ipWindowThrottle
+	tokenNowFn          func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
+	v1TargetFallbackKey [32]byte         // fallback MAC key only when Vault is nil (tests)
 }
 
 type liveSocket struct {
@@ -209,7 +213,13 @@ func New(d Deps) *Server {
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
-		loginExpiryCh: make(chan struct{}), tokenRate: newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow)}
+		loginExpiryCh:  make(chan struct{}),
+		tokenTouch:     newTokenTouchTracker(),
+		tokenRate:      newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
+		tokenRateAudit: newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
+		tokenUnauthLog: newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
+	}
+	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s
 	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
@@ -740,6 +750,9 @@ func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash 
 }
 
 func (s *Server) bodyLimit(r *http.Request) int64 {
+	if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		return apiV1MaxBodyBytes
+	}
 	if strings.HasSuffix(r.URL.Path, "/upload") {
 		return s.sysSettings.UploadMaxBytes() + 1<<20
 	}

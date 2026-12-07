@@ -3,11 +3,14 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -506,4 +509,591 @@ func TestV1TokenRateLimitAndTouchThrottle(t *testing.T) {
 	if row3.LastUsedAt == nil || *row3.LastUsedAt != now.Unix() {
 		t.Fatalf("last_used_at did not update after 1m throttle window: got %v, want %d", row3.LastUsedAt, now.Unix())
 	}
+}
+
+type v1LogRecord struct {
+	Level slog.Level
+	Msg   string
+	Attrs map[string]string
+}
+
+type v1SlogCapture struct {
+	mu      sync.Mutex
+	records []v1LogRecord
+}
+
+func (c *v1SlogCapture) Enabled(_ context.Context, _ slog.Level) bool { return true }
+func (c *v1SlogCapture) Handle(_ context.Context, r slog.Record) error {
+	attrs := map[string]string{}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.String()
+		return true
+	})
+	c.mu.Lock()
+	c.records = append(c.records, v1LogRecord{Level: r.Level, Msg: r.Message, Attrs: attrs})
+	c.mu.Unlock()
+	return nil
+}
+func (c *v1SlogCapture) WithAttrs(_ []slog.Attr) slog.Handler { return c }
+func (c *v1SlogCapture) WithGroup(_ string) slog.Handler      { return c }
+func (c *v1SlogCapture) snapshot() []v1LogRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := make([]v1LogRecord, len(c.records))
+	copy(cp, c.records)
+	return cp
+}
+
+// Item 1: send input limits, pane validation before audit, 256 KiB v1 body limit.
+func TestV1SendInputLimitsAndAuditSafety(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	r := alice.do("POST", "/api/me/tokens", map[string]any{"name": "alice-w", "scope": "write"})
+	mustStatus(t, r, http.StatusCreated, "create alice write token")
+	aliceTok := r.json()["token"].(string)
+
+	srv := h.sshServer(t.TempDir())
+	hostID := h.hostFor(alice, srv.Addr.Port)
+	r = alice.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"cols":    80,
+		"rows":    24,
+		"open":    map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, r, http.StatusCreated, "open alice session")
+	sessID := r.json()["id"].(string)
+
+	// 1a. Oversized request body (> 256 KiB) rejected before decoding full body.
+	bigBody := map[string]any{
+		"pane": "w1:p1",
+		"text": strings.Repeat("a", (256<<10)+1024),
+	}
+	res, _ := h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceTok, bigBody, nil)
+	if res.Status != http.StatusRequestEntityTooLarge && res.Status != http.StatusBadRequest {
+		t.Fatalf("oversized body status = %d, want 413 or 400 (body=%s)", res.Status, res.Body)
+	}
+
+	// 1b. Invalid pane (> 64 chars, or containing forbidden chars / accidental secret)
+	// MUST return 400 and MUST NOT write the raw pane into the audit log, even when text is empty.
+	longPane := "badpane_" + strings.Repeat("Z", 100)
+	secretLikePane := "bad pane " + aliceTok
+	for _, tc := range []struct {
+		name string
+		pane string
+		text string
+	}{
+		{"over_64_chars", longPane, "hello"},
+		{"invalid_chars_empty_text", secretLikePane, "   "},
+		{"path_traversal_pane", "../etc/passwd", "hello"},
+		{"empty_pane", "", "hello"},
+	} {
+		res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceTok, map[string]any{
+			"pane": tc.pane,
+			"text": tc.text,
+		}, nil)
+		mustStatus(t, res, http.StatusBadRequest, tc.name)
+		if res.code() != "bad_request" {
+			t.Fatalf("%s: code = %q, want bad_request", tc.name, res.code())
+		}
+	}
+
+	// 1c. Text exceeding maxSendText (100 KiB + 1) with valid pane returns 400 text_too_long.
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceTok, map[string]any{
+		"pane": "w1:p1",
+		"text": strings.Repeat("x", maxSendText+1),
+	}, nil)
+	mustStatus(t, res, http.StatusBadRequest, "text over maxSendText")
+	if res.code() != "text_too_long" {
+		t.Fatalf("code = %q, want text_too_long", res.code())
+	}
+
+	// Verify none of the invalid raw pane strings appeared in the audit table.
+	entries, err := h.store.ListAudit(context.Background(), store.AuditQuery{Limit: 100})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	for _, e := range entries {
+		rawDetail := string(e.Detail)
+		if strings.Contains(rawDetail, longPane) || strings.Contains(rawDetail, secretLikePane) || strings.Contains(rawDetail, "../etc/passwd") || strings.Contains(rawDetail, aliceTok) {
+			t.Fatalf("unvalidated pane or token leaked into audit log: %+v detail=%s", e, rawDetail)
+		}
+	}
+}
+
+// Item 5: Denied access audit for valid tokens (403, 404, 429 throttled) and
+// IP-throttled slog Warn (no DB audit, no token plaintext) for 401.
+func TestV1DeniedAccessAuditAndUnauthSlog(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	h.srv.tokenNowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+	h.auth.SetClock(func() time.Time { return now })
+
+	logCap := &v1SlogCapture{}
+	h.srv.log = slog.New(logCap)
+
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	bob := h.member(admin, "bob")
+
+	r := alice.do("POST", "/api/me/tokens", map[string]any{"name": "alice-read", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "alice read token")
+	aliceReadTok := r.json()["token"].(string)
+	aliceReadID := int64(r.json()["id"].(float64))
+
+	r = bob.do("POST", "/api/me/tokens", map[string]any{"name": "bob-write", "scope": "write"})
+	mustStatus(t, r, http.StatusCreated, "bob write token")
+	bobTok := r.json()["token"].(string)
+	bobTokID := int64(r.json()["id"].(float64))
+
+	// Open a session owned by alice so bob's access produces 404.
+	srv := h.sshServer(t.TempDir())
+	hostID := h.hostFor(alice, srv.Addr.Port)
+	r = alice.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"cols":    80,
+		"rows":    24,
+		"open":    map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, r, http.StatusCreated, "open alice session")
+	sessID := r.json()["id"].(string)
+
+	// 1. Valid read token -> 403 insufficient_scope MUST be audited.
+	res, _ := h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", aliceReadTok, map[string]any{
+		"pane": "w1:p1",
+		"text": "hi",
+	}, nil)
+	mustStatus(t, res, http.StatusForbidden, "read token on send -> 403")
+
+	// 2. Valid bob token -> 404 on alice's conversation and send MUST be audited.
+	res, _ = h.bearerDo("GET", "/api/v1/sessions/"+sessID+"/conversation", bobTok, nil, nil)
+	mustStatus(t, res, http.StatusNotFound, "bob read alice convo -> 404")
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", bobTok, map[string]any{
+		"pane": "w1:p1",
+		"text": "hi",
+	}, nil)
+	mustStatus(t, res, http.StatusNotFound, "bob send alice -> 404")
+
+	// 3. Valid token hitting 429 multiple times within 1 minute -> at most 1 DB audit entry per minute.
+	// Note: the earlier 403 request consumed 1 of the 120 slots in this window.
+	for i := 0; i < personalTokenRateLimit-1; i++ {
+		res, _ = h.bearerDo("GET", "/api/v1/me", aliceReadTok, nil, nil)
+		mustStatus(t, res, http.StatusOK, fmt.Sprintf("fill rate limit %d", i))
+	}
+	for i := 0; i < 5; i++ {
+		res, _ = h.bearerDo("GET", "/api/v1/me", aliceReadTok, nil, nil)
+		mustStatus(t, res, http.StatusTooManyRequests, fmt.Sprintf("429 burst %d", i))
+	}
+
+	// Count audit entries before 401 attempts.
+	entriesBefore401, err := h.store.ListAudit(context.Background(), store.AuditQuery{Limit: 500})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	found403 := false
+	found404Convo := false
+	found404Send := false
+	count429 := 0
+	for _, e := range entriesBefore401 {
+		var d map[string]any
+		_ = json.Unmarshal(e.Detail, &d)
+		tid, _ := d["token_id"].(float64)
+		status, _ := d["status"].(float64)
+		reason, _ := d["reason"].(string)
+		if int64(tid) == aliceReadID && int(status) == http.StatusForbidden && reason == "insufficient_scope" {
+			found403 = true
+		}
+		if int64(tid) == bobTokID && int(status) == http.StatusNotFound && e.Action == "api.v1.conversation" {
+			found404Convo = true
+		}
+		if int64(tid) == bobTokID && int(status) == http.StatusNotFound && e.Action == "api.v1.send" {
+			found404Send = true
+		}
+		if int64(tid) == aliceReadID && int(status) == http.StatusTooManyRequests && reason == "rate_limited" {
+			count429++
+		}
+	}
+	if !found403 {
+		t.Fatal("missing DB audit entry for 403 insufficient_scope")
+	}
+	if !found404Convo || !found404Send {
+		t.Fatalf("missing DB audit entry for 404 (convo=%v, send=%v)", found404Convo, found404Send)
+	}
+	if count429 != 1 {
+		t.Fatalf("expected exactly 1 throttled DB audit entry for 429 within 1 minute, got %d", count429)
+	}
+
+	// 4. Unrecognized token (401) -> NO DB audit row written; slog Warn throttled to 1/IP/min with no token content.
+	badTok := "crl_unknownsecret99999999999999999999"
+	for i := 0; i < 4; i++ {
+		res, _ = h.bearerDo("GET", "/api/v1/me", badTok, nil, nil)
+		mustStatus(t, res, http.StatusUnauthorized, fmt.Sprintf("bad token %d", i))
+	}
+	entriesAfter401, err := h.store.ListAudit(context.Background(), store.AuditQuery{Limit: 500})
+	if err != nil {
+		t.Fatalf("ListAudit after 401: %v", err)
+	}
+	if len(entriesAfter401) != len(entriesBefore401) {
+		t.Fatalf("401 requests wrote %d audit DB rows, want 0", len(entriesAfter401)-len(entriesBefore401))
+	}
+	warns := 0
+	for _, rec := range logCap.snapshot() {
+		if rec.Level == slog.LevelWarn && strings.Contains(rec.Msg, "unauthorized") {
+			warns++
+			if strings.Contains(rec.Msg, badTok) || strings.Contains(rec.Msg, "crl_") {
+				t.Fatalf("401 slog message leaked token: %+v", rec)
+			}
+			for k, v := range rec.Attrs {
+				if strings.Contains(v, badTok) || strings.Contains(v, "crl_") {
+					t.Fatalf("401 slog attr %s leaked token: %q", k, v)
+				}
+			}
+		}
+	}
+	if warns != 1 {
+		t.Fatalf("expected 1 throttled slog Warn for 401 within 1 minute, got %d", warns)
+	}
+
+	// Advancing > 1 minute allows another throttled Warn log.
+	now = now.Add(61 * time.Second)
+	res, _ = h.bearerDo("GET", "/api/v1/me", badTok, nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "bad token after 1m")
+	warns = 0
+	for _, rec := range logCap.snapshot() {
+		if rec.Level == slog.LevelWarn && strings.Contains(rec.Msg, "unauthorized") {
+			warns++
+		}
+	}
+	if warns != 2 {
+		t.Fatalf("expected 2nd slog Warn after 1 minute window, got %d", warns)
+	}
+}
+
+// Item 6: /api/v1/sessions/{id}/conversation returns agent identity + opaque target;
+// POST /send verifies optional target/conversation and returns 409 agent_changed on mismatch.
+func TestV1ConversationTargetAndSendExpect(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	_, sessID := herdrReplyEnv(t, h, admin, hd)
+
+	r := admin.do("POST", "/api/me/tokens", map[string]any{"name": "target-test", "scope": "write"})
+	mustStatus(t, r, http.StatusCreated, "create token")
+	tok := r.json()["token"].(string)
+
+	sess, err := h.terms.Get(h.userID(admin), sessID)
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
+	}
+	key := convoStateKey(sess, "w1:p1")
+	st := h.srv.convos.get(key)
+	st.mu.Lock()
+	st.pane = "w1:p1"
+	st.agent = "opencode"
+	st.reason = convoNoLog
+	st.located = time.Now()
+	st.bind = &convoBind{
+		Pane:    "w1:p1",
+		PID:     4242,
+		Start:   987654,
+		Session: sidA,
+		Agent:   "opencode",
+	}
+	st.mu.Unlock()
+	st.done()
+
+	// 1. GET /conversation returns agent, conversation, and opaque target (no pid/start exposed).
+	res, _ := h.bearerDo("GET", "/api/v1/sessions/"+sessID+"/conversation?pane=w1:p1", tok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "v1 conversation")
+	body := res.json()
+	target1, _ := body["target"].(string)
+	convo1, _ := body["conversation"].(string)
+	agent1, _ := body["agent"].(string)
+	if target1 == "" {
+		t.Fatalf("expected non-empty target in v1 conversation response, got %s", res.Body)
+	}
+	if convo1 != sidA || agent1 != "opencode" {
+		t.Fatalf("got agent=%q conversation=%q, want opencode/%s", agent1, convo1, sidA)
+	}
+	if strings.Contains(string(res.Body), "4242") || strings.Contains(string(res.Body), "987654") {
+		t.Fatalf("internal PID or start time leaked in v1 conversation response: %s", res.Body)
+	}
+
+	// 2. Sending with an overly long target returns 400 bad_request.
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", tok, map[string]any{
+		"pane":   "w1:p1",
+		"text":   "hello",
+		"target": strings.Repeat("a", 200),
+	}, nil)
+	mustStatus(t, res, http.StatusBadRequest, "oversized target -> 400")
+
+	// 3. Sending with a wrong/tampered target returns 409 agent_changed.
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", tok, map[string]any{
+		"pane":   "w1:p1",
+		"text":   "hello",
+		"target": "t1_wrongtargetvalue",
+	}, nil)
+	mustStatus(t, res, http.StatusConflict, "wrong target -> 409")
+	if res.code() != "agent_changed" {
+		t.Fatalf("code = %q, want agent_changed", res.code())
+	}
+
+	// 4. Sending with a mismatched conversation returns 409 agent_changed.
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", tok, map[string]any{
+		"pane":         "w1:p1",
+		"text":         "hello",
+		"conversation": sidB,
+	}, nil)
+	mustStatus(t, res, http.StatusConflict, "wrong conversation -> 409")
+	if res.code() != "agent_changed" {
+		t.Fatalf("code = %q, want agent_changed", res.code())
+	}
+
+	// 5. When the pane's agent changes (new PID / new conversation), old target1 returns 409 agent_changed.
+	st = h.srv.convos.get(key)
+	st.mu.Lock()
+	st.bind = &convoBind{
+		Pane:    "w1:p1",
+		PID:     5555,
+		Start:   987654,
+		Session: sidA,
+		Agent:   "opencode",
+	}
+	st.located = time.Now()
+	st.mu.Unlock()
+	st.done()
+
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", tok, map[string]any{
+		"pane":   "w1:p1",
+		"text":   "hello",
+		"target": target1,
+	}, nil)
+	mustStatus(t, res, http.StatusConflict, "changed PID with old target -> 409")
+	if res.code() != "agent_changed" {
+		t.Fatalf("code = %q, want agent_changed", res.code())
+	}
+
+	// 6. When the agent disappears while caller passed target, returns 409 agent_changed.
+	st = h.srv.convos.get(key)
+	st.mu.Lock()
+	st.bind = nil
+	st.reason = convoNoAgent
+	st.located = time.Now()
+	st.mu.Unlock()
+	st.done()
+
+	res, _ = h.bearerDo("POST", "/api/v1/sessions/"+sessID+"/send", tok, map[string]any{
+		"pane":   "w1:p1",
+		"text":   "hello",
+		"target": target1,
+	}, nil)
+	mustStatus(t, res, http.StatusConflict, "agent gone with target -> 409")
+	if res.code() != "agent_changed" {
+		t.Fatalf("code = %q, want agent_changed", res.code())
+	}
+}
+
+// Item 8: sessionGate (mfa_required, password_change_required) applies to Bearer tokens;
+// user password change and admin password reset revoke all user tokens.
+func TestV1AccountGatesAndPasswordRevocation(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceID := h.userID(alice)
+
+	// Enable TOTP on admin so admin can turn on require_totp.
+	r := admin.do("POST", "/api/me/totp/begin", map[string]any{"password": "root-password-1"})
+	mustStatus(t, r, http.StatusOK, "admin totp begin")
+	adminSec, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(r.json()["secret"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, admin.do("POST", "/api/me/totp/enable", map[string]any{"code": auth.TOTPCode(adminSec, time.Now())}), http.StatusOK, "admin totp enable")
+
+	// Alice creates a token before require_totp is enabled.
+	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "alice-tok", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "alice create token")
+	aliceTok := r.json()["token"].(string)
+	aliceTokID := int64(r.json()["id"].(float64))
+
+	res, _ := h.bearerDo("GET", "/api/v1/me", aliceTok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "token works before require_totp")
+
+	// Admin enables require_totp -> alice's token gets 403 mfa_required.
+	mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": true}), http.StatusOK, "enable require_totp")
+	res, _ = h.bearerDo("GET", "/api/v1/me", aliceTok, nil, nil)
+	mustStatus(t, res, http.StatusForbidden, "token blocked by require_totp -> 403")
+	if res.code() != "mfa_required" {
+		t.Fatalf("code = %q, want mfa_required", res.code())
+	}
+
+	// Alice enables TOTP -> token works again.
+	r = alice.do("POST", "/api/me/totp/begin", map[string]any{"password": "alice-password-1"})
+	mustStatus(t, r, http.StatusOK, "alice totp begin")
+	aliceSec, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(r.json()["secret"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, alice.do("POST", "/api/me/totp/enable", map[string]any{"code": auth.TOTPCode(aliceSec, time.Now())}), http.StatusOK, "alice totp enable")
+	res, _ = h.bearerDo("GET", "/api/v1/me", aliceTok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "token works again after TOTP setup")
+
+	// Disable require_totp for the remaining sub-checks.
+	mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": false}), http.StatusOK, "disable require_totp")
+
+	// User changes own password -> revokes all existing tokens of that user.
+	mustStatus(t, alice.do("POST", "/api/me/password", map[string]any{
+		"current": "alice-password-1",
+		"next":    "alice-password-2",
+	}), http.StatusOK, "alice change password")
+	res, _ = h.bearerDo("GET", "/api/v1/me", aliceTok, nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "token revoked after self password change -> 401")
+	tokRow, err := h.store.PersonalAccessTokenByID(context.Background(), aliceTokID)
+	if err != nil || tokRow.RevokedAt == nil {
+		t.Fatalf("expected token to be marked revoked after password change, got %+v err=%v", tokRow, err)
+	}
+
+	// Alice creates a fresh token; admin resets alice's password -> revokes all tokens of alice.
+	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "alice-tok-2", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "alice create token 2")
+	aliceTok2 := r.json()["token"].(string)
+	aliceTok2ID := int64(r.json()["id"].(float64))
+
+	mustStatus(t, admin.do("POST", fmt.Sprintf("/api/admin/users/%d/password", aliceID), map[string]any{
+		"password":    "alice-temp-pass-3",
+		"must_change": true,
+	}), http.StatusOK, "admin reset password")
+	res, _ = h.bearerDo("GET", "/api/v1/me", aliceTok2, nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "token revoked after admin password reset -> 401")
+	tokRow2, err := h.store.PersonalAccessTokenByID(context.Background(), aliceTok2ID)
+	if err != nil || tokRow2.RevokedAt == nil {
+		t.Fatalf("expected token to be marked revoked after admin password reset, got %+v err=%v", tokRow2, err)
+	}
+
+	// If an active token exists for a user whose must_change_password=true, Bearer auth returns 403 password_change_required.
+	rawGateTok, hashGateTok, prefGateTok, err := generatePersonalAccessToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.CreatePersonalAccessToken(context.Background(), aliceID, "gate-test", hashGateTok, prefGateTok, store.TokenScopeRead, nil); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = h.bearerDo("GET", "/api/v1/me", rawGateTok, nil, nil)
+	mustStatus(t, res, http.StatusForbidden, "must_change_password user -> 403")
+	if res.code() != "password_change_required" {
+		t.Fatalf("code = %q, want password_change_required", res.code())
+	}
+}
+
+// Item 9: Hard cap on tokenRateLimiter and tokenTouchTracker maps; purge stale first,
+// then reject new tokens with 429 rather than growing past cap.
+func TestV1TokenMemoryTableHardCaps(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	// 1. Rate limiter hard cap.
+	rl := newTokenRateLimiterWithCap(personalTokenRateLimit, personalTokenRateWindow, 4)
+	for id := int64(1); id <= 4; id++ {
+		if ok, _ := rl.allow(id, now); !ok {
+			t.Fatalf("token %d should be allowed while under cap", id)
+		}
+	}
+	if ok, _ := rl.allow(5, now); ok {
+		t.Fatal("5th distinct active token should be rate-limited when table is at hard cap")
+	}
+	if rl.size() > 4 {
+		t.Fatalf("rate limiter grew past hard cap: size=%d", rl.size())
+	}
+	// Existing tracked token still allowed (within its per-token limit).
+	if ok, _ := rl.allow(1, now); !ok {
+		t.Fatal("existing token 1 should still be allowed within its limit")
+	}
+	// After window expires, purge clears stale entries and new token 5 succeeds.
+	later := now.Add(personalTokenRateWindow + time.Second)
+	if ok, _ := rl.allow(5, later); !ok {
+		t.Fatal("token 5 should succeed after stale entries are purged")
+	}
+	if rl.size() > 4 {
+		t.Fatalf("rate limiter size after purge = %d, want <= 4", rl.size())
+	}
+
+	// 2. Touch tracker hard cap.
+	tt := newTokenTouchTrackerWithCap(4)
+	for id := int64(1); id <= 4; id++ {
+		touch, sat := tt.shouldTouch(id, now)
+		if !touch || sat {
+			t.Fatalf("token %d shouldTouch = (%v, %v), want (true, false)", id, touch, sat)
+		}
+	}
+	touch, sat := tt.shouldTouch(5, now)
+	if touch || !sat {
+		t.Fatalf("5th active token shouldTouch = (%v, %v), want (false, true)", touch, sat)
+	}
+	if tt.size() > 4 {
+		t.Fatalf("touch tracker grew past hard cap: size=%d", tt.size())
+	}
+	touch, sat = tt.shouldTouch(5, later)
+	if !touch || sat {
+		t.Fatalf("token 5 after purge shouldTouch = (%v, %v), want (true, false)", touch, sat)
+	}
+
+	// 3. End-to-end HTTP 429 when touch tracker is saturated for a new valid token.
+	h := newHarness(t)
+	h.srv.tokenNowFn = func() time.Time { return now }
+	h.srv.tokenTouch = newTokenTouchTrackerWithCap(2)
+	h.srv.tokenTouch.shouldTouch(9001, now)
+	h.srv.tokenTouch.shouldTouch(9002, now)
+
+	admin := h.admin()
+	r := admin.do("POST", "/api/me/tokens", map[string]any{"name": "cap-tok", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "create token")
+	tok := r.json()["token"].(string)
+
+	res, _ := h.bearerDo("GET", "/api/v1/me", tok, nil, nil)
+	mustStatus(t, res, http.StatusTooManyRequests, "saturated touch table -> 429")
+	if res.code() != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited", res.code())
+	}
+}
+
+// Item 10: POST /api/me/tokens returns 403 tokens_disabled when global switch is off.
+func TestCreateTokenBlockedWhenGloballyDisabled(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	// Disable personal access tokens globally.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{"personal_access_tokens": false},
+	}), http.StatusOK, "disable personal_access_tokens")
+
+	// Creating a token while disabled returns 403 tokens_disabled.
+	r := alice.do("POST", "/api/me/tokens", map[string]any{
+		"name":  "blocked-tok",
+		"scope": "read",
+	})
+	mustStatus(t, r, http.StatusForbidden, "create token while disabled -> 403")
+	if r.code() != "tokens_disabled" {
+		t.Fatalf("code = %q, want tokens_disabled", r.code())
+	}
+
+	// Confirm no token was inserted.
+	list, err := h.store.ListPersonalAccessTokensByUser(context.Background(), h.userID(alice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("expected 0 tokens created while disabled, got %d", len(list))
+	}
+
+	// Re-enabling allows creation again.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{"personal_access_tokens": true},
+	}), http.StatusOK, "re-enable personal_access_tokens")
+	r = alice.do("POST", "/api/me/tokens", map[string]any{
+		"name":  "allowed-tok",
+		"scope": "read",
+	})
+	mustStatus(t, r, http.StatusCreated, "create token after re-enable -> 201")
 }

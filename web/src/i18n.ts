@@ -78,6 +78,7 @@ const zh = {
   'error.restarting': '网关正在重启，请稍后再试。',
   'error.text_invalid': '消息为空或包含无法发送的内容。',
   'error.text_too_long': '消息太长了（最多 100 KB），可以作为文件上传后再提到它。',
+  'error.tokens_disabled': '管理员已关闭个人访问令牌，当前无法新建令牌。',
   'error.credential_missing': '这台主机没有保存密码或密钥，请先编辑主机。',
   'error.in_use': '这把密钥正在被主机使用：{hosts}。',
   'error.jump_in_use': '还有主机经由它连接：{hosts}。请先修改或删除这些主机。',
@@ -4309,7 +4310,7 @@ const zh = {
   // Personal access tokens
   'tokens.title': '访问令牌',
   'tokens.create': '新建令牌',
-  'tokens.disabledNotice': '管理员已关闭个人访问令牌，现有令牌暂不可用。',
+  'tokens.disabledNotice': '管理员已关闭个人访问令牌，当前无法新建令牌，现有令牌暂不可用。',
   'tokens.limitReached': '已达到有效令牌上限（20 个），请先吊销不再使用的令牌。',
   'tokens.empty': '暂无访问令牌。',
   'tokens.col.name': '名称',
@@ -5145,6 +5146,7 @@ const en: Record<Key, string> = {
   'error.restarting': 'The gateway is restarting. Try again in a moment.',
   'error.text_invalid': 'The message is empty or contains content that cannot be sent.',
   'error.text_too_long': 'The message is too long (100 KB at most). Upload it as a file and point to that.',
+  'error.tokens_disabled': 'Personal access tokens are disabled by the administrator. New tokens cannot be created right now.',
   'error.credential_missing': 'This host has no saved credential. Edit the host first.',
   'error.in_use': 'This key is used by: {hosts}.',
   'error.jump_in_use': 'Other hosts are reached through it: {hosts}. Change or delete them first.',
@@ -9374,7 +9376,7 @@ const en: Record<Key, string> = {
   // Personal access tokens
   'tokens.title': 'Access tokens',
   'tokens.create': 'New token',
-  'tokens.disabledNotice': 'Personal access tokens are disabled by the administrator. Existing tokens will not work.',
+  'tokens.disabledNotice': 'Personal access tokens are disabled by the administrator. New tokens cannot be created and existing tokens will not work.',
   'tokens.limitReached': 'Active token limit reached (20). Revoke an unused token first.',
   'tokens.empty': 'No access tokens yet.',
   'tokens.col.name': 'Name',

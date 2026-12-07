@@ -101,8 +101,10 @@ const adminSettings = await import(adminSettingsUrl)
 
   i18n.setLang('zh-CN')
   assert.equal(i18n.t('admin.sysSettings.item.personal_access_tokens.label'), '允许个人访问令牌')
+  assert.ok(i18n.t('error.tokens_disabled').includes('个人访问令牌'))
   i18n.setLang('en')
   assert.equal(i18n.t('admin.sysSettings.item.personal_access_tokens.label'), 'Allow personal access tokens')
+  assert.ok(i18n.t('error.tokens_disabled').includes('Personal access tokens are disabled'))
 }
 
 console.log('test-tokens: ok')

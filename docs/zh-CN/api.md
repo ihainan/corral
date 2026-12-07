@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/api.md sha256:7406639ad1c6 -->
+<!-- i18n-source: docs/api.md sha256:265e5c206292 -->
 [English](../api.md) | **简体中文**
 
 # 脚本接口（`/api/v1`）与 `corralctl`
@@ -21,9 +21,16 @@ Authorization: Bearer crl_<随机数>
 - `/api/v1` 接口**仅接受** `Authorization: Bearer crl_...`，拒绝仅凭浏览器登录 Cookie 访问（返回 `401`）。由于不使用 Cookie，`/api/v1` 不做同源 `Origin` 校验。
 - 既有的 `/api/*` 与 `/api/admin/*` 接口**不接受** Bearer 令牌（返回 `401`）。个人访问令牌永远无法访问管理后台、密码修改、两步验证、SSH 凭据或令牌管理本身。
 - 所有 `/api/v1` 接口均严格限定为令牌所属用户自己的数据；尝试访问他人会话会返回 `404`。
+- 账户门禁对个人访问令牌同样生效：处于待改初始密码（`password_change_required`）或未按组织策略开启两步验证（`mfa_required`）状态的用户，调用 `/api/v1` 会返回 `403`。
 - 每位用户最多可同时持有 **20** 个有效令牌。
-- 令牌被吊销、已过期、所属用户被停用或删除，或管理员在**管理 → 系统设置**中关闭**允许个人访问令牌**后，令牌均立即失效（返回 `401`；关闭全局开关不会删除已有令牌记录）。
-- 每次 `/api/v1` 调用均会写入审计日志，注明 `auth: "token"`、`token_id` 与 `token_name`（绝不记录明文令牌）。`last_used_at` 写库按单个令牌每分钟最多更新一次进行节流。
+- 令牌被吊销、已过期、所属用户被停用或删除，或管理员在**管理 → 系统设置**中关闭**允许个人访问令牌**后，令牌均立即失效（返回 `401`；关闭全局开关不会删除已有令牌记录，同时也会禁止新建令牌并返回 `403 tokens_disabled`）。
+- 用户自行修改密码或管理员为其重置密码时，该用户的全部个人访问令牌会自动吊销。
+- 每次 `/api/v1` 调用——包括有效令牌触发的拒绝访问（`403`、`404`，以及按每令牌每分钟最多记录 1 条节流的 `429`）——均会写入审计日志，注明 `auth: "token"`、`token_id` 与 `token_name`（绝不记录明文令牌或未通过校验的原始 `pane` 字符串）。无法识别的令牌（`401`）不写入审计数据库，仅按来源 IP 每分钟最多记录一条告警日志且不含令牌内容。`last_used_at` 写库按单个令牌每分钟最多更新一次进行节流。
+- `/api/v1` 请求体大小上限为 **256 KiB**；`pane` 必须符合会话对应的 `herdr` 或 `tmux` 窗格格式（长度不超过 64 字符），`send` 消息正文沿用网页输入框 **100 KiB** 上限。
+
+### 已知限制
+
+- **吊销或全局关闭时正在进行中的 `send`**：吊销令牌或全局关闭个人访问令牌开关后，所有新的 `/api/v1` 请求会立即被拒绝；但若某次 `POST /api/v1/sessions/{id}/send` 请求已通过鉴权并进入远程 SSH 发送流程，进行中的该次发送不会被中途取消，仍可能落地完成。
 
 ## 权限档位
 
@@ -147,6 +154,8 @@ Authorization: Bearer crl_<随机数>
   "pane": "w1:p1",
   "available": true,
   "agent": "claude",
+  "conversation": "11111111-1111-1111-1111-111111111111",
+  "target": "t1_x9K2mP7qR4sT8vW1yZ3aB5cD6eF7gH8iJ9kL0mN1oP2",
   "agent_status": "idle",
   "title": "Refactor API",
   "entries": [
@@ -186,14 +195,22 @@ Authorization: Bearer crl_<随机数>
 
 向指定窗格中运行的智能体发送一条消息，完整复用网页对话视图的发送逻辑与全部安全校验。
 
+为防止读取对话之后、发送消息之前窗格里更换了智能体或切换了对话导致发错目标，建议脚本先调用 `GET /api/v1/sessions/{id}/conversation?pane=<窗格>` 读取当前对话，并在 `send` 请求体中带上返回的不透明 `target` 字符串（或 `conversation` ID）。若窗格内运行的智能体进程或对话已变化，Corral 会拒绝发送并返回 HTTP `409` 与错误码 `agent_changed`。
+
 请求体：
 
 ```json
 {
   "pane": "w1:p1",
-  "text": "请为限流逻辑补充一个回归测试。"
+  "text": "请为限流逻辑补充一个回归测试。",
+  "target": "t1_x9K2mP7qR4sT8vW1yZ3aB5cD6eF7gH8iJ9kL0mN1oP2"
 }
 ```
+
+- `pane`（必填）：合法的 `herdr` 或 `tmux` 窗格标识（最长 64 字符）。
+- `text`（必填）：非空 UTF-8 消息正文，最长 100 KiB。
+- `target`（可选，推荐）：`GET /api/v1/sessions/{id}/conversation` 返回的不透明目标校验串。
+- `conversation`（可选）：`GET /api/v1/sessions/{id}/conversation` 返回的预期对话 ID。
 
 响应示例（`200 OK`）：
 
@@ -222,9 +239,13 @@ Authorization: Bearer crl_<随机数>
 | `401` | `unauthorized` | 缺少或无效的 Bearer 令牌、令牌已过期/已吊销、用户已停用/已删除，或仅携带 Cookie |
 | `401` | `token_disabled` | 管理员已全局关闭个人访问令牌 |
 | `403` | `insufficient_scope` | 当前令牌缺少 `write` 权限 |
+| `403` | `password_change_required` | 账户尚未修改初始/临时密码，需先完成改密 |
+| `403` | `mfa_required` | 管理员启用了强制两步验证（`require_totp`），账户尚未开启两步验证 |
 | `403` | `pane_not_in_session` | 请求的 `tmux` 窗格不属于该会话 |
 | `404` | `not_found` | 会话不存在或属于其他用户 |
+| `409` | `agent_changed` | 窗格中的智能体进程或对话相对读取 `target` / `conversation` 时已发生变化 |
 | `409` | `unsupported` / `no_agent` / `agent_busy` / `waiting` | 会话非 `herdr`/`tmux`、窗格内无运行中的智能体，或智能体当前无法接收消息 |
+| `413` | `too_large` | 请求体超过 `/api/v1` 的 256 KiB 上限 |
 | `429` | `rate_limited` | 令牌触发每分钟 120 次限流（详见 `Retry-After` 响应头） |
 | `502` | `host_error` | 目标主机未通过 SSH 响应 |
 
@@ -244,7 +265,15 @@ export CORRAL_TOKEN=crl_...
 corralctl login
 ```
 
-全局参数：`--json`（原样输出 JSON）、`--url`、`--token`、`--config <路径>`。优先级：命令行参数 > `CORRAL_URL` / `CORRAL_TOKEN` > `~/.config/corral/cli.json`。
+全局参数：`--json`（原样输出 JSON）、`--url`、`--token`、`--config <路径>`、`--insecure-http`（显式允许对非本机地址使用明文 `http://`）。优先级：命令行参数 > `CORRAL_URL` / `CORRAL_TOKEN` > `~/.config/corral/cli.json`。
+
+#### CLI 传输与凭据保护
+
+- **令牌与保存地址绑定**：`cli.json` 中的令牌与保存时的服务端地址（规范化后的 `scheme + host + port`）绑定。若通过 `--url` 或 `CORRAL_URL` 切换到不同地址而未同时显式传入 `--token` / `CORRAL_TOKEN`，`corralctl` 会直接报错退出，不发送请求。
+- **远程地址默认拒绝明文 `http://`**：仅允许 `localhost`、`127.0.0.1`、`::1` 使用明文 `http://`；其他主机必须使用 `https://`，或显式传入 `--insecure-http`。
+- **不跟随 HTTP 重定向**：`corralctl` 不会跟随任何 `3xx` 重定向；遇到重定向时会立即中止并提示目标地址已变化，避免令牌被转发到其他主机。
+- **配置文件安全读写**：写入配置时在同目录使用 `0600` 权限随机名临时文件刷盘后原子替换（新建配置目录为 `0700`）。读取已有配置时若权限宽于 `0600`，会打印警告提示（不阻断执行）。
+- **输出自动脱敏**：令牌不会注册为任何参数默认值，且帮助与错误输出中的令牌明文与 `crl_...` 会自动脱敏。
 
 ### 子命令
 
@@ -253,9 +282,17 @@ corralctl hosts
 corralctl sessions
 corralctl sessions --json
 corralctl read <会话ID> [--pane <窗格ID>]
+corralctl read <会话ID> --pane <窗格ID> --json
 corralctl send <会话ID> --pane <窗格ID> "请运行测试套件"
 printf '检查 git 状态\n' | corralctl send <会话ID> --pane <窗格ID> -
 corralctl wait <会话ID> --pane <窗格ID> [--timeout 30m] [--interval 2s]
+```
+
+推荐脚本采用「先 `read` 再带 `--expect` 发送」的方式，避免发给已更换的智能体或新对话：
+
+```sh
+target=$(corralctl read <会话ID> --pane <窗格ID> --json | jq -r '.target // empty')
+corralctl send <会话ID> --pane <窗格ID> --expect "$target" "请运行测试套件"
 ```
 
 ### `wait` 退出码

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"hash/fnv"
 	"math"
 	"math/big"
 	"net/http"
@@ -19,14 +20,18 @@ import (
 )
 
 const (
-	personalTokenPrefix      = "crl_"
-	personalTokenRawBytes    = 32
-	personalTokenPrefixLen   = 8
-	personalTokenMaxNameLen  = 64
-	personalTokenTouchWindow = time.Minute
-	personalTokenRateLimit   = 120
-	personalTokenRateWindow  = time.Minute
-	base62Alphabet           = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	personalTokenPrefix          = "crl_"
+	personalTokenRawBytes        = 32
+	personalTokenPrefixLen       = 8
+	personalTokenMaxNameLen      = 64
+	personalTokenTouchWindow     = time.Minute
+	personalTokenRateLimit       = 120
+	personalTokenRateWindow      = time.Minute
+	personalTokenRateAuditWindow = time.Minute
+	personalTokenUnauthLogWindow = time.Minute
+	personalTokenTableMaxEntries = 10000
+	personalTokenTableShards     = 16
+	base62Alphabet               = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
 
 var (
@@ -53,58 +58,153 @@ func generatePersonalAccessToken() (raw, hash, prefix string, err error) {
 	return raw, hash, prefix, nil
 }
 
-// tokenTouchTracker throttles last_used_at updates to at most once per minute
-// per token.
-type tokenTouchTracker struct {
-	mu   sync.Mutex
-	last map[int64]time.Time
-}
-
-func (t *tokenTouchTracker) shouldTouch(id int64, now time.Time) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.last == nil {
-		t.last = map[int64]time.Time{}
+func computeShardCaps(maxEntries int) []int {
+	if maxEntries <= 0 {
+		maxEntries = personalTokenTableMaxEntries
 	}
-	if prev, ok := t.last[id]; ok && now.Sub(prev) < personalTokenTouchWindow {
-		return false
+	numShards := personalTokenTableShards
+	if maxEntries < numShards {
+		numShards = 1
 	}
-	if len(t.last) >= 4096 {
-		cutoff := now.Add(-personalTokenTouchWindow)
-		for k, v := range t.last {
-			if v.Before(cutoff) {
-				delete(t.last, k)
-			}
+	caps := make([]int, numShards)
+	base := maxEntries / numShards
+	rem := maxEntries % numShards
+	for i := range caps {
+		caps[i] = base
+		if i < rem {
+			caps[i]++
 		}
 	}
-	t.last[id] = now
-	return true
+	return caps
 }
 
-// tokenRateLimiter enforces a per-token sliding-window rate limit (120 req/min).
+type tokenTouchShard struct {
+	mu         sync.Mutex
+	maxEntries int
+	last       map[int64]time.Time
+}
+
+// tokenTouchTracker throttles last_used_at updates to at most once per minute
+// per token, with a sharded hard cap on tracked entries.
+type tokenTouchTracker struct {
+	shards []tokenTouchShard
+}
+
+func newTokenTouchTracker() *tokenTouchTracker {
+	return newTokenTouchTrackerWithCap(personalTokenTableMaxEntries)
+}
+
+func newTokenTouchTrackerWithCap(maxEntries int) *tokenTouchTracker {
+	caps := computeShardCaps(maxEntries)
+	shards := make([]tokenTouchShard, len(caps))
+	for i, c := range caps {
+		shards[i] = tokenTouchShard{
+			maxEntries: c,
+			last:       make(map[int64]time.Time),
+		}
+	}
+	return &tokenTouchTracker{shards: shards}
+}
+
+// shouldTouch reports (touch, saturated). If the shard is at its hard cap even
+// after purging expired entries, new tokens are not inserted and saturated=true
+// is returned so the caller can respond with 429 rather than growing memory.
+func (t *tokenTouchTracker) shouldTouch(id int64, now time.Time) (bool, bool) {
+	if t == nil || len(t.shards) == 0 {
+		return true, false
+	}
+	sh := &t.shards[uint64(id)%uint64(len(t.shards))]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if prev, ok := sh.last[id]; ok {
+		if now.Sub(prev) < personalTokenTouchWindow {
+			return false, false
+		}
+		sh.last[id] = now
+		return true, false
+	}
+	if len(sh.last) >= sh.maxEntries {
+		cutoff := now.Add(-personalTokenTouchWindow)
+		for k, v := range sh.last {
+			if !v.After(cutoff) {
+				delete(sh.last, k)
+			}
+		}
+		if len(sh.last) >= sh.maxEntries {
+			return false, true
+		}
+	}
+	sh.last[id] = now
+	return true, false
+}
+
+func (t *tokenTouchTracker) size() int {
+	if t == nil {
+		return 0
+	}
+	total := 0
+	for i := range t.shards {
+		t.shards[i].mu.Lock()
+		total += len(t.shards[i].last)
+		t.shards[i].mu.Unlock()
+	}
+	return total
+}
+
+type tokenRateShard struct {
+	mu         sync.Mutex
+	maxEntries int
+	entries    map[int64][]time.Time
+}
+
+// tokenRateLimiter enforces a per-token sliding-window rate limit (120 req/min)
+// with a sharded hard cap on tracked tokens.
 type tokenRateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	entries map[int64][]time.Time
+	limit  int
+	window time.Duration
+	shards []tokenRateShard
 }
 
 func newTokenRateLimiter(limit int, window time.Duration) *tokenRateLimiter {
+	return newTokenRateLimiterWithCap(limit, window, personalTokenTableMaxEntries)
+}
+
+func newTokenRateLimiterWithCap(limit int, window time.Duration, maxEntries int) *tokenRateLimiter {
+	caps := computeShardCaps(maxEntries)
+	shards := make([]tokenRateShard, len(caps))
+	for i, c := range caps {
+		shards[i] = tokenRateShard{
+			maxEntries: c,
+			entries:    make(map[int64][]time.Time),
+		}
+	}
 	return &tokenRateLimiter{
-		limit:   limit,
-		window:  window,
-		entries: map[int64][]time.Time{},
+		limit:  limit,
+		window: window,
+		shards: shards,
 	}
 }
 
 func (l *tokenRateLimiter) allow(id int64, now time.Time) (bool, time.Duration) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.entries == nil {
-		l.entries = map[int64][]time.Time{}
+	if l == nil || len(l.shards) == 0 {
+		return true, 0
 	}
+	sh := &l.shards[uint64(id)%uint64(len(l.shards))]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
 	cutoff := now.Add(-l.window)
-	ts := l.entries[id]
+	ts, exists := sh.entries[id]
+	if !exists && len(sh.entries) >= sh.maxEntries {
+		for k, list := range sh.entries {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(sh.entries, k)
+			}
+		}
+		if len(sh.entries) >= sh.maxEntries {
+			return false, time.Second
+		}
+	}
 	// Drop timestamps outside the sliding window.
 	keep := 0
 	for keep < len(ts) && !ts[keep].After(cutoff) {
@@ -114,7 +214,7 @@ func (l *tokenRateLimiter) allow(id int64, now time.Time) (bool, time.Duration) 
 		ts = append([]time.Time(nil), ts[keep:]...)
 	}
 	if len(ts) >= l.limit {
-		l.entries[id] = ts
+		sh.entries[id] = ts
 		retry := ts[0].Add(l.window).Sub(now)
 		if retry < time.Second {
 			retry = time.Second
@@ -122,15 +222,158 @@ func (l *tokenRateLimiter) allow(id int64, now time.Time) (bool, time.Duration) 
 		return false, retry
 	}
 	ts = append(ts, now)
-	l.entries[id] = ts
-	if len(l.entries) > 4096 {
-		for k, list := range l.entries {
-			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
-				delete(l.entries, k)
-			}
+	sh.entries[id] = ts
+	return true, 0
+}
+
+func (l *tokenRateLimiter) size() int {
+	if l == nil {
+		return 0
+	}
+	total := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		total += len(l.shards[i].entries)
+		l.shards[i].mu.Unlock()
+	}
+	return total
+}
+
+// tokenWindowThrottle limits an event per token ID to at most once per window,
+// bounded by a sharded hard cap.
+type tokenWindowThrottle struct {
+	window time.Duration
+	shards []tokenTouchShard
+}
+
+func newTokenWindowThrottle(window time.Duration, maxEntries int) *tokenWindowThrottle {
+	caps := computeShardCaps(maxEntries)
+	shards := make([]tokenTouchShard, len(caps))
+	for i, c := range caps {
+		shards[i] = tokenTouchShard{
+			maxEntries: c,
+			last:       make(map[int64]time.Time),
 		}
 	}
-	return true, 0
+	return &tokenWindowThrottle{window: window, shards: shards}
+}
+
+func (t *tokenWindowThrottle) allow(id int64, now time.Time) bool {
+	if t == nil || len(t.shards) == 0 {
+		return true
+	}
+	sh := &t.shards[uint64(id)%uint64(len(t.shards))]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if prev, ok := sh.last[id]; ok {
+		if now.Sub(prev) < t.window {
+			return false
+		}
+		sh.last[id] = now
+		return true
+	}
+	if len(sh.last) >= sh.maxEntries {
+		cutoff := now.Add(-t.window)
+		for k, v := range sh.last {
+			if !v.After(cutoff) {
+				delete(sh.last, k)
+			}
+		}
+		if len(sh.last) >= sh.maxEntries {
+			return false
+		}
+	}
+	sh.last[id] = now
+	return true
+}
+
+type ipWindowShard struct {
+	mu         sync.Mutex
+	maxEntries int
+	last       map[string]time.Time
+}
+
+// ipWindowThrottle limits an event per client IP to at most once per window,
+// bounded by a sharded hard cap.
+type ipWindowThrottle struct {
+	window time.Duration
+	shards []ipWindowShard
+}
+
+func newIPWindowThrottle(window time.Duration, maxEntries int) *ipWindowThrottle {
+	caps := computeShardCaps(maxEntries)
+	shards := make([]ipWindowShard, len(caps))
+	for i, c := range caps {
+		shards[i] = ipWindowShard{
+			maxEntries: c,
+			last:       make(map[string]time.Time),
+		}
+	}
+	return &ipWindowThrottle{window: window, shards: shards}
+}
+
+func (t *ipWindowThrottle) allow(ip string, now time.Time) bool {
+	if t == nil || len(t.shards) == 0 {
+		return true
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(ip))
+	sh := &t.shards[h.Sum64()%uint64(len(t.shards))]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if prev, ok := sh.last[ip]; ok {
+		if now.Sub(prev) < t.window {
+			return false
+		}
+		sh.last[ip] = now
+		return true
+	}
+	if len(sh.last) >= sh.maxEntries {
+		cutoff := now.Add(-t.window)
+		for k, v := range sh.last {
+			if !v.After(cutoff) {
+				delete(sh.last, k)
+			}
+		}
+		if len(sh.last) >= sh.maxEntries {
+			return false
+		}
+	}
+	sh.last[ip] = now
+	return true
+}
+
+func v1AuditRoute(r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	p := r.URL.Path
+	if len(p) > 64 {
+		p = p[:64]
+	}
+	return p
+}
+
+func (s *Server) logV1Unauthorized(r *http.Request, reason string) {
+	if s.log == nil {
+		return
+	}
+	ip := s.clientIP(r)
+	if s.tokenUnauthLog != nil && !s.tokenUnauthLog.allow(ip, s.tokenNow()) {
+		return
+	}
+	s.log.Warn("api v1 unauthorized", "ip", ip, "method", r.Method, "route", v1AuditRoute(r), "reason", reason)
+}
+
+func (s *Server) auditV1Denied(r *http.Request, u *store.User, tok *store.PersonalAccessToken, status int, reason string) {
+	ctx := context.WithValue(r.Context(), userKey, u)
+	ctx = context.WithValue(ctx, tokenKey, tok)
+	ar := r.WithContext(ctx)
+	s.audit(ar, "api.v1.denied", u.Username, map[string]any{
+		"status": status,
+		"reason": reason,
+		"route":  v1AuditRoute(r),
+	})
 }
 
 func (s *Server) tokenNow() time.Time {
@@ -168,29 +411,37 @@ func extractBearerToken(r *http.Request) (string, bool) {
 func (s *Server) authenticateBearer(w http.ResponseWriter, r *http.Request, access Access) (*store.User, *store.PersonalAccessToken, bool) {
 	raw, ok := extractBearerToken(r)
 	if !ok {
+		s.logV1Unauthorized(r, "missing_or_malformed")
 		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token required")
 		return nil, nil, false
 	}
 	if s.sysSettings != nil && !s.sysSettings.PersonalAccessTokens() {
+		s.logV1Unauthorized(r, "token_disabled")
 		writeError(w, http.StatusUnauthorized, "token_disabled", "personal access tokens are disabled by the administrator")
 		return nil, nil, false
 	}
 	tok, err := s.store.PersonalAccessTokenByHash(r.Context(), auth.HashToken(raw))
 	if err != nil {
+		s.logV1Unauthorized(r, "invalid_token")
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 		return nil, nil, false
 	}
 	now := s.tokenNow()
 	if !tok.IsActive(now.Unix()) {
+		s.logV1Unauthorized(r, "inactive_token")
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 		return nil, nil, false
 	}
 	u, err := s.store.UserByID(r.Context(), tok.UserID)
 	if err != nil || u.Disabled {
+		s.logV1Unauthorized(r, "user_inactive")
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 		return nil, nil, false
 	}
 	if allowed, retry := s.tokenRate.allow(tok.ID, now); !allowed {
+		if s.tokenRateAudit == nil || s.tokenRateAudit.allow(tok.ID, now) {
+			s.auditV1Denied(r, u, tok, http.StatusTooManyRequests, "rate_limited")
+		}
 		secs := int(math.Ceil(retry.Seconds()))
 		if secs < 1 {
 			secs = 1
@@ -199,11 +450,31 @@ func (s *Server) authenticateBearer(w http.ResponseWriter, r *http.Request, acce
 		writeErrorExtra(w, http.StatusTooManyRequests, "rate_limited", "token rate limit exceeded", map[string]any{"retry_after": secs})
 		return nil, nil, false
 	}
+	switch gate := s.sessionGate(r.Context(), u, ""); gate {
+	case "password_change_required":
+		s.auditV1Denied(r, u, tok, http.StatusForbidden, gate)
+		writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
+		return nil, nil, false
+	case "mfa_required":
+		s.auditV1Denied(r, u, tok, http.StatusForbidden, gate)
+		writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+		return nil, nil, false
+	}
 	if access == TokenWrite && tok.Scope != store.TokenScopeWrite {
+		s.auditV1Denied(r, u, tok, http.StatusForbidden, "insufficient_scope")
 		writeError(w, http.StatusForbidden, "insufficient_scope", "this token does not have write scope")
 		return nil, nil, false
 	}
-	if s.tokenTouch.shouldTouch(tok.ID, now) {
+	touch, saturated := s.tokenTouch.shouldTouch(tok.ID, now)
+	if saturated {
+		if s.tokenRateAudit == nil || s.tokenRateAudit.allow(tok.ID, now) {
+			s.auditV1Denied(r, u, tok, http.StatusTooManyRequests, "rate_limited")
+		}
+		w.Header().Set("Retry-After", "1")
+		writeErrorExtra(w, http.StatusTooManyRequests, "rate_limited", "token rate limit exceeded", map[string]any{"retry_after": 1})
+		return nil, nil, false
+	}
+	if touch {
 		_ = s.store.TouchPersonalAccessToken(r.Context(), tok.ID, s.clientIP(r))
 	}
 	return u, tok, true
@@ -241,7 +512,7 @@ func (s *Server) requestAuthValid(ctx context.Context, r *http.Request) bool {
 			return false
 		}
 		u, err := s.store.UserByID(ctx, fresh.UserID)
-		return err == nil && !u.Disabled
+		return err == nil && !u.Disabled && s.sessionGate(ctx, u, "") == ""
 	}
 	_, err := s.auth.CheckLogin(ctx, loginHash(r))
 	return err == nil
@@ -338,6 +609,10 @@ func (s *Server) apiListMyTokens(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/me/tokens
 func (s *Server) apiCreateMyToken(w http.ResponseWriter, r *http.Request) {
+	if s.sysSettings != nil && !s.sysSettings.PersonalAccessTokens() {
+		writeError(w, http.StatusForbidden, "tokens_disabled", "personal access tokens are disabled by the administrator")
+		return
+	}
 	u := currentUser(r)
 	var b struct {
 		Name          string `json:"name"`
