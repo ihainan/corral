@@ -1,5 +1,6 @@
 import type { Item } from './convoItems'
 import type { ConvoEntry, ConvoPart } from './conversation'
+import { shellSearchTexts } from './shellCard'
 
 // Searching what of a conversation is read in: the person's messages, what
 // the agent wrote, its thinking, its tools' commands and output, summaries
@@ -53,8 +54,13 @@ const partTexts = (p: ConvoPart, field: Field): Text[] => {
 // leaves out of a turn, shown in its task list instead, are not.)
 export function fieldsOf(it: Item): Text[] {
   switch (it.kind) {
-    case 'user':
-      return it.e.parts.flatMap((p) => partTexts(p, 'user'))
+    case 'user': {
+      const texts = it.e.parts.flatMap((p) => partTexts(p, 'user'))
+      if (it.bang?.shell) {
+        for (const s of shellSearchTexts(it.bang.shell)) texts.push(['output', s])
+      }
+      return texts
+    }
     case 'summary':
       return it.e.parts.flatMap((p) => partTexts(p, 'summary'))
     case 'note':
