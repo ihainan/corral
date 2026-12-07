@@ -1127,9 +1127,9 @@ html.kb-open .keybar { padding-bottom: 6px; }
   .term-tabs { padding-top: 4px; }
   .term-tab, .term-tab-new { height: 44px; min-height: 44px; }
   .term-tab-new { width: 44px; }
-  .term-tab.has-x { gap: 0; padding-right: 0; }
-  .term-tab-x { width: 44px; height: 44px; border-radius: var(--r); }
-  .term-tab-x::after { content: ''; position: absolute; inset: 0; }
+  .term-tab.has-x { gap: 0; padding-right: 6px; }
+  .term-tab-x { width: 32px; height: 32px; border-radius: var(--r); }
+  .term-tab-x::after { content: ''; position: absolute; inset: -6px; }
 }
 @media (any-pointer: coarse) {
   .term-tab-new, .agent-group-split-toggle { position: relative; }
@@ -2306,7 +2306,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 @media (pointer: coarse), (any-pointer: coarse) {
   .convo-tray-head { height: 44px; }
   .convo-tray-tab { height: 44px; min-height: 44px; padding: 0 10px; }
-  .convo-tray-head > .icon-btn { width: 44px; height: 44px; }
+  .convo-tray-head > .icon-btn { position: relative; width: 32px; height: 32px; }
+  .convo-tray-head > .icon-btn::after { content: ''; position: absolute; inset: -6px; }
 }
 .convo-tray-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .convo-tray-info {
@@ -2973,7 +2974,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .list-search { height: 44px; }
   .list-search-clear { width: 44px; height: 44px; }
   .list-search input { font-size: 16px; }
-  .list-order-btn, .list-new-btn, .list-search-btn, .list-broadcast-btn { width: 44px; height: 44px; }
+  .list-order-btn, .list-new-btn, .list-search-btn, .list-broadcast-btn { position: relative; width: 32px; height: 32px; }
+  .list-order-btn::after, .list-new-btn::after, .list-search-btn::after, .list-broadcast-btn::after { content: ''; position: absolute; inset: -6px; }
 }
 .list-search-icon { flex: none; display: flex; justify-content: center; }
 .list-search-hint { flex: none; padding-right: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); white-space: nowrap; }
@@ -5036,8 +5038,10 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
    always shown (nothing hovers) with its time kept before it, the subagents' hairline hung from the bigger icon. */
 @media (pointer: coarse) {
   .list-toolbar { min-height: 44px; gap: 4px; }
-  .list-toolbar .list-order-btn, .list-toolbar .list-broadcast-btn, .list-toolbar .list-new-btn { flex: none; width: 44px; height: 44px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
-  .list-toolbar .list-search-btn { flex: none; width: 44px; height: 44px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
+  .list-toolbar .list-order-btn, .list-toolbar .list-broadcast-btn, .list-toolbar .list-new-btn { position: relative; flex: none; width: 32px; height: 32px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
+  .list-toolbar .list-search-btn { position: relative; flex: none; width: 32px; height: 32px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
+  .list-toolbar .list-order-btn::after, .list-toolbar .list-broadcast-btn::after, .list-toolbar .list-new-btn::after, .list-toolbar .list-search-btn::after { content: ''; position: absolute; inset: -6px; }
+  .agents-phone .list-toolbar .list-order-btn::after, .agents-phone .list-toolbar .list-broadcast-btn::after, .agents-phone .list-toolbar .list-new-btn::after { inset: 0; }
   .list-toolbar .list-new-btn { color: var(--term-accent-text); }
   .list-toolbar .list-order-btn:active, .list-toolbar .list-broadcast-btn:active { background: var(--term-key-active); color: var(--term-fg); }
   .list-toolbar .list-new-btn:active { background: var(--term-accent-soft); }
@@ -5069,7 +5073,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 @media (any-pointer: coarse) {
   .convo-side .list-search, .convo-picker .list-search, .agents-phone .list-toolbar > .list-search { height: 44px; border-radius: var(--r); }
-  .convo-side .list-order-btn, .convo-side .list-broadcast-btn, .convo-side .list-new-btn, .convo-side .list-search-btn { width: 44px; height: 44px; }
+  .convo-side .list-order-btn, .convo-side .list-broadcast-btn, .convo-side .list-new-btn, .convo-side .list-search-btn { position: relative; width: 32px; height: 32px; }
+  .convo-side .list-order-btn::after, .convo-side .list-broadcast-btn::after, .convo-side .list-new-btn::after, .convo-side .list-search-btn::after { content: ''; position: absolute; inset: -6px; }
+  .agents-phone .list-toolbar .list-order-btn::after, .agents-phone .list-toolbar .list-broadcast-btn::after, .agents-phone .list-toolbar .list-new-btn::after { inset: 0; }
 }
 
 /* Read-only agent notice bar in place of the composer (e.g. pi phase 1). */
@@ -5427,5 +5433,55 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .gch-cmt-tapbtn, .gch-cmt-tapcancel { min-height: 44px; }
   .gch-cmt-act { min-height: 36px; }
   .broadcast-row { min-height: 44px; }
+}
+
+/* Touch / non-hover devices: suppress sticky :hover styles on shared base
+   buttons, side panel header, and compact bar icon buttons while preserving
+   :active, :focus-visible, and every stateful/variant appearance. */
+@media (hover: none) {
+  .term-root .icon-btn:hover:where(:not(:active):not([aria-pressed='true']):not(.is-active):not(.is-open):not(.list-order-btn):not(.list-search-btn):not(.list-broadcast-btn):not(.list-new-btn)) { background: transparent; }
+  .term-root .icon-btn:hover:where(:not(:active):not([aria-pressed='true']):not(.is-active):not(.is-open):not(.herdr-btn):not(.list-order-btn):not(.list-search-btn):not(.list-broadcast-btn):not(.list-new-btn)) { color: var(--term-fg-2); }
+  .term-root .icon-btn.convo-side-btn[aria-pressed='true']:hover:where(:not(:active)) { background: none; color: var(--term-fg-2); }
+  .term-root .convo-jump .icon-btn:hover:where(:not(:active)) { background: var(--term-chrome); color: var(--term-fg-2); }
+  .term-root .convo-side-foot-ic:hover:where(:not(:active)) { background: transparent; color: var(--term-fg-3); }
+  .convo-file-tools .icon-btn:hover:where(:not(:active)) { background: transparent; color: var(--term-fg-3); }
+  .bg-cmd-copy.icon-btn:hover:where(:not(:active)) { background: transparent; color: var(--fg-3); }
+  .convo-bg .bg-cmd-copy.icon-btn:hover:where(:not(:active)) { background: transparent; color: var(--term-fg-3); }
+  .term-root .convo .btn-ghost:hover:where(:not(:active):not(:disabled):not([aria-pressed='true']):not(.is-on):not(.is-confirm):not(.convo-stop):not(.convo-queue-now):not(.convo-ask-act):not(.host-reconnect-btn)) { background: transparent; }
+  .term-root .term-ended .btn-ghost:hover:where(:not(:active):not(:disabled)) { background: transparent; }
+  .term-root .convo .convo-stop.btn-ghost:hover:where(:not(:active):not(:disabled)) { background: color-mix(in srgb, var(--term-fg) 8%, transparent); }
+  .term-root .host-reconnect-banner .host-reconnect-btn.btn-ghost:hover:not(:disabled):where(:not(:active)),
+  .term-root .host-input-rejected-banner .host-reconnect-btn.btn-ghost:hover:not(:disabled):where(:not(:active)) {
+    background: var(--term-key);
+    border-color: color-mix(in srgb, var(--term-fg) 20%, var(--term-chrome));
+    color: var(--term-fg);
+  }
+  .copy-bar .btn:hover:where(:not(:active):not(:disabled)) { background: var(--term-key); }
+  .convo-ask-text .btn:hover:not(:disabled):where(:not(:active)) { background: var(--term-key); }
+  .term-root .link-btn:hover:where(:not(:active):not(.convo-panelwin-taking *)) { text-decoration: none; }
+  .convo-work-sent .link-btn:hover:where(:not(:active)) { color: inherit; }
+  .term-root .menu-item:hover:where(:not(:active)) { background: none; }
+  .convo-tray-tab:hover:where(:not(:active):not([aria-selected='true'])) { background: none; color: var(--term-fg-2); }
+  .term-tab-x:hover:where(:not(:active)) { background: none; color: var(--term-fg-3); }
+  .list-order-btn:hover:not(:disabled):where(:not(:active):not(.is-active)),
+  .list-search-btn:hover:where(:not(:active)),
+  .list-broadcast-btn:hover:where(:not(:active)) { background: color-mix(in srgb, var(--term-fg) 5%, transparent); color: var(--term-fg-2); }
+  .list-new-btn:hover:where(:not(:active)),
+  .list-toolbar .list-new-btn:hover:where(:not(:active)) { background: none; color: var(--term-accent-text); }
+  .convo-side .list-order-btn:hover:not(:disabled):where(:not(:active):not(.is-active)),
+  .convo-side .list-search-btn:hover:where(:not(:active)),
+  .convo-side .list-broadcast-btn:hover:where(:not(:active)) { background: none; color: var(--term-fg-2); }
+  .convo-side .list-new-btn:hover:where(:not(:active)) { background: none; color: var(--term-accent-text); }
+  .convo-picker.is-keyed .list-order-btn:hover:where(:not(:active):not(.is-active)),
+  .convo-picker.is-keyed .list-broadcast-btn:hover:where(:not(:active)) { background: none; color: var(--term-fg-2); }
+  .convo-picker.is-keyed .list-new-btn:hover:where(:not(:active)) { background: none; color: var(--term-accent-text); }
+  .agents-phone .list-toolbar .list-order-btn:hover:where(:not(:active):not(.is-active)),
+  .agents-phone .list-toolbar .list-broadcast-btn:hover:where(:not(:active)) { background: transparent; color: var(--term-fg-2); }
+  .agents-phone .list-toolbar .list-new-btn:hover:where(:not(:active)) { background: transparent; border-color: var(--term-line-strong); color: var(--term-accent-text); }
+}
+@media (hover: none) and (pointer: coarse) {
+  .list-toolbar .list-order-btn:hover:not(:disabled):where(:not(:active):not(.is-active)),
+  .list-toolbar .list-search-btn:hover:where(:not(:active)),
+  .list-toolbar .list-broadcast-btn:hover:where(:not(:active)) { background: none; color: var(--term-fg-2); }
 }
 
