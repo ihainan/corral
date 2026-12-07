@@ -18,12 +18,31 @@ import (
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
-func setupPermTestDaemon(t *testing.T, opts ServiceOptions) (*daemon.Server, *Service, string, *bytes.Buffer) {
+// lockedLogBuf is the daemon's log as the tests read it while the daemon
+// still writes to it from its connection goroutines.
+type lockedLogBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedLogBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLogBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func setupPermTestDaemon(t *testing.T, opts ServiceOptions) (*daemon.Server, *Service, string, *lockedLogBuf) {
 	t.Helper()
 	home := t.TempDir()
-	var logBuf bytes.Buffer
-	srv, svc, _, _ := startTestDaemonWithAgent(t, home, opts, &logBuf)
-	return srv, svc, home, &logBuf
+	logBuf := &lockedLogBuf{}
+	srv, svc, _, _ := startTestDaemonWithAgent(t, home, opts, logBuf)
+	return srv, svc, home, logBuf
 }
 
 func TestPermissionRegistryFirstDecisionWinsAndNeverLogsInput(t *testing.T) {
