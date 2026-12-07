@@ -241,6 +241,12 @@ export function CorraldReadmeDialog({ onClose, onBack }: { onClose: () => void; 
   )
 }
 
+/** The release date in a build stamp such as v0.2.0-workbench-20261207-111238-23113366 ("2026-12-07"), or "". */
+export function buildDateOf(v: string): string {
+  const m = /-(\d{4})(\d{2})(\d{2})-\d{6}-/.exec(v)
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : ''
+}
+
 // Release notes dialog backed by GET /api/corrald/changelog.
 // Displays the current version and any versions released since the user last
 // viewed release notes; marks the current version as seen once loaded.
@@ -290,7 +296,9 @@ export function CorraldChangelogDialog({ currentVersion, onClose }: { currentVer
     idx === 0 &&
     !!data?.current_version &&
     (entry.version === data.current_version ||
-      entry.version.replace(/^v/, '') === data.current_version.replace(/^v/, '').split('-')[0])
+      entry.version.replace(/^v/, '') === data.current_version.replace(/^v/, '').split('-')[0] ||
+      // (Entries are dated; the gateway sends the one for this build first: v0.2.0-workbench-YYYYMMDD-….)
+      (/^\d{4}-\d{2}-\d{2}$/.test(entry.version) && buildDateOf(data.current_version) >= entry.version))
   const countLabel = (n: number) =>
     n === 1 ? t('corrald.changelogCountOne') : t('corrald.changelogCount', { n })
 
