@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { OwnBox } from './askCard'
+import { CodexPermissionCard } from './codexPermCard'
+import { isCodexPermissionRequest } from './codexPermLogic'
 import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
 import { normalizeInlineText } from './sendText'
 import { StructuredPlanCard } from './structuredPlanCard'
@@ -68,6 +70,9 @@ export function StructuredPermissionCard({
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
+  if (isCodexPermissionRequest(request)) {
+    return <CodexPermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
+  }
   const questions = parseStructuredAskQuestions(request)
   const planReq = parseStructuredPlanRequest(request)
   const isSubagent = isSubagentPermissionRequest(request)

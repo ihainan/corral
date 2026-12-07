@@ -89,10 +89,14 @@ const (
 	PermissionActionRelease  = "release"
 )
 
-// Permission decision behaviors for Claude Code PermissionRequest hooks.
+// Permission decision behaviors for structured approval requests.
+// Claude Code hooks use allow / deny; Codex app-server requests also use
+// allow_session (acceptForSession / session scope) and cancel (cancel turn).
 const (
-	PermissionBehaviorAllow = "allow"
-	PermissionBehaviorDeny  = "deny"
+	PermissionBehaviorAllow        = "allow"
+	PermissionBehaviorAllowSession = "allow_session"
+	PermissionBehaviorDeny         = "deny"
+	PermissionBehaviorCancel       = "cancel"
 )
 
 // Permission resolution reasons emitted in permission.resolved events.
@@ -139,6 +143,7 @@ type PermissionRegisterResult struct {
 // permission.request events).
 type PermissionRequestInfo struct {
 	ID                    string          `json:"id"`
+	AgentKind             string          `json:"agent_kind,omitempty"`
 	LaunchToken           string          `json:"launch_token,omitempty"`
 	SessionID             string          `json:"session_id"`
 	TranscriptPath        string          `json:"transcript_path,omitempty"`
@@ -202,6 +207,7 @@ type PermissionReleaseResult struct {
 // PermissionResolvedEventData is pushed in permission.resolved events.
 type PermissionResolvedEventData struct {
 	ID             string `json:"id"`
+	AgentKind      string `json:"agent_kind,omitempty"`
 	LaunchToken    string `json:"launch_token,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	TranscriptPath string `json:"transcript_path,omitempty"`

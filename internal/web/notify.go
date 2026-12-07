@@ -293,22 +293,22 @@ func (a *waitAlerts) forgetPane(tag string) {
 
 // waitAlert is a "needs you" alert sent for one wait.
 type waitAlert struct {
-	tag      string
-	wait     uint64
-	user     int64
-	session  string
-	pane     string
-	digest   string          // of the screen the alert was made from
-	keys     map[string]bool // the choices its buttons press
-	token    string
-	at       time.Time
-	taskEn   string
-	taskZh   string
-	ctxEn    string
-	ctxZh    string
-	host     string
-	agentEn  string
-	agentZh  string
+	tag             string
+	wait            uint64
+	user            int64
+	session         string
+	pane            string
+	digest          string          // of the screen the alert was made from
+	keys            map[string]bool // the choices its buttons press
+	token           string
+	at              time.Time
+	taskEn          string
+	taskZh          string
+	ctxEn           string
+	ctxZh           string
+	host            string
+	agentEn         string
+	agentZh         string
 	parentEn        string
 	parentZh        string
 	subagent        bool
@@ -725,6 +725,7 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		s.notePaneInput(sessionID, pid)
 	} else if isClosed {
 		s.forgetPaneWait(sessionID, pid)
+		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}
 }
 
@@ -1133,9 +1134,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	if tr.To == herdr.StatusGone {
 		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
 		s.waitAlerts.forgetPane(tag)
+		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, convoStateKey(sess, tr.Pane.ID))
 		if tr.From != herdr.StatusBlocked {
 			s.waitAlerts.end(tag)
 		}
+	} else if tr.Pane.Agent != "" && !strings.EqualFold(tr.Pane.Agent, "codex") {
+		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, convoStateKey(sess, tr.Pane.ID))
 	}
 	if s.notifier == nil && getSendAlertHook() == nil {
 		if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {

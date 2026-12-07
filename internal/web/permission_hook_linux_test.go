@@ -686,3 +686,258 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 		t.Fatalf("permission_to_terminal audit missing expected fields: %s", rawRel)
 	}
 }
+
+// TestCodexPermissionWriteDisconnectReturns409Disconnected reproduces Review-C #2 end-to-end:
+// when submitting a Codex approval fails while writing to the Codex socket and the host
+// marks it resolved as "disconnected", HTTP must return 409 already_resolved with
+// resolved_by="disconnected" (not 502 host_error).
+func TestCodexPermissionWriteDisconnectReturns409Disconnected(t *testing.T) {
+	const threadID = "c2000002-1111-4222-8333-444444444444"
+
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	sshSrv := h.sshServer(t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}") {
+			return sshExecReply("tmux=%3 504 /dev/pts/3 work\x00panetty=/dev/pts/3\x00panetitle=work\x00", 0)
+		}
+		return nil
+	})
+	sshSrv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != "direct-streamlocal@openssh.com" {
+			return false
+		}
+		var payload struct {
+			SocketPath string
+			Reserved0  string
+			Reserved1  uint32
+		}
+		if err := ssh.Unmarshal(nc.ExtraData(), &payload); err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+			return true
+		}
+		uconn, err := net.Dial("unix", payload.SocketPath)
+		if err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, err.Error())
+			return true
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			_ = uconn.Close()
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			defer uconn.Close()
+			buf := make([]byte, 32<<10)
+			for {
+				n, rerr := ch.Read(buf)
+				if n > 0 {
+					if _, werr := uconn.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer ch.Close()
+			defer uconn.Close()
+			buf := make([]byte, 32<<10)
+			for {
+				n, rerr := uconn.Read(buf)
+				if n > 0 {
+					if _, werr := ch.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}()
+		return true
+	})
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "codex-box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	home, err := os.MkdirTemp("", "cp-c2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	uid := uint32(os.Geteuid())
+	layout, err := daemon.ResolveLayout(daemon.PathOptions{
+		Home:      home,
+		UID:       &uid,
+		MachineID: "aabbccddeeff",
+		TmpBase:   home,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(layout.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(layout.SocketDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dSrv, err := daemon.NewServer(daemon.ServerConfig{
+		Layout:      layout,
+		ExpectedUID: &uid,
+		Build:       proto.BuildInfo{Version: "0.4.0", Release: 2000, Commit: "test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := agent.Register(dSrv, agent.ServiceOptions{
+		LocatorOpts:           agent.LocatorOptions{Home: home, UID: &uid},
+		PermissionHoldTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = dSrv.Serve(serveCtx)
+	}()
+	t.Cleanup(func() {
+		serveCancel()
+		<-serveDone
+	})
+	sockDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sockDeadline) {
+		if _, err := os.Stat(layout.SocketPath); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	sr := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, sr, 201, "open session")
+	sessID := sr.json()["id"].(string)
+	sess, err := h.srv.terms.Get(aliceID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = store.PersistTmux
+	sess.TmuxSession = "codex-work"
+	sess.TmuxSocket = "/tmp/tmux-1000/default"
+	sess.SetTmuxSessionID("$7")
+
+	ctx := context.Background()
+	fp := "fp-c2"
+	if k, kerr := h.srv.store.HostKey(ctx, aliceID, hostID); kerr == nil && k.Fingerprint != "" {
+		fp = k.Fingerprint
+	}
+	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
+	if err := h.srv.store.UpsertCorraldHost(ctx, &store.CorraldHost{
+		HostID: hostID, State: gw.StateRunning, BoundFingerprint: fp,
+		BoundUsername: "alice", BoundGateway: "gw-c2", ManifestJSON: string(mb),
+		Version: "0.4.0", Release: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.srv.store.RecordSSHVerified(ctx, hostID, fp, "alice")
+
+	mgr := gw.NewManager(gw.ManagerConfig{
+		Store:          h.srv.store,
+		SSH:            &testGatedSSHProvider{client: sess.Client(), fp: fp, user: "alice"},
+		Dist:           &gw.Dist{Version: "0.4.0", Release: 2000, Manifest: proto.DefaultManifest(), ManifestHash: "mh"},
+		GatewayID:      "gw-c2",
+		GatewayVersion: "0.4.0",
+		ProbeOverride: func(ctx context.Context, c *ssh.Client) (*gw.HostProbe, error) {
+			return &gw.HostProbe{
+				OS: "Linux", Arch: runtime.GOARCH, MachineID: "aabbccddeeff", Home: home, UID: strconv.Itoa(int(uid)),
+				HomeWritable: true, LibDir: layout.LibDir, StateDir: layout.StateDir, SocketPath: layout.SocketPath,
+				HasSymlink: true, HasInstall: true,
+			}, nil
+		},
+	})
+	t.Cleanup(func() { mgr.Close() })
+	mgr.SetPermissionCallbacks(
+		h.srv.onCorraldPermissionRequest,
+		h.srv.onCorraldPermissionResolved,
+		h.srv.permHooks.currentSeq,
+		h.srv.onCorraldPermissionSync,
+	)
+	h.srv.corrald = mgr
+	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sess.Client())
+	connDL := time.Now().Add(5 * time.Second)
+	for time.Now().Before(connDL) {
+		if _, ok := mgr.PermissionHookTargetForHost(aliceID, hostID); ok {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, ok := mgr.PermissionHookTargetForHost(aliceID, hostID); !ok {
+		t.Fatal("gw.Manager did not connect to in-process corrald")
+	}
+
+	tok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:       aliceID,
+		HostID:        hostID,
+		TmuxSocket:    "/tmp/tmux-1000/default",
+		TmuxSessionID: "$7",
+		TmuxPane:      "%3",
+		WebSessionID:  sessID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := h.srv.convos.get(convoStateKey(sess, "%3"))
+	st.mu.Lock()
+	st.agent = proto.PermissionAgentCodex
+	st.sid = threadID
+	st.mu.Unlock()
+
+	reqID, regOK := svc.Permissions().RegisterExternal(proto.PermissionRequestInfo{
+		AgentKind:   proto.PermissionAgentCodex,
+		LaunchToken: tok,
+		SessionID:   threadID,
+		ToolName:    proto.CodexToolCommand,
+		ToolInput:   json.RawMessage(`{"command":"ls","cwd":"/w","available_decisions":["accept","cancel"]}`),
+	}, "codex:/home:c2:n:1", nil, func(proto.PermissionDecideParams) error {
+		return net.ErrClosed
+	})
+	if !regOK || reqID == "" {
+		t.Fatal("RegisterExternal failed")
+	}
+
+	// Wait for the event to reach web's permHooks store.
+	evDL := time.Now().Add(3 * time.Second)
+	for time.Now().Before(evDL) {
+		if _, ok := h.srv.permHooks.lookup(aliceID, hostID, reqID); ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, ok := h.srv.permHooks.lookup(aliceID, hostID, reqID); !ok {
+		t.Fatalf("web did not receive permission request %s", reqID)
+	}
+
+	resp := alice.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": reqID,
+		"pane":       "%3",
+		"behavior":   "allow",
+	})
+	mustStatus(t, resp, http.StatusConflict, "write-time disconnect must return 409, not 502")
+	j := resp.json()
+	extra, _ := j["extra"].(map[string]any)
+	if j["error"] != "already_resolved" || extra["resolved_by"] != proto.PermissionReasonDisconnected {
+		t.Fatalf("expected 409 already_resolved with resolved_by=disconnected, got %+v", j)
+	}
+}
