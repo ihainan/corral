@@ -2682,6 +2682,7 @@ type convoState struct {
 	ocCursor              int64 // (OpenCode) rows written since this are read next (unix ms)
 	ocCursorK             int   // (OpenCode) and, stopped within its millisecond, the last row read in it
 	ocCursorID            string
+	ocService             bool      // (OpenCode 2.x) connected to shared background service (false for --standalone / 1.x)
 	noReaderAt            time.Time // (OpenCode, Devin) when reading found no python3
 	dvTip                 int64     // (Devin) the node its line was at when last read: what is after it is read next
 	dvLastLiveCanceled    bool      // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
@@ -2984,28 +2985,36 @@ func (s *Server) verifyTmuxPaneAccessMode(ctx context.Context, sess *term.Sessio
 		}
 		return nil
 	}
+	_, err := s.checkTmuxPaneLive(ctx, sess, pane, useCache)
+	return err
+}
+
+func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane string, allowUnverified bool) (convoLocated, error) {
+	if s == nil || sess == nil || sess.Client() == nil {
+		return convoLocated{}, errPaneUnverified
+	}
 	id := s.ensureTmuxTarget(ctx, sess)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	chkRes, chkErr := sshx.Exec(cctx, sess.Client(), tmuxCheckPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, pane), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if chkErr != nil {
-		return chkErr
+		return convoLocated{}, chkErr
 	}
 	chk := parseConvoLocate(string(chkRes.Out))
 	if chk.paneOther {
 		s.revokeTmuxPaneState(sess, pane)
 		s.nudgeTmuxWatch(sess)
-		return errPaneForbidden
+		return chk, errPaneForbidden
 	}
 	if chk.paneMissing {
 		s.revokeTmuxPaneState(sess, pane)
 		s.nudgeTmuxWatch(sess)
-		return errPaneMissing
+		return chk, errPaneMissing
 	}
-	if !useCache && chk.tmuxActive != pane && chk.paneTTY == "" {
-		return errPaneUnverified
+	if !allowUnverified && chk.tmuxActive != pane && chk.paneTTY == "" {
+		return chk, errPaneUnverified
 	}
-	return nil
+	return chk, nil
 }
 
 // claudeVersions returns the Claude Code versions observed in active
@@ -3274,11 +3283,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	// For explicit tmux pane reads, reject immediately if a fresh watcher
 	// snapshot already knows the pane moved out; if we hold cached binding/log
 	// state and the watcher snapshot is stale, verify pane ownership before
-	// serving cached data. When a pending Codex card exists for this pane,
-	// always run a live (non-cached) ownership check before serving it.
+	// serving cached data. When a pending Codex or OpenCode card exists for this
+	// pane, always run a live (non-cached) ownership check before serving it.
 	key := convoStateKey(sess, pane)
-	liveCodexPaneOK := false
-	liveCodexPaneFailed := false
+	liveStrictPaneOK := false
+	liveStrictPaneFailed := false
 	if sess.CurrentPersistence() == "tmux" && pane != "" {
 		_, _, _, cacheState := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL)
 		hasCached := false
@@ -3288,8 +3297,9 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			prev.mu.Unlock()
 		}
 		needCachedCheck := cacheState == tmuxCacheForbidden || (cacheState == tmuxCacheMiss && hasCached)
-		hasPendingCodex := s.permHooks.hasPendingCodexForPane(s.permSessionCtx(sess, pane))
-		if hasPendingCodex {
+		hasPendingStrict := s.permHooks.hasPendingCodexForPane(s.permSessionCtx(sess, pane)) ||
+			s.hasPendingOpenCodeForPane(sess, pane)
+		if hasPendingStrict {
 			if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
@@ -3313,11 +3323,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 					}
 					return nil, false
 				}
-				// Live check could not be confirmed: fail closed by hiding Codex cards
-				// without returning 500 for the conversation read.
-				liveCodexPaneFailed = true
+				// Live check could not be confirmed: fail closed by hiding Codex/OpenCode
+				// cards without returning 500 for the conversation read.
+				liveStrictPaneFailed = true
 			} else {
-				liveCodexPaneOK = true
+				liveStrictPaneOK = true
 			}
 		} else if needCachedCheck {
 			if err := s.verifyTmuxPaneAccess(r.Context(), sess, pane); err != nil {
@@ -3720,12 +3730,34 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	s.attachConversationPermission(sess, pane, st, &ans)
+	ocBoundSID := strings.TrimSpace(st.sid)
+	if ocBoundSID == "" && st.bind != nil {
+		ocBoundSID = strings.TrimSpace(st.bind.Session)
+	}
 	st.mu.Unlock()
 	stLocked = false
-	if sess.CurrentPersistence() == "tmux" && pane != "" && hasCodexPermissionRequests(ans.PermissionRequests) {
-		if liveCodexPaneFailed {
-			stripCodexPermissionRequests(&ans)
-		} else if !liveCodexPaneOK {
+	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
+		if liveStrictPaneFailed {
+			stripOpenCodePermissionRequests(&ans)
+		} else if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, ocBoundSID); err != nil {
+			if errors.Is(err, errPaneForbidden) {
+				perfOutcome = "forbidden"
+				writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+				return nil, false
+			}
+			if errors.Is(err, errPaneMissing) {
+				perfOutcome = convoNoAgent
+				return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
+			}
+			stripOpenCodePermissionRequests(&ans)
+		} else if sess.CurrentPersistence() == "tmux" {
+			liveStrictPaneOK = true
+		}
+	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" && hasStrictPanePermissionRequests(ans.PermissionRequests) {
+		if liveStrictPaneFailed {
+			stripStrictPanePermissionRequests(&ans)
+		} else if !liveStrictPaneOK {
 			if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
@@ -3736,7 +3768,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 					perfOutcome = convoNoAgent
 					return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
 				}
-				stripCodexPermissionRequests(&ans)
+				stripStrictPanePermissionRequests(&ans)
 			}
 		}
 	}
@@ -4548,6 +4580,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			}
 		}
 		st.named = named
+		st.ocService = p != nil && p.agent == "opencode" && p.ocService
 		st.bind = nil
 		if p != nil {
 			b := &convoBind{PID: p.pid, Start: p.start, Session: p.sid, Agent: p.agent, Pane: p.herdrPane, Via: p.ep, Auth: p.auth, ac: p.ac}

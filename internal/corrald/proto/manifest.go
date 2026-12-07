@@ -22,6 +22,7 @@ const (
 	ReadAgentLogsDevin    = "agent-logs:devin"
 	ReadAgentLogsAgy      = "agent-logs:agy"
 	ReadAgentLogsPi       = "agent-logs:pi"
+	ReadOpenCodeService   = "opencode-service"
 	ReadPaneScreenTmux    = "pane-screen:tmux"
 	ReadPaneScreenHerdr   = "pane-screen:herdr"
 	ReadCodexAppServer    = "codex-app-server"
@@ -45,6 +46,7 @@ const (
 	ReadEnvClaudeAutoCompactPctOverride = "env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 	ReadEnvOpenAIBaseURL                = "env:OPENAI_BASE_URL"
 	ReadEnvXDGDataHome                  = "env:XDG_DATA_HOME"
+	ReadEnvXDGStateHome                 = "env:XDG_STATE_HOME"
 	ReadEnvPiCodingAgentDir             = "env:PI_CODING_AGENT_DIR"
 	ReadEnvPiCodingAgentSessionDir      = "env:PI_CODING_AGENT_SESSION_DIR"
 
@@ -55,6 +57,7 @@ const (
 
 	EgressGateway        = "gateway"
 	EgressCodexAppServer = "codex-app-server"
+	EgressOpenCodeLocal  = "opencode-local"
 )
 
 // Budget declares the upper resource envelope promised by a corrald build.
@@ -89,6 +92,7 @@ func DefaultManifest() Manifest {
 			ReadAgentLogsDevin,
 			ReadAgentLogsAgy,
 			ReadAgentLogsPi,
+			ReadOpenCodeService,
 			ReadPaneScreenTmux,
 			ReadPaneScreenHerdr,
 			ReadCodexAppServer,
@@ -107,6 +111,7 @@ func DefaultManifest() Manifest {
 			ReadEnvClaudeAutoCompactPctOverride,
 			ReadEnvOpenAIBaseURL,
 			ReadEnvXDGDataHome,
+			ReadEnvXDGStateHome,
 			ReadEnvPiCodingAgentDir,
 			ReadEnvPiCodingAgentSessionDir,
 		},
@@ -120,6 +125,7 @@ func DefaultManifest() Manifest {
 		Egress: []string{
 			EgressGateway,
 			EgressCodexAppServer,
+			EgressOpenCodeLocal,
 		},
 		Budget: Budget{
 			RSSMB:  50,

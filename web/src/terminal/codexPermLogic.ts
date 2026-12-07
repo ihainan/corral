@@ -1,6 +1,6 @@
 import type { ConvoPermissionRequest } from './conversation'
-import type { QuestionDrafts } from './structuredPermLogic'
-import { getQuestionDraft } from './structuredPermLogic'
+import type { PermSubmitErrorAction, QuestionDrafts } from './structuredPermLogic'
+import { classifyPermSubmitError, getQuestionDraft, permDeadlineMs } from './structuredPermLogic'
 
 // Pure helpers for Codex app-server structured approval and question cards (phase 3b).
 
@@ -132,44 +132,13 @@ const CODEX_FALLBACK_DECISIONS: readonly CodexDecisionOption[] = [
 ]
 
 export function codexPermDeadlineMs(req: ConvoPermissionRequest | undefined | null, nowMs: number): number {
-  if (!req || req.expires_at_ms <= 0) return 0
-  if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
-    return nowMs + Math.max(0, req.remaining_ms)
-  }
-  return req.expires_at_ms
+  return permDeadlineMs(req, nowMs)
 }
 
-export interface CodexPermSubmitErrorAction {
-  collapse: boolean
-  statusKey?:
-    | 'permHook.alreadyTerminal'
-    | 'permHook.alreadyHere'
-    | 'permHook.alreadyElsewhereOrExpired'
-    | 'permHook.codex.disconnected'
-  errorKey?: 'permHook.unavailable'
-  doneReason?: string
-}
+export type CodexPermSubmitErrorAction = PermSubmitErrorAction
 
 export function classifyCodexPermSubmitError(code: string | undefined, resolvedBy?: string): CodexPermSubmitErrorAction {
-  if (code === 'already_resolved') {
-    if (resolvedBy === 'terminal') {
-      return { collapse: true, statusKey: 'permHook.alreadyTerminal', doneReason: 'terminal' }
-    }
-    if (resolvedBy === 'corral') {
-      return { collapse: true, statusKey: 'permHook.alreadyHere', doneReason: 'corral' }
-    }
-    if (resolvedBy === 'disconnected') {
-      return { collapse: true, statusKey: 'permHook.codex.disconnected', doneReason: 'disconnected' }
-    }
-    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: resolvedBy || 'closed' }
-  }
-  if (code === 'not_found' || code === 'session_ended') {
-    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: 'closed' }
-  }
-  if (code === 'hook_unavailable') {
-    return { collapse: false, errorKey: 'permHook.unavailable', doneReason: 'disconnected' }
-  }
-  return { collapse: false }
+  return classifyPermSubmitError(code, resolvedBy, 'permHook.codex.disconnected')
 }
 
 export function codexQuestionDraftKey(requestId: string, questionId: string, index: number): string {
