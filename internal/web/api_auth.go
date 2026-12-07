@@ -339,6 +339,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"remoteClipboard":     oneOf("off", "ask", "allow"),
 	"tapKeyboard":         isBool,
 	"composerEnter":       oneOf("send", "newline"),
+	"subagentPermHold":    intOneOf(0, 15, 30, 60, 120, 300, 600),
 	"customKeys":          customKeys,
 	"keyLayout":           keyLayout,
 	"pinnedAgents":        pinnedAgents,

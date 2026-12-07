@@ -2,16 +2,29 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/ihainan/corral/internal/askhook"
+	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/vault"
@@ -1241,4 +1254,780 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		"behavior":   "allow",
 	})
 	mustStatus(t, respWrong, http.StatusNotFound, "wrong pane on restored herdr tab refused")
+}
+
+func TestPermissionHookSubagentSettingsAndLaunchFlag(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Default value is 30 seconds before any setting is saved.
+	if got := h.srv.subagentPermHoldSeconds(context.Background(), uid); got != 30 {
+		t.Fatalf("default subagentPermHoldSeconds = %d, want 30", got)
+	}
+
+	patch := func(seq int, val any) resp {
+		return admin.do("PATCH", "/api/me/settings", map[string]any{
+			"user":   uid,
+			"writer": "subperm-test",
+			"seq":    seq,
+			"set":    map[string]any{"subagentPermHold": val},
+		})
+	}
+
+	// All allowed choices round-trip cleanly through PATCH + GET + server reader.
+	seq := 1
+	for _, want := range []int{0, 15, 30, 60, 120, 300, 600} {
+		mustStatus(t, patch(seq, want), http.StatusOK, "valid subagentPermHold")
+		seq++
+		gotJSON := admin.do("GET", "/api/me/settings", nil).json()
+		if gotJSON["subagentPermHold"] != float64(want) {
+			t.Fatalf("GET /api/me/settings subagentPermHold = %v, want %d", gotJSON["subagentPermHold"], want)
+		}
+		if got := h.srv.subagentPermHoldSeconds(context.Background(), uid); got != want {
+			t.Fatalf("subagentPermHoldSeconds = %d, want %d", got, want)
+		}
+	}
+
+	// Invalid values are rejected with 400.
+	for _, bad := range []any{-1, 10, 45, 900, "30", true} {
+		if r := patch(seq, bad); r.Status != http.StatusBadRequest {
+			t.Fatalf("subagentPermHold=%v status=%d, want 400", bad, r.Status)
+		}
+		seq++
+	}
+
+	// Gateway passes --subagent-hold ONLY when corrald advertises permission_hook_subagent.
+	tok := "abcdefghijklmnopqrstuvwxyz012345"
+	withoutCap := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     false,
+		permHookSubagentHold: 60,
+	})
+	joinedWithout := strings.Join(withoutCap, " ")
+	if strings.Contains(joinedWithout, "--subagent-hold") {
+		t.Fatalf("agentArgs passed --subagent-hold without permission_hook_subagent capability: %s", joinedWithout)
+	}
+	if !strings.Contains(joinedWithout, "hook permission-request") {
+		t.Fatalf("agentArgs missing base hook command: %s", joinedWithout)
+	}
+
+	withCap := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     true,
+		permHookSubagentHold: 120,
+	})
+	joinedWith := strings.Join(withCap, " ")
+	if !strings.Contains(joinedWith, "--subagent-hold 120") {
+		t.Fatalf("agentArgs missing --subagent-hold 120 when capability advertised: %s", joinedWith)
+	}
+
+	withZero := agentArgs("claude", agentStart{
+		claudeVersion:        "2.1.334",
+		permHookBin:          "/home/u/.local/lib/corral/corrald",
+		permHookSocket:       "/run/user/1000/corrald.sock",
+		permHookLaunch:       tok,
+		permHookSubagent:     true,
+		permHookSubagentHold: 0,
+	})
+	joinedZero := strings.Join(withZero, " ")
+	if !strings.Contains(joinedZero, "--subagent-hold 0") {
+		t.Fatalf("agentArgs missing --subagent-hold 0 when hold is 0: %s", joinedZero)
+	}
+}
+
+func TestPermissionHookSubagentMultiCardAndSubThread(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var storeObj permHookStore
+	storeObj.signer = testPermVault(t, 0x33)
+	storeObj.nowFn = func() time.Time { return now }
+
+	tgt := permLaunchTarget{
+		OwnerID:        1,
+		HostID:         2,
+		HerdrSocket:    "/tmp/h-sub.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+		CreatedAt:      now,
+	}
+	tok, err := storeObj.mintLaunchToken(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register two concurrent subagent requests out of ID order (arrival order: req-b then req-a).
+	storeObj.upsertRequest(1, 2, proto.PermissionRequestInfo{
+		ID:          "req-b",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		AgentID:     "sub-111",
+		AgentType:   "Explore",
+		CreatedAtMs: now.UnixMilli(),
+		ExpiresAtMs: now.Add(30 * time.Second).UnixMilli(),
+	}, tgt)
+	now = now.Add(2 * time.Second)
+	storeObj.upsertRequest(1, 2, proto.PermissionRequestInfo{
+		ID:          "req-a",
+		LaunchToken: tok,
+		ToolName:    "AskUserQuestion",
+		ToolInput:   json.RawMessage(`{"questions":[{"question":"Proceed?"}]}`),
+		AgentID:     "sub-222",
+		AgentType:   "general-purpose",
+		CreatedAtMs: now.UnixMilli(),
+		ExpiresAtMs: now.Add(30 * time.Second).UnixMilli(),
+	}, tgt)
+
+	ctx := herdrPermCtx(1, 2, "sess-1", "/tmp/h-sub.sock", "w1", "w1:p1")
+
+	// Parent conversation sees both cards ordered by arrival (req-b first, req-a second).
+	parentReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "")
+	if len(parentReqs) != 2 || parentReqs[0].ID != "req-b" || parentReqs[1].ID != "req-a" {
+		t.Fatalf("parentReqs = %+v, want [req-b, req-a]", parentReqs)
+	}
+	if parentReqs[0].AgentType != "Explore" || parentReqs[0].RemainingMs == nil || *parentReqs[0].RemainingMs != 28000 {
+		t.Fatalf("req-b metadata/remaining = %+v", parentReqs[0])
+	}
+
+	// Subagent sub-222 thread sees ONLY its own card (req-a).
+	subReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "sub-222")
+	if len(subReqs) != 1 || subReqs[0].ID != "req-a" || subReqs[0].AgentID != "sub-222" {
+		t.Fatalf("sub-222 reqs = %+v, want [req-a]", subReqs)
+	}
+	// Unrelated subagent thread sees none.
+	otherReqs, _ := storeObj.matchAllForConversation(ctx, "claude", "sub-999")
+	if len(otherReqs) != 0 {
+		t.Fatalf("sub-999 reqs = %+v, want empty", otherReqs)
+	}
+}
+
+func TestPermissionHookSubagentNotificationOnRegistration(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sshSrv := h.sshServer(t.TempDir())
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "subnotify-host", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, hr, 201, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	var (
+		mu    sync.Mutex
+		notes []notify.Note
+		gotCh = make(chan notify.Note, 8)
+	)
+	origSendHook := sendAlertHook
+	sendAlertHook = func(userID int64, note notify.Note) bool {
+		if userID != uid {
+			return false
+		}
+		mu.Lock()
+		notes = append(notes, note)
+		mu.Unlock()
+		gotCh <- note
+		return true
+	}
+	t.Cleanup(func() { sendAlertHook = origSendHook })
+
+	tgt := permLaunchTarget{
+		OwnerID:        uid,
+		HostID:         hostID,
+		HerdrSocket:    "/tmp/h-notify.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+		CreatedAt:      time.Now(),
+	}
+	tok, err := h.srv.permHooks.mintLaunchToken(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []gw.HostUserRef{{UserID: uid, HostID: hostID}}
+
+	// 1. Main-agent request does NOT fire the subagent registration notification.
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-main-no-notify",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	})
+	select {
+	case n := <-gotCh:
+		t.Fatalf("unexpected notification for main-agent request: %+v", n)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 2. Subagent tool approval fires notification with quick-reply actions (1=Allow, 2=Deny).
+	subReq := proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-1",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"git status"}`),
+		AgentID:     "sub-abc",
+		AgentType:   "Explore",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	}
+	h.srv.onCorraldPermissionRequest(refs, subReq)
+	var n1 notify.Note
+	select {
+	case n1 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent registration notification")
+	}
+	if !n1.Subagent || n1.Kind != "needs" || n1.SummaryKind != notify.SummaryNeeds {
+		t.Fatalf("unexpected subagent note metadata: %+v", n1)
+	}
+	if !strings.Contains(n1.Title, "Explore") || !strings.Contains(n1.Body, "git status") {
+		t.Fatalf("subagent note missing agent_type or command: title=%q body=%q", n1.Title, n1.Body)
+	}
+	if len(n1.Actions) != 2 || n1.Actions[0].Action != "1" || n1.Actions[1].Action != "2" || n1.Answer == "" {
+		t.Fatalf("expected Allow/Deny quick-reply actions on verbatim Bash approval, got actions=%+v answer=%q", n1.Actions, n1.Answer)
+	}
+
+	// Duplicate event for the same req ID must NOT re-notify.
+	h.srv.onCorraldPermissionRequest(refs, subReq)
+	select {
+	case dup := <-gotCh:
+		t.Fatalf("duplicate notification sent on replay: %+v", dup)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 3. Subagent AskUserQuestion fires notification WITHOUT quick-reply actions (tapping opens conversation).
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-q",
+		LaunchToken: tok,
+		ToolName:    "AskUserQuestion",
+		ToolInput:   json.RawMessage(`{"questions":[{"question":"Which database engine?"}]}`),
+		AgentID:     "sub-def",
+		AgentType:   "Plan",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	})
+	var n2 notify.Note
+	select {
+	case n2 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent question notification")
+	}
+	if len(n2.Actions) != 0 || n2.Answer != "" {
+		t.Fatalf("AskUserQuestion notification should not carry quick-reply buttons: actions=%+v answer=%q", n2.Actions, n2.Answer)
+	}
+	if !strings.Contains(n2.Body, "Which database engine?") {
+		t.Fatalf("question text missing from body: %q", n2.Body)
+	}
+
+	// 4. Respects user notification settings: notifySubagents="off" suppresses notification.
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user":   uid,
+		"writer": "subnotify-test",
+		"seq":    1,
+		"set":    map[string]any{"notifySubagents": "off"},
+	}), http.StatusOK, "disable subagent notifications")
+	h.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "req-sub-notify-off",
+		LaunchToken: tok,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"ls"}`),
+		AgentID:     "sub-ghi",
+		AgentType:   "Explore",
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(30 * time.Second).UnixMilli(),
+	})
+	select {
+	case sup := <-gotCh:
+		t.Fatalf("notification sent despite notifySubagents=off: %+v", sup)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func makeSubagentTestScreen(cmd, agentType string) string {
+	head := " Bash command"
+	if agentType != "" {
+		head = " Bash command · from the " + agentType + " agent"
+	}
+	return strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		head,
+		" Tip: auto mode handles these prompts for you",
+		" Sub marker",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" " + cmd,
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel · Tab to amend",
+	}, "\n")
+}
+
+func TestPermHookStoreReleasedSubagentLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)
+	st := &permHookStore{
+		signer: testPermVault(t, 0x77),
+		nowFn:  func() time.Time { return now },
+	}
+	tgtA := permLaunchTarget{
+		OwnerID:        1,
+		HostID:         10,
+		HerdrSocket:    "/run/user/1000/herdr.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "p1",
+	}
+	tokA, err := st.mintLaunchToken(tgtA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgtB := permLaunchTarget{
+		OwnerID:        1,
+		HostID:         10,
+		HerdrSocket:    "/run/user/1000/herdr.sock",
+		HerdrWorkspace: "w1",
+		Pane:           "p2",
+	}
+	tokB, err := st.mintLaunchToken(tgtB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxA := herdrPermCtx(1, 10, "web-a", tgtA.HerdrSocket, tgtA.HerdrWorkspace, tgtA.Pane)
+	ctxB := herdrPermCtx(1, 10, "web-b", tgtB.HerdrSocket, tgtB.HerdrWorkspace, tgtB.Pane)
+
+	cmd := "touch /home/alice/ccprobe/sub-approved"
+	semSub, ok := convo.ParseClaudePromptSemantic(makeSubagentTestScreen(cmd, "general-purpose"))
+	if !ok {
+		t.Fatal("failed to parse subagent screen")
+	}
+	semMain, ok := convo.ParseClaudePromptSemantic(makeSubagentTestScreen(cmd, ""))
+	if !ok {
+		t.Fatal("failed to parse main screen")
+	}
+
+	// 1. Release via to_terminal -> matches uniquely on pane A, NOT pane B, NOT main-agent dialog.
+	st.upsertRequest(1, 10, proto.PermissionRequestInfo{
+		ID:          "rel-1",
+		LaunchToken: tokA,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)),
+		AgentID:     "sub-1",
+		AgentType:   "general-purpose",
+	}, tgtA)
+	st.markResolved(1, 10, proto.PermissionResolvedEventData{
+		ID:          "rel-1",
+		LaunchToken: tokA,
+		ToolName:    "Bash",
+		AgentID:     "sub-1",
+		AgentType:   "general-purpose",
+		Reason:      proto.PermissionReasonToTerminal,
+	}, tgtA)
+
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceOK || m.ID != "subperm:rel-1" {
+		t.Fatalf("match on pane A = %+v, want OK/subperm:rel-1", m)
+	}
+	if m := st.matchReleasedSubagent(ctxB, semSub); m.Status != convo.InstanceNotFound {
+		t.Fatalf("match on other pane B must fail closed, got %+v", m)
+	}
+	if m := st.matchReleasedSubagent(ctxA, semMain); m.Status != convo.InstanceNotFound {
+		t.Fatalf("main-agent dialog must not match released subagent record, got %+v", m)
+	}
+
+	// 2. Consuming once blocks reuse AND a late duplicate to_terminal event must not resurrect it.
+	if !st.consumeReleasedSubagent(1, 10, "rel-1") {
+		t.Fatal("expected consumeReleasedSubagent to return true")
+	}
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceNotFound {
+		t.Fatalf("consumed record must not match, got %+v", m)
+	}
+	st.markResolved(1, 10, proto.PermissionResolvedEventData{
+		ID:          "rel-1",
+		LaunchToken: tokA,
+		ToolName:    "Bash",
+		AgentID:     "sub-1",
+		AgentType:   "general-purpose",
+		Reason:      proto.PermissionReasonToTerminal,
+	}, tgtA)
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceNotFound {
+		t.Fatalf("late duplicate resolved event resurrected consumed record: %+v", m)
+	}
+
+	// 3. Release via timeout -> accepted; non-release end reason (closed/corral) drops it.
+	st.upsertRequest(1, 10, proto.PermissionRequestInfo{
+		ID:          "rel-timeout",
+		LaunchToken: tokA,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)),
+		AgentID:     "sub-2",
+		AgentType:   "general-purpose",
+	}, tgtA)
+	st.markResolved(1, 10, proto.PermissionResolvedEventData{
+		ID:          "rel-timeout",
+		LaunchToken: tokA,
+		Reason:      proto.PermissionReasonTimeout,
+	}, tgtA)
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceOK || m.ID != "subperm:rel-timeout" {
+		t.Fatalf("timeout release match = %+v, want OK/subperm:rel-timeout", m)
+	}
+	st.markResolved(1, 10, proto.PermissionResolvedEventData{
+		ID:          "rel-timeout",
+		LaunchToken: tokA,
+		Reason:      proto.PermissionReasonClosed,
+	}, tgtA)
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceNotFound {
+		t.Fatalf("ended request must be dropped, got %+v", m)
+	}
+
+	// 4. Two released requests with the same command -> refused as ambiguous.
+	for _, id := range []string{"dup-1", "dup-2"} {
+		st.upsertRequest(1, 10, proto.PermissionRequestInfo{
+			ID:          id,
+			LaunchToken: tokA,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)),
+			AgentID:     "sub-" + id,
+			AgentType:   "general-purpose",
+		}, tgtA)
+		st.markResolved(1, 10, proto.PermissionResolvedEventData{
+			ID:          id,
+			LaunchToken: tokA,
+			Reason:      proto.PermissionReasonTimeout,
+		}, tgtA)
+	}
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceAmbiguous || len(m.Candidates) != 2 {
+		t.Fatalf("two identical released requests must be ambiguous, got %+v", m)
+	}
+
+	// 5. Expiry (> 15 minutes) -> refused.
+	now = now.Add(16 * time.Minute)
+	if m := st.matchReleasedSubagent(ctxA, semSub); m.Status != convo.InstanceNotFound {
+		t.Fatalf("expired records must not match, got %+v", m)
+	}
+
+	// 6. Per-agent 32-record cap evicts oldest for pane A without evicting pane B's record.
+	st.upsertRequest(1, 10, proto.PermissionRequestInfo{
+		ID:          "pane-b-keep",
+		LaunchToken: tokB,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"echo keep-b"}`),
+		AgentID:     "sub-b",
+		AgentType:   "general-purpose",
+	}, tgtB)
+	st.markResolved(1, 10, proto.PermissionResolvedEventData{
+		ID:          "pane-b-keep",
+		LaunchToken: tokB,
+		Reason:      proto.PermissionReasonToTerminal,
+	}, tgtB)
+	for i := 0; i < maxReleasedSubagentPerAgent+5; i++ {
+		now = now.Add(time.Second)
+		id := fmt.Sprintf("cap-%02d", i)
+		st.upsertRequest(1, 10, proto.PermissionRequestInfo{
+			ID:          id,
+			LaunchToken: tokA,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":"echo cap-%02d"}`, i)),
+			AgentID:     "sub-cap",
+			AgentType:   "general-purpose",
+		}, tgtA)
+		st.markResolved(1, 10, proto.PermissionResolvedEventData{
+			ID:          id,
+			LaunchToken: tokA,
+			Reason:      proto.PermissionReasonTimeout,
+		}, tgtA)
+	}
+	semOldest, _ := convo.ParseClaudePromptSemantic(makeSubagentTestScreen("echo cap-00", "general-purpose"))
+	semNewest, _ := convo.ParseClaudePromptSemantic(makeSubagentTestScreen(fmt.Sprintf("echo cap-%02d", maxReleasedSubagentPerAgent+4), "general-purpose"))
+	semKeepB, _ := convo.ParseClaudePromptSemantic(makeSubagentTestScreen("echo keep-b", "general-purpose"))
+	if m := st.matchReleasedSubagent(ctxA, semOldest); m.Status != convo.InstanceNotFound {
+		t.Fatalf("oldest over-cap record should be evicted, got %+v", m)
+	}
+	if m := st.matchReleasedSubagent(ctxA, semNewest); m.Status != convo.InstanceOK {
+		t.Fatalf("newest record should remain active, got %+v", m)
+	}
+	if m := st.matchReleasedSubagent(ctxB, semKeepB); m.Status != convo.InstanceOK || m.ID != "subperm:pane-b-keep" {
+		t.Fatalf("pane A cap must not evict pane B record, got %+v", m)
+	}
+}
+
+func TestReleasedSubagentScreenReplyHTTP(t *testing.T) {
+	sid := "11111111-1111-4111-8111-111111111111"
+	subCmd := "touch /home/alice/ccprobe/sub-approved"
+	var (
+		paneSendCalls atomic.Int32
+		lastGateMu    sync.Mutex
+		lastGate      string
+		mainLogMu     sync.Mutex
+		mainLogBytes  []byte
+	)
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+		switch req.Method {
+		case proto.MethodAgentLocate:
+			out := "tmux=%0 99 /dev/pts/1\x00" +
+				"panetty=/dev/pts/1\x00" +
+				"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=/tmp/fake-main.jsonl\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+			resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(out)})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		case proto.MethodPaneSend:
+			var p proto.PaneSendParams
+			_ = json.Unmarshal(req.Params, &p)
+			lastGateMu.Lock()
+			lastGate = p.Gate
+			lastGateMu.Unlock()
+			paneSendCalls.Add(1)
+			resBytes, _ := json.Marshal(proto.PaneSendResult{
+				Exit:          0,
+				KeysSent:      len(p.Keys),
+				ParserVersion: convo.PromptSemanticVersion,
+			})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		}
+	})
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			if strings.Contains(cmd, "tail -c") {
+				mainLogMu.Lock()
+				data := append([]byte(nil), mainLogBytes...)
+				mainLogMu.Unlock()
+				if len(data) > 0 {
+					_, _ = ch.Write(data)
+				}
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sess := env.sess
+	sess.Persistence = "tmux"
+	sess.TmuxSession = "s1"
+	sess.SetTmuxIdentity("$0", "99", "")
+	env.srv.cfg = &config.Config{}
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	env.srv.permHooks = permHookStore{
+		signer: testPermVault(t, 0x88),
+		nowFn:  nowFn,
+	}
+	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+	_, loginHash, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.store.CreateLoginSession(context.Background(), loginHash, env.userID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	tgt := permLaunchTarget{
+		OwnerID:       env.userID,
+		HostID:        env.hostID,
+		TmuxSessionID: "$0",
+		TmuxPane:      "%0",
+	}
+	tok, err := env.srv.permHooks.mintLaunchToken(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	releaseSub := func(id, cmd, agentType, reason string) {
+		env.srv.permHooks.upsertRequest(env.userID, env.hostID, proto.PermissionRequestInfo{
+			ID:          id,
+			LaunchToken: tok,
+			SessionID:   sid,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)),
+			AgentID:     "sub-" + id,
+			AgentType:   agentType,
+		}, tgt)
+		env.srv.permHooks.markResolved(env.userID, env.hostID, proto.PermissionResolvedEventData{
+			ID:          id,
+			LaunchToken: tok,
+			SessionID:   sid,
+			ToolName:    "Bash",
+			AgentID:     "sub-" + id,
+			AgentType:   agentType,
+			Reason:      reason,
+		}, tgt)
+	}
+
+	user := &store.User{ID: env.userID, Username: "alice", Role: "admin"}
+	rememberScreen := func(rawScreen string) (string, convo.ClaudeInstanceMatch) {
+		t.Helper()
+		_, dig, _ := screenOf([]byte(rawScreen))
+		sem, ok := convo.ParseClaudePromptSemantic(rawScreen)
+		if !ok {
+			t.Fatalf("screen failed to parse:\n%s", rawScreen)
+		}
+		match, relID := env.srv.resolveClaudeScreenInstance(context.Background(), sess, "%0", "/tmp/fake-main.jsonl", sem)
+		env.srv.semScreens.remember(semScreenKey(sess.ID, "%0", dig), semScreenEntry{
+			sem:                sem,
+			instanceID:         match.ID,
+			instanceStatus:     match.Status,
+			releasedSubagentID: relID,
+			logPath:            "/tmp/fake-main.jsonl",
+		})
+		return dig, match
+	}
+
+	postReply := func(dig, instID string) (int, map[string]any) {
+		t.Helper()
+		payload := map[string]any{
+			"pane":    "%0",
+			"pid":     100,
+			"start":   200,
+			"session": sid,
+			"digest":  dig,
+			"keys":    []string{"enter"},
+			"choice":  "1. Yes",
+		}
+		if instID != "" {
+			payload["instance_id"] = instID
+		}
+		body, _ := json.Marshal(payload)
+		r := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/reply", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.SetPathValue("id", sess.ID)
+		ctx := context.WithValue(context.WithValue(r.Context(), userKey, user), loginKey, loginHash)
+		r = r.WithContext(ctx)
+		rec := httptest.NewRecorder()
+		env.srv.convoPress(rec, r, "reply")
+		time.Sleep(30 * time.Millisecond) // let async answer-turn release complete
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 1. Release -> screen reply accepted (200 ok) and sends sem: gate with subperm:<id>.
+	releaseSub("req-sub-1", subCmd, "general-purpose", proto.PermissionReasonToTerminal)
+	subScreen := makeSubagentTestScreen(subCmd, "general-purpose")
+	dig1, m1 := rememberScreen(subScreen)
+	if m1.Status != convo.InstanceOK || m1.ID != "subperm:req-sub-1" {
+		t.Fatalf("screen resolve after release = %+v, want OK/subperm:req-sub-1", m1)
+	}
+	code, resp := postReply(dig1, m1.ID)
+	if code != http.StatusOK {
+		t.Fatalf("released subagent screen reply status=%d body=%+v, want 200", code, resp)
+	}
+	if paneSendCalls.Load() != 1 {
+		t.Fatalf("paneSendCalls = %d, want 1", paneSendCalls.Load())
+	}
+	lastGateMu.Lock()
+	gotGate := lastGate
+	lastGateMu.Unlock()
+	if !strings.Contains(gotGate, ":"+hex.EncodeToString([]byte("subperm:req-sub-1"))+":") {
+		t.Fatalf("expected sem gate to carry subperm:req-sub-1, got %q", gotGate)
+	}
+
+	// 2. Consumed record -> subsequent reply refused with 409 cannot_verify (instance_not_found).
+	// Use a freshly ticked screen digest so dedup doesn't mask the instance check.
+	subScreen2 := subScreen + "\n  Opus 5.5·H | Ctx 148.0K | $3.55 (35m)"
+	dig2, m2 := rememberScreen(subScreen2)
+	if m2.Status != convo.InstanceNotFound {
+		t.Fatalf("consumed record must yield InstanceNotFound on screen read, got %+v", m2)
+	}
+	code, resp = postReply(dig2, "")
+	extra, _ := resp["extra"].(map[string]any)
+	if code != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "instance_not_found" {
+		t.Fatalf("consumed record reply = (%d, %+v), want 409 cannot_verify/instance_not_found", code, resp)
+	}
+	if paneSendCalls.Load() != 1 {
+		t.Fatalf("consumed record must not send keys: paneSendCalls=%d", paneSendCalls.Load())
+	}
+
+	// 3. Two released requests with the same command -> refused with 409 cannot_verify (multiple_candidates).
+	releaseSub("req-dup-a", subCmd, "general-purpose", proto.PermissionReasonTimeout)
+	releaseSub("req-dup-b", subCmd, "general-purpose", proto.PermissionReasonTimeout)
+	subScreen3 := subScreen + "\n  Opus 5.5·H | Ctx 148.0K | $3.55 (36m)"
+	dig3, m3 := rememberScreen(subScreen3)
+	if m3.Status != convo.InstanceAmbiguous {
+		t.Fatalf("duplicate released requests must yield InstanceAmbiguous, got %+v", m3)
+	}
+	code, resp = postReply(dig3, "")
+	extra, _ = resp["extra"].(map[string]any)
+	if code != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "multiple_candidates" {
+		t.Fatalf("duplicate released requests reply = (%d, %+v), want 409 cannot_verify/multiple_candidates", code, resp)
+	}
+	if paneSendCalls.Load() != 1 {
+		t.Fatalf("ambiguous released requests must not send keys: paneSendCalls=%d", paneSendCalls.Load())
+	}
+
+	// 4. Expired record (> 15 min) -> refused with 409 cannot_verify (instance_not_found).
+	advance(16 * time.Minute)
+	releaseSub("req-exp-1", subCmd, "general-purpose", proto.PermissionReasonToTerminal)
+	// Screen read happens while record is still valid, then record expires before reply!
+	subScreen4 := subScreen + "\n  Opus 5.5·H | Ctx 148.0K | $3.55 (37m)"
+	dig4, m4 := rememberScreen(subScreen4)
+	if m4.Status != convo.InstanceOK || m4.ID != "subperm:req-exp-1" {
+		t.Fatalf("screen resolve before expiry = %+v, want OK", m4)
+	}
+	advance(16 * time.Minute)
+	code, resp = postReply(dig4, m4.ID)
+	extra, _ = resp["extra"].(map[string]any)
+	if code != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "instance_not_found" {
+		t.Fatalf("expired record reply = (%d, %+v), want 409 cannot_verify/instance_not_found", code, resp)
+	}
+	if paneSendCalls.Load() != 1 {
+		t.Fatalf("expired record must not send keys: paneSendCalls=%d", paneSendCalls.Load())
+	}
+
+	// 5. Main-agent behaviour unchanged:
+	// Even when a released subagent record exists for the same command, a main-agent
+	// dialog (no "· from the ... agent") refuses when the main log has no pending
+	// tool_use, and succeeds with the main log's tool_use ID when one is present.
+	releaseSub("req-sub-active", subCmd, "general-purpose", proto.PermissionReasonToTerminal)
+	mainScreen := makeSubagentTestScreen(subCmd, "")
+	digMain1, mMain1 := rememberScreen(mainScreen)
+	if mMain1.Status != convo.InstanceLogUnreadable && mMain1.Status != convo.InstanceNotFound {
+		t.Fatalf("main-agent dialog with empty main log must not match subagent release, got %+v", mMain1)
+	}
+	code, resp = postReply(digMain1, "")
+	if code != http.StatusConflict || resp["error"] != "cannot_verify" {
+		t.Fatalf("main-agent without pending tool_use = (%d, %+v), want 409 cannot_verify", code, resp)
+	}
+	if paneSendCalls.Load() != 1 {
+		t.Fatalf("main-agent without pending tool_use must not send keys: paneSendCalls=%d", paneSendCalls.Load())
+	}
+
+	// Now populate main JSONL log with a pending main-agent Bash tool_use -> accepted!
+	mainLogMu.Lock()
+	mainLogBytes = []byte(fmt.Sprintf(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_main_1","name":"Bash","input":{"command":%q}}]}}`+"\n", subCmd))
+	mainLogMu.Unlock()
+	mainScreen2 := mainScreen + "\n  Opus 5.5·H | Ctx 148.0K | $3.55 (38m)"
+	digMain2, mMain2 := rememberScreen(mainScreen2)
+	if mMain2.Status != convo.InstanceOK || mMain2.ID != "toolu_main_1" {
+		t.Fatalf("main-agent screen resolve with pending log call = %+v, want OK/toolu_main_1", mMain2)
+	}
+	code, resp = postReply(digMain2, mMain2.ID)
+	if code != http.StatusOK {
+		t.Fatalf("main-agent screen reply = (%d, %+v), want 200", code, resp)
+	}
+	if paneSendCalls.Load() != 2 {
+		t.Fatalf("expected main-agent reply to send keys: paneSendCalls=%d, want 2", paneSendCalls.Load())
+	}
+	lastGateMu.Lock()
+	gotGate = lastGate
+	lastGateMu.Unlock()
+	if !strings.Contains(gotGate, ":"+hex.EncodeToString([]byte("toolu_main_1"))+":") {
+		t.Fatalf("expected main-agent sem gate to carry toolu_main_1, got %q", gotGate)
+	}
 }

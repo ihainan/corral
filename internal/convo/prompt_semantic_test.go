@@ -2,6 +2,7 @@ package convo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -530,5 +531,146 @@ func TestStepSemanticKeyRechecksLiveScreenBeforeACommittingKey(t *testing.T) {
 		func(context.Context) error { sent = true; return nil })
 	if err != nil || !sent {
 		t.Fatalf("unchanged prompt: err=%v sent=%v", err, sent)
+	}
+}
+
+func TestPromptSemanticAndReleasedSubagentMatcher(t *testing.T) {
+	subBashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command · from the general-purpose agent",
+		" Tip: auto mode handles these prompts for you — choose \"switch to auto mode\" below",
+		" Sub marker",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" touch /home/alice/ccprobe/sub-approved",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. Yes, and always allow access to /home/alice/ccprobe from this project",
+		"   3. No",
+		" Esc to cancel · Tab to amend",
+	}, "\n")
+
+	semSub, ok := ParseClaudePromptSemantic(subBashScreen)
+	if !ok {
+		t.Fatal("expected subagent Bash screen to parse")
+	}
+	if semSub.Kind != PromptKindClaudePermission || semSub.ToolName != "Bash command" || semSub.AgentType != "general-purpose" {
+		t.Fatalf("unexpected subagent sem: kind=%q tool=%q agent=%q", semSub.Kind, semSub.ToolName, semSub.AgentType)
+	}
+	if semSub.SubjectBody != "touch /home/alice/ccprobe/sub-approved" || !semSub.SubjectHasRules {
+		t.Fatalf("unexpected SubjectBody=%q hasRules=%v", semSub.SubjectBody, semSub.SubjectHasRules)
+	}
+
+	// Main-agent equivalent (no "· from the ... agent" suffix) has empty AgentType and distinct ContentHash.
+	mainBashScreen := strings.Replace(subBashScreen, " Bash command · from the general-purpose agent", " Bash command", 1)
+	semMain, ok := ParseClaudePromptSemantic(mainBashScreen)
+	if !ok {
+		t.Fatal("expected main-agent Bash screen to parse")
+	}
+	if semMain.AgentType != "" {
+		t.Fatalf("expected empty AgentType for main-agent screen, got %q", semMain.AgentType)
+	}
+	if semMain.ContentHash == semSub.ContentHash {
+		t.Fatal("subagent and main-agent prompts must not share ContentHash")
+	}
+
+	now := time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)
+	rec1, ok := ExtractReleasedSubagentPrompt(
+		"req-1",
+		"Bash",
+		json.RawMessage(`{"command":"touch /home/alice/ccprobe/sub-approved","description":"Sub marker"}`),
+		"/home/alice/ccprobe",
+		"agent-1",
+		"general-purpose",
+		now,
+	)
+	if !ok {
+		t.Fatal("expected ExtractReleasedSubagentPrompt to succeed for Bash")
+	}
+
+	// Exact match -> InstanceOK.
+	m := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{rec1}, semSub)
+	if m.Status != InstanceOK || m.ID != "subperm:req-1" || m.ToolName != "Bash" {
+		t.Fatalf("MatchReleasedSubagentPrompts = %+v, want OK/subperm:req-1", m)
+	}
+
+	// Main-agent screen (no AgentType) must NEVER match a released subagent record.
+	if mMain := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{rec1}, semMain); mMain.Status != InstanceNotFound {
+		t.Fatalf("main-agent prompt must not match released subagent record, got %+v", mMain)
+	}
+
+	// Two released requests with the same command + agent type -> InstanceAmbiguous.
+	rec2 := rec1
+	rec2.ID = "req-2"
+	if mDup := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{rec1, rec2}, semSub); mDup.Status != InstanceAmbiguous || len(mDup.Candidates) != 2 {
+		t.Fatalf("duplicate released requests must be ambiguous, got %+v", mDup)
+	}
+
+	// Different command (and substring attack) -> InstanceNotFound.
+	recShort, _ := ExtractReleasedSubagentPrompt("req-short", "Bash", json.RawMessage(`{"command":"touch"}`), "", "agent-1", "general-purpose", now)
+	if mSub := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recShort}, semSub); mSub.Status != InstanceNotFound {
+		t.Fatalf("substring command must not match, got %+v", mSub)
+	}
+
+	// Different agent type -> InstanceNotFound.
+	recOtherAgent, _ := ExtractReleasedSubagentPrompt("req-other", "Bash", json.RawMessage(`{"command":"touch /home/alice/ccprobe/sub-approved"}`), "", "agent-2", "Explore", now)
+	if mAg := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recOtherAgent}, semSub); mAg.Status != InstanceNotFound {
+		t.Fatalf("different agent type must not match, got %+v", mAg)
+	}
+
+	// Edit file with relative path via CWD -> InstanceOK; wrong file -> InstanceNotFound.
+	subEditScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Edit file · from the general-purpose agent",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" src/app.ts",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" 1 - old",
+		" 1 + new",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to make this edit to app.ts?",
+		" ❯ 1. Yes",
+		"   2. No",
+	}, "\n")
+	semEdit, ok := ParseClaudePromptSemantic(subEditScreen)
+	if !ok || semEdit.ToolName != "Edit file" || semEdit.AgentType != "general-purpose" {
+		t.Fatalf("unexpected subEditScreen parse: ok=%v sem=%+v", ok, semEdit)
+	}
+	recEdit, ok := ExtractReleasedSubagentPrompt("req-edit", "Edit", json.RawMessage(`{"file_path":"/work/proj/src/app.ts"}`), "/work/proj", "agent-1", "general-purpose", now)
+	if !ok {
+		t.Fatal("expected Edit record extraction")
+	}
+	if mEdit := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recEdit}, semEdit); mEdit.Status != InstanceOK || mEdit.ID != "subperm:req-edit" {
+		t.Fatalf("Edit match = %+v, want OK/subperm:req-edit", mEdit)
+	}
+	recWrongEdit, _ := ExtractReleasedSubagentPrompt("req-edit-2", "Edit", json.RawMessage(`{"file_path":"/work/proj/src/other.ts"}`), "/work/proj", "agent-1", "general-purpose", now)
+	if mWrong := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recWrongEdit}, semEdit); mWrong.Status != InstanceNotFound {
+		t.Fatalf("wrong file path must not match, got %+v", mWrong)
+	}
+
+	// AskUserQuestion with subagent header suffix -> InstanceOK; wrong question -> InstanceNotFound.
+	subAskScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" ☐ Choice  ✔ Submit · from the Plan agent",
+		" Which database should we use?",
+		" ❯ 1. SQLite",
+		"   2. Postgres",
+		"   3. Type something.",
+		" Enter to select · Tab to navigate",
+	}, "\n")
+	semAsk, ok := ParseClaudePromptSemantic(subAskScreen)
+	if !ok || semAsk.Kind != PromptKindClaudeAsk || semAsk.AgentType != "Plan" {
+		t.Fatalf("unexpected subAskScreen parse: ok=%v sem=%+v", ok, semAsk)
+	}
+	recAsk, ok := ExtractReleasedSubagentPrompt("req-ask", "AskUserQuestion", json.RawMessage(`{"questions":[{"question":"Which database should we use?"}]}`), "", "agent-3", "Plan", now)
+	if !ok {
+		t.Fatal("expected AskUserQuestion record extraction")
+	}
+	if mAsk := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recAsk}, semAsk); mAsk.Status != InstanceOK || mAsk.ID != "subperm:req-ask" {
+		t.Fatalf("Ask match = %+v, want OK/subperm:req-ask", mAsk)
+	}
+	recWrongAsk, _ := ExtractReleasedSubagentPrompt("req-ask-2", "AskUserQuestion", json.RawMessage(`{"questions":[{"question":"Different question?"}]}`), "", "agent-3", "Plan", now)
+	if mWrongAsk := MatchReleasedSubagentPrompts([]ReleasedSubagentPrompt{recWrongAsk}, semAsk); mWrongAsk.Status != InstanceNotFound {
+		t.Fatalf("wrong question must not match, got %+v", mWrongAsk)
 	}
 }

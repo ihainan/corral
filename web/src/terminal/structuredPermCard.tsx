@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { OwnBox } from './askCard'
@@ -9,10 +9,14 @@ import {
   buildQuestionAnswersPayload,
   classifyPermissionOutcome,
   createQuestionDrafts,
+  formatPermissionCardHeading,
   formatToolApprovalView,
   getQuestionDraft,
+  initialSubagentDeadlineMs,
   isQuestionAnswered,
+  isSubagentPermissionRequest,
   parseStructuredAskQuestions,
+  remainingSubagentSeconds,
   setQuestionDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
@@ -24,6 +28,12 @@ interface PermissionDecideResponse {
   behavior?: string
 }
 
+interface PermissionReleaseResponse {
+  ok: boolean
+  id: string
+  resolved_by?: string
+}
+
 export function outcomeTextFor(outcome: ConvoPermissionOutcome): string {
   const kind = classifyPermissionOutcome(outcome)
   switch (kind) {
@@ -31,6 +41,8 @@ export function outcomeTextFor(outcome: ConvoPermissionOutcome): string {
       return t('permHook.answeredHere')
     case 'answered_terminal':
       return t('permHook.answeredTerminal')
+    case 'moved_to_terminal':
+      return t('permHook.movedToTerminal')
     case 'fallback_timeout':
       return t('permHook.fallbackTimeout')
     case 'fallback_disconnected':
@@ -55,6 +67,7 @@ export function StructuredPermissionCard({
   onDone?: (resolvedBy?: string) => void
 }) {
   const questions = parseStructuredAskQuestions(request)
+  const isSubagent = isSubagentPermissionRequest(request)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
@@ -63,9 +76,15 @@ export function StructuredPermissionCard({
   const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
   const [expandedFields, setExpandedFields] = useState<Set<number>>(() => new Set())
   const [denyNote, setDenyNote] = useState('')
+  const [deadlineMs, setDeadlineMs] = useState(() => (isSubagent ? initialSubagentDeadlineMs(request, Date.now()) : 0))
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const expiredFiredRef = useRef(false)
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
 
   // Reset local card state whenever a new request id arrives.
   useEffect(() => {
+    const now = Date.now()
     setBusy(false)
     setError('')
     setResolvedStatus('')
@@ -74,7 +93,74 @@ export function StructuredPermissionCard({
     setDrafts(createQuestionDrafts())
     setExpandedFields(new Set())
     setDenyNote('')
-  }, [request.id])
+    setDeadlineMs(isSubagent ? initialSubagentDeadlineMs(request, now) : 0)
+    setNowMs(now)
+    expiredFiredRef.current = false
+  }, [request.id, isSubagent])
+
+  const remainingSec = isSubagent && deadlineMs > 0 ? remainingSubagentSeconds(deadlineMs, nowMs) : 0
+
+  useEffect(() => {
+    if (!isSubagent || deadlineMs <= 0 || resolvedStatus) return
+    const timer = window.setInterval(() => {
+      const cur = Date.now()
+      setNowMs(cur)
+      if (remainingSubagentSeconds(deadlineMs, cur) <= 0 && !expiredFiredRef.current) {
+        expiredFiredRef.current = true
+        onDoneRef.current?.('timeout')
+      }
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [isSubagent, deadlineMs, resolvedStatus])
+
+  const releaseToTerminal = async () => {
+    if (busy) return
+    onAct?.()
+    setBusy(true)
+    setError('')
+    try {
+      const res = await api<PermissionReleaseResponse>('POST', `/api/sessions/${sessionId}/conversation/permission/release`, {
+        request_id: request.id,
+        ...(pane ? { pane } : {}),
+      })
+      expiredFiredRef.current = true
+      onDone?.(res.resolved_by ?? 'to_terminal')
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'already_resolved') {
+        const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
+        if (by === 'terminal') {
+          setResolvedStatus(t('permHook.alreadyTerminal'))
+        } else if (by === 'corral') {
+          setResolvedStatus(t('permHook.alreadyHere'))
+        }
+        expiredFiredRef.current = true
+        onDone?.(by || 'to_terminal')
+      } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
+        setError(t('permHook.unavailable'))
+        onDone?.('disconnected')
+      } else {
+        setError(errorText(e))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const subagentBar = isSubagent ? (
+    <div className="convo-ask-sub-bar">
+      <span className="convo-ask-sub-countdown" aria-live="off">
+        {t('permHook.subagentCountdown', { n: remainingSec })}
+      </span>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm convo-ask-to-term"
+        disabled={busy}
+        onClick={() => void releaseToTerminal()}
+      >
+        {t('permHook.moveToTerminal')}
+      </button>
+    </div>
+  ) : null
 
   const submitDecision = async (body: {
     behavior: 'allow' | 'deny'
@@ -186,13 +272,17 @@ export function StructuredPermissionCard({
       }
     }
 
+    const subQuestionHeading = formatPermissionCardHeading(request, '', true, t)
+
     return (
-      <div className="convo-ask is-new" role="group" aria-label={t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
+      <div className="convo-ask is-new" role="group" aria-label={subQuestionHeading || t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
         {error && (
           <p className="err convo-ask-err-top" role="alert">
             {error}
           </p>
         )}
+        {subQuestionHeading && <div className="convo-ask-sub-heading">{subQuestionHeading}</div>}
+        {subagentBar}
         <div className="convo-ask-structured">
           {multiQuestion && (
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
@@ -289,6 +379,7 @@ export function StructuredPermissionCard({
 
   // Ordinary tool approval card (allow / deny with optional message).
   const view = formatToolApprovalView(request, t)
+  const approvalHeading = formatPermissionCardHeading(request, view.heading, false, t)
   const cleanNote = normalizeInlineText(denyNote).trim()
   const toggleFieldExpanded = (idx: number) => {
     setExpandedFields((prev) => {
@@ -303,13 +394,14 @@ export function StructuredPermissionCard({
   }
 
   return (
-    <div className="convo-ask is-new" role="group" aria-label={t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
+    <div className="convo-ask is-new" role="group" aria-label={approvalHeading || t('convo.waiting', { agent: 'Claude Code' })} aria-busy={busy}>
       {error && (
         <p className="err convo-ask-err-top" role="alert">
           {error}
         </p>
       )}
-      <div className="convo-ask-q">{t('permHook.toolApproval', { tool: view.heading })}</div>
+      <div className="convo-ask-q">{approvalHeading}</div>
+      {subagentBar}
       {(view.description || view.fields.length > 0) && (
         <div className="convo-ask-asked">
           {view.description && <p className="convo-ask-desc">{view.description}</p>}
@@ -399,6 +491,49 @@ export function StructuredPermissionCard({
           </button>
         </div>
       </form>
+    </div>
+  )
+}
+
+export function StructuredPermissionStack({
+  sessionId,
+  pane,
+  requests,
+  onAct,
+  onDone,
+}: {
+  sessionId: string
+  pane?: string
+  requests: readonly ConvoPermissionRequest[]
+  onAct?: () => void
+  onDone?: (requestId: string, resolvedBy?: string) => void
+}) {
+  if (requests.length === 0) return null
+  if (requests.length === 1) {
+    const req = requests[0]
+    return (
+      <StructuredPermissionCard
+        key={req.id}
+        sessionId={sessionId}
+        pane={pane}
+        request={req}
+        onAct={onAct}
+        onDone={(resolvedBy) => onDone?.(req.id, resolvedBy)}
+      />
+    )
+  }
+  return (
+    <div className="convo-ask-stack">
+      {requests.map((req) => (
+        <StructuredPermissionCard
+          key={req.id}
+          sessionId={sessionId}
+          pane={pane}
+          request={req}
+          onAct={onAct}
+          onDone={(resolvedBy) => onDone?.(req.id, resolvedBy)}
+        />
+      ))}
     </div>
   )
 }
