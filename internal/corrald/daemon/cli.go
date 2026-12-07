@@ -47,7 +47,7 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 	case "version":
 		return cmdVersion(build, stdout)
 	case "manifest":
-		return cmdManifest(stdout)
+		return cmdManifest(build, stdout)
 	case "changelog":
 		return cmdChangelog(stdout)
 	case "selftest":
@@ -183,8 +183,8 @@ func cmdVersion(build proto.BuildInfo, stdout io.Writer) int {
 	return 0
 }
 
-func cmdManifest(stdout io.Writer) int {
-	b, err := proto.MarshalManifest(proto.DefaultManifest())
+func cmdManifest(build proto.BuildInfo, stdout io.Writer) int {
+	b, err := proto.MarshalManifest(daemonManifest(build))
 	if err != nil {
 		writeErr(stdout, "manifest_failed", err.Error())
 		return 1

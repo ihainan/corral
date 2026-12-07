@@ -1,6 +1,7 @@
 import type { ConvoEntry, ConvoEvent, ConvoPart, ConvoTool } from './conversation'
 import { t, type I18nKey } from '../i18n'
 import { isEditTool } from './rewindFiles'
+import { pairClaudeShells, type BangCardData } from './shellCard'
 
 // The conversation view's list, from the log's entries: no React, no DOM
 // (convoItems.test.mts runs it as it is).
@@ -10,7 +11,7 @@ import { isEditTool } from './rewindFiles'
 export type Step = ConvoPart | ConvoEntry
 
 export type Item =
-  | { kind: 'user'; e: ConvoEntry }
+  | { kind: 'user'; e: ConvoEntry; bang?: BangCardData }
   // (idle: a compaction said so by a notice after it; last: of retries
   // next to each other, the last, told on the first's line)
   | { kind: 'note'; e: ConvoEntry; idle?: boolean; last?: ConvoEntry }
@@ -202,14 +203,25 @@ export function commandsOnce(entries: ConvoEntry[]): ConvoEntry[] {
   return out ? (out as ConvoEntry[]).filter((_, i) => !dropped.has(i)) : entries
 }
 
-export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): Item[] {
-  const entries = commandsOnce(goalOnce(entriesIn))
+export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
+  const base = commandsOnce(goalOnce(entriesIn))
+  const paired = opts?.claudeBang ? pairClaudeShells(base, moving) : null
+  const entries = paired ? paired.entries : base
+  const bangByEntry = paired?.bangByEntry
   const out: Item[] = []
   const merged = mergeNotes(entries)
-  let turn: { from?: string; steps: Step[]; to?: string; key: string } | null = null
+  if (paired) for (const c of paired.consumed) merged.add(c)
+  const makeNote = (e: ConvoEntry): Item => {
+    if (e.role === 'user' && bangByEntry) {
+      const bang = bangByEntry.get(e)
+      if (bang) return { kind: 'user', e, bang }
+    }
+    return noteItem(e)
+  }
+  let turn: { from?: string; steps: Step[]; to?: string; key: string; bangRunning?: boolean } | null = null
   const end = (last: boolean) => {
     if (!turn) return
-    const { steps, key, from, to } = turn
+    const { steps, key, from, to, bangRunning } = turn
     turn = null
     const goesOn = last && live
     // (Thinking with nothing in it, as Claude Code mostly logs it, is not a
@@ -247,7 +259,7 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): 
     for (const s of work) {
       if (isNote(s)) {
         flush(false)
-        out.push(noteItem(s))
+        out.push(makeNote(s))
       } else if (s.kind === 'text') {
         flush(false)
         out.push({ kind: 'text', key: 'x' + stepKey(s), text: s.text ?? '', truncated: s.truncated })
@@ -258,11 +270,14 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): 
     const lastStep = steps[steps.length - 1]
     const endedWithExit = !!lastStep && isNote(lastStep) && lastStep.parts.some((p) => p.kind === 'event' && p.event?.kind === 'said' && p.event.ic === 'exit')
     // Working on after what it wrote last (thinking, say): a line says so.
-    // Never append a synthetic "Working" line right after an explicit exit event.
+    // Never append a synthetic "Working" line right after an explicit exit event
+    // or under a Claude Code "!" shell command card that already shows "Running…".
     if (goesOn && moving && !endsInRun && !live1 && !endedWithExit) {
-      let k = steps.length
-      while (k > 0 && !isText(steps[k - 1]) && !isNote(steps[k - 1])) k--
-      out.push({ kind: 'work', key: 'g' + key + '.on', steps: [], live: true, moving, busy: underWay(steps.slice(k)) })
+      if (!(bangRunning && steps.length === 0)) {
+        let k = steps.length
+        while (k > 0 && !isText(steps[k - 1]) && !isNote(steps[k - 1])) k--
+        out.push({ kind: 'work', key: 'g' + key + '.on', steps: [], live: true, moving, busy: underWay(steps.slice(k)) })
+      }
     }
     // (How long it worked, where it did any work: thinking counts, shown or not.)
     const worked = steps.slice(0, tail).some((x) => !isNote(x) && x.kind !== 'text')
@@ -278,7 +293,7 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): 
         span: worked && from && to && ms(to) - ms(from) >= 1000 ? ms(to) - ms(from) : undefined,
         edits: edits(work),
       })
-    for (const s of steps.slice(tail)) if (isNote(s)) out.push(noteItem(s))
+    for (const s of steps.slice(tail)) if (isNote(s)) out.push(makeNote(s))
   }
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
@@ -311,8 +326,9 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean): 
     // asked for: its line shows where the person's message would.)
     if (e.role === 'user' || (e.role === 'summary' && !turn) || eventOf(e) === 'scheduled') {
       end(false)
-      out.push(e.role === 'note' ? noteItem(e) : ({ kind: e.role, e } as Item))
-      turn = { key: 't' + e.seq, from: e.role !== 'summary' ? e.ts : undefined, steps: [] }
+      const bang = e.role === 'user' ? bangByEntry?.get(e) : undefined
+      out.push(e.role === 'note' ? noteItem(e) : bang ? { kind: 'user', e, bang } : ({ kind: e.role, e } as Item))
+      turn = { key: 't' + e.seq, from: e.role !== 'summary' ? e.ts : undefined, steps: [], bangRunning: bang?.running }
       continue
     }
     if (!turn) turn = { key: 't' + e.seq, steps: [] } // (the log read begins mid-turn)

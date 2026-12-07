@@ -2,6 +2,7 @@ package proto
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
@@ -14,17 +15,85 @@ type ChangelogEntry struct {
 }
 
 // defaultChangelog is maintained in corrald source and distributed with each
-// release, ordered newest-first. Entries without notes are omitted from display.
+// release, ordered newest-first, one entry per release date ("YYYY-MM-DD", the
+// date of the build stamp in "v0.2.0-workbench-YYYYMMDD-HHMMSS-<commit>"). A
+// build shows the newest entry dated on or before its own date.
+//
+// Add or extend the entry for today whenever the helper daemon's behavior
+// changes: TestChangelogCoversLatestCorraldChange fails while the newest
+// change to corrald code is newer than the newest entry. (Every build was once
+// shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
-		Version: "0.2.0",
+		Version: "2026-12-07",
+		Zh: []string{
+			"从 Corral 启动的 Claude Code，提问和工具审批直接通过它的审批接口送到网页，卡片显示要批准的全部内容；在终端里先回答，网页上的卡片会自动收起。",
+			"子智能体的审批也能在网页上回答；等待多久转到终端可在「设置 → 对话与智能体」里调整。",
+			"新版本如果只新增低风险的读取范围，会自动更新并告诉你新增了什么；需要更多权限时，会在页面顶部请你确认。",
+		},
+		En: []string{
+			"For Claude Code started from Corral, questions and tool approvals now reach the page through its approval hook, and the card shows everything being approved. Answering in the terminal first closes the card.",
+			"Subagent approvals can be answered on the page too; how long they wait before moving to the terminal is set in Settings → Chat & Agents.",
+			"A release that only adds low-risk read access now updates automatically and tells you what was added; one that needs more asks you at the top of the page.",
+		},
+	},
+	{
+		Version: "2026-12-06",
+		Zh: []string{
+			"回答卡片按提问本身核对，状态栏、计时器和后台任务的变化不再被误认为「屏幕已变化」而拒绝回答。",
+			"支持自定义 tmux socket 和任意会话名。",
+			"只有确认是同一台机器时，才共享辅助进程的连接。",
+		},
+		En: []string{
+			"Answer cards are checked against the question itself, so status bars, timers and background tasks no longer cause a \"screen changed\" refusal.",
+			"Custom tmux sockets and any session name are supported.",
+			"A helper daemon connection is shared only when the machine is confirmed to be the same one.",
+		},
+	},
+	{
+		Version: "2026-12-05",
+		Zh: []string{
+			"Claude Code 审批的倒计时在主机上核对，倒计时中的提问也能可靠回答。",
+			"对 tmux 窗格归属的检查更严格，找不到可信的 tmux 时会安全地退回原来的方式。",
+		},
+		En: []string{
+			"Claude Code approval countdowns are checked on the host, so prompts with a countdown are answered reliably.",
+			"Stricter checks that a tmux pane belongs to you; without a trusted tmux binary it falls back safely.",
+		},
+	},
+	{
+		Version: "2026-12-02",
+		Zh: []string{
+			"可以在对话页直接操作 Devin：发消息、中断、回答审批、切换模型和推理强度。",
+			"支持只读查看 Pi 智能体的会话。",
+			"自动识别主机上已安装的智能体，新建时可以先选模型。",
+		},
+		En: []string{
+			"Devin can be driven from the chat page: send, interrupt, answer approvals, switch model and reasoning effort.",
+			"Pi agent sessions can be viewed (read-only).",
+			"Agents installed on the host are detected, and a model can be picked when starting one.",
+		},
+	},
+	{
+		Version: "2026-11-29",
+		Zh: []string{
+			"智能体需要你时，即使没有打开浏览器也会收到通知；断线重连后不会重复提醒。",
+		},
+		En: []string{
+			"You are notified when an agent needs you even with no browser open, without repeats after a reconnect.",
+		},
+	},
+	{
+		Version: "2026-11-28",
 		Zh: []string{
 			"向智能体发送消息和回答审批卡片改由辅助进程执行，响应更快。",
 			"智能体对话和状态变化实时推送到页面，减少等待与重复刷新。",
+			"卸载只删除辅助进程自己创建的文件，也绝不运行未经校验的程序。",
 		},
 		En: []string{
 			"Sending messages and answering approval cards now run through the helper daemon for faster responses.",
 			"Agent conversation and status changes push to the page in real time, reducing wait time and repeated refreshes.",
+			"Removing it deletes only the files it created, and it never runs a binary that has not been verified.",
 		},
 	},
 }
@@ -78,6 +147,45 @@ func versionMatches(a, b string) bool {
 	return NormalizeVersion(a) == NormalizeVersion(b)
 }
 
+var (
+	buildStampDate = regexp.MustCompile(`-(\d{4})(\d{2})(\d{2})-\d{6}-`)
+	entryDate      = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+)
+
+// BuildDate is the release date ("YYYY-MM-DD") in a build stamp such as
+// "v0.2.0-workbench-20261207-111238-23113366" (or "0.2.0-e2e-..." builds made
+// the same way); "" when v carries none.
+func BuildDate(v string) string {
+	m := buildStampDate.FindStringSubmatch(v)
+	if m == nil {
+		return ""
+	}
+	return m[1] + "-" + m[2] + "-" + m[3]
+}
+
+// entryIndex is the index of the entry describing version v: for a dated build,
+// the newest entry dated on or before the build; otherwise the entry whose
+// version matches. -1 when there is none.
+func entryIndex(entries []ChangelogEntry, v string) int {
+	if strings.TrimSpace(v) == "" {
+		return -1
+	}
+	if d := BuildDate(v); d != "" {
+		for i, e := range entries {
+			if entryDate.MatchString(e.Version) && e.Version <= d {
+				return i
+			}
+		}
+		return -1
+	}
+	for i, e := range entries {
+		if versionMatches(e.Version, v) {
+			return i
+		}
+	}
+	return -1
+}
+
 func hasNotes(e ChangelogEntry) bool {
 	for _, s := range e.Zh {
 		if strings.TrimSpace(s) != "" {
@@ -115,29 +223,13 @@ func FilterChangelog(entries []ChangelogEntry, currentVersion, lastSeenVersion s
 	if len(entries) == 0 {
 		return []ChangelogEntry{}
 	}
-	// Locate currentVersion index if present.
+	// Locate the entries for currentVersion and lastSeenVersion.
+	currentIdx := entryIndex(entries, currentVersion)
 	startIdx := 0
-	currentIdx := -1
-	if strings.TrimSpace(currentVersion) != "" {
-		for i, e := range entries {
-			if versionMatches(e.Version, currentVersion) {
-				currentIdx = i
-				startIdx = i
-				break
-			}
-		}
+	if currentIdx >= 0 {
+		startIdx = currentIdx
 	}
-
-	// Locate lastSeenVersion index if present.
-	seenIdx := -1
-	if strings.TrimSpace(lastSeenVersion) != "" {
-		for i, e := range entries {
-			if versionMatches(e.Version, lastSeenVersion) {
-				seenIdx = i
-				break
-			}
-		}
-	}
+	seenIdx := entryIndex(entries, lastSeenVersion)
 
 	// If neither currentVersion nor lastSeenVersion matched an entry (e.g. an
 	// undocumented build version reopened after already viewing it), show only
