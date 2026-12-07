@@ -378,7 +378,7 @@ export function CorraldChangelogDialog({ currentVersion, onClose }: { currentVer
 
 // Scope change details alert ("更新内容").
 export function CorraldScopeAlert({
-  targetVersion,
+  hostName,
   added,
   summary,
   busy,
@@ -386,6 +386,8 @@ export function CorraldScopeAlert({
   onDismiss,
   onClose,
 }: {
+  hostName?: string
+  /** (Not shown: the version string means nothing to the reader; the host and the new permissions do.) */
   targetVersion: string
   added: string[]
   summary?: string
@@ -396,7 +398,8 @@ export function CorraldScopeAlert({
 }) {
   return (
     <Alert
-      title={targetVersion ? t('corrald.scopeTitle', { version: targetVersion }) : t('corrald.scopeTitleGeneric')}
+      // (Named by the host, not the version string: "0.2.0-workbench-… requires your approval" said nothing — 1207.)
+      title={hostName ? t('corrald.scopeTitle', { host: hostName }) : t('corrald.scopeTitleGeneric')}
       onClose={onClose}
       actions={[
         { label: t('corrald.scopeLater'), onClick: onDismiss, disabled: busy },
