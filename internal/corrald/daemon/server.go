@@ -1346,6 +1346,9 @@ func (s *Server) handleShutdown(_ context.Context, caller *Conn, raw json.RawMes
 		// registered in clients.json.
 		s.connMu.Lock()
 		for other := range s.conns {
+			// Skip connections without daemon.hello (e.g. daemon.health probes).
+			// Bare hello-less event subscriptions intentionally do not block
+			// conditional shutdown because all in-repo gateways send daemon.hello first.
 			if other == caller || other.IsHook() || !other.HasHello() {
 				continue
 			}

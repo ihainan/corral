@@ -108,6 +108,7 @@ type Server struct {
 	waitAlerts               waitAlerts       // "needs you" alerts shown, to replace when no longer true
 	notifyWg                 sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
 	closed                   atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
+	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete
 	notifyPrefsCache         notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
 	herdrAlertMu             sync.Mutex
 	herdrAlertAt             map[string]time.Time // session ID → last agent notification time (for 3s bell dedup)
