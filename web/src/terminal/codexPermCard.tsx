@@ -7,6 +7,9 @@ import {
   areAllCodexQuestionsAnswered,
   buildCodexQuestionAnswersPayload,
   buildElicitationFormPayload,
+  classifyCodexPermSubmitError,
+  codexPermDeadlineMs,
+  codexQuestionDraftKey,
   initialElicitationFormValues,
   isCodexQuestionAnswered,
   parseCodexCommandRequest,
@@ -59,9 +62,13 @@ export function CodexPermissionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [expired, setExpired] = useState(() => {
+    const dl = codexPermDeadlineMs(request, Date.now())
+    return dl > 0 && Date.now() >= dl
+  })
   const [tab, setTab] = useState(0)
   const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
-  const [secretText, setSecretText] = useState('')
+  const [secretDrafts, setSecretDrafts] = useState<Record<number, string>>({})
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const [formValues, setFormValues] = useState<Record<string, string | boolean>>(() =>
     elicitationView?.simple ? initialElicitationFormValues(elicitationView.fields) : {},
@@ -70,14 +77,31 @@ export function CodexPermissionCard({
   useEffect(() => {
     setBusy(false)
     setError('')
-    setResolvedStatus('')
+    const dl = codexPermDeadlineMs(request, Date.now())
+    const alreadyExpired = dl > 0 && Date.now() >= dl
+    setExpired(alreadyExpired)
+    setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
     setTab(0)
     setDrafts(createQuestionDrafts())
-    setSecretText('')
+    setSecretDrafts({})
     setExpandedKeys(new Set())
     const ev = parseCodexElicitationRequest(request)
     setFormValues(ev?.simple ? initialElicitationFormValues(ev.fields) : {})
-  }, [request.id])
+    if (alreadyExpired) {
+      onDone?.('timeout')
+      return
+    }
+    if (dl <= 0) return
+    const waitMs = Math.max(0, dl - Date.now())
+    const timer = window.setTimeout(() => {
+      setExpired(true)
+      setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
+      onDone?.('timeout')
+    }, waitMs)
+    return () => window.clearTimeout(timer)
+  }, [request.id, request.expires_at_ms, request.remaining_ms])
+
+  const controlsDisabled = busy || expired
 
   const toggleExpand = (key: string) => {
     setExpandedKeys((prev) => {
@@ -88,12 +112,30 @@ export function CodexPermissionCard({
     })
   }
 
+  const handleActionError = (e: unknown) => {
+    if (e instanceof ApiError) {
+      const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
+      const action = classifyCodexPermSubmitError(e.code, by)
+      if (action.collapse && action.statusKey) {
+        setResolvedStatus(t(action.statusKey))
+        onDone?.(action.doneReason ?? 'closed')
+        return
+      }
+      if (action.errorKey) {
+        setError(t(action.errorKey))
+        if (action.doneReason) onDone?.(action.doneReason)
+        return
+      }
+    }
+    setError(errorText(e))
+  }
+
   const submitDecision = async (body: {
     behavior: CodexDecisionBehavior
     answers?: ReturnType<typeof buildCodexQuestionAnswersPayload>
     form_values?: Record<string, unknown>
   }) => {
-    if (busy) return
+    if (controlsDisabled) return
     onAct?.()
     setBusy(true)
     setError('')
@@ -106,25 +148,14 @@ export function CodexPermissionCard({
       setResolvedStatus(t('permHook.answeredHere'))
       onDone?.(res.resolved_by ?? 'corral')
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'already_resolved') {
-        const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
-        if (by === 'terminal') setResolvedStatus(t('permHook.alreadyTerminal'))
-        else if (by === 'corral') setResolvedStatus(t('permHook.alreadyHere'))
-        else setError(t('permHook.fallbackReleased'))
-        onDone?.(by || 'closed')
-      } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
-        setError(t('permHook.unavailable'))
-        onDone?.('disconnected')
-      } else {
-        setError(errorText(e))
-      }
+      handleActionError(e)
     } finally {
       setBusy(false)
     }
   }
 
   const releaseToTerminal = async () => {
-    if (busy) return
+    if (controlsDisabled) return
     onAct?.()
     setBusy(true)
     setError('')
@@ -135,17 +166,7 @@ export function CodexPermissionCard({
       })
       onDone?.(res.resolved_by ?? 'to_terminal')
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'already_resolved') {
-        const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
-        if (by === 'terminal') setResolvedStatus(t('permHook.alreadyTerminal'))
-        else if (by === 'corral') setResolvedStatus(t('permHook.alreadyHere'))
-        onDone?.(by || 'to_terminal')
-      } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
-        setError(t('permHook.unavailable'))
-        onDone?.('disconnected')
-      } else {
-        setError(errorText(e))
-      }
+      handleActionError(e)
     } finally {
       setBusy(false)
     }
@@ -218,7 +239,7 @@ export function CodexPermissionCard({
               key={opt.behavior}
               type="button"
               className="convo-ask-opt"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: opt.behavior })}
             >
               <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
@@ -228,6 +249,18 @@ export function CodexPermissionCard({
             </button>
           ))}
         </div>
+        {commandView.fallbackOnly && (
+          <div className="convo-ask-more">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-ask-act"
+              disabled={controlsDisabled}
+              onClick={() => void releaseToTerminal()}
+            >
+              {t('permHook.handleInTerminal')}
+            </button>
+          </div>
+        )}
       </div>
     )
   }
@@ -300,7 +333,7 @@ export function CodexPermissionCard({
               key={opt.behavior}
               type="button"
               className="convo-ask-opt"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: opt.behavior })}
             >
               <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
@@ -322,6 +355,7 @@ export function CodexPermissionCard({
     const multiQuestion = questions.length > 1
     const allReady = areAllCodexQuestionsAnswered(questions, drafts)
 
+    const curSecretText = secretDrafts[safeIdx] ?? ''
     const advanceOrSubmit = (nextDrafts: Map<number, QuestionAnswerDraft>) => {
       setDrafts(nextDrafts)
       if (!multiQuestion) {
@@ -334,17 +368,16 @@ export function CodexPermissionCard({
       const nextUnanswered = questions.findIndex((_, i) => i > safeIdx && !isCodexQuestionAnswered(nextDrafts.get(i)))
       if (nextUnanswered >= 0) {
         setTab(nextUnanswered)
-        setSecretText('')
       }
     }
 
     const pickOption = (label: string) => {
-      if (busy) return
+      if (controlsDisabled) return
       advanceOrSubmit(setQuestionDraft(drafts, safeIdx, { selected: [label], text: '' }))
     }
 
     const submitOwn = (text: string) => {
-      if (busy) return
+      if (controlsDisabled) return
       const clean = text.trim()
       if (!clean) return
       advanceOrSubmit(setQuestionDraft(drafts, safeIdx, { selected: [], text: clean }))
@@ -362,17 +395,18 @@ export function CodexPermissionCard({
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
               {questions.map((q, i) => {
                 const done = isCodexQuestionAnswered(drafts.get(i))
+                const tabTitle = q.header || t('ask.nth', { n: i + 1 })
                 return (
                   <li key={q.id} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
                     <button
                       type="button"
                       className="link-btn"
+                      title={tabTitle}
                       onClick={() => {
                         setTab(i)
-                        setSecretText('')
                       }}
                     >
-                      {q.header || t('ask.nth', { n: i + 1 })}
+                      {tabTitle}
                       {done && <span className="sr-only">{' · ' + t('ask.answered')}</span>}
                     </button>
                   </li>
@@ -390,7 +424,7 @@ export function CodexPermissionCard({
                     <button
                       type="button"
                       className={'convo-ask-opt' + (selected ? ' is-ticked' : '')}
-                      disabled={busy}
+                      disabled={controlsDisabled}
                       aria-pressed={multiQuestion ? selected : undefined}
                       onClick={() => pickOption(o.label)}
                     >
@@ -407,35 +441,44 @@ export function CodexPermissionCard({
           )}
           {curQ.isSecret ? (
             <form
+              key={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
               className="convo-ask-text convo-ask-own convo-ask-amend"
               onSubmit={(e) => {
                 e.preventDefault()
-                submitOwn(secretText)
+                submitOwn(curSecretText)
               }}
             >
               <input
                 type="password"
                 className="input"
-                value={secretText}
+                value={curSecretText}
                 maxLength={4000}
-                disabled={busy}
+                disabled={controlsDisabled}
                 placeholder={t('permHook.codex.secretPlaceholder')}
                 aria-label={t('permHook.codex.secretPlaceholder')}
                 autoComplete="off"
                 onChange={(e) => {
-                  setSecretText(e.target.value)
-                  if (e.target.value.trim()) onAct?.()
+                  const val = e.target.value
+                  setSecretDrafts((prev) => ({ ...prev, [safeIdx]: val }))
+                  if (val.trim()) onAct?.()
                 }}
               />
               <div className="convo-ask-amend-acts">
-                <button type="submit" className="btn btn-primary" disabled={busy || !secretText.trim()}>
+                <button type="submit" className="btn btn-primary" disabled={controlsDisabled || !curSecretText.trim()}>
                   {multiQuestion ? t('ask.goOn') : t('permHook.submitAnswers')}
                 </button>
               </div>
             </form>
           ) : (
             (curQ.isOther || curQ.options.length === 0) && (
-              <OwnBox label={t('own.answer')} busy={busy} onTyped={onAct} onGo={submitOwn} />
+              <OwnBox
+                key={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
+                keep={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
+                label={t('own.answer')}
+                busy={controlsDisabled}
+                onTyped={onAct}
+                onGo={submitOwn}
+              />
             )
           )}
         </div>
@@ -444,9 +487,9 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-primary convo-ask-go"
-              disabled={busy || !allReady}
+              disabled={controlsDisabled || !allReady}
               onClick={() => {
-                if (!busy && allReady) {
+                if (!controlsDisabled && allReady) {
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildCodexQuestionAnswersPayload(questions, drafts),
@@ -460,7 +503,7 @@ export function CodexPermissionCard({
           <button
             type="button"
             className="btn btn-ghost btn-sm convo-ask-act"
-            disabled={busy}
+            disabled={controlsDisabled}
             onClick={() => void submitDecision({ behavior: 'cancel' })}
           >
             {t('permHook.cancelTurn')}
@@ -468,7 +511,7 @@ export function CodexPermissionCard({
           <button
             type="button"
             className="btn btn-ghost btn-sm convo-ask-act"
-            disabled={busy}
+            disabled={controlsDisabled}
             onClick={() => void releaseToTerminal()}
           >
             {t('permHook.handleInTerminal')}
@@ -539,7 +582,7 @@ export function CodexPermissionCard({
               key={opt.behavior}
               type="button"
               className="convo-ask-opt"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: opt.behavior })}
             >
               <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
@@ -584,7 +627,7 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-primary convo-ask-go"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void releaseToTerminal()}
             >
               {t('permHook.handleInTerminal')}
@@ -592,7 +635,7 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: 'deny' })}
             >
               {t('permHook.deny')}
@@ -600,7 +643,7 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: 'cancel' })}
             >
               {t('permHook.cancelTurn')}
@@ -623,7 +666,7 @@ export function CodexPermissionCard({
           className="convo-ask-asked"
           onSubmit={(e) => {
             e.preventDefault()
-            if (!busy && built.valid) {
+            if (!controlsDisabled && built.valid) {
               void submitDecision({ behavior: 'allow', form_values: built.payload })
             }
           }}
@@ -634,6 +677,10 @@ export function CodexPermissionCard({
               {elicitationView.fields.map((f) => {
                 const label = (f.title || f.name) + (f.required ? ' *' : '')
                 const cur = formValues[f.name]
+                const selectedEnumIdx =
+                  f.type === 'enum' && f.options && typeof cur === 'string'
+                    ? f.options.findIndex((o) => o.value === cur)
+                    : -1
                 return (
                   <div key={f.name} className="convo-ask-field">
                     {f.type === 'boolean' ? (
@@ -641,7 +688,7 @@ export function CodexPermissionCard({
                         <input
                           type="checkbox"
                           checked={Boolean(cur)}
-                          disabled={busy}
+                          disabled={controlsDisabled}
                           onChange={(e) => {
                             onAct?.()
                             setFormValues((prev) => ({ ...prev, [f.name]: e.target.checked }))
@@ -658,16 +705,26 @@ export function CodexPermissionCard({
                           <select
                             id={`cx-elicit-${request.id}-${f.name}`}
                             className="input"
-                            value={typeof cur === 'string' ? cur : ''}
-                            disabled={busy}
+                            value={selectedEnumIdx >= 0 ? String(selectedEnumIdx) : ''}
+                            disabled={controlsDisabled}
                             onChange={(e) => {
                               onAct?.()
-                              setFormValues((prev) => ({ ...prev, [f.name]: e.target.value }))
+                              const rawIdx = e.target.value
+                              setFormValues((prev) => {
+                                const next = { ...prev }
+                                if (rawIdx === '') {
+                                  delete next[f.name]
+                                } else {
+                                  const opt = f.options?.[Number(rawIdx)]
+                                  if (opt) next[f.name] = opt.value
+                                }
+                                return next
+                              })
                             }}
                           >
                             <option value="">{t('permHook.codex.selectPlaceholder')}</option>
-                            {f.options.map((o) => (
-                              <option key={o.value} value={o.value}>
+                            {f.options.map((o, idx) => (
+                              <option key={idx} value={String(idx)}>
                                 {o.label}
                               </option>
                             ))}
@@ -681,7 +738,7 @@ export function CodexPermissionCard({
                             max={f.maximum}
                             className="input"
                             value={typeof cur === 'string' ? cur : ''}
-                            disabled={busy}
+                            disabled={controlsDisabled}
                             onChange={(e) => {
                               onAct?.()
                               setFormValues((prev) => ({ ...prev, [f.name]: e.target.value }))
@@ -697,13 +754,13 @@ export function CodexPermissionCard({
             </div>
           )}
           <div className="convo-ask-more">
-            <button type="submit" className="btn btn-primary convo-ask-go" disabled={busy || !built.valid}>
+            <button type="submit" className="btn btn-primary convo-ask-go" disabled={controlsDisabled || !built.valid}>
               {t('permHook.allow')}
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: 'deny' })}
             >
               {t('permHook.deny')}
@@ -711,7 +768,7 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submitDecision({ behavior: 'cancel' })}
             >
               {t('permHook.cancelTurn')}
@@ -719,7 +776,7 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void releaseToTerminal()}
             >
               {t('permHook.handleInTerminal')}
@@ -738,9 +795,9 @@ export function CodexPermissionCard({
           {error}
         </p>
       )}
-      <div className="convo-ask-q">{request.tool_name}</div>
+      <div className="convo-ask-q">{t('permHook.codex.fallbackTitle')}</div>
       <div className="convo-ask-more">
-        <button type="button" className="btn btn-primary convo-ask-go" disabled={busy} onClick={() => void releaseToTerminal()}>
+        <button type="button" className="btn btn-primary convo-ask-go" disabled={controlsDisabled} onClick={() => void releaseToTerminal()}>
           {t('permHook.handleInTerminal')}
         </button>
       </div>

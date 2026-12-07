@@ -193,4 +193,128 @@ const complexEl = cx.parseCodexElicitationRequest({
 assert.ok(complexEl && complexEl.complex && !complexEl.simple)
 assert.equal(complexEl.url, 'https://github.com/login/device')
 
+// 7. B10: empty, missing, or unrecognized available_decisions must ONLY allow cancel (+ terminal fallback), NOT all 4.
+for (const badDecisions of [[], undefined, 'invalid', ['acceptWithExecpolicyAmendment']]) {
+  const v = cx.parseCodexCommandRequest({
+    id: 'cx-b10',
+    agent_kind: 'codex',
+    tool_name: 'codex.command',
+    tool_input: {
+      kind: 'command',
+      command: 'echo hi',
+      ...(badDecisions !== undefined ? { available_decisions: badDecisions } : {}),
+    },
+    created_at_ms: 1,
+    expires_at_ms: 0,
+  })
+  assert.ok(v)
+  assert.deepEqual(
+    v.decisions.map((d) => d.behavior),
+    ['cancel'],
+    `B10: expected only ['cancel'] for available_decisions=${JSON.stringify(badDecisions)}`,
+  )
+  assert.equal(v.fallbackOnly, true)
+}
+
+// 8. B11: enum values must NOT be trimmed, and empty-string enum option must work without colliding with placeholder.
+const spacedEnumFields = [
+  {
+    name: 'mode',
+    type: 'enum',
+    required: true,
+    options: [
+      { value: ' x ', label: 'Spaced X' },
+      { value: 'x', label: 'Plain X' },
+      { value: '', label: 'Empty' },
+    ],
+  },
+]
+const initSpaced = cx.initialElicitationFormValues(spacedEnumFields)
+assert.equal(initSpaced.mode, undefined, 'B11: unset enum must not default to empty string')
+const builtSpaced = cx.buildElicitationFormPayload(spacedEnumFields, { mode: ' x ' })
+assert.equal(builtSpaced.valid, true, 'B11: " x " must be valid without trimming')
+assert.equal(builtSpaced.payload.mode, ' x ', 'B11: " x " must be preserved verbatim')
+const builtEmpty = cx.buildElicitationFormPayload(spacedEnumFields, { mode: '' })
+assert.equal(builtEmpty.valid, true, 'B11: explicit empty-string enum option must be valid')
+assert.equal(builtEmpty.payload.mode, '', 'B11: explicit empty-string enum option preserved')
+
+// 9. B7: expired Codex request must not be held once expires_at_ms <= nowMs, and submit error classifier must collapse on session_ended / not_found / already_resolved.
+assert.equal(
+  permLogic.isPermissionRequestHeld(
+    { id: 'cx-exp', agent_kind: 'codex', tool_name: 'codex.question', created_at_ms: 1000, expires_at_ms: 2000 },
+    2000,
+  ),
+  false,
+  'B7: expired Codex request must not be held',
+)
+assert.equal(typeof cx.classifyCodexPermSubmitError, 'function', 'B7: classifyCodexPermSubmitError must exist')
+assert.equal(cx.classifyCodexPermSubmitError('session_ended').collapse, true)
+assert.equal(cx.classifyCodexPermSubmitError('session_ended').statusKey, 'permHook.alreadyElsewhereOrExpired')
+assert.equal(cx.classifyCodexPermSubmitError('not_found').collapse, true)
+assert.equal(cx.classifyCodexPermSubmitError('not_found').statusKey, 'permHook.alreadyElsewhereOrExpired')
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'timeout').collapse, true)
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'timeout').statusKey, 'permHook.alreadyElsewhereOrExpired')
+assert.equal(cx.classifyCodexPermSubmitError('already_resolved', 'terminal').statusKey, 'permHook.alreadyTerminal')
+assert.equal(cx.classifyCodexPermSubmitError('host_error').collapse, false)
+
+// 10. B12, B13, B14 source & i18n checks.
+i18n.setLang('zh-CN')
+assert.ok(i18n.hasKey('permHook.alreadyElsewhereOrExpired'))
+assert.ok(i18n.hasKey('permHook.codex.fallbackTitle'))
+assert.ok(!i18n.t('permHook.codex.fallbackTitle').includes('tool_name'))
+i18n.setLang('en')
+assert.ok(i18n.hasKey('permHook.alreadyElsewhereOrExpired'))
+assert.ok(i18n.hasKey('permHook.codex.fallbackTitle'))
+
+const cardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/codexPermCard.tsx', import.meta.url)), 'utf8')
+assert.ok(!cardSrc.includes('{request.tool_name}'), 'B14: fallback card must not render internal request.tool_name')
+assert.ok(cardSrc.includes("t('permHook.codex.fallbackTitle')"), 'B14: fallback card must use localized fallbackTitle')
+assert.ok(cardSrc.includes('keep={codexQuestionDraftKey('), 'B12: OwnBox must pass per-question keep key')
+assert.ok(cardSrc.includes('key={codexQuestionDraftKey('), 'B12: OwnBox must pass per-question React key')
+
+const cssSrc = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+assert.match(cssSrc, /\.convo-ask-tabs li\s*\{[^}]*max-width:\s*100%/, 'B13: .convo-ask-tabs li must constrain max-width: 100%')
+assert.match(cssSrc, /\.convo-ask-tabs li\s*>\s*button\s*\{[^}]*text-overflow:\s*ellipsis/, 'B13: .convo-ask-tabs li > button must truncate/wrap long headers')
+
+// 11. Step line bug: while an approval card is pending and agent.status is still 'working',
+// the work item must have live=true and moving=false so the step line shows "等你批准" (not "正在运行").
+const convoItemsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/convoItems.ts', import.meta.url)), 'utf8')
+assert.ok(convoItemsSrc.includes('export function resolveWorkRunningState'), 'Step line: resolveWorkRunningState must be exported')
+const convoItems = await import(
+  toDataUrl(
+    convoItemsSrc.replace(/from '\.\/[^']+'/g, (m) => {
+      const target = m.slice(6, -1)
+      return `from '${toDataUrl(readFileSync(fileURLToPath(new URL(`../src/terminal/${target}.ts`, import.meta.url)), 'utf8'))}'`
+    }),
+  ),
+)
+const pendingPhase = convoItems.resolveWorkRunningState('working', true)
+assert.deepEqual(pendingPhase, { working: false, waits: true })
+const approvedPhase = convoItems.resolveWorkRunningState('working', false)
+assert.deepEqual(approvedPhase, { working: true, waits: false })
+
+const sampleEntries = [
+  { role: 'user', parts: [{ kind: 'text', text: 'run touch' }] },
+  {
+    role: 'assistant',
+    parts: [
+      {
+        kind: 'tool',
+        tool: { id: 'call_1', name: 'exec_command', detail: 'touch /home/alice/approved.flag', done: false },
+      },
+    ],
+  },
+]
+const itemsWaiting = convoItems.items(sampleEntries, pendingPhase.working || pendingPhase.waits, pendingPhase.working)
+const workWaiting = itemsWaiting.find((x) => x.kind === 'work')
+assert.ok(workWaiting && workWaiting.busy, 'expected busy tool item while waiting for approval')
+assert.equal(workWaiting.live, true)
+assert.equal(workWaiting.moving, false, 'step line must be asks (moving=false -> 等你批准) while awaiting approval')
+
+const itemsRunning = convoItems.items(sampleEntries, approvedPhase.working || approvedPhase.waits, approvedPhase.working)
+const workRunning = itemsRunning.find((x) => x.kind === 'work')
+assert.ok(workRunning && workRunning.busy)
+assert.equal(workRunning.live, true)
+assert.equal(workRunning.moving, true, 'step line must switch to moving=true (正在运行) after approval')
+
 console.log('test-codex-perm: ok')

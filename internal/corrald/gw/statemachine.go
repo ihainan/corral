@@ -588,9 +588,36 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 				item == "reads:"+proto.ReadProc {
 				return false
 			}
+		case proto.MethodCodexWatchThreads, proto.ReadCodexAppServer:
+			if item == "actions:"+proto.ActionAnswerCard ||
+				item == "reads:"+proto.ReadCodexAppServer ||
+				item == "egress:"+proto.EgressCodexAppServer ||
+				strings.HasPrefix(item, "reads:pane-screen:") ||
+				item == "reads:"+proto.ReadProc {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+func manifestHasCodexAppServer(m proto.Manifest) bool {
+	hasRead := false
+	for _, r := range m.Reads {
+		if r == proto.ReadCodexAppServer {
+			hasRead = true
+			break
+		}
+	}
+	if !hasRead {
+		return false
+	}
+	for _, e := range m.Egress {
+		if e == proto.EgressCodexAppServer {
+			return true
+		}
+	}
+	return false
 }
 
 // ShouldRollbackOnCrash reports whether repeated abnormal exits after an update

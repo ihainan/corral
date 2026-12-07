@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -29,6 +31,7 @@ const (
 	codexMinMinor          = 164
 	codexRPCReadLimit      = 4 << 20
 	codexRPCTimeout        = 8 * time.Second
+	codexWriteTimeout      = 5 * time.Second
 	codexUnsubscribeWait   = 2 * time.Second
 	codexDialTimeout       = 5 * time.Second
 	codexReconnectInitial  = 2 * time.Second
@@ -47,9 +50,11 @@ type CodexBridgeOptions struct {
 	UID              uint32
 	CheckUID         bool
 	Reader           *capReader
+	Validator        *PathValidator
 	Perms            *PermissionRegistry
 	Logger           *slog.Logger
 	SocketPathFn     func(codexHome string) string
+	WriteTimeout     time.Duration
 	ReconnectInitial time.Duration
 	ReconnectMax     time.Duration
 	FailedRetryAfter time.Duration
@@ -65,17 +70,22 @@ type CodexBridge struct {
 	uid              uint32
 	checkUID         bool
 	rd               *capReader
+	val              *PathValidator
 	perms            *PermissionRegistry
 	log              *slog.Logger
 	socketPathFn     func(codexHome string) string
+	dialFn           func(ctx context.Context, sockPath string, timeout time.Duration, checkUID bool, uid uint32) (*websocket.Conn, error)
+	writeTimeout     time.Duration
 	reconnectInitial time.Duration
 	reconnectMax     time.Duration
 	failedRetryAfter time.Duration
+	beforeRegisterFn func() // test-only hook invoked just before RegisterExternal
 
 	mu          sync.Mutex
 	closed      bool
 	connThreads map[any][]proto.CodexWatchThread
 	clients     map[string]*codexSocketClient // keyed by normalized codexHome
+	wg          sync.WaitGroup
 }
 
 // NewCodexBridge creates an idle CodexBridge with zero background goroutines
@@ -97,6 +107,10 @@ func NewCodexBridge(opts CodexBridgeOptions) *CodexBridge {
 	if failRetry <= 0 {
 		failRetry = codexFailedRetryAfter
 	}
+	writeTO := opts.WriteTimeout
+	if writeTO <= 0 {
+		writeTO = codexWriteTimeout
+	}
 	sockFn := opts.SocketPathFn
 	if sockFn == nil {
 		sockFn = defaultCodexControlSocket
@@ -106,9 +120,12 @@ func NewCodexBridge(opts CodexBridgeOptions) *CodexBridge {
 		uid:              opts.UID,
 		checkUID:         opts.CheckUID,
 		rd:               rd,
+		val:              opts.Validator,
 		perms:            opts.Perms,
 		log:              opts.Logger,
 		socketPathFn:     sockFn,
+		dialFn:           dialCodexUnixWebSocket,
+		writeTimeout:     writeTO,
 		reconnectInitial: reconnInit,
 		reconnectMax:     reconnMax,
 		failedRetryAfter: failRetry,
@@ -136,7 +153,17 @@ func (b *CodexBridge) normalizeCodexHome(raw string) string {
 	if !isCleanAbsPath(raw) || strings.ContainsAny(raw, "\x00\r\n") {
 		return ""
 	}
-	return strings.TrimRight(filepath.Clean(raw), "/")
+	clean := strings.TrimRight(filepath.Clean(raw), "/")
+	if clean == "" {
+		return ""
+	}
+	if def := b.defaultCodexHome(); def != "" && clean == def {
+		return clean
+	}
+	if b.val != nil && b.val.HasCodexHome(clean) {
+		return clean
+	}
+	return ""
 }
 
 // UpdateConn replaces the watched Codex thread set for conn and reconciles
@@ -211,6 +238,7 @@ func (b *CodexBridge) UpdateConn(conn any, threads []proto.CodexWatchThread) int
 		if _, exists := b.clients[home]; !exists {
 			cl := newCodexSocketClient(b, home, desired)
 			b.clients[home] = cl
+			b.wg.Add(1)
 			cl.start()
 		}
 	}
@@ -224,6 +252,67 @@ func (b *CodexBridge) UpdateConn(conn any, threads []proto.CodexWatchThread) int
 		cl.stop()
 	}
 	return total
+}
+
+// WatchedCount returns the current number of unique watched threads across all
+// active connections.
+func (b *CodexBridge) WatchedCount() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	seen := make(map[string]struct{})
+	for _, list := range b.connThreads {
+		for _, t := range list {
+			seen[t.CodexHome+"\x00"+t.ThreadID] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// onThreadClosed handles a thread/closed notification from cl without blocking
+// cl's readLoop: removes the closed thread from desired subscriptions and
+// cancels cl asynchronously if no watched threads remain for codexHome.
+func (b *CodexBridge) onThreadClosed(cl *codexSocketClient, codexHome, tid string) {
+	if b == nil || cl == nil || tid == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.closed || b.clients[codexHome] != cl {
+		b.mu.Unlock()
+		return
+	}
+	for conn, list := range b.connThreads {
+		filtered := list[:0]
+		for _, item := range list {
+			if item.CodexHome == codexHome && item.ThreadID == tid {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		if len(filtered) == 0 {
+			delete(b.connThreads, conn)
+		} else {
+			b.connThreads[conn] = filtered
+		}
+	}
+	desired := make(map[string]string)
+	for _, list := range b.connThreads {
+		for _, item := range list {
+			if item.CodexHome == codexHome {
+				desired[item.ThreadID] = item.LaunchToken
+			}
+		}
+	}
+	if len(desired) == 0 {
+		delete(b.clients, codexHome)
+		cl.setDesired(nil)
+		cl.cancel()
+	} else {
+		cl.setDesired(desired)
+	}
+	b.mu.Unlock()
 }
 
 // DetachConn removes all watched Codex threads associated with conn.
@@ -257,6 +346,7 @@ func (b *CodexBridge) Close() {
 	for _, cl := range clients {
 		cl.stop()
 	}
+	b.wg.Wait()
 }
 
 // codexVersionCaps records capabilities probed from InitializeResponse.
@@ -274,7 +364,7 @@ func probeCodexVersion(userAgent string, experimentalAPI bool) codexVersionCaps 
 	caps := codexVersionCaps{
 		userAgent:          strings.TrimSpace(userAgent),
 		experimentalAPI:    experimentalAPI,
-		supportsStructured: true,
+		supportsStructured: false,
 	}
 	m := codexSemverRe.FindStringSubmatch(caps.userAgent)
 	if m == nil {
@@ -290,8 +380,8 @@ func probeCodexVersion(userAgent string, experimentalAPI bool) codexVersionCaps 
 	caps.minor = minV
 	caps.patch = pat
 	caps.hasVersion = true
-	if maj < codexMinMajor || (maj == codexMinMajor && minV < codexMinMinor) {
-		caps.supportsStructured = false
+	if maj > codexMinMajor || (maj == codexMinMajor && minV >= codexMinMinor) {
+		caps.supportsStructured = true
 	}
 	return caps
 }
@@ -373,7 +463,8 @@ type codexSocketClient struct {
 
 	connMu   sync.Mutex
 	ws       *websocket.Conn
-	writeMu  sync.Mutex
+	connGen  uint64
+	writeSem chan struct{}
 	nextID   atomic.Int64
 	waiters  map[string]*codexRPCWaiter
 	waiterMu sync.Mutex
@@ -385,6 +476,8 @@ func newCodexSocketClient(bridge *CodexBridge, codexHome string, initial map[str
 	for k, v := range initial {
 		cp[k] = v
 	}
+	wsem := make(chan struct{}, 1)
+	wsem <- struct{}{}
 	return &codexSocketClient{
 		bridge:     bridge,
 		codexHome:  codexHome,
@@ -397,6 +490,7 @@ func newCodexSocketClient(bridge *CodexBridge, codexHome string, initial map[str
 		subscribed: make(map[string]bool),
 		failedAt:   make(map[string]time.Time),
 		fileCache:  make(map[string][]codexFileChangeSummary),
+		writeSem:   wsem,
 		waiters:    make(map[string]*codexRPCWaiter),
 	}
 }
@@ -412,6 +506,11 @@ func (c *codexSocketClient) setDesired(desired map[string]string) {
 	}
 	c.mu.Lock()
 	c.desired = cp
+	for tid := range c.failedAt {
+		if _, wanted := cp[tid]; !wanted {
+			delete(c.failedAt, tid)
+		}
+	}
 	c.mu.Unlock()
 	c.wake()
 }
@@ -446,7 +545,18 @@ func (c *codexSocketClient) launchTokenForThread(threadID string) (string, bool)
 	return tok, ok
 }
 
+func (c *codexSocketClient) isConnActive(ws *websocket.Conn, gen uint64) bool {
+	if ws == nil {
+		return false
+	}
+	c.connMu.Lock()
+	ok := c.ws != nil && c.ws == ws && c.connGen == gen
+	c.connMu.Unlock()
+	return ok
+}
+
 func (c *codexSocketClient) run() {
+	defer c.bridge.wg.Done()
 	defer close(c.done)
 	defer c.bridge.perms.ResolveExternalByPrefix(codexSocketPrefix(c.codexHome), proto.PermissionReasonClosed)
 
@@ -479,19 +589,26 @@ func (c *codexSocketClient) run() {
 }
 
 func (c *codexSocketClient) dialControlSocket(ctx context.Context) (*websocket.Conn, error) {
-	info, err := c.bridge.rd.stat(proto.ReadCodexAppServer, c.sockPath)
+	resolved, err := c.bridge.rd.evalSymlinks(proto.ReadCodexAppServer, c.sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("codex control socket unavailable: %w", err)
+	}
+	info, err := c.bridge.rd.lstat(proto.ReadCodexAppServer, resolved)
 	if err != nil {
 		return nil, fmt.Errorf("codex control socket unavailable: %w", err)
 	}
 	if info.Mode()&os.ModeSocket == 0 {
 		return nil, errors.New("codex control path is not a unix socket")
 	}
-	if c.bridge.checkUID && !c.bridge.rd.ownedByUID(proto.ReadCodexAppServer, c.sockPath, c.bridge.uid) {
-		return nil, errors.New("codex control socket not owned by user")
+	if c.bridge.checkUID {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != c.bridge.uid {
+			return nil, errors.New("codex control socket not owned by user")
+		}
 	}
 	assertDeclaredEgress(proto.EgressCodexAppServer)
 
-	ws, err := dialCodexUnixWebSocket(ctx, c.sockPath, codexDialTimeout)
+	ws, err := c.bridge.dialFn(ctx, resolved, codexDialTimeout, c.bridge.checkUID, c.bridge.uid)
 	if err != nil {
 		return nil, err
 	}
@@ -505,31 +622,42 @@ func (c *codexSocketClient) runSession() error {
 		return err
 	}
 	c.connMu.Lock()
+	c.connGen++
+	gen := c.connGen
 	c.ws = ws
 	c.connMu.Unlock()
 
 	readCtx, readCancel := context.WithCancel(context.Background())
+	readDone := make(chan struct{})
+	readErrCh := make(chan error, 1)
+	go func() {
+		defer close(readDone)
+		readErrCh <- c.readLoop(readCtx, ws, gen)
+	}()
+
 	connAlive := true
 	defer func() {
 		if connAlive {
 			c.unsubscribeAllBestEffort(ws)
 		}
 		c.connMu.Lock()
-		c.ws = nil
+		if c.ws == ws {
+			c.ws = nil
+		}
 		c.connMu.Unlock()
-		_ = ws.Close(websocket.StatusNormalClosure, "corrald disconnect")
 		readCancel()
+		_ = ws.Close(websocket.StatusNormalClosure, "corrald disconnect")
+		_ = ws.CloseNow()
 		c.failAllWaiters(errors.New("codex app-server connection closed"))
+		// Wait for readLoop to finish completely before clearing state and
+		// letting run() resolve pending requests, so an old readLoop can never
+		// register a stale card after cleanup.
+		<-readDone
 		c.mu.Lock()
 		c.subscribed = make(map[string]bool)
 		c.failedAt = make(map[string]time.Time)
 		c.fileCache = make(map[string][]codexFileChangeSummary)
 		c.mu.Unlock()
-	}()
-
-	readErrCh := make(chan error, 1)
-	go func() {
-		readErrCh <- c.readLoop(readCtx, ws)
 	}()
 
 	caps, err := c.handshake(c.ctx)
@@ -627,16 +755,18 @@ func (c *codexSocketClient) handshake(ctx context.Context) (codexVersionCaps, er
 		}
 		if rpcErr != nil {
 			lastErr = rpcErr
-			// Only retry with narrower capabilities when initialize rejected params.
-			if strings.Contains(strings.ToLower(rpcErr.Message), "already initialized") {
-				return probeCodexVersion("", att.experimental), nil
-			}
 			continue
+		}
+		trimmedRes := bytes.TrimSpace(res)
+		if len(trimmedRes) == 0 || trimmedRes[0] != '{' {
+			return codexVersionCaps{}, errors.New("invalid initialize response: expected JSON object")
 		}
 		var initResp struct {
 			UserAgent string `json:"userAgent"`
 		}
-		_ = json.Unmarshal(res, &initResp)
+		if err := json.Unmarshal(trimmedRes, &initResp); err != nil {
+			return codexVersionCaps{}, fmt.Errorf("invalid initialize response: %w", err)
+		}
 		return probeCodexVersion(initResp.UserAgent, att.experimental), nil
 	}
 	if lastErr == nil {
@@ -653,6 +783,11 @@ func (c *codexSocketClient) reconcileThreads(ctx context.Context) error {
 	for tid := range c.subscribed {
 		if _, wanted := desired[tid]; !wanted {
 			toUnsub = append(toUnsub, tid)
+		}
+	}
+	for tid := range c.failedAt {
+		if _, wanted := desired[tid]; !wanted {
+			delete(c.failedAt, tid)
 		}
 	}
 	now := time.Now()
@@ -672,13 +807,15 @@ func (c *codexSocketClient) reconcileThreads(ctx context.Context) error {
 	sort.Strings(toSub)
 
 	for _, tid := range toUnsub {
-		_, _, err := c.call(ctx, "thread/unsubscribe", map[string]any{"threadId": tid})
+		// Clear local state and resolve pending permissions BEFORE calling
+		// thread/unsubscribe so an answer cannot succeed while unsubscribe is in flight.
 		c.mu.Lock()
 		delete(c.subscribed, tid)
 		delete(c.failedAt, tid)
 		c.deleteFileCacheForThreadLocked(tid)
 		c.mu.Unlock()
 		c.bridge.perms.ResolveExternalByPrefix(codexThreadPrefix(c.codexHome, tid), proto.PermissionReasonClosed)
+		_, _, err := c.call(ctx, "thread/unsubscribe", map[string]any{"threadId": tid})
 		if err != nil && ctx.Err() != nil {
 			return err
 		}
@@ -694,7 +831,9 @@ func (c *codexSocketClient) reconcileThreads(ctx context.Context) error {
 		if rpcErr != nil {
 			// Thread may be running in embedded mode or not loaded yet; keep screen path.
 			c.mu.Lock()
-			c.failedAt[tid] = time.Now()
+			if _, stillWanted := c.desired[tid]; stillWanted {
+				c.failedAt[tid] = time.Now()
+			}
 			c.mu.Unlock()
 			if c.bridge.log != nil {
 				c.bridge.log.Debug("codex thread/resume unavailable; keeping screen path", "thread_id", tid, "code", rpcErr.Code)
@@ -713,6 +852,7 @@ func (c *codexSocketClient) unsubscribeAllBestEffort(ws *websocket.Conn) {
 	if ws == nil {
 		return
 	}
+	c.bridge.perms.ResolveExternalByPrefix(codexSocketPrefix(c.codexHome), proto.PermissionReasonClosed)
 	c.mu.Lock()
 	tids := make([]string, 0, len(c.subscribed))
 	for tid := range c.subscribed {
@@ -738,21 +878,44 @@ func (c *codexSocketClient) writeJSON(ctx context.Context, ws *websocket.Conn, p
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return ws.Write(ctx, websocket.MessageText, b)
+	writeTO := c.bridge.writeTimeout
+	if writeTO <= 0 {
+		writeTO = codexWriteTimeout
+	}
+	writeCtx := ctx
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > writeTO {
+		writeCtx, cancel = context.WithTimeout(ctx, writeTO)
+		defer cancel()
+	}
+	select {
+	case <-c.writeSem:
+	case <-writeCtx.Done():
+		return writeCtx.Err()
+	}
+	defer func() {
+		c.writeSem <- struct{}{}
+	}()
+	if err := ws.Write(writeCtx, websocket.MessageText, b); err != nil {
+		if writeCtx.Err() != nil {
+			_ = ws.CloseNow()
+		}
+		return err
+	}
+	return nil
 }
 
-func (c *codexSocketClient) sendServerResponse(rawID json.RawMessage, result any) error {
+func (c *codexSocketClient) sendServerResponse(expectedWS *websocket.Conn, expectedGen uint64, rawID json.RawMessage, result any) error {
 	c.connMu.Lock()
 	ws := c.ws
+	gen := c.connGen
 	c.connMu.Unlock()
-	if ws == nil {
-		return errors.New("codex app-server disconnected")
+	if ws == nil || ws != expectedWS || gen != expectedGen {
+		return errors.New("codex app-server connection replaced or disconnected")
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, codexRPCTimeout)
 	defer cancel()
-	return c.writeJSON(ctx, ws, struct {
+	return c.writeJSON(ctx, expectedWS, struct {
 		ID     json.RawMessage `json:"id"`
 		Result any             `json:"result"`
 	}{
@@ -828,7 +991,7 @@ type codexWireFrame struct {
 	Error  *codexJSONRPCErrorObj `json:"error,omitempty"`
 }
 
-func (c *codexSocketClient) readLoop(ctx context.Context, ws *websocket.Conn) error {
+func (c *codexSocketClient) readLoop(ctx context.Context, ws *websocket.Conn, connGen uint64) error {
 	for {
 		msgType, data, err := ws.Read(ctx)
 		if err != nil {
@@ -850,6 +1013,14 @@ func (c *codexSocketClient) readLoop(ctx context.Context, ws *websocket.Conn) er
 			w := c.waiters[idKey]
 			c.waiterMu.Unlock()
 			if w != nil {
+				hasResult := len(bytes.TrimSpace(frame.Result)) > 0
+				if frame.Error == nil && !hasResult {
+					select {
+					case w.ch <- codexRPCOutcome{err: errors.New("codex rpc response missing result and error")}:
+					default:
+					}
+					continue
+				}
 				if frame.Error == nil && w.onResult != nil {
 					w.onResult(frame.Result)
 				}
@@ -861,7 +1032,7 @@ func (c *codexSocketClient) readLoop(ctx context.Context, ws *websocket.Conn) er
 		case !hasID && frame.Method != "":
 			c.handleNotification(frame.Method, frame.Params)
 		case hasID && frame.Method != "":
-			c.handleServerRequest(frame.ID, frame.Method, frame.Params)
+			c.handleServerRequest(ws, connGen, frame.ID, frame.Method, frame.Params)
 		}
 	}
 }
@@ -936,9 +1107,11 @@ func (c *codexSocketClient) handleNotification(method string, params json.RawMes
 			tid := strings.ToLower(strings.TrimSpace(p.ThreadID))
 			c.mu.Lock()
 			delete(c.subscribed, tid)
+			delete(c.failedAt, tid)
 			c.deleteFileCacheForThreadLocked(tid)
 			c.mu.Unlock()
 			c.bridge.perms.ResolveExternalByPrefix(codexThreadPrefix(c.codexHome, tid), proto.PermissionReasonClosed)
+			c.bridge.onThreadClosed(c, c.codexHome, tid)
 		}
 	}
 }
@@ -1055,7 +1228,7 @@ func parseCodexPatchKind(raw json.RawMessage) (kind, movePath string) {
 	return "update", ""
 }
 
-func (c *codexSocketClient) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
+func (c *codexSocketClient) handleServerRequest(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, method string, params json.RawMessage) {
 	idCopy := append(json.RawMessage(nil), bytes.TrimSpace(rawID)...)
 	reqKey := canonicalCodexReqID(idCopy)
 	if reqKey == "" {
@@ -1064,19 +1237,37 @@ func (c *codexSocketClient) handleServerRequest(rawID json.RawMessage, method st
 
 	switch method {
 	case "item/commandExecution/requestApproval":
-		c.handleCommandApproval(idCopy, reqKey, params)
+		c.handleCommandApproval(ws, connGen, idCopy, reqKey, params)
 	case "item/fileChange/requestApproval":
-		c.handleFileChangeApproval(idCopy, reqKey, params)
+		c.handleFileChangeApproval(ws, connGen, idCopy, reqKey, params)
 	case "item/tool/requestUserInput":
-		c.handleToolUserInput(idCopy, reqKey, params)
+		c.handleToolUserInput(ws, connGen, idCopy, reqKey, params)
 	case "item/permissions/requestApproval":
-		c.handlePermissionsApproval(idCopy, reqKey, params)
+		c.handlePermissionsApproval(ws, connGen, idCopy, reqKey, params)
 	case "mcpServer/elicitation/request":
-		c.handleMcpElicitation(idCopy, reqKey, params)
+		c.handleMcpElicitation(ws, connGen, idCopy, reqKey, params)
 	}
 }
 
-func (c *codexSocketClient) handleCommandApproval(rawID json.RawMessage, reqKey string, params json.RawMessage) {
+func (c *codexSocketClient) registerExternalRequest(
+	ws *websocket.Conn,
+	connGen uint64,
+	info proto.PermissionRequestInfo,
+	externalKey string,
+	ttl time.Duration,
+	validate func(proto.PermissionDecideParams) error,
+	respond func(proto.PermissionDecideParams) error,
+) {
+	if c.bridge.beforeRegisterFn != nil {
+		c.bridge.beforeRegisterFn()
+	}
+	if !c.isConnActive(ws, connGen) {
+		return
+	}
+	c.bridge.perms.RegisterExternalWithTTL(info, externalKey, ttl, validate, respond)
+}
+
+func (c *codexSocketClient) handleCommandApproval(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
 		Kind                   string            `json:"kind"`
 		ThreadID               string            `json:"threadId"`
@@ -1137,20 +1328,20 @@ func (c *codexSocketClient) handleCommandApproval(rawID json.RawMessage, reqKey 
 		if err != nil {
 			return err
 		}
-		return c.sendServerResponse(rawID, map[string]any{"decision": dec})
+		return c.sendServerResponse(ws, connGen, rawID, map[string]any{"decision": dec})
 	}
 
-	c.bridge.perms.RegisterExternal(proto.PermissionRequestInfo{
+	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
 		ToolName:    proto.CodexToolCommand,
 		ToolInput:   toolInput,
-	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), validate, respond)
+	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), 0, validate, respond)
 }
 
-func (c *codexSocketClient) handleFileChangeApproval(rawID json.RawMessage, reqKey string, params json.RawMessage) {
+func (c *codexSocketClient) handleFileChangeApproval(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
 		ThreadID  string            `json:"threadId"`
 		TurnID    string            `json:"turnId"`
@@ -1192,16 +1383,16 @@ func (c *codexSocketClient) handleFileChangeApproval(rawID json.RawMessage, reqK
 		if err != nil {
 			return err
 		}
-		return c.sendServerResponse(rawID, map[string]any{"decision": dec})
+		return c.sendServerResponse(ws, connGen, rawID, map[string]any{"decision": dec})
 	}
 
-	c.bridge.perms.RegisterExternal(proto.PermissionRequestInfo{
+	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		ToolName:    proto.CodexToolFileChange,
 		ToolInput:   toolInput,
-	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), validate, respond)
+	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), 0, validate, respond)
 }
 
 func marshalFileChangeToolInput(files []codexFileChangeSummary, reason, grantRoot, itemID string) json.RawMessage {
@@ -1252,7 +1443,7 @@ type codexUserInputQuestion struct {
 	Options  []codexUserInputOption `json:"options,omitempty"`
 }
 
-func (c *codexSocketClient) handleToolUserInput(rawID json.RawMessage, reqKey string, params json.RawMessage) {
+func (c *codexSocketClient) handleToolUserInput(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
 		ThreadID         string `json:"threadId"`
 		TurnID           string `json:"turnId"`
@@ -1354,6 +1545,16 @@ func (c *codexSocketClient) handleToolUserInput(rawID json.RawMessage, reqKey st
 		}
 	}
 
+	var ttl time.Duration
+	if p.AutoResolutionMs != nil && *p.AutoResolutionMs > 0 {
+		const maxTTLMs = int64(math.MaxInt64) / int64(time.Millisecond)
+		ms := *p.AutoResolutionMs
+		if ms > maxTTLMs {
+			ms = maxTTLMs
+		}
+		ttl = time.Duration(ms) * time.Millisecond
+	}
+
 	validate := func(dp proto.PermissionDecideParams) error {
 		_, err := buildResult(dp)
 		return err
@@ -1363,19 +1564,19 @@ func (c *codexSocketClient) handleToolUserInput(rawID json.RawMessage, reqKey st
 		if err != nil {
 			return err
 		}
-		return c.sendServerResponse(rawID, res)
+		return c.sendServerResponse(ws, connGen, rawID, res)
 	}
 
-	c.bridge.perms.RegisterExternal(proto.PermissionRequestInfo{
+	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		ToolName:    proto.CodexToolQuestion,
 		ToolInput:   toolInput,
-	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), validate, respond)
+	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), ttl, validate, respond)
 }
 
-func (c *codexSocketClient) handlePermissionsApproval(rawID json.RawMessage, reqKey string, params json.RawMessage) {
+func (c *codexSocketClient) handlePermissionsApproval(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
 		ThreadID    string          `json:"threadId"`
 		TurnID      string          `json:"turnId"`
@@ -1434,17 +1635,17 @@ func (c *codexSocketClient) handlePermissionsApproval(rawID json.RawMessage, req
 		if err != nil {
 			return err
 		}
-		return c.sendServerResponse(rawID, res)
+		return c.sendServerResponse(ws, connGen, rawID, res)
 	}
 
-	c.bridge.perms.RegisterExternal(proto.PermissionRequestInfo{
+	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
 		ToolName:    proto.CodexToolPermissions,
 		ToolInput:   toolInput,
-	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), validate, respond)
+	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), 0, validate, respond)
 }
 
 func grantedPermissionsFromRequest(raw json.RawMessage) map[string]any {
@@ -1611,32 +1812,44 @@ func parseSimpleElicitationField(name string, raw json.RawMessage, required bool
 }
 
 func validateSimpleElicitationContent(fields []codexSimpleElicitationField, raw json.RawMessage) (map[string]any, error) {
-	if len(fields) == 0 {
-		return map[string]any{}, nil
-	}
-	var wrapper struct {
-		Content map[string]any `json:"content"`
-	}
-	var values map[string]any
 	trimmed := bytes.TrimSpace(raw)
+	var values map[string]any
 	if len(trimmed) > 0 {
-		if err := json.Unmarshal(trimmed, &wrapper); err == nil && wrapper.Content != nil {
-			values = wrapper.Content
-		} else if err := json.Unmarshal(trimmed, &values); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
 			return nil, errors.New("invalid elicitation form values")
+		}
+		if inner, ok := obj["content"].(map[string]any); ok && len(obj) == 1 {
+			values = inner
+		} else {
+			values = obj
 		}
 	}
 	if values == nil {
 		values = map[string]any{}
 	}
+	byName := make(map[string]codexSimpleElicitationField, len(fields))
+	for _, f := range fields {
+		byName[f.Name] = f
+	}
+	for k := range values {
+		if _, known := byName[k]; !known {
+			return nil, fmt.Errorf("unknown field %q", k)
+		}
+	}
 	out := make(map[string]any, len(fields))
 	for _, f := range fields {
 		val, exists := values[f.Name]
-		if !exists || val == nil {
+		if !exists {
 			if f.Required {
 				return nil, fmt.Errorf("missing required field %q", f.Name)
 			}
 			continue
+		}
+		if val == nil {
+			return nil, fmt.Errorf("field %q cannot be null", f.Name)
 		}
 		switch f.Type {
 		case "string":
@@ -1671,7 +1884,7 @@ func validateSimpleElicitationContent(fields []codexSimpleElicitationField, raw 
 			}
 			out[f.Name] = bv
 		case "number":
-			nv, ok := val.(float64)
+			nv, ok := parseCodexJSONFloat(val)
 			if !ok || math.IsNaN(nv) || math.IsInf(nv, 0) {
 				return nil, fmt.Errorf("field %q must be a number", f.Name)
 			}
@@ -1683,23 +1896,62 @@ func validateSimpleElicitationContent(fields []codexSimpleElicitationField, raw 
 			}
 			out[f.Name] = nv
 		case "integer":
-			nv, ok := val.(float64)
-			if !ok || math.IsNaN(nv) || math.IsInf(nv, 0) || math.Trunc(nv) != nv {
+			iv, rat, ok := parseCodexJSONInt64(val)
+			if !ok {
 				return nil, fmt.Errorf("field %q must be an integer", f.Name)
 			}
-			if f.Minimum != nil && nv < *f.Minimum {
-				return nil, fmt.Errorf("field %q below minimum", f.Name)
+			if f.Minimum != nil {
+				if minR := new(big.Rat).SetFloat64(*f.Minimum); minR != nil && rat.Cmp(minR) < 0 {
+					return nil, fmt.Errorf("field %q below minimum", f.Name)
+				}
 			}
-			if f.Maximum != nil && nv > *f.Maximum {
-				return nil, fmt.Errorf("field %q above maximum", f.Name)
+			if f.Maximum != nil {
+				if maxR := new(big.Rat).SetFloat64(*f.Maximum); maxR != nil && rat.Cmp(maxR) > 0 {
+					return nil, fmt.Errorf("field %q above maximum", f.Name)
+				}
 			}
-			out[f.Name] = int64(nv)
+			out[f.Name] = iv
 		}
 	}
 	return out, nil
 }
 
-func (c *codexSocketClient) handleMcpElicitation(rawID json.RawMessage, reqKey string, params json.RawMessage) {
+func parseCodexJSONFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func parseCodexJSONInt64(v any) (int64, *big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(strings.TrimSpace(n.String()))
+		if !ok || !r.IsInt() || !r.Num().IsInt64() {
+			return 0, nil, false
+		}
+		return r.Num().Int64(), r, true
+	case int64:
+		return n, new(big.Rat).SetInt64(n), true
+	case int:
+		return int64(n), new(big.Rat).SetInt64(int64(n)), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || math.Abs(n) > (1<<53) {
+			return 0, nil, false
+		}
+		iv := int64(n)
+		return iv, new(big.Rat).SetInt64(iv), true
+	default:
+		return 0, nil, false
+	}
+}
+
+func (c *codexSocketClient) handleMcpElicitation(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
 		ThreadID        string          `json:"threadId"`
 		TurnID          string          `json:"turnId"`
@@ -1786,22 +2038,21 @@ func (c *codexSocketClient) handleMcpElicitation(rawID json.RawMessage, reqKey s
 		if err != nil {
 			return err
 		}
-		return c.sendServerResponse(rawID, res)
+		return c.sendServerResponse(ws, connGen, rawID, res)
 	}
 
-	c.bridge.perms.RegisterExternal(proto.PermissionRequestInfo{
+	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		ToolName:    proto.CodexToolElicitation,
 		ToolInput:   toolInput,
-	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), validate, respond)
+	}, codexExternalKey(c.codexHome, p.ThreadID, reqKey), 0, validate, respond)
 }
 
 func extractSimpleCodexDecisions(raw []json.RawMessage) []string {
-	defaults := []string{"accept", "acceptForSession", "decline", "cancel"}
 	if len(raw) == 0 {
-		return defaults
+		return nil
 	}
 	var out []string
 	seen := make(map[string]bool)
@@ -1817,9 +2068,6 @@ func extractSimpleCodexDecisions(raw []json.RawMessage) []string {
 				out = append(out, s)
 			}
 		}
-	}
-	if len(out) == 0 {
-		return defaults
 	}
 	return out
 }
@@ -1838,7 +2086,13 @@ func mapCodexApprovalBehavior(behavior string, allowed map[string]bool) (string,
 	default:
 		return "", fmt.Errorf("invalid codex approval behavior %q", behavior)
 	}
-	if len(allowed) > 0 && !allowed[dec] {
+	if len(allowed) == 0 {
+		if dec != "cancel" {
+			return "", fmt.Errorf("decision %q is not available for this request", dec)
+		}
+		return dec, nil
+	}
+	if !allowed[dec] {
 		return "", fmt.Errorf("decision %q is not available for this request", dec)
 	}
 	return dec, nil

@@ -24,6 +24,7 @@ export interface CodexCommandView {
   reason: string
   networkHost?: string
   decisions: CodexDecisionOption[]
+  fallbackOnly: boolean
 }
 
 export interface CodexFileChangeItem {
@@ -126,9 +127,51 @@ function asStr(v: unknown): string {
   return typeof v === 'string' ? v : ''
 }
 
-function parseDecisions(raw: unknown): CodexDecisionOption[] {
+const CODEX_FALLBACK_DECISIONS: readonly CodexDecisionOption[] = [
+  { behavior: 'cancel', labelKey: 'permHook.cancelTurn' },
+]
+
+export function codexPermDeadlineMs(req: ConvoPermissionRequest | undefined | null, nowMs: number): number {
+  if (!req || req.expires_at_ms <= 0) return 0
+  if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
+    return nowMs + Math.max(0, req.remaining_ms)
+  }
+  return req.expires_at_ms
+}
+
+export interface CodexPermSubmitErrorAction {
+  collapse: boolean
+  statusKey?: 'permHook.alreadyTerminal' | 'permHook.alreadyHere' | 'permHook.alreadyElsewhereOrExpired'
+  errorKey?: 'permHook.unavailable'
+  doneReason?: string
+}
+
+export function classifyCodexPermSubmitError(code: string | undefined, resolvedBy?: string): CodexPermSubmitErrorAction {
+  if (code === 'already_resolved') {
+    if (resolvedBy === 'terminal') {
+      return { collapse: true, statusKey: 'permHook.alreadyTerminal', doneReason: 'terminal' }
+    }
+    if (resolvedBy === 'corral') {
+      return { collapse: true, statusKey: 'permHook.alreadyHere', doneReason: 'corral' }
+    }
+    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: resolvedBy || 'closed' }
+  }
+  if (code === 'not_found' || code === 'session_ended') {
+    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: 'closed' }
+  }
+  if (code === 'hook_unavailable') {
+    return { collapse: false, errorKey: 'permHook.unavailable', doneReason: 'disconnected' }
+  }
+  return { collapse: false }
+}
+
+export function codexQuestionDraftKey(requestId: string, questionId: string, index: number): string {
+  return `codex:${requestId}:${questionId}:${index}`
+}
+
+function parseDecisions(raw: unknown): { decisions: CodexDecisionOption[]; fallbackOnly: boolean } {
   if (!Array.isArray(raw) || raw.length === 0) {
-    return [...CODEX_ALL_DECISIONS]
+    return { decisions: [...CODEX_FALLBACK_DECISIONS], fallbackOnly: true }
   }
   const out: CodexDecisionOption[] = []
   const seen = new Set<string>()
@@ -140,7 +183,10 @@ function parseDecisions(raw: unknown): CodexDecisionOption[] {
       out.push(opt)
     }
   }
-  return out.length > 0 ? out : [...CODEX_ALL_DECISIONS]
+  if (out.length === 0) {
+    return { decisions: [...CODEX_FALLBACK_DECISIONS], fallbackOnly: true }
+  }
+  return { decisions: out, fallbackOnly: false }
 }
 
 export function parseCodexCommandRequest(req: ConvoPermissionRequest): CodexCommandView | null {
@@ -149,13 +195,15 @@ export function parseCodexCommandRequest(req: ConvoPermissionRequest): CodexComm
   if (!input) return null
   const netCtx = asObj(input.network_approval_context)
   const networkHost = netCtx ? [asStr(netCtx.protocol), asStr(netCtx.host)].filter(Boolean).join('://') : undefined
+  const parsedDec = parseDecisions(input.available_decisions)
   return {
     kind: asStr(input.kind) || 'command',
     command: asStr(input.command),
     cwd: asStr(input.cwd),
     reason: asStr(input.reason),
     ...(networkHost ? { networkHost } : {}),
-    decisions: parseDecisions(input.available_decisions),
+    decisions: parsedDec.decisions,
+    fallbackOnly: parsedDec.fallbackOnly,
   }
 }
 
@@ -208,11 +256,11 @@ export function parseCodexQuestions(req: ConvoPermissionRequest): CodexStructure
       for (const rawOpt of q.options) {
         const o = asObj(rawOpt)
         if (!o) continue
-        const label = asStr(o.label).trim()
-        if (!label) continue
+        const rawLabel = asStr(o.label)
+        if (!rawLabel.trim()) continue
         const description = asStr(o.description).trim()
         options.push({
-          label,
+          label: rawLabel,
           ...(description ? { description } : {}),
         })
       }
@@ -373,6 +421,10 @@ export function initialElicitationFormValues(fields: readonly CodexElicitationFi
   for (const f of fields) {
     if (f.type === 'boolean') {
       out[f.name] = typeof f.defaultValue === 'boolean' ? f.defaultValue : false
+    } else if (f.type === 'enum') {
+      if (typeof f.defaultValue === 'string' && (f.options?.some((o) => o.value === f.defaultValue) ?? false)) {
+        out[f.name] = f.defaultValue
+      }
     } else if (f.defaultValue !== undefined && f.defaultValue !== null) {
       out[f.name] = String(f.defaultValue)
     } else {
@@ -384,13 +436,27 @@ export function initialElicitationFormValues(fields: readonly CodexElicitationFi
 
 export function buildElicitationFormPayload(
   fields: readonly CodexElicitationField[],
-  rawValues: Readonly<Record<string, string | boolean>>,
+  rawValues: Readonly<Record<string, string | boolean | undefined>>,
 ): { valid: boolean; payload: Record<string, unknown> } {
   const payload: Record<string, unknown> = {}
   for (const f of fields) {
     const raw = rawValues[f.name]
     if (f.type === 'boolean') {
       payload[f.name] = Boolean(raw)
+      continue
+    }
+    if (f.type === 'enum') {
+      if (typeof raw !== 'string') {
+        if (f.required) return { valid: false, payload: {} }
+        continue
+      }
+      // Never trim enum values: preserve exact option string (including whitespace or "").
+      const ok = f.options?.some((o) => o.value === raw) ?? false
+      if (!ok) {
+        if (raw === '' && !f.required) continue
+        return { valid: false, payload: {} }
+      }
+      payload[f.name] = raw
       continue
     }
     const text = typeof raw === 'string' ? raw.trim() : ''
@@ -400,14 +466,10 @@ export function buildElicitationFormPayload(
     }
     if (f.type === 'string') {
       payload[f.name] = typeof raw === 'string' ? raw : text
-    } else if (f.type === 'enum') {
-      const ok = f.options?.some((o) => o.value === text) ?? false
-      if (!ok) return { valid: false, payload: {} }
-      payload[f.name] = text
     } else if (f.type === 'number' || f.type === 'integer') {
       const num = Number(text)
       if (!Number.isFinite(num)) return { valid: false, payload: {} }
-      if (f.type === 'integer' && !Number.isInteger(num)) return { valid: false, payload: {} }
+      if (f.type === 'integer' && (!Number.isInteger(num) || !Number.isSafeInteger(num))) return { valid: false, payload: {} }
       if (f.minimum !== undefined && num < f.minimum) return { valid: false, payload: {} }
       if (f.maximum !== undefined && num > f.maximum) return { valid: false, payload: {} }
       payload[f.name] = num

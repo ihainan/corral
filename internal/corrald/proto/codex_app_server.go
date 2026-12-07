@@ -14,6 +14,7 @@ type CodexWatchThread struct {
 // for this connection and disconnects the Codex daemon bridge when no other
 // gateway watches a thread on that socket.
 type CodexWatchThreadsParams struct {
+	Seq     uint64             `json:"seq,omitempty"`
 	Threads []CodexWatchThread `json:"threads"`
 }
 

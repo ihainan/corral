@@ -74,6 +74,7 @@ type pendingPermEntry struct {
 	externalKey      string
 	externalValidate func(params proto.PermissionDecideParams) error
 	externalRespond  func(params proto.PermissionDecideParams) error
+	expireTimer      *time.Timer
 }
 
 type resolvedPermRecord struct {
@@ -552,12 +553,25 @@ func (r *PermissionRegistry) releaseAndRecv(id string, entry *pendingPermEntry, 
 
 // List returns all currently pending permission requests ordered oldest-first.
 func (r *PermissionRegistry) List() []proto.PermissionRequestInfo {
+	now := r.nowFn()
+	var expired []proto.PermissionRequestInfo
 	r.mu.Lock()
 	out := make([]proto.PermissionRequestInfo, 0, len(r.pending))
-	for _, e := range r.pending {
+	for id, e := range r.pending {
+		if e.externalRespond != nil && !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			expired = append(expired, info)
+			continue
+		}
 		out = append(out, e.info)
 	}
 	r.mu.Unlock()
+	for _, info := range expired {
+		r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAtMs != out[j].CreatedAtMs {
 			return out[i].CreatedAtMs < out[j].CreatedAtMs
@@ -667,14 +681,47 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	}
 
 	if entry.externalRespond != nil {
+		if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+		}
 		if entry.externalValidate != nil {
-			if err := entry.externalValidate(params); err != nil {
-				r.mu.Unlock()
+			validate := entry.externalValidate
+			r.mu.Unlock()
+			if err := validate(params); err != nil {
 				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+			}
+			r.mu.Lock()
+			cur, stillPending := r.pending[id]
+			if !stillPending || cur != entry {
+				rec, wasResolved := r.resolved[id]
+				r.mu.Unlock()
+				if wasResolved {
+					return nil, alreadyResolvedRPCError(rec.reason)
+				}
+				return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
+			}
+			if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+				info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+					Action: proto.PermissionActionRelease,
+					Reason: proto.PermissionReasonTimeout,
+				}, proto.PermissionReasonTimeout, "")
+				r.mu.Unlock()
+				r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+				return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
 			}
 		}
 		info := entry.info
 		respond := entry.externalRespond
+		if entry.expireTimer != nil {
+			entry.expireTimer.Stop()
+			entry.expireTimer = nil
+		}
 		delete(r.pending, id)
 		if entry.externalKey != "" {
 			delete(r.byExternalKey, entry.externalKey)
@@ -896,6 +943,10 @@ func (r *PermissionRegistry) Close() {
 }
 
 func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, res proto.PermissionRegisterResult, reason, behavior string) proto.PermissionRequestInfo {
+	if entry.expireTimer != nil {
+		entry.expireTimer.Stop()
+		entry.expireTimer = nil
+	}
 	delete(r.pending, id)
 	if entry.externalKey != "" {
 		delete(r.byExternalKey, entry.externalKey)
@@ -910,10 +961,23 @@ func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, re
 
 // RegisterExternal registers a pending structured approval or question request
 // backed by an external agent daemon bridge (such as Codex app-server) keyed
-// idempotently by externalKey.
+// idempotently by externalKey. When info.ExpiresAtMs > 0, or via
+// RegisterExternalWithTTL, the entry expires automatically at that deadline.
 func (r *PermissionRegistry) RegisterExternal(
 	info proto.PermissionRequestInfo,
 	externalKey string,
+	validate func(params proto.PermissionDecideParams) error,
+	respond func(params proto.PermissionDecideParams) error,
+) (string, bool) {
+	return r.RegisterExternalWithTTL(info, externalKey, 0, validate, respond)
+}
+
+// RegisterExternalWithTTL registers an external-bridge request with an optional
+// relative TTL (used e.g. for Codex question autoResolutionMs).
+func (r *PermissionRegistry) RegisterExternalWithTTL(
+	info proto.PermissionRequestInfo,
+	externalKey string,
+	ttl time.Duration,
 	validate func(params proto.PermissionDecideParams) error,
 	respond func(params proto.PermissionDecideParams) error,
 ) (string, bool) {
@@ -928,6 +992,14 @@ func (r *PermissionRegistry) RegisterExternal(
 	}
 
 	now := r.nowFn()
+	var expiresAt time.Time
+	if ttl > 0 {
+		expiresAt = now.Add(ttl)
+		info.ExpiresAtMs = expiresAt.UnixMilli()
+	} else {
+		info.ExpiresAtMs = 0
+	}
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -949,13 +1021,19 @@ func (r *PermissionRegistry) RegisterExternal(
 	info.ToolName = strings.TrimSpace(info.ToolName)
 	info.SessionID = strings.TrimSpace(info.SessionID)
 	info.CreatedAtMs = now.UnixMilli()
-	info.ExpiresAtMs = 0
-	r.pending[id] = &pendingPermEntry{
+	ent := &pendingPermEntry{
 		info:             info,
+		expiresAt:        expiresAt,
 		externalKey:      externalKey,
 		externalValidate: validate,
 		externalRespond:  respond,
 	}
+	if ttl > 0 {
+		ent.expireTimer = time.AfterFunc(ttl, func() {
+			r.expireExternal(id, ent)
+		})
+	}
+	r.pending[id] = ent
 	r.byExternalKey[externalKey] = id
 	r.mu.Unlock()
 
@@ -966,6 +1044,21 @@ func (r *PermissionRegistry) RegisterExternal(
 		_, _ = r.emit(proto.EventPermissionRequest, info)
 	}
 	return id, true
+}
+
+func (r *PermissionRegistry) expireExternal(id string, entry *pendingPermEntry) {
+	r.mu.Lock()
+	cur, ok := r.pending[id]
+	if !ok || cur != entry {
+		r.mu.Unlock()
+		return
+	}
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+		Action: proto.PermissionActionRelease,
+		Reason: proto.PermissionReasonTimeout,
+	}, proto.PermissionReasonTimeout, "")
+	r.mu.Unlock()
+	r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
 }
 
 // ResolveExternal drops a pending external-bridge request by externalKey (for

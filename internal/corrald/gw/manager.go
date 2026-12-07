@@ -85,16 +85,16 @@ type ManagerConfig struct {
 	WatchRPCTimeout       time.Duration
 
 	// Callbacks (optional; can also be set via SetWatchCallbacks / SetAgentStatusCallbacks).
-	OnAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
-	OnCoverageChanged  func(hostIDs []int64)
-	OnAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	OnHostDisconnected   func(refs []HostUserRef)
+	OnAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	OnCoverageChanged     func(hostIDs []int64)
+	OnAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	OnHostDisconnected    func(refs []HostUserRef)
 	OnPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	OnPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	OnPermissionSyncBegin func() uint64
 	OnPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	HasNotifyDemand      func(userID, hostID int64) bool
-	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
+	HasNotifyDemand       func(userID, hostID int64) bool
+	PerfCompare           func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
 	// Test hooks (nil in production).
 	ProbeOverride            func(ctx context.Context, c *ssh.Client) (*HostProbe, error)
@@ -186,24 +186,24 @@ type opDetailPayload struct {
 }
 
 type StatusResponse struct {
-	State                 string            `json:"state"`
-	Version               string            `json:"version,omitempty"`
-	Release               int64             `json:"release,omitempty"`
-	GatewayVersion        string            `json:"gateway_version,omitempty"`
-	ManifestHash          string            `json:"manifest_hash,omitempty"`
-	EstimatedSizeMB       int               `json:"estimated_size_mb,omitempty"`
-	AgentsCount           *int              `json:"agents_count,omitempty"`
-	LastOKAt              int64             `json:"last_ok_at,omitempty"`
-	Running               *RunningInfo      `json:"running"`
-	Users                 *UsersInfo        `json:"users"`
-	Consent               *ConsentInfo      `json:"consent"`
-	Op                    *OpView           `json:"op"`
-	Caps                  map[string]string `json:"caps"`
-	ScopeChange           *ScopeChangeInfo  `json:"scope_change"`
-	Error                 *OpFailure        `json:"error"`
-	AdminDisabled         bool              `json:"admin_disabled"`
-	Files                 []string          `json:"files"`
-	CanReplaceWithGateway bool              `json:"can_replace_with_gateway,omitempty"`
+	State                 string                `json:"state"`
+	Version               string                `json:"version,omitempty"`
+	Release               int64                 `json:"release,omitempty"`
+	GatewayVersion        string                `json:"gateway_version,omitempty"`
+	ManifestHash          string                `json:"manifest_hash,omitempty"`
+	EstimatedSizeMB       int                   `json:"estimated_size_mb,omitempty"`
+	AgentsCount           *int                  `json:"agents_count,omitempty"`
+	LastOKAt              int64                 `json:"last_ok_at,omitempty"`
+	Running               *RunningInfo          `json:"running"`
+	Users                 *UsersInfo            `json:"users"`
+	Consent               *ConsentInfo          `json:"consent"`
+	Op                    *OpView               `json:"op"`
+	Caps                  map[string]string     `json:"caps"`
+	ScopeChange           *ScopeChangeInfo      `json:"scope_change"`
+	Error                 *OpFailure            `json:"error"`
+	AdminDisabled         bool                  `json:"admin_disabled"`
+	Files                 []string              `json:"files"`
+	CanReplaceWithGateway bool                  `json:"can_replace_with_gateway,omitempty"`
 	MachineID             string                `json:"machine_id,omitempty"`
 	PerfComparison        []PerfCompareItem     `json:"perf_comparison,omitempty"`
 	AutoAddedScopes       []AutoAddedScopeEntry `json:"auto_added_scopes,omitempty"`
@@ -369,6 +369,14 @@ type sharedConn struct {
 	watchReconciling    bool
 	watchReconcileAgain bool
 
+	// Codex app-server watched threads merged across all host records sharing
+	// this corrald connection (serialized & versioned per connection).
+	codexMu         sync.Mutex
+	codexByHost     map[int64][]proto.CodexWatchThread
+	codexSeq        uint64
+	codexLastClient *Client
+	codexLastSent   []proto.CodexWatchThread
+
 	// Lifecycle coordination.
 	intentionalClose bool
 	reconnecting     bool
@@ -387,6 +395,7 @@ func newSharedConn(key connKey) *sharedConn {
 		capFailures:       make(map[string]int),
 		capDegraded:       make(map[string]bool),
 		watchCoveredHosts: make(map[int64]struct{}),
+		codexByHost:       make(map[int64][]proto.CodexWatchThread),
 		stopCh:            make(chan struct{}),
 	}
 }
@@ -444,11 +453,11 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu            sync.RWMutex
-	onAgentChanged       func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged    func(hostIDs []int64)
-	onAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected   func(refs []HostUserRef)
+	watchCbMu             sync.RWMutex
+	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged     func(hostIDs []int64)
+	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected    func(refs []HostUserRef)
 	onPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	onPermissionSyncBegin func() uint64
@@ -462,14 +471,14 @@ type Manager struct {
 	conns            map[connKey]*sharedConn
 	hostConn         map[int64]connKey
 	pendingColdStart map[int64]*coldStartPending
-	watchers       map[any]*watchRegistration
-	hostExtraLogs  map[int64]map[string]struct{}
-	opsByHost      map[int64]*runningOp
-	opsByAcct      map[accountKey]*runningOp
-	acctRemoveSeq  uint64
-	acctRemovedSeq map[accountKey]uint64
-	closed         bool
-	wg             sync.WaitGroup
+	watchers         map[any]*watchRegistration
+	hostExtraLogs    map[int64]map[string]struct{}
+	opsByHost        map[int64]*runningOp
+	opsByAcct        map[accountKey]*runningOp
+	acctRemoveSeq    uint64
+	acctRemovedSeq   map[accountKey]uint64
+	closed           bool
+	wg               sync.WaitGroup
 }
 
 // NewManager creates a corrald gateway Manager.
@@ -689,19 +698,33 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 	}
 	// Enforce consented manifest scope against actual running daemon manifest (Item 6).
 	if sc.hello != nil {
-		if consented, hasConsented := parseManifestJSON(ch.ManifestJSON); hasConsented {
+		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
+		isCodexCap := capName == proto.MethodCodexWatchThreads || capName == proto.ReadCodexAppServer
+		if hasConsented {
 			if !CapAllowedByScope(consented, sc.hello.Manifest, capName) {
 				return nil, nil, false
 			}
+			if isCodexCap && !manifestHasCodexAppServer(consented) {
+				return nil, nil, false
+			}
+		} else if isCodexCap {
+			// Missing or unparseable consented manifest must never silently
+			// authorize reads/egress:codex-app-server.
+			return nil, nil, false
 		}
 	}
 	if capName != "" {
-		if sc.capDegraded[capName] {
+		if sc.capDegraded[capName] || (capName == proto.MethodCodexWatchThreads && sc.capDegraded[proto.ActionAnswerCard]) {
 			return nil, nil, false
 		}
 		if sc.health != nil && sc.health.Caps != nil {
 			if st, exists := sc.health.Caps[capName]; exists && st != "ok" {
 				return nil, nil, false
+			}
+			if capName == proto.MethodCodexWatchThreads {
+				if st, exists := sc.health.Caps[proto.ActionAnswerCard]; exists && st != "ok" {
+					return nil, nil, false
+				}
 			}
 		}
 	}

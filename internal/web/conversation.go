@@ -2914,6 +2914,7 @@ func (s *Server) revokeDerivedPaneCaches(sess *term.Session, key, pane, oldLog s
 	}
 	s.turns.forget(key)
 	s.subConvos.forgetPrefix(key + "\x00")
+	s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, key)
 	if oldLog != "" {
 		images.forget(sess.ID, oldLog)
 		s.subScans.forget(sess.ID, oldLog)
@@ -9095,6 +9096,9 @@ func (s *Server) convoRelocNow(sess *term.Session, pane string) {
 	now := time.Now().UnixNano()
 	key := convoStateKey(sess, pane)
 	markConvoRelocAt(s.convos.peek(key), now)
+	if sess != nil {
+		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, key)
+	}
 	// Also invalidate the legacy empty-pane tmux state when relocating a pane.
 	if sess != nil && sess.CurrentPersistence() == "tmux" && pane != "" {
 		markConvoRelocAt(s.convos.peek(sess.ID+"\x00"), now)

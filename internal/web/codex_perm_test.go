@@ -233,6 +233,7 @@ func TestCodexPermissionRoutingAndObserveLifecycle(t *testing.T) {
 	})
 
 	ctxMatch := herdrPermCtx(10, 100, "web-1", herdrSock, "", "w1:p1")
+	ctxMatch.ThreadID = threadA
 	if reqs, _ := srv.permHooks.matchAllForConversation(ctxMatch, "codex", ""); len(reqs) != 1 || reqs[0].ID != "cx-req-1" || reqs[0].AgentKind != "codex" {
 		t.Fatalf("expected Codex request on matching Codex pane, got %+v", reqs)
 	}
@@ -240,6 +241,7 @@ func TestCodexPermissionRoutingAndObserveLifecycle(t *testing.T) {
 		t.Fatalf("Codex request must never appear on a Claude conversation, got %+v", reqs)
 	}
 	ctxOtherPane := herdrPermCtx(10, 100, "web-1", herdrSock, "", "w1:p2")
+	ctxOtherPane.ThreadID = threadA
 	if reqs, _ := srv.permHooks.matchAllForConversation(ctxOtherPane, "codex", ""); len(reqs) != 0 {
 		t.Fatalf("Codex request must not leak to another pane, got %+v", reqs)
 	}
@@ -300,10 +302,16 @@ func TestCodexPermissionAuditAndValidationHTTP(t *testing.T) {
 		TmuxSocket:    "/tmp/tmux-1000/default",
 		TmuxSessionID: "$42",
 		TmuxPane:      "%3",
+		WebSessionID:  sessID,
 	})
 	if err != nil {
 		t.Fatalf("mintLaunchToken: %v", err)
 	}
+	st := h.srv.convos.get(convoStateKey(s, "%3"))
+	st.mu.Lock()
+	st.agent = proto.PermissionAgentCodex
+	st.sid = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+	st.mu.Unlock()
 
 	// Register a resolved Codex request to test already_resolved audit with agent=codex.
 	h.srv.onCorraldPermissionRequest([]gw.HostUserRef{{UserID: aliceID, HostID: hostID}}, proto.PermissionRequestInfo{

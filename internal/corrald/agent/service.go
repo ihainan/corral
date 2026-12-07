@@ -20,6 +20,14 @@ type connWatchState struct {
 	stopCh chan struct{}
 }
 
+type codexConnState struct {
+	mu       sync.Mutex
+	detached bool
+	watching bool
+	lastSeq  uint64
+	stopCh   chan struct{}
+}
+
 // Service wires Locator, PathValidator, Tails, MessageTails, Watcher,
 // PaneSender, and PermissionRegistry into a corrald daemon.Server.
 type Service struct {
@@ -33,17 +41,17 @@ type Service struct {
 
 	watchMu    sync.Mutex
 	watchConns map[*daemon.Conn]*connWatchState
-	codexConns map[*daemon.Conn]chan struct{}
+	codexConns map[*daemon.Conn]*codexConnState
 }
 
 // ServiceOptions overrides default host paths or watcher parameters (mainly for
 // tests).
 type ServiceOptions struct {
-	LocatorOpts            LocatorOptions
-	MaxWatches             int
-	PollInterval           time.Duration
-	HerdrKickSettle        time.Duration
-	HerdrRetryBase         time.Duration
+	LocatorOpts                   LocatorOptions
+	MaxWatches                    int
+	PollInterval                  time.Duration
+	HerdrKickSettle               time.Duration
+	HerdrRetryBase                time.Duration
 	PermissionMaxPending          int
 	PermissionHoldTimeout         time.Duration
 	PermissionSubagentHoldTimeout time.Duration
@@ -142,6 +150,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		UID:          valUID,
 		CheckUID:     opts.CodexSocketPathFn == nil,
 		Reader:       loc.rd,
+		Validator:    val,
 		Perms:        perms,
 		Logger:       srv.Logger(),
 		SocketPathFn: opts.CodexSocketPathFn,
@@ -156,7 +165,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		perms:       perms,
 		codexBridge: codexBridge,
 		watchConns:  make(map[*daemon.Conn]*connWatchState),
-		codexConns:  make(map[*daemon.Conn]chan struct{}),
+		codexConns:  make(map[*daemon.Conn]*codexConnState),
 	}
 
 	srv.Register(proto.MethodAgentLocate, daemon.MethodOptions{}, svc.handleLocate)
@@ -188,11 +197,22 @@ func (s *Service) close() {
 	for c := range s.watchConns {
 		conns = append(conns, c)
 	}
-	for c, stopCh := range s.codexConns {
-		close(stopCh)
+	codexStates := make([]*codexConnState, 0, len(s.codexConns))
+	for c, st := range s.codexConns {
+		codexStates = append(codexStates, st)
 		delete(s.codexConns, c)
 	}
 	s.watchMu.Unlock()
+	for _, st := range codexStates {
+		st.mu.Lock()
+		st.detached = true
+		if st.watching && st.stopCh != nil {
+			close(st.stopCh)
+			st.watching = false
+			st.stopCh = nil
+		}
+		st.mu.Unlock()
+	}
 	for _, c := range conns {
 		s.detachWatchConn(c)
 	}
@@ -233,37 +253,72 @@ func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw
 	if s.codexBridge == nil {
 		return proto.CodexWatchThreadsResult{}, nil
 	}
-	if c != nil {
-		select {
-		case <-c.Done():
-			s.codexBridge.DetachConn(c)
-			return proto.CodexWatchThreadsResult{}, nil
-		default:
+	if c == nil {
+		n := s.codexBridge.UpdateConn(nil, p.Threads)
+		return proto.CodexWatchThreadsResult{WatchedThreads: n}, nil
+	}
+
+	s.watchMu.Lock()
+	st, ok := s.codexConns[c]
+	if !ok {
+		st = &codexConnState{}
+		s.codexConns[c] = st
+	}
+	s.watchMu.Unlock()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.detached || connIsDead(c) {
+		st.detached = true
+		if st.watching && st.stopCh != nil {
+			close(st.stopCh)
+			st.watching = false
+			st.stopCh = nil
 		}
+		s.codexBridge.DetachConn(c)
 		s.watchMu.Lock()
-		if len(p.Threads) > 0 {
-			if _, watching := s.codexConns[c]; !watching {
-				stopCh := make(chan struct{})
-				s.codexConns[c] = stopCh
-				go func(conn *daemon.Conn, stop <-chan struct{}) {
-					select {
-					case <-conn.Done():
-						s.watchMu.Lock()
-						if s.codexConns[conn] == stopCh {
-							delete(s.codexConns, conn)
-						}
-						s.watchMu.Unlock()
-						s.codexBridge.DetachConn(conn)
-					case <-stop:
-					}
-				}(c, stopCh)
-			}
-		} else if stopCh, watching := s.codexConns[c]; watching {
+		if s.codexConns[c] == st {
 			delete(s.codexConns, c)
-			close(stopCh)
 		}
 		s.watchMu.Unlock()
+		return proto.CodexWatchThreadsResult{WatchedThreads: s.codexBridge.WatchedCount()}, nil
 	}
+
+	if p.Seq > 0 {
+		if p.Seq < st.lastSeq {
+			return proto.CodexWatchThreadsResult{WatchedThreads: s.codexBridge.WatchedCount()}, nil
+		}
+		st.lastSeq = p.Seq
+	}
+
+	if !st.watching {
+		stopCh := make(chan struct{})
+		st.watching = true
+		st.stopCh = stopCh
+		go func(conn *daemon.Conn, state *codexConnState, stop <-chan struct{}) {
+			select {
+			case <-conn.Done():
+			case <-conn.ReadClosed():
+			case <-stop:
+				return
+			}
+			state.mu.Lock()
+			state.detached = true
+			if state.stopCh == stop {
+				state.watching = false
+				state.stopCh = nil
+			}
+			s.codexBridge.DetachConn(conn)
+			state.mu.Unlock()
+			s.watchMu.Lock()
+			if s.codexConns[conn] == state {
+				delete(s.codexConns, conn)
+			}
+			s.watchMu.Unlock()
+		}(c, st, stopCh)
+	}
+
 	n := s.codexBridge.UpdateConn(c, p.Threads)
 	return proto.CodexWatchThreadsResult{WatchedThreads: n}, nil
 }
