@@ -3390,7 +3390,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                   setReplyTo(waiting[0].a)
                 }}
                 aria-label={waiting.length === 1 ? t('reply.open', { agent: waiting[0].a.agent }) : t('herdr.waiting', { n: waiting.length })}
-                title={t('herdr.waiting', { n: waiting.length })}
+                title={waiting.length === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waiting.length })}
               >
                 <MessageCircleReply size={19} />
                 <span className="herdr-count">{waitingOpen ? waitingShown.current.length : waiting.length}</span>

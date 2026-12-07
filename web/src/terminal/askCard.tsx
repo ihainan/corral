@@ -261,7 +261,7 @@ export function askRefusalText(e: ApiError): string {
       if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
       else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
       else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
-      return t('reply.partialSent', { n, stage })
+      return t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
     }
     case 'typed_not_sent':
       return t('reply.typedNotSent')

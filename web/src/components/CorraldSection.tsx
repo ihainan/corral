@@ -658,7 +658,11 @@ export function CorraldSection({
           <div className="corrald-row">
             <div className="corrald-k">{t('corrald.row.users')}</div>
             <div className="corrald-v">
-              {model.otherUsers > 0 ? t('corrald.usersOthers', { n: model.otherUsers }) : t('corrald.usersOnlyYou')}
+              {model.otherUsers > 0
+                ? model.otherUsers === 1
+                  ? t('corrald.usersOthersOne')
+                  : t('corrald.usersOthers', { n: model.otherUsers })
+                : t('corrald.usersOnlyYou')}
             </div>
           </div>
         )}

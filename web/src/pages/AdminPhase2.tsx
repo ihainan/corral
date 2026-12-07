@@ -84,7 +84,7 @@ export function DeleteUserDialog({
       }>('DELETE', '/api/admin/users/' + user.id)
       const recFailed = res?.recordings_failed ?? 0
       if (recFailed > 0) {
-        toast(t('admin.deleteDoneRecordingsFailed', { name, n: recFailed }), true)
+        toast(t(recFailed === 1 ? 'admin.deleteDoneRecordingsFailedOne' : 'admin.deleteDoneRecordingsFailed', { name, n: recFailed }), true)
       } else {
         toast(t('admin.deleteDone', { name }))
       }

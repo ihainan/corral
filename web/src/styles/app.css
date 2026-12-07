@@ -2291,9 +2291,11 @@ details.adv > .form { margin-top: 16px; }
 .desk-aside-head { display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); }
 .desk-aside-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; }
 .desk-aside-head .icon-btn { width: 28px; height: 28px; }
-/* (A touch screen on wide desktop-table pages: keep controls >= 36–44px to tap.) */
+/* (A touch screen on wide desktop-table pages: keep controls >= 36–44px to tap, with >= 6px bar breathing room.) */
 @media (pointer: coarse) {
-  .page.page-desk { --h-btn: 36px; --desk-bar-h: 48px; }
+  .page.page-desk { --h-btn: 36px; --desk-bar-h: 58px; }
+  .desk-bar { padding-top: 6px; padding-bottom: 6px; }
+  .desk-bar > .icon-btn::after { inset: -8px; }
   /* Expand .desk-btn hit area vertically to 44px (34px padding box + 2×5px)
      without enlarging it visually or overlapping adjacent buttons (gap: 8px). */
   .desk-btn { position: relative; min-width: 44px; }
@@ -2308,12 +2310,13 @@ details.adv > .form { margin-top: 16px; }
   .desk-aside-head .icon-btn { width: 40px; height: 40px; }
 }
 @media (any-pointer: coarse) {
-  .page.page-desk { --h-btn: 36px; --desk-bar-h: 48px; }
+  .page.page-desk { --h-btn: 36px; --desk-bar-h: 58px; }
+  .desk-bar { padding-top: 6px; padding-bottom: 6px; }
+  .desk-bar > .icon-btn::after { inset: -8px; }
   .desk-btn { position: relative; min-width: 44px; }
   .desk-btn::after { content: ''; position: absolute; inset: -5px -1px; }
   .desk-search.page-search { height: 44px; }
   .desk-filters .select { height: 44px; min-height: 44px; }
-  .audit-desk-bar .desk-btn { min-height: 44px; height: 44px; }
   .desk-sort { min-height: 44px; padding: 8px; margin: -8px; }
   .desk-table td { height: 44px; }
   .desk-table .desk-col-menu { padding: 0; }
@@ -5889,13 +5892,22 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   .admin-sys-savebar-item,
   .admin-policy-jump,
   .admin-policy-moved-link,
-  .admin-notice-close,
   .admin-users-more-acts > .btn,
   .audit-raw summary {
     min-height: 44px;
   }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  /* .admin-notice-close is already 44x44 on touch; zero out .icon-btn::after's -2px inset
+     so the rightmost close button never adds 2px of horizontal scroll overflow. */
   .admin-notice-close {
+    width: 44px;
+    height: 44px;
     min-width: 44px;
+    min-height: 44px;
+  }
+  .admin-notice-close::after {
+    inset: 0;
   }
 }
 

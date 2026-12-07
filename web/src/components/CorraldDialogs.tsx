@@ -628,7 +628,7 @@ export function CorraldRemoveAlert({
       ]}
     >
       <p className="alert-body">{t('corrald.removeBody', { size: sizeMb })}</p>
-      {others > 0 && <p className="alert-sec">{t('corrald.removeOthers', { n: others })}</p>}
+      {others > 0 && <p className="alert-sec">{others === 1 ? t('corrald.removeOthersOne') : t('corrald.removeOthers', { n: others })}</p>}
     </Alert>
   )
 }
@@ -811,11 +811,18 @@ export function DeleteHostAlert({
 
   const activeLine =
     impact.sessionCount > 0 && impact.forwardCount > 0
-      ? t('hosts.deleteActiveBoth', { sessions: impact.sessionCount, forwards: impact.forwardCount })
+      ? t('hosts.deleteActiveBoth', {
+          sessions: impact.sessionCount === 1 ? t('hosts.activeSessionCountOne') : t('hosts.activeSessionCount', { n: impact.sessionCount }),
+          forwards: impact.forwardCount === 1 ? t('hosts.portForwardCountOne') : t('hosts.portForwardCount', { n: impact.forwardCount }),
+        })
       : impact.sessionCount > 0
-        ? t('hosts.deleteActiveSessions', { sessions: impact.sessionCount })
+        ? impact.sessionCount === 1
+          ? t('hosts.deleteActiveSessionsOne')
+          : t('hosts.deleteActiveSessions', { sessions: impact.sessionCount })
         : impact.forwardCount > 0
-          ? t('hosts.deleteActiveForwards', { forwards: impact.forwardCount })
+          ? impact.forwardCount === 1
+            ? t('hosts.deleteActiveForwardsOne')
+            : t('hosts.deleteActiveForwards', { forwards: impact.forwardCount })
           : ''
 
   const sessionImpactLine =
@@ -857,7 +864,9 @@ export function DeleteHostAlert({
                 {t('hosts.deleteCorrald')}
                 <small>
                   {others > 0
-                    ? t('hosts.deleteCorraldSubOthers', { size: sizeMb, n: others })
+                    ? others === 1
+                      ? t('hosts.deleteCorraldSubOthersOne', { size: sizeMb })
+                      : t('hosts.deleteCorraldSubOthers', { size: sizeMb, n: others })
                     : t('hosts.deleteCorraldSub', { size: sizeMb })}
                 </small>
               </span>

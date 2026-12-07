@@ -769,7 +769,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
         const working = info?.hasAgents ? info.working : ag && !ag.lost ? ag.working : 0
         const hostShort = s.meta?.t === 'tmux' ? s.meta.host_short : undefined
         const extraTitle = usefulSessionTitle(s.title, { which: which(s), hostName: s.host_name, hostShort })
-        const agents = [waiting && t('herdr.waiting', { n: waiting }), working && t('herdr.working', { n: working }), !waiting && done && t('herdr.done', { n: done })].filter(Boolean).join(' · ')
+        const agents = [waiting && (waiting === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waiting })), working && t('herdr.working', { n: working }), !waiting && done && t('herdr.done', { n: done })].filter(Boolean).join(' · ')
         const tip = [s.host_name, s.host_name && which(s), extraTitle, info?.statusText, agents].filter(Boolean).join(' · ')
         const j = movable.indexOf(s.id)
         const dx = j < 0 ? 0 : offset(j)
@@ -818,7 +818,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
             {/* (The terminal's own title — a path, a prompt — is in the tab's tooltip and the
                 switcher, not on the tab: "host · which" is what tells tabs apart, 11-05.) */}
             {waiting > 0 && (
-              <span className="term-tab-count term-tab-wait" aria-label={t('herdr.waiting', { n: waiting })}>
+              <span className="term-tab-count term-tab-wait" aria-label={waiting === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waiting })}>
                 <span className="term-tab-sdot" aria-hidden="true" />
                 {waiting}
               </span>
@@ -1014,7 +1014,9 @@ function CloseManyTabsDialog(props: {
           <p className="lead">
             {closedCount > 0
               ? t('tabs.closeManyPartialSummary', { ok: closedCount, failed: failures.length })
-              : t('tabs.closeManyFailedSummary', { failed: failures.length })}
+              : failures.length === 1
+                ? t('tabs.closeManyFailedSummaryOne')
+                : t('tabs.closeManyFailedSummary', { failed: failures.length })}
           </p>
           <ul className="batch-close-failures" role="alert">
             {failures.map(({ item, reason }) => (

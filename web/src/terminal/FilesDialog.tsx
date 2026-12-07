@@ -614,7 +614,7 @@ function FilesPanel({
     showDialog((close) => (
       <Confirm
         title={t('files.leaveTitle')}
-        body={t('files.leaveBody', { n: running })}
+        body={running === 1 ? t('files.leaveBodyOne') : t('files.leaveBody', { n: running })}
         confirm={t('files.leaveConfirm')}
         danger
         onClose={close}

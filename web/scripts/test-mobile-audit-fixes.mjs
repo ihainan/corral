@@ -219,8 +219,8 @@ const {
   assert.match(termCss, /\.convo-ask-amend-acts\s*\{[^}]*position:\s*sticky;\s*bottom:\s*0;/, 'amend actions stick to bottom of ask card')
   assert.match(termCss, /\.convo-ask-live\s+\.convo-panelwin-keys\s*\{\s*position:\s*sticky;\s*bottom:\s*0;/, 'fallback live terminal keys stay pinned at bottom')
 
-  // #3 Queue send-now touch target >= 44px.
-  assert.match(termCss, /\.term-root\s+\.convo-queue-now\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'Queue Send Now button must be 44px tall on touch')
+  // #3 Queue send-now keeps compact visual height and expands touch hit target to >= 44px via ::after.
+  assert.match(termCss, /\.term-root\s+\.convo-queue-now::after\s*\{\s*content:\s*'';\s*position:\s*absolute;\s*inset:\s*-9px\s+-4px;/, 'Queue Send Now button must expand touch hit area to >= 44px via ::after')
 
   // #5 Background tasks list failed row styling.
   assert.match(scardSrc, /'is-ended'\s*\+\s*\(x\.status === 'failed'\s*\?\s*' is-failed'\s*:\s*''\)/, 'BgTasksList marks failed ended rows with is-failed')
@@ -257,7 +257,7 @@ const {
   assert.match(appCss, /@media \(any-pointer: coarse\) and \(min-width:\s*760px\)\s*\{\s*\.form-actions\s*\{\s*bottom:\s*var\(--wb-status\);/, 'sticky form-actions clears fixed wb-status bar on tablet')
   assert.match(appCss, /\.seg button\s*\{\s*min-height:\s*44px;\s*height:\s*auto;/, 'segmented buttons are >=44px on touch')
   assert.match(appCss, /\.admin-delete-dialog\s+\.input[\s\S]*min-height:\s*44px;/, 'delete user dialog controls are 44px on touch')
-  assert.match(appCss, /\.audit-desk-bar\s+\.desk-btn\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'audit Export CSV button is 44px on touch')
+  assert.match(appCss, /\.desk-btn::after\s*\{\s*content:\s*'';\s*position:\s*absolute;\s*inset:\s*-5px\s+-1px;/, 'desk-bar buttons (including audit Export CSV) expand touch hit area to 44px via ::after')
 }
 
 // ============================================================================

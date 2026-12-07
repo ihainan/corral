@@ -131,9 +131,11 @@ export function endSessionEndpoint(id: string): { method: 'POST'; path: string }
 }
 
 export type EndSessionBodyKey =
+  | 'tabs.endSessionBodyAgentsOne'
   | 'tabs.endSessionBodyAgents'
   | 'tabs.endSessionBodyNone'
   | 'tabs.endSessionBodyUnknown'
+  | 'tabs.endSessionBodyHerdrDefaultAgentsOne'
   | 'tabs.endSessionBodyHerdrDefaultAgents'
   | 'tabs.endSessionBodyHerdrDefaultNone'
   | 'tabs.endSessionBodyHerdrDefaultUnknown'
@@ -157,14 +159,18 @@ export function endSessionConfirmInfo(s: SessionInfo, all: SessionInfo[]): EndSe
   const bodyKey: EndSessionBodyKey = isDefaultHerdr
     ? agents === null
       ? 'tabs.endSessionBodyHerdrDefaultUnknown'
-      : agents > 0
-        ? 'tabs.endSessionBodyHerdrDefaultAgents'
-        : 'tabs.endSessionBodyHerdrDefaultNone'
+      : agents === 1
+        ? 'tabs.endSessionBodyHerdrDefaultAgentsOne'
+        : agents > 0
+          ? 'tabs.endSessionBodyHerdrDefaultAgents'
+          : 'tabs.endSessionBodyHerdrDefaultNone'
     : agents === null
       ? 'tabs.endSessionBodyUnknown'
-      : agents > 0
-        ? 'tabs.endSessionBodyAgents'
-        : 'tabs.endSessionBodyNone'
+      : agents === 1
+        ? 'tabs.endSessionBodyAgentsOne'
+        : agents > 0
+          ? 'tabs.endSessionBodyAgents'
+          : 'tabs.endSessionBodyNone'
   return {
     host: s.host_name ?? '',
     name,

@@ -2158,7 +2158,9 @@ export function ConversationView({
           <p className="convo-working">
             {/* (Quiet with subagents it sent off still out: it waits on them, listed below, each to be opened — not "nothing new". While it goes on at work itself, it says nothing of them.) */}
             {agentsOut > 0
-              ? t('convo.waitingAgents', { n: agentsOut })
+              ? agentsOut === 1
+                ? t('convo.waitingAgentsOne')
+                : t('convo.waitingAgents', { n: agentsOut })
               : reviewing
                 ? t('convo.reviewing', { cmd: reviewing })
                 : retrying
@@ -3382,7 +3384,7 @@ export function ConversationView({
       {confirmCloseDock && dockUploads > 0 && (
         <Confirm
           title={t('files.leaveTitle')}
-          body={t('files.leaveBody', { n: dockUploads })}
+          body={dockUploads === 1 ? t('files.leaveBodyOne') : t('files.leaveBody', { n: dockUploads })}
           confirm={t('files.leaveConfirm')}
           danger
           onClose={() => setConfirmCloseDock(false)}
@@ -3958,7 +3960,7 @@ function since(ts?: string): string {
 // (Claude Code's placeholders for its pictures say nothing here: how many, then the words.)
 function queueWords(text: string): string {
   const n = text.match(/\[Image #\d+\]/g)?.length ?? 0
-  return n ? t('convo.queuedPics', { n }) + text.replace(/\[Image #\d+\]\s*/g, '') : text
+  return n ? (n === 1 ? t('convo.queuedPicsOne') : t('convo.queuedPics', { n })) + text.replace(/\[Image #\d+\]\s*/g, '') : text
 }
 
 function DockStripsStack({ compact, children }: { compact: boolean; children: ReactNode }) {
@@ -8927,7 +8929,7 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
     <div className="convo-gone">
       <button type="button" className="convo-work-head convo-gone-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <ChevronRight size={16} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
-        <span className="convo-work-text">{t(said ? 'convo.gone.said' : 'convo.gone.plain', { n: said })}</span>
+        <span className="convo-work-text">{t(said === 1 ? 'convo.gone.saidOne' : said ? 'convo.gone.said' : 'convo.gone.plain', { n: said })}</span>
       </button>
       {open && (
         <div className="convo-gone-body">
@@ -10193,7 +10195,15 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
           ) : (
             !receipt && !picRead && (
               <div className="convo-result-head">
-                {tool.images ? t('convo.gotImages', { n: tool.images }) : tool.refs ? t('convo.gotTools', { n: tool.refs }) : t('convo.noOutput')}
+                {tool.images
+                  ? tool.images === 1
+                    ? t('convo.gotImagesOne')
+                    : t('convo.gotImages', { n: tool.images })
+                  : tool.refs
+                    ? tool.refs === 1
+                      ? t('convo.gotToolsOne')
+                      : t('convo.gotTools', { n: tool.refs })
+                    : t('convo.noOutput')}
               </div>
             )
           )}

@@ -382,7 +382,7 @@ export function RemoteDirPickerDialog({
             <p className="hint dir-picker-note">
               {hiddenDirCount > 0 && !showHidden ? (
                 <>
-                  {t('newAgent.dirPicker.onlyHidden', { n: hiddenDirCount })}{' '}
+                  {hiddenDirCount === 1 ? t('newAgent.dirPicker.onlyHiddenOne') : t('newAgent.dirPicker.onlyHidden', { n: hiddenDirCount })}{' '}
                   <button
                     type="button"
                     className="link-btn"
