@@ -203,19 +203,6 @@ export function commandsOnce(entries: ConvoEntry[]): ConvoEntry[] {
   return out ? (out as ConvoEntry[]).filter((_, i) => !dropped.has(i)) : entries
 }
 
-// While a structured approval card is waiting for the user, the step line must
-// show "awaiting approval" (live=true, moving=false) even if the host pane
-// poller still reports agentStatus === 'working'. Once approved, moving turns
-// back on so the step line shows "running".
-export function resolveWorkRunningState(
-  agentStatus: string | undefined,
-  awaitingApproval: boolean,
-): { working: boolean; waits: boolean } {
-  const waits = agentStatus === 'blocked' || awaitingApproval
-  const working = agentStatus === 'working' && !awaitingApproval
-  return { working, waits }
-}
-
 export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
   const base = commandsOnce(goalOnce(entriesIn))
   const paired = opts?.claudeBang ? pairClaudeShells(base, moving) : null

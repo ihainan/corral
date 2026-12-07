@@ -278,19 +278,17 @@ assert.match(cssSrc, /\.convo-ask-tabs li\s*>\s*button\s*\{[^}]*text-overflow:\s
 
 // 11. Step line bug: while an approval card is pending and agent.status is still 'working',
 // the work item must have live=true and moving=false so the step line shows "等你批准" (not "正在运行").
-const convoItemsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/convoItems.ts', import.meta.url)), 'utf8')
-assert.ok(convoItemsSrc.includes('export function resolveWorkRunningState'), 'Step line: resolveWorkRunningState must be exported')
-const convoItems = await import(
-  toDataUrl(
-    convoItemsSrc.replace(/from '\.\/[^']+'/g, (m) => {
-      const target = m.slice(6, -1)
-      return `from '${toDataUrl(readFileSync(fileURLToPath(new URL(`../src/terminal/${target}.ts`, import.meta.url)), 'utf8'))}'`
-    }),
-  ),
-)
-const pendingPhase = convoItems.resolveWorkRunningState('working', true)
+const workState = await import(toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/workState.ts', import.meta.url)), 'utf8')))
+// (convoItems' own imports, each loaded once: the same mapping test-bang-shell-card.mjs uses.)
+const srcOf = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+const i18nTreeUrl = toDataUrl(i18nSrc)
+const convoItems = await import(toDataUrl(srcOf('../src/terminal/convoItems.ts')
+  .replaceAll("'../i18n'", `'${i18nTreeUrl}'`)
+  .replaceAll("'./rewindFiles'", `'${toDataUrl(srcOf('../src/terminal/rewindFiles.ts'))}'`)
+  .replaceAll("'./shellCard'", `'${toDataUrl(srcOf('../src/terminal/shellCard.ts'))}'`)))
+const pendingPhase = workState.resolveWorkRunningState('working', true)
 assert.deepEqual(pendingPhase, { working: false, waits: true })
-const approvedPhase = convoItems.resolveWorkRunningState('working', false)
+const approvedPhase = workState.resolveWorkRunningState('working', false)
 assert.deepEqual(approvedPhase, { working: true, waits: false })
 
 const sampleEntries = [
