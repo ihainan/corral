@@ -20,6 +20,7 @@ import (
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
 )
@@ -565,33 +566,81 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 	srv, _ := startCorraldSSH(t)
 	hostID, _ := createAndPinHost(t, admin, srv, "scopebox")
 
+	var sentMu sync.Mutex
+	var sentNotes []notify.Note
+	origHook := sendAlertHook
+	sendAlertHook = func(_ int64, note notify.Note) bool {
+		sentMu.Lock()
+		sentNotes = append(sentNotes, note)
+		sentMu.Unlock()
+		return true
+	}
+	t.Cleanup(func() { sendAlertHook = origHook })
+
 	startCorraldInstall(t, admin, hostID)
 	waitCorraldState(t, admin, hostID, "running")
 
-	// Prepare v2 Dist with expanded manifest scope.
+	// Prepare v2 Dist with high-risk expanded manifest scope (secret-looking env + low-risk read).
 	distV2, err := gw.LoadDist(v2Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	distV2.Manifest.Reads = append(distV2.Manifest.Reads, "agent-logs:future-agent")
+	distV2.Manifest.Reads = append(distV2.Manifest.Reads, "agent-logs:future-agent", "env:FOO_API_KEY")
 	distV2.ManifestHash, _ = proto.ManifestSHA256(distV2.Manifest)
 	h.srv.CorraldManager().SetDist(distV2)
 
-	// Reconnect must NOT auto-update; instead status exposes scope_change.
+	// Reconnect must NOT auto-update; instead status and /api/corrald/notices expose scope_change.
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect")
 	time.Sleep(300 * time.Millisecond)
 
 	st := waitCorraldState(t, admin, hostID, "running")
 	if st["version"] != "0.3.1" {
-		t.Fatalf("scope growth must block auto-update; version=%v", st["version"])
+		t.Fatalf("high-risk scope growth must block auto-update; version=%v", st["version"])
 	}
 	sc, _ := st["scope_change"].(map[string]any)
 	if sc == nil {
 		t.Fatalf("expected scope_change in status, got %v", st)
 	}
 	added, _ := sc["added"].([]any)
-	if len(added) != 1 || added[0] != "reads:agent-logs:future-agent" {
+	if len(added) != 2 || added[0] != "reads:agent-logs:future-agent" || added[1] != "reads:env:FOO_API_KEY" {
 		t.Fatalf("unexpected scope_change.added: %v", added)
+	}
+
+	// App-wide notices endpoint must expose pending scope_changes for banner rendering.
+	nr := admin.do("GET", "/api/corrald/notices", nil)
+	mustStatus(t, nr, http.StatusOK, "get notices with pending scope change")
+	pending, _ := nr.json()["scope_changes"].([]any)
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending scope_change, got %v", pending)
+	}
+	p0 := pending[0].(map[string]any)
+	if int64(p0["host_id"].(float64)) != hostID || p0["host_name"] != "scopebox" || p0["can_consent"] != true {
+		t.Fatalf("unexpected pending scope_change entry: %#v", p0)
+	}
+
+	// Wait briefly for async push notification, then reconnect again and ensure dedup sends only once.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sentMu.Lock()
+		n := len(sentNotes)
+		sentMu.Unlock()
+		if n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect twice")
+	time.Sleep(250 * time.Millisecond)
+	sentMu.Lock()
+	consentNotifs := 0
+	for _, note := range sentNotes {
+		if strings.HasPrefix(note.Tag, "corrald-consent-") {
+			consentNotifs++
+		}
+	}
+	sentMu.Unlock()
+	if consentNotifs != 1 {
+		t.Fatalf("expected exactly 1 consent notification per host per version, got %d", consentNotifs)
 	}
 
 	// User consents and approves update.
@@ -603,6 +652,159 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 	}
 	if st["scope_change"] != nil {
 		t.Fatalf("expected scope_change cleared after update, got %v", st["scope_change"])
+	}
+	nrAfter := admin.do("GET", "/api/corrald/notices", nil)
+	mustStatus(t, nrAfter, http.StatusOK, "notices after consent")
+	if rem, _ := nrAfter.json()["scope_changes"].([]any); len(rem) != 0 {
+		t.Fatalf("expected 0 pending scope_changes after consent, got %v", rem)
+	}
+}
+
+func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
+	v1Dir, v2Dir := buildTestCorraldDist(t)
+	h := newHarness(t, func(c *config.Config) {
+		c.CorraldDir = v1Dir
+		c.GatewayID = "gw-autoscope.local"
+	})
+	admin := h.admin()
+	srv, _ := startCorraldSSH(t)
+	hostID, _ := createAndPinHost(t, admin, srv, "autobox")
+
+	var sentMu sync.Mutex
+	var sentNotes []notify.Note
+	origHook := sendAlertHook
+	sendAlertHook = func(_ int64, note notify.Note) bool {
+		sentMu.Lock()
+		sentNotes = append(sentNotes, note)
+		sentMu.Unlock()
+		return true
+	}
+	t.Cleanup(func() { sendAlertHook = origHook })
+
+	startCorraldInstall(t, admin, hostID)
+	waitCorraldState(t, admin, hostID, "running")
+
+	// Prepare v2 Dist with ONLY low-risk additions (new agent logs + non-secret config dir env).
+	distV2, err := gw.LoadDist(v2Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	distV2.Manifest.Reads = append(distV2.Manifest.Reads, "agent-logs:future-agent", "env:FUTURE_AGENT_DIR")
+	distV2.ManifestHash, _ = proto.ManifestSHA256(distV2.Manifest)
+	h.srv.CorraldManager().SetDist(distV2)
+
+	// Reconnect triggers automatic hot-update despite low-risk scope additions.
+	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect for low-risk auto-update")
+
+	deadline := time.Now().Add(15 * time.Second)
+	var st map[string]any
+	for {
+		r := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil)
+		mustStatus(t, r, http.StatusOK, "poll corrald status")
+		st = r.json()
+		if st["state"] == "running" && st["version"] == "0.3.2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for low-risk auto-update to 0.3.2; last=%v", st)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st["scope_change"] != nil {
+		t.Fatalf("expected no scope_change after low-risk auto-update, got %v", st["scope_change"])
+	}
+
+	// Host status lists auto_added_scopes with date.
+	autoAdded, _ := st["auto_added_scopes"].([]any)
+	if len(autoAdded) != 1 {
+		t.Fatalf("expected 1 auto_added_scopes entry in host status, got %v", st["auto_added_scopes"])
+	}
+	entry0 := autoAdded[0].(map[string]any)
+	entryAdded, _ := entry0["added"].([]any)
+	if len(entryAdded) != 2 || entryAdded[0] != "reads:agent-logs:future-agent" || entryAdded[1] != "reads:env:FUTURE_AGENT_DIR" {
+		t.Fatalf("unexpected auto_added_scopes[0].added: %v", entryAdded)
+	}
+	if int64(entry0["at"].(float64)) <= 0 {
+		t.Fatalf("expected positive timestamp on auto_added_scopes[0], got %v", entry0["at"])
+	}
+
+	// Stored manifest_json in corrald_hosts updated to the new manifest.
+	ch, err := h.store.CorraldHostByID(context.Background(), hostID)
+	if err != nil {
+		t.Fatalf("CorraldHostByID: %v", err)
+	}
+	var storedManifest proto.Manifest
+	if err := json.Unmarshal([]byte(ch.ManifestJSON), &storedManifest); err != nil {
+		t.Fatalf("unmarshal stored manifest_json: %v", err)
+	}
+	if grew := proto.ScopeGrew(storedManifest, distV2.Manifest); len(grew) != 0 {
+		t.Fatalf("stored manifest_json missing auto-added scope items: %v", grew)
+	}
+
+	// System audit entry corrald.scope_auto_extended recorded with required fields.
+	entries, err := h.store.ListAudit(context.Background(), storeAuditQuery())
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	var foundAudit *store.AuditEntry
+	for _, e := range entries {
+		if e.Action == "corrald.scope_auto_extended" {
+			foundAudit = e
+			break
+		}
+	}
+	if foundAudit == nil {
+		t.Fatalf("expected corrald.scope_auto_extended audit entry, got %d entries", len(entries))
+	}
+	if foundAudit.Username != "system" || foundAudit.UserID != nil {
+		t.Fatalf("audit actor = (%v, %q), want (nil, system)", foundAudit.UserID, foundAudit.Username)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(foundAudit.Detail, &detail); err != nil {
+		t.Fatalf("unmarshal audit detail: %v", err)
+	}
+	if detail["host"] != "autobox" || detail["from_version"] != "0.3.1" || detail["to_version"] != "0.3.2" {
+		t.Fatalf("unexpected audit detail: %#v", detail)
+	}
+	detailAdded, _ := detail["added"].([]any)
+	if len(detailAdded) != 2 {
+		t.Fatalf("unexpected audit detail.added: %#v", detail["added"])
+	}
+
+	// /api/corrald/notices includes the dismissible notice with added_scope.
+	nr := admin.do("GET", "/api/corrald/notices", nil)
+	mustStatus(t, nr, http.StatusOK, "get notices after auto-extend")
+	notices, _ := nr.json()["notices"].([]any)
+	if len(notices) != 1 {
+		t.Fatalf("expected 1 update notice, got %v", notices)
+	}
+	n0 := notices[0].(map[string]any)
+	nAdded, _ := n0["added_scope"].([]any)
+	if len(nAdded) != 2 || nAdded[0] != "reads:agent-logs:future-agent" {
+		t.Fatalf("unexpected notice added_scope: %#v", n0)
+	}
+
+	// Exactly one Web Push / webhook notification sent for this auto-extended update.
+	waitNotifDeadline := time.Now().Add(2 * time.Second)
+	for {
+		sentMu.Lock()
+		n := len(sentNotes)
+		sentMu.Unlock()
+		if n >= 1 || time.Now().After(waitNotifDeadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	sentMu.Lock()
+	autoNotifs := 0
+	for _, note := range sentNotes {
+		if strings.HasPrefix(note.Tag, "corrald-auto-") {
+			autoNotifs++
+		}
+	}
+	sentMu.Unlock()
+	if autoNotifs != 1 {
+		t.Fatalf("expected 1 auto-extended notification, got %d", autoNotifs)
 	}
 }
 

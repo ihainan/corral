@@ -5,7 +5,9 @@ import type {
   CorraldChangelog,
   CorraldHint,
   CorraldHintResponse,
+  CorraldNoticesPayload,
   CorraldOp,
+  CorraldPendingScopeChange,
   CorraldStatus,
   CorraldUpdateNotice,
   DeleteHostOptions,
@@ -15,6 +17,7 @@ import type {
 export type {
   CorraldActionId,
   CorraldAdminPolicy,
+  CorraldAutoAddedScope,
   CorraldChangelog,
   CorraldChangelogEntry,
   CorraldConsent,
@@ -31,9 +34,11 @@ export type {
   CorraldHintReason,
   CorraldHintResponse,
   CorraldLeftItem,
+  CorraldNoticesPayload,
   CorraldOp,
   CorraldOpKind,
   CorraldOpState,
+  CorraldPendingScopeChange,
   CorraldPerfCompareItem,
   CorraldProgressModel,
   CorraldRemoveOutcome,
@@ -52,6 +57,7 @@ export type {
   DeleteHostOutcome,
   DeleteHostResult,
   GroupedCorraldUpdateNotices,
+  ScopeItemLabelSpec,
   VscodeCleanupOutcome,
 } from './corraldLogic'
 
@@ -129,9 +135,22 @@ export async function markCorraldChangelogSeen(version: string, release?: number
   await api('POST', '/api/corrald/changelog/seen', { version, ...(release ? { release } : {}) })
 }
 
+export async function getCorraldNoticesPayload(signal?: AbortSignal): Promise<CorraldNoticesPayload> {
+  const res = await api<{ notices?: CorraldUpdateNotice[]; scope_changes?: CorraldPendingScopeChange[] }>(
+    'GET',
+    '/api/corrald/notices',
+    undefined,
+    { signal },
+  )
+  return {
+    notices: Array.isArray(res?.notices) ? res.notices : [],
+    scope_changes: Array.isArray(res?.scope_changes) ? res.scope_changes : [],
+  }
+}
+
 export async function getCorraldNotices(signal?: AbortSignal): Promise<CorraldUpdateNotice[]> {
-  const res = await api<{ notices?: CorraldUpdateNotice[] }>('GET', '/api/corrald/notices', undefined, { signal })
-  return Array.isArray(res?.notices) ? res.notices : []
+  const res = await getCorraldNoticesPayload(signal)
+  return res.notices
 }
 
 export async function markCorraldNoticesSeen(ids: number[]): Promise<void> {

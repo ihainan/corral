@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/ihainan/corral/internal/codeserver"
 	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 )
@@ -165,6 +167,7 @@ func (s *Server) wireCorraldEvents() {
 	}
 	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
 	s.corrald.SetPermissionCallbacks(s.onCorraldPermissionRequest, s.onCorraldPermissionResolved, s.permHooks.currentSeq, s.onCorraldPermissionSync)
+	s.corrald.SetScopeCallbacks(s.onCorraldScopeAutoExtended, s.onCorraldScopeConsentNeeded)
 }
 
 // CorraldManager exposes the gateway manager (for T3 integration and tests).
@@ -307,7 +310,8 @@ func (s *Server) apiCorraldChangelogSeen(w http.ResponseWriter, r *http.Request)
 
 // GET /api/corrald/notices
 func (s *Server) apiCorraldNotices(w http.ResponseWriter, r *http.Request) {
-	notices, err := s.store.ListUnseenCorraldUpdateNotices(r.Context(), currentUser(r).ID)
+	uid := currentUser(r).ID
+	notices, err := s.store.ListUnseenCorraldUpdateNotices(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -315,8 +319,16 @@ func (s *Server) apiCorraldNotices(w http.ResponseWriter, r *http.Request) {
 	if notices == nil {
 		notices = []store.CorraldUpdateNotice{}
 	}
+	var scopeChanges []gw.PendingScopeChange
+	if s.corrald != nil && s.corrald.Available() {
+		scopeChanges = s.corrald.PendingScopeChanges(r.Context(), uid)
+	}
+	if scopeChanges == nil {
+		scopeChanges = []gw.PendingScopeChange{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"notices": notices,
+		"notices":       notices,
+		"scope_changes": scopeChanges,
 	})
 }
 
@@ -614,4 +626,148 @@ func (s *Server) deleteHostCodeCleanup(ctx context.Context, c *ssh.Client, stopV
 	}
 	res["stopped"] = true
 	return res
+}
+
+func formatCorraldScopeItem(item string, zh bool) string {
+	known := map[string][2]string{
+		"reads:proc":                                {"进程列表", "process list"},
+		"reads:agent-logs:claude":                   {"Claude Code 的会话日志", "Claude Code session logs"},
+		"reads:agent-logs:codex":                    {"Codex 的会话日志", "Codex session logs"},
+		"reads:agent-logs:opencode":                 {"OpenCode 的会话日志", "OpenCode session logs"},
+		"reads:agent-logs:devin":                    {"Devin CLI 的会话日志", "Devin CLI session logs"},
+		"reads:agent-logs:agy":                      {"Antigravity CLI 的会话日志", "Antigravity CLI session logs"},
+		"reads:agent-logs:pi":                       {"Pi 的会话日志", "Pi session logs"},
+		"reads:pane-screen:tmux":                    {"tmux 窗格屏幕", "tmux pane screens"},
+		"reads:pane-screen:herdr":                   {"herdr 窗格屏幕", "herdr pane screens"},
+		"reads:env:CLAUDE_CONFIG_DIR":               {"Claude 配置目录环境变量", "Claude config directory env"},
+		"reads:env:CODEX_HOME":                      {"Codex 配置目录环境变量", "Codex home directory env"},
+		"reads:env:PI_CODING_AGENT_DIR":             {"Pi 的配置目录", "Pi config directory"},
+		"reads:env:PI_CODING_AGENT_SESSION_DIR":     {"Pi 的会话目录", "Pi session directory"},
+		"reads:env:XDG_DATA_HOME":                   {"XDG 数据目录环境变量", "XDG data directory env"},
+		"reads:env:HERDR_PANE_ID":                   {"herdr 窗格标识环境变量", "herdr pane ID env"},
+		"reads:env:HERDR_SOCKET_PATH":               {"herdr 套接字路径环境变量", "herdr socket path env"},
+		"reads:env:TMUX":                            {"tmux 会话环境变量", "tmux session env"},
+		"reads:env:TMUX_PANE":                       {"tmux 窗格环境变量", "tmux pane env"},
+		"reads:env:CORRAL_SIDE_COPY":                {"Corral 侧栏复制环境变量", "Corral side copy env"},
+		"reads:env:ANTHROPIC_BASE_URL":              {"Anthropic 接口地址环境变量", "Anthropic base URL env"},
+		"reads:env:ANTHROPIC_AUTH_TOKEN":            {"Anthropic 认证令牌存在性", "Anthropic auth token presence"},
+		"reads:env:ANTHROPIC_API_KEY":               {"Anthropic API 密钥存在性", "Anthropic API key presence"},
+		"reads:env:CLAUDE_CODE_USE_BEDROCK":         {"Claude Bedrock 开关环境变量", "Claude Bedrock toggle env"},
+		"reads:env:CLAUDE_CODE_USE_VERTEX":          {"Claude Vertex 开关环境变量", "Claude Vertex toggle env"},
+		"reads:env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": {"Claude 自动压缩阈值环境变量", "Claude auto-compact threshold env"},
+		"reads:env:OPENAI_BASE_URL":                 {"OpenAI 接口地址环境变量", "OpenAI base URL env"},
+		"actions:pane-input":                        {"向窗格发送输入", "send input to panes"},
+		"actions:answer-card":                       {"回答提问和审批卡片", "answer prompt and approval cards"},
+		"writes:self":                               {"写入辅助组件自身文件", "write helper daemon files"},
+		"egress:gateway":                            {"连接当前 Corral 网关", "connect to this Corral gateway"},
+		"budget:rss_mb":                             {"提高内存占用上限", "higher memory budget"},
+		"budget:disk_mb":                            {"提高磁盘占用上限", "higher disk budget"},
+		"budget:log_mb":                             {"提高日志大小上限", "higher log budget"},
+	}
+	if pair, ok := known[item]; ok {
+		if zh {
+			return pair[0]
+		}
+		return pair[1]
+	}
+	if rest, ok := strings.CutPrefix(item, "reads:agent-logs:"); ok && rest != "" {
+		if zh {
+			return rest + " 的会话日志"
+		}
+		return rest + " session logs"
+	}
+	if rest, ok := strings.CutPrefix(item, "reads:pane-screen:"); ok && rest != "" {
+		if zh {
+			return rest + " 窗格屏幕"
+		}
+		return rest + " pane screens"
+	}
+	if rest, ok := strings.CutPrefix(item, "reads:env:"); ok && rest != "" {
+		if zh {
+			return "环境变量 " + rest
+		}
+		return "env " + rest
+	}
+	return item
+}
+
+func formatCorraldScopeList(items []string, zh bool) string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, formatCorraldScopeItem(it, zh))
+	}
+	if zh {
+		return strings.Join(out, "、")
+	}
+	return strings.Join(out, ", ")
+}
+
+func (s *Server) deliverCorraldScopeNote(ctx context.Context, userID int64, note notify.Note) {
+	if hook := getSendAlertHook(); hook != nil {
+		hook(userID, note)
+		return
+	}
+	s.sendCorraldNotification(ctx, userID, note)
+}
+
+func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, fromVer, toVer string, added []string) {
+	if s == nil || s.closed.Load() || s.store == nil || userID <= 0 || hostID <= 0 || toVer == "" || len(added) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if getSendAlertHook() == nil && !s.userHasNotificationsEnabled(ctx, userID) {
+		return
+	}
+	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "auto_extended", toVer)
+	if err != nil || !claimed {
+		return
+	}
+	if hostName == "" {
+		hostName = fmt.Sprintf("#%d", hostID)
+	}
+	note := notify.Note{
+		Title:   fmt.Sprintf("Helper updated on %s", hostName),
+		TitleZh: fmt.Sprintf("主机「%s」的辅助组件已自动更新", hostName),
+		Body:    fmt.Sprintf("Helper daemon on %s updated automatically (%s). Added read scope: %s.", hostName, toVer, formatCorraldScopeList(added, false)),
+		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件已自动更新到新版本，新增读取：%s。", hostName, formatCorraldScopeList(added, true)),
+		Host:    hostName,
+		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
+		Tag:     fmt.Sprintf("corrald-auto-%d-%s", hostID, toVer),
+		Quiet:   true,
+		Kind:    "done",
+		At:      time.Now().UnixMilli(),
+	}
+	s.deliverCorraldScopeNote(ctx, userID, note)
+}
+
+func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, targetVer string, added []string) {
+	if s == nil || s.closed.Load() || s.store == nil || userID <= 0 || hostID <= 0 || targetVer == "" || len(added) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if getSendAlertHook() == nil && !s.userHasNotificationsEnabled(ctx, userID) {
+		return
+	}
+	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "need_consent", targetVer)
+	if err != nil || !claimed {
+		return
+	}
+	if hostName == "" {
+		hostName = fmt.Sprintf("#%d", hostID)
+	}
+	note := notify.Note{
+		Title:   fmt.Sprintf("Helper update needs approval on %s", hostName),
+		TitleZh: fmt.Sprintf("主机「%s」的辅助组件更新需要确认", hostName),
+		Body:    fmt.Sprintf("A new helper daemon version (%s) for %s requires your confirmation for added permissions: %s.", targetVer, hostName, formatCorraldScopeList(added, false)),
+		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件有新版本（%s），需要你确认新增的权限后才会更新：%s。", hostName, targetVer, formatCorraldScopeList(added, true)),
+		Host:    hostName,
+		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
+		Tag:     fmt.Sprintf("corrald-consent-%d-%s", hostID, targetVer),
+		Quiet:   false,
+		Kind:    "needs",
+		At:      time.Now().UnixMilli(),
+	}
+	s.deliverCorraldScopeNote(ctx, userID, note)
 }

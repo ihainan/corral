@@ -2996,6 +2996,133 @@ details.adv > .form { margin-top: 16px; }
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
   font-variant-numeric: tabular-nums;
 }
+.corrald-auto-scope-list {
+  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
+}
+.corrald-auto-scope-list li {
+  display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px;
+}
+.corrald-auto-scope-items { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; color: var(--fg); }
+.corrald-auto-scope-date {
+  flex: none; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+
+/* App-wide corrald scope banners (auto-extended notices & high-risk consent) - */
+.corrald-global-banners {
+  position: fixed;
+  top: calc(max(var(--corrald-banner-top, 0px), env(safe-area-inset-top, 0px)) + 8px);
+  left: calc(var(--corrald-banner-left, 0px) + env(safe-area-inset-left, 0px) + 8px);
+  right: calc(var(--corrald-banner-right, 0px) + env(safe-area-inset-right, 0px) + 8px);
+  z-index: 290;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-height: min(38dvh, 220px);
+  overflow-y: auto;
+  pointer-events: none;
+}
+.corrald-banner {
+  pointer-events: auto;
+  width: min(720px, 100%);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-pop);
+  color: var(--fg);
+}
+.corrald-banner.is-consent {
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line-strong));
+}
+.corrald-banner-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.corrald-banner-ic.is-warn { color: var(--warn); }
+.corrald-banner-ic.is-info { color: var(--accent-text); }
+.corrald-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.corrald-banner-link {
+  color: var(--accent-text);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.corrald-banner-link:hover { text-decoration: underline; }
+.corrald-banner-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
+}
+.corrald-banner-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+.corrald-banner-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.corrald-banner-btn:disabled { opacity: 0.5; cursor: default; }
+.corrald-banner-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.corrald-banner-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.corrald-banner-close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.corrald-banner-close:hover { background: var(--bg-hover); color: var(--fg); }
+@media (max-width: 599px) {
+  .corrald-banner { align-items: flex-start; padding: 8px 10px; gap: 6px 8px; }
+  .corrald-banner-ic { margin-top: 2px; }
+  .corrald-banner-acts { width: 100%; margin-left: 0; justify-content: flex-end; }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .corrald-banner-btn { min-height: 36px; padding: 6px 12px; }
+  .corrald-banner-close { width: 36px; height: 36px; }
+}
 .corrald-files { width: 100%; }
 .corrald-files summary {
   cursor: pointer; color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);

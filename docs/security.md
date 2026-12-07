@@ -111,7 +111,7 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - Accepts only predefined user-initiated operations (reading process/agent status, conversation logs, and pane screens; sending text/keys and answering prompt cards); never executes arbitrary shell commands.
 - Does not modify agent configuration files, shell rc files, `PATH`, `crontab`, systemd units, or `~/.ssh/`.
 - Logs operations and errors only (`corrald.log`, capped at 5 MB with one backup), never conversations or screen contents.
-- Exits automatically after 10 minutes without a connected gateway. Any future release that expands its read/action/write scope requires renewed user consent.
+- Exits automatically after 10 minutes without a connected gateway. Releases that add only low-risk read items (`agent-logs:<agent>`, `pane-screen:<kind>`, or non-secret `env:<NAME>` not containing `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `COOKIE`, or `SESSION_ID`) update automatically, record a system `corrald.scope_auto_extended` audit entry, list the additions with dates in host settings, and notify affected users via a dismissible app-wide banner and one Web Push/webhook notification. All other scope expansions (schema bumps, actions, writes, egress, budget increases, optional capabilities, other read categories, and secret-looking environment variables) wait for explicit user consent surfaced in an app-wide banner and one Web Push/webhook notification per host and target version.
 - Administrators can disable `corrald` globally with `CORRAL_CORRALD_DISABLED=on`.
 
 ## Known limitations

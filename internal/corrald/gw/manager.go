@@ -141,6 +141,22 @@ type ScopeChangeInfo struct {
 	Summary       string   `json:"summary,omitempty"`
 }
 
+type AutoAddedScopeEntry struct {
+	Version string   `json:"version,omitempty"`
+	Added   []string `json:"added"`
+	At      int64    `json:"at"`
+}
+
+type PendingScopeChange struct {
+	HostID        int64    `json:"host_id"`
+	HostName      string   `json:"host_name"`
+	TargetVersion string   `json:"target_version"`
+	Added         []string `json:"added"`
+	Summary       string   `json:"summary,omitempty"`
+	ManifestHash  string   `json:"manifest_hash,omitempty"`
+	CanConsent    bool     `json:"can_consent"`
+}
+
 type OpView struct {
 	ID          string     `json:"id"`
 	Kind        string     `json:"kind"`
@@ -184,8 +200,9 @@ type StatusResponse struct {
 	AdminDisabled         bool              `json:"admin_disabled"`
 	Files                 []string          `json:"files"`
 	CanReplaceWithGateway bool              `json:"can_replace_with_gateway,omitempty"`
-	MachineID             string            `json:"machine_id,omitempty"`
-	PerfComparison        []PerfCompareItem `json:"perf_comparison,omitempty"`
+	MachineID             string                `json:"machine_id,omitempty"`
+	PerfComparison        []PerfCompareItem     `json:"perf_comparison,omitempty"`
+	AutoAddedScopes       []AutoAddedScopeEntry `json:"auto_added_scopes,omitempty"`
 }
 
 // DeleteCorraldOutcome is returned inside DELETE /api/hosts/{id}.
@@ -435,7 +452,9 @@ type Manager struct {
 	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	onPermissionSyncBegin func() uint64
 	onPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	hasNotifyDemand      func(userID, hostID int64) bool
+	hasNotifyDemand       func(userID, hostID int64) bool
+	onScopeAutoExtended   func(userID, hostID int64, hostName, fromVer, toVer string, added []string)
+	onScopeConsentNeeded  func(userID, hostID int64, hostName, targetVer string, added []string)
 
 	mu             sync.Mutex
 	nextSharedID   uint64
@@ -969,7 +988,7 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 				} else if sc.hello != nil {
 					res.Running = &RunningInfo{PID: sc.hello.PID}
 				}
-				if sc.scopeChange != nil {
+				if sc.scopeChange != nil && !proto.AllScopeItemsLowRisk(sc.scopeChange.Added) {
 					cp := *sc.scopeChange
 					cp.Added = slices.Clone(sc.scopeChange.Added)
 					res.ScopeChange = &cp
@@ -998,7 +1017,7 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 	if res.State != StateOff && res.State != StateIncompatible && res.State != StateRemoving && res.State != StateRemovePending {
 		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
 		if hasConsented && liveHello != nil {
-			if added := proto.ScopeGrew(consented, liveHello.Manifest); len(added) > 0 {
+			if added := proto.ScopeGrew(consented, liveHello.Manifest); len(added) > 0 && !proto.AllScopeItemsLowRisk(added) {
 				res.ScopeChange = &ScopeChangeInfo{
 					TargetVersion: liveHello.Version,
 					Added:         added,
@@ -1017,6 +1036,19 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 					TargetVersion: dist.Version,
 					Added:         dec.Added,
 				}
+			}
+		}
+	}
+
+	if canSeeShared && res.State != StateOff && m.store != nil {
+		if items, aerr := m.store.ListCorraldAutoAddedScopes(ctx, hostID); aerr == nil && len(items) > 0 {
+			res.AutoAddedScopes = make([]AutoAddedScopeEntry, 0, len(items))
+			for _, it := range items {
+				res.AutoAddedScopes = append(res.AutoAddedScopes, AutoAddedScopeEntry{
+					Version: it.ToVersion,
+					Added:   it.Added,
+					At:      it.CreatedAt,
+				})
 			}
 		}
 	}
@@ -1122,6 +1154,7 @@ func (m *Manager) StartInstall(ctx context.Context, userID, hostID int64, corral
 		cancel()
 		return nil, err
 	}
+	_ = m.store.ClearCorraldAutoAddedScopes(ctx, hostID)
 
 	view := m.toOpView(op)
 	m.wg.Add(1)
@@ -2986,6 +3019,7 @@ func (m *Manager) runRemoveOp(ctx context.Context, rop *runningOp, op *store.Cor
 		op.ErrorCode = ""
 		op.Detail = encodeOpDetail(opDetailPayload{Result: "removed"})
 		_, _ = m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
+		_ = m.store.ClearCorraldAutoAddedScopes(context.Background(), hostID)
 	case "partial":
 		fail := &OpFailure{Code: "partial", Left: out.Left}
 		ch.State = StateError
@@ -3389,13 +3423,16 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		// Arm crash-loop rollback window using ONLY the actual running hello
 		// version/release and window start time (rollback target is computed
 		// dynamically at rollback time by SelectStartBinary).
+		oldManifestJSON := ch.ManifestJSON
 		var coldActualVer string
 		var coldActualRel int64
+		var coldHello *proto.HelloResult
 		if curSC := m.sharedConnForHost(hostID, fp, sshUser); curSC != nil {
 			curSC.mu.Lock()
 			newHello := curSC.hello
 			curSC.mu.Unlock()
 			if newHello != nil {
+				coldHello = newHello
 				coldActualVer = newHello.Version
 				coldActualRel = newHello.Release
 				readyTime := time.Now()
@@ -3424,7 +3461,25 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 				coldActualVer = dist.Version
 				coldActualRel = dist.Release
 			}
-			m.recordUpdateNotices(hostID, fp, sshUser, prevVer, coldActualVer, coldActualRel, true)
+			finalManifest := dist.Manifest
+			if coldHello != nil && coldHello.Manifest.Schema > 0 && len(proto.ScopeGrew(dist.Manifest, coldHello.Manifest)) > 0 {
+				finalManifest = coldHello.Manifest
+			}
+			extended := false
+			if oldConsented, hasOld := parseManifestJSON(oldManifestJSON); hasOld {
+				if diff := proto.ScopeGrew(oldConsented, finalManifest); len(diff) > 0 && proto.AllScopeItemsLowRisk(diff) {
+					if mb, merr := proto.MarshalManifest(finalManifest); merr == nil {
+						if casOK, _ := m.store.UpdateCorraldManifestIfMatch(context.Background(), hostID, oldManifestJSON, string(mb)); casOK {
+							ch.ManifestJSON = string(mb)
+							m.recordAutoScopeExtendedAndNotify(hostID, fp, sshUser, prevVer, coldActualVer, coldActualRel, finalManifest, diff)
+							extended = true
+						}
+					}
+				}
+			}
+			if !extended {
+				m.recordUpdateNotices(hostID, fp, sshUser, prevVer, coldActualVer, coldActualRel, true, nil)
+			}
 		}
 	}
 
@@ -3616,6 +3671,20 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	sc.prevRelTarget = ""
 	sc.mu.Unlock()
 
+	finalManifest := dist.Manifest
+	if newHello != nil && newHello.Manifest.Schema > 0 && len(proto.ScopeGrew(dist.Manifest, newHello.Manifest)) > 0 {
+		finalManifest = newHello.Manifest
+	}
+	var autoAdded []string
+	if oldConsented, hasOld := parseManifestJSON(ch.ManifestJSON); hasOld {
+		if diff := proto.ScopeGrew(oldConsented, finalManifest); len(diff) > 0 && proto.AllScopeItemsLowRisk(diff) {
+			if mb, merr := proto.MarshalManifest(finalManifest); merr == nil {
+				ch.ManifestJSON = string(mb)
+				autoAdded = diff
+			}
+		}
+	}
+
 	ch.State = StateRunning
 	if actualVer != "" {
 		ch.Version = actualVer
@@ -3668,7 +3737,11 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			notifiedVer = dist.Version
 			notifiedRel = dist.Release
 		}
-		m.recordUpdateNotices(hostID, fp, sshUser, prevVer, notifiedVer, notifiedRel, true)
+		if len(autoAdded) > 0 {
+			m.recordAutoScopeExtendedAndNotify(hostID, fp, sshUser, prevVer, notifiedVer, notifiedRel, finalManifest, autoAdded)
+		} else {
+			m.recordUpdateNotices(hostID, fp, sshUser, prevVer, notifiedVer, notifiedRel, true, nil)
+		}
 	}
 	if sc != nil {
 		m.scheduleWatchReconcile(sc)
@@ -3724,7 +3797,7 @@ func (m *Manager) finishUpdateFailKeepPrev(op *store.CorraldOp, ch *store.Corral
 	finalizedOK, _ := m.store.FinalizeCorraldOpErrorWithHost(context.Background(), op, ch)
 	m.policyMu.RUnlock()
 	if finalizedOK {
-		m.recordUpdateNotices(ch.HostID, ch.BoundFingerprint, ch.BoundUsername, prevVer, targetVer, 0, false)
+		m.recordUpdateNotices(ch.HostID, ch.BoundFingerprint, ch.BoundUsername, prevVer, targetVer, 0, false, nil)
 	}
 }
 
@@ -4880,7 +4953,7 @@ func (m *Manager) attemptPostUpdateRollback(
 	}
 	m.policyMu.RUnlock()
 	if firstHostID > 0 {
-		m.recordUpdateNotices(firstHostID, sc.key.Fingerprint, sc.key.Username, actualVer, badVer, badRel, false)
+		m.recordUpdateNotices(firstHostID, sc.key.Fingerprint, sc.key.Username, actualVer, badVer, badRel, false, nil)
 	}
 	return true
 }
@@ -4984,16 +5057,33 @@ func (m *Manager) evaluateUpdateAfterConnect(
 	if !ok {
 		consented = hello.Manifest
 	}
-	// If the currently running daemon ALREADY grew beyond consented scope (Item 6),
-	// surface scope_change and do NOT auto-update until the user consents.
+	// If the currently running daemon ALREADY grew beyond consented scope (Item 6):
+	// auto-extend when every added item is low risk; otherwise surface scope_change
+	// and do NOT auto-update until the user consents.
 	if runningAdded := proto.ScopeGrew(consented, hello.Manifest); len(runningAdded) > 0 {
-		sc.mu.Lock()
-		sc.scopeChange = &ScopeChangeInfo{
-			TargetVersion: hello.Version,
-			Added:         runningAdded,
+		if proto.AllScopeItemsLowRisk(runningAdded) {
+			if mb, merr := proto.MarshalManifest(hello.Manifest); merr == nil {
+				oldMJ := ch.ManifestJSON
+				if casOK, _ := m.store.UpdateCorraldManifestIfMatch(ctx, hostID, oldMJ, string(mb)); casOK {
+					fromVer := ch.Version
+					ch.ManifestJSON = string(mb)
+					m.recordAutoScopeExtendedAndNotify(hostID, fp, sshUser, fromVer, hello.Version, hello.Release, hello.Manifest, runningAdded)
+				}
+			}
+			sc.mu.Lock()
+			sc.scopeChange = nil
+			sc.mu.Unlock()
+			consented = hello.Manifest
+		} else {
+			sc.mu.Lock()
+			sc.scopeChange = &ScopeChangeInfo{
+				TargetVersion: hello.Version,
+				Added:         runningAdded,
+			}
+			sc.mu.Unlock()
+			m.notifyScopeConsentNeeded(hostID, fp, sshUser, hello.Version, runningAdded)
+			return
 		}
-		sc.mu.Unlock()
-		return
 	}
 
 	allFailed := mergeReleaseLists(failedReleases, scFailed, ch.FailedReleases)
@@ -5009,6 +5099,7 @@ func (m *Manager) evaluateUpdateAfterConnect(
 			Added:         dec.Added,
 		}
 		sc.mu.Unlock()
+		m.notifyScopeConsentNeeded(hostID, fp, sshUser, dist.Version, dec.Added)
 	case UpdateAuto:
 		sc.mu.Lock()
 		sc.scopeChange = nil

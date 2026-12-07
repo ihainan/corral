@@ -1114,9 +1114,22 @@ func (m *Manager) Changelog(ctx context.Context, userID int64, currentVersion st
 	return curVer, curRel, proto.FilterChangelog(all, curVer, lastSeen), nil
 }
 
+// SetScopeCallbacks registers optional callbacks fired when a host's corrald
+// scope is automatically extended (low-risk growth) or requires explicit user
+// consent (high-risk growth).
+func (m *Manager) SetScopeCallbacks(
+	onAutoExtended func(userID, hostID int64, hostName, fromVer, toVer string, added []string),
+	onConsentNeeded func(userID, hostID int64, hostName, targetVer string, added []string),
+) {
+	m.watchCbMu.Lock()
+	m.onScopeAutoExtended = onAutoExtended
+	m.onScopeConsentNeeded = onConsentNeeded
+	m.watchCbMu.Unlock()
+}
+
 // recordUpdateNotices creates pending update notices for every enabled user of
 // the host/account when an update succeeds or fails and rolls back.
-func (m *Manager) recordUpdateNotices(hostID int64, fp, sshUser, oldVer, newVer string, newRel int64, success bool) {
+func (m *Manager) recordUpdateNotices(hostID int64, fp, sshUser, oldVer, newVer string, newRel int64, success bool, addedScope []string) {
 	if m == nil || m.store == nil || hostID <= 0 {
 		return
 	}
@@ -1147,6 +1160,7 @@ func (m *Manager) recordUpdateNotices(hostID int64, fp, sshUser, oldVer, newVer 
 			NewVersion: newVer,
 			NewRelease: newRel,
 			Success:    success,
+			AddedScope: slices.Clone(addedScope),
 			CreatedAt:  now,
 		})
 	}
@@ -1178,6 +1192,328 @@ func (m *Manager) recordUpdateNotices(hostID int64, fp, sshUser, oldVer, newVer 
 	if len(notices) > 0 {
 		_ = m.store.RecordCorraldUpdateNotices(ctx, notices)
 	}
+}
+
+// recordAutoScopeExtendedAndNotify records the system audit entry, persists
+// auto-added scope history, syncs peer rows whose delta is also low-risk,
+// creates per-user update notices carrying added_scope, and invokes the push/
+// webhook callback for every affected user.
+func (m *Manager) recordAutoScopeExtendedAndNotify(
+	hostID int64,
+	fp, sshUser, fromVer, toVer string,
+	toRel int64,
+	newManifest proto.Manifest,
+	primaryAdded []string,
+) {
+	if m == nil || m.store == nil || hostID <= 0 || len(primaryAdded) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	newManifestBytes, _ := proto.MarshalManifest(newManifest)
+	newManifestJSON := string(newManifestBytes)
+
+	m.watchCbMu.RLock()
+	onAuto := m.onScopeAutoExtended
+	onConsent := m.onScopeConsentNeeded
+	m.watchCbMu.RUnlock()
+
+	type pair struct {
+		userID int64
+		hostID int64
+	}
+	seen := make(map[pair]struct{})
+	var notices []store.CorraldUpdateNotice
+	now := time.Now().Unix()
+
+	type notifyItem struct {
+		userID   int64
+		hostID   int64
+		hostName string
+		added    []string
+		consent  bool
+	}
+	var toNotify []notifyItem
+
+	recordHost := func(uid, hid int64, hostName string, added []string) {
+		_ = m.store.Audit(ctx, nil, "system", "corrald.scope_auto_extended", hostName, "", map[string]any{
+			"host":         hostName,
+			"from_version": fromVer,
+			"to_version":   toVer,
+			"added":        added,
+		})
+		_ = m.store.RecordCorraldAutoAddedScope(ctx, hid, fromVer, toVer, added)
+		notices = append(notices, store.CorraldUpdateNotice{
+			UserID:     uid,
+			HostID:     hid,
+			OldVersion: fromVer,
+			NewVersion: toVer,
+			NewRelease: toRel,
+			Success:    true,
+			AddedScope: slices.Clone(added),
+			CreatedAt:  now,
+		})
+		toNotify = append(toNotify, notifyItem{
+			userID:   uid,
+			hostID:   hid,
+			hostName: hostName,
+			added:    slices.Clone(added),
+		})
+	}
+
+	// Primary host (its manifest_json was already updated by the caller).
+	if ownerID, hostName, err := m.store.HostMeta(ctx, hostID); err == nil && ownerID > 0 {
+		if ch, cerr := m.store.CorraldHostByID(ctx, hostID); cerr == nil {
+			if ch.State != StateOff && ch.State != StateRemoving && ch.State != StateRemovePending && ch.State != StateRebind && !slices.Contains(ch.PausedUsers, ownerID) {
+				seen[pair{userID: ownerID, hostID: hostID}] = struct{}{}
+				recordHost(ownerID, hostID, hostName, primaryAdded)
+			}
+		}
+	}
+
+	// Peer hosts sharing (fp, sshUser).
+	if fp != "" && sshUser != "" && newManifestJSON != "" {
+		if peers, err := m.store.CorraldPeersByBinding(ctx, fp, sshUser); err == nil {
+			for _, p := range peers {
+				if p.HostID == hostID || p.OwnerID <= 0 {
+					continue
+				}
+				if p.State == "" || p.State == StateOff || p.State == StateRemoving || p.State == StateRemovePending || p.State == StateRebind {
+					continue
+				}
+				if slices.Contains(p.PausedUsers, p.OwnerID) {
+					continue
+				}
+				key := pair{userID: p.OwnerID, hostID: p.HostID}
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				peerCH, cerr := m.store.CorraldHostByID(ctx, p.HostID)
+				if cerr != nil {
+					continue
+				}
+				_, peerHostName, _ := m.store.HostMeta(ctx, p.HostID)
+				peerConsented, hasPeer := parseManifestJSON(peerCH.ManifestJSON)
+				if !hasPeer {
+					notices = append(notices, store.CorraldUpdateNotice{
+						UserID:     p.OwnerID,
+						HostID:     p.HostID,
+						OldVersion: fromVer,
+						NewVersion: toVer,
+						NewRelease: toRel,
+						Success:    true,
+						CreatedAt:  now,
+					})
+					continue
+				}
+				peerDiff := proto.ScopeGrew(peerConsented, newManifest)
+				if len(peerDiff) == 0 {
+					notices = append(notices, store.CorraldUpdateNotice{
+						UserID:     p.OwnerID,
+						HostID:     p.HostID,
+						OldVersion: fromVer,
+						NewVersion: toVer,
+						NewRelease: toRel,
+						Success:    true,
+						CreatedAt:  now,
+					})
+					continue
+				}
+				if proto.AllScopeItemsLowRisk(peerDiff) {
+					if casOK, _ := m.store.UpdateCorraldManifestIfMatch(ctx, p.HostID, peerCH.ManifestJSON, newManifestJSON); casOK {
+						recordHost(p.OwnerID, p.HostID, peerHostName, peerDiff)
+					}
+				} else {
+					toNotify = append(toNotify, notifyItem{
+						userID:   p.OwnerID,
+						hostID:   p.HostID,
+						hostName: peerHostName,
+						added:    slices.Clone(peerDiff),
+						consent:  true,
+					})
+				}
+			}
+		}
+	}
+
+	if len(notices) > 0 {
+		_ = m.store.RecordCorraldUpdateNotices(ctx, notices)
+	}
+	for _, item := range toNotify {
+		if item.consent {
+			if onConsent != nil {
+				go onConsent(item.userID, item.hostID, item.hostName, toVer, item.added)
+			}
+		} else if onAuto != nil {
+			go onAuto(item.userID, item.hostID, item.hostName, fromVer, toVer, item.added)
+		}
+	}
+}
+
+// notifyScopeConsentNeeded triggers the Web Push / webhook consent-needed
+// callback for every active non-paused user of hostID (and peers sharing
+// (fp, sshUser)) when high-risk scope growth requires confirmation.
+func (m *Manager) notifyScopeConsentNeeded(hostID int64, fp, sshUser, targetVer string, added []string) {
+	if m == nil || m.store == nil || hostID <= 0 || targetVer == "" || len(added) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	cb := m.onScopeConsentNeeded
+	m.watchCbMu.RUnlock()
+	if cb == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type pair struct {
+		userID int64
+		hostID int64
+	}
+	seen := make(map[pair]struct{})
+	dispatch := func(uid, hid int64) {
+		if uid <= 0 || hid <= 0 {
+			return
+		}
+		p := pair{userID: uid, hostID: hid}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		_, hostName, _ := m.store.HostMeta(ctx, hid)
+		addedCopy := slices.Clone(added)
+		go cb(uid, hid, hostName, targetVer, addedCopy)
+	}
+
+	if fp != "" && sshUser != "" {
+		if peers, err := m.store.CorraldPeersByBinding(ctx, fp, sshUser); err == nil {
+			for _, p := range peers {
+				if p.State == "" || p.State == StateOff || p.State == StateRemoving || p.State == StateRemovePending || p.State == StateRebind {
+					continue
+				}
+				if slices.Contains(p.PausedUsers, p.OwnerID) {
+					continue
+				}
+				dispatch(p.OwnerID, p.HostID)
+			}
+		}
+	}
+
+	if ownerID, err := m.store.HostOwnerID(ctx, hostID); err == nil && ownerID > 0 {
+		if ch, cerr := m.store.CorraldHostByID(ctx, hostID); cerr == nil {
+			if ch.State != StateOff && ch.State != StateRemoving && ch.State != StateRemovePending && ch.State != StateRebind && !slices.Contains(ch.PausedUsers, ownerID) {
+				dispatch(ownerID, hostID)
+			}
+		}
+	}
+}
+
+// PendingScopeChanges returns all hosts owned by userID that currently require
+// explicit user consent for a high-risk corrald scope change, for display in
+// the app-wide top banner.
+func (m *Manager) PendingScopeChanges(ctx context.Context, userID int64) []PendingScopeChange {
+	if m == nil || m.store == nil || userID <= 0 || m.AdminDisabled() {
+		return nil
+	}
+	dist := m.Dist()
+	if dist == nil {
+		return nil
+	}
+	hosts, states, err := m.store.ListUserCorraldHosts(ctx, userID)
+	if err != nil || len(hosts) == 0 {
+		return nil
+	}
+	var out []PendingScopeChange
+	for i := range hosts {
+		h := hosts[i]
+		ch := states[i]
+		if h == nil || ch == nil {
+			continue
+		}
+		snap := toSnapshot(ch)
+		eff := EffectiveUserState(snap, userID)
+		switch eff {
+		case StateOff, StateInstalling, StateUpdating, StateRemoving, StateRemovePending, StateRebind, StateIncompatible, StatePaused:
+			continue
+		}
+
+		fp := ch.BoundFingerprint
+		sshUser := ch.BoundUsername
+		if (fp == "" || sshUser == "") && m.ssh != nil {
+			if u, f, berr := m.ssh.HostBinding(ctx, userID, h.ID); berr == nil {
+				if fp == "" {
+					fp = f
+				}
+				if sshUser == "" {
+					sshUser = u
+				}
+			}
+		}
+
+		var liveHello *proto.HelloResult
+		var scScope *ScopeChangeInfo
+		if sc := m.sharedConnForHost(h.ID, fp, sshUser); sc != nil {
+			sc.mu.Lock()
+			if sc.client != nil && !sc.client.Closed() {
+				if sc.scopeChange != nil && len(sc.scopeChange.Added) > 0 && !proto.AllScopeItemsLowRisk(sc.scopeChange.Added) {
+					cp := *sc.scopeChange
+					cp.Added = slices.Clone(sc.scopeChange.Added)
+					scScope = &cp
+				}
+				if sc.hello != nil {
+					cp := *sc.hello
+					liveHello = &cp
+				}
+			}
+			sc.mu.Unlock()
+		}
+
+		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
+		mhash := dist.ManifestHash
+		if hasConsented && liveHello != nil {
+			if added := proto.ScopeGrew(consented, liveHello.Manifest); len(added) > 0 && !proto.AllScopeItemsLowRisk(added) {
+				scScope = &ScopeChangeInfo{
+					TargetVersion: liveHello.Version,
+					Added:         added,
+				}
+				if liveHello.Release >= dist.Release {
+					if mh, herr := proto.ManifestSHA256(liveHello.Manifest); herr == nil && mh != "" {
+						mhash = mh
+					}
+				}
+			}
+		}
+		if scScope == nil && ch.Release > 0 && hasConsented {
+			dec := DecideUpdate(ch.Release, proto.Protocol, consented, dist.Release, dist.Manifest, ch.FailedReleases, m.protoMin, m.protoMax)
+			if dec.Action == UpdateNeedConsent {
+				scScope = &ScopeChangeInfo{
+					TargetVersion: dist.Version,
+					Added:         dec.Added,
+				}
+			}
+		}
+		if scScope == nil || len(scScope.Added) == 0 {
+			continue
+		}
+		targetVer := scScope.TargetVersion
+		if targetVer == "" {
+			targetVer = dist.Version
+		}
+		canConsent := h.OwnerID == userID && !m.AdminDisabled() && Transition(snap, Event{Kind: EvUpdateStart}).Allowed && eff != StatePaused
+		out = append(out, PendingScopeChange{
+			HostID:        h.ID,
+			HostName:      h.Name,
+			TargetVersion: targetVer,
+			Added:         slices.Clone(scScope.Added),
+			Summary:       scScope.Summary,
+			ManifestHash:  mhash,
+			CanConsent:    canConsent,
+		})
+	}
+	return out
 }
 
 func (m *Manager) computeStatusPerfComparison(ctx context.Context, hostID, consentAt int64) []PerfCompareItem {

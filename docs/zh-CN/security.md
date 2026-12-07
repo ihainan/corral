@@ -112,7 +112,7 @@ Corral 在网关层按 Corral 用户隔离主机记录、已保存凭据、浏�
 - 仅接受预定义的用户发起操作（读取进程/智能体状态、对话日志与窗格画面；发送文本/按键与回答提问卡片），绝不执行任意 shell 命令。
 - 不修改智能体配置文件、shell 启动脚本、`PATH`、`crontab`、systemd 单元或 `~/.ssh/`。
 - 仅记录操作与错误日志（`corrald.log`，上限 5 MB 并保留 1 份轮转备份），绝不记录对话或屏幕内容。
-- 无网关连接满 10 分钟后自动退出。未来版本若扩展其读/写/操作范围，均须重新征得用户授权。
+- 无网关连接满 10 分钟后自动退出。仅新增低风险读取项（`agent-logs:<agent>`、`pane-screen:<kind>`，或变量名不含 `TOKEN`、`KEY`、`SECRET`、`PASSWORD`、`PASSWD`、`AUTH`、`CREDENTIAL`、`COOKIE`、`SESSION_ID` 的 `env:<NAME>`）的版本会自动更新，同时记录操作者为 `system` 的 `corrald.scope_auto_extended` 审计日志、在主机设置中附日期列出，并通过全应用可关闭提示条及一次 Web Push/Webhook 通知告知用户；其余所有范围扩展（schema 升级、操作、写入、出站、预算上调、可选能力、其他读取类别及疑似密钥环境变量）均须等待用户明确确认，并通过全应用顶部横幅与按主机和目标版本发送一次的 Web Push/Webhook 通知提醒。
 - 管理员可通过 `CORRAL_CORRALD_DISABLED=on` 全局禁用 `corrald`。
 
 ## 已知限制

@@ -34,6 +34,7 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.plainHintDismissed',
   'corral.admin.dismissCorraldNotice',
   'corral.admin.dismissSecurityNotice',
+  'corral.corraldScopeDismissed',
 ]
 
 export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [

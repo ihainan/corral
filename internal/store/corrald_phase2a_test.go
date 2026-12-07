@@ -193,3 +193,94 @@ func TestSetAppSettingUpsert(t *testing.T) {
 		t.Fatalf("got (%q, %v, %v), want allowed", v, ok, err)
 	}
 }
+
+func TestCorraldAutoAddedScopesAndNotificationDedup(t *testing.T) {
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatalf("OpenMemory: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	uid, hid := seedTestUserAndHost(t, st, "alice", "box-a")
+
+	// Update notice with AddedScope round-trips properly.
+	if err := st.RecordCorraldUpdateNotices(ctx, []CorraldUpdateNotice{
+		{
+			UserID:     uid,
+			HostID:     hid,
+			OldVersion: "0.3.1",
+			NewVersion: "0.3.2",
+			NewRelease: 2000,
+			Success:    true,
+			AddedScope: []string{"reads:agent-logs:pi", "reads:env:PI_CODING_AGENT_DIR"},
+		},
+	}); err != nil {
+		t.Fatalf("RecordCorraldUpdateNotices: %v", err)
+	}
+	notices, err := st.ListUnseenCorraldUpdateNotices(ctx, uid)
+	if err != nil || len(notices) != 1 {
+		t.Fatalf("ListUnseenCorraldUpdateNotices = (%+v, %v)", notices, err)
+	}
+	if len(notices[0].AddedScope) != 2 || notices[0].AddedScope[0] != "reads:agent-logs:pi" {
+		t.Fatalf("AddedScope = %v, want 2 items", notices[0].AddedScope)
+	}
+
+	// Auto-added scope history records, lists newest-first, and clears.
+	if err := st.RecordCorraldAutoAddedScope(ctx, hid, "0.3.1", "0.3.2", []string{"reads:agent-logs:pi"}); err != nil {
+		t.Fatalf("RecordCorraldAutoAddedScope: %v", err)
+	}
+	if err := st.RecordCorraldAutoAddedScope(ctx, hid, "0.3.2", "0.3.3", []string{"reads:env:PI_CODING_AGENT_DIR"}); err != nil {
+		t.Fatalf("RecordCorraldAutoAddedScope 2: %v", err)
+	}
+	hist, err := st.ListCorraldAutoAddedScopes(ctx, hid)
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("ListCorraldAutoAddedScopes = (%+v, %v)", hist, err)
+	}
+	if hist[0].ToVersion != "0.3.3" || hist[1].ToVersion != "0.3.2" {
+		t.Fatalf("expected newest first, got %+v", hist)
+	}
+	if err := st.ClearCorraldAutoAddedScopes(ctx, hid); err != nil {
+		t.Fatalf("ClearCorraldAutoAddedScopes: %v", err)
+	}
+	if hist2, _ := st.ListCorraldAutoAddedScopes(ctx, hid); len(hist2) != 0 {
+		t.Fatalf("expected empty history after clear, got %+v", hist2)
+	}
+
+	// Notification dedup claims once per (user, host, kind, version).
+	c1, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0")
+	if err != nil || !c1 {
+		t.Fatalf("first claim = (%v, %v), want (true, nil)", c1, err)
+	}
+	c2, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0")
+	if err != nil || c2 {
+		t.Fatalf("duplicate claim = (%v, %v), want (false, nil)", c2, err)
+	}
+	c3, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.1")
+	if err != nil || !c3 {
+		t.Fatalf("newer version claim = (%v, %v), want (true, nil)", c3, err)
+	}
+
+	// UpdateCorraldManifestIfMatch CAS + ListUserCorraldHosts.
+	if err := st.UpsertCorraldHost(ctx, &CorraldHost{
+		HostID:       hid,
+		State:        "running",
+		ManifestJSON: `{"schema":1,"reads":["proc"]}`,
+		Version:      "0.3.1",
+		Release:      1000,
+	}); err != nil {
+		t.Fatalf("UpsertCorraldHost: %v", err)
+	}
+	ok, err := st.UpdateCorraldManifestIfMatch(ctx, hid, `{"wrong":true}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`)
+	if err != nil || ok {
+		t.Fatalf("mismatched CAS = (%v, %v), want (false, nil)", ok, err)
+	}
+	ok, err = st.UpdateCorraldManifestIfMatch(ctx, hid, `{"schema":1,"reads":["proc"]}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`)
+	if err != nil || !ok {
+		t.Fatalf("matching CAS = (%v, %v), want (true, nil)", ok, err)
+	}
+	hosts, states, err := st.ListUserCorraldHosts(ctx, uid)
+	if err != nil || len(hosts) != 1 || len(states) != 1 || hosts[0].Name != "box-a" {
+		t.Fatalf("ListUserCorraldHosts = (%+v, %+v, %v)", hosts, states, err)
+	}
+}
