@@ -11,7 +11,7 @@ import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { api, ApiError } from '../api'
-import { t, type I18nKey } from '../i18n'
+import { t, type I18nKey, getLang } from '../i18n'
 import { Dialog, DialogHead, HeadTool, useMedia } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import type { ConvoHunk } from './conversation'
@@ -609,7 +609,7 @@ export function ChangesBody({
       )}
       <p className="gch-hint">
         {t(against === 'work' ? 'gch.workHint' : 'card.vsBaseHint')}
-        {read?.repo && files.length > 0 && ' ' + t(compactTouch ? 'gch.review.hintTouch' : 'gch.review.hintDesktop')}
+        {read?.repo && files.length > 0 && (getLang() === 'en' ? ' ' : '') + t(compactTouch ? 'gch.review.hintTouch' : 'gch.review.hintDesktop')}
       </p>
       {error ? (
         <div className="gch-note" role="alert">
