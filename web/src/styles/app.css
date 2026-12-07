@@ -404,6 +404,8 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 /* Shell: sidebar on desktop, icon rail on tablets, bottom tabs on phones --- */
 
 .shell { min-height: 100dvh; padding-top: var(--corrald-banner-h, 0px); }
+/* (A section scrolled to on the page — a #anchor, scrollIntoView — lands below the fixed corrald banner, not under it.) */
+html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 .content { min-width: 0; }
 .sidebar { display: none; }
 .tabbar { display: none; }
