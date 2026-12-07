@@ -2091,8 +2091,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 		return
 	}
+	var sessionModes []string
 	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
 		st.mu.Lock()
+		sessionModes = sessionPlanModes(st)
 		convAgent := st.agent
 		if convAgent == "" && st.bind != nil {
 			convAgent = st.bind.Agent
@@ -2153,7 +2155,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		err          error
 	)
 	if lookup.req.ToolName == "ExitPlanMode" {
-		decideParams, choice, err = formatExitPlanDecision(lookup.req, behavior, b.Message, b.Mode)
+		decideParams, choice, err = formatExitPlanDecision(lookup.req, behavior, b.Message, b.Mode, sessionModes)
 	} else if strings.TrimSpace(b.Mode) != "" {
 		err = fmt.Errorf("mode is only allowed for ExitPlanMode")
 	} else {

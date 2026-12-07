@@ -31,15 +31,7 @@ func enrichPlanPermissionRequests(st *convoState, reqs []convoPermissionRequest)
 	if !hasPlan {
 		return
 	}
-	var seen []string
-	if cl, ok := st.parser.(*convo.Claude); ok && cl != nil {
-		seen = cl.SeenOptionalModes()
-	}
-	if len(seen) == 0 {
-		if m := st.meta().Mode; m == proto.PermissionModeAuto || m == proto.PermissionModeBypassPermissions {
-			seen = []string{m}
-		}
-	}
+	seen := sessionPlanModes(st)
 	if len(seen) == 0 {
 		return
 	}
@@ -49,6 +41,39 @@ func enrichPlanPermissionRequests(st *convoState, reqs []convoPermissionRequest)
 		}
 		reqs[i].AvailableModes = append([]string(nil), seen...)
 	}
+}
+
+// sessionPlanModes: the optional modes ("auto", "bypassPermissions") this Claude session has shown it can use (its
+// transcript, or the mode it runs in). Caller holds st.mu.
+func sessionPlanModes(st *convoState) []string {
+	if st == nil {
+		return nil
+	}
+	var seen []string
+	if cl, ok := st.parser.(*convo.Claude); ok && cl != nil {
+		seen = cl.SeenOptionalModes()
+	}
+	if len(seen) == 0 {
+		if m := st.meta().Mode; m == proto.PermissionModeAuto || m == proto.PermissionModeBypassPermissions {
+			seen = []string{m}
+		}
+	}
+	return seen
+}
+
+// planModeOffered: whether an approval may switch to canonMode. acceptEdits and default are always on the terminal's
+// dialog; auto and bypassPermissions only when Claude Code suggested them for this request or the session has used them,
+// so the web never grants a mode the terminal would not have offered.
+func planModeOffered(canonMode string, req proto.PermissionRequestInfo, sessionModes []string) bool {
+	if canonMode != proto.PermissionModeAuto && canonMode != proto.PermissionModeBypassPermissions {
+		return true
+	}
+	for _, m := range append(proto.ExtractSuggestedPlanModes(req.PermissionSuggestions), sessionModes...) {
+		if c, ok := proto.NormalizeExitPlanMode(m); ok && c == canonMode {
+			return true
+		}
+	}
+	return false
 }
 
 // exitPlanAuditChoice returns the normalized audit choice label for an
@@ -75,7 +100,7 @@ func exitPlanAuditChoice(toolName, behavior, mode string) string {
 // PermissionDecideParams with updatedInput (the original input object) +
 // session-scoped setMode updatedPermissions for allow, or deny + optional
 // feedback message for keep_planning.
-func formatExitPlanDecision(req proto.PermissionRequestInfo, behavior, message, mode string) (proto.PermissionDecideParams, string, error) {
+func formatExitPlanDecision(req proto.PermissionRequestInfo, behavior, message, mode string, sessionModes []string) (proto.PermissionDecideParams, string, error) {
 	behavior = strings.TrimSpace(behavior)
 	switch behavior {
 	case proto.PermissionBehaviorDeny:
@@ -99,6 +124,9 @@ func formatExitPlanDecision(req proto.PermissionRequestInfo, behavior, message, 
 		canonMode, ok := proto.NormalizeExitPlanMode(mode)
 		if !ok {
 			return proto.PermissionDecideParams{}, "", fmt.Errorf("ExitPlanMode allow requires mode (acceptEdits, default, auto, or bypassPermissions)")
+		}
+		if !planModeOffered(canonMode, req, sessionModes) {
+			return proto.PermissionDecideParams{}, "", fmt.Errorf("mode %s is not offered for this plan", canonMode)
 		}
 		updatedInput := bytes.TrimSpace(req.ToolInput)
 		if len(updatedInput) == 0 || bytes.Equal(updatedInput, []byte("null")) {

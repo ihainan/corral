@@ -36,7 +36,7 @@ func TestFormatExitPlanDecisionChoices(t *testing.T) {
 		{"keep_planning_empty", proto.PermissionBehaviorDeny, "", "", "keep_planning", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			params, choice, err := formatExitPlanDecision(req, tc.behavior, tc.message, tc.mode)
+			params, choice, err := formatExitPlanDecision(req, tc.behavior, tc.message, tc.mode, []string{"auto", "bypassPermissions"})
 			if err != nil {
 				t.Fatalf("formatExitPlanDecision: %v", err)
 			}
@@ -84,16 +84,16 @@ func TestFormatExitPlanDecisionChoices(t *testing.T) {
 	}
 
 	t.Run("errors", func(t *testing.T) {
-		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", ""); err == nil {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", "", nil); err == nil {
 			t.Fatal("expected error when ExitPlanMode allow omits mode")
 		}
-		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", "plan"); err == nil {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", "plan", nil); err == nil {
 			t.Fatal("expected error for unsupported mode=plan")
 		}
-		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorDeny, "feedback", "acceptEdits"); err == nil {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorDeny, "feedback", "acceptEdits", nil); err == nil {
 			t.Fatal("expected error when mode is provided on deny")
 		}
-		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorDeny, strings.Repeat("a", maxPermDenyMessage+1), ""); err == nil {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorDeny, strings.Repeat("a", maxPermDenyMessage+1), "", nil); err == nil {
 			t.Fatal("expected error when feedback exceeds maxPermDenyMessage")
 		}
 	})
@@ -120,5 +120,28 @@ func TestEnrichPlanPermissionRequestsFromClaudeTranscriptModes(t *testing.T) {
 	}
 	if len(reqs[1].AvailableModes) != 0 {
 		t.Fatalf("Bash should not receive AvailableModes, got %v", reqs[1].AvailableModes)
+	}
+}
+
+// auto and bypassPermissions only when the terminal would offer them: suggested for this request or used by the session.
+func TestFormatExitPlanDecisionOptionalModesOnlyWhenOffered(t *testing.T) {
+	req := proto.PermissionRequestInfo{ID: "p1", ToolName: "ExitPlanMode", ToolInput: json.RawMessage(`{}`)}
+	for _, m := range []string{"auto", "bypassPermissions"} {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", m, nil); err == nil {
+			t.Fatalf("%s granted though neither suggested nor used by the session", m)
+		}
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", m, []string{m}); err != nil {
+			t.Fatalf("%s refused though the session uses it: %v", m, err)
+		}
+		withSug := req
+		withSug.PermissionSuggestions = json.RawMessage(`[{"type":"setMode","mode":"` + m + `","destination":"session"}]`)
+		if _, _, err := formatExitPlanDecision(withSug, proto.PermissionBehaviorAllow, "", m, nil); err != nil {
+			t.Fatalf("%s refused though Claude Code suggested it: %v", m, err)
+		}
+	}
+	for _, m := range []string{"acceptEdits", "default"} {
+		if _, _, err := formatExitPlanDecision(req, proto.PermissionBehaviorAllow, "", m, nil); err != nil {
+			t.Fatalf("%s refused: %v", m, err)
+		}
 	}
 }
