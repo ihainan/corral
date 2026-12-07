@@ -1303,6 +1303,12 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 		if err := json.Unmarshal(rHI.Body, &hi); err != nil {
 			t.Fatal(err)
 		}
+		// (Without a pane, the tmux watcher may already have followed the
+		// external rename by the bound #{session_id}: then the answer is the
+		// renamed original session's own pane. Never the new "work" one.)
+		if q == "" && hi.Pane == workPane {
+			continue
+		}
 		if hi.Pane != "" || hi.ShellPID != 0 {
 			t.Fatalf("expected empty pane-inspect on reused name (%q), got %+v", q, hi)
 		}

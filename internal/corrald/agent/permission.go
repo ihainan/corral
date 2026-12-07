@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -64,9 +65,10 @@ type permTranscriptCache struct {
 	lastScanAt   time.Time // timestamp of the most recent fallback scan attempt
 }
 
-// ExternalDecideFunc delivers a gateway decision for a bridge-managed
-// (non-hook) pending permission or form request (for example OpenCode 2.x).
-type ExternalDecideFunc func(ctx context.Context, info proto.PermissionRequestInfo, params proto.PermissionDecideParams) *proto.RPCError
+// errExternalAlreadyTerminal may be returned by an externalRespond callback
+// when the external agent daemon reports the request was already settled in
+// the terminal (e.g. OpenCode 404/409 PermissionNotFoundError).
+var errExternalAlreadyTerminal = errors.New("already answered in the terminal")
 
 type pendingPermEntry struct {
 	info             proto.PermissionRequestInfo
@@ -75,10 +77,10 @@ type pendingPermEntry struct {
 	resCh            chan proto.PermissionRegisterResult
 	tracker          convo.ClaudePermissionTracker
 	txCache          *permTranscriptCache
-	decideFn         ExternalDecideFunc // non-nil for bridge-managed requests
-	deciding         bool
-	decidingBehavior string
-	addedSeq         uint64
+	externalKey      string
+	externalValidate func(params proto.PermissionDecideParams) error
+	externalRespond  func(params proto.PermissionDecideParams) error
+	expireTimer      *time.Timer
 }
 
 type resolvedPermRecord struct {
@@ -122,8 +124,8 @@ type PermissionRegistry struct {
 	mu               sync.Mutex
 	closed           bool
 	admitted         int
-	extSeq           uint64
 	pending          map[string]*pendingPermEntry
+	byExternalKey    map[string]string
 	resolved         map[string]resolvedPermRecord
 	resOrder         []string
 	releasedSubagent map[string]releasedSubagentRec
@@ -168,6 +170,7 @@ func NewPermissionRegistry(opts PermissionRegistryOptions) *PermissionRegistry {
 		fallbackScanInterval: fallbackScanInterval,
 		nowFn:                nowFn,
 		pending:              make(map[string]*pendingPermEntry),
+		byExternalKey:        make(map[string]string),
 		resolved:             make(map[string]resolvedPermRecord),
 		releasedSubagent:     make(map[string]releasedSubagentRec),
 	}
@@ -178,7 +181,7 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	if !proto.ValidPermissionToolName(toolName) {
 		return proto.PermissionRegisterParams{}, "invalid_tool_name"
 	}
-	if toolName == "ExitPlanMode" || toolName == "EnterPlanMode" {
+	if toolName == "EnterPlanMode" {
 		return proto.PermissionRegisterParams{}, "unsupported_tool"
 	}
 	launchToken := strings.TrimSpace(params.LaunchToken)
@@ -209,6 +212,17 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	if len(toolInput) > 0 && !json.Valid(toolInput) {
 		return proto.PermissionRegisterParams{}, "invalid_tool_input"
 	}
+	if toolName == "ExitPlanMode" {
+		if len(toolInput) == 0 || bytes.Equal(toolInput, []byte("null")) {
+			toolInput = json.RawMessage(`{}`)
+		} else if toolInput[0] != '{' {
+			return proto.PermissionRegisterParams{}, "invalid_tool_input"
+		}
+	}
+	permSuggestions := bytes.TrimSpace(params.PermissionSuggestions)
+	if len(permSuggestions) > proto.MaxPermissionSuggestionsBytes || (len(permSuggestions) > 0 && !json.Valid(permSuggestions)) {
+		permSuggestions = nil
+	}
 	agentID := strings.TrimSpace(params.AgentID)
 	agentType := strings.TrimSpace(params.AgentType)
 	holdSeconds := params.HoldSeconds
@@ -217,6 +231,9 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		agentType = ""
 		holdSeconds = 0
 	} else {
+		if toolName == "ExitPlanMode" {
+			return proto.PermissionRegisterParams{}, "unsupported_tool"
+		}
 		if len(agentID) > proto.MaxPermissionAgentIDBytes || len(agentType) > proto.MaxPermissionAgentTypeBytes {
 			return proto.PermissionRegisterParams{}, "input_too_large"
 		}
@@ -240,7 +257,8 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 		ToolUseID:             toolUseID,
 		ToolName:              toolName,
 		ToolInput:             toolInput,
-		PermissionSuggestions: params.PermissionSuggestions,
+		PermissionSuggestions: permSuggestions,
+		PlanTruncated:         params.PlanTruncated && toolName == "ExitPlanMode",
 		AgentID:               agentID,
 		AgentType:             agentType,
 		HoldSeconds:           holdSeconds,
@@ -370,19 +388,21 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 	expiresAt := now.Add(holdDur)
 	id := daemon.RandomHex(16)
 	info := proto.PermissionRequestInfo{
-		ID:             id,
-		LaunchToken:    clean.LaunchToken,
-		SessionID:      clean.SessionID,
-		TranscriptPath: clean.TranscriptPath,
-		CWD:            clean.CWD,
-		PromptID:       clean.PromptID,
-		PermissionMode: clean.PermissionMode,
-		ToolName:       clean.ToolName,
-		ToolInput:      clean.ToolInput,
-		AgentID:        clean.AgentID,
-		AgentType:      clean.AgentType,
-		CreatedAtMs:    now.UnixMilli(),
-		ExpiresAtMs:    expiresAt.UnixMilli(),
+		ID:                    id,
+		LaunchToken:           clean.LaunchToken,
+		SessionID:             clean.SessionID,
+		TranscriptPath:        clean.TranscriptPath,
+		CWD:                   clean.CWD,
+		PromptID:              clean.PromptID,
+		PermissionMode:        clean.PermissionMode,
+		ToolName:              clean.ToolName,
+		ToolInput:             clean.ToolInput,
+		PermissionSuggestions: clean.PermissionSuggestions,
+		PlanTruncated:         clean.PlanTruncated,
+		AgentID:               clean.AgentID,
+		AgentType:             clean.AgentType,
+		CreatedAtMs:           now.UnixMilli(),
+		ExpiresAtMs:           expiresAt.UnixMilli(),
 	}
 
 	if !isSubagent {
@@ -539,12 +559,25 @@ func (r *PermissionRegistry) releaseAndRecv(id string, entry *pendingPermEntry, 
 
 // List returns all currently pending permission requests ordered oldest-first.
 func (r *PermissionRegistry) List() []proto.PermissionRequestInfo {
+	now := r.nowFn()
+	var expired []proto.PermissionRequestInfo
 	r.mu.Lock()
 	out := make([]proto.PermissionRequestInfo, 0, len(r.pending))
-	for _, e := range r.pending {
+	for id, e := range r.pending {
+		if e.externalRespond != nil && !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			expired = append(expired, info)
+			continue
+		}
 		out = append(out, e.info)
 	}
 	r.mu.Unlock()
+	for _, info := range expired {
+		r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAtMs != out[j].CreatedAtMs {
 			return out[i].CreatedAtMs < out[j].CreatedAtMs
@@ -636,12 +669,6 @@ func alreadyResolvedRPCError(reason string) *proto.RPCError {
 // session transcript so a request already answered in the terminal returns an
 // explicit "already answered in the terminal" error.
 func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto.PermissionDecideResult, *proto.RPCError) {
-	return r.DecideCtx(context.Background(), params)
-}
-
-// DecideCtx resolves a pending permission request with context propagation for
-// bridge-managed requests (such as OpenCode 2.x HTTP replies).
-func (r *PermissionRegistry) DecideCtx(ctx context.Context, params proto.PermissionDecideParams) (*proto.PermissionDecideResult, *proto.RPCError) {
 	id := strings.TrimSpace(params.ID)
 	if id == "" {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing request id"}
@@ -659,43 +686,74 @@ func (r *PermissionRegistry) DecideCtx(ctx context.Context, params proto.Permiss
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 	}
 
-	if entry.decideFn != nil {
-		if entry.deciding {
+	if entry.externalRespond != nil {
+		if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
 			r.mu.Unlock()
-			return nil, alreadyResolvedRPCError(proto.PermissionReasonCorral)
+			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
 		}
-		behavior := strings.TrimSpace(params.Behavior)
-		entry.deciding = true
-		entry.decidingBehavior = behavior
+		if entry.externalValidate != nil {
+			validate := entry.externalValidate
+			r.mu.Unlock()
+			if err := validate(params); err != nil {
+				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+			}
+			r.mu.Lock()
+			cur, stillPending := r.pending[id]
+			if !stillPending || cur != entry {
+				rec, wasResolved := r.resolved[id]
+				r.mu.Unlock()
+				if wasResolved {
+					return nil, alreadyResolvedRPCError(rec.reason)
+				}
+				return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
+			}
+			if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+				info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+					Action: proto.PermissionActionRelease,
+					Reason: proto.PermissionReasonTimeout,
+				}, proto.PermissionReasonTimeout, "")
+				r.mu.Unlock()
+				r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+				return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+			}
+		}
 		info := entry.info
-		fn := entry.decideFn
+		respond := entry.externalRespond
+		if entry.expireTimer != nil {
+			entry.expireTimer.Stop()
+			entry.expireTimer = nil
+		}
+		delete(r.pending, id)
+		if entry.externalKey != "" {
+			delete(r.byExternalKey, entry.externalKey)
+		}
 		r.mu.Unlock()
 
-		rpcErr := fn(ctx, info, params)
+		behavior := strings.TrimSpace(params.Behavior)
+		if err := respond(params); err != nil {
+			reason := proto.PermissionReasonDisconnected
+			if errors.Is(err, errExternalAlreadyTerminal) {
+				reason = proto.PermissionReasonTerminal
+			}
+			r.mu.Lock()
+			r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", reason, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, reason, "")
+			if r.log != nil {
+				r.log.Warn("permission external respond failed", "id", id, "agent_kind", info.AgentKind, "reason", reason, "error", err.Error())
+			}
+			return nil, alreadyResolvedRPCError(reason)
+		}
 
 		r.mu.Lock()
-		cur, stillPending := r.pending[id]
-		if rpcErr != nil {
-			if stillPending && cur == entry {
-				entry.deciding = false
-				entry.decidingBehavior = ""
-				if rpcErr.Code == proto.ErrAlreadyResolved {
-					r.finishLocked(id, entry, proto.PermissionRegisterResult{}, proto.PermissionReasonTerminal, "")
-					r.mu.Unlock()
-					r.logAndEmitResolved(info, proto.PermissionReasonTerminal, "")
-					return nil, rpcErr
-				}
-			}
-			r.mu.Unlock()
-			return nil, rpcErr
-		}
-		if stillPending && cur == entry {
-			r.finishLocked(id, entry, proto.PermissionRegisterResult{}, proto.PermissionReasonCorral, behavior)
-			r.mu.Unlock()
-			r.logAndEmitDecided(info, behavior)
-		} else {
-			r.mu.Unlock()
-		}
+		r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", proto.PermissionReasonCorral, behavior)
+		r.mu.Unlock()
+		r.logAndEmitDecided(info, behavior)
 		return &proto.PermissionDecideResult{
 			OK:         true,
 			ID:         id,
@@ -703,16 +761,12 @@ func (r *PermissionRegistry) DecideCtx(ctx context.Context, params proto.Permiss
 		}, nil
 	}
 
-	out, err := proto.BuildPermissionHookOutput(entry.info.ToolName, params.Behavior, params.Message, params.UpdatedInput)
+	out, err := proto.BuildPermissionHookOutputWithPermissions(entry.info.ToolName, params.Behavior, params.Message, params.UpdatedInput, params.UpdatedPermissions)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 	}
 
-	if entry.decideFn != nil {
-		r.mu.Unlock()
-		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "release is only supported for hook-held requests"}
-	}
 	if connIsDead(entry.conn) {
 		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 			Action: proto.PermissionActionRelease,
@@ -749,11 +803,7 @@ func (r *PermissionRegistry) DecideCtx(ctx context.Context, params proto.Permiss
 			}
 			return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 		}
-		if entry.decideFn != nil {
-		r.mu.Unlock()
-		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "release is only supported for hook-held requests"}
-	}
-	if connIsDead(entry.conn) {
+		if connIsDead(entry.conn) {
 			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 				Action: proto.PermissionActionRelease,
 				Reason: proto.PermissionReasonClosed,
@@ -838,10 +888,6 @@ func (r *PermissionRegistry) Release(params proto.PermissionReleaseParams) (*pro
 		}
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 	}
-	if entry.decideFn != nil {
-		r.mu.Unlock()
-		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "release is only supported for hook-held requests"}
-	}
 	if connIsDead(entry.conn) {
 		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 			Action: proto.PermissionActionRelease,
@@ -851,7 +897,7 @@ func (r *PermissionRegistry) Release(params proto.PermissionReleaseParams) (*pro
 		r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
 		return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
 	}
-	if !r.nowFn().Before(entry.expiresAt) {
+	if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
 		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 			Action: proto.PermissionActionRelease,
 			Reason: proto.PermissionReasonTimeout,
@@ -900,13 +946,182 @@ func (r *PermissionRegistry) Close() {
 }
 
 func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, res proto.PermissionRegisterResult, reason, behavior string) proto.PermissionRequestInfo {
+	if entry.expireTimer != nil {
+		entry.expireTimer.Stop()
+		entry.expireTimer = nil
+	}
 	delete(r.pending, id)
+	if entry.externalKey != "" {
+		delete(r.byExternalKey, entry.externalKey)
+	}
 	r.recordResolvedLocked(id, entry.info.TranscriptPath, entry.info.SessionID, entry.tracker.MatchedID, reason, behavior)
 	r.recordReleasedSubagentLocked(entry.info, reason)
 	if entry.resCh != nil {
 		entry.resCh <- res
 	}
 	return entry.info
+}
+
+// RegisterExternal registers a pending structured approval or question request
+// backed by an external agent daemon bridge (such as Codex app-server) keyed
+// idempotently by externalKey. When info.ExpiresAtMs > 0, or via
+// RegisterExternalWithTTL, the entry expires automatically at that deadline.
+func (r *PermissionRegistry) RegisterExternal(
+	info proto.PermissionRequestInfo,
+	externalKey string,
+	validate func(params proto.PermissionDecideParams) error,
+	respond func(params proto.PermissionDecideParams) error,
+) (string, bool) {
+	return r.RegisterExternalWithTTL(info, externalKey, 0, validate, respond)
+}
+
+// RegisterExternalWithTTL registers an external-bridge request with an optional
+// relative TTL (used e.g. for Codex question autoResolutionMs).
+func (r *PermissionRegistry) RegisterExternalWithTTL(
+	info proto.PermissionRequestInfo,
+	externalKey string,
+	ttl time.Duration,
+	validate func(params proto.PermissionDecideParams) error,
+	respond func(params proto.PermissionDecideParams) error,
+) (string, bool) {
+	if r == nil || externalKey == "" || respond == nil {
+		return "", false
+	}
+	if !proto.ValidPermissionToolName(strings.TrimSpace(info.ToolName)) || strings.TrimSpace(info.SessionID) == "" {
+		return "", false
+	}
+	if len(info.ToolInput) > proto.MaxPermissionToolInputBytes {
+		return "", false
+	}
+
+	now := r.nowFn()
+	var expiresAt time.Time
+	if ttl > 0 {
+		expiresAt = now.Add(ttl)
+		info.ExpiresAtMs = expiresAt.UnixMilli()
+	} else {
+		info.ExpiresAtMs = 0
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return "", false
+	}
+	if existingID, dup := r.byExternalKey[externalKey]; dup {
+		r.mu.Unlock()
+		return existingID, true
+	}
+	if len(r.pending)+r.admitted >= r.maxPending {
+		r.mu.Unlock()
+		if r.log != nil {
+			r.log.Warn("external permission request rejected: pending cap reached", "agent_kind", info.AgentKind, "tool", info.ToolName, "cap", r.maxPending)
+		}
+		return "", false
+	}
+	id := daemon.RandomHex(16)
+	info.ID = id
+	info.ToolName = strings.TrimSpace(info.ToolName)
+	info.SessionID = strings.TrimSpace(info.SessionID)
+	info.CreatedAtMs = now.UnixMilli()
+	ent := &pendingPermEntry{
+		info:             info,
+		expiresAt:        expiresAt,
+		externalKey:      externalKey,
+		externalValidate: validate,
+		externalRespond:  respond,
+	}
+	if ttl > 0 {
+		ent.expireTimer = time.AfterFunc(ttl, func() {
+			r.expireExternal(id, ent)
+		})
+	}
+	r.pending[id] = ent
+	r.byExternalKey[externalKey] = id
+	r.mu.Unlock()
+
+	if r.log != nil {
+		r.log.Info("permission request registered", "id", id, "agent_kind", info.AgentKind, "tool", info.ToolName)
+	}
+	if r.emit != nil {
+		_, _ = r.emit(proto.EventPermissionRequest, info)
+	}
+	return id, true
+}
+
+func (r *PermissionRegistry) expireExternal(id string, entry *pendingPermEntry) {
+	r.mu.Lock()
+	cur, ok := r.pending[id]
+	if !ok || cur != entry {
+		r.mu.Unlock()
+		return
+	}
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+		Action: proto.PermissionActionRelease,
+		Reason: proto.PermissionReasonTimeout,
+	}, proto.PermissionReasonTimeout, "")
+	r.mu.Unlock()
+	r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+}
+
+// ResolveExternal drops a pending external-bridge request by externalKey (for
+// example when Codex broadcasts serverRequest/resolved) and emits
+// permission.resolved to gateways.
+func (r *PermissionRegistry) ResolveExternal(externalKey, reason, behavior string) bool {
+	if r == nil || externalKey == "" {
+		return false
+	}
+	r.mu.Lock()
+	id, ok := r.byExternalKey[externalKey]
+	if !ok {
+		r.mu.Unlock()
+		return false
+	}
+	entry, ok := r.pending[id]
+	if !ok {
+		delete(r.byExternalKey, externalKey)
+		r.mu.Unlock()
+		return false
+	}
+	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+		Action: proto.PermissionActionRelease,
+		Reason: reason,
+	}, reason, behavior)
+	r.mu.Unlock()
+
+	r.logAndEmitResolved(info, reason, behavior)
+	return true
+}
+
+// ResolveExternalByPrefix drops every pending external-bridge request whose
+// externalKey starts with prefix (such as a thread or socket scope).
+func (r *PermissionRegistry) ResolveExternalByPrefix(prefix, reason string) int {
+	if r == nil || prefix == "" {
+		return 0
+	}
+	r.mu.Lock()
+	var infos []proto.PermissionRequestInfo
+	for extKey, id := range r.byExternalKey {
+		if !strings.HasPrefix(extKey, prefix) {
+			continue
+		}
+		entry, ok := r.pending[id]
+		if !ok {
+			delete(r.byExternalKey, extKey)
+			continue
+		}
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: reason,
+		}, reason, "")
+		infos = append(infos, info)
+	}
+	r.mu.Unlock()
+
+	for _, info := range infos {
+		r.logAndEmitResolved(info, reason, "")
+	}
+	return len(infos)
 }
 
 func releasedSubagentAgentScope(launchToken, sessionID string) string {
@@ -1059,181 +1274,6 @@ func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo
 	}
 }
 
-// ExternalSeq returns the current monotonic sequence counter for bridge-managed
-// upserts so a reconnect re-list never drops an item added while the list was
-// in flight.
-func (r *PermissionRegistry) ExternalSeq() uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.extSeq
-}
-
-// UpsertExternal registers or updates a bridge-managed (non-hook) pending
-// request in the registry and emits EventPermissionRequest when newly added.
-func (r *PermissionRegistry) UpsertExternal(info proto.PermissionRequestInfo, decideFn ExternalDecideFunc) bool {
-	if r == nil || decideFn == nil {
-		return false
-	}
-	info.ID = strings.TrimSpace(info.ID)
-	info.AgentKind = strings.TrimSpace(info.AgentKind)
-	info.SessionID = strings.TrimSpace(info.SessionID)
-	info.ToolName = strings.TrimSpace(info.ToolName)
-	if info.ID == "" || info.AgentKind == "" || info.SessionID == "" || !proto.ValidPermissionToolName(info.ToolName) {
-		return false
-	}
-	if len(info.ToolInput) > proto.MaxPermissionToolInputBytes {
-		return false
-	}
-	if len(info.ToolInput) > 0 && !json.Valid(info.ToolInput) {
-		return false
-	}
-	if info.CreatedAtMs <= 0 {
-		info.CreatedAtMs = r.nowFn().UnixMilli()
-	}
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return false
-	}
-	if existing, ok := r.pending[info.ID]; ok {
-		if existing.decideFn != nil {
-			existing.info = info
-			existing.decideFn = decideFn
-		}
-		r.mu.Unlock()
-		return false
-	}
-	if len(r.pending)+r.admitted >= r.maxPending {
-		r.mu.Unlock()
-		if r.log != nil {
-			r.log.Warn("external permission request dropped: pending cap reached", "id", info.ID, "agent_kind", info.AgentKind, "cap", r.maxPending)
-		}
-		return false
-	}
-	// Clear any prior disconnected resolution so a reconnect re-list restores it.
-	if rec, wasResolved := r.resolved[info.ID]; wasResolved && rec.reason == proto.PermissionReasonDisconnected {
-		delete(r.resolved, info.ID)
-	}
-	r.extSeq++
-	r.pending[info.ID] = &pendingPermEntry{
-		info:     info,
-		decideFn: decideFn,
-		addedSeq: r.extSeq,
-	}
-	r.mu.Unlock()
-
-	if r.log != nil {
-		r.log.Info("external permission request registered", "id", info.ID, "agent_kind", info.AgentKind, "kind", info.Kind, "tool", info.ToolName)
-	}
-	if r.emit != nil {
-		_, _ = r.emit(proto.EventPermissionRequest, info)
-	}
-	return true
-}
-
-// ResolveExternal removes a bridge-managed pending request and emits
-// EventPermissionResolved. If a Corral decision is currently in flight for id,
-// an arriving external settlement is attributed to PermissionReasonCorral.
-func (r *PermissionRegistry) ResolveExternal(id, reason, behavior string) bool {
-	if r == nil {
-		return false
-	}
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return false
-	}
-	r.mu.Lock()
-	entry, ok := r.pending[id]
-	if !ok || entry.decideFn == nil {
-		r.mu.Unlock()
-		return false
-	}
-	if entry.deciding && (reason == proto.PermissionReasonTerminal || reason == proto.PermissionReasonClosed) {
-		reason = proto.PermissionReasonCorral
-		if behavior == "" {
-			behavior = entry.decidingBehavior
-		}
-	}
-	info := r.finishLocked(id, entry, proto.PermissionRegisterResult{}, reason, behavior)
-	r.mu.Unlock()
-
-	if reason == proto.PermissionReasonCorral {
-		r.logAndEmitDecided(info, behavior)
-	} else {
-		r.logAndEmitResolved(info, reason, behavior)
-	}
-	return true
-}
-
-// ResolveExternalBySession resolves every pending bridge-managed request of
-// agentKind belonging to sessionID.
-func (r *PermissionRegistry) ResolveExternalBySession(agentKind, sessionID, reason string) int {
-	if r == nil || agentKind == "" || sessionID == "" {
-		return 0
-	}
-	r.mu.Lock()
-	var infos []proto.PermissionRequestInfo
-	for id, entry := range r.pending {
-		if entry.decideFn == nil || entry.info.AgentKind != agentKind || entry.info.SessionID != sessionID {
-			continue
-		}
-		infos = append(infos, r.finishLocked(id, entry, proto.PermissionRegisterResult{}, reason, ""))
-	}
-	r.mu.Unlock()
-	for _, info := range infos {
-		r.logAndEmitResolved(info, reason, "")
-	}
-	return len(infos)
-}
-
-// ResolveAllExternal resolves every pending bridge-managed request of agentKind.
-func (r *PermissionRegistry) ResolveAllExternal(agentKind, reason string) int {
-	if r == nil || agentKind == "" {
-		return 0
-	}
-	r.mu.Lock()
-	var infos []proto.PermissionRequestInfo
-	for id, entry := range r.pending {
-		if entry.decideFn == nil || entry.info.AgentKind != agentKind {
-			continue
-		}
-		infos = append(infos, r.finishLocked(id, entry, proto.PermissionRegisterResult{}, reason, ""))
-	}
-	r.mu.Unlock()
-	for _, info := range infos {
-		r.logAndEmitResolved(info, reason, "")
-	}
-	return len(infos)
-}
-
-// ReconcileExternal drops pending bridge-managed requests of agentKind that
-// were registered at or before beforeSeq and are absent from liveIDs.
-func (r *PermissionRegistry) ReconcileExternal(agentKind string, liveIDs map[string]struct{}, beforeSeq uint64, reason string) int {
-	if r == nil || agentKind == "" {
-		return 0
-	}
-	r.mu.Lock()
-	var infos []proto.PermissionRequestInfo
-	for id, entry := range r.pending {
-		if entry.decideFn == nil || entry.info.AgentKind != agentKind {
-			continue
-		}
-		if entry.addedSeq > beforeSeq || entry.deciding {
-			continue
-		}
-		if _, alive := liveIDs[id]; alive {
-			continue
-		}
-		infos = append(infos, r.finishLocked(id, entry, proto.PermissionRegisterResult{}, reason, ""))
-	}
-	r.mu.Unlock()
-	for _, info := range infos {
-		r.logAndEmitResolved(info, reason, "")
-	}
-	return len(infos)
-}
-
 func (r *PermissionRegistry) release(id, reason string) bool {
 	r.mu.Lock()
 	entry, ok := r.pending[id]
@@ -1332,10 +1372,6 @@ func (r *PermissionRegistry) scanFallbackTranscript(sid string) (string, []byte,
 		}
 	}
 	return "", nil, false
-}
-
-func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string) ([]byte, bool) {
-	return r.readTranscriptTailCached(transcriptPath, sessionID, nil)
 }
 
 func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID string, cache *permTranscriptCache) ([]byte, bool) {

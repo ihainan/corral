@@ -521,9 +521,10 @@ function memoryStore(initial = {}) {
   assert.match(appCss, /\.pick-head-row\s*\{[^}]*flex-wrap:\s*wrap;/)
   assert.match(appCss, /\.host-caps-sec\s*\{[^}]*max-width:\s*100%;[^}]*min-width:\s*0;/)
   assert.match(appCss, /\.host-cap-chips\s*\{[^}]*flex-wrap:\s*wrap;/)
-  assert.match(appCss, /\.host-caps-recheck\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
-  assert.match(appCss, /\.host-caps-settings-btn\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
-  assert.match(appCss, /\.host-caps-sec\s+\.corrald-btn\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
+  // 44px finger targets on touch only; with a mouse the tab's buttons are a page button's height (1207).
+  assert.match(appCss, /@media \(pointer: coarse\) \{\s*\.host-caps-recheck, \.host-caps-settings-btn, \.host-caps-herdr-btn, \.host-caps-sec \.corrald-btn \{ min-height: 44px; min-width: 44px; \}/)
+  assert.doesNotMatch(appCss, /^\.host-caps-(recheck|settings-btn|herdr-btn) \{[^}]*min-height:\s*44px/m)
+  assert.match(appCss, /^\.host-caps-sec \.corrald-btn \{[^}]*min-height: var\(--h-btn\);/m)
 }
 
 // 8. fix1 regressions (Items 5, 7, 8, 9, 10, 11, 12, 13):

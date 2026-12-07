@@ -6,9 +6,12 @@ import { normalizeInlineText } from './sendText'
 import { buildApprovalField } from './structuredPermLogic'
 import {
   buildOpenCodeFormAnswer,
+  classifyOpenCodePermSubmitError,
   createOpenCodeFormDraft,
   formHasExternalField,
   isSinglePickOpenCodeForm,
+  openCodeFieldDraftKey,
+  openCodePermDeadlineMs,
   parseNumberInput,
   parseOpenCodeForm,
   parseOpenCodePermission,
@@ -26,6 +29,12 @@ interface PermissionDecideResponse {
   id: string
   resolved_by?: string
   behavior?: string
+}
+
+interface PermissionReleaseResponse {
+  ok: boolean
+  id: string
+  resolved_by?: string
 }
 
 function fieldErrorText(code: OpenCodeFieldErrorCode): string {
@@ -77,6 +86,10 @@ export function OpenCodePermissionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [expired, setExpired] = useState(() => {
+    const dl = openCodePermDeadlineMs(request, Date.now())
+    return dl > 0 && Date.now() >= dl
+  })
   const [rejectNote, setRejectNote] = useState('')
   const [resourcesExpanded, setResourcesExpanded] = useState(false)
   const [draft, setDraft] = useState<OpenCodeFormDraft>(() =>
@@ -87,19 +100,55 @@ export function OpenCodePermissionCard({
   useEffect(() => {
     setBusy(false)
     setError('')
-    setResolvedStatus('')
+    const dl = openCodePermDeadlineMs(request, Date.now())
+    const alreadyExpired = dl > 0 && Date.now() >= dl
+    setExpired(alreadyExpired)
+    setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
     setRejectNote('')
     setResourcesExpanded(false)
     setFieldErrors({})
-    setDraft(form ? createOpenCodeFormDraft(form.fields) : { values: {}, rawNumbers: {}, customText: {} })
-  }, [request.id])
+    const nextForm = parseOpenCodeForm(request)
+    setDraft(nextForm ? createOpenCodeFormDraft(nextForm.fields) : { values: {}, rawNumbers: {}, customText: {} })
+    if (alreadyExpired) {
+      onDone?.('timeout')
+      return
+    }
+    if (dl <= 0) return
+    const waitMs = Math.max(0, dl - Date.now())
+    const timer = window.setTimeout(() => {
+      setExpired(true)
+      setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
+      onDone?.('timeout')
+    }, waitMs)
+    return () => window.clearTimeout(timer)
+  }, [request.id, request.expires_at_ms, request.remaining_ms])
+
+  const controlsDisabled = busy || expired
+
+  const handleActionError = (e: unknown) => {
+    if (e instanceof ApiError) {
+      const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
+      const action = classifyOpenCodePermSubmitError(e.code, by)
+      if (action.collapse && action.statusKey) {
+        setResolvedStatus(t(action.statusKey))
+        onDone?.(action.doneReason ?? 'closed')
+        return
+      }
+      if (action.errorKey) {
+        setError(t(action.errorKey))
+        if (action.doneReason) onDone?.(action.doneReason)
+        return
+      }
+    }
+    setError(errorText(e))
+  }
 
   const submit = async (body: {
     behavior: 'once' | 'always' | 'reject' | 'answer' | 'cancel'
     message?: string
     answer?: Record<string, OpenCodeFormValue>
   }) => {
-    if (busy) return
+    if (controlsDisabled) return
     onAct?.()
     setBusy(true)
     setError('')
@@ -112,22 +161,30 @@ export function OpenCodePermissionCard({
       setResolvedStatus(t('permHook.answeredHere'))
       onDone?.(res.resolved_by ?? 'corral')
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'already_resolved') {
-        const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
-        if (by === 'terminal') {
-          setResolvedStatus(t('permHook.alreadyTerminal'))
-        } else if (by === 'corral') {
-          setResolvedStatus(t('permHook.alreadyHere'))
-        } else {
-          setError(t('permHook.fallbackReleased'))
-        }
-        onDone?.(by || 'closed')
-      } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
-        setError(t('permHook.unavailable'))
-        onDone?.('disconnected')
-      } else {
-        setError(errorText(e))
-      }
+      handleActionError(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const releaseToTerminal = async () => {
+    if (controlsDisabled) return
+    onAct?.()
+    setBusy(true)
+    setError('')
+    try {
+      const res = await api<PermissionReleaseResponse>(
+        'POST',
+        `/api/sessions/${sessionId}/conversation/permission/release`,
+        {
+          request_id: request.id,
+          ...(pane ? { pane } : {}),
+        },
+      )
+      setResolvedStatus(t('permHook.movedToTerminal'))
+      onDone?.(res.resolved_by ?? 'to_terminal')
+    } catch (e) {
+      handleActionError(e)
     } finally {
       setBusy(false)
     }
@@ -162,7 +219,7 @@ export function OpenCodePermissionCard({
     }
 
     const handleFormSubmit = (nextDraft = draft) => {
-      if (busy || hasExternal) return
+      if (controlsDisabled || hasExternal) return
       const result = buildOpenCodeFormAnswer(form.fields, nextDraft)
       if (result.errors.length > 0) {
         const errMap: Record<string, OpenCodeFieldErrorCode> = {}
@@ -179,12 +236,13 @@ export function OpenCodePermissionCard({
     const renderField = (field: OpenCodeFormField) => {
       const label = field.title || field.key
       const errCode = fieldErrors[field.key]
+      const draftKey = openCodeFieldDraftKey(request.id, field.key)
 
       if (field.type === 'external') {
         return (
-          <div key={field.key} className="convo-ask-field convo-ask-oc-external">
+          <div key={draftKey} className="convo-ask-field convo-ask-oc-external">
             <div className="convo-ask-field-head">
-              <span className="convo-ask-field-label">{label}</span>
+              <span className="convo-ask-field-label" title={label}>{label}</span>
               <span className="convo-ask-oc-badge">{t('permHook.oc.externalInTerminal')}</span>
             </div>
             {field.description && <p className="convo-ask-desc">{field.description}</p>}
@@ -196,7 +254,7 @@ export function OpenCodePermissionCard({
       if (field.type === 'boolean') {
         const val = draft.values[field.key]
         const pickBool = (b: boolean) => {
-          if (busy) return
+          if (controlsDisabled) return
           const nextDraft: OpenCodeFormDraft = {
             ...draft,
             values: { ...draft.values, [field.key]: b },
@@ -209,9 +267,9 @@ export function OpenCodePermissionCard({
           }
         }
         return (
-          <div key={field.key} className="convo-ask-field">
+          <div key={draftKey} className="convo-ask-field">
             <div className="convo-ask-field-head">
-              <span className="convo-ask-field-label">
+              <span className="convo-ask-field-label" title={label}>
                 {label}
                 {field.required ? ' *' : ''}
               </span>
@@ -221,7 +279,7 @@ export function OpenCodePermissionCard({
               <button
                 type="button"
                 className={'convo-ask-opt' + (val === true ? ' is-ticked' : '')}
-                disabled={busy || hasExternal}
+                disabled={controlsDisabled || hasExternal}
                 aria-pressed={val === true}
                 onClick={() => pickBool(true)}
               >
@@ -233,7 +291,7 @@ export function OpenCodePermissionCard({
               <button
                 type="button"
                 className={'convo-ask-opt' + (val === false ? ' is-ticked' : '')}
-                disabled={busy || hasExternal}
+                disabled={controlsDisabled || hasExternal}
                 aria-pressed={val === false}
                 onClick={() => pickBool(false)}
               >
@@ -252,7 +310,7 @@ export function OpenCodePermissionCard({
         const curVal = typeof draft.values[field.key] === 'string' ? (draft.values[field.key] as string) : ''
         const curCustom = draft.customText[field.key] ?? ''
         const pickOpt = (optVal: string) => {
-          if (busy) return
+          if (controlsDisabled) return
           const nextDraft: OpenCodeFormDraft = {
             ...draft,
             values: { ...draft.values, [field.key]: optVal },
@@ -266,9 +324,9 @@ export function OpenCodePermissionCard({
           }
         }
         return (
-          <div key={field.key} className="convo-ask-field">
+          <div key={draftKey} className="convo-ask-field">
             <div className="convo-ask-field-head">
-              <span className="convo-ask-field-label">
+              <span className="convo-ask-field-label" title={label}>
                 {label}
                 {field.required ? ' *' : ''}
               </span>
@@ -282,7 +340,7 @@ export function OpenCodePermissionCard({
                     key={o.value}
                     type="button"
                     className={'convo-ask-opt' + (selected ? ' is-ticked' : '')}
-                    disabled={busy || hasExternal}
+                    disabled={controlsDisabled || hasExternal}
                     aria-pressed={selected}
                     onClick={() => pickOpt(o.value)}
                   >
@@ -298,10 +356,11 @@ export function OpenCodePermissionCard({
             {field.custom && (
               <div className="convo-ask-text convo-ask-oc-input-row">
                 <input
+                  key={`${draftKey}:custom`}
                   className="input"
                   value={curCustom}
                   maxLength={field.maxLength ?? 4000}
-                  disabled={busy || hasExternal}
+                  disabled={controlsDisabled || hasExternal}
                   placeholder={field.placeholder || t('permHook.oc.customPlaceholder')}
                   aria-label={field.placeholder || t('permHook.oc.customPlaceholder')}
                   onChange={(e) => {
@@ -325,9 +384,9 @@ export function OpenCodePermissionCard({
         const selected = Array.isArray(draft.values[field.key]) ? (draft.values[field.key] as string[]) : []
         const curCustom = draft.customText[field.key] ?? ''
         return (
-          <div key={field.key} className="convo-ask-field">
+          <div key={draftKey} className="convo-ask-field">
             <div className="convo-ask-field-head">
-              <span className="convo-ask-field-label">
+              <span className="convo-ask-field-label" title={label}>
                 {label}
                 {field.required ? ' *' : ''}
               </span>
@@ -342,7 +401,7 @@ export function OpenCodePermissionCard({
                     key={o.value}
                     type="button"
                     className={'convo-ask-opt' + (isTicked ? ' is-ticked' : '')}
-                    disabled={busy || hasExternal}
+                    disabled={controlsDisabled || hasExternal}
                     aria-pressed={isTicked}
                     onClick={() => setValue(field.key, toggleOpenCodeMultiselect(draft.values[field.key], o.value))}
                   >
@@ -358,10 +417,11 @@ export function OpenCodePermissionCard({
             {field.custom && (
               <div className="convo-ask-text convo-ask-oc-input-row">
                 <input
+                  key={`${draftKey}:custom`}
                   className="input"
                   value={curCustom}
                   maxLength={4000}
-                  disabled={busy || hasExternal}
+                  disabled={controlsDisabled || hasExternal}
                   placeholder={t('permHook.oc.customPlaceholder')}
                   aria-label={t('permHook.oc.customPlaceholder')}
                   onChange={(e) => {
@@ -387,9 +447,9 @@ export function OpenCodePermissionCard({
       if (field.type === 'number' || field.type === 'integer') {
         const rawText = draft.rawNumbers[field.key] ?? ''
         return (
-          <div key={field.key} className="convo-ask-field">
+          <div key={draftKey} className="convo-ask-field">
             <div className="convo-ask-field-head">
-              <span className="convo-ask-field-label">
+              <span className="convo-ask-field-label" title={label}>
                 {label}
                 {field.required ? ' *' : ''}
               </span>
@@ -397,13 +457,14 @@ export function OpenCodePermissionCard({
             {field.description && <p className="convo-ask-desc">{field.description}</p>}
             <div className="convo-ask-text convo-ask-oc-input-row">
               <input
+                key={`${draftKey}:num`}
                 type="number"
                 step={field.type === 'integer' ? '1' : 'any'}
                 min={field.minimum}
                 max={field.maximum}
                 className="input"
                 value={rawText}
-                disabled={busy || hasExternal}
+                disabled={controlsDisabled || hasExternal}
                 aria-label={label}
                 onChange={(e) => {
                   const raw = e.target.value
@@ -432,9 +493,9 @@ export function OpenCodePermissionCard({
       if (field.type !== 'string') return null
       const strVal = typeof draft.values[field.key] === 'string' ? (draft.values[field.key] as string) : ''
       return (
-        <div key={field.key} className="convo-ask-field">
+        <div key={draftKey} className="convo-ask-field">
           <div className="convo-ask-field-head">
-            <span className="convo-ask-field-label">
+            <span className="convo-ask-field-label" title={label}>
               {label}
               {field.required ? ' *' : ''}
             </span>
@@ -442,11 +503,12 @@ export function OpenCodePermissionCard({
           {field.description && <p className="convo-ask-desc">{field.description}</p>}
           <div className="convo-ask-text convo-ask-oc-input-row">
             <input
+              key={`${draftKey}:str`}
               type={field.format === 'email' ? 'email' : field.format === 'uri' ? 'url' : 'text'}
               className="input"
               value={strVal}
               maxLength={field.maxLength ?? 4000}
-              disabled={busy || hasExternal}
+              disabled={controlsDisabled || hasExternal}
               placeholder={field.placeholder || t('own.answer')}
               aria-label={label}
               onChange={(e) => setValue(field.key, normalizeInlineText(e.target.value))}
@@ -464,7 +526,9 @@ export function OpenCodePermissionCard({
             {error}
           </p>
         )}
-        <div className="convo-ask-q">{heading}</div>
+        <div className="convo-ask-q convo-ask-oc-title" title={heading}>
+          {heading}
+        </div>
         {hasExternal && (
           <p className="convo-ask-desc is-lasting" role="status">
             {t('permHook.oc.externalHint')}
@@ -480,14 +544,24 @@ export function OpenCodePermissionCard({
           <div className="convo-ask-fields">{visible.map(renderField)}</div>
           <div className="convo-ask-more">
             {!singlePick && !hasExternal && (
-              <button type="submit" className="btn btn-primary convo-ask-go" disabled={busy}>
+              <button type="submit" className="btn btn-primary convo-ask-go" disabled={controlsDisabled}>
                 {t('permHook.submitAnswers')}
+              </button>
+            )}
+            {hasExternal && (
+              <button
+                type="button"
+                className="btn btn-primary convo-ask-go"
+                disabled={controlsDisabled}
+                onClick={() => void releaseToTerminal()}
+              >
+                {t('permHook.handleInTerminal')}
               </button>
             )}
             <button
               type="button"
               className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void submit({ behavior: 'cancel' })}
             >
               {t('permHook.cancel')}
@@ -499,11 +573,11 @@ export function OpenCodePermissionCard({
   }
 
   // OpenCode permission request card.
-  const action = perm?.action || request.tool_name
+  const action = perm?.action || ''
   const resources = perm?.resources ?? []
   const save = perm?.save ?? []
   const message = perm?.message
-  const heading = t('permHook.toolApproval', { tool: action })
+  const heading = action ? t('permHook.toolApproval', { tool: action }) : t('permHook.oc.fallbackTitle')
   const resourceText = resources.join('\n')
   const resourceField =
     resourceText !== ''
@@ -523,7 +597,9 @@ export function OpenCodePermissionCard({
           {error}
         </p>
       )}
-      <div className="convo-ask-q">{heading}</div>
+      <div className="convo-ask-q convo-ask-oc-title" title={heading}>
+        {heading}
+      </div>
       {(message || resourceField) && (
         <div className="convo-ask-asked">
           {message && <p className="convo-ask-desc">{message}</p>}
@@ -557,7 +633,7 @@ export function OpenCodePermissionCard({
         <button
           type="button"
           className="convo-ask-opt"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => void submit({ behavior: 'once' })}
         >
           <span className="convo-ask-key is-num" aria-hidden="true">1</span>
@@ -568,7 +644,7 @@ export function OpenCodePermissionCard({
         <button
           type="button"
           className="convo-ask-opt"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => void submit({ behavior: 'always' })}
         >
           <span className="convo-ask-key is-num" aria-hidden="true">2</span>
@@ -580,7 +656,7 @@ export function OpenCodePermissionCard({
         <button
           type="button"
           className="convo-ask-opt"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => void submit({ behavior: 'reject', ...(cleanNote ? { message: cleanNote } : {}) })}
         >
           <span className="convo-ask-key is-num" aria-hidden="true">3</span>
@@ -593,16 +669,17 @@ export function OpenCodePermissionCard({
         className="convo-ask-text convo-ask-own convo-ask-amend"
         onSubmit={(e) => {
           e.preventDefault()
-          if (!busy && cleanNote) {
+          if (!controlsDisabled && cleanNote) {
             void submit({ behavior: 'reject', message: cleanNote })
           }
         }}
       >
         <input
+          key={`opencode:${request.id}:reject-note`}
           className="input"
           value={rejectNote}
           maxLength={2000}
-          disabled={busy}
+          disabled={controlsDisabled}
           placeholder={t('permHook.oc.rejectNotePlaceholder')}
           aria-label={t('permHook.oc.rejectNotePlaceholder')}
           autoCapitalize="none"
@@ -614,7 +691,7 @@ export function OpenCodePermissionCard({
           }}
         />
         <div className="convo-ask-amend-acts">
-          <button type="submit" className="btn" disabled={busy || !cleanNote}>
+          <button type="submit" className="btn" disabled={controlsDisabled || !cleanNote}>
             {t('permHook.denyWithNote')}
           </button>
         </div>

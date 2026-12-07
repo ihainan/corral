@@ -835,8 +835,7 @@ func TestLineConcludeSequences(t *testing.T) {
 		now      time.Time
 		writesAt int
 	}
-	var run func(seq []string, asked bool)
-	run = func(seq []string, asked bool) {
+	run := func(seq []string, asked bool) {
 		w := &world{asked: asked, canRun: true, theirs: `"opus"`, now: t0}
 		w.where.clock = func() time.Time { return w.now.Add(-7 * time.Minute) } // (the host's clock, off from this one)
 		ours := func() bool { return w.now.Sub(t0) <= lineOwn }

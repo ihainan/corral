@@ -290,17 +290,17 @@ func (s *Server) waitRecordingsInactive(ids map[string]struct{}, maxWait time.Du
 // read-only login timeout display).
 
 type securityPolicyView struct {
-	RequireTOTP             bool                         `json:"require_totp"`
-	ForbidSavedPassword     bool                         `json:"forbid_saved_password"`
-	UpdatedAt               int64                        `json:"updated_at,omitempty"`
-	UsersWithoutTOTP        int                          `json:"users_without_totp"`
-	CurrentAdminCanRequire  bool                         `json:"current_admin_can_require_totp"`
-	CurrentLoginIsSSO       bool                         `json:"current_login_is_sso"`
-	LoginIdleTimeoutSeconds int64                        `json:"login_idle_timeout_seconds"`
-	LoginMaxAgeSeconds      int64                        `json:"login_max_age_seconds"`
-	LoginIdleTimeoutLocked  bool                         `json:"login_idle_timeout_locked"`
-	LoginMaxAgeLocked       bool                         `json:"login_max_age_locked"`
-	SavedPasswordImpact     *store.SavedPasswordImpact   `json:"saved_password_impact,omitempty"`
+	RequireTOTP             bool                           `json:"require_totp"`
+	ForbidSavedPassword     bool                           `json:"forbid_saved_password"`
+	UpdatedAt               int64                          `json:"updated_at,omitempty"`
+	UsersWithoutTOTP        int                            `json:"users_without_totp"`
+	CurrentAdminCanRequire  bool                           `json:"current_admin_can_require_totp"`
+	CurrentLoginIsSSO       bool                           `json:"current_login_is_sso"`
+	LoginIdleTimeoutSeconds int64                          `json:"login_idle_timeout_seconds"`
+	LoginMaxAgeSeconds      int64                          `json:"login_max_age_seconds"`
+	LoginIdleTimeoutLocked  bool                           `json:"login_idle_timeout_locked"`
+	LoginMaxAgeLocked       bool                           `json:"login_max_age_locked"`
+	SavedPasswordImpact     *store.SavedPasswordImpact     `json:"saved_password_impact,omitempty"`
 	Cleared                 *store.ClearedPasswordsSummary `json:"cleared,omitempty"`
 }
 

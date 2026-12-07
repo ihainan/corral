@@ -161,14 +161,14 @@ func (s *Server) markHostCredentialState(ctx context.Context, ownerID int64, hos
 // Hosts --------------------------------------------------------------------
 
 type hostBody struct {
-	Name         string `json:"name"`
-	Address      string `json:"address"`
-	Port         int    `json:"port"`
-	Username     string `json:"username"`
-	Auth         string `json:"auth"`
-	Password     string `json:"password"`      // auth=password: new password (empty keeps the stored one)
-	CredentialID *int64 `json:"credential_id"` // auth=key
-	JumpHostID   *int64 `json:"jump_host_id"`  // reached through this host of the user's, or null
+	Name         string  `json:"name"`
+	Address      string  `json:"address"`
+	Port         int     `json:"port"`
+	Username     string  `json:"username"`
+	Auth         string  `json:"auth"`
+	Password     string  `json:"password"`      // auth=password: new password (empty keeps the stored one)
+	CredentialID *int64  `json:"credential_id"` // auth=key
+	JumpHostID   *int64  `json:"jump_host_id"`  // reached through this host of the user's, or null
 	Persistence  string  `json:"persistence"`
 	TmuxSession  string  `json:"tmux_session"`
 	TmuxSocket   *string `json:"tmux_socket"`
@@ -834,6 +834,9 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 	s.forgetHostCode(u.ID, h.ID)
 	s.forgetHostHerdrInstall(u.ID, h.ID)
 	s.corraldHints.forgetHost(u.ID, h.ID)
+	s.codexPerms.forgetHost(u.ID, h.ID)
+	s.permHooks.forgetHost(u.ID, h.ID)
+	s.ocContested.forgetHost(h.ID)
 	s.terms.CloseHost(u.ID, h.ID, "host deleted")
 	if h.Auth == store.AuthPassword && h.CredentialID != nil {
 		_ = s.store.DeleteCredential(r.Context(), u.ID, *h.CredentialID)

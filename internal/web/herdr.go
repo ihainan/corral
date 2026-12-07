@@ -608,18 +608,6 @@ func (h *herdrSockets) snapshotsOfWithLineage(owner int64) []snapshotWithLineage
 	return out
 }
 
-// snapshotsOf: the last snapshot of each herdr server a person's sessions
-// watch now, each server once (the one its watchers read last: another may
-// be behind, reconnecting say).
-func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
-	items := h.snapshotsOfWithLineage(owner)
-	out := make([]*herdr.Snapshot, 0, len(items))
-	for _, item := range items {
-		out = append(out, item.snap)
-	}
-	return out
-}
-
 type locatedAt struct {
 	sid string
 	at  time.Time
@@ -1822,20 +1810,6 @@ func init() {
 	for c := '0'; c <= '9'; c++ {
 		replyKeys[string(c)] = true
 	}
-}
-
-// paneScreen reads a pane's visible text, without trailing blank space, and
-// the digest that names it (of all of it); the text returned is at most
-// maxScreenBytes (its end).
-func paneScreen(ctx context.Context, c *herdr.Client, pane string) (text, digest string, err error) {
-	text, digest, _, err = paneScreenCut(ctx, c, pane)
-	return text, digest, err
-}
-
-// paneScreenCut is paneScreen, and whether its start was cut (longer than
-// maxScreenBytes): then what is asked may not all be in it.
-func paneScreenCut(ctx context.Context, c *herdr.Client, pane string) (text, digest string, cut bool, err error) {
-	return paneScreenCutFor(ctx, c, pane, false)
 }
 
 func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (text, digest string, cut bool, err error) {

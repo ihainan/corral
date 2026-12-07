@@ -655,7 +655,7 @@ func TestParseDevinModelConfigsBinRejectsTruncatedAndMalformed(t *testing.T) {
 	}{
 		{"truncated length-delimited field", append(append([]byte(nil), validEntry...), (1<<3)|2, 50, 'a', 'b')},
 		{"truncated varint tag", append(append([]byte(nil), validEntry...), 0x80)},
-		{"truncated varint value", append(append([]byte(nil), validEntry...), (11<<3)|0, 0x80)},
+		{"truncated varint value", append(append([]byte(nil), validEntry...), 11<<3, 0x80)},
 		{"truncated fixed64", append(append([]byte(nil), validEntry...), (9<<3)|1, 1, 2, 3)},
 		{"truncated fixed32", append(append([]byte(nil), validEntry...), (9<<3)|5, 1, 2)},
 		{"zero field number", append(append([]byte(nil), validEntry...), 0x00, 0x01)},
@@ -1604,11 +1604,11 @@ func TestAPIAgentModelsOpenCodeExecRefreshErrorsAndSingleflight(t *testing.T) {
 	provCmd := ocAPICommand("GET", "/api/provider", "")
 
 	var (
-		mu          sync.Mutex
-		modelFn     func(ch ssh.Channel)
-		provFn      func(ch ssh.Channel)
-		modelCalls  atomic.Int32
-		provCalls   atomic.Int32
+		mu         sync.Mutex
+		modelFn    func(ch ssh.Channel)
+		provFn     func(ch ssh.Channel)
+		modelCalls atomic.Int32
+		provCalls  atomic.Int32
 	)
 	setHandlers := func(mfn, pfn func(ch ssh.Channel)) {
 		mu.Lock()

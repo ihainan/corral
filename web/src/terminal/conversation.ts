@@ -313,6 +313,12 @@ export interface ConvoBind {
   auth?: string
 }
 
+export interface ConvoPermissionSuggestion {
+  type: string
+  mode?: string
+  destination?: string
+}
+
 export interface ConvoPermissionRequest {
   id: string
   agent_kind?: string
@@ -320,6 +326,9 @@ export interface ConvoPermissionRequest {
   tool_name: string
   tool_input?: unknown
   permission_mode?: string
+  permission_suggestions?: ConvoPermissionSuggestion[]
+  available_modes?: string[]
+  plan_truncated?: boolean
   agent_id?: string
   agent_type?: string
   created_at_ms: number

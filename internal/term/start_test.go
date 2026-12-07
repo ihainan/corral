@@ -357,3 +357,49 @@ func TestTmuxStartCommandsEnableSessionMouse(t *testing.T) {
 		})
 	}
 }
+
+type noopRecorder struct{}
+
+func (noopRecorder) Output([]byte)   {}
+func (noopRecorder) Resize(int, int) {}
+func (noopRecorder) Close()          {}
+func (noopRecorder) Active() bool    { return true }
+
+// NewRecorder may spawn a goroutine that calls s.Info() immediately (as
+// internal/record.New's open hook does) while Start is still assigning s.rec.
+func TestStartNewRecorderConcurrentInfo(t *testing.T) {
+	m, _, dial := startEnv(t)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	m.NewRecorder = func(s *Session) Recorder {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				_ = s.Info()
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+		// Yield so the spawned goroutine races with Start's write to s.rec.
+		time.Sleep(5 * time.Millisecond)
+		return noopRecorder{}
+	}
+	res, err := m.Reserve(1)
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	s, err := m.Start(context.Background(), res, 1, 9, "h", dial(), StartOptions{Persistence: "none"})
+	close(stop)
+	wg.Wait()
+	if err != nil || s == nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer s.Close("test")
+	if !s.Info().Recording {
+		t.Fatal("expected Recording=true")
+	}
+}

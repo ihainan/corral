@@ -140,27 +140,6 @@ func (f *fakeOpenCodeServer) addForm(form ocFormInfo, emitEvent bool) {
 	}
 }
 
-func (f *fakeOpenCodeServer) settleFormElsewhere(formID string, cancelled bool) {
-	f.mu.Lock()
-	form, ok := f.forms[formID]
-	delete(f.forms, formID)
-	f.mu.Unlock()
-	if !ok {
-		return
-	}
-	if cancelled {
-		f.broadcastSSE("form.cancelled", map[string]any{
-			"id":        form.ID,
-			"sessionID": form.SessionID,
-		})
-	} else {
-		f.broadcastSSE("form.replied", map[string]any{
-			"id":        form.ID,
-			"sessionID": form.SessionID,
-			"answer":    map[string]any{},
-		})
-	}
-}
 
 func (f *fakeOpenCodeServer) deleteSession(sid string) {
 	f.mu.Lock()
@@ -434,6 +413,28 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 	t.Fatalf("timed out waiting for: %s", desc)
 }
 
+func findOCPendingID(perms *PermissionRegistry, kind, rawID string) (string, bool) {
+	for _, item := range perms.List() {
+		if item.AgentKind != proto.PermissionAgentOpenCode || item.Kind != kind {
+			continue
+		}
+		var payload struct {
+			RequestID string `json:"request_id"`
+			FormID    string `json:"form_id"`
+		}
+		if json.Unmarshal(item.ToolInput, &payload) != nil {
+			continue
+		}
+		if kind == proto.PermissionKindPermission && payload.RequestID == rawID {
+			return item.ID, true
+		}
+		if kind == proto.PermissionKindForm && payload.FormID == rawID {
+			return item.ID, true
+		}
+	}
+	return "", false
+}
+
 func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 	const secretPass = "super-secret-oc-password-xyz"
 	fake := newFakeOpenCodeServer(t, "2.2.6", 34392, secretPass)
@@ -490,7 +491,7 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		return fake.sseConnects >= 1
 	})
 
-	// 1. Permission asked via SSE -> registered -> answered via DecideCtx (once / always / reject+note).
+	// 1. Permission asked via SSE -> registered -> answered via Decide (once / always / reject+note).
 	fake.addPermission(ocPermissionRequest{
 		ID:        "perm_1",
 		SessionID: "ses_abc12345",
@@ -500,27 +501,22 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		Message:   "Run git status",
 	}, true)
 
+	var perm1ID string
 	waitForCondition(t, 2*time.Second, "perm_1 registered", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_1" && item.AgentKind == proto.PermissionAgentOpenCode && item.SessionID == "ses_abc12345" {
-				return true
-			}
+		if id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_1"); ok {
+			perm1ID = id
+			return true
 		}
 		return false
 	})
 
-	// Release is not supported for OpenCode bridge entries.
-	if _, rpcErr := perms.Release(proto.PermissionReleaseParams{ID: "oc:perm:perm_1"}); rpcErr == nil || rpcErr.Code != proto.ErrNotSupported {
-		t.Fatalf("expected ErrNotSupported on Release for OpenCode, got %v", rpcErr)
-	}
-
 	// Decide with "always" -> verify exact wire value on fake OpenCode server.
-	res, rpcErr := perms.DecideCtx(context.Background(), proto.PermissionDecideParams{
-		ID:       "oc:perm:perm_1",
+	res, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       perm1ID,
 		Behavior: proto.PermissionBehaviorAlways,
 	})
 	if rpcErr != nil || res == nil || !res.OK || res.ResolvedBy != proto.PermissionReasonCorral {
-		t.Fatalf("DecideCtx(always): res=%+v err=%v", res, rpcErr)
+		t.Fatalf("Decide(always): res=%+v err=%v", res, rpcErr)
 	}
 	fake.mu.Lock()
 	if len(fake.replies) != 1 || fake.replies[0].Decision != "always" || fake.replies[0].SessionID != "ses_abc12345" || fake.replies[0].ItemID != "perm_1" {
@@ -529,8 +525,8 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 	fake.mu.Unlock()
 
 	// Second decide must return ErrAlreadyResolved.
-	if _, rpcErr := perms.DecideCtx(context.Background(), proto.PermissionDecideParams{
-		ID:       "oc:perm:perm_1",
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       perm1ID,
 		Behavior: proto.PermissionBehaviorOnce,
 	}); rpcErr == nil || rpcErr.Code != proto.ErrAlreadyResolved {
 		t.Fatalf("expected ErrAlreadyResolved on second decide, got %v", rpcErr)
@@ -543,20 +539,20 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		Action:    "edit",
 		Resources: []string{"main.go"},
 	}, true)
+	var perm2ID string
 	waitForCondition(t, 2*time.Second, "perm_2 registered", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_2" {
-				return true
-			}
+		if id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_2"); ok {
+			perm2ID = id
+			return true
 		}
 		return false
 	})
-	if _, rpcErr := perms.DecideCtx(context.Background(), proto.PermissionDecideParams{
-		ID:       "oc:perm:perm_2",
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       perm2ID,
 		Behavior: proto.PermissionBehaviorReject,
 		Message:  "do not edit main.go",
 	}); rpcErr != nil {
-		t.Fatalf("DecideCtx(reject): %v", rpcErr)
+		t.Fatalf("Decide(reject): %v", rpcErr)
 	}
 	fake.mu.Lock()
 	lastReply := fake.replies[len(fake.replies)-1]
@@ -564,6 +560,26 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 	if lastReply.Decision != "reject" || lastReply.Message != "do not edit main.go" {
 		t.Fatalf("unexpected reject reply: %+v", lastReply)
 	}
+
+	// Release-to-terminal removes an OpenCode external entry cleanly.
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_rel",
+		SessionID: "ses_abc12345",
+		Action:    "bash",
+		Resources: []string{"echo hi"},
+	}, true)
+	var permRelID string
+	waitForCondition(t, 2*time.Second, "perm_rel registered", func() bool {
+		if id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_rel"); ok {
+			permRelID = id
+			return true
+		}
+		return false
+	})
+	if relRes, relErr := perms.Release(proto.PermissionReleaseParams{ID: permRelID}); relErr != nil || relRes == nil || relRes.ResolvedBy != proto.PermissionReasonToTerminal {
+		t.Fatalf("Release(opencode): res=%+v err=%v", relRes, relErr)
+	}
+	fake.settlePermissionElsewhere("perm_rel", "once")
 
 	// 2. Answered elsewhere -> card removed with reason "terminal".
 	fake.addPermission(ocPermissionRequest{
@@ -573,21 +589,13 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		Resources: []string{"/etc/hosts"},
 	}, true)
 	waitForCondition(t, 2*time.Second, "perm_3 registered", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_3" {
-				return true
-			}
-		}
-		return false
+		_, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_3")
+		return ok
 	})
 	fake.settlePermissionElsewhere("perm_3", "once")
 	waitForCondition(t, 2*time.Second, "perm_3 dropped after terminal reply", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_3" {
-				return false
-			}
-		}
-		return true
+		_, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_3")
+		return !ok
 	})
 
 	// 3. Form lifecycle: validation error keeps form pending, valid reply succeeds, cancel works.
@@ -597,34 +605,34 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		Title:     "Configure build",
 		Fields:    json.RawMessage(`[{"key":"target","type":"string","required":true}]`),
 	}, true)
+	var form1ID string
 	waitForCondition(t, 2*time.Second, "form_1 registered", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:form:form_1" && item.Kind == proto.PermissionKindForm {
-				return true
-			}
+		if id, ok := findOCPendingID(perms, proto.PermissionKindForm, "form_1"); ok {
+			form1ID = id
+			return true
 		}
 		return false
 	})
 
-	// Validation error from OpenCode (400) returns ErrInvalidParams and keeps form pending.
-	if _, rpcErr := perms.DecideCtx(context.Background(), proto.PermissionDecideParams{
-		ID:       "oc:form:form_1",
+	// Validation error returns ErrInvalidParams and keeps form pending.
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       form1ID,
 		Behavior: proto.PermissionBehaviorAnswer,
 		Answer:   json.RawMessage(`{"bad":true}`),
 	}); rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
-		t.Fatalf("expected ErrInvalidParams on 400 form reply, got %v", rpcErr)
+		t.Fatalf("expected ErrInvalidParams on bad form reply, got %v", rpcErr)
 	}
 	if len(perms.List()) != 1 {
-		t.Fatalf("form_1 should stay pending after 400 validation error, list=%+v", perms.List())
+		t.Fatalf("form_1 should stay pending after validation error, list=%+v", perms.List())
 	}
 
 	// Valid form answer succeeds.
-	if _, rpcErr := perms.DecideCtx(context.Background(), proto.PermissionDecideParams{
-		ID:       "oc:form:form_1",
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       form1ID,
 		Behavior: proto.PermissionBehaviorAnswer,
 		Answer:   json.RawMessage(`{"target":"linux"}`),
 	}); rpcErr != nil {
-		t.Fatalf("DecideCtx(form answer): %v", rpcErr)
+		t.Fatalf("Decide(form answer): %v", rpcErr)
 	}
 	fake.mu.Lock()
 	formReply := fake.replies[len(fake.replies)-1]
@@ -633,18 +641,18 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		t.Fatalf("unexpected form reply: %+v", formReply)
 	}
 
-	// 4. Reconnect with pending items: drop SSE, add new pending perm & form while disconnected, reconnect -> re-listed!
+	// 4. Reconnect with pending items: drop SSE, add new pending perm & form while disconnected, reconnect -> re-listed with fresh IDs!
 	fake.addPermission(ocPermissionRequest{
 		ID:        "perm_keep",
 		SessionID: "ses_reconn01",
 		Action:    "shell",
 		Resources: []string{"ls"},
 	}, true)
+	var permKeepOldID string
 	waitForCondition(t, 2*time.Second, "perm_keep registered before drop", func() bool {
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_keep" {
-				return true
-			}
+		if id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_keep"); ok {
+			permKeepOldID = id
+			return true
 		}
 		return false
 	})
@@ -658,18 +666,24 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 		Fields:    json.RawMessage(`[{"key":"ok","type":"boolean"}]`),
 	}, false)
 
+	var permKeepNewID string
 	waitForCondition(t, 3*time.Second, "bridge reconnected and re-listed both pending items", func() bool {
-		var hasPerm, hasForm bool
-		for _, item := range perms.List() {
-			if item.ID == "oc:perm:perm_keep" {
-				hasPerm = true
-			}
-			if item.ID == "oc:form:form_reconn" {
-				hasForm = true
-			}
+		pid, hasPerm := findOCPendingID(perms, proto.PermissionKindPermission, "perm_keep")
+		_, hasForm := findOCPendingID(perms, proto.PermissionKindForm, "form_reconn")
+		if hasPerm && hasForm && pid != permKeepOldID {
+			permKeepNewID = pid
+			return true
 		}
-		return hasPerm && hasForm
+		return false
 	})
+
+	// Answering the old pre-disconnect ID must fail with already_resolved (disconnected).
+	if _, rpcErr := perms.Decide(proto.PermissionDecideParams{
+		ID:       permKeepOldID,
+		Behavior: proto.PermissionBehaviorOnce,
+	}); rpcErr == nil || rpcErr.Code != proto.ErrAlreadyResolved || rpcErr.Message != proto.PermissionReasonDisconnected {
+		t.Fatalf("expected disconnected error on stale pre-reconnect ID %s (new=%s), got %+v", permKeepOldID, permKeepNewID, rpcErr)
+	}
 
 	// 5. Session deleted drops all requests for that session.
 	fake.deleteSession("ses_reconn01")
@@ -682,6 +696,7 @@ func TestOpenCodeBridgePermissionsFormsRepliesAndReconnect(t *testing.T) {
 	if bridge.Running() {
 		t.Fatal("expected bridge to stop when UpdatePIDs(nil) is called")
 	}
+	bridge.Stop()
 
 	// Verify password was never logged.
 	if strings.Contains(logBuf.String(), secretPass) {
@@ -772,5 +787,249 @@ func TestOpenCodeBridgeVersionGateAndLoopbackValidation(t *testing.T) {
 		if isOpenCode2xVersion(bad) {
 			t.Fatalf("expected %q to fail 2.x check", bad)
 		}
+	}
+}
+
+func TestOpenCodeBridgeStaleAnswerRejectedAcrossReconnect(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "2.2.6", 55001, "pw-stale")
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      55001,
+		Version:  "2.2.6",
+		Password: "pw-stale",
+	})
+
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+		RetryBase:       30 * time.Millisecond,
+		RetryMax:        120 * time.Millisecond,
+	})
+	defer bridge.Stop()
+
+	bridge.UpdatePIDs([]int{9911})
+	waitForCondition(t, 3*time.Second, "initial SSE connected", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.sseConnects >= 1
+	})
+
+	fake.addPermission(ocPermissionRequest{
+		ID:        "perm_reuse",
+		SessionID: "ses_stale001",
+		Action:    "shell",
+		Resources: []string{"echo 1"},
+	}, true)
+
+	var req1ID string
+	waitForCondition(t, 2*time.Second, "perm_reuse registered on conn 1", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_reuse")
+		if ok {
+			req1ID = id
+		}
+		return ok
+	})
+
+	// Capture conn 1's externalRespond closure before disconnect.
+	perms.mu.Lock()
+	ent1 := perms.pending[req1ID]
+	if ent1 == nil || ent1.externalRespond == nil {
+		perms.mu.Unlock()
+		t.Fatal("expected pending externalRespond for req1")
+	}
+	staleRespond := ent1.externalRespond
+	perms.mu.Unlock()
+
+	// Drop SSE so bridge reconnects (conn gen 2) and re-lists perm_reuse.
+	fake.dropAllSSE()
+	waitForCondition(t, 3*time.Second, "perm_reuse re-registered on conn 2 with new ID", func() bool {
+		id, ok := findOCPendingID(perms, proto.PermissionKindPermission, "perm_reuse")
+		return ok && id != req1ID
+	})
+
+	// Invoking conn 1's captured respond closure must fail and MUST NOT POST to OpenCode.
+	if err := staleRespond(proto.PermissionDecideParams{
+		ID:       req1ID,
+		Behavior: proto.PermissionBehaviorOnce,
+	}); err == nil {
+		t.Fatal("expected stale respond closure from conn gen 1 to fail after reconnect")
+	}
+	fake.mu.Lock()
+	nReplies := len(fake.replies)
+	fake.mu.Unlock()
+	if nReplies != 0 {
+		t.Fatalf("stale respond from conn gen 1 sent reply onto conn gen 2: %+v", fake.replies)
+	}
+}
+
+func TestOpenCodeBridgeSymlinkOutsideStateDirRejected(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "2.2.6", 55002, "pw-sym")
+	baseDir := t.TempDir()
+	stateDir := filepath.Join(baseDir, "opencode")
+	siblingDir := filepath.Join(baseDir, "opencode2")
+	outsideDir := filepath.Join(baseDir, "outside")
+	insideSub := filepath.Join(stateDir, "nested")
+	for _, d := range []string{stateDir, siblingDir, outsideDir, insideSub} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	regBytes, _ := json.Marshal(ocServiceRegistration{
+		URL:      fake.URL(),
+		PID:      55002,
+		Version:  "2.2.6",
+		Password: "pw-sym",
+	})
+	outsideFile := filepath.Join(outsideDir, "real.json")
+	siblingFile := filepath.Join(siblingDir, "real.json")
+	insideFile := filepath.Join(insideSub, "real.json")
+	for _, p := range []string{outsideFile, siblingFile, insideFile} {
+		if err := os.WriteFile(p, regBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ServiceStateDir: stateDir,
+		SkipPIDCheck:    true,
+		SkipUIDCheck:    true,
+		Logger:          logger,
+	})
+
+	svcLink := filepath.Join(stateDir, "service.json")
+
+	// 1. Symlink escaping outside stateDir -> MUST reject & log.
+	if err := os.Symlink(outsideFile, svcLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bridge.discoverService(context.Background()); ok {
+		t.Fatal("expected service.json symlink outside state dir to be rejected")
+	}
+	if !strings.Contains(logBuf.String(), "outside") {
+		t.Fatalf("expected outside rejection logged, got %q", logBuf.String())
+	}
+
+	// 2. Symlink targeting sibling prefix directory (opencode2) -> MUST reject.
+	_ = os.Remove(svcLink)
+	if err := os.Symlink(siblingFile, svcLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bridge.discoverService(context.Background()); ok {
+		t.Fatal("expected service.json symlink to sibling prefix dir (opencode2) to be rejected")
+	}
+
+	// 3. Symlink staying strictly inside stateDir -> MUST succeed.
+	_ = os.Remove(svcLink)
+	if err := os.Symlink(insideFile, svcLink); err != nil {
+		t.Fatal(err)
+	}
+	if ep, ok := bridge.discoverService(context.Background()); !ok || ep == nil || ep.pid != 55002 {
+		t.Fatalf("expected symlink inside state dir to succeed, got ep=%+v ok=%v", ep, ok)
+	}
+}
+
+func TestOpenCodeBridgeHTTPClientLoopbackNoRedirectTimeout(t *testing.T) {
+	// 1. Non-loopback host rejected before any network dial.
+	cl := newOpenCodeLoopbackClient(500*time.Millisecond, 500*time.Millisecond, 0)
+	if _, _, err := cl.doJSON(context.Background(), "http://10.0.0.5:4096", "", "GET", "/api/info", nil, 4096); err == nil {
+		t.Fatal("expected non-loopback IP URL to be rejected")
+	}
+	if _, _, err := cl.doJSON(context.Background(), "https://127.0.0.1:4096", "", "GET", "/api/info", nil, 4096); err == nil {
+		t.Fatal("expected https URL to be rejected")
+	}
+
+	// 2. Redirects MUST NOT be followed (returns 302 directly without hitting target).
+	targetHit := false
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/secret", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	status, _, err := cl.doJSON(context.Background(), redirSrv.URL, "", "GET", "/api/info", nil, 4096)
+	if err != nil {
+		t.Fatalf("expected 302 response without following redirect, got err=%v", err)
+	}
+	if status != http.StatusFound {
+		t.Fatalf("expected status 302, got %d", status)
+	}
+	if targetHit {
+		t.Fatal("loopback client followed redirect to target server")
+	}
+
+	// 3. Timeout enforced against a wedged server.
+	hold := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-hold
+	}))
+	defer func() {
+		close(hold)
+		slowSrv.Close()
+	}()
+
+	fastCl := newOpenCodeLoopbackClient(120*time.Millisecond, 120*time.Millisecond, 0)
+	start := time.Now()
+	if _, _, err := fastCl.doJSON(context.Background(), slowSrv.URL, "", "GET", "/api/info", nil, 4096); err == nil {
+		t.Fatal("expected timeout error against wedged server")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected bounded timeout, took %v", elapsed)
+	}
+}
+
+func TestOpenCodeBridgeKnownSessionsBoundedAndExactIntValidation(t *testing.T) {
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{SkipPIDCheck: true})
+	for i := 0; i < ocMaxKnownSessions+50; i++ {
+		bridge.rememberSession(fmt.Sprintf("ses_bound%06d", i))
+	}
+	bridge.mu.Lock()
+	n := len(bridge.knownSessions)
+	bridge.mu.Unlock()
+	if n > ocMaxKnownSessions {
+		t.Fatalf("knownSessions grew unbounded: got %d, want <= %d", n, ocMaxKnownSessions)
+	}
+
+	// Exact int64 bounds validation (C4b/B9): min=9007199254740993 must reject 9007199254740992 and accept 9007199254740993.
+	var fields []ocHostFormField
+	if err := json.Unmarshal([]byte(`[
+		{"key":"big","type":"integer","required":true,"minimum":9007199254740993},
+		{"key":"opt","type":"string","required":false,"options":[{"value":" x ","label":"X"}]}
+	]`), &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`{"big":9007199254740992}`,
+		`{"big":9223372036854775808}`,
+		`{"big":9007199254740993.5}`,
+		`{"big":9007199254740993,"opt":null}`,
+		`{"big":9007199254740993,"opt":"x"}`,
+		`{"big":9007199254740993,"extra":1}`,
+	} {
+		if _, err := validateHostOpenCodeFormAnswer(fields, json.RawMessage(bad)); err == nil {
+			t.Fatalf("expected %s to be rejected", bad)
+		}
+	}
+	got, err := validateHostOpenCodeFormAnswer(fields, json.RawMessage(`{"big":9007199254740993,"opt":" x "}`))
+	if err != nil {
+		t.Fatalf("expected exact int64 + spaced option to pass, got %v", err)
+	}
+	if got["big"] != int64(9007199254740993) || got["opt"] != " x " {
+		t.Fatalf("unexpected parsed values: %#v", got)
 	}
 }

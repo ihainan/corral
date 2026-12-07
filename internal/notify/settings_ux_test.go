@@ -127,9 +127,9 @@ func TestWebhookLanguageFollowsUserSetting(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		mu         sync.Mutex
-		lastTitle  string
-		lastBody   string
+		mu        sync.Mutex
+		lastTitle string
+		lastBody  string
 	)
 	hookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -147,12 +147,12 @@ func TestWebhookLanguageFollowsUserSetting(t *testing.T) {
 	defer hookSrv.Close()
 
 	cases := []struct {
-		name            string
-		siteDefaultZh   bool
-		userLang        string
-		wantTitle       string
-		wantBody        string
-		wantDeliveryZh  bool
+		name           string
+		siteDefaultZh  bool
+		userLang       string
+		wantTitle      string
+		wantBody       string
+		wantDeliveryZh bool
 	}{
 		{
 			name:           "user zh-CN overrides English site default",

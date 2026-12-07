@@ -67,15 +67,15 @@ type piCall struct {
 // message at parse time so raw tool outputs, images, and metadata are never
 // retained in memory.
 type piParsedResult struct {
-	toolCallID   string
-	toolName     string
-	isError      bool
-	images       int
-	result       string
-	resultTail   string
-	resultLines  int
-	omitted      int
-	truncated    bool
+	toolCallID  string
+	toolName    string
+	isError     bool
+	images      int
+	result      string
+	resultTail  string
+	resultLines int
+	omitted     int
+	truncated   bool
 	// Optional bash exit-code variant when toolName was empty on the toolResult
 	// row (applied only if the paired toolCall is Bash).
 	bashErr      bool

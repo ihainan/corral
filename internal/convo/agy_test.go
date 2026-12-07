@@ -224,7 +224,7 @@ func testPBVarint(v uint64) []byte {
 }
 
 func testPBFieldVarint(field uint64, v uint64) []byte {
-	return append(testPBVarint(field<<3|0), testPBVarint(v)...)
+	return append(testPBVarint(field<<3), testPBVarint(v)...)
 }
 
 func testPBFieldBytes(field uint64, b []byte) []byte {

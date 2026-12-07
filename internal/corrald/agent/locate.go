@@ -33,11 +33,11 @@ type LocatorOptions struct {
 	// ListPIDs optionally overrides /proc PID enumeration (returning numeric
 	// PID strings). When nil (production default), Locator and Watcher read
 	// numeric entries from ProcRoot (default "/proc").
-	ListPIDs        func() ([]string, error)
-	Tmux            *TmuxExecutor
-	ClaudeConfigDir *string // override for /proc/self/environ CLAUDE_CONFIG_DIR
-	XDGDataHome     *string // override for /proc/self/environ XDG_DATA_HOME
-	Now             func() time.Time
+	ListPIDs              func() ([]string, error)
+	Tmux                  *TmuxExecutor
+	ClaudeConfigDir       *string // override for /proc/self/environ CLAUDE_CONFIG_DIR
+	XDGDataHome           *string // override for /proc/self/environ XDG_DATA_HOME
+	Now                   func() time.Time
 	OnDiscovered          func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
 	OnHerdrSockets        func(scope string, sockets []string)
 	OnOpenCodeServicePIDs func(pids []int)
@@ -56,9 +56,9 @@ type Locator struct {
 	claudeConfigDirOverride *string
 	xdgDataHomeOverride     *string
 	nowFn                   func() time.Time
-	onDiscovered          func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
-	onHerdrSockets        func(scope string, sockets []string)
-	onOpenCodeServicePIDs func(pids []int)
+	onDiscovered            func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
+	onHerdrSockets          func(scope string, sockets []string)
+	onOpenCodeServicePIDs   func(pids []int)
 }
 
 // NewLocator creates a Locator with the supplied options.

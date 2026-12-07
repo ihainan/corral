@@ -58,10 +58,10 @@ func TestHostScriptsParse(t *testing.T) {
 		"complete":                  completeCommand("/home/u/proj"),
 		"opencode read":             ocQueryCommand("/home/u/.local/share/opencode/opencode.db", "tail", "ses_x"),
 		"devin read":                dvQueryCommand("/home/u/.local/share/devin/cli/sessions.db", "tail", "x-y", "200"),
-		"codex models cache":      codexModelsCacheCommand(123),
-		"fresh proc model claude": freshProcModelCommand("claude", 123, 456),
-		"fresh proc model codex":  freshProcModelCommand("codex", 123, 456),
-		"fresh proc model agy":    freshProcModelCommand("agy", 123, 456),
+		"codex models cache":        codexModelsCacheCommand(123),
+		"fresh proc model claude":   freshProcModelCommand("claude", 123, 456),
+		"fresh proc model codex":    freshProcModelCommand("codex", 123, 456),
+		"fresh proc model agy":      freshProcModelCommand("agy", 123, 456),
 	}
 	shells := []string{sh}
 	if dash, err := exec.LookPath("dash"); err == nil && dash != sh {

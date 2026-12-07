@@ -41,21 +41,21 @@ func TestReplyOK(t *testing.T) {
 		text     string
 		wantCode string
 	}{
-		{"", []string{"1"}, "", "bad_request"},                                 // no screen named
-		{strings.Repeat("A", 64), []string{"1"}, "", "bad_request"},            // not as the gateway writes it
-		{d, []string{"1"}, "and text", "bad_request"},                          // both
-		{d, nil, "", "bad_request"},                                            // neither
-		{d, []string{"C-c"}, "", "bad_request"},                                // not a key an answer presses
-		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},              // too many
-		{d, nil, "line\nbreak", "text_invalid"},                                // multi-line
-		{d, nil, "line\u2028break", "text_invalid"},                            // U+2028 -> \n -> multi-line
-		{d, nil, "line\u2029break", "text_invalid"},                            // U+2029 -> \n -> multi-line
-		{d, nil, "line\vbreak", "text_invalid"},                                // \v -> \n -> multi-line
-		{d, nil, "line\fbreak", "text_invalid"},                                // \f -> \n -> multi-line
-		{d, nil, "line\u0085break", "text_invalid"},                            // NEL -> \n -> multi-line
-		{d, nil, "a\tb", "text_invalid"},                                       // tab
-		{d, nil, "\x1b\x00\u009b ", "text_invalid"},                            // blank after normalization
-		{d, nil, strings.Repeat("长", maxReplyText+1), "text_too_long"},         // too long
+		{"", []string{"1"}, "", "bad_request"},                         // no screen named
+		{strings.Repeat("A", 64), []string{"1"}, "", "bad_request"},    // not as the gateway writes it
+		{d, []string{"1"}, "and text", "bad_request"},                  // both
+		{d, nil, "", "bad_request"},                                    // neither
+		{d, []string{"C-c"}, "", "bad_request"},                        // not a key an answer presses
+		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},      // too many
+		{d, nil, "line\nbreak", "text_invalid"},                        // multi-line
+		{d, nil, "line\u2028break", "text_invalid"},                    // U+2028 -> \n -> multi-line
+		{d, nil, "line\u2029break", "text_invalid"},                    // U+2029 -> \n -> multi-line
+		{d, nil, "line\vbreak", "text_invalid"},                        // \v -> \n -> multi-line
+		{d, nil, "line\fbreak", "text_invalid"},                        // \f -> \n -> multi-line
+		{d, nil, "line\u0085break", "text_invalid"},                    // NEL -> \n -> multi-line
+		{d, nil, "a\tb", "text_invalid"},                               // tab
+		{d, nil, "\x1b\x00\u009b ", "text_invalid"},                    // blank after normalization
+		{d, nil, strings.Repeat("长", maxReplyText+1), "text_too_long"}, // too long
 	}
 	for _, c := range bad {
 		if replyOK(c.digest, c.keys, c.text) {
@@ -378,7 +378,7 @@ func TestCommandText(t *testing.T) {
 	for in, ok := range map[string]bool{
 		"/compact": true, "/compact keep the plan": true, "/clear": true, "/rename 部署排查": true,
 		"/rename 部署\x1b排查\x7f": true,
-		"/rename ": false, "/rename": false, "/compact\n/clear": false, "/rename a\u2028b": false,
+		"/rename ":             false, "/rename": false, "/compact\n/clear": false, "/rename a\u2028b": false,
 		"/rename a\vb": false, "/model opus": false, "hello": false, "/clear now": false,
 	} {
 		if _, got := commandText(in); got != ok {

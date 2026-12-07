@@ -264,6 +264,42 @@ func (v *PathValidator) HasHerdrSocket(sock string) bool {
 	return false
 }
 
+// HasCodexHome reports whether dir is the daemon user's default ~/.codex
+// directory or a clean absolute CODEX_HOME discovered from one of the user's
+// Codex processes in an active locate bucket.
+func (v *PathValidator) HasCodexHome(dir string) bool {
+	if v == nil || !isCleanAbsPath(dir) {
+		return false
+	}
+	clean := strings.TrimRight(dir, "/")
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if v.home != "" && clean == strings.TrimRight(filepath.Join(v.home, ".codex"), "/") {
+		return true
+	}
+	checkBucket := func(b *authBucket) bool {
+		if b == nil {
+			return false
+		}
+		if _, ok := b.codexHomes[clean]; ok {
+			return true
+		}
+		if _, ok := b.codexHomes[dir]; ok {
+			return true
+		}
+		return false
+	}
+	if checkBucket(v.fullBucket) || checkBucket(v.opencodeBucket) {
+		return true
+	}
+	for _, b := range v.treeBuckets {
+		if checkBucket(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // KnownHerdrSockets returns a deduplicated snapshot of currently tracked
 // located herdr socket paths across all scopes.
 func (v *PathValidator) KnownHerdrSockets() []string {

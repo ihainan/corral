@@ -138,6 +138,21 @@ func (m *Manager) PermissionHookTargetForHost(userID, hostID int64) (PermissionH
 	}, true
 }
 
+// SupportsOpenCodePermission reports whether (userID, hostID) has an active,
+// scope-consented corrald connection advertising FeaturePermissionOpenCode.
+func (m *Manager) SupportsOpenCodePermission(userID, hostID int64) bool {
+	if m == nil {
+		return false
+	}
+	_, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ReadOpenCodeService)
+	if !ok || sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionOpenCode)
+}
+
 // PermissionDecide forwards a structured permission decision to the host's
 // corrald daemon for (userID, hostID).
 func (m *Manager) PermissionDecide(ctx context.Context, userID, hostID int64, params proto.PermissionDecideParams) (*proto.PermissionDecideResult, error) {
@@ -203,7 +218,8 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 }
 
 func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *proto.HelloResult) {
-	if m == nil || sc == nil || client == nil || hello == nil || !hello.HasFeature(proto.FeaturePermissionHook) {
+	if m == nil || sc == nil || client == nil || hello == nil ||
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode)) {
 		return
 	}
 	m.watchCbMu.RLock()

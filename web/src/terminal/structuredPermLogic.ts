@@ -131,13 +131,64 @@ export function isPermissionRequestHeld(
 ): boolean {
   if (!req || !req.id || !req.tool_name) return false
   if (releasedIds?.has(req.id)) return false
-  if (isSubagentPermissionRequest(req) && nowMs !== undefined && req.expires_at_ms > 0) {
+  if (
+    (isSubagentPermissionRequest(req) || req.agent_kind === 'codex' || req.agent_kind === 'opencode') &&
+    nowMs !== undefined &&
+    req.expires_at_ms > 0
+  ) {
     if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
       return req.remaining_ms > 0
     }
     return req.expires_at_ms > nowMs
   }
   return true
+}
+
+export function permDeadlineMs(req: ConvoPermissionRequest | undefined | null, nowMs: number): number {
+  if (!req || req.expires_at_ms <= 0) return 0
+  if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
+    return nowMs + Math.max(0, req.remaining_ms)
+  }
+  return req.expires_at_ms
+}
+
+export type PermDisconnectedStatusKey = 'permHook.codex.disconnected' | 'permHook.oc.disconnected'
+
+export interface PermSubmitErrorAction {
+  collapse: boolean
+  statusKey?:
+    | 'permHook.alreadyTerminal'
+    | 'permHook.alreadyHere'
+    | 'permHook.alreadyElsewhereOrExpired'
+    | PermDisconnectedStatusKey
+  errorKey?: 'permHook.unavailable'
+  doneReason?: string
+}
+
+export function classifyPermSubmitError(
+  code: string | undefined,
+  resolvedBy?: string,
+  disconnectedStatusKey: PermDisconnectedStatusKey = 'permHook.codex.disconnected',
+): PermSubmitErrorAction {
+  if (code === 'already_resolved') {
+    if (resolvedBy === 'terminal') {
+      return { collapse: true, statusKey: 'permHook.alreadyTerminal', doneReason: 'terminal' }
+    }
+    if (resolvedBy === 'corral') {
+      return { collapse: true, statusKey: 'permHook.alreadyHere', doneReason: 'corral' }
+    }
+    if (resolvedBy === 'disconnected') {
+      return { collapse: true, statusKey: disconnectedStatusKey, doneReason: 'disconnected' }
+    }
+    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: resolvedBy || 'closed' }
+  }
+  if (code === 'not_found' || code === 'session_ended') {
+    return { collapse: true, statusKey: 'permHook.alreadyElsewhereOrExpired', doneReason: 'closed' }
+  }
+  if (code === 'hook_unavailable') {
+    return { collapse: false, errorKey: 'permHook.unavailable', doneReason: 'disconnected' }
+  }
+  return { collapse: false }
 }
 
 export function activeHeldPermissionRequests(

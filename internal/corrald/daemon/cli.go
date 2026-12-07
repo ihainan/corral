@@ -47,7 +47,7 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 	case "version":
 		return cmdVersion(build, stdout)
 	case "manifest":
-		return cmdManifest(stdout)
+		return cmdManifest(build, stdout)
 	case "changelog":
 		return cmdChangelog(stdout)
 	case "selftest":
@@ -183,8 +183,8 @@ func cmdVersion(build proto.BuildInfo, stdout io.Writer) int {
 	return 0
 }
 
-func cmdManifest(stdout io.Writer) int {
-	b, err := proto.MarshalManifest(proto.DefaultManifest())
+func cmdManifest(build proto.BuildInfo, stdout io.Writer) int {
+	b, err := proto.MarshalManifest(daemonManifest(build))
 	if err != nil {
 		writeErr(stdout, "manifest_failed", err.Error())
 		return 1
@@ -272,9 +272,14 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	gateway := fs.String("gateway", "", "gateway identifier")
 	by := fs.String("by", "", "enabling user")
 	upgrade := fs.Bool("upgrade", false, "stage new version without switching symlink")
+	replace := fs.Bool("replace", false, "switch shared symlink to this version even if its release is lower")
 	forUninstallRecovery := fs.Bool("for-uninstall-recovery", false, "internal: place binary in lib dir for locked uninstall recovery when removing tombstone exists")
 	if err := fs.Parse(args); err != nil {
 		writeErr(stdout, "invalid_args", err.Error())
+		return 2
+	}
+	if *replace && (*upgrade || *forUninstallRecovery) {
+		writeErr(stdout, "invalid_args", "--replace cannot be combined with --upgrade or --for-uninstall-recovery")
 		return 2
 	}
 	if *stageDir == "" || *opID == "" || ((*gateway == "" || *by == "") && !*forUninstallRecovery) {
@@ -645,6 +650,9 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 			writeErr(stdout, "symlink_failed", serr.Error())
 			return 1
 		}
+		if *replace {
+			updateLink = true
+		}
 		if updateLink {
 			relTarget, err := filepath.Rel(layout.LibDir, dstBin)
 			if err != nil {
@@ -690,6 +698,8 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	kind := "install"
 	if *upgrade {
 		kind = "upgrade"
+	} else if *replace {
+		kind = "replace"
 	}
 	if err := WriteOpRecord(opPath, &OpRecordFile{
 		ID:      *opID,
@@ -1519,23 +1529,6 @@ func acquireServeLockOrConfirmRunning(layout *Layout, wait time.Duration) (lock 
 	}
 }
 
-func waitForRunningMeta(layout *Layout, wait time.Duration) (int, string) {
-	deadline := time.Now().Add(wait)
-	for {
-		if meta, err := ReadMetaRecord(layout.MetaJSON); err == nil && meta.PID > 0 {
-			sock := meta.SocketPath
-			if sock == "" {
-				sock = layout.SocketPath
-			}
-			return meta.PID, sock
-		}
-		if time.Now().After(deadline) {
-			return 0, layout.SocketPath
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
-
 func cmdStatus(stdout io.Writer) int {
 	layout, err := resolveDefaultLayout()
 	if err != nil {
@@ -1648,9 +1641,6 @@ func StopDaemon(layout *Layout) (stopped bool, pid int, err error) {
 		meta = freshMeta
 		metaErr = nil
 		pid = meta.PID
-		if meta.SocketPath != "" {
-			sockPath = meta.SocketPath
-		}
 	}
 
 	if metaErr == nil && ProcessMatches(meta.PID, meta.StartTime) {

@@ -40,14 +40,14 @@ func buildCommit() string {
 }
 
 type adminSystemStatusView struct {
-	Version            string `json:"version"`
-	Commit             string `json:"commit"`
-	StartedAt          int64  `json:"started_at"`
-	UptimeSeconds      int64  `json:"uptime_seconds"`
-	DataDirBytes         int64  `json:"data_dir_bytes"`
-	RecordingsDirBytes   int64  `json:"recordings_dir_bytes"`
-	DiskUsageUpdatedAt   int64  `json:"disk_usage_updated_at,omitempty"`
-	DiskUsageCalculating bool   `json:"disk_usage_calculating"`
+	Version              string   `json:"version"`
+	Commit               string   `json:"commit"`
+	StartedAt            int64    `json:"started_at"`
+	UptimeSeconds        int64    `json:"uptime_seconds"`
+	DataDirBytes         int64    `json:"data_dir_bytes"`
+	RecordingsDirBytes   int64    `json:"recordings_dir_bytes"`
+	DiskUsageUpdatedAt   int64    `json:"disk_usage_updated_at,omitempty"`
+	DiskUsageCalculating bool     `json:"disk_usage_calculating"`
 	OnlineSessions       int      `json:"online_sessions"`
 	CorraldEnabled       bool     `json:"corrald_enabled"`
 	CorraldAvailable     bool     `json:"corrald_available"`

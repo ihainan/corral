@@ -21,19 +21,19 @@ import (
 )
 
 type SSHServer struct {
-	Addr         *net.TCPAddr
-	HostKey      ssh.PublicKey
-	ln           net.Listener
-	mu           sync.Mutex
-	conns        []net.Conn
-	Execs        []string
-	cfg          *ssh.ServerConfig
-	user, pass   string
-	AuthAttempts int // password checks received, to prove credentials were (not) sent
-	onExec       func(cmd string) func(ch ssh.Channel)
-	onChannel    func(nc ssh.NewChannel) bool
-	beforeAuth   func()
-	signer       ssh.Signer
+	Addr           *net.TCPAddr
+	HostKey        ssh.PublicKey
+	ln             net.Listener
+	mu             sync.Mutex
+	conns          []net.Conn
+	Execs          []string
+	cfg            *ssh.ServerConfig
+	user, pass     string
+	AuthAttempts   int // password checks received, to prove credentials were (not) sent
+	onExec         func(cmd string) func(ch ssh.Channel)
+	onChannel      func(nc ssh.NewChannel) bool
+	beforeAuth     func()
+	signer         ssh.Signer
 	keysFile       string // AcceptKeysFrom: an authorized_keys file read at each key offered
 	noPassword     bool   // PasswordOff: password sign-in not offered at all
 	rejectDials    bool   // SetRejectDials: close accepted connections before SSH handshake (simulates host offline/asleep)

@@ -426,12 +426,12 @@ func TestSubscriptionsDevinOpenCodeAndClaudeScopedFlows(t *testing.T) {
 
 	now := time.Now()
 	var (
-		mu              sync.Mutex
-		curWSID         = "wrk_alpha"
-		curWSName       = "SECRET-WORKSPACE-NAME"
-		curWeeklyPct    = 36.0
-		curExitStatus   = byte(0)
-		opencodeCalls   atomic.Int32
+		mu            sync.Mutex
+		curWSID       = "wrk_alpha"
+		curWSName     = "SECRET-WORKSPACE-NAME"
+		curWeeklyPct  = 36.0
+		curExitStatus = byte(0)
+		opencodeCalls atomic.Int32
 	)
 	srv := h.sshServer(t.TempDir())
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
@@ -1392,20 +1392,20 @@ func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
 
 func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 	type tc struct {
-		name               string
-		provider           string
-		snapshotAge        time.Duration // negative => unfetched host placeholder (updated_at=0)
-		hostOnline         bool
-		preCooldown        string // "", "sqlite_account", "sqlite_host", "devin_passive"
-		remoteAccountDiff  bool
-		remoteExitCode     byte
-		slowGate           bool
-		wantRefreshing     bool
-		wantCalls          int32
-		wantFinalWeekly    float64
-		wantRefreshError   string
-		wantPromotedToWS   bool
-		wantSecondAccount  bool
+		name              string
+		provider          string
+		snapshotAge       time.Duration // negative => unfetched host placeholder (updated_at=0)
+		hostOnline        bool
+		preCooldown       string // "", "sqlite_account", "sqlite_host", "devin_passive"
+		remoteAccountDiff bool
+		remoteExitCode    byte
+		slowGate          bool
+		wantRefreshing    bool
+		wantCalls         int32
+		wantFinalWeekly   float64
+		wantRefreshError  string
+		wantPromotedToWS  bool
+		wantSecondAccount bool
 	}
 
 	cases := []tc{

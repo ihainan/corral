@@ -437,9 +437,8 @@ func TestSeenLookHoldsTillItsLogSays(t *testing.T) {
 		t.Fatal("not looked at")
 	}
 	q.lostHerdr()
-	_, lg := q.wantsLook()
 	sum(q, "term_b#2") // (back)
-	_, lg = q.wantsLook()
+	_, lg := q.wantsLook()
 	q.lookedOver(map[string]int64{"w1:p1": 900}, lg)
 	if got := status(q, "term_b#2"); got != herdr.StatusIdle {
 		t.Fatalf("herdr begun again, not written since: %s", got)

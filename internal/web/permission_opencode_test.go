@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
@@ -344,6 +348,508 @@ func TestOpenCodePermissionRoutingValidationAndAudit(t *testing.T) {
 		}
 		if !strings.Contains(detail, `"agent":"opencode"`) {
 			t.Fatalf("audit detail missing agent=opencode: %s", detail)
+		}
+	}
+}
+
+func TestOpenCodePermissionStrictPaneIsolationAndRelease(t *testing.T) {
+	var (
+		relMu   sync.Mutex
+		relReqs []proto.PermissionReleaseParams
+	)
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPermissionRelease {
+			var p proto.PermissionReleaseParams
+			_ = json.Unmarshal(req.Params, &p)
+			relMu.Lock()
+			relReqs = append(relReqs, p)
+			relMu.Unlock()
+			resBytes, _ := json.Marshal(proto.PermissionReleaseResult{
+				OK:         true,
+				ID:         p.ID,
+				ResolvedBy: proto.PermissionReasonToTerminal,
+			})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		}
+	})
+
+	sess := env.sess
+	sess.Persistence = store.PersistHerdr
+	env.srv.cfg = &config.Config{}
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x63)}
+	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+
+	stGood := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+	stGood.agent = proto.PermissionAgentOpenCode
+	stGood.sid = "ses_abc12345"
+	stGood.ocService = true
+
+	stErr := env.srv.convos.get(convoStateKey(sess, "w1:p2"))
+	stErr.agent = proto.PermissionAgentOpenCode
+	stErr.sid = "ses_abc12345"
+	stErr.ocService = true
+	stErr.reason = convoNotTold
+
+	stSub := env.srv.convos.get(convoStateKey(sess, "w1:p3"))
+	stSub.agent = proto.PermissionAgentOpenCode
+	stSub.sid = "ses_abc12345"
+	stSub.ocService = true
+	stSub.sub = true
+
+	refs := []gw.HostUserRef{{UserID: env.userID, HostID: env.hostID}}
+	env.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "oc:form:fext-rel",
+		AgentKind:   proto.PermissionAgentOpenCode,
+		Kind:        proto.PermissionKindForm,
+		SessionID:   "ses_abc12345",
+		ToolName:    "opencode_form",
+		ToolInput:   json.RawMessage(`{"form_id":"fext-rel","title":"Sign in","fields":[{"key":"oauth","type":"external","url":"https://example.com/auth"}]}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+	})
+
+	// 1. Read path: missing pane, error-state convo, subagent convo, and non-pane persistence must NEVER see the card.
+	var ansNoPane convoAnswer
+	env.srv.attachConversationPermission(sess, "", stGood, &ansNoPane)
+	if len(ansNoPane.PermissionRequests) != 0 {
+		t.Fatalf("empty pane must not see OpenCode card on read, got %+v", ansNoPane.PermissionRequests)
+	}
+	var ansErr convoAnswer
+	env.srv.attachConversationPermission(sess, "w1:p2", stErr, &ansErr)
+	if len(ansErr.PermissionRequests) != 0 {
+		t.Fatalf("error-state convo must not see OpenCode card on read, got %+v", ansErr.PermissionRequests)
+	}
+	var ansSub convoAnswer
+	env.srv.attachConversationPermission(sess, "w1:p3", stSub, &ansSub)
+	if len(ansSub.PermissionRequests) != 0 {
+		t.Fatalf("subagent convo must not see OpenCode card on read, got %+v", ansSub.PermissionRequests)
+	}
+	plainSess := &term.Session{ID: "web-plain", OwnerID: env.userID, HostID: env.hostID, Persistence: "none"}
+	var ansPlain convoAnswer
+	env.srv.attachConversationPermission(plainSess, "w1:p1", stGood, &ansPlain)
+	if len(ansPlain.PermissionRequests) != 0 {
+		t.Fatalf("non-pane persistence must not see OpenCode card on read, got %+v", ansPlain.PermissionRequests)
+	}
+
+	doPost := func(path string, body map[string]any, handler func(http.ResponseWriter, *http.Request)) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetPathValue("id", sess.ID)
+		req = req.WithContext(context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	// 2. Submit & Release with empty pane, unbound pane, error-state pane, or subagent pane -> 404.
+	for _, badPane := range []string{"", "w1:p9", "w1:p2", "w1:p3"} {
+		if rec := doPost("/api/sessions/"+sess.ID+"/conversation/permission", map[string]any{
+			"request_id": "oc:form:fext-rel", "pane": badPane, "behavior": "cancel",
+		}, env.srv.apiConversationPermission); rec.Code != http.StatusNotFound {
+			t.Fatalf("submit with pane=%q: got %d, want 404", badPane, rec.Code)
+		}
+		if rec := doPost("/api/sessions/"+sess.ID+"/conversation/permission/release", map[string]any{
+			"request_id": "oc:form:fext-rel", "pane": badPane,
+		}, env.srv.apiConversationPermissionRelease); rec.Code != http.StatusNotFound {
+			t.Fatalf("release with pane=%q: got %d, want 404", badPane, rec.Code)
+		}
+	}
+
+	// 3. Valid Release on matching pane succeeds and calls corrald PermissionRelease.
+	rec := doPost("/api/sessions/"+sess.ID+"/conversation/permission/release", map[string]any{
+		"request_id": "oc:form:fext-rel", "pane": "w1:p1",
+	}, env.srv.apiConversationPermissionRelease)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid release: got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	relMu.Lock()
+	if len(relReqs) != 1 || relReqs[0].ID != "oc:form:fext-rel" {
+		t.Fatalf("expected 1 PermissionRelease call for oc:form:fext-rel, got %+v", relReqs)
+	}
+	relMu.Unlock()
+	// Releasing again returns 409 already_resolved (resolved_by=to_terminal).
+	rec2 := doPost("/api/sessions/"+sess.ID+"/conversation/permission/release", map[string]any{
+		"request_id": "oc:form:fext-rel", "pane": "w1:p1",
+	}, env.srv.apiConversationPermissionRelease)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("duplicate release: got %d (%s), want 409", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestOpenCodePermissionStrictValidationExactIntAndNull(t *testing.T) {
+	formReq := proto.PermissionRequestInfo{
+		ID:        "oc:form:strict1",
+		AgentKind: proto.PermissionAgentOpenCode,
+		Kind:      proto.PermissionKindForm,
+		SessionID: "ses_abc12345",
+		ToolName:  "opencode_form",
+		ToolInput: json.RawMessage(`{
+			"form_id":"strict1",
+			"title":"Strict check",
+			"fields":[
+				{"key":"env","type":"string","required":true,"options":[{"value":"dev","label":"Dev"}]},
+				{"key":"bigid","type":"integer","minimum":1,"maximum":9007199254740993},
+				{"key":"tags","type":"multiselect","options":[{"value":"a","label":"A"},{"value":"b","label":"B"}]}
+			]
+		}`),
+	}
+
+	// 1. Exact int64 > 2^53 accepted and preserved verbatim without float64 rounding.
+	got, err := formatOpenCodePermissionDecision(formReq, permissionAnswerBody{
+		RequestID: formReq.ID,
+		Behavior:  proto.PermissionBehaviorAnswer,
+		Answer:    json.RawMessage(`{"env":"dev","bigid":9007199254740993,"tags":["a"]}`),
+	})
+	if err != nil {
+		t.Fatalf("expected valid exact int64 answer, got error: %v", err)
+	}
+	if !strings.Contains(string(got.Answer), `"bigid":9007199254740993`) {
+		t.Fatalf("int64 was rounded or lost: %s", string(got.Answer))
+	}
+
+	badCases := []struct {
+		name string
+		body permissionAnswerBody
+	}{
+		{
+			name: "int64 above max by 1",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","bigid":9007199254740994}`)},
+		},
+		{
+			name: "float near integer (1.0000000000000001)",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","bigid":1.0000000000000001}`)},
+		},
+		{
+			name: "int64 overflow",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","bigid":99999999999999999999}`)},
+		},
+		{
+			name: "string for integer",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","bigid":"5"}`)},
+		},
+		{
+			name: "null field value",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","bigid":null}`)},
+		},
+		{
+			name: "null element inside multiselect",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","tags":["a",null]}`)},
+		},
+		{
+			name: "invalid multiselect option when custom=false",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","tags":["c"]}`)},
+		},
+		{
+			name: "padded string option rejected",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":" dev "}`)},
+		},
+		{
+			name: "unknown form field",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","extra":1}`)},
+		},
+		{
+			name: "duplicate JSON key",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev","env":"dev"}`)},
+		},
+		{
+			name: "extraneous form_values on OpenCode body",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev"}`), FormValues: map[string]any{"x": 1}},
+		},
+		{
+			name: "extraneous message on form answer",
+			body: permissionAnswerBody{Behavior: "answer", Answer: json.RawMessage(`{"env":"dev"}`), Message: "note"},
+		},
+		{
+			name: "extraneous answer on form cancel",
+			body: permissionAnswerBody{Behavior: "cancel", Answer: json.RawMessage(`{"env":"dev"}`)},
+		},
+	}
+	for _, tc := range badCases {
+		if _, err := formatOpenCodePermissionDecision(formReq, tc.body); err == nil {
+			t.Errorf("case %q: expected validation error, got nil", tc.name)
+		}
+	}
+
+	// Extraneous message on permission once/always must fail.
+	permReq := proto.PermissionRequestInfo{
+		ID:        "oc:perm:p1",
+		AgentKind: proto.PermissionAgentOpenCode,
+		Kind:      proto.PermissionKindPermission,
+		SessionID: "ses_abc12345",
+		ToolName:  "shell",
+	}
+	if _, err := formatOpenCodePermissionDecision(permReq, permissionAnswerBody{Behavior: "once", Message: "extra"}); err == nil {
+		t.Errorf("expected error for extraneous message on once")
+	}
+}
+
+func TestOpenCodePermissionExpiredDisconnectedAndHostDeleteCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {})
+	sess := env.sess
+	sess.Persistence = store.PersistHerdr
+	env.srv.cfg = &config.Config{}
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	env.srv.permHooks = permHookStore{
+		signer: testPermVault(t, 0x64),
+		nowFn:  func() time.Time { return now },
+	}
+	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+
+	st := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+	st.agent = proto.PermissionAgentOpenCode
+	st.sid = "ses_abc12345"
+	st.ocService = true
+
+	refs := []gw.HostUserRef{{UserID: env.userID, HostID: env.hostID}}
+	env.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "oc:perm:exp1",
+		AgentKind:   proto.PermissionAgentOpenCode,
+		Kind:        proto.PermissionKindPermission,
+		SessionID:   "ses_abc12345",
+		ToolName:    "shell",
+		CreatedAtMs: now.Add(-10 * time.Second).UnixMilli(),
+		ExpiresAtMs: now.Add(-1 * time.Millisecond).UnixMilli(),
+	})
+
+	// 1. Expired request is hidden on read.
+	var ansExp convoAnswer
+	env.srv.attachConversationPermission(sess, "w1:p1", st, &ansExp)
+	if len(ansExp.PermissionRequests) != 0 {
+		t.Fatalf("expired OpenCode request must be hidden on read, got %+v", ansExp.PermissionRequests)
+	}
+
+	// 2. Submitting expired request returns 409 already_resolved (resolved_by=timeout).
+	raw, _ := json.Marshal(map[string]any{"request_id": "oc:perm:exp1", "pane": "w1:p1", "behavior": "once"})
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/permission", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", sess.ID)
+	req = req.WithContext(context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+	rec := httptest.NewRecorder()
+	env.srv.apiConversationPermission(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"timeout"`) {
+		t.Fatalf("expired submit: got %d (%s), want 409 with timeout", rec.Code, rec.Body.String())
+	}
+
+	// 3. Disconnected request returns 409 already_resolved (resolved_by=disconnected) with OpenCode copy.
+	env.srv.onCorraldPermissionRequest(refs, proto.PermissionRequestInfo{
+		ID:          "oc:perm:disc1",
+		AgentKind:   proto.PermissionAgentOpenCode,
+		Kind:        proto.PermissionKindPermission,
+		SessionID:   "ses_abc12345",
+		ToolName:    "shell",
+		CreatedAtMs: now.UnixMilli(),
+	})
+	env.srv.onCorraldPermissionHostDisconnected(refs)
+	raw2, _ := json.Marshal(map[string]any{"request_id": "oc:perm:disc1", "pane": "w1:p1", "behavior": "once"})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/permission", bytes.NewReader(raw2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.SetPathValue("id", sess.ID)
+	req2 = req2.WithContext(context.WithValue(req2.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+	rec2 := httptest.NewRecorder()
+	env.srv.apiConversationPermission(rec2, req2)
+	if rec2.Code != http.StatusConflict || !strings.Contains(rec2.Body.String(), `"disconnected"`) || !strings.Contains(rec2.Body.String(), "OpenCode disconnected") {
+		t.Fatalf("disconnected submit: got %d (%s), want 409 with OpenCode disconnected", rec2.Code, rec2.Body.String())
+	}
+
+	// 4. Host delete cleanup clears permHooks and ocContested for that host only.
+	otherHostID := env.hostID + 99
+	env.srv.onCorraldPermissionRequest([]gw.HostUserRef{{UserID: env.userID, HostID: otherHostID}}, proto.PermissionRequestInfo{
+		ID:          "oc:perm:other",
+		AgentKind:   proto.PermissionAgentOpenCode,
+		Kind:        proto.PermissionKindPermission,
+		SessionID:   "ses_abc12345",
+		ToolName:    "shell",
+		CreatedAtMs: now.UnixMilli(),
+	})
+	env.srv.ocContested.note(fmt.Sprintf("%d\x00/w", env.hostID), true)
+	env.srv.ocContested.note(fmt.Sprintf("%d\x00/w", otherHostID), true)
+
+	env.srv.permHooks.forgetHost(env.userID, env.hostID)
+	env.srv.ocContested.forgetHost(env.hostID)
+
+	if _, ok := env.srv.permHooks.lookup(env.userID, env.hostID, "oc:perm:disc1"); ok {
+		t.Fatalf("expected deleted host permHooks bucket to be removed")
+	}
+	if _, ok := env.srv.permHooks.lookup(env.userID, otherHostID, "oc:perm:other"); !ok {
+		t.Fatalf("expected other host permHooks bucket to remain intact")
+	}
+	env.srv.ocContested.mu.Lock()
+	_, deletedExists := env.srv.ocContested.m[fmt.Sprintf("%d\x00/w", env.hostID)]
+	_, otherExists := env.srv.ocContested.m[fmt.Sprintf("%d\x00/w", otherHostID)]
+	env.srv.ocContested.mu.Unlock()
+	if deletedExists || !otherExists {
+		t.Fatalf("ocContested.forgetHost mismatch: deletedExists=%v otherExists=%v", deletedExists, otherExists)
+	}
+}
+
+func TestOpenCodePermissionMovedTmuxPaneBlocked(t *testing.T) {
+	const ocSID = "ses_c1moved01"
+
+	h := newHarness(t)
+	admin := h.admin()
+	sshSrv := h.sshServer(t.TempDir())
+
+	var moved atomic.Bool
+	var checkFail atomic.Bool
+
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			sessForPane1 := "$0\x1fdev"
+			if moved.Load() {
+				sessForPane1 = "$1\x1fother"
+			}
+			row0 := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fbash\x1f/w\x1f1\x1f0\x1f0\x1fmain"
+			row1 := "/tmp/tmux-1000/default\x1f504\x1f" + sessForPane1 + "\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%1\x1f1\x1f101\x1f/dev/pts/1\x1fopencode\x1f/w\x1f0\x1f0\x1f0\x1fOC | work"
+			out := fmt.Sprintf("tmuxpanes=%s\n%s\x00hostnow=%d\x00", row0, row1, time.Now().Unix())
+			return sshExecReply(out, 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			if checkFail.Load() {
+				return sshExecReply("ssh error\n", 1)
+			}
+			if moved.Load() {
+				return sshExecReply("paneother=1\x00", 0)
+			}
+			return sshExecReply("tmux=%1 504 /dev/pts/1 OC | work\x00panetty=/dev/pts/1\x00panetitle=OC | work\x00", 0)
+		case strings.Contains(cmd, "python3 -c"):
+			return sshExecReply("{\"k\":\"cur\",\"u\":1000}\n", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sess, err := h.srv.terms.Get(adminID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for tmuxWatch to hold a fresh snapshot (tmuxCacheHit) for pane %1.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); state == tmuxCacheHit {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for fresh tmuxWatch snapshot")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	h.srv.onCorraldPermissionRequest([]gw.HostUserRef{{UserID: adminID, HostID: hostID}}, proto.PermissionRequestInfo{
+		ID:          "oc-c1-moved",
+		AgentKind:   proto.PermissionAgentOpenCode,
+		Kind:        proto.PermissionKindPermission,
+		SessionID:   ocSID,
+		ToolName:    "shell",
+		ToolInput:   json.RawMessage(`{"request_id":"r1","action":"shell","resources":["ls"]}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+	})
+
+	seedFreshCache := func() {
+		st := h.srv.convos.get(convoStateKey(sess, "%1"))
+		st.mu.Lock()
+		st.agent = proto.PermissionAgentOpenCode
+		st.sid = ocSID
+		st.ocService = true
+		st.reason = ""
+		st.pane = "%1"
+		st.log = "/home/alice/.local/share/opencode/opencode.db"
+		st.located = time.Now()
+		st.bind = &convoBind{Pane: "%1", PID: 201, Start: 999, Session: ocSID, Agent: proto.PermissionAgentOpenCode}
+		st.mu.Unlock()
+		h.srv.tmuxWatch.mu.Lock()
+		if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+			w.mu.Lock()
+			w.lastSnapAt = time.Now()
+			w.lastSnapBegan = time.Now()
+			w.mu.Unlock()
+		}
+		h.srv.tmuxWatch.mu.Unlock()
+		if _, _, _, stCache := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); stCache != tmuxCacheHit {
+			t.Fatalf("expected fresh tmuxCacheHit before check, got %v", stCache)
+		}
+	}
+
+	// Move pane %1 to session $1 while tmuxWatch snapshot is still fresh.
+	moved.Store(true)
+
+	// 1. Submit after pane move -> 409 already_resolved (resolved_by=closed).
+	seedFreshCache()
+	rSub := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": "oc-c1-moved", "pane": "%1", "behavior": "once",
+	})
+	mustStatus(t, rSub, http.StatusConflict, "submit after pane move")
+	jSub := rSub.json()
+	extraSub, _ := jSub["extra"].(map[string]any)
+	if jSub["error"] != "already_resolved" || extraSub["resolved_by"] != proto.PermissionReasonClosed {
+		t.Fatalf("submit after pane move: want already_resolved/closed, got %+v", jSub)
+	}
+
+	// 2. Release after pane move -> 409 already_resolved (resolved_by=closed).
+	seedFreshCache()
+	rRel := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission/release", map[string]any{
+		"request_id": "oc-c1-moved", "pane": "%1",
+	})
+	mustStatus(t, rRel, http.StatusConflict, "release after pane move")
+	jRel := rRel.json()
+	extraRel, _ := jRel["extra"].(map[string]any)
+	if jRel["error"] != "already_resolved" || extraRel["resolved_by"] != proto.PermissionReasonClosed {
+		t.Fatalf("release after pane move: want already_resolved/closed, got %+v", jRel)
+	}
+
+	// 3. Read after pane move must NOT leak the OpenCode card or return 500.
+	seedFreshCache()
+	rRead := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	if rRead.Status == http.StatusInternalServerError {
+		t.Fatalf("read after pane move must not return 500: %s", rRead.Body)
+	}
+	if rRead.Status == http.StatusOK {
+		if reqs, _ := rRead.json()["permission_requests"].([]any); len(reqs) != 0 {
+			t.Fatalf("read after pane move leaked OpenCode card: %s", rRead.Body)
+		}
+	} else if rRead.Status != http.StatusForbidden && rRead.Status != http.StatusConflict {
+		t.Fatalf("unexpected read status after pane move: %d %s", rRead.Status, rRead.Body)
+	}
+
+	// 4. Verification failure: submit/release -> 409 already_resolved; read hides card without 500.
+	moved.Store(false)
+	checkFail.Store(true)
+	seedFreshCache()
+	rSubFail := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": "oc-c1-moved", "pane": "%1", "behavior": "once",
+	})
+	mustStatus(t, rSubFail, http.StatusConflict, "submit when live check fails")
+	seedFreshCache()
+	rRelFail := admin.do("POST", "/api/sessions/"+sessID+"/conversation/permission/release", map[string]any{
+		"request_id": "oc-c1-moved", "pane": "%1",
+	})
+	mustStatus(t, rRelFail, http.StatusConflict, "release when live check fails")
+	seedFreshCache()
+	rReadFail := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251", sessID), nil)
+	if rReadFail.Status == http.StatusInternalServerError {
+		t.Fatalf("read when live check fails must not return 500: %s", rReadFail.Body)
+	}
+	if rReadFail.Status == http.StatusOK {
+		if reqs, _ := rReadFail.json()["permission_requests"].([]any); len(reqs) != 0 {
+			t.Fatalf("read when live check fails leaked OpenCode card: %s", rReadFail.Body)
 		}
 	}
 }

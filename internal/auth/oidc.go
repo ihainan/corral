@@ -74,19 +74,19 @@ func ssoErr(reason string, err error) error { return &SSOError{Reason: reason, E
 
 // SSO reasons.
 const (
-	ReasonUnreachable   = "provider_unreachable" // discovery, its keys or its token endpoint not reached
-	ReasonFlow          = "flow_expired"         // no such sign-in under way here (expired, used, another browser)
-	ReasonDenied        = "provider_denied"      // the provider sent the person back without signing them in
-	ReasonInvalidToken  = "invalid_token"        // what came back was not right
-	ReasonNotAllowed      = "not_allowed"      // not in an allowed group or verified email domain
-	ReasonDisabled        = "disabled"         // the account is disabled
-	ReasonPendingApproval = "pending_approval" // newly created SSO account awaiting administrator enablement
-	ReasonIdentityTaken = "identity_taken"       // (linking) that identity is another account's
-	ReasonLinked        = "already_linked"       // (linking) this account has an identity of the provider already
-	ReasonLinkLogin     = "link_signed_out"      // (linking) not signed in as the account that asked any more
-	ReasonBusy          = "busy"                 // too many sign-ins under way
-	ReasonSetup         = "setup_needed"         // Corral's first administrator is not made yet
-	ReasonSignedOut     = "signed_out"           // the provider ended that session meanwhile (back-channel)
+	ReasonUnreachable     = "provider_unreachable" // discovery, its keys or its token endpoint not reached
+	ReasonFlow            = "flow_expired"         // no such sign-in under way here (expired, used, another browser)
+	ReasonDenied          = "provider_denied"      // the provider sent the person back without signing them in
+	ReasonInvalidToken    = "invalid_token"        // what came back was not right
+	ReasonNotAllowed      = "not_allowed"          // not in an allowed group or verified email domain
+	ReasonDisabled        = "disabled"             // the account is disabled
+	ReasonPendingApproval = "pending_approval"     // newly created SSO account awaiting administrator enablement
+	ReasonIdentityTaken   = "identity_taken"       // (linking) that identity is another account's
+	ReasonLinked          = "already_linked"       // (linking) this account has an identity of the provider already
+	ReasonLinkLogin       = "link_signed_out"      // (linking) not signed in as the account that asked any more
+	ReasonBusy            = "busy"                 // too many sign-ins under way
+	ReasonSetup           = "setup_needed"         // Corral's first administrator is not made yet
+	ReasonSignedOut       = "signed_out"           // the provider ended that session meanwhile (back-channel)
 )
 
 // OIDC is single sign-on with the configured provider.
@@ -762,7 +762,7 @@ func (o *OIDC) Logout(ctx context.Context, raw string) (map[string]int64, error)
 
 // jwtType: the "typ" of a JWS's protected header ("" where it has none).
 func jwtType(raw string) (string, error) {
-	sig, err := jose.ParseSigned(raw, []jose.SignatureAlgorithm{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"})
+	sig, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"})
 	if err != nil || len(sig.Signatures) != 1 {
 		return "", errors.New("not a signed token")
 	}

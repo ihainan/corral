@@ -31,14 +31,14 @@ import (
 )
 
 const (
-	ringSize     = 2 << 20 // recent output kept per session
-	subBuffer    = 64      // queued chunks per viewer (≤ 2 MiB) before it is dropped as too slow
-	readChunk    = 32 << 10
-	inputQueue   = 64       // pending input chunks per session
-	inputChunk   = 32 << 10 // so the queue holds at most ~2 MiB
-	inputWait    = 10 * time.Second
-	maxViewers   = 8 // open sockets per session, of its owner
-	maxWatchers  = 4 // and of others watching
+	ringSize          = 2 << 20 // recent output kept per session
+	subBuffer         = 64      // queued chunks per viewer (≤ 2 MiB) before it is dropped as too slow
+	readChunk         = 32 << 10
+	inputQueue        = 64       // pending input chunks per session
+	inputChunk        = 32 << 10 // so the queue holds at most ~2 MiB
+	inputWait         = 10 * time.Second
+	maxViewers        = 8 // open sockets per session, of its owner
+	maxWatchers       = 4 // and of others watching
 	StateRunning      = "running"
 	StateReconnecting = "reconnecting"
 	StateExited       = "exited" // the remote program ended normally
@@ -269,7 +269,7 @@ type Session struct {
 	exitCode           int
 	reason             string
 	reasonCode         string
-	pendingCloseReason string // if non-empty, remote exit/drop ends as StateClosed with this reason
+	pendingCloseReason string        // if non-empty, remote exit/drop ends as StateClosed with this reason
 	connGen            uint64        // increments on Start and each Reattach
 	connStop           chan struct{} // closed when current transport drops or session ends
 	lostHandling       bool          // guards OnLost so Wait() goroutines handle a drop once
@@ -291,7 +291,7 @@ type Session struct {
 
 	onEnd        func(*Session)
 	ends         *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
-	rec          Recorder        // nil when the session is not recorded; fixed before output starts
+	rec          Recorder        // nil when the session is not recorded; guarded by mu, fixed before output starts
 	uploads      chan struct{}   // limits concurrent file transfers on this connection
 	meta         []byte          // latest side information, replayed to new viewers
 	preview      *Preview        // what a window last showed; nil until one sent it
@@ -729,6 +729,14 @@ func (s *Session) SetReconnectDeadline(deadline time.Time) {
 func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps, 0) }
 
 func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
+	s.pumpStream(r, wg, gen, true)
+}
+
+// pumpStream copies one remote output stream into the ring and fans it out to
+// viewers. Only the primary stdout/PTY stream passes probeMux=true: startup
+// mux/fallback/mismatch markers are only emitted on stdout, so stderr must not
+// share muxProbe's partial-prefix buffer or finish muxProbe early on EOF.
+func (s *Session) pumpStream(r io.Reader, wg *sync.WaitGroup, gen uint64, probeMux bool) {
 	defer wg.Done()
 	buf := make([]byte, readChunk)
 	for {
@@ -741,7 +749,7 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 				return
 			}
 			data := buf[:n]
-			if s.mux != nil && !s.mux.done {
+			if probeMux && s.mux != nil && !s.mux.done {
 				var fellBack bool
 				data, fellBack = s.mux.filter(data, time.Now())
 				if fellBack {
@@ -769,11 +777,13 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 			}
 		}
 		if err != nil {
-			s.mu.Lock()
-			if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
-				s.finishMuxProbeLocked()
+			if probeMux {
+				s.mu.Lock()
+				if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
+					s.finishMuxProbeLocked()
+				}
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 			return
 		}
 	}
@@ -1532,11 +1542,10 @@ func (s *Session) sendSize(cols, rows int) error {
 // recordSize notes a size in the recording, in order with output (both
 // under mu).
 func (s *Session) recordSize(cols, rows int) {
-	if s.rec == nil {
-		return
-	}
 	s.mu.Lock()
-	s.rec.Resize(cols, rows)
+	if s.rec != nil {
+		s.rec.Resize(cols, rows)
+	}
 	s.mu.Unlock()
 }
 

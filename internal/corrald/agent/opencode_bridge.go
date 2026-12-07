@@ -11,31 +11,43 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"net/http"
+	"math"
+	"math/big"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
 const (
-	ocPermIDPrefix = "oc:perm:"
-	ocFormIDPrefix = "oc:form:"
+	ocExternalPrefix = "opencode:"
 
 	ocFormToolName        = "opencode_form"
 	ocDefaultPermToolName = "opencode_permission"
 
-	ocMaxServiceJSONBytes   = 16 << 10
-	ocMaxResponseBytes      = 1 << 20
-	ocMaxSSELineBytes       = 512 << 10
+	ocMaxServiceJSONBytes  = 16 << 10
+	ocMaxResponseBytes     = 1 << 20
+	ocMaxSSELineBytes      = 512 << 10
+	ocMaxFormAnswerBytes   = 64 << 10
+	ocMaxAnswerTextRunes   = 4000
+	ocMaxRejectMsgRunes    = 2000
+	ocMaxMultiselectItems  = 256
+	ocMaxKnownSessions     = 128
+	ocMaxTrackedStreamKeys = 512
+
 	ocProbeTimeout          = 2 * time.Second
 	ocRequestTimeout        = 8 * time.Second
+	ocDialTimeout           = 3 * time.Second
+	ocStreamDialTimeout     = 5 * time.Second
+	ocStreamHeaderTimeout   = 10 * time.Second
 	ocDefaultRetryBase      = 500 * time.Millisecond
 	ocDefaultRetryMax       = 10 * time.Second
 	ocDefaultPIDCheckPeriod = 5 * time.Second
@@ -51,8 +63,7 @@ type OpenCodeBridgeOptions struct {
 	ServiceStateDir string // optional override for ~/.local/state/opencode
 	SkipPIDCheck    bool   // test-only: skip /proc/<pid>/stat liveness polling
 	SkipUIDCheck    bool   // test-only: skip file UID ownership verification
-	HTTPClient      *http.Client
-	StreamClient    *http.Client
+	RequestTimeout  time.Duration
 	RetryBase       time.Duration
 	RetryMax        time.Duration
 	PIDCheckPeriod  time.Duration
@@ -121,27 +132,76 @@ type ocActiveEndpoint struct {
 	pid      int
 }
 
+type ocStreamTracker struct {
+	mu      sync.Mutex
+	idToKey map[string]string // "perm:<id>" or "form:<id>" -> externalKey
+}
+
+func newOCStreamTracker() *ocStreamTracker {
+	return &ocStreamTracker{
+		idToKey: make(map[string]string),
+	}
+}
+
+func (t *ocStreamTracker) record(kind, itemID, extKey string) {
+	k := kind + ":" + itemID
+	t.mu.Lock()
+	if _, exists := t.idToKey[k]; !exists && len(t.idToKey) >= ocMaxTrackedStreamKeys {
+		for old := range t.idToKey {
+			delete(t.idToKey, old)
+			break
+		}
+	}
+	t.idToKey[k] = extKey
+	t.mu.Unlock()
+}
+
+func (t *ocStreamTracker) lookup(kind, itemID string) string {
+	t.mu.Lock()
+	key := t.idToKey[kind+":"+itemID]
+	t.mu.Unlock()
+	return key
+}
+
+func (t *ocStreamTracker) forget(kind, itemID string) {
+	t.mu.Lock()
+	delete(t.idToKey, kind+":"+itemID)
+	t.mu.Unlock()
+}
+
+func (t *ocStreamTracker) forgetSession(prefix string) {
+	t.mu.Lock()
+	for k, extKey := range t.idToKey {
+		if strings.HasPrefix(extKey, prefix) {
+			delete(t.idToKey, k)
+		}
+	}
+	t.mu.Unlock()
+}
+
 // OpenCodeBridge watches the user's shared OpenCode 2.x HTTP service (only
 // while at least one service-backed OpenCode agent known to Corral is running
 // on the host), mirrors pending permissions and forms into PermissionRegistry
 // keyed by OpenCode session ID, and routes gateway answers back to OpenCode.
 type OpenCodeBridge struct {
-	perms          *PermissionRegistry
-	rd             *capReader
-	home           string
-	uid            uint32
-	hasUID         bool
-	procRoot       string
-	stateDir       string
-	skipPIDCheck   bool
-	skipUIDCheck   bool
-	httpClient     *http.Client
-	streamClient   *http.Client
-	retryBase      time.Duration
-	retryMax       time.Duration
-	pidCheckPeriod time.Duration
-	log            *slog.Logger
-	nowFn          func() time.Time
+	perms            *PermissionRegistry
+	rd               *capReader
+	home             string
+	uid              uint32
+	hasUID           bool
+	procRoot         string
+	stateDir         string
+	skipPIDCheck     bool
+	skipUIDCheck     bool
+	requestTimeout   time.Duration
+	httpClient       *ocLoopbackClient
+	streamClient     *ocLoopbackClient
+	retryBase        time.Duration
+	retryMax         time.Duration
+	pidCheckPeriod   time.Duration
+	log              *slog.Logger
+	nowFn            func() time.Time
+	beforeRegisterFn func() // test-only hook invoked just before RegisterExternal
 
 	mu            sync.Mutex
 	stopped       bool
@@ -150,7 +210,9 @@ type OpenCodeBridge struct {
 	done          chan struct{}
 	trackedPIDs   map[int]struct{}
 	knownSessions map[string]struct{}
+	connGen       uint64
 	activeEP      *ocActiveEndpoint
+	activeGen     uint64
 }
 
 // NewOpenCodeBridge creates a bridge initially idle until UpdatePIDs reports a
@@ -163,6 +225,10 @@ func NewOpenCodeBridge(opts OpenCodeBridgeOptions) *OpenCodeBridge {
 	rd := opts.Reader
 	if rd == nil {
 		rd = newCapReader(procRoot)
+	}
+	reqTimeout := opts.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = ocRequestTimeout
 	}
 	retryBase := opts.RetryBase
 	if retryBase <= 0 {
@@ -180,29 +246,6 @@ func NewOpenCodeBridge(opts OpenCodeBridgeOptions) *OpenCodeBridge {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	noRedirect := func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: ocRequestTimeout,
-			Transport: &http.Transport{
-				DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-			},
-			CheckRedirect: noRedirect,
-		}
-	}
-	streamClient := opts.StreamClient
-	if streamClient == nil {
-		streamClient = &http.Client{
-			Transport: &http.Transport{
-				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-				ResponseHeaderTimeout: 10 * time.Second,
-			},
-			CheckRedirect: noRedirect,
-		}
-	}
 	var uid uint32
 	var hasUID bool
 	if opts.UID != nil {
@@ -219,8 +262,9 @@ func NewOpenCodeBridge(opts OpenCodeBridgeOptions) *OpenCodeBridge {
 		stateDir:       opts.ServiceStateDir,
 		skipPIDCheck:   opts.SkipPIDCheck,
 		skipUIDCheck:   opts.SkipUIDCheck,
-		httpClient:     httpClient,
-		streamClient:   streamClient,
+		requestTimeout: reqTimeout,
+		httpClient:     newOpenCodeLoopbackClient(reqTimeout, ocDialTimeout, 0),
+		streamClient:   newOpenCodeLoopbackClient(0, ocStreamDialTimeout, ocStreamHeaderTimeout),
 		retryBase:      retryBase,
 		retryMax:       retryMax,
 		pidCheckPeriod: pidCheck,
@@ -229,6 +273,28 @@ func NewOpenCodeBridge(opts OpenCodeBridgeOptions) *OpenCodeBridge {
 		trackedPIDs:    make(map[int]struct{}),
 		knownSessions:  make(map[string]struct{}),
 	}
+}
+
+func ocConnPrefix(connGen uint64) string {
+	return fmt.Sprintf("%s%d:", ocExternalPrefix, connGen)
+}
+
+func ocSessionPrefix(connGen uint64, sessionID string) string {
+	return fmt.Sprintf("%s%d:%s:", ocExternalPrefix, connGen, sessionID)
+}
+
+func ocExternalKey(connGen uint64, sessionID, kind, itemID string) string {
+	return fmt.Sprintf("%s%d:%s:%s:%s", ocExternalPrefix, connGen, sessionID, kind, itemID)
+}
+
+func (b *OpenCodeBridge) isConnActive(ep *ocActiveEndpoint, gen uint64) bool {
+	if b == nil || ep == nil || gen == 0 {
+		return false
+	}
+	b.mu.Lock()
+	ok := !b.stopped && b.activeEP == ep && b.activeGen == gen
+	b.mu.Unlock()
+	return ok
 }
 
 // UpdatePIDs updates the set of running service-backed OpenCode client PIDs
@@ -265,6 +331,7 @@ func (b *OpenCodeBridge) UpdatePIDs(pids []int) {
 	b.cancel = nil
 	b.running = false
 	b.activeEP = nil
+	b.activeGen = 0
 	b.knownSessions = make(map[string]struct{})
 	b.mu.Unlock()
 
@@ -272,7 +339,7 @@ func (b *OpenCodeBridge) UpdatePIDs(pids []int) {
 		cancel()
 	}
 	if b.perms != nil {
-		b.perms.ResolveAllExternal(proto.PermissionAgentOpenCode, proto.PermissionReasonClosed)
+		b.perms.ResolveExternalByPrefix(ocExternalPrefix, proto.PermissionReasonClosed)
 	}
 }
 
@@ -306,6 +373,7 @@ func (b *OpenCodeBridge) Stop() {
 	done := b.done
 	b.cancel = nil
 	b.activeEP = nil
+	b.activeGen = 0
 	b.trackedPIDs = nil
 	b.knownSessions = nil
 	b.mu.Unlock()
@@ -317,7 +385,7 @@ func (b *OpenCodeBridge) Stop() {
 		<-done
 	}
 	if b.perms != nil {
-		b.perms.ResolveAllExternal(proto.PermissionAgentOpenCode, proto.PermissionReasonShutdown)
+		b.perms.ResolveExternalByPrefix(ocExternalPrefix, proto.PermissionReasonShutdown)
 	}
 }
 
@@ -345,11 +413,6 @@ func (b *OpenCodeBridge) anyTrackedPIDAlive() bool {
 
 func (b *OpenCodeBridge) runLoop(ctx context.Context, done chan struct{}) {
 	defer close(done)
-	defer func() {
-		b.mu.Lock()
-		b.activeEP = nil
-		b.mu.Unlock()
-	}()
 
 	// Watch tracked PIDs so the bridge exits promptly once OpenCode closes
 	// even if no new agent.locate call happens.
@@ -370,6 +433,7 @@ func (b *OpenCodeBridge) runLoop(ctx context.Context, done chan struct{}) {
 							b.running = false
 							b.trackedPIDs = make(map[int]struct{})
 							b.activeEP = nil
+							b.activeGen = 0
 							b.knownSessions = make(map[string]struct{})
 							if b.cancel != nil {
 								b.cancel()
@@ -378,7 +442,7 @@ func (b *OpenCodeBridge) runLoop(ctx context.Context, done chan struct{}) {
 						}
 						b.mu.Unlock()
 						if b.perms != nil {
-							b.perms.ResolveAllExternal(proto.PermissionAgentOpenCode, proto.PermissionReasonClosed)
+							b.perms.ResolveExternalByPrefix(ocExternalPrefix, proto.PermissionReasonClosed)
 						}
 						return
 					}
@@ -401,26 +465,11 @@ func (b *OpenCodeBridge) runLoop(ctx context.Context, done chan struct{}) {
 			continue
 		}
 
-		b.mu.Lock()
-		b.activeEP = ep
-		b.mu.Unlock()
-
 		connected, err := b.streamEvents(ctx, ep)
-		b.mu.Lock()
-		if b.activeEP == ep {
-			b.activeEP = nil
-		}
-		b.mu.Unlock()
-
 		if ctx.Err() != nil {
 			return
 		}
 		if connected {
-			// Stream was live and then dropped: mark currently pending requests
-			// disconnected so screen cards can take over while we reconnect.
-			if b.perms != nil {
-				b.perms.ResolveAllExternal(proto.PermissionAgentOpenCode, proto.PermissionReasonDisconnected)
-			}
 			backoff = b.retryBase
 		}
 		if err != nil && b.log != nil {
@@ -465,19 +514,25 @@ func (b *OpenCodeBridge) serviceStateDir() string {
 	return ""
 }
 
-func (b *OpenCodeBridge) serviceRegistrationFiles() []string {
+func (b *OpenCodeBridge) serviceRegistrationFiles() (string, []string) {
 	dir := b.serviceStateDir()
 	if dir == "" {
-		return nil
+		return "", nil
 	}
+	resolvedDir, err := b.rd.evalSymlinks(proto.ReadOpenCodeService, dir)
+	if err != nil {
+		return "", nil
+	}
+	resolvedDir = filepath.Clean(resolvedDir)
+
 	var out []string
 	primary := filepath.Join(dir, "service.json")
-	if b.rd.isRegularFile(proto.ReadOpenCodeService, primary) {
+	if _, err := b.rd.lstat(proto.ReadOpenCodeService, primary); err == nil {
 		out = append(out, primary)
 	}
-	names, err := b.rd.readDirNames(proto.ReadOpenCodeService, dir)
+	names, err := b.rd.readDirNames(proto.ReadOpenCodeService, resolvedDir)
 	if err != nil {
-		return out
+		return resolvedDir, out
 	}
 	type cand struct {
 		path string
@@ -488,9 +543,9 @@ func (b *OpenCodeBridge) serviceRegistrationFiles() []string {
 		if name == "service.json" || !strings.HasPrefix(name, "service") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		p := filepath.Join(dir, name)
-		fi, err := b.rd.stat(proto.ReadOpenCodeService, p)
-		if err != nil || !fi.Mode().IsRegular() {
+		p := filepath.Join(resolvedDir, name)
+		fi, err := b.rd.lstat(proto.ReadOpenCodeService, p)
+		if err != nil {
 			continue
 		}
 		extras = append(extras, cand{path: p, mod: fi.ModTime()})
@@ -504,26 +559,7 @@ func (b *OpenCodeBridge) serviceRegistrationFiles() []string {
 	for _, c := range extras {
 		out = append(out, c.path)
 	}
-	return out
-}
-
-func parseLoopbackHTTPURL(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u == nil {
-		return "", false
-	}
-	if u.Scheme != "http" || u.Host == "" || u.User != nil {
-		return "", false
-	}
-	host := strings.ToLower(u.Hostname())
-	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-		return "", false
-	}
-	base := &url.URL{
-		Scheme: "http",
-		Host:   u.Host,
-	}
-	return base.String(), true
+	return resolvedDir, out
 }
 
 // isOpenCode2xVersion reports whether version represents an OpenCode 2.x release
@@ -535,7 +571,6 @@ func isOpenCode2xVersion(version string) bool {
 	if !ok || major != "2" || rest == "" {
 		return false
 	}
-	// Require a numeric minor component after "2.".
 	minorEnd := 0
 	for minorEnd < len(rest) && rest[minorEnd] >= '0' && rest[minorEnd] <= '9' {
 		minorEnd++
@@ -544,12 +579,33 @@ func isOpenCode2xVersion(version string) bool {
 }
 
 func (b *OpenCodeBridge) discoverService(ctx context.Context) (*ocActiveEndpoint, bool) {
-	files := b.serviceRegistrationFiles()
+	resolvedDir, files := b.serviceRegistrationFiles()
+	if resolvedDir == "" {
+		return nil, false
+	}
 	for _, f := range files {
-		if b.hasUID && !b.skipUIDCheck && !b.rd.ownedByUID(proto.ReadOpenCodeService, f, b.uid) {
+		resolvedFile, err := b.rd.evalSymlinks(proto.ReadOpenCodeService, f)
+		if err != nil {
 			continue
 		}
-		raw, err := b.rd.readFileLimit(proto.ReadOpenCodeService, f, ocMaxServiceJSONBytes)
+		resolvedFile = filepath.Clean(resolvedFile)
+		if !pathStrictlyWithinDir(resolvedFile, resolvedDir) {
+			if b.log != nil {
+				b.log.Warn("opencode service registration rejected: resolved path outside allowed state directory")
+			}
+			continue
+		}
+		fi, err := b.rd.lstat(proto.ReadOpenCodeService, resolvedFile)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if b.hasUID && !b.skipUIDCheck {
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st.Uid != b.uid {
+				continue
+			}
+		}
+		raw, err := b.rd.readFileLimit(proto.ReadOpenCodeService, resolvedFile, ocMaxServiceJSONBytes)
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -572,16 +628,9 @@ func (b *OpenCodeBridge) discoverService(ctx context.Context) (*ocActiveEndpoint
 	return nil, false
 }
 
-func (b *OpenCodeBridge) newRequest(ctx context.Context, ep *ocActiveEndpoint, method, path string, body io.Reader) (*http.Request, error) {
+func (b *OpenCodeBridge) doJSON(ctx context.Context, ep *ocActiveEndpoint, method, path string, reqBody []byte, maxRespBytes int64) (int, []byte, error) {
 	assertDeclaredEgress(proto.EgressOpenCodeLocal)
-	req, err := http.NewRequestWithContext(ctx, method, ep.baseURL+path, body)
-	if err != nil {
-		return nil, err
-	}
-	if ep.password != "" {
-		req.SetBasicAuth("opencode", ep.password)
-	}
-	return req, nil
+	return b.httpClient.doJSON(ctx, ep.baseURL, ep.password, method, path, reqBody, maxRespBytes)
 }
 
 func (b *OpenCodeBridge) probeService(ctx context.Context, baseURL string, reg ocServiceRegistration) (*ocActiveEndpoint, bool) {
@@ -594,17 +643,8 @@ func (b *OpenCodeBridge) probeService(ctx context.Context, baseURL string, reg o
 		version:  reg.Version,
 		pid:      reg.PID,
 	}
-	req, err := b.newRequest(probeCtx, ep, http.MethodGet, "/api/info", nil)
-	if err != nil {
-		return nil, false
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil, false
-	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, ocMaxResponseBytes))
-	_ = resp.Body.Close()
-	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status, body, err := b.doJSON(probeCtx, ep, "GET", "/api/info", nil, ocMaxResponseBytes)
+	if err != nil || status < 200 || status >= 300 {
 		return nil, false
 	}
 	var info ocAPIInfo
@@ -631,47 +671,58 @@ func (b *OpenCodeBridge) probeService(ctx context.Context, baseURL string, reg o
 }
 
 func (b *OpenCodeBridge) checkV2Endpoints(ctx context.Context, ep *ocActiveEndpoint) bool {
-	req, err := b.newRequest(ctx, ep, http.MethodGet, "/api/session/active", nil)
-	if err != nil {
-		return false
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	status, _, err := b.doJSON(ctx, ep, "GET", "/api/session/active", nil, 4096)
+	if err == nil && status >= 200 && status < 300 {
 		return true
 	}
 	// Fallback check: /api/permission/request also exists in 2.x.
-	req2, err := b.newRequest(ctx, ep, http.MethodGet, "/api/permission/request", nil)
-	if err != nil {
-		return false
-	}
-	resp2, err := b.httpClient.Do(req2)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
-	_ = resp2.Body.Close()
-	return resp2.StatusCode >= 200 && resp2.StatusCode < 300
+	status2, _, err2 := b.doJSON(ctx, ep, "GET", "/api/permission/request", nil, 4096)
+	return err2 == nil && status2 >= 200 && status2 < 300
 }
 
 func (b *OpenCodeBridge) streamEvents(ctx context.Context, ep *ocActiveEndpoint) (bool, error) {
-	req, err := b.newRequest(ctx, ep, http.MethodGet, "/api/event", nil)
+	assertDeclaredEgress(proto.EgressOpenCodeLocal)
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	_, body, err := b.streamClient.openStream(streamCtx, ep.baseURL, ep.password, "/api/event")
 	if err != nil {
+		streamCancel()
 		return false, err
 	}
-	req.Header.Set("Accept", "text/event-stream")
-	resp, err := b.streamClient.Do(req)
-	if err != nil {
-		return false, err
+
+	b.mu.Lock()
+	if b.stopped || ctx.Err() != nil {
+		b.mu.Unlock()
+		streamCancel()
+		_ = body.Close()
+		return false, ctx.Err()
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, fmt.Errorf("opencode /api/event status %d", resp.StatusCode)
-	}
+	b.connGen++
+	gen := b.connGen
+	b.activeEP = ep
+	b.activeGen = gen
+	b.mu.Unlock()
+
+	tracker := newOCStreamTracker()
+	var resyncWg sync.WaitGroup
+
+	defer func() {
+		// Clear active connection BEFORE cancelling/waiting so any in-flight
+		// respond or register checks fail closed immediately.
+		b.mu.Lock()
+		if b.activeEP == ep && b.activeGen == gen {
+			b.activeEP = nil
+			b.activeGen = 0
+		}
+		b.mu.Unlock()
+		streamCancel()
+		_ = body.Close()
+		// Wait for all resync goroutines to exit completely before resolving
+		// pending entries so no stale resync can register an orphan card.
+		resyncWg.Wait()
+		if b.perms != nil && ctx.Err() == nil {
+			b.perms.ResolveExternalByPrefix(ocConnPrefix(gen), proto.PermissionReasonDisconnected)
+		}
+	}()
 
 	if b.log != nil {
 		b.log.Info("opencode bridge connected", "version", ep.version, "pid", ep.pid)
@@ -680,12 +731,14 @@ func (b *OpenCodeBridge) streamEvents(ctx context.Context, ep *ocActiveEndpoint)
 	// Re-list immediately after opening the stream so any pending prompts are
 	// picked up even if the server delays or omits server.connected.
 	resyncDone := make(chan struct{})
+	resyncWg.Add(1)
 	go func() {
+		defer resyncWg.Done()
 		defer close(resyncDone)
-		b.resyncPending(ctx, ep)
+		b.resyncPending(streamCtx, ep, gen, tracker)
 	}()
 
-	reader := bufio.NewReaderSize(resp.Body, 16<<10)
+	reader := bufio.NewReaderSize(body, 16<<10)
 	var dataBuf bytes.Buffer
 	resyncedOnConnected := false
 
@@ -698,13 +751,15 @@ func (b *OpenCodeBridge) streamEvents(ctx context.Context, ep *ocActiveEndpoint)
 		if len(payload) == 0 {
 			return
 		}
-		if b.handleSSEPayload(ctx, ep, payload) && !resyncedOnConnected {
+		if b.handleSSEPayload(ep, gen, tracker, payload) && !resyncedOnConnected {
 			resyncedOnConnected = true
-			// Wait for initial resync (if still running) then do a quick resync
-			// on server.connected only if needed.
 			select {
 			case <-resyncDone:
-				go b.resyncPending(ctx, ep)
+				resyncWg.Add(1)
+				go func() {
+					defer resyncWg.Done()
+					b.resyncPending(streamCtx, ep, gen, tracker)
+				}()
 			default:
 			}
 		}
@@ -760,7 +815,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 
 // handleSSEPayload processes one SSE data frame and reports true when the event
 // was "server.connected".
-func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpoint, payload []byte) bool {
+func (b *OpenCodeBridge) handleSSEPayload(ep *ocActiveEndpoint, gen uint64, tracker *ocStreamTracker, payload []byte) bool {
 	var env struct {
 		Type string          `json:"type"`
 		Data json.RawMessage `json:"data"`
@@ -774,7 +829,7 @@ func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpo
 	case "permission.asked":
 		var req ocPermissionRequest
 		if json.Unmarshal(env.Data, &req) == nil {
-			b.registerPermission(ep, req)
+			b.registerPermission(ep, gen, tracker, req)
 		}
 	case "permission.replied":
 		var ev struct {
@@ -783,8 +838,15 @@ func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpo
 			Reply     string `json:"reply"`
 		}
 		if json.Unmarshal(env.Data, &ev) == nil && ev.RequestID != "" {
-			if b.perms != nil {
-				b.perms.ResolveExternal(ocPermIDPrefix+ev.RequestID, proto.PermissionReasonTerminal, strings.TrimSpace(ev.Reply))
+			extKey := ""
+			if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+				extKey = ocExternalKey(gen, sid, "perm", ev.RequestID)
+			} else {
+				extKey = tracker.lookup("perm", ev.RequestID)
+			}
+			tracker.forget("perm", ev.RequestID)
+			if b.perms != nil && extKey != "" {
+				b.perms.ResolveExternal(extKey, proto.PermissionReasonTerminal, strings.TrimSpace(ev.Reply))
 			}
 		}
 	case "form.created":
@@ -792,11 +854,11 @@ func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpo
 			Form *ocFormInfo `json:"form"`
 		}
 		if json.Unmarshal(env.Data, &wrapper) == nil && wrapper.Form != nil {
-			b.registerForm(ep, *wrapper.Form)
+			b.registerForm(ep, gen, tracker, *wrapper.Form)
 		} else {
 			var direct ocFormInfo
 			if json.Unmarshal(env.Data, &direct) == nil && direct.ID != "" {
-				b.registerForm(ep, direct)
+				b.registerForm(ep, gen, tracker, direct)
 			}
 		}
 	case "form.replied":
@@ -805,8 +867,15 @@ func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpo
 			SessionID string `json:"sessionID"`
 		}
 		if json.Unmarshal(env.Data, &ev) == nil && ev.ID != "" {
-			if b.perms != nil {
-				b.perms.ResolveExternal(ocFormIDPrefix+ev.ID, proto.PermissionReasonTerminal, "")
+			extKey := ""
+			if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+				extKey = ocExternalKey(gen, sid, "form", ev.ID)
+			} else {
+				extKey = tracker.lookup("form", ev.ID)
+			}
+			tracker.forget("form", ev.ID)
+			if b.perms != nil && extKey != "" {
+				b.perms.ResolveExternal(extKey, proto.PermissionReasonTerminal, "")
 			}
 		}
 	case "form.cancelled":
@@ -815,18 +884,28 @@ func (b *OpenCodeBridge) handleSSEPayload(ctx context.Context, ep *ocActiveEndpo
 			SessionID string `json:"sessionID"`
 		}
 		if json.Unmarshal(env.Data, &ev) == nil && ev.ID != "" {
-			if b.perms != nil {
-				b.perms.ResolveExternal(ocFormIDPrefix+ev.ID, proto.PermissionReasonClosed, "")
+			extKey := ""
+			if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+				extKey = ocExternalKey(gen, sid, "form", ev.ID)
+			} else {
+				extKey = tracker.lookup("form", ev.ID)
+			}
+			tracker.forget("form", ev.ID)
+			if b.perms != nil && extKey != "" {
+				b.perms.ResolveExternal(extKey, proto.PermissionReasonClosed, "")
 			}
 		}
 	case "session.deleted":
 		var ev struct {
 			SessionID string `json:"sessionID"`
 		}
-		if json.Unmarshal(env.Data, &ev) == nil && ev.SessionID != "" {
-			b.forgetSession(ev.SessionID)
+		if json.Unmarshal(env.Data, &ev) == nil && strings.TrimSpace(ev.SessionID) != "" {
+			sid := strings.TrimSpace(ev.SessionID)
+			b.forgetSession(sid)
+			prefix := ocSessionPrefix(gen, sid)
+			tracker.forgetSession(prefix)
 			if b.perms != nil {
-				b.perms.ResolveExternalBySession(proto.PermissionAgentOpenCode, ev.SessionID, proto.PermissionReasonClosed)
+				b.perms.ResolveExternalByPrefix(prefix, proto.PermissionReasonClosed)
 			}
 		}
 	}
@@ -842,6 +921,12 @@ func (b *OpenCodeBridge) rememberSession(sid string) {
 	if b.knownSessions == nil {
 		b.knownSessions = make(map[string]struct{})
 	}
+	if _, exists := b.knownSessions[sid]; !exists && len(b.knownSessions) >= ocMaxKnownSessions {
+		for old := range b.knownSessions {
+			delete(b.knownSessions, old)
+			break
+		}
+	}
 	b.knownSessions[sid] = struct{}{}
 	b.mu.Unlock()
 }
@@ -852,17 +937,14 @@ func (b *OpenCodeBridge) forgetSession(sid string) {
 	b.mu.Unlock()
 }
 
-func (b *OpenCodeBridge) resyncPending(ctx context.Context, ep *ocActiveEndpoint) {
-	if b.perms == nil || ctx.Err() != nil {
+func (b *OpenCodeBridge) resyncPending(ctx context.Context, ep *ocActiveEndpoint, gen uint64, tracker *ocStreamTracker) {
+	if b.perms == nil || ctx.Err() != nil || !b.isConnActive(ep, gen) {
 		return
 	}
-	syncCtx, cancel := context.WithTimeout(ctx, ocRequestTimeout)
+	syncCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
 	defer cancel()
 
-	beforeSeq := b.perms.ExternalSeq()
-	liveIDs := make(map[string]struct{})
 	sessions := make(map[string]struct{})
-
 	b.mu.Lock()
 	for sid := range b.knownSessions {
 		sessions[sid] = struct{}{}
@@ -870,57 +952,42 @@ func (b *OpenCodeBridge) resyncPending(ctx context.Context, ep *ocActiveEndpoint
 	b.mu.Unlock()
 
 	for _, sid := range b.fetchActiveSessionIDs(syncCtx, ep) {
-		sessions[sid] = struct{}{}
+		if len(sessions) < ocMaxKnownSessions {
+			sessions[sid] = struct{}{}
+		}
 		b.rememberSession(sid)
 	}
 
 	// Best-effort global/location lists first (discovers any session IDs not in active).
 	for _, perm := range b.fetchPermissionList(syncCtx, ep, "/api/permission/request") {
-		if id := b.registerPermission(ep, perm); id != "" {
-			liveIDs[id] = struct{}{}
+		if b.registerPermission(ep, gen, tracker, perm) != "" && len(sessions) < ocMaxKnownSessions {
 			sessions[perm.SessionID] = struct{}{}
 		}
 	}
 	for _, form := range b.fetchFormList(syncCtx, ep, "/api/form") {
-		if id := b.registerForm(ep, form); id != "" {
-			liveIDs[id] = struct{}{}
+		if b.registerForm(ep, gen, tracker, form) != "" && len(sessions) < ocMaxKnownSessions {
 			sessions[form.SessionID] = struct{}{}
 		}
 	}
 
 	// Per-session lists as documented in OpenCode 2.x API.
 	for sid := range sessions {
-		if syncCtx.Err() != nil {
+		if syncCtx.Err() != nil || !b.isConnActive(ep, gen) {
 			return
 		}
 		escaped := url.PathEscape(sid)
 		for _, perm := range b.fetchPermissionList(syncCtx, ep, "/api/session/"+escaped+"/permission") {
-			if id := b.registerPermission(ep, perm); id != "" {
-				liveIDs[id] = struct{}{}
-			}
+			b.registerPermission(ep, gen, tracker, perm)
 		}
 		for _, form := range b.fetchFormList(syncCtx, ep, "/api/session/"+escaped+"/form") {
-			if id := b.registerForm(ep, form); id != "" {
-				liveIDs[id] = struct{}{}
-			}
+			b.registerForm(ep, gen, tracker, form)
 		}
 	}
-
-	b.perms.ReconcileExternal(proto.PermissionAgentOpenCode, liveIDs, beforeSeq, proto.PermissionReasonClosed)
 }
 
 func (b *OpenCodeBridge) fetchActiveSessionIDs(ctx context.Context, ep *ocActiveEndpoint) []string {
-	req, err := b.newRequest(ctx, ep, http.MethodGet, "/api/session/active", nil)
-	if err != nil {
-		return nil
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, ocMaxResponseBytes))
-	_ = resp.Body.Close()
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status, body, err := b.doJSON(ctx, ep, "GET", "/api/session/active", nil, ocMaxResponseBytes)
+	if err != nil || status < 200 || status >= 300 {
 		return nil
 	}
 	var env struct {
@@ -969,17 +1036,8 @@ func (b *OpenCodeBridge) fetchActiveSessionIDs(ctx context.Context, ep *ocActive
 }
 
 func (b *OpenCodeBridge) fetchPermissionList(ctx context.Context, ep *ocActiveEndpoint, path string) []ocPermissionRequest {
-	req, err := b.newRequest(ctx, ep, http.MethodGet, path, nil)
-	if err != nil {
-		return nil
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, ocMaxResponseBytes))
-	_ = resp.Body.Close()
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status, body, err := b.doJSON(ctx, ep, "GET", path, nil, ocMaxResponseBytes)
+	if err != nil || status < 200 || status >= 300 {
 		return nil
 	}
 	var env struct {
@@ -992,17 +1050,8 @@ func (b *OpenCodeBridge) fetchPermissionList(ctx context.Context, ep *ocActiveEn
 }
 
 func (b *OpenCodeBridge) fetchFormList(ctx context.Context, ep *ocActiveEndpoint, path string) []ocFormInfo {
-	req, err := b.newRequest(ctx, ep, http.MethodGet, path, nil)
-	if err != nil {
-		return nil
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, ocMaxResponseBytes))
-	_ = resp.Body.Close()
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status, body, err := b.doJSON(ctx, ep, "GET", path, nil, ocMaxResponseBytes)
+	if err != nil || status < 200 || status >= 300 {
 		return nil
 	}
 	var env struct {
@@ -1022,7 +1071,7 @@ func sanitizeOpenCodeAction(action string) string {
 	return ocDefaultPermToolName
 }
 
-func (b *OpenCodeBridge) registerPermission(ep *ocActiveEndpoint, req ocPermissionRequest) string {
+func (b *OpenCodeBridge) registerPermission(ep *ocActiveEndpoint, gen uint64, tracker *ocStreamTracker, req ocPermissionRequest) string {
 	if b.perms == nil {
 		return ""
 	}
@@ -1050,23 +1099,36 @@ func (b *OpenCodeBridge) registerPermission(ep *ocActiveEndpoint, req ocPermissi
 		return ""
 	}
 
-	regID := ocPermIDPrefix + req.ID
-	info := proto.PermissionRequestInfo{
-		ID:          regID,
-		AgentKind:   proto.PermissionAgentOpenCode,
-		Kind:        proto.PermissionKindPermission,
-		SessionID:   req.SessionID,
-		ToolName:    sanitizeOpenCodeAction(req.Action),
-		ToolInput:   json.RawMessage(payloadBytes),
-		CreatedAtMs: b.nowFn().UnixMilli(),
+	if b.beforeRegisterFn != nil {
+		b.beforeRegisterFn()
 	}
-	b.perms.UpsertExternal(info, func(ctx context.Context, item proto.PermissionRequestInfo, params proto.PermissionDecideParams) *proto.RPCError {
-		return b.replyPermission(ctx, ep, req.SessionID, req.ID, params)
-	})
+	if !b.isConnActive(ep, gen) {
+		return ""
+	}
+
+	extKey := ocExternalKey(gen, req.SessionID, "perm", req.ID)
+	validate := func(params proto.PermissionDecideParams) error {
+		return validateOpenCodePermissionParams(params)
+	}
+	respond := func(params proto.PermissionDecideParams) error {
+		return b.replyPermission(ep, gen, req.SessionID, req.ID, params)
+	}
+	info := proto.PermissionRequestInfo{
+		AgentKind: proto.PermissionAgentOpenCode,
+		Kind:      proto.PermissionKindPermission,
+		SessionID: req.SessionID,
+		ToolName:  sanitizeOpenCodeAction(req.Action),
+		ToolInput: json.RawMessage(payloadBytes),
+	}
+	regID, ok := b.perms.RegisterExternal(info, extKey, validate, respond)
+	if !ok {
+		return ""
+	}
+	tracker.record("perm", req.ID, extKey)
 	return regID
 }
 
-func (b *OpenCodeBridge) registerForm(ep *ocActiveEndpoint, form ocFormInfo) string {
+func (b *OpenCodeBridge) registerForm(ep *ocActiveEndpoint, gen uint64, tracker *ocStreamTracker, form ocFormInfo) string {
 	if b.perms == nil {
 		return ""
 	}
@@ -1076,6 +1138,10 @@ func (b *OpenCodeBridge) registerForm(ep *ocActiveEndpoint, form ocFormInfo) str
 		return ""
 	}
 	if len(bytes.TrimSpace(form.Fields)) == 0 || !json.Valid(form.Fields) {
+		return ""
+	}
+	var parsedFields []ocHostFormField
+	if err := json.Unmarshal(form.Fields, &parsedFields); err != nil || len(parsedFields) == 0 {
 		return ""
 	}
 	b.rememberSession(form.SessionID)
@@ -1090,29 +1156,92 @@ func (b *OpenCodeBridge) registerForm(ep *ocActiveEndpoint, form ocFormInfo) str
 		return ""
 	}
 
-	regID := ocFormIDPrefix + form.ID
-	info := proto.PermissionRequestInfo{
-		ID:          regID,
-		AgentKind:   proto.PermissionAgentOpenCode,
-		Kind:        proto.PermissionKindForm,
-		SessionID:   form.SessionID,
-		ToolName:    ocFormToolName,
-		ToolInput:   json.RawMessage(payloadBytes),
-		CreatedAtMs: b.nowFn().UnixMilli(),
+	if b.beforeRegisterFn != nil {
+		b.beforeRegisterFn()
 	}
-	b.perms.UpsertExternal(info, func(ctx context.Context, item proto.PermissionRequestInfo, params proto.PermissionDecideParams) *proto.RPCError {
-		return b.replyForm(ctx, ep, form.SessionID, form.ID, params)
-	})
+	if !b.isConnActive(ep, gen) {
+		return ""
+	}
+
+	extKey := ocExternalKey(gen, form.SessionID, "form", form.ID)
+	fieldsCopy := append([]ocHostFormField(nil), parsedFields...)
+	validate := func(params proto.PermissionDecideParams) error {
+		return validateOpenCodeFormParams(fieldsCopy, params)
+	}
+	respond := func(params proto.PermissionDecideParams) error {
+		return b.replyForm(ep, gen, form.SessionID, form.ID, params)
+	}
+	info := proto.PermissionRequestInfo{
+		AgentKind: proto.PermissionAgentOpenCode,
+		Kind:      proto.PermissionKindForm,
+		SessionID: form.SessionID,
+		ToolName:  ocFormToolName,
+		ToolInput: json.RawMessage(payloadBytes),
+	}
+	regID, ok := b.perms.RegisterExternal(info, extKey, validate, respond)
+	if !ok {
+		return ""
+	}
+	tracker.record("form", form.ID, extKey)
 	return regID
 }
 
-func (b *OpenCodeBridge) replyPermission(ctx context.Context, ep *ocActiveEndpoint, sessionID, requestID string, params proto.PermissionDecideParams) *proto.RPCError {
+func validateOpenCodePermissionParams(params proto.PermissionDecideParams) error {
+	if len(bytes.TrimSpace(params.Answer)) > 0 || len(bytes.TrimSpace(params.UpdatedInput)) > 0 || len(bytes.TrimSpace(params.UpdatedPermissions)) > 0 {
+		return errors.New("unexpected payload fields for opencode permission decision")
+	}
 	decision := strings.TrimSpace(params.Behavior)
 	switch decision {
-	case proto.PermissionBehaviorOnce, proto.PermissionBehaviorAlways, proto.PermissionBehaviorReject:
+	case proto.PermissionBehaviorOnce, proto.PermissionBehaviorAlways:
+		if strings.TrimSpace(params.Message) != "" {
+			return errors.New("message is only allowed when rejecting")
+		}
+		return nil
+	case proto.PermissionBehaviorReject:
+		if !utf8.ValidString(params.Message) {
+			return errors.New("invalid message encoding")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(params.Message)) > ocMaxRejectMsgRunes {
+			return errors.New("reject message too long")
+		}
+		return nil
 	default:
-		return &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid opencode permission decision"}
+		return errors.New("invalid opencode permission decision")
 	}
+}
+
+func validateOpenCodeFormParams(fields []ocHostFormField, params proto.PermissionDecideParams) error {
+	if len(bytes.TrimSpace(params.UpdatedInput)) > 0 || len(bytes.TrimSpace(params.UpdatedPermissions)) > 0 {
+		return errors.New("unexpected payload fields for opencode form decision")
+	}
+	switch strings.TrimSpace(params.Behavior) {
+	case proto.PermissionBehaviorAnswer:
+		if strings.TrimSpace(params.Message) != "" {
+			return errors.New("message is not allowed for opencode form answer")
+		}
+		_, err := validateHostOpenCodeFormAnswer(fields, params.Answer)
+		return err
+	case proto.PermissionBehaviorCancel:
+		if len(bytes.TrimSpace(params.Answer)) > 0 {
+			return errors.New("answer is not allowed when cancelling a form")
+		}
+		if !utf8.ValidString(params.Message) {
+			return errors.New("invalid message encoding")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(params.Message)) > ocMaxRejectMsgRunes {
+			return errors.New("cancel message too long")
+		}
+		return nil
+	default:
+		return errors.New("invalid opencode form behavior")
+	}
+}
+
+func (b *OpenCodeBridge) replyPermission(ep *ocActiveEndpoint, gen uint64, sessionID, requestID string, params proto.PermissionDecideParams) error {
+	if !b.isConnActive(ep, gen) {
+		return errors.New("opencode service connection replaced or disconnected")
+	}
+	decision := strings.TrimSpace(params.Behavior)
 	payload := struct {
 		Decision string `json:"decision"`
 		Message  string `json:"message,omitempty"`
@@ -1124,27 +1253,23 @@ func (b *OpenCodeBridge) replyPermission(ctx context.Context, ep *ocActiveEndpoi
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "encode reply failed"}
+		return fmt.Errorf("encode reply failed: %w", err)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, ocRequestTimeout)
+	reqCtx, cancel := context.WithTimeout(context.Background(), b.requestTimeout)
 	defer cancel()
 
 	path := "/api/session/" + url.PathEscape(sessionID) + "/permission/" + url.PathEscape(requestID) + "/reply"
-	req, err := b.newRequest(reqCtx, ep, http.MethodPost, path, bytes.NewReader(bodyBytes))
+	status, respBody, err := b.doJSON(reqCtx, ep, "POST", path, bodyBytes, 4096)
 	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "build request failed"}
+		return fmt.Errorf("opencode service unreachable: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "opencode service unreachable", Retryable: true}
-	}
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return classifyOpenCodeReplyStatus(resp.StatusCode, respBody)
+	return classifyOpenCodeReplyErr(status, respBody)
 }
 
-func (b *OpenCodeBridge) replyForm(ctx context.Context, ep *ocActiveEndpoint, sessionID, formID string, params proto.PermissionDecideParams) *proto.RPCError {
+func (b *OpenCodeBridge) replyForm(ep *ocActiveEndpoint, gen uint64, sessionID, formID string, params proto.PermissionDecideParams) error {
+	if !b.isConnActive(ep, gen) {
+		return errors.New("opencode service connection replaced or disconnected")
+	}
 	behavior := strings.TrimSpace(params.Behavior)
 	var (
 		path      string
@@ -1154,9 +1279,6 @@ func (b *OpenCodeBridge) replyForm(ctx context.Context, ep *ocActiveEndpoint, se
 	switch behavior {
 	case proto.PermissionBehaviorAnswer:
 		trimmed := bytes.TrimSpace(params.Answer)
-		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-			return &proto.RPCError{Code: proto.ErrInvalidParams, Message: "form answer must be a JSON object"}
-		}
 		path = "/api/session/" + url.PathEscape(sessionID) + "/form/" + url.PathEscape(formID) + "/reply"
 		bodyBytes, err = json.Marshal(struct {
 			Answer json.RawMessage `json:"answer"`
@@ -1172,29 +1294,22 @@ func (b *OpenCodeBridge) replyForm(ctx context.Context, ep *ocActiveEndpoint, se
 			bodyBytes = []byte(`{}`)
 		}
 	default:
-		return &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid opencode form behavior"}
+		return errors.New("invalid opencode form behavior")
 	}
 	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "encode form reply failed"}
+		return fmt.Errorf("encode form reply failed: %w", err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, ocRequestTimeout)
+	reqCtx, cancel := context.WithTimeout(context.Background(), b.requestTimeout)
 	defer cancel()
-	req, err := b.newRequest(reqCtx, ep, http.MethodPost, path, bytes.NewReader(bodyBytes))
+	status, respBody, err := b.doJSON(reqCtx, ep, "POST", path, bodyBytes, 4096)
 	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "build request failed"}
+		return fmt.Errorf("opencode service unreachable: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return &proto.RPCError{Code: proto.ErrInternal, Message: "opencode service unreachable", Retryable: true}
-	}
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return classifyOpenCodeReplyStatus(resp.StatusCode, respBody)
+	return classifyOpenCodeReplyErr(status, respBody)
 }
 
-func classifyOpenCodeReplyStatus(status int, body []byte) *proto.RPCError {
+func classifyOpenCodeReplyErr(status int, body []byte) error {
 	if status >= 200 && status < 300 {
 		return nil
 	}
@@ -1204,20 +1319,329 @@ func classifyOpenCodeReplyStatus(status int, body []byte) *proto.RPCError {
 	}
 	_ = json.Unmarshal(body, &errObj)
 	switch {
-	case status == http.StatusNotFound,
-		status == http.StatusConflict,
+	case status == 404,
+		status == 409,
 		errObj.Tag == "PermissionNotFoundError",
 		errObj.Tag == "FormNotFoundError",
 		errObj.Tag == "FormAlreadySettledError":
-		return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: "already answered in the terminal"}
-	case status == http.StatusBadRequest,
-		errObj.Tag == "InvalidAnswerError":
-		msg := strings.TrimSpace(errObj.Message)
-		if msg == "" || len(msg) > 200 {
-			msg = "invalid answer"
-		}
-		return &proto.RPCError{Code: proto.ErrInvalidParams, Message: msg}
+		return fmt.Errorf("%w (status %d)", errExternalAlreadyTerminal, status)
 	default:
-		return &proto.RPCError{Code: proto.ErrInternal, Message: fmt.Sprintf("opencode service returned status %d", status)}
+		return fmt.Errorf("opencode service returned status %d", status)
+	}
+}
+
+// Host-side OpenCode form validation (runs inside externalValidate outside perms.mu).
+type ocHostFormWhen struct {
+	Key   string          `json:"key"`
+	Op    string          `json:"op"`
+	Value json.RawMessage `json:"value"`
+}
+
+type ocHostFormOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+type ocHostFormField struct {
+	Key       string             `json:"key"`
+	Type      string             `json:"type"`
+	Required  bool               `json:"required"`
+	Hidden    bool               `json:"hidden"`
+	When      []ocHostFormWhen   `json:"when"`
+	Format    string             `json:"format"`
+	MinLength *int               `json:"minLength"`
+	MaxLength *int               `json:"maxLength"`
+	Pattern   string             `json:"pattern"`
+	Options   []ocHostFormOption `json:"options"`
+	Custom    bool               `json:"custom"`
+	Minimum   json.RawMessage    `json:"minimum"`
+	Maximum   json.RawMessage    `json:"maximum"`
+	MinItems  *int               `json:"minItems"`
+	MaxItems  *int               `json:"maxItems"`
+}
+
+var (
+	ocHostEmailRE = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+	ocHostDateRE  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+)
+
+func parseExactJSONRat(raw json.RawMessage) (*big.Rat, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var tok any
+	if err := dec.Decode(&tok); err != nil {
+		return nil, false
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	r, ok := new(big.Rat).SetString(strings.TrimSpace(num.String()))
+	if !ok {
+		return nil, false
+	}
+	return r, true
+}
+
+func ocHostWhenEqual(actual any, rawExpected json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(rawExpected)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch av := actual.(type) {
+	case string:
+		var exp string
+		return json.Unmarshal(trimmed, &exp) == nil && av == exp
+	case bool:
+		var exp bool
+		return json.Unmarshal(trimmed, &exp) == nil && av == exp
+	case int64:
+		expR, ok := parseExactJSONRat(trimmed)
+		return ok && new(big.Rat).SetInt64(av).Cmp(expR) == 0
+	case *big.Rat:
+		expR, ok := parseExactJSONRat(trimmed)
+		return ok && av != nil && av.Cmp(expR) == 0
+	case []string:
+		var exp string
+		if json.Unmarshal(trimmed, &exp) != nil {
+			return false
+		}
+		for _, item := range av {
+			if item == exp {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func ocHostFieldActive(f ocHostFormField, answer map[string]any) bool {
+	if len(f.When) == 0 {
+		return true
+	}
+	for _, w := range f.When {
+		v, ok := answer[w.Key]
+		if !ok || v == nil {
+			return false
+		}
+		hit := ocHostWhenEqual(v, w.Value)
+		switch w.Op {
+		case "eq":
+			if !hit {
+				return false
+			}
+		case "neq":
+			if hit {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateHostOpenCodeFormAnswer(fields []ocHostFormField, rawAnswer json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(rawAnswer)
+	if len(trimmed) == 0 || trimmed[0] != '{' || len(trimmed) > ocMaxFormAnswerBytes {
+		return nil, errors.New("answer must be a valid JSON object")
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return nil, errors.New("answer must be a valid JSON object")
+	}
+	byKey := make(map[string]ocHostFormField, len(fields))
+	for _, f := range fields {
+		if f.Type == "external" {
+			return nil, errors.New("form contains an external step that must be handled in the terminal")
+		}
+		byKey[f.Key] = f
+	}
+	for k := range rawMap {
+		if _, ok := byKey[k]; !ok {
+			return nil, fmt.Errorf("unknown form field %q", k)
+		}
+	}
+
+	parsed := make(map[string]any, len(rawMap))
+	whenVals := make(map[string]any, len(rawMap))
+	for _, f := range fields {
+		rawVal, present := rawMap[f.Key]
+		active := ocHostFieldActive(f, whenVals)
+		if !present {
+			if f.Required && active {
+				return nil, fmt.Errorf("missing required form field %q", f.Key)
+			}
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+			return nil, fmt.Errorf("form field %q cannot be null", f.Key)
+		}
+		if !active {
+			return nil, fmt.Errorf("form field %q is not active", f.Key)
+		}
+		val, cmpVal, err := validateHostOpenCodeFormFieldValue(f, rawVal)
+		if err != nil {
+			return nil, err
+		}
+		parsed[f.Key] = val
+		whenVals[f.Key] = cmpVal
+	}
+	return parsed, nil
+}
+
+func validateHostOpenCodeFormFieldValue(f ocHostFormField, raw json.RawMessage) (any, any, error) {
+	switch f.Type {
+	case "string":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return nil, nil, fmt.Errorf("field %q must be a string", f.Key)
+		}
+		if !utf8.ValidString(s) {
+			return nil, nil, fmt.Errorf("field %q has invalid UTF-8", f.Key)
+		}
+		n := utf8.RuneCountInString(s)
+		if n > ocMaxAnswerTextRunes {
+			return nil, nil, fmt.Errorf("field %q is too long", f.Key)
+		}
+		if f.Required && len(s) == 0 {
+			return nil, nil, fmt.Errorf("missing required form field %q", f.Key)
+		}
+		if f.MinLength != nil && n < *f.MinLength {
+			return nil, nil, fmt.Errorf("field %q is too short", f.Key)
+		}
+		if f.MaxLength != nil && n > *f.MaxLength {
+			return nil, nil, fmt.Errorf("field %q is too long", f.Key)
+		}
+		if len(s) > 0 {
+			if f.Pattern != "" {
+				if re, err := regexp.Compile(f.Pattern); err == nil && !re.MatchString(s) {
+					return nil, nil, fmt.Errorf("field %q does not match pattern", f.Key)
+				}
+			}
+			switch f.Format {
+			case "email":
+				if !ocHostEmailRE.MatchString(s) {
+					return nil, nil, fmt.Errorf("field %q must be a valid email", f.Key)
+				}
+			case "uri":
+				if u, err := url.Parse(s); err != nil || u.Scheme == "" {
+					return nil, nil, fmt.Errorf("field %q must be a valid URI", f.Key)
+				}
+			case "date":
+				if !ocHostDateRE.MatchString(s) {
+					return nil, nil, fmt.Errorf("field %q must be a valid date", f.Key)
+				}
+				if _, err := time.Parse("2006-01-02", s); err != nil {
+					return nil, nil, fmt.Errorf("field %q must be a valid date", f.Key)
+				}
+			case "date-time":
+				if _, err := time.Parse(time.RFC3339, s); err != nil {
+					return nil, nil, fmt.Errorf("field %q must be a valid date-time", f.Key)
+				}
+			}
+		}
+		if len(f.Options) > 0 && !f.Custom {
+			ok := false
+			for _, opt := range f.Options {
+				if opt.Value == s {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return nil, nil, fmt.Errorf("invalid option for field %q", f.Key)
+			}
+		}
+		return s, s, nil
+
+	case "integer":
+		r, ok := parseExactJSONRat(raw)
+		if !ok || !r.IsInt() || !r.Num().IsInt64() {
+			return nil, nil, fmt.Errorf("field %q must be an integer", f.Key)
+		}
+		if minR, hasMin := parseExactJSONRat(f.Minimum); hasMin && r.Cmp(minR) < 0 {
+			return nil, nil, fmt.Errorf("field %q is too small", f.Key)
+		}
+		if maxR, hasMax := parseExactJSONRat(f.Maximum); hasMax && r.Cmp(maxR) > 0 {
+			return nil, nil, fmt.Errorf("field %q is too large", f.Key)
+		}
+		iv := r.Num().Int64()
+		return iv, iv, nil
+
+	case "number":
+		r, ok := parseExactJSONRat(raw)
+		if !ok {
+			return nil, nil, fmt.Errorf("field %q must be a number", f.Key)
+		}
+		fv, _ := r.Float64()
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+			return nil, nil, fmt.Errorf("field %q must be a finite number", f.Key)
+		}
+		if minR, hasMin := parseExactJSONRat(f.Minimum); hasMin && r.Cmp(minR) < 0 {
+			return nil, nil, fmt.Errorf("field %q is too small", f.Key)
+		}
+		if maxR, hasMax := parseExactJSONRat(f.Maximum); hasMax && r.Cmp(maxR) > 0 {
+			return nil, nil, fmt.Errorf("field %q is too large", f.Key)
+		}
+		return fv, r, nil
+
+	case "boolean":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, nil, fmt.Errorf("field %q must be a boolean", f.Key)
+		}
+		return v, v, nil
+
+	case "multiselect":
+		var arr []string
+		if err := json.Unmarshal(raw, &arr); err != nil {
+			return nil, nil, fmt.Errorf("field %q must be a string array", f.Key)
+		}
+		if arr == nil {
+			arr = []string{}
+		}
+		if len(arr) > ocMaxMultiselectItems {
+			return nil, nil, fmt.Errorf("too many selections for field %q", f.Key)
+		}
+		for _, item := range arr {
+			if !utf8.ValidString(item) || utf8.RuneCountInString(item) > ocMaxAnswerTextRunes {
+				return nil, nil, fmt.Errorf("invalid selection in field %q", f.Key)
+			}
+		}
+		if f.Required && len(arr) == 0 {
+			return nil, nil, fmt.Errorf("missing required form field %q", f.Key)
+		}
+		if f.MinItems != nil && len(arr) < *f.MinItems {
+			return nil, nil, fmt.Errorf("too few selections for field %q", f.Key)
+		}
+		if f.MaxItems != nil && len(arr) > *f.MaxItems {
+			return nil, nil, fmt.Errorf("too many selections for field %q", f.Key)
+		}
+		if !f.Custom {
+			allowed := make(map[string]struct{}, len(f.Options))
+			for _, opt := range f.Options {
+				allowed[opt.Value] = struct{}{}
+			}
+			for _, item := range arr {
+				if _, ok := allowed[item]; !ok {
+					return nil, nil, fmt.Errorf("invalid option for field %q", f.Key)
+				}
+			}
+		}
+		return arr, arr, nil
+
+	default:
+		return nil, nil, fmt.Errorf("unsupported form field type %q", f.Type)
 	}
 }

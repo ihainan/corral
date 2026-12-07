@@ -3,17 +3,22 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-async function loadTS(relPath) {
-  const full = fileURLToPath(new URL(relPath, import.meta.url))
-  const src = readFileSync(full, 'utf8')
-  const { outputText } = ts.transpileModule(src, {
+function toDataUrl(tsSource) {
+  const { outputText } = ts.transpileModule(tsSource, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   })
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const oc = await loadTS('../src/terminal/opencodePermLogic.ts')
-const sp = await loadTS('../src/terminal/structuredPermLogic.ts')
+const spSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermLogic.ts', import.meta.url)), 'utf8')
+const spUrl = toDataUrl(spSrc)
+const sp = await import(spUrl)
+
+const ocSrc = readFileSync(fileURLToPath(new URL('../src/terminal/opencodePermLogic.ts', import.meta.url)), 'utf8').replace(
+  /from '\.\/structuredPermLogic'/g,
+  `from '${spUrl}'`,
+)
+const oc = await import(toDataUrl(ocSrc))
 
 // 1. OpenCode permission parsing & screen-card suppression.
 const permReq = {
@@ -224,5 +229,30 @@ assert.ok(extForm)
 assert.equal(oc.formHasExternalField(extForm.fields), true)
 const extBuild = oc.buildOpenCodeFormAnswer(extForm.fields, oc.createOpenCodeFormDraft(extForm.fields))
 assert.deepEqual(extBuild.errors, [{ key: 'oauth', code: 'external' }])
+
+// 5. Shared expiry, submit error classification, strict integer parsing, and per-request draft keys.
+assert.equal(
+  sp.isPermissionRequestHeld({ ...permReq, expires_at_ms: 1000 }, 1000),
+  false,
+)
+assert.equal(
+  sp.isPermissionRequestHeld({ ...permReq, expires_at_ms: 2000, remaining_ms: 0 }, 1000),
+  false,
+)
+assert.equal(oc.openCodePermDeadlineMs({ ...permReq, expires_at_ms: 5000, remaining_ms: 1200 }, 1000), 2200)
+assert.deepEqual(oc.classifyOpenCodePermSubmitError('already_resolved', 'disconnected'), {
+  collapse: true,
+  statusKey: 'permHook.oc.disconnected',
+  doneReason: 'disconnected',
+})
+assert.deepEqual(oc.classifyOpenCodePermSubmitError('not_found'), {
+  collapse: true,
+  statusKey: 'permHook.alreadyElsewhereOrExpired',
+  doneReason: 'closed',
+})
+assert.equal(oc.parseNumberInput('1.0000000000000001', true), undefined)
+assert.equal(oc.parseNumberInput('9007199254740993', true), undefined)
+assert.equal(oc.parseNumberInput('42', true), 42)
+assert.notEqual(oc.openCodeFieldDraftKey('req-1', 'env'), oc.openCodeFieldDraftKey('req-2', 'env'))
 
 console.log('opencode perm card logic tests passed')

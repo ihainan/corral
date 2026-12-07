@@ -27,14 +27,14 @@ const (
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
-	gatedPastePause = 300 * time.Millisecond
-	gatedKeyPause   = 300 * time.Millisecond
-	gatedPalettePause     = 300 * time.Millisecond
-	gatedScreenPause      = 700 * time.Millisecond
-	gatedPollStep         = 100 * time.Millisecond
-	gatedPastedIters      = 47
-	gatedTakenWaitIter    = 30
-	gatedTakenChkIter     = 10
+	gatedPastePause    = 300 * time.Millisecond
+	gatedKeyPause      = 300 * time.Millisecond
+	gatedPalettePause  = 300 * time.Millisecond
+	gatedScreenPause   = 700 * time.Millisecond
+	gatedPollStep      = 100 * time.Millisecond
+	gatedPastedIters   = 47
+	gatedTakenWaitIter = 30
+	gatedTakenChkIter  = 10
 )
 
 var (
@@ -259,14 +259,14 @@ func allCharsIn(s string, fn func(byte) bool) bool {
 }
 
 type parsedGate struct {
-	gate        string
-	cx          bool
-	cxplan      bool
-	oc          string
-	agy         string
-	dv          string
-	menuWant    string
-	menuWantBad bool
+	gate          string
+	cx            bool
+	cxplan        bool
+	oc            string
+	agy           string
+	dv            string
+	menuWant      string
+	menuWantBad   bool
 	cdMasked      string
 	cdMin         int
 	cdMax         int

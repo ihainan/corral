@@ -1,4 +1,6 @@
 import type { ConvoPermissionRequest } from './conversation'
+import type { PermSubmitErrorAction } from './structuredPermLogic'
+import { classifyPermSubmitError, permDeadlineMs } from './structuredPermLogic'
 
 // Pure helpers for OpenCode 2.x structured permission and form cards (phase 3a).
 
@@ -97,6 +99,21 @@ export function isOpenCodePermissionRequest(req: ConvoPermissionRequest | undefi
   return !!req && req.agent_kind === 'opencode'
 }
 
+export function openCodePermDeadlineMs(req: ConvoPermissionRequest | undefined | null, nowMs: number): number {
+  return permDeadlineMs(req, nowMs)
+}
+
+export function classifyOpenCodePermSubmitError(
+  code: string | undefined,
+  resolvedBy?: string,
+): PermSubmitErrorAction {
+  return classifyPermSubmitError(code, resolvedBy, 'permHook.oc.disconnected')
+}
+
+export function openCodeFieldDraftKey(requestId: string, fieldKey: string): string {
+  return `opencode:${requestId}:${fieldKey}`
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
 }
@@ -110,10 +127,7 @@ export function parseOpenCodePermission(req: ConvoPermissionRequest | undefined 
   if (!isOpenCodePermissionRequest(req) || !req) return null
   if (req.kind && req.kind !== 'permission') return null
   const input = isRecord(req.tool_input) ? req.tool_input : null
-  const action =
-    typeof input?.action === 'string' && input.action.trim()
-      ? input.action.trim()
-      : req.tool_name
+  const action = typeof input?.action === 'string' && input.action.trim() ? input.action.trim() : ''
   const requestId =
     typeof input?.request_id === 'string' && input.request_id.trim()
       ? input.request_id.trim()
@@ -426,7 +440,7 @@ export function validateOpenCodeFieldValue(
     }
     if (field.minItems !== undefined && arr.length < field.minItems) return 'too_few_items'
     if (field.maxItems !== undefined && arr.length > field.maxItems) return 'too_many_items'
-    if (!field.custom && field.options.length > 0 && arr.some((item) => !field.options.some((o) => o.value === item))) {
+    if (!field.custom && arr.some((item) => !field.options.some((o) => o.value === item))) {
       return 'invalid_option'
     }
     return null
@@ -468,11 +482,24 @@ export function buildOpenCodeFormAnswer(
   return { answer, errors }
 }
 
+const STRICT_INT_RE = /^[+-]?\d+$/
+
 export function parseNumberInput(raw: string, integer: boolean): number | undefined {
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
+  if (integer) {
+    if (!STRICT_INT_RE.test(trimmed)) return undefined
+    try {
+      const bi = BigInt(trimmed)
+      if (bi < BigInt(Number.MIN_SAFE_INTEGER) || bi > BigInt(Number.MAX_SAFE_INTEGER)) {
+        return undefined
+      }
+      return Number(bi)
+    } catch {
+      return undefined
+    }
+  }
   const num = Number(trimmed)
   if (!Number.isFinite(num)) return undefined
-  if (integer && !Number.isInteger(num)) return undefined
   return num
 }

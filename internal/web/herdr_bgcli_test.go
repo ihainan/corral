@@ -1013,12 +1013,16 @@ func TestCmdScanRealFakeAgyProcess(t *testing.T) {
 	})
 
 	// Wait until the grandchild `agy` has opened dbFile and cmdScanCommand sees it.
+	fakeProc := t.TempDir()
+	stubBin := filepath.Join(home, "stubbin")
+	writeStubPgrep(t, stubBin)
+	env1 := isolatedCmdScanEnv(home, stubBin, proc.Process.Pid)
 	var foundCmd bgCmd
 	var lastOut string
 	for i := 0; i < 40; i++ {
 		time.Sleep(50 * time.Millisecond)
-		cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+realSess))
-		cmd.Env = append(os.Environ(), "HOME="+home)
+		cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand("s:"+realSess), fakeProc))
+		cmd.Env = env1
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatal(err)
@@ -1045,8 +1049,8 @@ func TestCmdScanRealFakeAgyProcess(t *testing.T) {
 	// Subtest (Round 4 #5): tiny CLI byte budget drops the required cli line,
 	// preserves plain cmd, and emits "budget" (whole=false, budgetCut=true) so
 	// cmdProber keeps previous lists instead of treating dropped CLIs as ended.
-	budgetCmd := exec.Command("sh", "-c", cmdScanCommandWithBudget(16, "s:"+realSess))
-	budgetCmd.Env = append(os.Environ(), "HOME="+home)
+	budgetCmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommandWithBudget(16, "s:"+realSess), fakeProc))
+	budgetCmd.Env = env1
 	budgetOut, err := budgetCmd.Output()
 	if err != nil {
 		t.Fatal(err)
@@ -1064,8 +1068,8 @@ func TestCmdScanRealFakeAgyProcess(t *testing.T) {
 
 	// Subtest (Round 3 P2-4): when even plain cmd lines exceed totalBudget, the
 	// script emits "budget" (not "more") so parseCmdScanDetail reports budgetCut=true.
-	tinyCmd := exec.Command("sh", "-c", cmdScanCommandWithBudgets(40, cliScanBudget, "s:"+realSess))
-	tinyCmd.Env = append(os.Environ(), "HOME="+home)
+	tinyCmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommandWithBudgets(40, cliScanBudget, "s:"+realSess), fakeProc))
+	tinyCmd.Env = env1
 	tinyOut, err := tinyCmd.Output()
 	if err != nil {
 		t.Fatal(err)
@@ -1105,11 +1109,12 @@ func TestCmdScanRealFakeAgyProcess(t *testing.T) {
 		_ = tabProc.Wait()
 	})
 	// Wait until btab00001 appears in scan output, then verify it has NO cli promoted onto spaceBase.
+	env2 := isolatedCmdScanEnv(home, stubBin, proc.Process.Pid, tabProc.Process.Pid)
 	seenTabTask := false
 	for i := 0; i < 30; i++ {
 		time.Sleep(50 * time.Millisecond)
-		cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+realSess))
-		cmd.Env = append(os.Environ(), "HOME="+home)
+		cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand("s:"+realSess), fakeProc))
+		cmd.Env = env2
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatal(err)
@@ -1130,6 +1135,85 @@ func TestCmdScanRealFakeAgyProcess(t *testing.T) {
 	if !seenTabTask {
 		t.Fatal("btab00001 did not appear in scan")
 	}
+}
+
+// isolateCmdScanProc redirects all /proc/<pid> enumeration loops in a
+// cmdScanCommand script to procDir (leaving /proc/stat intact for clock/btime)
+// so subagent budget/cap tests are unaffected by concurrent test processes or
+// live agent CLIs on the host.
+func isolateCmdScanProc(t *testing.T, cmd, procDir string) string {
+	t.Helper()
+	if strings.ContainsAny(procDir, "'\"$`\\\n") {
+		t.Fatalf("unsupported characters in procDir %q", procDir)
+	}
+	replacements := []string{
+		"for _p in /proc/[0-9]*; do",
+		"for _dp_d in /proc/[0-9]*; do",
+		"for d in /proc/[0-9]*; do",
+	}
+	for _, want := range replacements {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("expected %q in cmdScanCommand script", want)
+		}
+		rep := strings.Replace(want, "/proc/[0-9]*", `"`+procDir+`"/[0-9]*`, 1)
+		cmd = strings.ReplaceAll(cmd, want, rep)
+	}
+	// When procDir holds symlinks to specific /proc/<pid> entries, strip the
+	// directory prefix with ##*/ instead of #/proc/ so the PID is preserved.
+	for _, pair := range [][2]string{
+		{"_dp=${_dp_d#/proc/}", "_dp=${_dp_d##*/}"},
+		{"${d#/proc/}", "${d##*/}"},
+	} {
+		if !strings.Contains(cmd, pair[0]) {
+			t.Fatalf("expected %q in cmdScanCommand script", pair[0])
+		}
+		cmd = strings.ReplaceAll(cmd, pair[0], pair[1])
+	}
+	return cmd
+}
+
+// writeStubPgrep installs a stub pgrep in dir that only reports PIDs listed in
+// CORRAL_TEST_CLAUDE_PIDS (when invoked with `-x claude`), ignoring unrelated
+// processes from parallel tests or live agent CLIs on the host.
+func writeStubPgrep(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pFallback := ""
+	if realPgrep, err := exec.LookPath("pgrep"); err == nil && realPgrep != "" {
+		pFallback = "if [ \"$1\" = -P ]; then exec " + sshx.QuoteShell(realPgrep) + " \"$@\"; fi\n"
+	}
+	script := "#!/bin/sh\n" +
+		pFallback +
+		"if [ \"$1\" = -x ] && [ \"$2\" = claude ] && [ -n \"$CORRAL_TEST_CLAUDE_PIDS\" ]; then\n" +
+		"  printf '%s\\n' $CORRAL_TEST_CLAUDE_PIDS\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "pgrep"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isolatedCmdScanEnv(home, stubBin string, claudePIDs ...int) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "PATH=") ||
+			strings.HasPrefix(kv, "CLAUDE_CONFIG_DIR=") || strings.HasPrefix(kv, "CORRAL_TEST_CLAUDE_PIDS=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "HOME="+home, "PATH="+stubBin+":"+os.Getenv("PATH"))
+	if len(claudePIDs) > 0 {
+		parts := make([]string, len(claudePIDs))
+		for i, pid := range claudePIDs {
+			parts[i] = strconv.Itoa(pid)
+		}
+		env = append(env, "CORRAL_TEST_CLAUDE_PIDS="+strings.Join(parts, " "))
+	}
+	return env
 }
 
 // Round 4 #5 & #6: Standalone real-script test for subagent budget & candidate cap:
@@ -1154,6 +1238,39 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 	}
 
 	home := t.TempDir()
+	fakeProc := t.TempDir()
+	// Stub pgrep so Priority 1 does not pick up fake claude/codex/agy processes
+	// spawned by other parallel test processes on the same host.
+	stubBin := filepath.Join(home, "stubbin")
+	if err := os.MkdirAll(stubBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stubBin, "pgrep"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeEnv := func(extraPath ...string) []string {
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "PATH=") || strings.HasPrefix(kv, "CLAUDE_CONFIG_DIR=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		pathParts := append(append([]string{}, extraPath...), stubBin, os.Getenv("PATH"))
+		return append(env, "HOME="+home, "PATH="+strings.Join(pathParts, ":"))
+	}
+	scanEnv := makeEnv()
+	runScan := func(script string, env []string) []byte {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, script, fakeProc))
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
 	budgetSubDir := filepath.Join(home, ".claude", "projects", "-home-u-proj", budgetSess, "subagents")
 	if err := os.MkdirAll(budgetSubDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1170,30 +1287,15 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Measure exact baseline without watched subagents (clock + any unrelated host procs).
-	baseCmd := exec.Command("sh", "-c", cmdScanCommandWithBudgets(cmdScanTotalBudget, cliScanBudget))
-	baseCmd.Env = append(os.Environ(), "HOME="+home)
-	baseOut, err := baseCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// If any unrelated CLI line is present on the host, subtract it for the drop-sub budget.
-	cliLen := 0
-	if idx := strings.Index(string(baseOut), "\ncli\t"); idx >= 0 {
-		cliLen = len(baseOut) - (idx + 1)
-	}
-	if cliLen > 0 {
-		t.Skip("unrelated live CLI process on host interferes with exact sub-only byte budget")
+	// Measure exact isolated baseline without watched subagents (only clock line).
+	baseOut := runScan(cmdScanCommandWithBudgets(cmdScanTotalBudget, cliScanBudget), scanEnv)
+	if lines := strings.Split(strings.TrimSuffix(string(baseOut), "\n"), "\n"); len(lines) != 1 || !strings.HasPrefix(lines[0], "clock\t") {
+		t.Fatalf("expected isolated baseline to contain only clock line, got:\n%s", baseOut)
 	}
 
 	// 1. Budget fits baseline + description-less sub (~80B), but NOT the 580B description -> whole=true, budgetCut=false.
 	descOnlyTotal := len(baseOut) + 120
-	tightCmd := exec.Command("sh", "-c", cmdScanCommandWithBudgets(descOnlyTotal, cliScanBudget, "s:"+budgetSess))
-	tightCmd.Env = append(os.Environ(), "HOME="+home)
-	tightOut, err := tightCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	tightOut := runScan(cmdScanCommandWithBudgets(descOnlyTotal, cliScanBudget, "s:"+budgetSess), scanEnv)
 	if len(tightOut) > descOnlyTotal {
 		t.Fatalf("unified budget exceeded: len=%d > budget=%d\n%s", len(tightOut), descOnlyTotal, tightOut)
 	}
@@ -1208,12 +1310,7 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 
 	// 2. Budget fits baseline, but NOT even a description-less sub line -> whole=false, budgetCut=true.
 	dropSubTotal := len(baseOut) + 10
-	dropSubCmd := exec.Command("sh", "-c", cmdScanCommandWithBudgets(dropSubTotal, cliScanBudget, "s:"+budgetSess))
-	dropSubCmd.Env = append(os.Environ(), "HOME="+home)
-	dropSubOut, err := dropSubCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	dropSubOut := runScan(cmdScanCommandWithBudgets(dropSubTotal, cliScanBudget, "s:"+budgetSess), scanEnv)
 	_, dsWhole, dsCut := parseCmdScanDetail(string(dropSubOut))
 	if dsWhole || !dsCut {
 		t.Fatalf("dropping a required sub line must report whole=false, budgetCut=true; got whole=%v budgetCut=%v:\n%s", dsWhole, dsCut, dropSubOut)
@@ -1247,12 +1344,7 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ordCmd := exec.Command("sh", "-c", cmdScanCommand("s:"+capSess))
-	ordCmd.Env = append(os.Environ(), "HOME="+home)
-	ordOut, err := ordCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	ordOut := runScan(cmdScanCommand("s:"+capSess), scanEnv)
 	_, ordWhole, ordCut := parseCmdScanDetail(string(ordOut))
 	if !ordWhole || ordCut {
 		t.Fatalf("20 candidates (< %d cap) must complete with whole=true, budgetCut=false; got whole=%v cut=%v\n%s", subCandPerSession, ordWhole, ordCut, ordOut)
@@ -1282,12 +1374,7 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	capCmd := exec.Command("sh", "-c", cmdScanCommand("s:"+capSess))
-	capCmd.Env = append(os.Environ(), "HOME="+home)
-	capOut, err := capCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	capOut := runScan(cmdScanCommand("s:"+capSess), scanEnv)
 	_, capWhole, capCut := parseCmdScanDetail(string(capOut))
 	if capWhole || !capCut {
 		t.Fatalf("exceeding subCandPerSession (%d) must report whole=false, budgetCut=true; got whole=%v cut=%v\n%s", subCandPerSession, capWhole, capCut, capOut)
@@ -1330,13 +1417,8 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 	for i := 0; i < subsScanned; i++ {
 		writeSub(i)
 	}
-	busyEnv := append(os.Environ(), "HOME="+home, "PATH="+fakeBin+":"+os.Getenv("PATH"))
-	busy16Cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+busySess))
-	busy16Cmd.Env = busyEnv
-	busy16Out, err := busy16Cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	busyEnv := makeEnv(fakeBin)
+	busy16Out := runScan(cmdScanCommand("s:"+busySess), busyEnv)
 	_, b16Whole, b16Cut := parseCmdScanDetail(string(busy16Out))
 	if !b16Whole || b16Cut {
 		t.Fatalf("BusyBox fallback with 16 candidates must be whole=true, budgetCut=false; got whole=%v cut=%v\n%s", b16Whole, b16Cut, busy16Out)
@@ -1345,12 +1427,7 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 		t.Fatalf("BusyBox fallback with 16 candidates got %d subs, want %d", len(got), subsScanned)
 	}
 	writeSub(subsScanned) // 17th candidate
-	busy17Cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+busySess))
-	busy17Cmd.Env = busyEnv
-	busy17Out, err := busy17Cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	busy17Out := runScan(cmdScanCommand("s:"+busySess), busyEnv)
 	_, b17Whole, b17Cut := parseCmdScanDetail(string(busy17Out))
 	if b17Whole || !b17Cut {
 		t.Fatalf("BusyBox fallback with 17 candidates (>16) must report whole=false, budgetCut=true; got whole=%v cut=%v\n%s", b17Whole, b17Cut, busy17Out)
@@ -1407,11 +1484,15 @@ func TestCmdScanTreeLimitMarksBudgetCut(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+		fakeProc := t.TempDir()
+		stubBin := filepath.Join(home, "stubbin")
+		writeStubPgrep(t, stubBin)
+		scanEnv := isolatedCmdScanEnv(home, stubBin, proc.Process.Pid)
 		var lastOut string
 		var whole, budgetCut bool
 		for i := 0; i < 20; i++ {
-			cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+sessID))
-			cmd.Env = append(os.Environ(), "HOME="+home)
+			cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand("s:"+sessID), fakeProc))
+			cmd.Env = scanEnv
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatal(err)
@@ -1692,8 +1773,19 @@ func TestScanDetachedReparentedAgySubagents(t *testing.T) {
 	// Wait briefly until both detached agy processes have fd 3 open in /proc.
 	time.Sleep(80 * time.Millisecond)
 
-	cmd := exec.Command("sh", "-c", cmdScanCommand())
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + tmp}
+	// Isolate /proc enumeration to only the detached test PIDs and stub pgrep
+	// so parallel tests' fake claude/agy processes cannot pollute the scan.
+	fakeProc := t.TempDir()
+	for _, pid := range pids {
+		if err := os.Symlink(fmt.Sprintf("/proc/%d", pid), filepath.Join(fakeProc, strconv.Itoa(pid))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stubBin := filepath.Join(tmp, "stubbin")
+	writeStubPgrep(t, stubBin)
+
+	cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand(), fakeProc))
+	cmd.Env = []string{"PATH=" + stubBin + ":" + os.Getenv("PATH"), "HOME=" + tmp}
 	raw, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("cmdScanCommand failed: %v", err)

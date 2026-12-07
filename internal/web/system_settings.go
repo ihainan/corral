@@ -65,37 +65,37 @@ const (
 
 // Validation bounds shared by backend validation and API metadata.
 const (
-	defaultRecordingDays      = 30
-	minRecordingDays          = 1
-	maxRecordingDays          = 3650
+	defaultRecordingDays = 30
+	minRecordingDays     = 1
+	maxRecordingDays     = 3650
 
-	defaultRecordingMaxMB     = 200
-	minRecordingMaxMB         = 1
-	maxRecordingMaxMB         = 100000
+	defaultRecordingMaxMB = 200
+	minRecordingMaxMB     = 1
+	maxRecordingMaxMB     = 100000
 
-	defaultUploadMaxMB        = 100
-	minUploadMaxMB            = 1
-	maxUploadMaxMB            = 10240
+	defaultUploadMaxMB = 100
+	minUploadMaxMB     = 1
+	maxUploadMaxMB     = 10240
 
 	defaultMaxSessionsPerUser = 20
 	minMaxSessionsPerUser     = 1
 	maxMaxSessionsPerUser     = 1000
 
-	defaultSSHMaxSessions     = 9
-	minSSHMaxSessions         = 4
-	maxSSHMaxSessions         = 1000
+	defaultSSHMaxSessions = 9
+	minSSHMaxSessions     = 4
+	maxSSHMaxSessions     = 1000
 
-	defaultDetachTimeout      = 24 * time.Hour
-	minDetachTimeout          = 1 * time.Minute
-	maxDetachTimeout          = 30 * 24 * time.Hour
+	defaultDetachTimeout = 24 * time.Hour
+	minDetachTimeout     = 1 * time.Minute
+	maxDetachTimeout     = 30 * 24 * time.Hour
 
-	defaultLoginIdleTimeout   = 7 * 24 * time.Hour
-	minLoginIdleTimeout       = 5 * time.Minute
-	maxLoginIdleTimeout       = 365 * 24 * time.Hour
+	defaultLoginIdleTimeout = 7 * 24 * time.Hour
+	minLoginIdleTimeout     = 5 * time.Minute
+	maxLoginIdleTimeout     = 365 * 24 * time.Hour
 
-	defaultLoginMaxAge        = 30 * 24 * time.Hour
-	minLoginMaxAge            = 5 * time.Minute
-	maxLoginMaxAge            = 365 * 24 * time.Hour
+	defaultLoginMaxAge = 30 * 24 * time.Hour
+	minLoginMaxAge     = 5 * time.Minute
+	maxLoginMaxAge     = 365 * 24 * time.Hour
 
 	defaultSpeechDailyMinutes = 60
 	minSpeechDailyMinutes     = 0
@@ -105,9 +105,9 @@ const (
 	minAuxLLMRateLimitRPM     = 0
 	maxAuxLLMRateLimitRPM     = 600
 
-	defaultAuxLLMDailyChars   = 500000
-	minAuxLLMDailyChars       = 0
-	maxAuxLLMDailyChars       = 50000000
+	defaultAuxLLMDailyChars = 500000
+	minAuxLLMDailyChars     = 0
+	maxAuxLLMDailyChars     = 50000000
 )
 
 type settingSpec struct {

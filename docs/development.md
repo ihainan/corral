@@ -65,8 +65,9 @@ docker build \
 Run the full verification suite before submitting a change:
 
 ```sh
-make check    # go vet, Go tests (incl. security suite), web typecheck, web tests, notices, style checks
+make check    # go vet, staticcheck, Go tests (incl. security suite), web typecheck, web tests, notices, style checks
 make test     # go vet and Go tests only
+make lint     # run staticcheck on all Go packages
 make notices  # regenerate web/public/THIRD-PARTY-NOTICES.txt after changing dependencies
 ```
 

@@ -235,6 +235,121 @@ func TestScopeGrewAllRules(t *testing.T) {
 	}
 }
 
+func TestClassifyScopeItem(t *testing.T) {
+	tests := []struct {
+		name string
+		item string
+		want ScopeRisk
+	}{
+		// Low risk: agent logs, pane screens, non-secret env vars.
+		{name: "agent logs pi", item: "reads:agent-logs:pi", want: ScopeRiskLow},
+		{name: "agent logs future", item: "reads:agent-logs:cursor", want: ScopeRiskLow},
+		{name: "pane screen tmux", item: "reads:pane-screen:tmux", want: ScopeRiskLow},
+		{name: "pane screen zellij", item: "reads:pane-screen:zellij", want: ScopeRiskLow},
+		{name: "env pi dir", item: "reads:env:PI_CODING_AGENT_DIR", want: ScopeRiskLow},
+		{name: "env pi session dir", item: "reads:env:PI_CODING_AGENT_SESSION_DIR", want: ScopeRiskLow},
+		{name: "env xdg data home", item: "reads:env:XDG_DATA_HOME", want: ScopeRiskLow},
+		{name: "env openai base url", item: "reads:env:OPENAI_BASE_URL", want: ScopeRiskLow},
+
+		// High risk: secret-looking env names (all patterns, case-insensitive).
+		{name: "env token upper", item: "reads:env:ANTHROPIC_AUTH_TOKEN", want: ScopeRiskHigh},
+		{name: "env token lower", item: "reads:env:my_token", want: ScopeRiskHigh},
+		{name: "env api key", item: "reads:env:FOO_API_KEY", want: ScopeRiskHigh},
+		{name: "env key mixed", item: "reads:env:sshKeyPath", want: ScopeRiskHigh},
+		{name: "env passphrase", item: "reads:env:GPG_PASSPHRASE", want: ScopeRiskHigh},
+		{name: "env private", item: "reads:env:SSH_PRIVATE_PATH", want: ScopeRiskHigh},
+		{name: "env cert", item: "reads:env:CLIENT_CERT_FILE", want: ScopeRiskHigh},
+		{name: "env secret", item: "reads:env:CLIENT_SECRET", want: ScopeRiskHigh},
+		{name: "env password", item: "reads:env:DB_PASSWORD", want: ScopeRiskHigh},
+		{name: "env passwd", item: "reads:env:USER_PASSWD", want: ScopeRiskHigh},
+		{name: "env auth", item: "reads:env:CUSTOM_AUTH_HEADER", want: ScopeRiskHigh},
+		{name: "env credential", item: "reads:env:GOOGLE_CREDENTIAL_FILE", want: ScopeRiskHigh},
+		{name: "env cookie", item: "reads:env:HTTP_COOKIE", want: ScopeRiskHigh},
+		{name: "env session id", item: "reads:env:CLAUDE_CODE_SESSION_ID", want: ScopeRiskHigh},
+		{name: "env session id lower", item: "reads:env:app_session_id", want: ScopeRiskHigh},
+
+		// High risk: malformed/empty suffixes.
+		{name: "empty agent logs", item: "reads:agent-logs:", want: ScopeRiskHigh},
+		{name: "empty pane screen", item: "reads:pane-screen:", want: ScopeRiskHigh},
+		{name: "empty env", item: "reads:env:", want: ScopeRiskHigh},
+		{name: "whitespace env", item: "reads:env:   ", want: ScopeRiskHigh},
+		{name: "missing reads prefix", item: "agent-logs:pi", want: ScopeRiskHigh},
+		{name: "empty item", item: "", want: ScopeRiskHigh},
+
+		// High risk: other reads and non-read categories.
+		{name: "reads proc", item: "reads:proc", want: ScopeRiskHigh},
+		{name: "reads unknown category", item: "reads:fs:etc", want: ScopeRiskHigh},
+		{name: "schema bump", item: "schema:2", want: ScopeRiskHigh},
+		{name: "action", item: "actions:pane-input", want: ScopeRiskHigh},
+		{name: "new action", item: "actions:exec-cmd", want: ScopeRiskHigh},
+		{name: "write", item: "writes:claude-settings", want: ScopeRiskHigh},
+		{name: "egress", item: "egress:internet", want: ScopeRiskHigh},
+		{name: "budget rss", item: "budget:rss_mb", want: ScopeRiskHigh},
+		{name: "budget disk", item: "budget:disk_mb", want: ScopeRiskHigh},
+		{name: "budget log", item: "budget:log_mb", want: ScopeRiskHigh},
+		{name: "optional", item: "optional:terminal.record", want: ScopeRiskHigh},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyScopeItem(tc.item); got != tc.want {
+				t.Fatalf("ClassifyScopeItem(%q) = %q, want %q", tc.item, got, tc.want)
+			}
+		})
+	}
+
+	if AllScopeItemsLowRisk(nil) || AllScopeItemsLowRisk([]string{}) {
+		t.Fatal("AllScopeItemsLowRisk on empty slice must be false")
+	}
+	if !AllScopeItemsLowRisk([]string{"reads:agent-logs:pi", "reads:env:PI_CODING_AGENT_DIR", "reads:env:PI_CODING_AGENT_SESSION_DIR"}) {
+		t.Fatal("expected Pi low-risk additions to be all low risk")
+	}
+	if AllScopeItemsLowRisk([]string{"reads:agent-logs:pi", "reads:env:FOO_API_KEY"}) {
+		t.Fatal("expected mixed low + secret env to be high risk")
+	}
+	if AllScopeItemsLowRisk([]string{"reads:agent-logs:pi", "actions:new-op"}) {
+		t.Fatal("expected mixed low + action to be high risk")
+	}
+}
+
+func TestExtendManifestWithLowRisk_UnionAndRollbackSafe(t *testing.T) {
+	old := DefaultManifest()
+	old.Budget = Budget{RSSMB: 60, DiskMB: 40, LogMB: 15}
+	old.Reads = []string{ReadProc, ReadAgentLogsClaude, ReadAgentLogsCodex}
+
+	// Newer actual manifest adds a low-risk read, drops codex logs, and lowers all budgets.
+	actual := DefaultManifest()
+	actual.Budget = Budget{RSSMB: 30, DiskMB: 20, LogMB: 5}
+	actual.Reads = []string{ReadProc, ReadAgentLogsClaude, "agent-logs:newagent", "env:NEWAGENT_DIR"}
+
+	next, added := ExtendManifestWithLowRisk(old, actual)
+	wantAdded := []string{"reads:agent-logs:newagent", "reads:env:NEWAGENT_DIR"}
+	if !reflect.DeepEqual(added, wantAdded) {
+		t.Fatalf("added = %v, want %v", added, wantAdded)
+	}
+	if next.Budget != old.Budget {
+		t.Fatalf("budgets lowered: got %+v, want %+v", next.Budget, old.Budget)
+	}
+	// Union must retain old reads (codex) AND include the newly added low-risk reads.
+	if grewBack := ScopeGrew(next, old); len(grewBack) != 0 {
+		t.Fatalf("rolling back from extended manifest to old produced unexpected growth: %v", grewBack)
+	}
+	if grewFwd := ScopeGrew(next, actual); len(grewFwd) != 0 {
+		t.Fatalf("actual manifest still exceeds extended manifest: %v", grewFwd)
+	}
+
+	// High-risk addition must NEVER be extended.
+	highRisk := actual
+	highRisk.Writes = append(append([]string(nil), actual.Writes...), "other-file")
+	unchanged, highAdded := ExtendManifestWithLowRisk(old, highRisk)
+	if len(highAdded) != 0 {
+		t.Fatalf("expected nil added for high-risk manifest, got %v", highAdded)
+	}
+	if !reflect.DeepEqual(unchanged, old) {
+		t.Fatalf("expected old manifest unchanged on high-risk growth")
+	}
+}
+
 func TestManifestSerializationStable(t *testing.T) {
 	m1, err := MarshalManifest(DefaultManifest())
 	if err != nil {
@@ -259,7 +374,7 @@ func TestManifestSerializationStable(t *testing.T) {
 	}
 
 	// Check exact expected shape of DefaultManifest.
-	const want = `{"schema":1,"reads":["proc","agent-logs:claude","agent-logs:codex","agent-logs:opencode","agent-logs:devin","agent-logs:agy","agent-logs:pi","opencode-service","pane-screen:tmux","pane-screen:herdr","env:CLAUDE_CONFIG_DIR","env:CODEX_HOME","env:HERDR_PANE_ID","env:HERDR_SOCKET_PATH","env:TMUX","env:TMUX_PANE","env:CORRAL_SIDE_COPY","env:ANTHROPIC_BASE_URL","env:ANTHROPIC_AUTH_TOKEN","env:ANTHROPIC_API_KEY","env:CLAUDE_CODE_USE_BEDROCK","env:CLAUDE_CODE_USE_VERTEX","env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE","env:OPENAI_BASE_URL","env:XDG_DATA_HOME","env:XDG_STATE_HOME","env:PI_CODING_AGENT_DIR","env:PI_CODING_AGENT_SESSION_DIR"],"actions":["pane-input","answer-card"],"writes":["self"],"egress":["gateway","opencode-local"],"budget":{"rss_mb":50,"disk_mb":30,"log_mb":10},"optional":[]}`
+	const want = `{"schema":1,"reads":["proc","agent-logs:claude","agent-logs:codex","agent-logs:opencode","agent-logs:devin","agent-logs:agy","agent-logs:pi","opencode-service","pane-screen:tmux","pane-screen:herdr","codex-app-server","env:CLAUDE_CONFIG_DIR","env:CODEX_HOME","env:HERDR_PANE_ID","env:HERDR_SOCKET_PATH","env:TMUX","env:TMUX_PANE","env:CORRAL_SIDE_COPY","env:ANTHROPIC_BASE_URL","env:ANTHROPIC_AUTH_TOKEN","env:ANTHROPIC_API_KEY","env:CLAUDE_CODE_USE_BEDROCK","env:CLAUDE_CODE_USE_VERTEX","env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE","env:OPENAI_BASE_URL","env:XDG_DATA_HOME","env:XDG_STATE_HOME","env:PI_CODING_AGENT_DIR","env:PI_CODING_AGENT_SESSION_DIR"],"actions":["pane-input","answer-card"],"writes":["self"],"egress":["gateway","codex-app-server","opencode-local"],"budget":{"rss_mb":50,"disk_mb":30,"log_mb":10},"optional":[]}`
 	if string(m1) != want {
 		t.Fatalf("default manifest JSON:\ngot:  %s\nwant: %s", m1, want)
 	}

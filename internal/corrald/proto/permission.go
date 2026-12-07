@@ -1,10 +1,7 @@
 package proto
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
-	"strings"
 )
 
 // Permission hook limits shared across corrald, hook client, and gateway.
@@ -17,6 +14,10 @@ const (
 	// MaxPermissionRegisterParamsBytes caps the entire permission.register JSON
 	// params payload (256 KiB tool_input + 32 KiB metadata headroom).
 	MaxPermissionRegisterParamsBytes = MaxPermissionToolInputBytes + (32 << 10)
+
+	// MaxPermissionSuggestionsBytes caps validated permission_suggestions JSON
+	// forwarded on PermissionRequestInfo (16 KiB).
+	MaxPermissionSuggestionsBytes = 16 << 10
 
 	// MaxPermissionToolNameBytes caps validated tool names logged by corrald.
 	MaxPermissionToolNameBytes = 128
@@ -88,25 +89,30 @@ const (
 	PermissionActionRelease  = "release"
 )
 
-// Permission decision behaviors for Claude Code PermissionRequest hooks and
-// OpenCode 2.x permission/form replies.
+// Permission decision behaviors for structured approval and form requests.
+// Claude Code hooks use allow / deny; Codex app-server requests also use
+// allow_session (acceptForSession / session scope) and cancel (cancel turn);
+// OpenCode 2.x uses once / always / reject for permissions and answer / cancel
+// for forms.
 const (
-	PermissionBehaviorAllow = "allow"
-	PermissionBehaviorDeny  = "deny"
+	PermissionBehaviorAllow        = "allow"
+	PermissionBehaviorAllowSession = "allow_session"
+	PermissionBehaviorDeny         = "deny"
+	PermissionBehaviorCancel       = "cancel"
 
 	// OpenCode 2.x permission reply decisions (exact wire values).
 	PermissionBehaviorOnce   = "once"
 	PermissionBehaviorAlways = "always"
 	PermissionBehaviorReject = "reject"
 
-	// OpenCode 2.x form reply/cancel decisions.
+	// OpenCode 2.x form reply decision.
 	PermissionBehaviorAnswer = "answer"
-	PermissionBehaviorCancel = "cancel"
 )
 
-// Agent kinds and structured request kinds carried over the permission pipeline.
+// OpenCode agent kind and structured request kinds carried over the permission
+// pipeline (PermissionAgentClaude and PermissionAgentCodex live in
+// codex_app_server.go).
 const (
-	PermissionAgentClaude   = "claude"
 	PermissionAgentOpenCode = "opencode"
 
 	PermissionKindPermission = "permission"
@@ -138,6 +144,7 @@ type PermissionRegisterParams struct {
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
+	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
 	AgentType             string          `json:"agent_type,omitempty"`
 	HoldSeconds           int             `json:"hold_seconds,omitempty"`
@@ -155,21 +162,23 @@ type PermissionRegisterResult struct {
 // request tracked by corrald (returned in permission.list and pushed in
 // permission.request events). Empty AgentKind means Claude Code ("claude").
 type PermissionRequestInfo struct {
-	ID             string          `json:"id"`
-	AgentKind      string          `json:"agent_kind,omitempty"`
-	Kind           string          `json:"kind,omitempty"`
-	LaunchToken    string          `json:"launch_token,omitempty"`
-	SessionID      string          `json:"session_id"`
-	TranscriptPath string          `json:"transcript_path,omitempty"`
-	CWD            string          `json:"cwd,omitempty"`
-	PromptID       string          `json:"prompt_id,omitempty"`
-	PermissionMode string          `json:"permission_mode,omitempty"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
-	AgentID        string          `json:"agent_id,omitempty"`
-	AgentType      string          `json:"agent_type,omitempty"`
-	CreatedAtMs    int64           `json:"created_at_ms"`
-	ExpiresAtMs    int64           `json:"expires_at_ms"`
+	ID                    string          `json:"id"`
+	AgentKind             string          `json:"agent_kind,omitempty"`
+	Kind                  string          `json:"kind,omitempty"`
+	LaunchToken           string          `json:"launch_token,omitempty"`
+	SessionID             string          `json:"session_id"`
+	TranscriptPath        string          `json:"transcript_path,omitempty"`
+	CWD                   string          `json:"cwd,omitempty"`
+	PromptID              string          `json:"prompt_id,omitempty"`
+	PermissionMode        string          `json:"permission_mode,omitempty"`
+	ToolName              string          `json:"tool_name"`
+	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
+	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
+	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
+	AgentID               string          `json:"agent_id,omitempty"`
+	AgentType             string          `json:"agent_type,omitempty"`
+	CreatedAtMs           int64           `json:"created_at_ms"`
+	ExpiresAtMs           int64           `json:"expires_at_ms"`
 }
 
 // PermissionListParams optionally paginates permission.list so no single wire
@@ -189,11 +198,12 @@ type PermissionListResult struct {
 // PermissionDecideParams are sent by the gateway to answer a pending
 // structured permission or form request.
 type PermissionDecideParams struct {
-	ID           string          `json:"id"`
-	Behavior     string          `json:"behavior"` // claude: "allow"|"deny"; opencode: "once"|"always"|"reject"|"answer"|"cancel"
-	Message      string          `json:"message,omitempty"`
-	UpdatedInput json.RawMessage `json:"updated_input,omitempty"`
-	Answer       json.RawMessage `json:"answer,omitempty"` // opencode form answer object
+	ID                 string          `json:"id"`
+	Behavior           string          `json:"behavior"` // claude: allow|deny; codex: allow|allow_session|deny|cancel; opencode: once|always|reject|answer|cancel
+	Message            string          `json:"message,omitempty"`
+	UpdatedInput       json.RawMessage `json:"updated_input,omitempty"`
+	UpdatedPermissions json.RawMessage `json:"updated_permissions,omitempty"`
+	Answer             json.RawMessage `json:"answer,omitempty"` // opencode form answer object
 }
 
 // PermissionDecideResult is returned by permission.decide on success.
@@ -232,9 +242,10 @@ type PermissionResolvedEventData struct {
 }
 
 type hookDecisionPayload struct {
-	Behavior     string          `json:"behavior"`
-	Message      string          `json:"message,omitempty"`
-	UpdatedInput json.RawMessage `json:"updatedInput,omitempty"`
+	Behavior           string          `json:"behavior"`
+	Message            string          `json:"message,omitempty"`
+	UpdatedInput       json.RawMessage `json:"updatedInput,omitempty"`
+	UpdatedPermissions json.RawMessage `json:"updatedPermissions,omitempty"`
 }
 
 type hookSpecificOutputPayload struct {
@@ -247,52 +258,7 @@ type permissionHookResponse struct {
 }
 
 // BuildPermissionHookOutput encodes the verified Claude Code PermissionRequest
-// hook stdout JSON for allow/deny decisions. updatedInput is accepted ONLY for
-// AskUserQuestion allow decisions (carrying the user's answers) and rejected
-// for every other tool and for deny decisions.
+// hook stdout JSON for allow/deny decisions without updatedPermissions.
 func BuildPermissionHookOutput(toolName, behavior, message string, updatedInput json.RawMessage) (json.RawMessage, error) {
-	behavior = strings.TrimSpace(behavior)
-	trimmedInput := bytes.TrimSpace(updatedInput)
-	switch behavior {
-	case PermissionBehaviorAllow:
-		d := hookDecisionPayload{Behavior: PermissionBehaviorAllow}
-		if toolName == "AskUserQuestion" {
-			if len(trimmedInput) == 0 || trimmedInput[0] != '{' || !json.Valid(trimmedInput) {
-				return nil, fmt.Errorf("AskUserQuestion allow requires valid updatedInput object")
-			}
-			d.UpdatedInput = trimmedInput
-		} else if len(trimmedInput) > 0 {
-			return nil, fmt.Errorf("updatedInput is only allowed for AskUserQuestion")
-		}
-		b, err := json.Marshal(permissionHookResponse{
-			HookSpecificOutput: hookSpecificOutputPayload{
-				HookEventName: "PermissionRequest",
-				Decision:      d,
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		return json.RawMessage(b), nil
-	case PermissionBehaviorDeny:
-		if len(trimmedInput) > 0 {
-			return nil, fmt.Errorf("updatedInput is not allowed for deny")
-		}
-		d := hookDecisionPayload{
-			Behavior: PermissionBehaviorDeny,
-			Message:  strings.TrimSpace(message),
-		}
-		b, err := json.Marshal(permissionHookResponse{
-			HookSpecificOutput: hookSpecificOutputPayload{
-				HookEventName: "PermissionRequest",
-				Decision:      d,
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		return json.RawMessage(b), nil
-	default:
-		return nil, fmt.Errorf("invalid permission behavior %q", behavior)
-	}
+	return BuildPermissionHookOutputWithPermissions(toolName, behavior, message, updatedInput, nil)
 }

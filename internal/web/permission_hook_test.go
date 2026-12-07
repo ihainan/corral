@@ -30,6 +30,19 @@ import (
 	"github.com/ihainan/corral/internal/vault"
 )
 
+func setSendAlertHook(t *testing.T, fn func(userID int64, note notify.Note) bool) {
+	t.Helper()
+	notifyTimingMu.Lock()
+	orig := sendAlertHook
+	sendAlertHook = fn
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		sendAlertHook = orig
+		notifyTimingMu.Unlock()
+	})
+}
+
 func testPermVault(t *testing.T, seed byte) *vault.Vault {
 	t.Helper()
 	v, err := vault.New(bytes.Repeat([]byte{seed}, 32))
@@ -1426,8 +1439,7 @@ func TestPermissionHookSubagentNotificationOnRegistration(t *testing.T) {
 		notes []notify.Note
 		gotCh = make(chan notify.Note, 8)
 	)
-	origSendHook := sendAlertHook
-	sendAlertHook = func(userID int64, note notify.Note) bool {
+	setSendAlertHook(t, func(userID int64, note notify.Note) bool {
 		if userID != uid {
 			return false
 		}
@@ -1436,8 +1448,7 @@ func TestPermissionHookSubagentNotificationOnRegistration(t *testing.T) {
 		mu.Unlock()
 		gotCh <- note
 		return true
-	}
-	t.Cleanup(func() { sendAlertHook = origSendHook })
+	})
 
 	tgt := permLaunchTarget{
 		OwnerID:        uid,

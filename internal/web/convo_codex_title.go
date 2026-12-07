@@ -50,12 +50,8 @@ func (s *Server) codexWaits(ctx context.Context, sess *term.Session, st *convoSt
 	return waits
 }
 
-// codexTitleCommand prints a tmux pane's title (pane: an id of tmux's,
+// codexTitleForSession prints a tmux pane's title (pane: an id of tmux's,
 // validated as the bind's), after verifying bound server/session/pane identity.
-func codexTitleCommand(pane string) string {
-	return codexTitleCommandWithTmux(pane, tmuxTargetID{})
-}
-
 func codexTitleForSession(sess *term.Session, pane string) string {
 	return codexTitleCommandWithTmux(pane, tmuxTargetOf(sess))
 }

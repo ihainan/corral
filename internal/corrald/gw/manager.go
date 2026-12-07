@@ -85,19 +85,20 @@ type ManagerConfig struct {
 	WatchRPCTimeout       time.Duration
 
 	// Callbacks (optional; can also be set via SetWatchCallbacks / SetAgentStatusCallbacks).
-	OnAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
-	OnCoverageChanged  func(hostIDs []int64)
-	OnAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	OnHostDisconnected   func(refs []HostUserRef)
+	OnAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	OnCoverageChanged     func(hostIDs []int64)
+	OnAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	OnHostDisconnected    func(refs []HostUserRef)
 	OnPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	OnPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	OnPermissionSyncBegin func() uint64
 	OnPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	HasNotifyDemand      func(userID, hostID int64) bool
-	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
+	HasNotifyDemand       func(userID, hostID int64) bool
+	PerfCompare           func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
 	// Test hooks (nil in production).
 	ProbeOverride            func(ctx context.Context, c *ssh.Client) (*HostProbe, error)
+	ManifestOverride         func(ctx context.Context, c *ssh.Client, binPath string) (proto.Manifest, error)
 	InstanceTokenOverride    func(ctx context.Context, c *ssh.Client, tokenPath string) (string, error)
 	VerifySHA256Hook         func(actual string) string
 	OnEvent                  func(fingerprint, sshUser string, ev proto.Event)
@@ -136,9 +137,28 @@ type ConsentInfo struct {
 }
 
 type ScopeChangeInfo struct {
-	TargetVersion string   `json:"target_version,omitempty"`
-	Added         []string `json:"added"`
-	Summary       string   `json:"summary,omitempty"`
+	TargetVersion    string   `json:"target_version,omitempty"`
+	Added            []string `json:"added"`
+	Summary          string   `json:"summary,omitempty"`
+	ManifestHash     string   `json:"manifest_hash,omitempty"`
+	BaseManifestHash string   `json:"base_manifest_hash,omitempty"`
+}
+
+type AutoAddedScopeEntry struct {
+	Version string   `json:"version,omitempty"`
+	Added   []string `json:"added"`
+	At      int64    `json:"at"`
+}
+
+type PendingScopeChange struct {
+	HostID           int64    `json:"host_id"`
+	HostName         string   `json:"host_name"`
+	TargetVersion    string   `json:"target_version"`
+	Added            []string `json:"added"`
+	Summary          string   `json:"summary,omitempty"`
+	ManifestHash     string   `json:"manifest_hash,omitempty"`
+	BaseManifestHash string   `json:"base_manifest_hash,omitempty"`
+	CanConsent       bool     `json:"can_consent"`
 }
 
 type OpView struct {
@@ -166,26 +186,27 @@ type opDetailPayload struct {
 }
 
 type StatusResponse struct {
-	State                 string            `json:"state"`
-	Version               string            `json:"version,omitempty"`
-	Release               int64             `json:"release,omitempty"`
-	GatewayVersion        string            `json:"gateway_version,omitempty"`
-	ManifestHash          string            `json:"manifest_hash,omitempty"`
-	EstimatedSizeMB       int               `json:"estimated_size_mb,omitempty"`
-	AgentsCount           *int              `json:"agents_count,omitempty"`
-	LastOKAt              int64             `json:"last_ok_at,omitempty"`
-	Running               *RunningInfo      `json:"running"`
-	Users                 *UsersInfo        `json:"users"`
-	Consent               *ConsentInfo      `json:"consent"`
-	Op                    *OpView           `json:"op"`
-	Caps                  map[string]string `json:"caps"`
-	ScopeChange           *ScopeChangeInfo  `json:"scope_change"`
-	Error                 *OpFailure        `json:"error"`
-	AdminDisabled         bool              `json:"admin_disabled"`
-	Files                 []string          `json:"files"`
-	CanReplaceWithGateway bool              `json:"can_replace_with_gateway,omitempty"`
-	MachineID             string            `json:"machine_id,omitempty"`
-	PerfComparison        []PerfCompareItem `json:"perf_comparison,omitempty"`
+	State                 string                `json:"state"`
+	Version               string                `json:"version,omitempty"`
+	Release               int64                 `json:"release,omitempty"`
+	GatewayVersion        string                `json:"gateway_version,omitempty"`
+	ManifestHash          string                `json:"manifest_hash,omitempty"`
+	EstimatedSizeMB       int                   `json:"estimated_size_mb,omitempty"`
+	AgentsCount           *int                  `json:"agents_count,omitempty"`
+	LastOKAt              int64                 `json:"last_ok_at,omitempty"`
+	Running               *RunningInfo          `json:"running"`
+	Users                 *UsersInfo            `json:"users"`
+	Consent               *ConsentInfo          `json:"consent"`
+	Op                    *OpView               `json:"op"`
+	Caps                  map[string]string     `json:"caps"`
+	ScopeChange           *ScopeChangeInfo      `json:"scope_change"`
+	Error                 *OpFailure            `json:"error"`
+	AdminDisabled         bool                  `json:"admin_disabled"`
+	Files                 []string              `json:"files"`
+	CanReplaceWithGateway bool                  `json:"can_replace_with_gateway,omitempty"`
+	MachineID             string                `json:"machine_id,omitempty"`
+	PerfComparison        []PerfCompareItem     `json:"perf_comparison,omitempty"`
+	AutoAddedScopes       []AutoAddedScopeEntry `json:"auto_added_scopes,omitempty"`
 }
 
 // DeleteCorraldOutcome is returned inside DELETE /api/hosts/{id}.
@@ -218,10 +239,6 @@ type connKey struct {
 	Username       string
 	SharedID       uint64
 	IsolatedHostID int64
-}
-
-func (k connKey) valid() bool {
-	return k.Fingerprint != "" && k.Username != "" && (k.SharedID > 0 || k.IsolatedHostID > 0)
 }
 
 func (k connKey) shareable() bool {
@@ -332,9 +349,6 @@ type sharedConn struct {
 	prevRelease      int64
 	prevRelTarget    string
 
-	// Pending scope change detected against current Dist.
-	scopeChange *ScopeChangeInfo
-
 	// Per-capability consecutive failure tracking & local degradation (spec §9).
 	capFailures map[string]int
 	capDegraded map[string]bool
@@ -350,6 +364,15 @@ type sharedConn struct {
 	watchUnsubDue       bool
 	watchReconciling    bool
 	watchReconcileAgain bool
+
+	// Codex app-server watched threads merged across all host records sharing
+	// this corrald connection (versioned per connection).
+	codexMu         sync.Mutex
+	codexByHost     map[int64][]proto.CodexWatchThread
+	codexSeq        uint64
+	codexLastAckSeq uint64
+	codexLastClient *Client
+	codexLastSent   []proto.CodexWatchThread
 
 	// Lifecycle coordination.
 	intentionalClose bool
@@ -369,6 +392,7 @@ func newSharedConn(key connKey) *sharedConn {
 		capFailures:       make(map[string]int),
 		capDegraded:       make(map[string]bool),
 		watchCoveredHosts: make(map[int64]struct{}),
+		codexByHost:       make(map[int64][]proto.CodexWatchThread),
 		stopCh:            make(chan struct{}),
 	}
 }
@@ -426,29 +450,32 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu            sync.RWMutex
-	onAgentChanged       func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged    func(hostIDs []int64)
-	onAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected   func(refs []HostUserRef)
+	watchCbMu             sync.RWMutex
+	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged     func(hostIDs []int64)
+	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected    func(refs []HostUserRef)
 	onPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	onPermissionSyncBegin func() uint64
 	onPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	hasNotifyDemand      func(userID, hostID int64) bool
+	hasNotifyDemand       func(userID, hostID int64) bool
+	onScopeAutoExtended   func(userID, hostID int64, hostName, fromVer, toVer, manifestHash string, added []string)
+	onScopeConsentNeeded  func(userID, hostID int64, hostName, targetVer, manifestHash string, added []string)
 
-	mu             sync.Mutex
-	nextSharedID   uint64
-	conns          map[connKey]*sharedConn
-	hostConn       map[int64]connKey
-	watchers       map[any]*watchRegistration
-	hostExtraLogs  map[int64]map[string]struct{}
-	opsByHost      map[int64]*runningOp
-	opsByAcct      map[accountKey]*runningOp
-	acctRemoveSeq  uint64
-	acctRemovedSeq map[accountKey]uint64
-	closed         bool
-	wg             sync.WaitGroup
+	mu               sync.Mutex
+	nextSharedID     uint64
+	conns            map[connKey]*sharedConn
+	hostConn         map[int64]connKey
+	pendingColdStart map[int64]*coldStartPending
+	watchers         map[any]*watchRegistration
+	hostExtraLogs    map[int64]map[string]struct{}
+	opsByHost        map[int64]*runningOp
+	opsByAcct        map[accountKey]*runningOp
+	acctRemoveSeq    uint64
+	acctRemovedSeq   map[accountKey]uint64
+	closed           bool
+	wg               sync.WaitGroup
 }
 
 // NewManager creates a corrald gateway Manager.
@@ -540,6 +567,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		hasNotifyDemand:        cfg.HasNotifyDemand,
 		conns:                  make(map[connKey]*sharedConn),
 		hostConn:               make(map[int64]connKey),
+		pendingColdStart:       make(map[int64]*coldStartPending),
 		watchers:               make(map[any]*watchRegistration),
 		hostExtraLogs:          make(map[int64]map[string]struct{}),
 		opsByHost:              make(map[int64]*runningOp),
@@ -667,19 +695,37 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 	}
 	// Enforce consented manifest scope against actual running daemon manifest (Item 6).
 	if sc.hello != nil {
-		if consented, hasConsented := parseManifestJSON(ch.ManifestJSON); hasConsented {
+		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
+		isCodexCap := capName == proto.MethodCodexWatchThreads || capName == proto.ReadCodexAppServer
+		isOpenCodeCap := capName == proto.ReadOpenCodeService || capName == proto.EgressOpenCodeLocal
+		if hasConsented {
 			if !CapAllowedByScope(consented, sc.hello.Manifest, capName) {
 				return nil, nil, false
 			}
+			if isCodexCap && !manifestHasCodexAppServer(consented) {
+				return nil, nil, false
+			}
+			if isOpenCodeCap && !manifestHasOpenCodeService(consented) {
+				return nil, nil, false
+			}
+		} else if isCodexCap || isOpenCodeCap {
+			// Missing or unparseable consented manifest must never silently
+			// authorize Codex app-server or OpenCode local service capabilities.
+			return nil, nil, false
 		}
 	}
 	if capName != "" {
-		if sc.capDegraded[capName] {
+		if sc.capDegraded[capName] || (capName == proto.MethodCodexWatchThreads && sc.capDegraded[proto.ActionAnswerCard]) {
 			return nil, nil, false
 		}
 		if sc.health != nil && sc.health.Caps != nil {
 			if st, exists := sc.health.Caps[capName]; exists && st != "ok" {
 				return nil, nil, false
+			}
+			if capName == proto.MethodCodexWatchThreads {
+				if st, exists := sc.health.Caps[proto.ActionAnswerCard]; exists && st != "ok" {
+					return nil, nil, false
+				}
 			}
 		}
 	}
@@ -940,8 +986,9 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 		}
 	}
 
-	// Live connection details (running metrics, caps, scope_change, users).
+	// Live connection details (running metrics, caps, users).
 	var liveHello *proto.HelloResult
+	var scFailed []int64
 	var liveConn bool
 	if canSeeShared && res.State != StateOff && res.State != StateRebind {
 		sc := m.sharedConnForHost(hostID, fp, sshUser)
@@ -969,16 +1016,14 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 				} else if sc.hello != nil {
 					res.Running = &RunningInfo{PID: sc.hello.PID}
 				}
-				if sc.scopeChange != nil {
-					cp := *sc.scopeChange
-					cp.Added = slices.Clone(sc.scopeChange.Added)
-					res.ScopeChange = &cp
+				if sc.hello != nil {
+					cp := *sc.hello
+					liveHello = &cp
 				}
 			}
+			scFailed = slices.Clone(sc.failedReleases)
 			var remoteClients []proto.ClientInfo
 			if sc.hello != nil {
-				cp := *sc.hello
-				liveHello = &cp
 				remoteClients = slices.Clone(sc.hello.Clients)
 			}
 			sc.mu.Unlock()
@@ -994,29 +1039,31 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 		res.State = StateStopped
 	}
 
-	// Compare running daemon's actual manifest against this user's consented manifest (Item 6).
-	if res.State != StateOff && res.State != StateIncompatible && res.State != StateRemoving && res.State != StateRemovePending {
-		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
-		if hasConsented && liveHello != nil {
-			if added := proto.ScopeGrew(consented, liveHello.Manifest); len(added) > 0 {
-				res.ScopeChange = &ScopeChangeInfo{
-					TargetVersion: liveHello.Version,
-					Added:         added,
-				}
-				if liveHello.Release >= dist.Release {
-					if mh, herr := proto.ManifestSHA256(liveHello.Manifest); herr == nil && mh != "" {
-						res.ManifestHash = mh
-					}
-				}
+	// Compute high-risk scope consent strictly per host so delta and manifest_hash
+	// always come from the exact same (consented, target) pair.
+	if res.State != StateOff && res.State != StateIncompatible && res.State != StateRemoving && res.State != StateRemovePending && res.State != StateRebind && res.State != StatePaused {
+		if pending := m.computeHostScopeConsent(ch, liveHello, dist, scFailed); pending != nil {
+			res.ScopeChange = &ScopeChangeInfo{
+				TargetVersion:    pending.TargetVersion,
+				Added:            slices.Clone(pending.Added),
+				ManifestHash:     pending.ManifestHash,
+				BaseManifestHash: pending.BaseManifestHash,
+			}
+			if pending.ManifestHash != "" {
+				res.ManifestHash = pending.ManifestHash
 			}
 		}
-		if res.ScopeChange == nil && ch.Release > 0 && hasConsented {
-			dec := DecideUpdate(ch.Release, proto.Protocol, consented, dist.Release, dist.Manifest, ch.FailedReleases, m.protoMin, m.protoMax)
-			if dec.Action == UpdateNeedConsent {
-				res.ScopeChange = &ScopeChangeInfo{
-					TargetVersion: dist.Version,
-					Added:         dec.Added,
-				}
+	}
+
+	if canSeeShared && res.State != StateOff && m.store != nil {
+		if items, aerr := m.store.ListCorraldAutoAddedScopes(ctx, hostID); aerr == nil && len(items) > 0 {
+			res.AutoAddedScopes = make([]AutoAddedScopeEntry, 0, len(items))
+			for _, it := range items {
+				res.AutoAddedScopes = append(res.AutoAddedScopes, AutoAddedScopeEntry{
+					Version: it.ToVersion,
+					Added:   it.Added,
+					At:      it.CreatedAt,
+				})
 			}
 		}
 	}
@@ -1122,6 +1169,7 @@ func (m *Manager) StartInstall(ctx context.Context, userID, hostID int64, corral
 		cancel()
 		return nil, err
 	}
+	_ = m.store.ClearCorraldAutoAddedScopes(ctx, hostID)
 
 	view := m.toOpView(op)
 	m.wg.Add(1)
@@ -1239,11 +1287,18 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			delete(m.hostConn, hostID)
 		}
 		m.mu.Unlock()
-		var client *Client
+		var (
+			client  *Client
+			hasFeat bool
+			empty   bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 			delete(sc.hostRefs, hostID)
+			empty = len(sc.hostRefs) == 0
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		m.notifyHostDisconnected([]HostUserRef{{
 			HostID:      hostID,
 			UserID:      userID,
@@ -1300,11 +1355,10 @@ func (m *Manager) Resume(ctx context.Context, userID, hostID int64, corralUser s
 	if m.AdminDisabled() {
 		return ErrAdminDisabled
 	}
-	ch, err := m.store.CorraldHost(ctx, userID, hostID)
-	if err != nil {
+	if _, err := m.store.CorraldHost(ctx, userID, hostID); err != nil {
 		return ErrInvalidState
 	}
-	ch, err = m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
+	ch, err := m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
 	if err != nil {
 		return err
 	}
@@ -1427,6 +1481,10 @@ func (m *Manager) StartRemove(ctx context.Context, userID, hostID int64) (*OpVie
 // StartUpdate starts an explicit user-approved update (after scope growth or
 // when replacing an incompatible daemon with the gateway's bundled version).
 func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralUser, manifestHash string, replace bool) (*OpView, error) {
+	return m.StartUpdateWithBase(ctx, userID, hostID, corralUser, manifestHash, "", replace)
+}
+
+func (m *Manager) StartUpdateWithBase(ctx context.Context, userID, hostID int64, corralUser, manifestHash, baseManifestHash string, replace bool) (*OpView, error) {
 	dist := m.Dist()
 	if dist == nil {
 		return nil, ErrUnavailable
@@ -1435,11 +1493,16 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		return nil, ErrAdminDisabled
 	}
 	manifestHash = strings.TrimSpace(manifestHash)
+	baseManifestHash = strings.TrimSpace(baseManifestHash)
 	if manifestHash == "" {
 		return nil, ErrManifestRequired
 	}
 	ch, err := m.store.CorraldHost(ctx, userID, hostID)
 	if err != nil {
+		return nil, ErrInvalidState
+	}
+	// Refuse consent/update when the user has paused corrald on this host.
+	if EffectiveUserState(toSnapshot(ch), userID) == StatePaused || slices.Contains(ch.PausedUsers, userID) {
 		return nil, ErrInvalidState
 	}
 
@@ -1451,87 +1514,164 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		sshUser = ch.BoundUsername
 	}
 
-	// Check whether the user is consenting to an expanded manifest of an already
-	// running daemon installed by a newer gateway (Item 6, C-1).
-	// Must acquire operation ownership and use conditional DB updates so it can
-	// never overwrite a concurrent withdrawal-first remove.
-	if !replace {
-		if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
-			sc.mu.Lock()
-			liveHello := sc.hello
-			sc.mu.Unlock()
-			if liveHello != nil && liveHello.Release >= dist.Release {
-				liveHash, _ := proto.ManifestSHA256(liveHello.Manifest)
-				if manifestHash == liveHash {
-					tr := Transition(toSnapshot(ch), Event{Kind: EvUpdateStart})
-					if !tr.Allowed {
-						return nil, ErrInvalidState
-					}
-					acct := accountKey{Fingerprint: fp, Username: sshUser}
-					opID := newHexID()
-					op := &store.CorraldOp{
-						ID:         opID,
-						HostID:     hostID,
-						AccountKey: store.CorraldAccountKey(fp, sshUser),
-						Kind:       OpUpdate,
-						State:      OpRunning,
-						Step:       "verify",
-						CreatedBy:  userID,
-					}
-					rop := &runningOp{opID: opID, hostID: hostID, acct: acct, kind: OpUpdate, step: "verify", done: make(chan struct{})}
-					if err := m.registerRunningOp(rop); err != nil {
-						return nil, err
-					}
-					defer func() {
-						close(rop.done)
-						m.clearRunningOp(rop)
-					}()
-					if err := m.store.CreateCorraldOp(ctx, op, false); err != nil {
-						return nil, err
-					}
-					claimed, err := m.store.ClaimCorraldHostOp(ctx, hostID, opID, "", "")
-					if err != nil {
-						op.State = OpFailed
-						op.ErrorCode = "other"
-						_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
-						return nil, err
-					}
-					if !claimed {
-						op.State = OpCancelled
-						_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
-						return nil, ErrInvalidState
-					}
-					opFinalized := false
-					defer func() {
-						if !opFinalized {
-							// B-3: Always release active_op_id and finalize op atomically
-							// on failure, context cancel, or panic so host is never wedged.
-							op.State = OpFailed
-							if op.ErrorCode == "" {
-								op.ErrorCode = "other"
-							}
-							if released, _ := m.store.ReleaseCorraldHostOpAndFinish(context.Background(), hostID, op, ""); !released {
-								_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
-							}
-						}
-					}()
-					if m.cfg.AfterScopeClaim != nil {
-						m.cfg.AfterScopeClaim(hostID, opID)
-					}
-					mb, _ := proto.MarshalManifest(liveHello.Manifest)
-					committed, err := m.store.CommitCorraldManifestAndOp(ctx, hostID, op, string(mb), liveHello.Version, liveHello.Release)
-					if err != nil {
-						return nil, err
-					}
-					opFinalized = true
-					if !committed {
-						return nil, ErrInvalidState
-					}
-					sc.mu.Lock()
-					sc.scopeChange = nil
-					sc.mu.Unlock()
-					return m.toOpView(op), nil
+	var liveHello *proto.HelloResult
+	var scFailed []int64
+	if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
+		sc.mu.Lock()
+		if sc.client != nil && !sc.client.Closed() && sc.hello != nil {
+			cp := *sc.hello
+			liveHello = &cp
+		}
+		scFailed = slices.Clone(sc.failedReleases)
+		sc.mu.Unlock()
+	}
+
+	storedBaseHash := ""
+	if curConsented, hasCur := parseManifestJSON(ch.ManifestJSON); hasCur {
+		storedBaseHash, _ = proto.ManifestSHA256(curConsented)
+	}
+
+	commitLiveManifest := func(targetHello *proto.HelloResult) (*OpView, error) {
+		tr := Transition(toSnapshot(ch), Event{Kind: EvUpdateStart})
+		if !tr.Allowed {
+			return nil, ErrInvalidState
+		}
+		acct := accountKey{Fingerprint: fp, Username: sshUser}
+		opID := newHexID()
+		op := &store.CorraldOp{
+			ID:         opID,
+			HostID:     hostID,
+			AccountKey: store.CorraldAccountKey(fp, sshUser),
+			Kind:       OpUpdate,
+			State:      OpRunning,
+			Step:       "verify",
+			CreatedBy:  userID,
+		}
+		rop := &runningOp{opID: opID, hostID: hostID, acct: acct, kind: OpUpdate, step: "verify", done: make(chan struct{})}
+		if err := m.registerRunningOp(rop); err != nil {
+			return nil, err
+		}
+		defer func() {
+			close(rop.done)
+			m.clearRunningOp(rop)
+		}()
+		if err := m.store.CreateCorraldOp(ctx, op, false); err != nil {
+			return nil, err
+		}
+		claimed, err := m.store.ClaimCorraldHostOpChecked(ctx, hostID, opID, "", "", ch.ManifestJSON, userID)
+		if err != nil {
+			op.State = OpFailed
+			op.ErrorCode = "other"
+			_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
+			return nil, err
+		}
+		if !claimed {
+			op.State = OpCancelled
+			_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
+			if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil {
+				if fresh.ManifestJSON != ch.ManifestJSON {
+					return nil, ErrManifestChanged
 				}
+				if fresh.ActiveOpID != "" {
+					return nil, store.ErrOpInProgress
+				}
+			}
+			return nil, ErrInvalidState
+		}
+		opFinalized := false
+		defer func() {
+			if !opFinalized {
+				// B-3: Always release active_op_id and finalize op atomically
+				// on failure, context cancel, or panic so host is never wedged.
+				op.State = OpFailed
+				if op.ErrorCode == "" {
+					op.ErrorCode = "other"
+				}
+				if released, _ := m.store.ReleaseCorraldHostOpAndFinish(context.Background(), hostID, op, ""); !released {
+					_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
+				}
+			}
+		}()
+		if m.cfg.AfterScopeClaim != nil {
+			m.cfg.AfterScopeClaim(hostID, opID)
+		}
+		mb, _ := proto.MarshalManifest(targetHello.Manifest)
+		committed, err := m.store.CommitCorraldManifestAndOpChecked(ctx, hostID, op, string(mb), ch.ManifestJSON, targetHello.Version, targetHello.Release, userID)
+		if err != nil {
+			return nil, err
+		}
+		opFinalized = true
+		if !committed {
+			if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil && fresh.ManifestJSON != ch.ManifestJSON {
+				return nil, ErrManifestChanged
+			}
+			return nil, ErrInvalidState
+		}
+		m.setColdStartPending(hostID, nil)
+		return m.toOpView(op), nil
+	}
+
+	if !replace {
+		// Refuse stale dialogs whose base consented manifest no longer matches
+		// the stored record (e.g. another tab updated or already consented).
+		if baseManifestHash != "" && (storedBaseHash == "" || baseManifestHash != storedBaseHash) {
+			return nil, ErrManifestChanged
+		}
+
+		pending := m.computeHostScopeConsent(ch, liveHello, dist, scFailed)
+		if pending != nil {
+			// Server MUST reject any consent whose target or base hash does not
+			// match the exact delta it would show for this host right now.
+			if manifestHash != pending.ManifestHash {
+				return nil, ErrManifestChanged
+			}
+			if pending.BaseManifestHash != "" && baseManifestHash != pending.BaseManifestHash {
+				return nil, ErrManifestChanged
+			}
+			switch pending.Source {
+			case scopeSourceLive:
+				view, err := commitLiveManifest(liveHello)
+				if err == nil {
+					m.reEvaluateGroupUpdateAfterConsent(userID, hostID, corralUser, fp, sshUser)
+				}
+				return view, err
+			case scopeSourceColdInstalled:
+				failed := mergeReleaseLists(ch.FailedReleases, scFailed)
+				if slices.Contains(failed, pending.TargetRelease) {
+					return nil, ErrInvalidState
+				}
+				tr := Transition(toSnapshot(ch), Event{Kind: EvUpdateStart})
+				if !tr.Allowed {
+					return nil, ErrInvalidState
+				}
+				mb, _ := proto.MarshalManifest(pending.TargetManifest)
+				expectedMJ := ch.ManifestJSON
+				return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, false)
+			case scopeSourceDist:
+				failed := mergeReleaseLists(ch.FailedReleases, scFailed)
+				if slices.Contains(failed, dist.Release) {
+					return nil, ErrInvalidState
+				}
+				tr := Transition(toSnapshot(ch), Event{Kind: EvUpdateStart})
+				if !tr.Allowed {
+					return nil, ErrInvalidState
+				}
+				mb, _ := proto.MarshalManifest(dist.Manifest)
+				expectedMJ := ch.ManifestJSON
+				return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, false)
+			}
+		}
+
+		// No pending high-risk scope consent: still allow explicit consent to a
+		// newer already-running daemon's manifest hash if matched exactly.
+		if liveHello != nil && liveHello.Release >= dist.Release {
+			liveHash, _ := proto.ManifestSHA256(liveHello.Manifest)
+			if liveHash != "" && manifestHash == liveHash {
+				view, err := commitLiveManifest(liveHello)
+				if err == nil {
+					m.reEvaluateGroupUpdateAfterConsent(userID, hostID, corralUser, fp, sshUser)
+				}
+				return view, err
 			}
 		}
 	}
@@ -1544,13 +1684,8 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 	// rollback, failed handoff), even when a user confirms an update from a
 	// page that still shows the old prompt: that release only comes back
 	// with a newer gateway release.
-	failed := ch.FailedReleases
-	if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
-		sc.mu.Lock()
-		failed = mergeReleaseLists(failed, sc.failedReleases)
-		sc.mu.Unlock()
-	}
-	if slices.Contains(failed, dist.Release) {
+	failed := mergeReleaseLists(ch.FailedReleases, scFailed)
+	if !replace && slices.Contains(failed, dist.Release) {
 		return nil, ErrInvalidState
 	}
 
@@ -1560,8 +1695,11 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 	}
 
 	mb, _ := proto.MarshalManifest(dist.Manifest)
-	ch.ManifestJSON = string(mb)
-	return m.launchUpdateOp(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), replace)
+	expectedMJ := ""
+	if !replace {
+		expectedMJ = ch.ManifestJSON
+	}
+	return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, replace)
 }
 
 // Retry resets error/restart counters and attempts to reconnect/start corrald.
@@ -1689,6 +1827,16 @@ func (m *Manager) Retry(ctx context.Context, userID, hostID int64, corralUser st
 		probe, cand, _, selErr := m.resolveStartBinary(opCtx, sshClient, probe, hostID, gotFP, gotUser, ch, nil, StartSelectOptions{})
 		if selErr != nil {
 			m.finishOpFail(op, ch, &OpFailure{Code: "start_failed", Detail: selErr.Error(), MachineID: probe.MachineID, KeepInstalled: true})
+			return
+		}
+		if allowed, cerr := m.checkColdStartCandidateScope(opCtx, sshClient, nil, hostID, gotFP, gotUser, cand); !allowed {
+			if cerr != nil {
+				m.finishOpFail(op, ch, &OpFailure{Code: "start_failed", Detail: cerr.Error(), MachineID: probe.MachineID, KeepInstalled: true})
+				return
+			}
+			op.State = OpCancelled
+			op.ErrorCode = ""
+			_, _ = m.store.ReleaseCorraldHostOpAndFinish(context.Background(), hostID, op, StateStopped)
 			return
 		}
 		_, sock, fail := RunServeWithRetry(opCtx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
@@ -2062,6 +2210,14 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
 			}
 			return
+		}
+		if !adopting {
+			if allowed, cerr := m.checkColdStartCandidateScope(ctx, sshClient, nil, hostID, fingerprint, sshUser, cand); !allowed {
+				if cerr != nil {
+					_, _ = m.store.SetCorraldErrorIfIdle(ctx, hostID, encodeLastError(&OpFailure{Code: "start_failed", Detail: cerr.Error(), MachineID: probe.MachineID}))
+				}
+				return
+			}
 		}
 		_, startedSock, fail := RunServeWithRetry(ctx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
 		if fail != nil {
@@ -2651,6 +2807,7 @@ func (m *Manager) tryAttachInstallToLiveConn(ctx context.Context, rop *runningOp
 		sc.mu.Lock()
 		delete(sc.hostRefs, hostID)
 		sc.mu.Unlock()
+		m.forgetCodexHostOnConn(sc, hostID, nil, false, false)
 		forgetOnAbort()
 		return false
 	}
@@ -2779,7 +2936,7 @@ func (m *Manager) runInstallWithSSH(ctx context.Context, rop *runningOp, op *sto
 		}
 	}
 
-	_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+	_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 	if sfail != nil {
 		if sfail.Code == "cancelled" || isCancelled() {
 			m.finishOpCancelled(op, ch)
@@ -2986,6 +3143,7 @@ func (m *Manager) runRemoveOp(ctx context.Context, rop *runningOp, op *store.Cor
 		op.ErrorCode = ""
 		op.Detail = encodeOpDetail(opDetailPayload{Result: "removed"})
 		_, _ = m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
+		_ = m.store.ClearCorraldAutoAddedScopes(context.Background(), hostID)
 	case "partial":
 		fail := &OpFailure{Code: "partial", Left: out.Left}
 		ch.State = StateError
@@ -3024,6 +3182,10 @@ func (m *Manager) markRemovePending(op *store.CorraldOp, ch *store.CorraldHost, 
 }
 
 func (m *Manager) launchUpdateOp(ctx context.Context, userID, hostID int64, corralUser, fp, sshUser string, ch *store.CorraldHost, dist *Dist, manifestJSON string, replace bool) (*OpView, error) {
+	return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, manifestJSON, "", 0, replace)
+}
+
+func (m *Manager) launchUpdateOpChecked(ctx context.Context, userID, hostID int64, corralUser, fp, sshUser string, ch *store.CorraldHost, dist *Dist, manifestJSON, expectedManifestJSON string, rejectPausedUserID int64, replace bool) (*OpView, error) {
 	if fp == "" {
 		fp = ch.BoundFingerprint
 	}
@@ -3056,7 +3218,7 @@ func (m *Manager) launchUpdateOp(ctx context.Context, userID, hostID int64, corr
 		return nil, err
 	}
 
-	claimed, err := m.store.ClaimCorraldHostOp(ctx, hostID, opID, StateUpdating, manifestJSON)
+	claimed, err := m.store.ClaimCorraldHostOpChecked(ctx, hostID, opID, StateUpdating, manifestJSON, expectedManifestJSON, rejectPausedUserID)
 	if err != nil || !claimed {
 		op.State = OpCancelled
 		if err != nil {
@@ -3070,8 +3232,18 @@ func (m *Manager) launchUpdateOp(ctx context.Context, userID, hostID int64, corr
 		if err != nil {
 			return nil, err
 		}
+		if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil {
+			if expectedManifestJSON != "" && fresh.ManifestJSON != expectedManifestJSON {
+				return nil, ErrManifestChanged
+			}
+			if fresh.ActiveOpID != "" {
+				return nil, store.ErrOpInProgress
+			}
+		}
 		return nil, ErrInvalidState
 	}
+	// Only consume any pending cold-start consent AFTER the operation is claimed.
+	m.setColdStartPending(hostID, nil)
 	ch.State = StateUpdating
 	ch.ActiveOpID = opID
 	ch.LastError = ""
@@ -3181,13 +3353,15 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		return
 	}
 
-	// Replace mode (from incompatible state): stop current daemon, install non-upgrade, start.
+	// Replace mode (from incompatible state or explicit gateway replacement):
+	// stop current daemon, install with --replace so the shared symlink switches
+	// even to a lower release, then start.
 	if replace {
 		if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
 			m.closeSharedConn(sc, true)
 		}
 		_, _ = runSSH(ctx, sshClient, StopCommand(probe.CurrentBin), 4096, sshx.ExecOptions{})
-		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{Replace: true}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 		if sfail != nil {
 			if isCancelled() {
 				return
@@ -3196,6 +3370,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			ch.LastError = encodeLastError(sfail)
 			op.State = OpFailed
 			op.ErrorCode = sfail.Code
+			op.Detail = encodeOpDetail(opDetailPayload{Message: sfail.Detail, Left: sfail.Left})
 			_, _ = m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
 			return
 		}
@@ -3272,7 +3447,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	}
 
 	runColdStartUpgrade := func() {
-		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, false, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+		_, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 		if sfail != nil {
 			if sfail.Code == "cancelled" || isCancelled() {
 				return
@@ -3350,6 +3525,19 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		if isCancelled() {
 			return
 		}
+		// Inspect the selected binary's manifest BEFORE starting it (e.g. a
+		// higher release installed by another gateway): if any host in the
+		// sharing group has a high-risk delta, do NOT start it.
+		if allowed, cerr := m.checkColdStartCandidateScope(ctx, sshClient, sc, hostID, fp, sshUser, cand); !allowed {
+			if cerr != nil {
+				m.finishUpdateFailError(op, ch, attemptedVer, probe.MachineID, cerr.Error())
+				return
+			}
+			op.State = OpCancelled
+			op.ErrorCode = ""
+			_, _ = m.store.ReleaseCorraldHostOpAndFinish(context.Background(), hostID, op, StateStopped)
+			return
+		}
 		_, sock, serveFail := RunServeWithRetry(ctx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
 		if serveFail != nil {
 			// B-4: Attribute failure to the ACTUAL started release (cand.Release),
@@ -3389,13 +3577,17 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		// Arm crash-loop rollback window using ONLY the actual running hello
 		// version/release and window start time (rollback target is computed
 		// dynamically at rollback time by SelectStartBinary).
+		oldManifestJSON := ch.ManifestJSON
 		var coldActualVer string
 		var coldActualRel int64
-		if curSC := m.sharedConnForHost(hostID, fp, sshUser); curSC != nil {
+		var coldHello *proto.HelloResult
+		curSC := m.sharedConnForHost(hostID, fp, sshUser)
+		if curSC != nil {
 			curSC.mu.Lock()
 			newHello := curSC.hello
 			curSC.mu.Unlock()
 			if newHello != nil {
+				coldHello = newHello
 				coldActualVer = newHello.Version
 				coldActualRel = newHello.Release
 				readyTime := time.Now()
@@ -3409,7 +3601,6 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 					curSC.prevVersion = ""
 					curSC.prevRelease = 0
 					curSC.prevRelTarget = ""
-					curSC.scopeChange = nil
 					curSC.mu.Unlock()
 					_ = m.store.UpdateCorraldCrashWindowByBinding(
 						context.Background(), hostID, fp, sshUser,
@@ -3418,13 +3609,45 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 				}
 			}
 		}
+		m.setColdStartPending(hostID, nil)
 		op.State = OpDone
 		if updated, _ := m.store.UpdateCorraldOpIfActive(context.Background(), op); updated {
 			if coldActualVer == "" {
 				coldActualVer = dist.Version
 				coldActualRel = dist.Release
 			}
-			m.recordUpdateNotices(hostID, fp, sshUser, prevVer, coldActualVer, coldActualRel, true)
+			var autoAdded []string
+			// Always compute auto-extension strictly from the manifest the daemon
+			// really runs (coldHello.Manifest), unioned onto oldConsented (never
+			// lowering budgets or using Dist.Manifest).
+			if coldHello != nil && coldHello.Manifest.Schema > 0 {
+				if oldConsented, hasOld := parseManifestJSON(oldManifestJSON); hasOld {
+					if nextManifest, diff := proto.ExtendManifestWithLowRisk(oldConsented, coldHello.Manifest); len(diff) > 0 {
+						if mb, merr := proto.MarshalManifest(nextManifest); merr == nil {
+							_, hostName, _ := m.store.HostMeta(context.Background(), hostID)
+							casOK, _ := m.store.ApplyCorraldAutoScopeExtension(context.Background(), store.CorraldAutoScopeExtendParams{
+								HostID:               hostID,
+								HostName:             hostName,
+								ExpectedManifestJSON: oldManifestJSON,
+								NextManifestJSON:     string(mb),
+								BoundFingerprint:     ch.BoundFingerprint,
+								BoundUsername:        ch.BoundUsername,
+								BoundGateway:         ch.BoundGateway,
+								FromVersion:          prevVer,
+								ToVersion:            coldActualVer,
+								Added:                diff,
+							})
+							if casOK {
+								ch.ManifestJSON = string(mb)
+								autoAdded = diff
+							}
+						}
+					}
+				}
+				m.postAutoScopeNotifyAndSyncPeers(curSC, hostID, prevVer, coldActualVer, coldActualRel, coldHello.Manifest, autoAdded, true)
+			} else {
+				m.recordUpdateNotices(curSC, hostID, prevVer, coldActualVer, coldActualRel, true, nil)
+			}
 		}
 	}
 
@@ -3434,7 +3657,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	}
 
 	// Live daemon present: stage & install with --upgrade (symlink untouched until v2 READY).
-	installedBin, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, true, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
+	installedBin, sfail := StageAndInstallWithRetry(ctx, sshClient, dist, probe, bin, op.ID, m.gatewayID, corralUser, InstallOptions{Upgrade: true}, m.busyRetry, setStep, isCancelled, m.cfg.VerifySHA256Hook)
 	if sfail != nil {
 		if sfail.Code == "cancelled" || isCancelled() {
 			return
@@ -3586,8 +3809,8 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	readyTime := time.Now()
 	sc.mu.Lock()
 	newHello := sc.hello
-	sc.scopeChange = nil
 	sc.mu.Unlock()
+	m.setColdStartPending(hostID, nil)
 
 	actualVer := ""
 	actualRel := int64(0)
@@ -3615,6 +3838,42 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 	sc.prevRelease = 0
 	sc.prevRelTarget = ""
 	sc.mu.Unlock()
+
+	notifiedVer := actualVer
+	notifiedRel := actualRel
+	if notifiedVer == "" {
+		notifiedVer = dist.Version
+		notifiedRel = dist.Release
+	}
+
+	// Compute low-risk auto-extension strictly from newHello.Manifest (never
+	// dist.Manifest), unioned onto the existing consented manifest so nothing
+	// (budgets, old reads) is ever lowered, and persist manifest + audit +
+	// history in the SAME transaction as op finalization.
+	oldManifestJSON := ch.ManifestJSON
+	var autoAdded []string
+	var autoAudit *store.CorraldAutoScopeAudit
+	if newHello != nil && newHello.Manifest.Schema > 0 {
+		if oldConsented, hasOld := parseManifestJSON(oldManifestJSON); hasOld {
+			if nextManifest, diff := proto.ExtendManifestWithLowRisk(oldConsented, newHello.Manifest); len(diff) > 0 {
+				if mb, merr := proto.MarshalManifest(nextManifest); merr == nil {
+					_, hostName, _ := m.store.HostMeta(context.Background(), hostID)
+					ch.ManifestJSON = string(mb)
+					autoAdded = diff
+					autoAudit = &store.CorraldAutoScopeAudit{
+						HostName:             hostName,
+						FromVersion:          prevVer,
+						ToVersion:            notifiedVer,
+						Added:                diff,
+						ExpectedManifestJSON: oldManifestJSON,
+						BoundFingerprint:     ch.BoundFingerprint,
+						BoundUsername:        ch.BoundUsername,
+						BoundGateway:         ch.BoundGateway,
+					}
+				}
+			}
+		}
+	}
 
 	ch.State = StateRunning
 	if actualVer != "" {
@@ -3654,7 +3913,12 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			return
 		}
 	}
-	finalizedOK, _ := m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
+	var finalizedOK bool
+	if autoAudit != nil {
+		finalizedOK, _ = m.store.FinalizeCorraldOpWithHostAndAutoScope(context.Background(), op, ch, autoAudit)
+	} else {
+		finalizedOK, _ = m.store.FinalizeCorraldOpWithHost(context.Background(), op, ch)
+	}
 	m.policyMu.RUnlock()
 	if finalizedOK {
 		// Persist post-update crash window across all peers sharing this account (Item 22).
@@ -3662,13 +3926,11 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			context.Background(), hostID, fp, sshUser,
 			win.ReadyAt, win.TargetVer, win.TargetRel, "", 0, "", 0,
 		)
-		notifiedVer := actualVer
-		notifiedRel := actualRel
-		if notifiedVer == "" {
-			notifiedVer = dist.Version
-			notifiedRel = dist.Release
+		if newHello != nil && newHello.Manifest.Schema > 0 {
+			m.postAutoScopeNotifyAndSyncPeers(sc, hostID, prevVer, notifiedVer, notifiedRel, newHello.Manifest, autoAdded, true)
+		} else {
+			m.recordUpdateNotices(sc, hostID, prevVer, notifiedVer, notifiedRel, true, nil)
 		}
-		m.recordUpdateNotices(hostID, fp, sshUser, prevVer, notifiedVer, notifiedRel, true)
 	}
 	if sc != nil {
 		m.scheduleWatchReconcile(sc)
@@ -3724,7 +3986,7 @@ func (m *Manager) finishUpdateFailKeepPrev(op *store.CorraldOp, ch *store.Corral
 	finalizedOK, _ := m.store.FinalizeCorraldOpErrorWithHost(context.Background(), op, ch)
 	m.policyMu.RUnlock()
 	if finalizedOK {
-		m.recordUpdateNotices(ch.HostID, ch.BoundFingerprint, ch.BoundUsername, prevVer, targetVer, 0, false)
+		m.recordUpdateNotices(m.sharedConnForHost(ch.HostID, "", ""), ch.HostID, prevVer, targetVer, 0, false, nil)
 	}
 }
 
@@ -4445,6 +4707,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	var oldSSH *ssh.Client
 	var oldRelease func()
 	sc.mu.Lock()
+	isUpdating := sc.updating
 	oldSSH = sc.sshClient
 	oldRelease = sc.sshRelease
 	sc.clearWatchStateLocked()
@@ -4500,6 +4763,9 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	m.scheduleWatchReconcile(sc)
 	m.notifyCoverageForConn(sc)
 	m.syncPermissionsAsync(sc, newClient, hello)
+	if !isUpdating && hello != nil {
+		m.reviewRunningManifestAfterReconnect(sc, hello)
+	}
 	return nil
 }
 
@@ -4600,7 +4866,6 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	prevVer := sc.prevVersion
 	prevRel := sc.prevRelease
 	prevRelTarget := sc.prevRelTarget
-	libDir := sc.libDir
 	stateDir := sc.stateDir
 	homeDir := sc.homeDir
 	uid := sc.uid
@@ -4656,7 +4921,7 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	m.notifyCoverageForConn(sc)
 
 	if triggerRollback {
-		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, libDir, stateDir, sockPath, machineID) {
+		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, stateDir, sockPath, machineID) {
 			return
 		}
 	}
@@ -4740,7 +5005,7 @@ func (m *Manager) attemptPostUpdateRollback(
 	prevRel int64,
 	prevRelTarget, homeDir string,
 	uid int64,
-	libDir, stateDir, sockPath, machineID string,
+	stateDir, sockPath, machineID string,
 ) bool {
 	rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -4799,13 +5064,14 @@ func (m *Manager) attemptPostUpdateRollback(
 		if freshProbe.MachineID != "" {
 			machineID = freshProbe.MachineID
 		}
-		if freshProbe.LibDir != "" {
-			libDir = freshProbe.LibDir
-		}
-		if freshProbe.StateDir != "" {
-			stateDir = freshProbe.StateDir
+		if freshProbe.LibDir != "" || freshProbe.StateDir != "" {
 			sc.mu.Lock()
-			sc.stateDir = freshProbe.StateDir
+			if freshProbe.LibDir != "" {
+				sc.libDir = freshProbe.LibDir
+			}
+			if freshProbe.StateDir != "" {
+				sc.stateDir = freshProbe.StateDir
+			}
 			sc.mu.Unlock()
 		}
 	}
@@ -4880,7 +5146,7 @@ func (m *Manager) attemptPostUpdateRollback(
 	}
 	m.policyMu.RUnlock()
 	if firstHostID > 0 {
-		m.recordUpdateNotices(firstHostID, sc.key.Fingerprint, sc.key.Username, actualVer, badVer, badRel, false)
+		m.recordUpdateNotices(sc, firstHostID, actualVer, badVer, badRel, false, nil)
 	}
 	return true
 }
@@ -4932,6 +5198,9 @@ func (m *Manager) tryRestartSharedConn(sc *sharedConn, refs []*hostRef) bool {
 	if m.AdminDisabled() {
 		return false
 	}
+	if allowed, _ := m.checkColdStartCandidateScope(rctx, sshClient, sc, firstHostID, sc.key.Fingerprint, sc.key.Username, cand); !allowed {
+		return false
+	}
 	_, sock, fail := RunServeWithRetry(rctx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
 	if fail != nil {
 		return false
@@ -4980,20 +5249,82 @@ func (m *Manager) evaluateUpdateAfterConnect(
 	if err != nil {
 		return
 	}
+	switch ch.State {
+	case "", StateOff, StateRemoving, StateRemovePending, StateRebind, StateInstalling, StateUpdating:
+		return
+	}
+	if !CheckBinding(toSnapshot(ch), fp, sshUser, m.gatewayID) {
+		return
+	}
+	m.setColdStartPending(hostID, nil)
+
 	consented, ok := parseManifestJSON(ch.ManifestJSON)
 	if !ok {
-		consented = hello.Manifest
-	}
-	// If the currently running daemon ALREADY grew beyond consented scope (Item 6),
-	// surface scope_change and do NOT auto-update until the user consents.
-	if runningAdded := proto.ScopeGrew(consented, hello.Manifest); len(runningAdded) > 0 {
-		sc.mu.Lock()
-		sc.scopeChange = &ScopeChangeInfo{
-			TargetVersion: hello.Version,
-			Added:         runningAdded,
-		}
-		sc.mu.Unlock()
 		return
+	}
+
+	// If the currently running daemon ALREADY grew beyond consented scope (Item 6):
+	// auto-extend when every added item is low risk (union onto consented, in a
+	// single tx with audit + history, refusing rebind/binding drift); on failed
+	// CAS re-read stored record instead of carrying on from hello.Manifest.
+	if runningAdded := proto.ScopeGrew(consented, hello.Manifest); len(runningAdded) > 0 {
+		if proto.AllScopeItemsLowRisk(runningAdded) {
+			nextManifest, actualAdded := proto.ExtendManifestWithLowRisk(consented, hello.Manifest)
+			mb, merr := proto.MarshalManifest(nextManifest)
+			if merr != nil || len(actualAdded) == 0 {
+				return
+			}
+			oldMJ := ch.ManifestJSON
+			fromVer := ch.Version
+			_, hostName, _ := m.store.HostMeta(ctx, hostID)
+			casOK, casErr := m.store.ApplyCorraldAutoScopeExtension(ctx, store.CorraldAutoScopeExtendParams{
+				HostID:               hostID,
+				HostName:             hostName,
+				ExpectedManifestJSON: oldMJ,
+				NextManifestJSON:     string(mb),
+				BoundFingerprint:     ch.BoundFingerprint,
+				BoundUsername:        ch.BoundUsername,
+				BoundGateway:         ch.BoundGateway,
+				FromVersion:          fromVer,
+				ToVersion:            hello.Version,
+				Added:                actualAdded,
+			})
+			if casErr != nil || !casOK {
+				// Re-read the stored record instead of carrying on from hello.Manifest.
+				fresh, ferr := m.store.CorraldHostByID(ctx, hostID)
+				if ferr != nil {
+					return
+				}
+				switch fresh.State {
+				case "", StateOff, StateRemoving, StateRemovePending, StateRebind, StateInstalling, StateUpdating:
+					return
+				}
+				if !CheckBinding(toSnapshot(fresh), fp, sshUser, m.gatewayID) {
+					return
+				}
+				freshConsented, hasFresh := parseManifestJSON(fresh.ManifestJSON)
+				if !hasFresh {
+					return
+				}
+				if stillAdded := proto.ScopeGrew(freshConsented, hello.Manifest); len(stillAdded) > 0 {
+					if !proto.AllScopeItemsLowRisk(stillAdded) {
+						helloHash, _ := proto.ManifestSHA256(hello.Manifest)
+						m.notifyScopeConsentNeededForHost(ctx, hostID, hello.Version, helloHash, stillAdded)
+					}
+					return
+				}
+				ch = fresh
+				consented = freshConsented
+			} else {
+				ch.ManifestJSON = string(mb)
+				consented = nextManifest
+				m.postAutoScopeNotifyAndSyncPeers(sc, hostID, fromVer, hello.Version, hello.Release, hello.Manifest, actualAdded, false)
+			}
+		} else {
+			helloHash, _ := proto.ManifestSHA256(hello.Manifest)
+			m.notifyScopeConsentNeededForGroup(sc, hostID, hello.Version, helloHash, hello.Manifest)
+			return
+		}
 	}
 
 	allFailed := mergeReleaseLists(failedReleases, scFailed, ch.FailedReleases)
@@ -5003,18 +5334,45 @@ func (m *Manager) evaluateUpdateAfterConnect(
 		_, _ = m.store.SetCorraldIncompatibleIfIdle(ctx, hostID, hello.Version, hello.Release, "")
 		m.closeSharedConn(sc, true)
 	case UpdateNeedConsent:
-		sc.mu.Lock()
-		sc.scopeChange = &ScopeChangeInfo{
-			TargetVersion: dist.Version,
-			Added:         dec.Added,
-		}
-		sc.mu.Unlock()
+		m.notifyScopeConsentNeededForGroup(sc, hostID, dist.Version, dist.ManifestHash, dist.Manifest)
 	case UpdateAuto:
-		sc.mu.Lock()
-		sc.scopeChange = nil
-		sc.mu.Unlock()
+		if EffectiveUserState(toSnapshot(ch), userID) == StatePaused || slices.Contains(ch.PausedUsers, userID) {
+			return
+		}
+		// Shared daemon auto-update is allowed ONLY when target dist is
+		// low-risk-only (or no-growth) for EVERY active host sharing sc.
+		allowed, blocked := m.checkGroupAutoUpdateAllowed(ctx, sc, hostID, dist.Manifest)
+		if !allowed {
+			for _, b := range blocked {
+				m.notifyScopeConsentNeededForHost(ctx, b.hostID, dist.Version, dist.ManifestHash, b.added)
+			}
+			return
+		}
 		_, _ = m.launchUpdateOp(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, "", false)
 	}
+}
+
+// reEvaluateGroupUpdateAfterConsent immediately re-runs the shared-group
+// update decision after a consent write (e.g. when the sole blocker of a
+// shared daemon auto-update consents to the running version), using the same
+// code path as after SSH connect.
+func (m *Manager) reEvaluateGroupUpdateAfterConsent(userID, hostID int64, corralUser, fp, sshUser string) {
+	if m == nil || m.store == nil || m.AdminDisabled() || hostID <= 0 {
+		return
+	}
+	sc := m.sharedConnForHost(hostID, fp, sshUser)
+	if sc == nil {
+		return
+	}
+	if fp == "" {
+		fp = sc.key.Fingerprint
+	}
+	if sshUser == "" {
+		sshUser = sc.key.Username
+	}
+	evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m.evaluateUpdateAfterConnect(evalCtx, userID, hostID, corralUser, fp, sshUser, nil, nil)
 }
 
 func (m *Manager) reconcileHost(
@@ -5569,11 +5927,18 @@ func (m *Manager) removeHostRefFromConn(hostID int64, sc *sharedConn) {
 	if sc == nil {
 		return
 	}
-	var empty bool
+	var (
+		empty   bool
+		client  *Client
+		hasFeat bool
+	)
 	m.mutateWatchState(sc, []int64{hostID}, func() {
 		delete(sc.hostRefs, hostID)
 		empty = len(sc.hostRefs) == 0
+		client = sc.client
+		hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 	})
+	m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 	if empty {
 		m.closeSharedConn(sc, true)
 	} else {
@@ -5962,17 +6327,6 @@ func (m *Manager) waitAndClaimInstallAccount(ctx context.Context, rop *runningOp
 	}
 }
 
-func (m *Manager) attachOpAccount(rop *runningOp, acct accountKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if prev, exists := m.opsByAcct[acct]; exists && prev != rop {
-		return store.ErrOpInProgress
-	}
-	rop.acct = acct
-	m.opsByAcct[acct] = rop
-	return nil
-}
-
 func (m *Manager) clearRunningOp(rop *runningOp) {
 	m.mu.Lock()
 	if m.opsByHost[rop.hostID] == rop {
@@ -6043,15 +6397,6 @@ func (m *Manager) cancelAndWaitOps(ctx context.Context, hostID int64, acct accou
 	}
 }
 
-func (m *Manager) getSharedConn(key connKey) *sharedConn {
-	if !key.valid() {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.conns[key]
-}
-
 func (m *Manager) sharedConnForHost(hostID int64, _, _ string) *sharedConn {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -6079,8 +6424,12 @@ func (m *Manager) detachHost(hostID int64) {
 	}
 	m.mu.Unlock()
 	if sc != nil {
-		var empty bool
-		var removed *HostUserRef
+		var (
+			empty   bool
+			removed *HostUserRef
+			client  *Client
+			hasFeat bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
 				removed = &HostUserRef{
@@ -6092,7 +6441,10 @@ func (m *Manager) detachHost(hostID int64) {
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
+			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		if removed != nil {
 			m.notifyHostDisconnected([]HostUserRef{*removed})
 		}
@@ -6115,8 +6467,12 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey connKey) {
 	sc := m.conns[wantKey]
 	m.mu.Unlock()
 	if sc != nil {
-		var empty bool
-		var removed *HostUserRef
+		var (
+			empty   bool
+			removed *HostUserRef
+			client  *Client
+			hasFeat bool
+		)
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
 				removed = &HostUserRef{
@@ -6128,7 +6484,10 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey connKey) {
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
+			client = sc.client
+			hasFeat = sc.hello != nil && sc.hello.HasFeature(proto.FeatureCodexAppServer)
 		})
+		m.forgetCodexHostOnConn(sc, hostID, client, hasFeat, !empty)
 		if removed != nil {
 			m.notifyHostDisconnected([]HostUserRef{*removed})
 		}
@@ -6160,6 +6519,7 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 		sc.sshRelease = nil
 		sc.sshClient = nil
 	})
+	m.clearCodexConnState(sc)
 
 	sc.stop()
 	if client != nil {

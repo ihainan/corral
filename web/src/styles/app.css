@@ -193,11 +193,12 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
    other pages leave them to the app's own. Placed inside the page's root
    (absolute) or, round a page that scrolls, on the window (fixed). */
 .wb-rail {
-  position: absolute; left: 0; top: 0; bottom: var(--wb-status); width: var(--wb-rail); z-index: 30;
+  position: absolute; left: 0; top: var(--corrald-banner-h, 0px); bottom: var(--wb-status); width: var(--wb-rail); z-index: 30;
   display: flex; flex-direction: column; align-items: center; gap: 4px;
   padding: calc(env(safe-area-inset-top, 0px) + 8px) 0 8px;
   background: var(--wb-chrome, var(--bg-subtle)); border-right: 1px solid var(--wb-line, var(--line));
 }
+html.has-corrald-banner .wb-rail { padding-top: 8px; }
 .wb-rail-item {
   position: relative; width: 36px; height: 36px; flex: none; display: grid; place-items: center;
   border: 0; border-radius: var(--r); background: none; cursor: pointer; padding: 0;
@@ -397,12 +398,14 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
   .wb-status-mark.is-off { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
 }
 /* Round a page that scrolls (hosts, keys, settings…): on the window. */
-.shell.wb-shell { display: block; padding: 0 0 var(--wb-status) var(--wb-rail); }
+.shell.wb-shell { display: block; padding: var(--corrald-banner-h, 0px) 0 var(--wb-status) var(--wb-rail); }
 .shell.wb-shell > .wb-rail, .shell.wb-shell > .wb-status { position: fixed; }
 
 /* Shell: sidebar on desktop, icon rail on tablets, bottom tabs on phones --- */
 
-.shell { min-height: 100dvh; }
+.shell { min-height: 100dvh; padding-top: var(--corrald-banner-h, 0px); }
+/* (A section scrolled to on the page — a #anchor, scrollIntoView — lands below the fixed corrald banner, not under it.) */
+html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 .content { min-width: 0; }
 .sidebar { display: none; }
 .tabbar { display: none; }
@@ -410,11 +413,12 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
 @media (min-width: 760px) {
   .shell { display: grid; grid-template-columns: 56px minmax(0, 1fr); }
   .sidebar {
-    display: flex; flex-direction: column; position: sticky; top: 0; height: 100dvh;
+    display: flex; flex-direction: column; position: sticky; top: var(--corrald-banner-h, 0px); height: calc(100dvh - var(--corrald-banner-h, 0px));
     background: var(--bg-subtle); border-right: 1px solid var(--line);
     padding: calc(env(safe-area-inset-top, 0px) + 12px) 8px calc(env(safe-area-inset-bottom, 0px) + 12px) max(8px, env(safe-area-inset-left, 0px));
     gap: 2px;
   }
+  html.has-corrald-banner .sidebar { padding-top: 12px; }
 }
 /* The whole sidebar, names and all, from an iPad held upright (820) up: an
    icon's title is not shown on a touch screen (ux1101 PG-33). */
@@ -2211,7 +2215,7 @@ details.adv > .form { margin-top: 16px; }
    left edge, not a centred column; lists as tables, a row 32 high (44 by touch), chosen and opened as a desktop's. */
 .page.page-desk { max-width: none; margin: 0; padding: 0 0 48px; gap: 0; --h-btn: 28px; --desk-bar-h: 40px; }
 .desk-bar {
-  position: sticky; top: 0; z-index: 3; flex: none; display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box;
+  position: sticky; top: var(--corrald-banner-h, 0px); z-index: 3; flex: none; display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box;
   padding: 0 12px 0 16px; border-bottom: 1px solid var(--line); background: var(--bg);
 }
 .desk-bar h1 { font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; }
@@ -2237,7 +2241,7 @@ details.adv > .form { margin-top: 16px; }
 /* (A table filling the width, the columns keeping the time in the name's line of sight: UI 12.) */
 .desk-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .desk-table th {
-  position: sticky; top: var(--desk-bar-h); z-index: 2; text-align: left; font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note);
+  position: sticky; top: calc(var(--corrald-banner-h, 0px) + var(--desk-bar-h)); z-index: 2; text-align: left; font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note);
   color: var(--fg-3); padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg); white-space: nowrap;
 }
 .desk-table td { height: 32px; padding: 0 12px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; color: var(--fg); }
@@ -2268,7 +2272,7 @@ details.adv > .form { margin-top: 16px; }
 .desk-filters .select { width: auto; max-width: 200px; height: 28px; padding-top: 0; padding-bottom: 0; border-color: var(--line); border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* (Each day's row kept in sight under the header, as the header under the toolbar.) */
 .desk-table .desk-group th {
-  position: sticky; top: calc(var(--desk-bar-h) + 31px); z-index: 1; height: 28px; padding-top: 0; padding-bottom: 0;
+  position: sticky; top: calc(var(--corrald-banner-h, 0px) + var(--desk-bar-h) + 31px); z-index: 1; height: 28px; padding-top: 0; padding-bottom: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 600; color: var(--fg-2); background: var(--bg-subtle);
 }
 .desk-audit .desk-col-time { width: 64px; }
@@ -2281,7 +2285,7 @@ details.adv > .form { margin-top: 16px; }
 .desk-split { display: flex; align-items: flex-start; min-width: 0; }
 .desk-split-main { flex: 1; min-width: 0; }
 .desk-aside {
-  position: sticky; top: var(--desk-bar-h); flex: none; width: 340px; box-sizing: border-box; height: calc(100dvh - var(--desk-bar-h) - var(--wb-status)); /* (its line down the table's side whole, however little it says) */ overflow-y: auto; overscroll-behavior: contain;
+  position: sticky; top: calc(var(--corrald-banner-h, 0px) + var(--desk-bar-h)); flex: none; width: 340px; box-sizing: border-box; height: calc(100dvh - var(--corrald-banner-h, 0px) - var(--desk-bar-h) - var(--wb-status)); /* (its line down the table's side whole, however little it says) */ overflow-y: auto; overscroll-behavior: contain;
   border-left: 1px solid var(--line); background: var(--bg); align-self: flex-start;
 }
 .desk-aside-head { display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); }
@@ -2403,15 +2407,17 @@ details.adv > .form { margin-top: 16px; }
 }
 .alert-link:hover { text-decoration: underline; }
 .alert-actions {
-  flex: none; display: flex; gap: 8px; width: 100%; padding: 12px 16px 16px;
+  flex: none; display: flex; flex-wrap: wrap; gap: 8px; width: 100%; padding: 12px 16px 16px;
 }
 .alert-btn {
   flex: 1 1 0; min-width: 0; min-height: 28px; padding: 4px 10px;
   border: 0; border-radius: var(--r-sm); background: var(--bg-active); color: var(--fg);
   font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
-  cursor: pointer; white-space: normal; overflow-wrap: anywhere; text-align: center;
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; text-align: center;
   transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
 }
+/* (A label never breaks inside a button: two that do not fit side by side go one above the other — consent-1207.) */
+.alert-actions > .alert-btn { flex: 1 1 0; min-width: fit-content; }
 .alert-btn:hover:not(:disabled) { background: var(--bg-hover); }
 .alert-btn:disabled { opacity: 0.5; cursor: default; }
 .alert-btn.is-primary { background: var(--accent); color: var(--accent-fg); }
@@ -2996,6 +3002,148 @@ details.adv > .form { margin-top: 16px; }
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
   font-variant-numeric: tabular-nums;
 }
+.corrald-auto-scope-list {
+  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
+}
+.corrald-auto-scope-list li {
+  display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px;
+}
+.corrald-auto-scope-items { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; color: var(--fg); }
+.corrald-auto-scope-date {
+  flex: none; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+
+/* App-wide corrald scope banners (auto-extended notices & high-risk consent).
+   Docked flush at the top of the viewport; its measured height is exported to
+   --corrald-banner-h so every layout (.shell, .wb-shell, .term-root, sticky
+   bars) shifts down and no page or conversation content is ever covered. */
+.corrald-global-banners {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 80;
+  padding-top: env(safe-area-inset-top, 0px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line-strong);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+.corrald-banner {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px 10px;
+  min-height: 36px;
+  padding: 6px calc(14px + env(safe-area-inset-right, 0px)) 6px calc(14px + env(safe-area-inset-left, 0px));
+  background: var(--surface);
+  color: var(--fg);
+}
+.corrald-banner + .corrald-banner {
+  border-top: 1px solid var(--line);
+}
+.corrald-banner.is-consent {
+  background: color-mix(in srgb, var(--warn) 11%, var(--surface));
+}
+.corrald-banner-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.corrald-banner-ic.is-warn { color: var(--warn); }
+.corrald-banner-ic.is-info { color: var(--accent-text); }
+.corrald-banner-text {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.corrald-banner-err {
+  margin-left: 8px;
+  color: var(--danger);
+  font-weight: 500;
+}
+.corrald-banner-link {
+  color: var(--accent-text);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  flex: 0 0 auto; /* (Beside the clamped text, never cut off with it.) */
+}
+.corrald-banner-link:hover { text-decoration: underline; }
+.corrald-banner-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
+}
+.corrald-banner-btn {
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+.corrald-banner-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.corrald-banner-btn:disabled { opacity: 0.5; cursor: default; }
+.corrald-banner-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.corrald-banner-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.corrald-banner-close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.corrald-banner-close:hover { background: var(--bg-hover); color: var(--fg); }
+@media (max-width: 599px) {
+  .corrald-banner {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    padding: 6px calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px));
+    gap: 6px 8px;
+  }
+  .corrald-banner-ic { margin-top: 2px; }
+  .corrald-banner-text { flex: 1 1 180px; }
+  .corrald-banner-acts { width: 100%; margin-left: 0; justify-content: flex-end; flex-wrap: wrap; }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .corrald-banner-btn { min-height: 36px; padding: 6px 12px; }
+  .corrald-banner-close { width: 36px; height: 36px; }
+}
 .corrald-files { width: 100%; }
 .corrald-files summary {
   cursor: pointer; color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
@@ -3369,7 +3517,7 @@ details.adv > .form { margin-top: 16px; }
 .host-caps-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
 .host-caps-head h3 { margin: 0; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; }
 .host-caps-checked { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere; }
-.host-caps-recheck { flex: none; min-height: 44px; min-width: 44px; }
+.host-caps-recheck { flex: none; }
 .host-caps-group {
   background: var(--bg-subtle); border: 1px solid var(--line-strong); border-radius: var(--r);
   overflow: hidden; max-width: 100%;
@@ -3397,8 +3545,17 @@ details.adv > .form { margin-top: 16px; }
 .host-cap-val { color: var(--fg-2); overflow-wrap: anywhere; }
 .host-caps-row.is-switch { flex-direction: column; align-items: stretch; gap: 8px; }
 .host-caps-row.is-switch .setting { padding: 0; border: 0; min-height: 44px; }
-.host-caps-settings-btn { align-self: flex-start; min-height: 44px; min-width: 44px; }
-.host-caps-sec .corrald-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
+.host-caps-settings-btn { align-self: flex-start; }
+/* (The capabilities tab's buttons: one size, the settings pages' — a page button's height, their 13px words. The
+   44px finger target is for touch only; on a desktop it drew them twice the size of the ones beside them — 1207.) */
+.host-caps-sec .btn, .ask-hook-row .btn { font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.host-caps-sec .corrald-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: var(--h-btn); padding: 0 12px; border-radius: var(--r); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+@media (pointer: coarse) {
+  .host-caps-recheck, .host-caps-settings-btn, .host-caps-herdr-btn, .host-caps-sec .corrald-btn { min-height: 44px; min-width: 44px; }
+}
 .corrald-embedded { display: flex; flex-direction: column; gap: 8px; max-width: 100%; min-width: 0; }
 .corrald-embedded h4 { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600; color: var(--fg-2); }
 
@@ -3444,7 +3601,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .host-caps-herdr-title { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--fg); }
 .host-caps-herdr-sub { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); overflow-wrap: anywhere; }
-.host-caps-herdr-btn { flex: none; min-height: 44px; min-width: 44px; }
+.host-caps-herdr-btn { flex: none; }
 .new-agent-herdr-box {
   display: flex; flex-direction: column; gap: 10px; padding: 12px;
   border-radius: var(--r); border: 1px solid var(--line); background: var(--bg-subtle); min-width: 0;
@@ -4088,9 +4245,9 @@ details.adv > .form { margin-top: 16px; }
   background: var(--bg-subtle);
   color: var(--fg);
 }
-.wb-shell .hosts-page { min-height: calc(100dvh - var(--wb-status)); }
+.wb-shell .hosts-page { min-height: calc(100dvh - var(--wb-status) - var(--corrald-banner-h, 0px)); }
 @media (max-width: 759.98px) {
-  .hosts-page { min-height: calc(100dvh - 49px - env(safe-area-inset-bottom, 0px)); }
+  .hosts-page { min-height: calc(100dvh - 49px - env(safe-area-inset-bottom, 0px) - var(--corrald-banner-h, 0px)); }
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .hosts-page { background: var(--bg); }
@@ -4099,11 +4256,12 @@ details.adv > .form { margin-top: 16px; }
 
 .hosts-head {
   position: sticky;
-  top: 0;
+  top: var(--corrald-banner-h, 0px);
   z-index: 10;
   background: var(--bg-subtle);
   padding-top: env(safe-area-inset-top, 0px);
 }
+html.has-corrald-banner .hosts-head { padding-top: 0; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .hosts-head { background: var(--bg); }
 }
@@ -5774,7 +5932,8 @@ details.adv > .form { margin-top: 16px; }
 .host-diag-checked { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); }
 .host-diag-count { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
 .host-diag-summary-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
-.host-diag-recheck, .host-diag-edit-btn { min-height: 44px; min-width: 44px; }
+.host-diag-recheck, .host-diag-edit-btn { font-size: var(--fs-sub); line-height: var(--lh-sub); }
+@media (pointer: coarse) { .host-diag-recheck, .host-diag-edit-btn { min-height: 44px; min-width: 44px; } }
 .host-diag-error {
   display: flex; align-items: flex-start; gap: 8px; padding: 10px 16px;
   border-top: 1px solid var(--line);

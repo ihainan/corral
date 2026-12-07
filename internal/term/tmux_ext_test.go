@@ -1,10 +1,12 @@
 package term
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -198,5 +200,80 @@ func TestMuxProbeDetectsTmuxMismatch(t *testing.T) {
 		}
 	default:
 		t.Fatal("mismatch marker was not signaled on p.ch")
+	}
+}
+
+// Regression test: an early EOF (or interleaved output) on the stderr pump must
+// not prematurely finish muxProbe or corrupt its partial-ESC hold buffer before
+// the stdout pump reads the mismatch marker.
+func TestMuxProbeIgnoresStderrEOF(t *testing.T) {
+	s := &Session{
+		buf:     newRing(ringSize),
+		subs:    map[*Sub]struct{}{},
+		state:   StateRunning,
+		connGen: 1,
+		mux:     newMuxProbe("deadbeef01234567", time.Now()),
+	}
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+
+	var outWG, errWG sync.WaitGroup
+	outWG.Add(1)
+	errWG.Add(1)
+	go s.pumpStream(outR, &outWG, 1, true)
+	go s.pumpStream(errR, &errWG, 1, false)
+
+	// Send first half of mismatch marker on stdout so muxProbe holds a partial ESC prefix.
+	marker := "\x1b]777;corral-mux-mismatch;deadbeef01234567\x07"
+	if _, err := outW.Write([]byte(marker[:10])); err != nil {
+		t.Fatal(err)
+	}
+	// Write stderr output and close stderr completely before stdout finishes the marker.
+	if _, err := errW.Write([]byte("stderr-msg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := errW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errWG.Wait()
+
+	s.mu.Lock()
+	doneAfterStderr := s.mux.done
+	s.mu.Unlock()
+	if doneAfterStderr {
+		t.Fatal("stderr EOF prematurely finished muxProbe")
+	}
+	select {
+	case <-s.mux.ch:
+		t.Fatal("stderr EOF prematurely signaled muxProbe channel")
+	default:
+	}
+
+	// Now deliver the rest of the mismatch marker on stdout and close it.
+	if _, err := outW.Write([]byte(marker[10:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := outW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	outWG.Wait()
+
+	s.mu.Lock()
+	mismatch, done := s.mux.mismatch, s.mux.done
+	got, _, _ := s.buf.all()
+	s.mu.Unlock()
+	if !mismatch || !done {
+		t.Fatalf("after stdout marker: mismatch=%v done=%v, want true/true", mismatch, done)
+	}
+	select {
+	case fb := <-s.mux.ch:
+		if fb {
+			t.Fatal("mismatch signal should be false (not fallback)")
+		}
+	default:
+		t.Fatal("muxProbe channel was not signaled")
+	}
+	if string(got) != "stderr-msg" {
+		t.Fatalf("buffer = %q, want %q (mismatch marker must be stripped)", string(got), "stderr-msg")
 	}
 }

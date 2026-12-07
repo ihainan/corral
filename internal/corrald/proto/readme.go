@@ -8,12 +8,12 @@ import (
 // ReadmeData holds installation metadata interpolated into the bilingual
 // README.txt placed on target hosts and served by the gateway detail page.
 type ReadmeData struct {
-	Version    string
-	Release    int64
-	Gateway    string
-	EnabledBy  string
-	EnabledAt  string
-	MachineID  string
+	Version         string
+	Release         int64
+	Gateway         string
+	EnabledBy       string
+	EnabledAt       string
+	MachineID       string
 	LibDir          string
 	StateDir        string
 	SocketPath      string
@@ -73,6 +73,8 @@ func RenderReadme(d ReadmeData) string {
 	b.WriteString("  - 智能体的对话记录（例如 ~/.claude/projects/、~/.codex/sessions/ 等）。\n")
 	b.WriteString("  - 当主机上运行 OpenCode 2.x 智能体时，读取 ~/.local/state/opencode/service.json 并连接本机回环地址的 OpenCode 共享服务，用于结构化权限审批与提问表单。\n")
 	b.WriteString("  - herdr 和 tmux 窗格的屏幕内容。\n")
+	b.WriteString("  - 仅在 Corral 已知的 Codex 会话运行期间，连接本机 Codex app-server 控制套接字\n")
+	b.WriteString("    （~/.codex/app-server-control/app-server-control.sock），订阅对应线程的审批与提问请求并回传你的决定。\n")
 	b.WriteString("  读取的内容只经当前 SSH 连接发给 Corral 网关，不发送给其他位置。\n\n")
 	b.WriteString("代为执行的操作\n")
 	b.WriteString("  - 只执行用户在 Corral 里发起的预定义操作：向窗格输入文字和按键、回答提问和审批卡片。\n")
@@ -130,6 +132,9 @@ func RenderReadme(d ReadmeData) string {
 	b.WriteString("  - Agent conversation logs (such as ~/.claude/projects/, ~/.codex/sessions/).\n")
 	b.WriteString("  - While an OpenCode 2.x agent is running, reads ~/.local/state/opencode/service.json and connects to the local loopback OpenCode shared service for structured permissions and question forms.\n")
 	b.WriteString("  - herdr and tmux pane screen contents.\n")
+	b.WriteString("  - While a Corral-known Codex session is running, connects to the local Codex app-server\n")
+	b.WriteString("    control socket (~/.codex/app-server-control/app-server-control.sock) to subscribe to\n")
+	b.WriteString("    that thread's approval and question requests and relay your answers.\n")
 	b.WriteString("  All data is sent only to the connected Corral gateway over SSH.\n\n")
 	b.WriteString("Actions performed\n")
 	b.WriteString("  - Only predefined user-initiated actions from Corral: sending text/keys to panes\n")
@@ -213,6 +218,7 @@ func RenderReadmeMarkdown(d ReadmeData, lang string) string {
 		b.WriteString("- Agent conversation logs (such as `~/.claude/projects/` and `~/.codex/sessions/`).\n")
 		b.WriteString("- While an OpenCode 2.x agent is running, reads `~/.local/state/opencode/service.json` and connects to the local loopback OpenCode shared service for structured permissions and question forms.\n")
 		b.WriteString("- `herdr` and `tmux` pane screen contents.\n")
+		b.WriteString("- While a Corral-known Codex session is running, connects to the local Codex app-server control socket (`~/.codex/app-server-control/app-server-control.sock`) to receive pending approval and question requests for that thread and send your responses.\n")
 		b.WriteString("- All data is sent only to the connected Corral gateway over SSH.\n\n")
 
 		b.WriteString("### What it does\n\n")
@@ -256,6 +262,7 @@ func RenderReadmeMarkdown(d ReadmeData, lang string) string {
 	b.WriteString("- 智能体对话记录（例如 `~/.claude/projects/`、`~/.codex/sessions/` 等）。\n")
 	b.WriteString("- 当主机上运行 OpenCode 2.x 智能体时，读取 `~/.local/state/opencode/service.json` 并连接本机回环地址的 OpenCode 共享服务，用于结构化权限审批与提问表单。\n")
 	b.WriteString("- `herdr` 和 `tmux` 窗格的屏幕内容。\n")
+	b.WriteString("- 仅在 Corral 已知的 Codex 会话运行期间，连接本机 Codex app-server 控制套接字（`~/.codex/app-server-control/app-server-control.sock`），接收对应线程的待审批与提问请求并回传你的决定。\n")
 	b.WriteString("- 以上内容只经当前 SSH 连接发给 Corral 网关，不会发送到其他地方。\n\n")
 
 	b.WriteString("### 做什么\n\n")

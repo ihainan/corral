@@ -344,36 +344,90 @@ func (s *Store) UpdateCorraldHostIfOp(ctx context.Context, ch *CorraldHost, expe
 // When nextState is non-empty it updates state; when manifestJSON is non-empty
 // it updates manifest_json.
 func (s *Store) ClaimCorraldHostOp(ctx context.Context, hostID int64, opID, nextState, manifestJSON string) (bool, error) {
+	return s.ClaimCorraldHostOpChecked(ctx, hostID, opID, nextState, manifestJSON, "", 0)
+}
+
+// ClaimCorraldHostOpChecked atomically claims active_op_id = opID on hostID
+// with optional preconditions: when expectedManifestJSON is non-empty, requires
+// manifest_json to still match; when rejectPausedUserID > 0, refuses if that
+// user is in paused_users_json.
+func (s *Store) ClaimCorraldHostOpChecked(ctx context.Context, hostID int64, opID, nextState, manifestJSON, expectedManifestJSON string, rejectPausedUserID int64) (bool, error) {
 	now := s.unix()
-	var (
-		res sql.Result
-		err error
-	)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	if rejectPausedUserID > 0 || expectedManifestJSON != "" {
+		var curManifest, pausedJSON, curState, curOp string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT state, active_op_id, manifest_json, paused_users_json FROM corrald_hosts WHERE host_id = ?`, hostID).
+			Scan(&curState, &curOp, &curManifest, &pausedJSON); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if curOp != "" || curState == "off" || curState == "removing" || curState == "remove_pending" || curState == "rebind" {
+			return false, nil
+		}
+		if expectedManifestJSON != "" && curManifest != expectedManifestJSON {
+			return false, nil
+		}
+		if rejectPausedUserID > 0 && pausedJSON != "" {
+			var paused []int64
+			if json.Unmarshal([]byte(pausedJSON), &paused) == nil && slices.Contains(paused, rejectPausedUserID) {
+				return false, nil
+			}
+		}
+	}
+
+	var res sql.Result
 	switch {
 	case nextState != "" && manifestJSON != "":
-		res, err = s.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE corrald_hosts
 			SET active_op_id = ?, state = ?, manifest_json = ?, pending_remove_account = '', last_error = '', updated_at = ?
-			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending')`,
+			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
 			opID, nextState, manifestJSON, now, hostID)
 	case nextState != "":
-		res, err = s.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE corrald_hosts
 			SET active_op_id = ?, state = ?, pending_remove_account = '', last_error = '', updated_at = ?
-			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending')`,
+			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
 			opID, nextState, now, hostID)
 	default:
-		res, err = s.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE corrald_hosts
 			SET active_op_id = ?, pending_remove_account = '', updated_at = ?
-			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending')`,
+			WHERE host_id = ? AND active_op_id = '' AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
 			opID, now, hostID)
 	}
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n == 0 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CorraldAutoScopeAudit carries the audit and history metadata to persist
+// atomically alongside a corrald_hosts manifest_json update.
+type CorraldAutoScopeAudit struct {
+	HostName             string
+	FromVersion          string
+	ToVersion            string
+	Added                []string
+	ExpectedManifestJSON string
+	BoundFingerprint     string
+	BoundUsername        string
+	BoundGateway         string
 }
 
 // FinalizeCorraldOpWithHost atomically updates corrald_hosts (clearing
@@ -381,7 +435,15 @@ func (s *Store) ClaimCorraldHostOp(ctx context.Context, hostID int64, opID, next
 // (only if still pending/running) within a single SQLite transaction.
 // Prevents a crash between the two writes from leaving a permanent active_op_id.
 func (s *Store) FinalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch *CorraldHost) (bool, error) {
-	return s.finalizeCorraldOpWithHost(ctx, op, ch, false)
+	return s.finalizeCorraldOpWithHost(ctx, op, ch, false, nil)
+}
+
+// FinalizeCorraldOpWithHostAndAutoScope atomically finalizes an update op,
+// writes the updated corrald_hosts row (including the auto-extended union
+// manifest), records the system corrald.scope_auto_extended audit row, and
+// inserts the corrald_scope_auto_added history row in a single transaction.
+func (s *Store) FinalizeCorraldOpWithHostAndAutoScope(ctx context.Context, op *CorraldOp, ch *CorraldHost, auto *CorraldAutoScopeAudit) (bool, error) {
+	return s.finalizeCorraldOpWithHost(ctx, op, ch, false, auto)
 }
 
 // FinalizeCorraldOpErrorWithHost is like FinalizeCorraldOpWithHost, except it
@@ -390,10 +452,10 @@ func (s *Store) FinalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 // step (such as attachAndHello encountering proto_mismatch) already cleared
 // active_op_id.
 func (s *Store) FinalizeCorraldOpErrorWithHost(ctx context.Context, op *CorraldOp, ch *CorraldHost) (bool, error) {
-	return s.finalizeCorraldOpWithHost(ctx, op, ch, true)
+	return s.finalizeCorraldOpWithHost(ctx, op, ch, true, nil)
 }
 
-func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch *CorraldHost, allowEmptyOp bool) (bool, error) {
+func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch *CorraldHost, allowEmptyOp bool, auto *CorraldAutoScopeAudit) (bool, error) {
 	now := s.unix()
 	ch.UpdatedAt = now
 	op.UpdatedAt = now
@@ -408,6 +470,22 @@ func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 	if ch.ConsentBy != nil {
 		consentBy = *ch.ConsentBy
 	}
+	var addedJSON, auditDetail []byte
+	if auto != nil && len(auto.Added) > 0 {
+		addedJSON, err = json.Marshal(auto.Added)
+		if err != nil {
+			return false, err
+		}
+		auditDetail, err = json.Marshal(map[string]any{
+			"host":         auto.HostName,
+			"from_version": auto.FromVersion,
+			"to_version":   auto.ToVersion,
+			"added":        auto.Added,
+		})
+		if err != nil {
+			return false, err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -415,8 +493,26 @@ func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 	defer tx.Rollback()
 
 	where := `WHERE host_id = ? AND active_op_id = ?`
+	args := []any{
+		ch.State, consentBy, ch.ConsentAt,
+		ch.BoundFingerprint, ch.BoundUsername, ch.BoundGateway,
+		ch.ManifestJSON, ch.Version, ch.Release,
+		ch.MachineID, ch.SocketPath, filesJSON, pausedJSON, failedJSON,
+		ch.PendingRemoveAccount, ch.UpdatedFromVer, ch.UpdatedFromRel, ch.UpdatedFromTarget,
+		ch.UpdateTargetVer, ch.UpdateTargetRel, ch.UpdateReadyAt, ch.UpdateCrashCount,
+		ch.LastOKAt, ch.LastError, ch.RestartCount, now,
+		ch.HostID, op.ID,
+	}
 	if allowEmptyOp {
 		where = `WHERE host_id = ? AND active_op_id IN ('', ?) AND state NOT IN ('off', 'removing', 'remove_pending')`
+	} else if auto != nil && len(auto.Added) > 0 {
+		where = `WHERE host_id = ? AND active_op_id = ?
+			AND manifest_json = ?
+			AND bound_fingerprint = ?
+			AND bound_username = ?
+			AND bound_gateway = ?
+			AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`
+		args = append(args, auto.ExpectedManifestJSON, auto.BoundFingerprint, auto.BoundUsername, auto.BoundGateway)
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE corrald_hosts SET
@@ -447,20 +543,26 @@ func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 			last_error = ?,
 			restart_count = ?,
 			updated_at = ?
-		`+where,
-		ch.State, consentBy, ch.ConsentAt,
-		ch.BoundFingerprint, ch.BoundUsername, ch.BoundGateway,
-		ch.ManifestJSON, ch.Version, ch.Release,
-		ch.MachineID, ch.SocketPath, filesJSON, pausedJSON, failedJSON,
-		ch.PendingRemoveAccount, ch.UpdatedFromVer, ch.UpdatedFromRel, ch.UpdatedFromTarget,
-		ch.UpdateTargetVer, ch.UpdateTargetRel, ch.UpdateReadyAt, ch.UpdateCrashCount,
-		ch.LastOKAt, ch.LastError, ch.RestartCount, now,
-		ch.HostID, op.ID,
-	)
+		`+where, args...)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+
+	if n > 0 && auto != nil && len(auto.Added) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO audit_log (ts, user_id, username, action, target, ip, detail) VALUES (?, NULL, 'system', 'corrald.scope_auto_extended', ?, '', ?)`,
+			now, auto.HostName, string(auditDetail)); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO corrald_scope_auto_added (host_id, from_version, to_version, added_json, created_at)
+			SELECT ?, ?, ?, ?, ?
+			WHERE EXISTS (SELECT 1 FROM hosts WHERE id = ?)`,
+			ch.HostID, auto.FromVersion, auto.ToVersion, string(addedJSON), now, ch.HostID); err != nil {
+			return false, err
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE corrald_ops SET state = ?, step = ?, error_code = ?, detail = ?, updated_at = ?
@@ -480,12 +582,19 @@ func (s *Store) finalizeCorraldOpWithHost(ctx context.Context, op *CorraldOp, ch
 
 // CommitCorraldManifestAndOp atomically commits manifest_json, clears
 // active_op_id = ” (when active_op_id still equals op.ID and state is not
-// off/removing/remove_pending), and marks op done (or cancelled if superseded)
-// in a single transaction.
+// off/removing/remove_pending/rebind), and marks op done (or cancelled if
+// superseded) in a single transaction.
 // CommitCorraldManifestAndOp records consent to the manifest of the daemon
 // already running (installed for another host on the same account, or by a
 // newer gateway), with that daemon's version and release, and finalizes op.
 func (s *Store) CommitCorraldManifestAndOp(ctx context.Context, hostID int64, op *CorraldOp, manifestJSON, version string, release int64) (bool, error) {
+	return s.CommitCorraldManifestAndOpChecked(ctx, hostID, op, manifestJSON, "", version, release, 0)
+}
+
+// CommitCorraldManifestAndOpChecked is like CommitCorraldManifestAndOp with
+// optional CAS on expectedManifestJSON and refusal when rejectPausedUserID is
+// paused on the host.
+func (s *Store) CommitCorraldManifestAndOpChecked(ctx context.Context, hostID int64, op *CorraldOp, manifestJSON, expectedManifestJSON, version string, release int64, rejectPausedUserID int64) (bool, error) {
 	now := s.unix()
 	op.UpdatedAt = now
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -494,15 +603,46 @@ func (s *Store) CommitCorraldManifestAndOp(ctx context.Context, hostID int64, op
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE corrald_hosts
-		SET manifest_json = ?, version = ?, release = ?, active_op_id = '', updated_at = ?
-		WHERE host_id = ? AND active_op_id = ? AND state NOT IN ('off', 'removing', 'remove_pending')`,
-		manifestJSON, version, release, now, hostID, op.ID)
-	if err != nil {
-		return false, err
+	allowUpdate := true
+	if rejectPausedUserID > 0 || expectedManifestJSON != "" {
+		var curManifest, pausedJSON string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT manifest_json, paused_users_json FROM corrald_hosts WHERE host_id = ? AND active_op_id = ? AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
+			hostID, op.ID).Scan(&curManifest, &pausedJSON); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				allowUpdate = false
+			} else {
+				return false, err
+			}
+		} else {
+			if expectedManifestJSON != "" && curManifest != expectedManifestJSON {
+				allowUpdate = false
+			}
+			if rejectPausedUserID > 0 && pausedJSON != "" {
+				var paused []int64
+				if json.Unmarshal([]byte(pausedJSON), &paused) == nil && slices.Contains(paused, rejectPausedUserID) {
+					allowUpdate = false
+				}
+			}
+		}
 	}
-	n, _ := res.RowsAffected()
+
+	var n int64
+	if allowUpdate {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET manifest_json = ?, version = ?, release = ?, active_op_id = '', updated_at = ?
+			WHERE host_id = ? AND active_op_id = ? AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
+			manifestJSON, version, release, now, hostID, op.ID)
+		if err != nil {
+			return false, err
+		}
+		n, _ = res.RowsAffected()
+	} else {
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE corrald_hosts SET active_op_id = '', updated_at = ?
+			WHERE host_id = ? AND active_op_id = ?`, now, hostID, op.ID)
+	}
 	if n > 0 {
 		op.State = "done"
 	} else {

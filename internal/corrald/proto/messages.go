@@ -15,19 +15,20 @@ const (
 	MethodDaemonForget   = "daemon.forget"
 
 	// Stage 1 agent methods (implemented by T3).
-	MethodAgentLocate       = "agent.locate"
-	MethodAgentWatch        = "agent.watch"
-	MethodAgentUnwatch      = "agent.unwatch"
-	MethodConvoTails        = "convo.tails"
-	MethodConvoMessageTails = "convo.message_tails"
-	MethodConvoSubscribe    = "convo.subscribe"
-	MethodConvoUnsubscribe  = "convo.unsubscribe"
+	MethodAgentLocate        = "agent.locate"
+	MethodAgentWatch         = "agent.watch"
+	MethodAgentUnwatch       = "agent.unwatch"
+	MethodConvoTails         = "convo.tails"
+	MethodConvoMessageTails  = "convo.message_tails"
+	MethodConvoSubscribe     = "convo.subscribe"
+	MethodConvoUnsubscribe   = "convo.unsubscribe"
 	MethodPaneSend           = "pane.send"
 	MethodPaneAnswer         = "pane.answer"
 	MethodPermissionRegister = "permission.register"
 	MethodPermissionList     = "permission.list"
 	MethodPermissionDecide   = "permission.decide"
 	MethodPermissionRelease  = "permission.release"
+	MethodCodexWatchThreads  = "codex.watch_threads"
 )
 
 // Server-pushed event names.
@@ -59,11 +60,11 @@ const (
 	ErrUnauthorized      = "unauthorized"
 	ErrNotSupported      = "not_supported"
 	ErrPaneNotLocated    = "pane_not_located"
-	ErrOtherGateways   = "other_gateways"
-	ErrShuttingDown    = "shutting_down"
-	ErrAlreadyResolved = "already_resolved"
-	ErrNotFound        = "not_found"
-	ErrCapacityFull    = "capacity_full"
+	ErrOtherGateways     = "other_gateways"
+	ErrShuttingDown      = "shutting_down"
+	ErrAlreadyResolved   = "already_resolved"
+	ErrNotFound          = "not_found"
+	ErrCapacityFull      = "capacity_full"
 )
 
 // Feature flags advertised in HelloResult.Features so gateways can safely
@@ -102,11 +103,15 @@ const (
 	// OpenCode 2.x shared-service permission requests and forms over the
 	// structured permission pipeline.
 	FeaturePermissionOpenCode = "permission_opencode"
+	// FeatureCodexAppServer indicates the daemon supports bridging structured
+	// approval and question requests from the local Codex app-server daemon
+	// control socket for Corral-known Codex threads (`codex.watch_threads`).
+	FeatureCodexAppServer = "codex_app_server"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
@@ -252,16 +257,16 @@ type HelloParams struct {
 // missed while frozen. Gateways must treat any unacknowledged write from an
 // earlier epoch as outcome-unknown and never retry it with the same op_id.
 type HelloResult struct {
-	Version   string       `json:"version"`
-	Release   int64        `json:"release"`
-	Commit    string       `json:"commit"`
-	Protocol  int          `json:"protocol"`
-	Epoch     string       `json:"epoch"`
-	Seq       uint64       `json:"seq"`
-	PID       int          `json:"pid"`
-	StartTime string       `json:"start_time"`
-	Manifest  Manifest     `json:"manifest"`
-	Clients   []ClientInfo `json:"clients"`
+	Version       string       `json:"version"`
+	Release       int64        `json:"release"`
+	Commit        string       `json:"commit"`
+	Protocol      int          `json:"protocol"`
+	Epoch         string       `json:"epoch"`
+	Seq           uint64       `json:"seq"`
+	PID           int          `json:"pid"`
+	StartTime     string       `json:"start_time"`
+	Manifest      Manifest     `json:"manifest"`
+	Clients       []ClientInfo `json:"clients"`
 	State         string       `json:"state"`
 	Features      []string     `json:"features,omitempty"`
 	MachineID     string       `json:"machine_id,omitempty"`

@@ -63,22 +63,22 @@ func TestParseCodexPicker(t *testing.T) {
 // the keys pressed noted. Enter on the effort step (which saves the default)
 // and digits are never to be pressed.
 type fakeCodexPicker struct {
-	t       *testing.T
-	step    int // 0 at rest, 1 models, 2 efforts
-	at      int
-	of      string
-	set     int
-	setTo   string // (what its "Model changed to" says: the model chosen, or another — a Codex that took another)
-	pressed []string
-	drawn   int // (screens drawn: a digest's)
-	cut     int // (a key typed in its terminal before the press of that number: the screen changed)
-	presses int
-	lag     bool   // (what a press brings drawn a read late)
-	shown   string // (the screen the last press left, while lagging)
-	late    bool
-	wrap    bool // (its "Model changed…" wrapped, as in a narrow pane)
-	queue   bool // (keys taken in a read late, the screen as it was meanwhile — its digest too)
-	pending [][]string
+	t            *testing.T
+	step         int // 0 at rest, 1 models, 2 efforts
+	at           int
+	of           string
+	set          int
+	setTo        string // (what its "Model changed to" says: the model chosen, or another — a Codex that took another)
+	pressed      []string
+	drawn        int // (screens drawn: a digest's)
+	cut          int // (a key typed in its terminal before the press of that number: the screen changed)
+	presses      int
+	lag          bool   // (what a press brings drawn a read late)
+	shown        string // (the screen the last press left, while lagging)
+	late         bool
+	wrap         bool // (its "Model changed…" wrapped, as in a narrow pane)
+	queue        bool // (keys taken in a read late, the screen as it was meanwhile — its digest too)
+	pending      [][]string
 	page         int    // models visible at once, zero: the whole list
 	stuck        bool   // a movement ignored by the terminal
 	footerEffort string // optional effort word shown on the idle status footer (e.g. "high", "xhigh")

@@ -8,6 +8,7 @@ html.term-mode body { position: fixed; inset: 0; }
 
 .term-root {
   position: fixed; top: 0; left: 0; right: 0; height: 100dvh;
+  padding-top: var(--corrald-banner-h, 0px);
   display: flex; flex-direction: column;
   background: var(--term-bg); color: var(--term-fg);
 }
@@ -54,13 +55,15 @@ html.term-mode body { position: fixed; inset: 0; }
     }
   }
 }
-.term-root.wb-on { padding: 0 0 var(--wb-status) var(--wb-rail); }
+.term-root.wb-on { padding: var(--corrald-banner-h, 0px) 0 var(--wb-status) var(--wb-rail); }
 /* (The workbench agents layout: sidebar full-height on the left beside the rail, tabs + conversation on the right.) */
 .wb-agent-layout { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
 .wb-side-slot { display: contents; }
 .wb-agent-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .wb-agent-main > .term-bar { padding-left: 0; }
 .wb-agent-layout > .convo-side { padding-top: env(safe-area-inset-top, 0px); }
+html.has-corrald-banner .wb-agent-layout > .convo-side { padding-top: 0; }
+html.has-corrald-banner .term-bar { padding-top: 0; }
 /* (The status bar under them keeps the home indicator's strip (--wb-status): none kept again — review E, 11-24) */
 .term-root.wb-on .convo-dock, .term-root.wb-on .keybar { padding-bottom: 6px; }
 .term-root.wb-on .term-ended { padding-bottom: 8px; }
@@ -2491,11 +2494,13 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 .convo-subwait-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 44px; min-width: 44px; padding: 0 12px;
+  min-height: 30px; padding: 0 10px;
   border: 1px solid var(--term-line-strong); border-radius: var(--r);
   background: var(--term-bg); color: var(--term-fg);
-  font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer;
+  font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; white-space: nowrap; cursor: pointer;
 }
+/* (As the answer card's buttons: 30px with a mouse, the 44px finger target on touch only — 1207.) */
+@media (pointer: coarse) { .convo-subwait-btn { min-height: 44px; min-width: 44px; padding: 0 14px; font-size: var(--fs-ui); line-height: var(--lh-ui); } }
 @media (hover: hover) {
   .convo-subwait-btn:hover { background: var(--term-hover); }
 }
@@ -2749,6 +2754,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask .reply-screen { max-height: 260px; }
 .convo-ask-sent { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 .convo-ask-oc-form { display: flex; flex-direction: column; gap: 12px; }
+.convo-ask-oc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }
 .convo-ask-oc-input-row { margin-top: 4px; }
 .convo-ask-oc-field-err { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-oc-badge { font-size: var(--fs-sub); line-height: var(--lh-sub); padding: 2px 8px; border-radius: var(--r-sm); border: 1px solid var(--term-warn-text); color: var(--term-warn-text); }
@@ -2789,6 +2795,7 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 .convo-ask-field-label { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); overflow-wrap: anywhere; }
 .convo-ask-field-label.is-raw { font-family: var(--font-mono); }
 .convo-ask-field > p.convo-ask-desc { margin: 0; white-space: pre-wrap; }
+.convo-ask-check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); cursor: pointer; }
 .convo-ask-expand-btn { font-size: var(--fs-note); line-height: var(--lh-note); flex-shrink: 0; }
 .convo-ask-unread { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-warn-text); }
 .convo-ask-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; max-width: 100%; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-warn-text, var(--warn)); background: color-mix(in srgb, var(--term-warn-text, var(--warn)) 8%, transparent); }
@@ -3838,9 +3845,10 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    what it says under them) keeps the card's own rhythm, not each part's margins. */
 .convo-ask-structured { display: flex; flex-direction: column; gap: 10px; }
 .convo-ask-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
-.convo-ask-tabs li { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--term-line); }
+.convo-ask-tabs li { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--term-line); }
+.convo-ask-tabs li > button { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-ask-tabs li.is-now { color: var(--term-fg); border-color: var(--term-accent-text); }
-.convo-ask-tabs li.is-done::after { content: ' ✓'; }
+.convo-ask-tabs li.is-done::after { content: '✓'; flex: none; margin-left: 4px; }
 .convo-ask-hint { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 .convo-ask-hint.is-warn { color: var(--term-warn-text); }
 .term-root .convo-ask-there { margin-left: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
@@ -3857,6 +3865,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-ask-answers dt { color: var(--term-fg-3); }
 .convo-ask-answers dd { margin: 0; color: var(--term-fg); }
 .convo-ask-plan { max-height: 50vh; overflow: auto; margin: 0; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-line); background: var(--term-chrome); }
+.convo-ask-plan.is-expanded { max-height: 60vh; }
 
 /* What came since it was last read; the way to one's own messages */
 .convo-unread { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-accent-text); }
@@ -4488,6 +4497,58 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 
 /* A shell command run with "!", and what it printed: in the terminal's letters, as a tool's output is */
 .convo-user-text.is-shell { font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); white-space: pre-wrap; overflow-wrap: anywhere; }
+.convo-user.is-shell-card { min-width: min(100%, 280px); max-width: min(88%, 620px); }
+.convo-shell-card {
+  width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+  border: 1px solid var(--term-line); border-radius: var(--r-md, var(--r));
+  background: var(--term-chrome); color: var(--term-fg); text-align: left;
+  overflow: hidden;
+}
+.convo-shell-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 12px 4px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3);
+}
+.convo-shell-card-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
+.convo-shell-card-title svg { flex: none; }
+.convo-shell-card-time { flex: none; font-variant-numeric: tabular-nums; }
+.convo-shell-card-cmd { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 2px 8px 8px 12px; }
+.convo-shell-card-cmd-body {
+  flex: 1; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--term-fg); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.convo-shell-card-prompt { color: var(--term-fg-3); user-select: none; }
+.convo-shell-card-cmd-text { font-family: inherit; font-size: inherit; line-height: inherit; background: none; padding: 0; color: inherit; }
+.convo-shell-card-copy {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--term-fg-3); cursor: pointer;
+}
+.convo-shell-card-copy:hover { background: var(--term-hover); color: var(--term-fg); }
+.convo-shell-card-copy:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
+.convo-shell-card-out { border-top: 1px solid var(--term-line); padding: 8px 8px 8px 12px; min-width: 0; }
+.convo-shell-card-out-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.convo-shell-card-streams { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.convo-shell-card-pre {
+  margin: 0; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--term-fg); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+}
+.convo-shell-card-pre.is-err { color: var(--term-danger-text); }
+.convo-shell-card-err-block { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.convo-shell-card-err-label { font-family: var(--font-ui); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-danger-text); }
+.convo-shell-card-empty { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
+.term-root .convo-shell-card-toggle { display: inline-block; margin-top: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
+@media (hover: hover) {
+  .convo-user.is-shell-card .convo-meta-acts { position: static; margin-right: 0; }
+}
+@media (pointer: coarse) {
+  .convo-shell-card-copy { width: 32px; height: 32px; margin: -4px 0; }
+  .term-root .convo-shell-card-toggle { padding: 8px 0; margin: 0; }
+}
+@media (max-width: 640px) {
+  .convo-user.is-shell-card { width: 100%; min-width: 0; max-width: 100%; }
+}
 .convo-shell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .convo-shell > .convo-pre-wrap { width: 100%; }
 .convo-shell-err { width: 100%; color: var(--term-danger-text); }

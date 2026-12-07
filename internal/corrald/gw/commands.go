@@ -88,40 +88,40 @@ type LeftItem struct {
 
 // HostProbe holds the parsed result of ProbeCommand.
 type HostProbe struct {
-	OS            string // uname -s: Linux, Darwin, ...
-	Machine       string // uname -m: x86_64, aarch64, ...
-	Arch          string // mapped: amd64, arm64, or ""
-	UID           string
-	Home          string
-	FreeKB        int64 // -1 if unknown
+	OS                string // uname -s: Linux, Darwin, ...
+	Machine           string // uname -m: x86_64, aarch64, ...
+	Arch              string // mapped: amd64, arm64, or ""
+	UID               string
+	Home              string
+	FreeKB            int64 // -1 if unknown
 	MachineID         string
 	MachineIDSrc      string
 	VerifiedMachineID string
 	HomeWritable      bool
-	HasTombstone  bool
-	HasSymlink    bool
-	HasInstall    bool
-	HasClients    bool
-	HasStateFiles bool
-	HasLibFiles   bool
-	HasRunDir     bool
-	CurrentTarget string
-	Stages        []string
-	Versions      []string
+	HasTombstone      bool
+	HasSymlink        bool
+	HasInstall        bool
+	HasClients        bool
+	HasStateFiles     bool
+	HasLibFiles       bool
+	HasRunDir         bool
+	CurrentTarget     string
+	Stages            []string
+	Versions          []string
 
 	// Computed paths mirroring internal/corrald/daemon/paths.go.
-	LibDir        string
-	CurrentBin    string
-	StateRoot     string
-	StateDir      string
+	LibDir            string
+	CurrentBin        string
+	StateRoot         string
+	StateDir          string
 	InstallJSON       string
 	MetaJSON          string
 	InstanceTokenPath string
 	ClientsJSON       string
-	FailedJSON    string
-	OpsDir        string
-	TombstonePath string
-	SocketPath    string
+	FailedJSON        string
+	OpsDir            string
+	TombstonePath     string
+	SocketPath        string
 }
 
 // HasAnyOwnedFiles reports whether the host probe observed any corrald-owned
@@ -492,13 +492,28 @@ exit $rc
 `, "BIN", binPath)
 }
 
+// InstallOptions controls optional mode flags passed to `corrald install`.
+// Upgrade and Replace are mutually exclusive.
+type InstallOptions struct {
+	// Upgrade passes --upgrade so the shared symlink is not switched until hot
+	// handoff cutover.
+	Upgrade bool
+	// Replace passes --replace so the shared symlink, install.json, and
+	// README.txt switch to the newly installed version even when its release is
+	// lower than the current symlink target.
+	Replace bool
+}
+
 // InstallCommand executes `<bin> install ...` from the staging directory.
-func InstallCommand(binPath, stageDir, opID, gateway, by string, upgrade bool) string {
-	upFlag := ""
-	if upgrade {
-		upFlag = " --upgrade"
+func InstallCommand(binPath, stageDir, opID, gateway, by string, opts InstallOptions) string {
+	extra := ""
+	if opts.Upgrade {
+		extra += " --upgrade"
 	}
-	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+upFlag+`
+	if opts.Replace {
+		extra += " --replace"
+	}
+	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+extra+`
 `, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway, "BY", by)
 }
 
@@ -542,6 +557,14 @@ fi
 func VersionCommand(binPath string) string {
 	return shellScript(`if [ ! -x "$BIN" ]; then echo "error=not_installed"; exit 1; fi
 "$BIN" version
+`, "BIN", binPath)
+}
+
+// ManifestCommand runs `<bin> manifest` to inspect an installed binary's
+// declared capability manifest before starting it.
+func ManifestCommand(binPath string) string {
+	return shellScript(`if [ ! -x "$BIN" ]; then echo "error=not_installed"; exit 1; fi
+"$BIN" manifest
 `, "BIN", binPath)
 }
 

@@ -949,4 +949,3 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 		t.Fatalf("StatusGone leaked waitAlerts maps: waiting=%d cancels=%d lastInput=%d", wLen, cLen, iLen)
 	}
 }
-

@@ -1691,22 +1691,6 @@ type herdrResultPayload struct {
 	} `json:"agent"`
 }
 
-func (e *lineageExtractor) matchResult(intent herdrCmdIntent, output, evidenceKey string) (lineageDiscovery, bool) {
-	if !intent.valid || strings.TrimSpace(output) == "" {
-		return lineageDiscovery{}, false
-	}
-	payloads := extractHerdrJSONPayloads(output, 0)
-	for _, payload := range payloads {
-		if !herdrResultTypeMatches(intent.action, payload.Type) {
-			continue
-		}
-		if d, ok := e.discoveryFromPayload(intent.action, payload, evidenceKey); ok {
-			return d, true
-		}
-	}
-	return lineageDiscovery{}, false
-}
-
 // matchMultiResults pairs an ordered list of intents from a single code-mode
 // script against extracted Herdr JSON results in order, consuming each result
 // at most once so multi-spawn scripts never duplicate the first child or miss
