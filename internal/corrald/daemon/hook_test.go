@@ -35,27 +35,33 @@ func TestHookNoSocketExitsFastAndEmpty(t *testing.T) {
 }
 
 func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
-	// Even with a socket that would block if dialed, agent_id and ExitPlanMode
-	// must exit immediately without dialing or printing output.
+	// Even with a socket that would block if dialed, agent_id with
+	// --subagent-hold 0 and ExitPlanMode must exit immediately without dialing
+	// or printing output.
 	sock := filepath.Join(t.TempDir(), "unused.sock")
 	cases := []struct {
 		name string
+		args []string
 		in   string
 	}{
 		{
-			name: "agent_id present",
+			name: "agent_id with subagent-hold 0",
+			args: []string{"--socket", sock, "--subagent-hold", "0"},
 			in:   `{"session_id":"sess-1","agent_id":"sub-123","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"ls"}}`,
 		},
 		{
 			name: "ExitPlanMode",
+			args: []string{"--socket", sock},
 			in:   `{"session_id":"sess-1","tool_name":"ExitPlanMode","tool_input":{"plan":"step 1"}}`,
 		},
 		{
 			name: "EnterPlanMode",
+			args: []string{"--socket", sock},
 			in:   `{"session_id":"sess-1","tool_name":"EnterPlanMode","tool_input":{}}`,
 		},
 		{
 			name: "oversized stdin",
+			args: []string{"--socket", sock},
 			in:   `{"session_id":"sess-1","tool_name":"Bash","tool_input":{"command":"` + strings.Repeat("a", maxHookStdinBytes+10) + `"}}`,
 		},
 	}
@@ -63,7 +69,7 @@ func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			start := time.Now()
-			rc := runPermissionRequestHook([]string{"--socket", sock}, strings.NewReader(tc.in), &out)
+			rc := runPermissionRequestHook(tc.args, strings.NewReader(tc.in), &out)
 			if rc != 0 {
 				t.Fatalf("rc = %d, want 0", rc)
 			}
@@ -282,6 +288,136 @@ func TestHookDecisionAndReleaseOverSocket(t *testing.T) {
 		}
 		if time.Since(start) > 2*time.Second {
 			t.Fatalf("method_not_found did not return promptly")
+		}
+	})
+}
+
+func TestHookSubagentHoldDecisionAndMainAgentTypeOnly(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "corrald.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	defer os.Remove(sock)
+
+	serveOne := func(t *testing.T, handler func(req proto.Request) (any, *proto.RPCError)) <-chan struct{} {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = ln.SetDeadline(time.Now().Add(5 * time.Second))
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			var req proto.Request
+			if err := proto.ReadJSON(c, &req); err != nil {
+				return
+			}
+			res, rpcErr := handler(req)
+			var raw json.RawMessage
+			if rpcErr == nil {
+				b, _ := json.Marshal(res)
+				raw = b
+			}
+			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: raw, Error: rpcErr})
+		}()
+		return done
+	}
+
+	t.Run("subagent forwards metadata and prints web decision", func(t *testing.T) {
+		var gotParams proto.PermissionRegisterParams
+		wantOut, err := proto.BuildPermissionHookOutput("Bash", proto.PermissionBehaviorAllow, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := serveOne(t, func(req proto.Request) (any, *proto.RPCError) {
+			_ = json.Unmarshal(req.Params, &gotParams)
+			return proto.PermissionRegisterResult{
+				Action: proto.PermissionActionDecision,
+				Output: wantOut,
+				Reason: proto.PermissionReasonCorral,
+			}, nil
+		})
+		in := `{"session_id":"main-s1","agent_id":"a50315160ce91a930","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"git status"}}`
+		var out bytes.Buffer
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--subagent-hold", "15"}, strings.NewReader(in), &out)
+		<-done
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0", rc)
+		}
+		if gotParams.AgentID != "a50315160ce91a930" || gotParams.AgentType != "general-purpose" || gotParams.HoldSeconds != 15 {
+			t.Fatalf("got params = %+v, want agent_id/agent_type/hold_seconds=15", gotParams)
+		}
+		if got := strings.TrimSpace(out.String()); got != string(wantOut) {
+			t.Fatalf("stdout = %s, want %s", got, string(wantOut))
+		}
+	})
+
+	t.Run("subagent holds for given duration then exits empty on timeout", func(t *testing.T) {
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			_ = ln.SetDeadline(time.Now().Add(5 * time.Second))
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			var req proto.Request
+			if err := proto.ReadJSON(c, &req); err != nil {
+				return
+			}
+			var p proto.PermissionRegisterParams
+			_ = json.Unmarshal(req.Params, &p)
+			// Hold for ~150ms then release with timeout (simulating corrald hold expiry).
+			time.Sleep(150 * time.Millisecond)
+			raw, _ := json.Marshal(proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			})
+			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: raw})
+		}()
+		in := `{"session_id":"main-s1","agent_id":"sub-timeout-1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"ls"}}`
+		var out bytes.Buffer
+		start := time.Now()
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--subagent-hold", "1"}, strings.NewReader(in), &out)
+		elapsed := time.Since(start)
+		<-serverDone
+		if rc != 0 || out.Len() != 0 {
+			t.Fatalf("rc=%d out=%q, want 0 and empty", rc, out.String())
+		}
+		if elapsed < 120*time.Millisecond || elapsed > 1200*time.Millisecond {
+			t.Fatalf("elapsed = %v, want ~150ms", elapsed)
+		}
+	})
+
+	t.Run("agent_type-only input is treated as main request even with subagent-hold 0", func(t *testing.T) {
+		var gotParams proto.PermissionRegisterParams
+		wantOut, _ := proto.BuildPermissionHookOutput("Bash", proto.PermissionBehaviorAllow, "", nil)
+		done := serveOne(t, func(req proto.Request) (any, *proto.RPCError) {
+			_ = json.Unmarshal(req.Params, &gotParams)
+			return proto.PermissionRegisterResult{
+				Action: proto.PermissionActionDecision,
+				Output: wantOut,
+				Reason: proto.PermissionReasonCorral,
+			}, nil
+		})
+		in := `{"session_id":"main-s1","agent_type":"code-reviewer","tool_name":"Bash","tool_input":{"command":"ls"}}`
+		var out bytes.Buffer
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--subagent-hold", "0", "--timeout", "5"}, strings.NewReader(in), &out)
+		<-done
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0", rc)
+		}
+		if gotParams.AgentID != "" || gotParams.AgentType != "" || gotParams.HoldSeconds != 0 {
+			t.Fatalf("agent_type-only should be main request without subagent metadata: %+v", gotParams)
+		}
+		if got := strings.TrimSpace(out.String()); got != string(wantOut) {
+			t.Fatalf("stdout = %s, want %s", got, string(wantOut))
 		}
 	})
 }

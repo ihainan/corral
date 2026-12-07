@@ -27,6 +27,7 @@ const (
 	MethodPermissionRegister = "permission.register"
 	MethodPermissionList     = "permission.list"
 	MethodPermissionDecide   = "permission.decide"
+	MethodPermissionRelease  = "permission.release"
 )
 
 // Server-pushed event names.
@@ -92,11 +93,16 @@ const (
 	// permission.register / permission.list / permission.decide, and
 	// permission.request / permission.resolved events).
 	FeaturePermissionHook = "permission_hook"
+	// FeaturePermissionHookSubagent indicates the daemon and hook support
+	// bounded holding of subagent PermissionRequest hooks (`--subagent-hold`),
+	// agent_id / agent_type attribution, and explicit release-to-terminal
+	// (`permission.release`).
+	FeaturePermissionHookSubagent = "permission_hook_subagent"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

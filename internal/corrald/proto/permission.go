@@ -27,6 +27,20 @@ const (
 	// MaxPermissionListFrameBytes caps the serialized payload of a single
 	// permission.list page well below MaxFrameSize (4 MiB).
 	MaxPermissionListFrameBytes = 3 << 20
+
+	// MaxPermissionAgentIDBytes caps validated subagent agent_id values.
+	MaxPermissionAgentIDBytes = 128
+
+	// MaxPermissionAgentTypeBytes caps validated subagent agent_type labels.
+	MaxPermissionAgentTypeBytes = 128
+
+	// DefaultPermissionSubagentHoldSec is the default hold duration for subagent
+	// PermissionRequest hooks before releasing to the terminal dialog.
+	DefaultPermissionSubagentHoldSec = 30
+
+	// MaxPermissionSubagentHoldSec is the maximum hold duration for subagent
+	// PermissionRequest hooks (10 minutes).
+	MaxPermissionSubagentHoldSec = 600
 )
 
 // ValidPermissionToolName reports whether name is a safe, bounded tool name
@@ -84,6 +98,7 @@ const (
 const (
 	PermissionReasonCorral       = "corral"
 	PermissionReasonTerminal     = "terminal"
+	PermissionReasonToTerminal   = "to_terminal"
 	PermissionReasonTimeout      = "timeout"
 	PermissionReasonClosed       = "closed"
 	PermissionReasonShutdown     = "shutdown"
@@ -91,8 +106,8 @@ const (
 )
 
 // PermissionRegisterParams are sent by `corrald hook permission-request` over
-// the local Unix socket to register a pending main-agent Claude Code
-// PermissionRequest and wait for a decision or release.
+// the local Unix socket to register a pending Claude Code PermissionRequest
+// (main agent or subagent) and wait for a decision or release.
 type PermissionRegisterParams struct {
 	LaunchToken           string          `json:"launch_token,omitempty"`
 	SessionID             string          `json:"session_id"`
@@ -104,6 +119,9 @@ type PermissionRegisterParams struct {
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
+	AgentID               string          `json:"agent_id,omitempty"`
+	AgentType             string          `json:"agent_type,omitempty"`
+	HoldSeconds           int             `json:"hold_seconds,omitempty"`
 }
 
 // PermissionRegisterResult is returned to the hook process when a pending
@@ -127,6 +145,8 @@ type PermissionRequestInfo struct {
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
+	AgentID        string          `json:"agent_id,omitempty"`
+	AgentType      string          `json:"agent_type,omitempty"`
 	CreatedAtMs    int64           `json:"created_at_ms"`
 	ExpiresAtMs    int64           `json:"expires_at_ms"`
 }
@@ -161,6 +181,19 @@ type PermissionDecideResult struct {
 	ResolvedBy string `json:"resolved_by,omitempty"`
 }
 
+// PermissionReleaseParams are sent by the gateway to release a pending
+// PermissionRequest immediately so Claude Code falls back to its terminal dialog.
+type PermissionReleaseParams struct {
+	ID string `json:"id"`
+}
+
+// PermissionReleaseResult is returned by permission.release on success.
+type PermissionReleaseResult struct {
+	OK         bool   `json:"ok"`
+	ID         string `json:"id"`
+	ResolvedBy string `json:"resolved_by,omitempty"`
+}
+
 // PermissionResolvedEventData is pushed in permission.resolved events.
 type PermissionResolvedEventData struct {
 	ID             string `json:"id"`
@@ -168,6 +201,8 @@ type PermissionResolvedEventData struct {
 	SessionID      string `json:"session_id,omitempty"`
 	TranscriptPath string `json:"transcript_path,omitempty"`
 	ToolName       string `json:"tool_name,omitempty"`
+	AgentID        string `json:"agent_id,omitempty"`
+	AgentType      string `json:"agent_type,omitempty"`
 	Reason         string `json:"reason"`
 	Behavior       string `json:"behavior,omitempty"`
 }

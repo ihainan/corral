@@ -3182,10 +3182,11 @@ type convoAnswer struct {
 	// Peers maps "<pid>:<proc_start>" of verified cross-session peer messages in
 	// this conversation to currently-online Corral agent sessions/panes matched
 	// from the latest locate scan.
-	Peers             map[string]convo.PeerInfo `json:"peers,omitempty"`
-	PermissionRequest *convoPermissionRequest   `json:"permission_request,omitempty"`
-	PermissionOutcome *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
-	Entries           []convo.Entry             `json:"entries"`
+	Peers              map[string]convo.PeerInfo `json:"peers,omitempty"`
+	PermissionRequest  *convoPermissionRequest   `json:"permission_request,omitempty"`
+	PermissionRequests []convoPermissionRequest  `json:"permission_requests,omitempty"`
+	PermissionOutcome  *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
+	Entries            []convo.Entry             `json:"entries"`
 }
 
 // GET /api/sessions/{id}/conversation?pane=<herdr pane>&gen=<n>&rev=<n>[&older=1]
@@ -7537,6 +7538,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	semPromptKind := ""
 	semPromptTool := ""
 	semInstanceID := ""
+	releasedSubagentID := ""
 	var semExpected *convo.PromptSemantic
 	switch {
 	case what == "reply":
@@ -7554,9 +7556,17 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				}
 				instID := semEntry.instanceID
 				instStatus := semEntry.instanceStatus
-				// If screen-time instance resolution was missing/unreadable/ambiguous,
-				// try one fresh log read before deciding to fail closed.
-				if instStatus != convo.InstanceOK || instID == "" {
+				if strings.TrimSpace(semEntry.sem.AgentType) != "" || semEntry.releasedSubagentID != "" {
+					// Always re-verify released subagent records live right
+					// before sending keys so expired, consumed, ended, or newly
+					// ambiguous records are refused fail-closed.
+					fresh, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, semEntry.sem)
+					instID = fresh.ID
+					instStatus = fresh.Status
+					releasedSubagentID = relID
+				} else if instStatus != convo.InstanceOK || instID == "" {
+					// If screen-time instance resolution was missing/unreadable/ambiguous,
+					// try one fresh log read before deciding to fail closed.
 					fresh := s.resolveClaudePromptInstance(ctx, sess, logPath, semEntry.sem)
 					instID = fresh.ID
 					instStatus = fresh.Status
@@ -8072,7 +8082,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
 		if canRetry && semExpected != nil && semInstanceID != "" {
 			// Re-verify instance + semantic state before retrying ONCE (strictly 0 keys sent).
-			instMatch := s.resolveClaudePromptInstance(ctx, sess, semLogPath, semExpected)
+			instMatch, _ := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, semLogPath, semExpected)
 			if instMatch.Status == convo.InstanceOK && instMatch.ID == semInstanceID {
 				var retryScreen []byte
 				{
@@ -8107,6 +8117,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		if ps := parsePromptStructFromSummary(refusalMeta.PromptSummary); ps != nil {
 			replyPromptStruct = ps
 		}
+	}
+	if releasedSubagentID != "" && (err == nil || replyKeysSent > 0 || errors.Is(err, gw.ErrUnknownResult)) {
+		s.permHooks.consumeReleasedSubagent(sess.OwnerID, sess.HostID, releasedSubagentID)
 	}
 	var exitErr *sshx.ExitError
 	switch {
@@ -8636,7 +8649,7 @@ func (s *Server) subagentAnswer(w http.ResponseWriter, r *http.Request, sess *te
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
-	s.attachConversationPermission(sess, "", st, &ans)
+	s.attachConversationPermission(sess, strings.TrimSpace(r.URL.Query().Get("pane")), st, &ans)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
 

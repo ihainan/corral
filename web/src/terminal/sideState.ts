@@ -1243,12 +1243,15 @@ export interface SubPollPage<E extends { seq: number }, R> {
   more?: boolean
   running?: R[]
   peers?: Record<string, unknown>
+  permission_request?: unknown
+  permission_requests?: unknown[]
 }
 
 export interface SubPollState<E extends { seq: number }, R> {
   entries: E[]
   running: R[]
   peers?: Record<string, unknown>
+  permissionRequests?: unknown[]
   older: boolean
   olderCut: boolean
   loading: boolean
@@ -1330,10 +1333,15 @@ export function createSubConvoPoller<E extends { seq: number }, R>(deps: SubPoll
         const entries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
         const running = r.running ?? []
         const peers = r.peers
+        const permissionRequests = r.permission_requests?.length
+          ? r.permission_requests
+          : r.permission_request
+            ? [r.permission_request]
+            : undefined
         const hasOlder = !!r.older
         const olderCut = !!r.older_cut
         const grew = grewAt
-        deps.onState(() => ({ entries, running, peers, older: hasOlder, olderCut, loading: false, failed: false, grewAt: grew }))
+        deps.onState(() => ({ entries, running, peers, permissionRequests, older: hasOlder, olderCut, loading: false, failed: false, grewAt: grew }))
         if (!more || deps.hidden() || !deps.active()) break
       }
     } catch {

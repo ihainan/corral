@@ -309,9 +309,15 @@ type waitAlert struct {
 	host     string
 	agentEn  string
 	agentZh  string
-	parentEn string
-	parentZh string
-	subagent bool
+	parentEn        string
+	parentZh        string
+	subagent        bool
+	permReqID       string // non-empty for structured subagent permission quick-reply alerts
+	permHostID      int64
+	permHostName    string
+	permLaunchToken string
+	permToolName    string
+	permAgentType   string
 }
 
 // tokenTTL is how long an alert's buttons answer.
@@ -2191,6 +2197,10 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	if alertAnswerHook != nil {
 		alertAnswerHook()
+	}
+	if al.permReqID != "" {
+		s.answerSubagentPermFromPush(w, r, al, b.Key)
+		return
 	}
 	sess, err := s.terms.Get(currentUser(r).ID, al.session)
 	if err != nil || sess.State() != term.StateRunning {

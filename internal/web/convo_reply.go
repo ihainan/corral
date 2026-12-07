@@ -80,12 +80,13 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
 	if agent == "claude" {
 		if sem, ok := convo.ParseClaudePromptSemantic(string(shown)); ok {
-			match := s.resolveClaudePromptInstance(ctx, sess, logPath, sem)
+			match, releasedID := s.resolveClaudeScreenInstance(ctx, sess, pane, logPath, sem)
 			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
-				sem:            sem,
-				instanceID:     match.ID,
-				instanceStatus: match.Status,
-				logPath:        logPath,
+				sem:                sem,
+				instanceID:         match.ID,
+				instanceStatus:     match.Status,
+				releasedSubagentID: releasedID,
+				logPath:            logPath,
 			})
 			resp["prompt_kind"] = sem.Kind
 			resp["prompt_content_hash"] = sem.ContentHash
@@ -98,6 +99,28 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, string) {
+	if sem == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, ""
+	}
+	// A dialog naming a subagent ("· from the <type> agent") is verified
+	// strictly against released subagent hook records for this agent, never
+	// against main-session tool_use calls.
+	if strings.TrimSpace(sem.AgentType) != "" {
+		if s == nil || sess == nil {
+			return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, ""
+		}
+		match := s.permHooks.matchReleasedSubagent(s.permSessionCtx(sess, pane), sem)
+		if match.Status == convo.InstanceOK {
+			if reqID, ok := convo.ParseReleasedSubagentInstanceID(match.ID); ok {
+				return match, reqID
+			}
+		}
+		return match, ""
+	}
+	return s.resolveClaudePromptInstance(ctx, sess, logPath, sem), ""
 }
 
 func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {

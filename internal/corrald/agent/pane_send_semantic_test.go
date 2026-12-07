@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -373,5 +374,189 @@ func TestPaneSendSemInstanceChecksRefuseWithoutSending(t *testing.T) {
 				t.Fatalf("expected 0 keys sent, got %d", sentN)
 			}
 		})
+	}
+}
+
+func makeSubagentPermScreen(cmd, agentType string, cursor, tick int) string {
+	mark := func(n int) string {
+		if n == cursor {
+			return "❯"
+		}
+		return " "
+	}
+	return strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Bash command · from the " + agentType + " agent",
+		" Tip: auto mode handles these prompts for you",
+		" Sub marker",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" " + cmd,
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to proceed?",
+		fmt.Sprintf(" %s 1. Yes", mark(1)),
+		fmt.Sprintf(" %s 2. No", mark(2)),
+		" Esc to cancel · Tab to amend",
+		fmt.Sprintf("  Opus 5.5·H | Ctx 148.0K | $3.55 (%dm)", 30+tick),
+	}, "\n")
+}
+
+func TestPaneSendSemReleasedSubagentLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 30, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	subCmd := "touch /home/alice/ccprobe/sub-approved"
+	screen := makeSubagentPermScreen(subCmd, "general-purpose", 1, 0)
+	sem0, ok := convo.ParseClaudePromptSemantic(screen)
+	if !ok {
+		t.Fatal("failed to parse subagent screen")
+	}
+
+	// Main session JSONL log intentionally has NO pending tool_use (subagent calls live in sidechain logs).
+	env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+		return makeSubagentPermScreen(subCmd, "general-purpose", 1, readIdx)
+	})
+	perms := NewPermissionRegistry(PermissionRegistryOptions{
+		NowFn:               nowFn,
+		SubagentHoldTimeout: 5 * time.Second,
+	})
+	defer perms.Close()
+	env.ps.SetPermissions(perms)
+
+	registerAndRelease := func(cmd, agentID, agentType string) string {
+		t.Helper()
+		regDone := make(chan proto.PermissionRegisterResult, 1)
+		go func() {
+			res, _ := perms.Register(context.Background(), nil, proto.PermissionRegisterParams{
+				LaunchToken: "launch-tok-subperm-1234567890",
+				SessionID:   env.sid,
+				ToolName:    "Bash",
+				ToolInput:   json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)),
+				AgentID:     agentID,
+				AgentType:   agentType,
+			})
+			regDone <- res
+		}()
+		var reqID string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			list := perms.List()
+			for _, item := range list {
+				if item.AgentID == agentID {
+					reqID = item.ID
+					break
+				}
+			}
+			if reqID != "" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if reqID == "" {
+			t.Fatal("timed out waiting for subagent registration")
+		}
+		if _, rpcErr := perms.Release(proto.PermissionReleaseParams{ID: reqID}); rpcErr != nil {
+			t.Fatalf("Release(%s): %+v", reqID, rpcErr)
+		}
+		<-regDone
+		return reqID
+	}
+
+	// 1. Release -> screen reply accepted and consumes the record.
+	reqID1 := registerAndRelease(subCmd, "sub-a1", "general-purpose")
+	gate1 := makeSemGate(sem0, convo.FormatReleasedSubagentInstanceID(reqID1), "1. Yes")
+	res1 := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(nowFn()),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       gate1,
+		LogPath:    env.logPath,
+		PromptKind: string(sem0.Kind),
+		PromptTool: sem0.ToolName,
+	})
+	if res1.Exit != 0 || res1.KeysSent != 1 {
+		t.Fatalf("released subagent reply = %+v, want exit=0 keysSent=1", res1)
+	}
+
+	// 2. Consumed record -> second reply refused (exit 11 instance_not_found).
+	resConsumed := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(nowFn().Add(time.Second)),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       gate1,
+		LogPath:    env.logPath,
+		PromptKind: string(sem0.Kind),
+		PromptTool: sem0.ToolName,
+	})
+	if resConsumed.Exit != 11 || resConsumed.Reason != "instance_not_found" || resConsumed.KeysSent != 0 {
+		t.Fatalf("consumed record reply = %+v, want exit=11 instance_not_found", resConsumed)
+	}
+
+	// 3. Two released requests with the same command -> refused (exit 11 multiple_candidates).
+	reqDupA := registerAndRelease(subCmd, "sub-dup-a", "general-purpose")
+	_ = registerAndRelease(subCmd, "sub-dup-b", "general-purpose")
+	gateDup := makeSemGate(sem0, convo.FormatReleasedSubagentInstanceID(reqDupA), "1. Yes")
+	resDup := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(nowFn().Add(2 * time.Second)),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       gateDup,
+		LogPath:    env.logPath,
+		PromptKind: string(sem0.Kind),
+		PromptTool: sem0.ToolName,
+	})
+	if resDup.Exit != 11 || resDup.Reason != "multiple_candidates" || resDup.KeysSent != 0 {
+		t.Fatalf("duplicate released requests = %+v, want exit=11 multiple_candidates", resDup)
+	}
+
+	// 4. Expired record (> 15 minutes) -> refused (exit 11 instance_not_found).
+	advance(16 * time.Minute)
+	reqExp := registerAndRelease(subCmd, "sub-exp", "general-purpose")
+	advance(16 * time.Minute)
+	gateExp := makeSemGate(sem0, convo.FormatReleasedSubagentInstanceID(reqExp), "1. Yes")
+	resExp := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(nowFn().Add(3 * time.Second)),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       gateExp,
+		LogPath:    env.logPath,
+		PromptKind: string(sem0.Kind),
+		PromptTool: sem0.ToolName,
+	})
+	if resExp.Exit != 11 || resExp.Reason != "instance_not_found" || resExp.KeysSent != 0 {
+		t.Fatalf("expired record reply = %+v, want exit=11 instance_not_found", resExp)
 	}
 }

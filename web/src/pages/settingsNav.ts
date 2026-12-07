@@ -135,7 +135,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'chat',
     group: 'general',
     labelKey: 'settings.cat.chat',
-    keywords: 'chat mode agents composer enter send newline sidebar group sort subagent nested pinned thought thinking translate summarize model api key speech voice dictation microphone terms 对话 智能体 输入框 回车 换行 侧栏 分组 排序 子代理 置顶 思考 翻译 总结 模型 密钥 语音 输入 听写 麦克风 术语',
+    keywords: 'chat mode agents composer enter send newline subagent permission approval hold wait terminal sidebar group sort nested pinned thought thinking translate summarize model api key speech voice dictation microphone terms 对话 智能体 输入框 回车 换行 子智能体 审批 等待 终端 侧栏 分组 排序 子代理 置顶 思考 翻译 总结 模型 密钥 语音 输入 听写 麦克风 术语',
     iconKey: 'bot',
   },
   {
@@ -256,6 +256,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
 
   // Chat
   { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行' },
+  { id: 'subagentPermHold', cat: 'chat', labelKey: 'settings.subagentPermHold', keywords: 'subagent permission approval hold wait timeout terminal 子智能体 审批 等待 终端 网页' },
   { id: 'translate', cat: 'chat', sub: 'translate', labelKey: 'settings.translate', keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥' },
   { id: 'sidebarGroup', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.groupBy', keywords: 'sidebar group status project session 侧栏 分组 状态 项目 会话' },
   { id: 'sidebarSort', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.sortBy', keywords: 'sidebar sort recent smart name 侧栏 排序 最近 智能 名称' },

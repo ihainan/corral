@@ -246,9 +246,11 @@ type agentStart struct {
 	model          string // (optional validated startup model, passed via modelFlag[kind])
 	key            string // (idempotency key, reused as spawn evidence_key)
 	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
-	permHookBin    string // absolute host corrald binary path when host advertises permission_hook
-	permHookSocket string // host corrald unix socket path when host advertises permission_hook
-	permHookLaunch string // random URL-safe launch token routing hook requests back to this owner/session/pane
+	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
+	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
+	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
+	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
+	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart) {
@@ -339,6 +341,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
+				how.permHookSubagent = tgt.SupportsSubagent
+				if tgt.SupportsSubagent {
+					how.permHookSubagentHold = s.subagentPermHoldSeconds(ctx, sess.OwnerID)
+				}
 			}
 		}
 	}
@@ -608,13 +614,29 @@ const permissionHookTimeoutSec = 660
 // permissionHookCommand builds the shell-quoted corrald hook invocation passed
 // as the inline PermissionRequest hook command when starting Claude Code.
 func permissionHookCommand(binPath, socketPath, launchToken string) string {
+	return permissionHookCommandWithSubagentHold(binPath, socketPath, launchToken, false, 0)
+}
+
+// permissionHookCommandWithSubagentHold builds the inline PermissionRequest
+// hook command, appending --subagent-hold <seconds> ONLY when the host's
+// corrald advertises permission_hook_subagent.
+func permissionHookCommandWithSubagentHold(binPath, socketPath, launchToken string, includeSubagentHold bool, subagentHoldSec int) string {
 	binPath = strings.TrimSpace(binPath)
 	socketPath = strings.TrimSpace(socketPath)
 	launchToken = strings.TrimSpace(launchToken)
 	if binPath == "" || socketPath == "" || !proto.ValidPermissionLaunchToken(launchToken) {
 		return ""
 	}
-	return sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath) + " --launch " + sshx.QuoteShell(launchToken)
+	cmd := sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath) + " --launch " + sshx.QuoteShell(launchToken)
+	if includeSubagentHold {
+		if subagentHoldSec < 0 {
+			subagentHoldSec = 0
+		} else if subagentHoldSec > proto.MaxPermissionSubagentHoldSec {
+			subagentHoldSec = proto.MaxPermissionSubagentHoldSec
+		}
+		cmd += " --subagent-hold " + strconv.Itoa(subagentHoldSec)
+	}
+	return cmd
 }
 
 // agentArgs: what an agent of kind is started with, after its program's
@@ -627,7 +649,7 @@ func agentArgs(kind string, how agentStart) []string {
 	var args []string
 	if kind == "claude" {
 		includeAsk := askhook.NeedsHook(how.claudeVersion)
-		permCmd := permissionHookCommand(how.permHookBin, how.permHookSocket, how.permHookLaunch)
+		permCmd := permissionHookCommandWithSubagentHold(how.permHookBin, how.permHookSocket, how.permHookLaunch, how.permHookSubagent, how.permHookSubagentHold)
 		if settings := askhook.InlineSettings(includeAsk, permCmd, permissionHookTimeoutSec); settings != "" {
 			args = append(args, "--settings", settings)
 		}

@@ -115,7 +115,32 @@ func (r *gatedRun) readSemLogTail() ([]byte, bool) {
 	return nil, false
 }
 
+func (r *gatedRun) verifyReleasedSubagentInstance(reqID string, sem *convo.PromptSemantic) (convo.ClaudeInstanceCheck, int, string) {
+	status := convo.InstanceNotFound
+	if r.ps != nil && r.ps.perms != nil {
+		status = r.ps.perms.VerifyReleasedSubagent(reqID, r.p.SID, sem)
+	}
+	chk := convo.ClaudeInstanceCheck{
+		Status: status,
+		WantID: r.pg.semInstanceID,
+	}
+	switch status {
+	case convo.InstanceOK:
+		chk.CurrentID = r.pg.semInstanceID
+		return chk, 0, ""
+	case convo.InstanceSuperseded:
+		return chk, 10, "instance_changed"
+	case convo.InstanceAmbiguous:
+		return chk, 11, "multiple_candidates"
+	default:
+		return chk, 11, "instance_not_found"
+	}
+}
+
 func (r *gatedRun) verifySemInstance() (convo.ClaudeInstanceCheck, int, string) {
+	if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub {
+		return r.verifyReleasedSubagentInstance(reqID, r.curSem)
+	}
 	tail, ok := r.readSemLogTail()
 	if !ok {
 		return convo.ClaudeInstanceCheck{Status: convo.InstanceLogUnreadable, WantID: r.pg.semInstanceID}, 11, "log_unreadable"
@@ -188,6 +213,11 @@ func (r *gatedRun) checkSemInitialGate() int {
 		if sem.StateHash != r.pg.semState {
 			return sem, 10, "state_changed"
 		}
+		if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub {
+			if _, instExit, instReason := r.verifyReleasedSubagentInstance(reqID, sem); instExit != 0 {
+				return sem, instExit, instReason
+			}
+		}
 		return sem, 0, ""
 	}
 
@@ -196,7 +226,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 		r.curSem = sem
 		return 0
 	}
-	if exitCode == exitTmuxPaneMoved {
+	if exitCode == exitTmuxPaneMoved || exitCode == 11 {
 		r.refusalReason = reason
 		return exitCode
 	}
@@ -247,6 +277,13 @@ func (r *gatedRun) checkSemInitialGate() int {
 //     exact KeysSent, Stage, KeyIndex, Reason, and PromptRegion — never retries.
 func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) error) proto.PaneSendResult {
 	keysSent := 0
+	defer func() {
+		if keysSent > 0 {
+			if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub && r.ps != nil && r.ps.perms != nil {
+				r.ps.perms.ConsumeReleasedSubagent(reqID)
+			}
+		}
+	}()
 	curSem := r.curSem
 	if curSem == nil {
 		return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", nil)

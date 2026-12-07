@@ -2776,6 +2776,13 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 .convo-ask-block > .convo-ask-rule { color: var(--term-fg-3); opacity: 0.6; }
 .convo-ask-block.is-expanded { max-height: 60vh; overflow: auto; }
 .convo-ask-fields { display: flex; flex-direction: column; gap: 8px; }
+.convo-ask-stack { display: flex; flex-direction: column; gap: 10px; }
+.convo-ask-sub-heading { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600; color: var(--term-fg-2); margin-bottom: 4px; }
+/* (Under the heading, so the countdown and "move to terminal" stay in view however tall the card is: on a phone it scrolls inside the dock.) */
+.convo-ask-sub-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--term-line); }
+.convo-ask-sub-countdown { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); font-variant-numeric: tabular-nums; }
+.convo-ask-to-term { flex-shrink: 0; }
+.convo-sub-ask { padding: 10px 14px; border-top: 1px solid var(--term-line); background: var(--term-surface); max-height: 48vh; overflow: auto; }
 .convo-ask-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .convo-ask-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .convo-ask-field-label { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); overflow-wrap: anywhere; }
