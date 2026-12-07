@@ -1105,6 +1105,46 @@ func TestConvoGatedHerdrParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
+	selfPID := os.Getpid()
+	selfUID := uint32(os.Geteuid())
+	isTestPeer := func(conn net.Conn) bool {
+		uc, ok := conn.(*net.UnixConn)
+		if !ok {
+			return false
+		}
+		_, peerPID, err := daemon.CheckPeerCred(uc, selfUID)
+		if err != nil || peerPID <= 0 {
+			return false
+		}
+		cur := peerPID
+		for i := 0; i < 16; i++ {
+			if cur == selfPID {
+				return true
+			}
+			if cur <= 1 {
+				return false
+			}
+			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cur))
+			if err != nil {
+				return false
+			}
+			idx := bytes.LastIndexByte(b, ')')
+			if idx < 0 || idx+2 >= len(b) {
+				return false
+			}
+			fields := strings.Fields(string(b[idx+2:]))
+			if len(fields) < 2 {
+				return false
+			}
+			ppid, err := strconv.Atoi(fields[1])
+			if err != nil || ppid == cur {
+				return false
+			}
+			cur = ppid
+		}
+		return false
+	}
+
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -1113,6 +1153,12 @@ func TestConvoGatedHerdrParity(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
+				// Ignore connections from external host processes (for example a live
+				// corrald daemon whose /proc scan discovered our test HERDR_SOCKET_PATH
+				// and dialed in with session.snapshot / events.subscribe).
+				if !isTestPeer(conn) {
+					return
+				}
 				sc := bufio.NewScanner(conn)
 				if !sc.Scan() {
 					return
@@ -1164,10 +1210,11 @@ func TestConvoGatedHerdrParity(t *testing.T) {
 		}
 	}()
 
-	// Write a tiny python3 `herdr` CLI shim in PATH that translates the exact
-	// `herdr pane ...` invocations used by convoGated into the exact same Unix
-	// socket JSON-RPC messages.
-	shimDir := filepath.Join(home, "herdr-shim")
+	// Write a tiny python3 `herdr` CLI shim in $HOME/.local/bin so it precedes
+	// /opt/homebrew/bin and /usr/local/bin in convoGated's PATH (avoiding any
+	// real herdr installed on the host) and translates `herdr pane ...` into
+	// the exact same Unix socket JSON-RPC messages.
+	shimDir := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(shimDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

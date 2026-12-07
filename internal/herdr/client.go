@@ -140,6 +140,10 @@ const (
 // for the event stream.
 type Client struct {
 	w *wire.Conn
+	// redial opens another connection to the same herdr: herdr answers one
+	// request per connection and closes it (12-07, herdr 0.8), so a second
+	// read needs its own. Nil for a client made without one.
+	redial func(ctx context.Context) (*Client, error)
 }
 
 // dialTimeout bounds opening the socket channel.
@@ -172,7 +176,7 @@ func dial(ctx context.Context, c *ssh.Client, socketPath string, opt sshx.DialOp
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach herdr socket: %w", err)
 	}
-	return &Client{w: wire.NewConn(conn)}, nil
+	return &Client{w: wire.NewConn(conn), redial: func(ctx context.Context) (*Client, error) { return dial(ctx, c, socketPath, opt) }}, nil
 }
 
 func (c *Client) Close() error { return c.w.Close() }
@@ -216,14 +220,41 @@ func (c *Client) ReadPane(ctx context.Context, paneID string, lines int) (string
 // ReadPaneSource is ReadPane from another of herdr's sources ("recent",
 // "recent_unwrapped": the lines it wrapped joined). One a herdr does not
 // have is refused, and the connection closed: asked last on it.
+//
+// A blank "recent" read (a full-screen program on the alternate screen has no
+// scrollback: wire.RecentBlank) is read again from "visible", on a new
+// connection.
 func (c *Client) ReadPaneSource(ctx context.Context, paneID, source string, lines int) (string, error) {
-	return c.w.ReadPaneSource(ctx, paneID, source, lines)
+	text, err := c.w.ReadPaneSource(ctx, paneID, source, lines)
+	if err == nil && wire.RecentBlank(source, text) {
+		return c.readVisibleAgain(ctx, paneID, false)
+	}
+	return text, err
+}
+
+func (c *Client) readVisibleAgain(ctx context.Context, paneID string, ansi bool) (string, error) {
+	if c.redial == nil {
+		return "", errors.New("herdr: recent tail blank and no way to read the screen again")
+	}
+	c2, err := c.redial(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer c2.Close()
+	if ansi {
+		return c2.w.ReadPaneANSI(ctx, paneID, "visible", 0)
+	}
+	return c2.w.ReadPaneSource(ctx, paneID, "visible", 0)
 }
 
 // ReadPaneANSI returns the pane's text with ANSI colour escape sequences intact
 // (format: "ansi"), directly over the herdr Unix socket without spawning a shell.
 func (c *Client) ReadPaneANSI(ctx context.Context, paneID, source string, lines int) (string, error) {
-	return c.w.ReadPaneANSI(ctx, paneID, source, lines)
+	text, err := c.w.ReadPaneANSI(ctx, paneID, source, lines)
+	if err == nil && wire.RecentBlank(source, text) {
+		return c.readVisibleAgain(ctx, paneID, true)
+	}
+	return text, err
 }
 
 func (c *Client) SendKeys(ctx context.Context, paneID string, keys []string) error {

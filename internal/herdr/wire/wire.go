@@ -158,24 +158,16 @@ func RecentBlank(source, text string) bool {
 var ansiSeq = regexp.MustCompile("\x1b\\[[0-9;:?]*[A-Za-z]")
 
 // ReadPaneSource reads pane text from the specified herdr source with ANSI
-// escape sequences stripped. A blank "recent" read is read again from
-// "visible" (RecentBlank).
+// escape sequences stripped. (herdr answers one request per connection and
+// closes it: a blank "recent" read is read again from "visible" on a new
+// connection, by herdr.Client.)
 func (c *Conn) ReadPaneSource(ctx context.Context, paneID, source string, lines int) (string, error) {
-	text, err := c.readPane(ctx, paneID, source, lines, false)
-	if err == nil && RecentBlank(source, text) {
-		return c.readPane(ctx, paneID, "visible", 0, false)
-	}
-	return text, err
+	return c.readPane(ctx, paneID, source, lines, false)
 }
 
-// ReadPaneANSI reads pane text with ANSI color escape sequences intact. A
-// blank "recent" read is read again from "visible" (RecentBlank).
+// ReadPaneANSI reads pane text with ANSI color escape sequences intact.
 func (c *Conn) ReadPaneANSI(ctx context.Context, paneID, source string, lines int) (string, error) {
-	text, err := c.readPane(ctx, paneID, source, lines, true)
-	if err == nil && RecentBlank(source, text) {
-		return c.readPane(ctx, paneID, "visible", 0, true)
-	}
-	return text, err
+	return c.readPane(ctx, paneID, source, lines, true)
 }
 
 func (c *Conn) readPane(ctx context.Context, paneID, source string, lines int, ansi bool) (string, error) {

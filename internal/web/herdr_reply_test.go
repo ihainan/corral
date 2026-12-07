@@ -28,6 +28,10 @@ type fakeHerdr struct {
 	path   string
 	mu     sync.Mutex
 	screen string
+	// recent: what "--source recent" answers. Empty (the default) is what the
+	// real herdr answers for a full-screen program, whose alternate screen has
+	// no scrollback (12-07); code must then read "visible" (screen).
+	recent string
 	sent   []map[string]any // pane.send_keys / pane.send_input params, with "method"
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
@@ -82,7 +86,11 @@ func (f *fakeHerdr) serve(c net.Conn) {
 		case "session.snapshot":
 			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": f.panes, "agents": f.agents, "tabs": f.tabs}}
 		case "pane.read":
-			result = map[string]any{"read": map[string]any{"text": f.screen}}
+			text := f.screen
+			if src, _ := req.Params["source"].(string); src == "recent" || src == "recent_unwrapped" {
+				text = f.recent
+			}
+			result = map[string]any{"read": map[string]any{"text": text}}
 		case "pane.process_info":
 			pid, _ := req.Params["pane_id"].(string)
 			if pi, ok := f.procInfo[pid]; ok {
@@ -136,6 +144,12 @@ func (f *fakeHerdr) serve(c net.Conn) {
 func (f *fakeHerdr) setScreen(s string) {
 	f.mu.Lock()
 	f.screen = s
+	f.mu.Unlock()
+}
+
+func (f *fakeHerdr) setRecent(s string) {
+	f.mu.Lock()
+	f.recent = s
 	f.mu.Unlock()
 }
 

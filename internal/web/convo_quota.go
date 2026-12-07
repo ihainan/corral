@@ -299,10 +299,11 @@ func quotaRefreshCommand(pid int64) string {
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v claude >/dev/null 2>&1 || exit 127
+_proc=${CORRAL_TEST_PROC_ROOT:-/proc}
 _noness_on() { case "$1" in ''|0|false|FALSE|False) return 1;; *) return 0;; esac; }
 _proc_noness() {
-  [ -r "/proc/$1/environ" ] || return 1
-  _v=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=//p' | head -1)
+  [ -r "$_proc/$1/environ" ] || return 1
+  _v=$(tr '\0\n' '\n\001' <"$_proc/$1/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=//p' | head -1)
   _noness_on "$_v"
 }
 if _noness_on "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}"; then
@@ -311,9 +312,9 @@ fi
 if [ "$1" -gt 0 ] 2>/dev/null; then
   if _proc_noness "$1"; then printf 'skipped\n'; exit 0; fi
 fi
-if [ -d /proc ]; then
+if [ -d "$_proc" ]; then
   _me=$(id -u 2>/dev/null)
-  for _d in /proc/[0-9]*; do
+  for _d in "$_proc"/[0-9]*; do
     [ -r "$_d/environ" ] && [ -r "$_d/comm" ] || continue
     if [ -n "$_me" ] && [ -r "$_d/status" ]; then
       _u=$(awk '/^Uid:/{print $2; exit}' "$_d/status" 2>/dev/null)
@@ -326,7 +327,7 @@ if [ -d /proc ]; then
       node|bun) tr '\0' ' ' <"$_d/cmdline" 2>/dev/null | grep -q 'claude' && _is_cl=1;;
       [0-9]*.[0-9]*) case "$(readlink "$_d/exe" 2>/dev/null)" in */claude/*) _is_cl=1;; esac;;
     esac
-    if [ "$_is_cl" = 1 ] && _proc_noness "${_d#/proc/}"; then
+    if [ "$_is_cl" = 1 ] && _proc_noness "${_d##*/}"; then
       printf 'skipped\n'; exit 0
     fi
   done
