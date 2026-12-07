@@ -724,19 +724,9 @@ func (s *Server) apiFilesCwd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": cwd})
 }
 
-// sessionCwd is the folder the terminal is in, where the host can tell:
-// tmux's active pane, or herdr's focused pane; else "". The error is
+// paneCwdInteractive is the folder one herdr/tmux pane is in, where the host
+// can tell (pane: its id; "" the focused/active one); else "". The error is
 // sshx.ErrBusy when the host is still answering earlier requests.
-func (s *Server) sessionCwd(ctx context.Context, sess *term.Session) (string, error) {
-	return s.paneCwd(ctx, sess, "")
-}
-
-// paneCwd is sessionCwd of one herdr pane (pane: its id; "" the focused one,
-// as for a tmux session, whose active pane it always is).
-func (s *Server) paneCwd(ctx context.Context, sess *term.Session, pane string) (string, error) {
-	return s.paneCwdInteractive(ctx, sess, pane, false)
-}
-
 func (s *Server) paneCwdInteractive(ctx context.Context, sess *term.Session, pane string, interactive bool) (string, error) {
 	cwd := ""
 	switch sess.CurrentPersistence() {
@@ -787,14 +777,9 @@ func (s *Server) paneCwdInteractive(ctx context.Context, sess *term.Session, pan
 	return "", nil
 }
 
-// tmuxCwdCommand prints the current folder of the active pane of a tmux
-// session. Fixed script; the validated session name is its only argument.
-func tmuxCwdCommand(name string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`exec tmux -u display-message -p -t "=$1:" '#{pane_current_path}'`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
-}
-
+// tmuxCwdCommandWithIdentity prints the current folder of the active pane of a
+// tmux session. Fixed script; the validated session name, session_id, and
+// socket path are its arguments.
 func tmuxCwdCommandWithIdentity(name string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -818,17 +803,11 @@ tcmd display-message -p -t "$sid:" '#{pane_current_path}'`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
-// tmuxPaneCwdCommand prints a pane's folder, where that pane is of the
-// session named — among its panes, a window linked into others' too (one
+// tmuxPaneCwdCommandWithIdentity prints a pane's folder, where that pane is of
+// the session named — among its panes, a window linked into others' too (one
 // pane's own session is one of them only: review, 11-15) — else nothing.
-// Fixed script; the validated session name and pane id ("%3") are its
-// arguments.
-func tmuxPaneCwdCommand(name, pane string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`tmux -u list-panes -s -t "=$1" -F '#{pane_id}' 2>/dev/null | grep -qxF -- "$2" && exec tmux -u display-message -p -t "$2" '#{pane_current_path}'; exit 0`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(pane)
-}
-
+// Fixed script; the validated session name, pane id ("%3"), and identity are
+// its arguments.
 func tmuxPaneCwdCommandWithIdentity(name, pane string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -1416,24 +1395,10 @@ func (s *Server) pathPrefix(ctx context.Context, sess *term.Session) string {
 	return ""
 }
 
-// tmuxForegroundCommand prints the title of the active pane of a tmux
-// session and, on the next line, the command line of the program in front
+// tmuxForegroundCommandWithIdentity prints the title of the active pane of a
+// tmux session and, on the next line, the command line of the program in front
 // there (the terminal's foreground process group, found with ps, or /proc
 // where ps cannot tell).
-func tmuxForegroundCommand(name string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-out=$(tmux -u display-message -p -t "=$1:" '#{pane_pid} #{pane_title}') || exit 1
-pid=${out%% *}; title=${out#* }
-case $pid in ''|*[!0-9]*) exit 1;; esac
-fg=$(ps -o tpgid= -p "$pid" 2>/dev/null | tr -d ' ')
-case $fg in ''|*[!0-9]*) fg=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f6);; esac
-case $fg in ''|0|*[!0-9]*) exit 1;; esac
-args=$(ps -ww -o args= -p "$fg" 2>/dev/null)
-[ -n "$args" ] || args=$(tr '\0' ' ' <"/proc/$fg/cmdline" 2>/dev/null)
-printf '%s\n%s\n' "$title" "$args" | head -c 3000`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
-}
-
 func tmuxForegroundCommandWithIdentity(name string, id tmuxTargetID) string {
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"

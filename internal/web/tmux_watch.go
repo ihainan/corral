@@ -1632,20 +1632,19 @@ type tmuxHostWatcher struct {
 	mgr *tmuxWatchManager
 	key tmuxHostKey
 
-	mu          sync.Mutex
-	sessions    map[string]*tmuxWatchedSession // sess.ID → state
-	cancel      context.CancelFunc
-	nudgeCh     chan struct{}
+	mu            sync.Mutex
+	sessions      map[string]*tmuxWatchedSession // sess.ID → state
+	cancel        context.CancelFunc
+	nudgeCh       chan struct{}
 	failCount     int
 	firstFailAt   time.Time
 	lastSnapAt    time.Time
 	lastSnapBegan time.Time
 	lastPanes     []tmuxPaneRecord
-	lastLocated convoLocated
+	lastLocated   convoLocated
 	// Shared physical-pane round counter so multiple Corral sessions attached
 	// to the same tmux session assign identical round numbers to a transition.
 	physRoundSeq   int64
-	physRoundAt    map[string]int64 // (serverPID + "\x00" + paneID) → current round for this scan
 	priorSeen      map[string]map[string]store.AgentSeen
 	loadedSeenKeys map[string]bool
 }

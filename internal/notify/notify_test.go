@@ -265,8 +265,11 @@ func TestSendLimitsAlertsPerUser(t *testing.T) {
 	if !n.Send(ctx, 2, Note{Title: "t", Tag: "x"}) {
 		t.Fatal("another user's alert was held back")
 	}
-	if !n.Send(ctx, 1, Note{Title: "t", Tag: "tag-a", Replace: true}) || !n.Send(ctx, 1, Note{Title: "t", Tag: "tag-a", Replace: true}) {
+	if !n.Send(ctx, 1, Note{Title: "t", Tag: "tag-a", Replace: true}) {
 		t.Fatal("a replacement was held back")
+	}
+	if !n.Send(ctx, 1, Note{Title: "t", Tag: "tag-a", Replace: true}) {
+		t.Fatal("a repeated replacement was held back")
 	}
 	if n.Send(ctx, 2, Note{Title: "t", Tag: "x"}) {
 		t.Fatal("the same tag within minGap was sent twice")

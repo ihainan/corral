@@ -1215,10 +1215,10 @@ func TestCorraldMultiUserSharedDaemonAndAccountCleanup(t *testing.T) {
 	pidA := int(stA["running"].(map[string]any)["pid"].(float64))
 
 	// Bob checks status and connects -> shares the EXACT SAME daemon PID and single shared connection!
-	stB := waitCorraldState(t, bob, bobHost, "running")
+	_ = waitCorraldState(t, bob, bobHost, "running")
 	mustStatus(t, bob.do("POST", "/api/sessions", map[string]any{"host_id": bobHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "bob connect")
 	time.Sleep(200 * time.Millisecond)
-	stB = waitCorraldState(t, bob, bobHost, "running")
+	stB := waitCorraldState(t, bob, bobHost, "running")
 	pidB := int(stB["running"].(map[string]any)["pid"].(float64))
 	if pidA != pidB {
 		t.Fatalf("alice pid %d != bob pid %d; expected shared daemon", pidA, pidB)

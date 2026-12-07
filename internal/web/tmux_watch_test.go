@@ -697,7 +697,7 @@ func TestTmuxNotificationsAndViewingSuppression(t *testing.T) {
 
 	setScan("waiting", "permission prompt", "waiting", "permission prompt")
 	w.scanOnce(context.Background())
-	got = waitForNotes(t, notes, mu, 1, time.Second)
+	_ = waitForNotes(t, notes, mu, 1, time.Second)
 	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 1 || !strings.Contains((*notes)[0].URL, "pane=%252") {
@@ -1296,7 +1296,7 @@ func TestTmuxNotifyDedupMergedViewingZoomAndDevin(t *testing.T) {
 
 	setScan(1, "waiting", "permission prompt", "waiting", "permission prompt")
 	w.scanOnce(context.Background())
-	got = waitForNotes(t, notes, mu, 1, time.Second)
+	_ = waitForNotes(t, notes, mu, 1, time.Second)
 	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 1 || !strings.Contains((*notes)[0].URL, "pane=%251") {

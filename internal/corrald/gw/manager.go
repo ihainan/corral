@@ -85,16 +85,16 @@ type ManagerConfig struct {
 	WatchRPCTimeout       time.Duration
 
 	// Callbacks (optional; can also be set via SetWatchCallbacks / SetAgentStatusCallbacks).
-	OnAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
-	OnCoverageChanged  func(hostIDs []int64)
-	OnAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	OnHostDisconnected   func(refs []HostUserRef)
+	OnAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	OnCoverageChanged     func(hostIDs []int64)
+	OnAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	OnHostDisconnected    func(refs []HostUserRef)
 	OnPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	OnPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	OnPermissionSyncBegin func() uint64
 	OnPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	HasNotifyDemand      func(userID, hostID int64) bool
-	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
+	HasNotifyDemand       func(userID, hostID int64) bool
+	PerfCompare           func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
 	// Test hooks (nil in production).
 	ProbeOverride            func(ctx context.Context, c *ssh.Client) (*HostProbe, error)
@@ -186,24 +186,24 @@ type opDetailPayload struct {
 }
 
 type StatusResponse struct {
-	State                 string            `json:"state"`
-	Version               string            `json:"version,omitempty"`
-	Release               int64             `json:"release,omitempty"`
-	GatewayVersion        string            `json:"gateway_version,omitempty"`
-	ManifestHash          string            `json:"manifest_hash,omitempty"`
-	EstimatedSizeMB       int               `json:"estimated_size_mb,omitempty"`
-	AgentsCount           *int              `json:"agents_count,omitempty"`
-	LastOKAt              int64             `json:"last_ok_at,omitempty"`
-	Running               *RunningInfo      `json:"running"`
-	Users                 *UsersInfo        `json:"users"`
-	Consent               *ConsentInfo      `json:"consent"`
-	Op                    *OpView           `json:"op"`
-	Caps                  map[string]string `json:"caps"`
-	ScopeChange           *ScopeChangeInfo  `json:"scope_change"`
-	Error                 *OpFailure        `json:"error"`
-	AdminDisabled         bool              `json:"admin_disabled"`
-	Files                 []string          `json:"files"`
-	CanReplaceWithGateway bool              `json:"can_replace_with_gateway,omitempty"`
+	State                 string                `json:"state"`
+	Version               string                `json:"version,omitempty"`
+	Release               int64                 `json:"release,omitempty"`
+	GatewayVersion        string                `json:"gateway_version,omitempty"`
+	ManifestHash          string                `json:"manifest_hash,omitempty"`
+	EstimatedSizeMB       int                   `json:"estimated_size_mb,omitempty"`
+	AgentsCount           *int                  `json:"agents_count,omitempty"`
+	LastOKAt              int64                 `json:"last_ok_at,omitempty"`
+	Running               *RunningInfo          `json:"running"`
+	Users                 *UsersInfo            `json:"users"`
+	Consent               *ConsentInfo          `json:"consent"`
+	Op                    *OpView               `json:"op"`
+	Caps                  map[string]string     `json:"caps"`
+	ScopeChange           *ScopeChangeInfo      `json:"scope_change"`
+	Error                 *OpFailure            `json:"error"`
+	AdminDisabled         bool                  `json:"admin_disabled"`
+	Files                 []string              `json:"files"`
+	CanReplaceWithGateway bool                  `json:"can_replace_with_gateway,omitempty"`
 	MachineID             string                `json:"machine_id,omitempty"`
 	PerfComparison        []PerfCompareItem     `json:"perf_comparison,omitempty"`
 	AutoAddedScopes       []AutoAddedScopeEntry `json:"auto_added_scopes,omitempty"`
@@ -239,10 +239,6 @@ type connKey struct {
 	Username       string
 	SharedID       uint64
 	IsolatedHostID int64
-}
-
-func (k connKey) valid() bool {
-	return k.Fingerprint != "" && k.Username != "" && (k.SharedID > 0 || k.IsolatedHostID > 0)
 }
 
 func (k connKey) shareable() bool {
@@ -444,11 +440,11 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu            sync.RWMutex
-	onAgentChanged       func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged    func(hostIDs []int64)
-	onAgentStatus        func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected   func(refs []HostUserRef)
+	watchCbMu             sync.RWMutex
+	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged     func(hostIDs []int64)
+	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected    func(refs []HostUserRef)
 	onPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
 	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	onPermissionSyncBegin func() uint64
@@ -462,14 +458,14 @@ type Manager struct {
 	conns            map[connKey]*sharedConn
 	hostConn         map[int64]connKey
 	pendingColdStart map[int64]*coldStartPending
-	watchers       map[any]*watchRegistration
-	hostExtraLogs  map[int64]map[string]struct{}
-	opsByHost      map[int64]*runningOp
-	opsByAcct      map[accountKey]*runningOp
-	acctRemoveSeq  uint64
-	acctRemovedSeq map[accountKey]uint64
-	closed         bool
-	wg             sync.WaitGroup
+	watchers         map[any]*watchRegistration
+	hostExtraLogs    map[int64]map[string]struct{}
+	opsByHost        map[int64]*runningOp
+	opsByAcct        map[accountKey]*runningOp
+	acctRemoveSeq    uint64
+	acctRemovedSeq   map[accountKey]uint64
+	closed           bool
+	wg               sync.WaitGroup
 }
 
 // NewManager creates a corrald gateway Manager.
@@ -1324,11 +1320,10 @@ func (m *Manager) Resume(ctx context.Context, userID, hostID int64, corralUser s
 	if m.AdminDisabled() {
 		return ErrAdminDisabled
 	}
-	ch, err := m.store.CorraldHost(ctx, userID, hostID)
-	if err != nil {
+	if _, err := m.store.CorraldHost(ctx, userID, hostID); err != nil {
 		return ErrInvalidState
 	}
-	ch, err = m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
+	ch, err := m.store.SetCorraldUserPaused(ctx, hostID, userID, false)
 	if err != nil {
 		return err
 	}
@@ -4835,7 +4830,6 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	prevVer := sc.prevVersion
 	prevRel := sc.prevRelease
 	prevRelTarget := sc.prevRelTarget
-	libDir := sc.libDir
 	stateDir := sc.stateDir
 	homeDir := sc.homeDir
 	uid := sc.uid
@@ -4891,7 +4885,7 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 	m.notifyCoverageForConn(sc)
 
 	if triggerRollback {
-		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, libDir, stateDir, sockPath, machineID) {
+		if m.attemptPostUpdateRollback(sc, refs, updateTargetVer, updateTargetRel, prevVer, prevRel, prevRelTarget, homeDir, uid, stateDir, sockPath, machineID) {
 			return
 		}
 	}
@@ -4975,7 +4969,7 @@ func (m *Manager) attemptPostUpdateRollback(
 	prevRel int64,
 	prevRelTarget, homeDir string,
 	uid int64,
-	libDir, stateDir, sockPath, machineID string,
+	stateDir, sockPath, machineID string,
 ) bool {
 	rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -5034,13 +5028,14 @@ func (m *Manager) attemptPostUpdateRollback(
 		if freshProbe.MachineID != "" {
 			machineID = freshProbe.MachineID
 		}
-		if freshProbe.LibDir != "" {
-			libDir = freshProbe.LibDir
-		}
-		if freshProbe.StateDir != "" {
-			stateDir = freshProbe.StateDir
+		if freshProbe.LibDir != "" || freshProbe.StateDir != "" {
 			sc.mu.Lock()
-			sc.stateDir = freshProbe.StateDir
+			if freshProbe.LibDir != "" {
+				sc.libDir = freshProbe.LibDir
+			}
+			if freshProbe.StateDir != "" {
+				sc.stateDir = freshProbe.StateDir
+			}
 			sc.mu.Unlock()
 		}
 	}
@@ -6289,17 +6284,6 @@ func (m *Manager) waitAndClaimInstallAccount(ctx context.Context, rop *runningOp
 	}
 }
 
-func (m *Manager) attachOpAccount(rop *runningOp, acct accountKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if prev, exists := m.opsByAcct[acct]; exists && prev != rop {
-		return store.ErrOpInProgress
-	}
-	rop.acct = acct
-	m.opsByAcct[acct] = rop
-	return nil
-}
-
 func (m *Manager) clearRunningOp(rop *runningOp) {
 	m.mu.Lock()
 	if m.opsByHost[rop.hostID] == rop {
@@ -6368,15 +6352,6 @@ func (m *Manager) cancelAndWaitOps(ctx context.Context, hostID int64, acct accou
 		case <-time.After(15 * time.Second):
 		}
 	}
-}
-
-func (m *Manager) getSharedConn(key connKey) *sharedConn {
-	if !key.valid() {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.conns[key]
 }
 
 func (m *Manager) sharedConnForHost(hostID int64, _, _ string) *sharedConn {

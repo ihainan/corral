@@ -1095,10 +1095,6 @@ func (r *PermissionRegistry) scanFallbackTranscript(sid string) (string, []byte,
 	return "", nil, false
 }
 
-func (r *PermissionRegistry) readTranscriptTail(transcriptPath, sessionID string) ([]byte, bool) {
-	return r.readTranscriptTailCached(transcriptPath, sessionID, nil)
-}
-
 func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID string, cache *permTranscriptCache) ([]byte, bool) {
 	p := strings.TrimSpace(transcriptPath)
 	sid := strings.TrimSpace(sessionID)

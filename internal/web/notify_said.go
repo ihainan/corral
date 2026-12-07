@@ -241,14 +241,6 @@ func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, ro
 	return turnOutcome{round: round}
 }
 
-// lastAnswer: what tr's agent said last in the turn of round, its
-// whitespace made single, at most maxSaid letters; "" where not known (not
-// read in time, not found for sure, nothing said since the person's
-// message). After bgAwait.
-func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64) string {
-	return s.turnOutcomeFor(sess, tr, round).said
-}
-
 func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
@@ -302,32 +294,6 @@ func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, ro
 		res.checkedNoUser = false
 	}
 	return res
-}
-
-// codexLogOfPane: the log of the Codex thread pane is at, where that is
-// known for sure ("" else). Used for passive log-mtime checks (never for
-// suppressing Done via cached Fresh).
-func (s *Server) codexLogOfPane(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
-	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
-		st.mu.Lock()
-		log, agent, reason, sub := st.log, st.agent, st.reason, st.sub
-		st.mu.Unlock()
-		if agent == "codex" && reason == "" && !sub && codexLogName.MatchString(log) {
-			return log
-		}
-	}
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" {
-		return ""
-	}
-	panes, err := s.codexPanes.of(ctx, sess, socket)
-	if err != nil {
-		return ""
-	}
-	if c, ok := codexPaneSure(panes, pane.ID, pane); ok && codexLogName.MatchString(c.Path) {
-		return c.Path
-	}
-	return ""
 }
 
 // codexLogOfPaneLive ALWAYS performs a fresh live host scan via codexPanes.run
@@ -631,13 +597,6 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 		res.checkedNoUser = false
 	}
 	return res
-}
-
-// agyLastAnswer: what an Antigravity CLI said last, from the end of the
-// transcript its conversation reads ("" where that is not had, not read
-// in time, or nothing said since the person's last message).
-func (s *Server) agyLastAnswer(sess *term.Session, pane herdr.Pane) string {
-	return s.agyTurnOutcomeForPane(sess, pane).said
 }
 
 // agyTailCommand prints the end of an Antigravity transcript — its last n

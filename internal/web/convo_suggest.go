@@ -117,14 +117,10 @@ func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *te
 	writeJSON(w, http.StatusOK, out)
 }
 
-// convoColorScreenCommand prints a pane's screen as convoScreenCommand does,
+// convoColorScreenForSession prints a pane's screen as convoScreenForSession does,
 // with its colours (SGR sequences) kept. Fixed script; the mode, the
 // validated pane id, the socket from discovery, and (for tmux) the bound
 // immutable server/session identity are its arguments.
-func convoColorScreenCommand(mode, pane, socket string) string {
-	return convoColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
-}
-
 func convoColorScreenForSession(sess *term.Session, pane, socket string) string {
 	return convoColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
 }

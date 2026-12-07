@@ -51,20 +51,20 @@ import (
 // Everything else (file snapshots, API bookkeeping) is skipped.
 // Feed it whole lines in order.
 type Claude struct {
-	sub      bool              // (a subagent's own log: its side-chain rows are its own)
-	peers    map[string]string // other sessions that wrote to this one: address → display name only (for SendMessage)
-	hasPeers bool              // any EventPeer or queued item carries its own verified (PeerPID, PeerStart)
-	entries  []*Entry
-	tools    map[string]toolRef
-	rev      int
-	seq      int
-	aiTitle  string
-	myTitle  string     // (the person's, over Claude Code's)
+	sub        bool              // (a subagent's own log: its side-chain rows are its own)
+	peers      map[string]string // other sessions that wrote to this one: address → display name only (for SendMessage)
+	hasPeers   bool              // any EventPeer or queued item carries its own verified (PeerPID, PeerStart)
+	entries    []*Entry
+	tools      map[string]toolRef
+	rev        int
+	seq        int
+	aiTitle    string
+	myTitle    string     // (the person's, over Claude Code's)
 	tasks      []taskItem // the task list as it stands
 	meta       Meta
 	seenAuto   bool
 	seenBypass bool
-	queue    []queuedItem // what waits to be taken in, oldest first
+	queue      []queuedItem // what waits to be taken in, oldest first
 	// imaged: the person's latest messages with pictures, by row, while
 	// their pictures may yet be told where they came from; attachedRows:
 	// the rows of attachments between (see imageSources).
@@ -82,10 +82,10 @@ type Claude struct {
 	endedOrder []string
 	pendingEnd map[string]pendingEnd    // terminal task_status/TaskStop/untyped notices awaiting start row to classify cmd vs agent
 	bgOut      map[string]bgOutputEntry // latest log-captured output per background task ID
-	resultAt  string                   // the time of the row whose results are being read
-	resultCwd string                   // the cwd of the row whose results are being read
-	lastCwd   string                   // latest cwd observed in the conversation log
-	runOrder  []string
+	resultAt   string                   // the time of the row whose results are being read
+	resultCwd  string                   // the cwd of the row whose results are being read
+	lastCwd    string                   // latest cwd observed in the conversation log
+	runOrder   []string
 	// ranOut: told to have ended before what set it going was read (the
 	// log read from its middle, or a notice that came first), with the
 	// line it was told on (ranBefore: in a part of the log before this one).
@@ -2031,13 +2031,6 @@ func (c *Claude) turnOver(at string) {
 		}
 	}
 	c.queue = keep
-}
-
-// goneArrived: the message arriving is one removed from what waited (to
-// arrive still): that is what it is, and it is forgotten. True if so.
-func (c *Claude) goneArrived(text, from string) bool {
-	a := arrivalOf(text)
-	return c.goneOf(a, from, true) || c.goneOf(a, from, false)
 }
 
 func (c *Claude) goneOf(a arrival, from string, exact bool) bool {

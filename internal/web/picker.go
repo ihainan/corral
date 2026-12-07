@@ -285,8 +285,6 @@ func tmuxPrefixCommandWithSession(name, sessionID, sock string) string {
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(sessionID)
 }
 
-const defaultTmuxPrefix = "C-b"
-
 // isTmuxCtrlChar reports whether b is a single ASCII punctuation/digit symbol
 // accepted with Ctrl (matching web/src/terminal/keys.ts ctrlChar, excluding
 // backslash which conflicts with macro token escaping).

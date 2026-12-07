@@ -293,10 +293,6 @@ func convoLocateCommand(mode, tmuxName, tmuxPane string) string {
 	return convoLocateWith(mode, tmuxName, tmuxPane, "", "")
 }
 
-func convoLocateTmuxCommand(tmuxName, tmuxSessionID, tmuxPane string) string {
-	return convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, "", "", tmuxPane)
-}
-
 func convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, tmuxServerPID, tmuxSocketPath, tmuxPane string) string {
 	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
 		tmuxSessionID = ""
@@ -2239,12 +2235,8 @@ func (c *convoClaims) ownsOn(hostKey, sid string, p procID) bool {
 	return ok && was.pid != 0 && was.of() == p
 }
 
-// ownedByAnother: the conversation was found to be another Codex's, one
+// ownedByAnotherOn: the conversation was found to be another Codex's, one
 // running now.
-func (c *convoClaims) ownedByAnother(sid string, p procID, alive map[procID]bool) bool {
-	return c.ownedByAnotherOn("", sid, p, alive)
-}
-
 func (c *convoClaims) ownedByAnotherOn(hostKey, sid string, p procID, alive map[procID]bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2289,11 +2281,7 @@ func (c *convoClaims) takeOn(hostKey, sid string, p procID, started int64, alive
 	return c.set(k, convoClaim{pid: p.pid, start: p.start, seen: now, disputed: ok && (was.pid == 0 || was.disputed), host: hostKey})
 }
 
-// contested: it could be either of two (and is of none yet, or was once).
-func (c *convoClaims) contested(sid string) bool {
-	return c.contestedOn("", sid)
-}
-
+// contestedOn: it could be either of two (and is of none yet, or was once).
 func (c *convoClaims) contestedOn(hostKey, sid string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2326,12 +2314,6 @@ func (c *convoClaims) hostStateLocked(hostKey string) *convoHostAlive {
 		c.hosts[hostKey] = st
 	}
 	return st
-}
-
-// seeAlive: the Codexes a conversation the host's daemons hold is of, seen
-// running now (now: the host's clock), whichever is read.
-func (c *convoClaims) seeAlive(l convoLocated, alive map[procID]bool, now int64) {
-	c.seeAliveOn("", l, alive, now)
 }
 
 // seeAliveOn updates liveness for claims belonging to hostKey and records
@@ -3731,16 +3713,6 @@ type convoScans struct {
 	now  func() time.Time      // optional clock override for tests
 }
 
-func (c *convoScans) nowTime() time.Time {
-	c.mu.Lock()
-	fn := c.now
-	c.mu.Unlock()
-	if fn != nil {
-		return fn()
-	}
-	return time.Now()
-}
-
 type convoScan struct {
 	done  chan struct{} // closed once made
 	out   []byte
@@ -3829,19 +3801,10 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 // scan is available and the caller's rate-limit gate declines starting one.
 var errScanRateLimited = errors.New("conversation scan rate-limited")
 
-// run gives the output of the scan cmd on sess's host, when it was made
+// runWithGate gives the output of the scan cmd on sess's host, when it was made
 // and when it began: one made within convoScanShared, or the one under
 // way, else a new one (not bound to the asking request: others may be
 // waiting on it).
-func (c *convoScans) run(ctx context.Context, sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool, error) {
-	return c.runWith(ctx, sess, cmd, after, nil)
-}
-
-func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool)) ([]byte, time.Time, time.Time, bool, error) {
-	out, at, began, shared, _, err := c.runWithGate(ctx, sess, cmd, after, tryAlt, nil)
-	return out, at, began, shared, err
-}
-
 func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
 	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
@@ -7580,7 +7543,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				}
 				if instStatus != convo.InstanceOK || instID == "" {
 					ended.Done()
-					detail := string(instStatus)
+					var detail string
 					switch instStatus {
 					case convo.InstanceAmbiguous:
 						detail = "multiple_candidates"

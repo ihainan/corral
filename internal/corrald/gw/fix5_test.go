@@ -527,7 +527,7 @@ func TestDynamicCrashRollbackSelectsHighestNonFailedBelowActualRelease(t *testin
 		})
 		_ = os.WriteFile(filepath.Join(stateDir, "failed.json"), failedBytes, 0o600)
 
-		shortDir, err := os.MkdirTemp("/tmp", "gw-f5-4-*")
+		shortDir, err := os.MkdirTemp("", "gw-f5-4-*")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -656,7 +656,9 @@ func TestDynamicCrashRollbackSelectsHighestNonFailedBelowActualRelease(t *testin
 
 		key := connKey{Fingerprint: "fp-4", Username: sshUser}
 		sc := newSharedConn(key)
-		sc.libDir = hLibDir
+		// Start with empty libDir and stale stateDir to verify rollback refreshes
+		// both sc.libDir and sc.stateDir from freshProbe.
+		sc.libDir = ""
 		sc.stateDir = stateDir
 		sc.homeDir = home
 		sc.uid = int64(os.Getuid())
@@ -670,8 +672,19 @@ func TestDynamicCrashRollbackSelectsHighestNonFailedBelowActualRelease(t *testin
 		mgr.mu.Unlock()
 
 		// Trigger rollback for actual crashed release 4000 with empty prevVer/prevRel/prevRelTarget.
-		if ok := mgr.attemptPostUpdateRollback(sc, refs, "0.3.4", 4000, "", 0, "", home, int64(os.Getuid()), hLibDir, stateDir, sockPath, mid); !ok {
+		if ok := mgr.attemptPostUpdateRollback(sc, refs, "0.3.4", 4000, "", 0, "", home, int64(os.Getuid()), stateDir, sockPath, mid); !ok {
 			t.Fatal("attemptPostUpdateRollback failed")
+		}
+
+		sc.mu.Lock()
+		gotLibDir := sc.libDir
+		gotStateDir := sc.stateDir
+		sc.mu.Unlock()
+		if gotLibDir != hLibDir {
+			t.Fatalf("expected rollback to refresh sc.libDir = %q from freshProbe, got %q", hLibDir, gotLibDir)
+		}
+		if gotStateDir != stateDir {
+			t.Fatalf("expected rollback to refresh sc.stateDir = %q from freshProbe, got %q", stateDir, gotStateDir)
 		}
 
 		mu.Lock()

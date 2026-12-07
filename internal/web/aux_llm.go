@@ -76,27 +76,27 @@ func auxEndUserID(userID int64) string {
 // IPv4-embedding transition prefixes). Well-known NAT64 (64:ff9b::/96) is
 // handled separately in userAuxAddrBlocked by checking its embedded IPv4 address.
 var nonPublicGlobalPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (incl. 0.0.0.1)
-	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space / CGNAT (incl. 100.100.100.200)
+	netip.MustParsePrefix("0.0.0.0/8"),        // RFC 1122 "this network" (incl. 0.0.0.1)
+	netip.MustParsePrefix("100.64.0.0/10"),    // RFC 6598 Shared Address Space / CGNAT (incl. 100.100.100.200)
 	netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
-	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
-	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Future Use (incl. broadcast)
-	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
-	netip.MustParsePrefix("2001:10::/28"),    // ORCHID
-	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2
-	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
-	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 Documentation
-	netip.MustParsePrefix("5f00::/16"),       // SRv6
-	netip.MustParsePrefix("fec0::/10"),       // Deprecated IPv6 Site-Local
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known (allowed only via embedded public IPv4 in userAuxAddrBlocked)
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
-	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT
-	netip.MustParsePrefix("2002::/16"),       // 6to4
-	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("192.0.0.0/24"),     // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),     // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),    // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"),  // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),   // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),      // Reserved / Future Use (incl. broadcast)
+	netip.MustParsePrefix("100::/64"),         // RFC 6666 Discard-Only
+	netip.MustParsePrefix("2001:10::/28"),     // ORCHID
+	netip.MustParsePrefix("2001:20::/28"),     // ORCHIDv2
+	netip.MustParsePrefix("2001:db8::/32"),    // Documentation
+	netip.MustParsePrefix("3fff::/20"),        // RFC 9637 Documentation
+	netip.MustParsePrefix("5f00::/16"),        // SRv6
+	netip.MustParsePrefix("fec0::/10"),        // Deprecated IPv6 Site-Local
+	netip.MustParsePrefix("64:ff9b::/96"),     // NAT64 well-known (allowed only via embedded public IPv4 in userAuxAddrBlocked)
+	netip.MustParsePrefix("64:ff9b:1::/48"),   // NAT64 local-use
+	netip.MustParsePrefix("::ffff:0:0:0/96"),  // SIIT
+	netip.MustParsePrefix("2002::/16"),        // 6to4
+	netip.MustParsePrefix("2001::/32"),        // Teredo
 }
 
 // Blocked address prefixes for admin-configured auxiliary model endpoints.
@@ -1029,9 +1029,7 @@ func auxModelsEndpointURL(baseURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if strings.HasSuffix(u.Path, "/chat/completions") {
-		u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
-	}
+	u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
 	if strings.HasSuffix(u.Path, "/models") {
 		return u.String(), nil
 	}

@@ -14,8 +14,9 @@ Docker for the test server.
 
 ## Before sending a change
 
-- `make check` passes: Go vet and tests (including the security suite), the
-  web type check, and the third-party notices.
+- `make check` passes: Go vet, `staticcheck` (`make lint`), Go tests
+  (including the security suite), the web type check, and the third-party
+  notices.
 - Behaviour is covered by a test where one is practical (Go tests under
   `internal/…`); a change to how the browser behaves says in the pull request
   how it was tried.
