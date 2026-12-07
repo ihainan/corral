@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
-import type { ConvoEntry, ConvoRunning } from './conversation'
+import type { ConvoEntry, ConvoPermissionRequest, ConvoRunning } from './conversation'
 import type { ConvoPeerInfo } from './peerSender'
 import { createSubConvoPoller, type SubPollPage, type SubPollState } from './sideState'
 
@@ -16,6 +16,7 @@ export interface SubConvo {
   entries: ConvoEntry[]
   running: ConvoRunning[]
   peers?: Record<string, ConvoPeerInfo>
+  permissionRequests?: ConvoPermissionRequest[]
   older: boolean
   olderCut: boolean
   loading: boolean
@@ -84,5 +85,12 @@ export function useSubConvo(sessionId: string, pane: string, agent: string, live
     if (active && !wasActive.current) void pollerRef.current?.run(false)
     wasActive.current = active
   }, [active])
-  return { ...shown, peers: shown.peers as Record<string, ConvoPeerInfo> | undefined, growing: Date.now() - shown.grewAt < GROWING, read, readOlder }
+  return {
+    ...shown,
+    peers: shown.peers as Record<string, ConvoPeerInfo> | undefined,
+    permissionRequests: shown.permissionRequests as ConvoPermissionRequest[] | undefined,
+    growing: Date.now() - shown.grewAt < GROWING,
+    read,
+    readOlder,
+  }
 }

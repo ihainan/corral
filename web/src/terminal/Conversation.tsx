@@ -59,7 +59,7 @@ import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
 import { summarizeFoldSteps, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
-import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
+import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
@@ -372,6 +372,7 @@ export function ConversationView({
   pending,
   onReply,
   ask,
+  renderSubAsk,
   onStop,
   stop,
   side,
@@ -434,6 +435,7 @@ export function ConversationView({
   pending: ConvoPending[]
   onReply?: () => void // (the agent waits for an answer: a bar to open the reply)
   ask?: ReactNode // (it waits, and is answered here: over the composer)
+  renderSubAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode
   onStop?: () => void // (it works: press Esc in its pane)
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
@@ -3305,6 +3307,7 @@ export function ConversationView({
           onClose={() => setSubs(null)}
           active={active}
           copy={copy}
+          renderAsk={renderSubAsk}
         />
         </RewindAtOf.Provider>
         </ForkAtOf.Provider>
@@ -8532,7 +8535,7 @@ const isSubId = (id: string) => /^[a-z0-9]{6,40}$/.test(id) || /^[0-9a-f]{8}-[0-
 // read only: what it was asked, what it did and answered. Read when shown;
 // again while it is known to go on. One sent off by it opens here in turn
 // (back: to the one that sent it).
-function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, copy }: { of: string; sub: Sub; depth: number; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void }) {
+function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, copy, renderAsk }: { of: string; sub: Sub; depth: number; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void; renderAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode }) {
   const [sessionId, pane = ''] = of.split(' ')
   const isCli = !!sub.cli
   const cliNestedHint = isCli ? t('sub.cliNestedReadOnly') : undefined
@@ -8685,6 +8688,10 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
           </PeerCtx.Provider>
         </div>
       </div>
+      {(() => {
+        const subAsk = !isCli ? renderAsk?.(sub.agent, c.permissionRequests) : null
+        return subAsk ? <div className="convo-sub-ask">{subAsk}</div> : null
+      })()}
       {going && c.running.length > 0 && (
         <div className="convo-sub-foot">
           <RunningWork items={c.running} openSub={isCli ? undefined : onOpen} readOnlySubHint={cliNestedHint} />

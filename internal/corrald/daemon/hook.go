@@ -76,6 +76,7 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	sockPath := fs.String("socket", "", "corrald unix socket path")
 	launchFlag := fs.String("launch", "", "corral launch token")
 	timeoutSec := fs.Int("timeout", int(defaultHookWaitTimeout.Seconds()), "max wait seconds")
+	subagentHoldSec := fs.Int("subagent-hold", proto.DefaultPermissionSubagentHoldSec, "max wait seconds for subagent requests (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return 0
 	}
@@ -91,8 +92,11 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	if *timeoutSec > 0 && *timeoutSec <= int(defaultHookWaitTimeout.Seconds()) {
 		waitTimeout = time.Duration(*timeoutSec) * time.Second
 	}
-	if hookWaitTimeoutOverride > 0 {
-		waitTimeout = hookWaitTimeoutOverride
+	subHoldSec := *subagentHoldSec
+	if subHoldSec < 0 {
+		subHoldSec = 0
+	} else if subHoldSec > proto.MaxPermissionSubagentHoldSec {
+		subHoldSec = proto.MaxPermissionSubagentHoldSec
 	}
 
 	if stdin == nil {
@@ -108,10 +112,33 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		return 0
 	}
 
-	// Subagent requests carry agent_id (and/or agent_type): phase 2b scope.
-	// Return at once with no output so Claude Code opens its terminal dialog.
-	if hasNonEmptyJSONValue(in.AgentID) {
-		return 0
+	// Subagent requests carry a non-empty agent_id (a main-session --agent run
+	// carries agent_type without agent_id and is treated as a main request).
+	// When --subagent-hold is 0, exit at once with no output so Claude Code
+	// opens its terminal dialog immediately.
+	agentID := extractJSONString(in.AgentID)
+	agentType := ""
+	isSubagent := agentID != ""
+	if isSubagent {
+		if subHoldSec <= 0 {
+			return 0
+		}
+		if len(agentID) > proto.MaxPermissionAgentIDBytes || hasControlChar(agentID) {
+			return 0
+		}
+		agentType = extractJSONString(in.AgentType)
+		if len(agentType) > proto.MaxPermissionAgentTypeBytes || hasControlChar(agentType) {
+			return 0
+		}
+		// Give corrald's exact hold timer a brief grace margin to reply with
+		// reason=timeout before the hook closes the socket on its own deadline.
+		subWait := time.Duration(subHoldSec)*time.Second + 500*time.Millisecond
+		if subWait < waitTimeout || subHoldSec == proto.MaxPermissionSubagentHoldSec {
+			waitTimeout = subWait
+		}
+	}
+	if hookWaitTimeoutOverride > 0 {
+		waitTimeout = hookWaitTimeoutOverride
 	}
 
 	if in.HookEventName != "" && in.HookEventName != "PermissionRequest" {
@@ -164,6 +191,11 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		ToolInput:             compactInput,
 		PermissionSuggestions: compactRaw(in.PermissionSuggestions),
 	}
+	if isSubagent {
+		params.AgentID = agentID
+		params.AgentType = agentType
+		params.HoldSeconds = subHoldSec
+	}
 	rawParams, err := json.Marshal(params)
 	if err != nil || len(rawParams) > proto.MaxPermissionRegisterParamsBytes {
 		return 0
@@ -214,12 +246,32 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 	}
 }
 
-func hasNonEmptyJSONValue(raw json.RawMessage) bool {
+func extractJSONString(raw json.RawMessage) string {
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte(`""`)) {
-		return false
+		return ""
 	}
-	return true
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	// Non-string non-null JSON value: ignore booleans/containers, otherwise keep text.
+	if b[0] == '{' || b[0] == '[' || bytes.Equal(b, []byte("false")) {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // hookToolHandled reports whether a PermissionRequest tool is handled in phase

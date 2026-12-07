@@ -188,3 +188,45 @@ func TestClientPermissionListFollowsPagination(t *testing.T) {
 	}
 	<-done
 }
+
+func TestClientPermissionRelease(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var req proto.Request
+		if err := proto.ReadJSON(b, &req); err != nil {
+			return
+		}
+		if req.Method != proto.MethodPermissionRelease {
+			_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Error: &proto.RPCError{Code: proto.ErrMethodNotFound, Message: "wrong method"}})
+			return
+		}
+		var p proto.PermissionReleaseParams
+		_ = json.Unmarshal(req.Params, &p)
+		res, _ := json.Marshal(proto.PermissionReleaseResult{
+			OK:         true,
+			ID:         p.ID,
+			ResolvedBy: proto.PermissionReasonToTerminal,
+		})
+		_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Result: res})
+	}()
+
+	cl := NewClient(a, nil)
+	defer cl.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	res, err := cl.PermissionRelease(ctx, proto.PermissionReleaseParams{ID: "req-sub-1"})
+	if err != nil {
+		t.Fatalf("PermissionRelease: %v", err)
+	}
+	if !res.OK || res.ID != "req-sub-1" || res.ResolvedBy != proto.PermissionReasonToTerminal {
+		t.Fatalf("PermissionRelease = %+v", res)
+	}
+	<-done
+}

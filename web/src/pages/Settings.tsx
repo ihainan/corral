@@ -2090,6 +2090,7 @@ function ChatHome({
   const prefs = usePrefs()
   const { config: translateCfg } = useTranslateConfig()
   const ceId = useId()
+  const subHoldId = useId()
 
   const groupText =
     prefs.sidebarGroup === 'status'
@@ -2124,6 +2125,30 @@ function ChatHome({
               options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
               onChange={(v) => setPrefs({ composerEnter: v })}
             />
+          </Setting>
+        )}
+        {isSettingItemVisible('subagentPermHold', visibility) && (
+          <Setting
+            label={t('settings.subagentPermHold')}
+            hint={t('settings.subagentPermHoldHint')}
+            icon={<Timer {...ROW_ICON} />}
+            id={subHoldId}
+            itemId="subagentPermHold"
+          >
+            <select
+              className="input sm-select"
+              aria-labelledby={subHoldId}
+              value={String(prefs.subagentPermHold)}
+              onChange={(e) => setPrefs({ subagentPermHold: Number(e.target.value) as 0 | 15 | 30 | 60 | 120 | 300 | 600 })}
+            >
+              <option value="0">{t('settings.subagentPermHold0')}</option>
+              <option value="15">{t('settings.subagentPermHold15')}</option>
+              <option value="30">{t('settings.subagentPermHold30')}</option>
+              <option value="60">{t('settings.subagentPermHold60')}</option>
+              <option value="120">{t('settings.subagentPermHold120')}</option>
+              <option value="300">{t('settings.subagentPermHold300')}</option>
+              <option value="600">{t('settings.subagentPermHold600')}</option>
+            </select>
           </Setting>
         )}
         <SettingNavRow

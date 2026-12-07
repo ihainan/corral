@@ -51,6 +51,7 @@ type PaneSender struct {
 	val                *PathValidator
 	tmux               *TmuxExecutor
 	herdr              *HerdrExecutor
+	perms              *PermissionRegistry
 	uid                uint32
 	systemRunDir       string
 	stateRunDir        string
@@ -97,6 +98,12 @@ func NewPaneSender(loc *Locator, val *PathValidator, tmux *TmuxExecutor, herdr *
 // (~/.local/state/corral/run) derived from daemon Layout.
 func (ps *PaneSender) SetStateRunDir(dir string) {
 	ps.stateRunDir = dir
+}
+
+// SetPermissions attaches the daemon's PermissionRegistry so sem: gates can
+// verify released subagent prompt instances.
+func (ps *PaneSender) SetPermissions(perms *PermissionRegistry) {
+	ps.perms = perms
 }
 
 // SetLockTimeoutForTest overrides the per-pane lock timeout for fast unit tests.

@@ -199,11 +199,12 @@ func (s *Server) apiAdminReplyRefusals(w http.ResponseWriter, r *http.Request) {
 // semScreenEntry caches the parsed semantic prompt and resolved Claude
 // tool_use instance observed when /conversation/screen served a digest.
 type semScreenEntry struct {
-	sem            *convo.PromptSemantic
-	instanceID     string
-	instanceStatus convo.InstanceStatus
-	logPath        string
-	at             time.Time
+	sem                *convo.PromptSemantic
+	instanceID         string
+	instanceStatus     convo.InstanceStatus
+	releasedSubagentID string
+	logPath            string
+	at                 time.Time
 }
 
 type semScreenStore struct {
@@ -313,7 +314,7 @@ func boundedPromptStruct(p *convo.PromptSemantic) *convo.PromptSemantic {
 	}
 	const maxItems = 16
 	c := *p
-	c.ToolName, c.Subject, c.Question = cut(c.ToolName), cut(c.Subject), cut(c.Question)
+	c.ToolName, c.AgentType, c.Subject, c.Question = cut(c.ToolName), cut(c.AgentType), cut(c.Subject), cut(c.Question)
 	c.Tabs = append([]convo.PromptTab(nil), c.Tabs[:min(len(c.Tabs), maxItems)]...)
 	for i := range c.Tabs {
 		c.Tabs[i].Label = cut(c.Tabs[i].Label)

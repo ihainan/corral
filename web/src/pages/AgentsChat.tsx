@@ -31,8 +31,8 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
-import { outcomeTextFor, StructuredPermissionCard } from '../terminal/structuredPermCard'
-import { isFallbackOutcome, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
+import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
+import { activeHeldPermissionRequests, isFallbackOutcome, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
@@ -4487,9 +4487,52 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       gone.abort()
     }
   }, [lookPlan, bindKey, sid])
-  const structuredPerm = convo.permissionRequest
-  const suppressScreenCard = shouldSuppressScreenCard(structuredPerm)
+  const rawStructuredPerms = convo.permissionRequests ?? (convo.permissionRequest ? [convo.permissionRequest] : [])
+  const [releasedPermIds, setReleasedPermIds] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setReleasedPermIds((prev) => {
+      if (prev.size === 0) return prev
+      const liveIds = new Set(rawStructuredPerms.map((r) => r.id))
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (liveIds.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [convo.permissionRequests, convo.permissionRequest])
+  const structuredPerms = activeHeldPermissionRequests(rawStructuredPerms, undefined, releasedPermIds)
+  const suppressScreenCard = shouldSuppressScreenCard(structuredPerms)
   const permOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
+  const handlePermDone = useCallback(
+    (requestId: string, resolvedBy?: string) => {
+      setReleasedPermIds((prev) => {
+        if (prev.has(requestId)) return prev
+        const next = new Set(prev)
+        next.add(requestId)
+        return next
+      })
+      if (resolvedBy === 'corral' || resolvedBy === 'terminal') {
+        const remaining = structuredPerms.filter((r) => r.id !== requestId)
+        if (remaining.length === 0) {
+          setAnswered(true)
+          const pane = cur.pane
+          if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+        }
+      }
+      readSessionsNow()
+      convo.refresh()
+      if (resolvedBy === 'to_terminal' || resolvedBy === 'timeout') {
+        // Claude Code opens its terminal dialog ~0.7 s after the subagent hook releases.
+        window.setTimeout(() => {
+          readSessionsNow()
+          convo.refresh()
+        }, 900)
+      }
+    },
+    [structuredPerms, cur.pane, cur.s.id, convo],
+  )
   const waits = waitsFor || (lookPlan && planAsked) || suppressScreenCard
   liveUiNow.current = { waits, panelOpen }
   endSeqNow.current = endSeq
@@ -5992,22 +6035,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       reviewing={reviewing}
       pending={panelOpen ? shownSent.map((p) => (p.state === 'waiting' && isCommand(p.text) ? { ...p, opened: true } : p)) : shownSent}
       ask={
-        suppressScreenCard && structuredPerm ? (
-          <StructuredPermissionCard
-            key={structuredPerm.id}
+        suppressScreenCard && structuredPerms.length > 0 ? (
+          <StructuredPermissionStack
             sessionId={sid}
             pane={cur.pane}
-            request={structuredPerm}
+            requests={structuredPerms}
             onAct={onInteract}
-            onDone={(resolvedBy) => {
-              if (resolvedBy === 'corral' || resolvedBy === 'terminal') {
-                setAnswered(true)
-                const pane = cur.pane
-                if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-              }
-              readSessionsNow()
-              convo.refresh()
-            }}
+            onDone={handlePermDone}
           />
         ) : waits && replyTo ? (
           <>
@@ -6054,6 +6088,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           </p>
         ) : undefined
       }
+      renderSubAsk={(subAgentId, subExtra) => {
+        const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
+        if (merged.length === 0) return null
+        return (
+          <StructuredPermissionStack
+            sessionId={sid}
+            pane={cur.pane}
+            requests={merged}
+            onAct={onInteract}
+            onDone={handlePermDone}
+          />
+        )
+      }}
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
       onStop={stopPlacement.inHeader ? () => press('stop') : undefined}

@@ -20,7 +20,16 @@ const i18n = await import(toDataUrl(i18nSrcRaw))
 
 const logicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermLogic.ts', import.meta.url)), 'utf8')
 const {
+  isSubagentPermissionRequest,
+  isPermissionRequestHeld,
+  activeHeldPermissionRequests,
+  mergeSubagentPermRequests,
   shouldSuppressScreenCard,
+  initialSubagentDeadlineMs,
+  remainingSubagentSeconds,
+  formatPermissionCardHeading,
+  promptHeadToolName,
+  formatScreenSubagentHeading,
   parseStructuredAskQuestions,
   formatToolApprovalView,
   createQuestionDrafts,
@@ -662,7 +671,166 @@ assert.ok(moreIdx >= 0 && goIdx > moreIdx && cancelIdx > goIdx, 'StructuredPermi
 
 // 8. AgentsChat suppresses InlineReply when a structured permission request is pending.
 const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
-assert.ok(chatSrc.includes('suppressScreenCard && structuredPerm ?'), 'AgentsChat must suppress InlineReply while structuredPerm is pending')
-assert.ok(chatSrc.includes('<StructuredPermissionCard'), 'AgentsChat must render StructuredPermissionCard')
+assert.ok(chatSrc.includes('suppressScreenCard && structuredPerms.length > 0 ?'), 'AgentsChat must suppress InlineReply while structuredPerms is pending')
+assert.ok(chatSrc.includes('<StructuredPermissionStack'), 'AgentsChat must render StructuredPermissionStack')
+
+// 10. Phase 2b: subagent attribution, countdown, release button, screen-card suppression only while held, and subagent thread merge.
+{
+  const nowMs = 1_700_000_000_000
+  const subBash = {
+    id: 'sub-req-1',
+    tool_name: 'Bash',
+    tool_input: { command: 'git diff' },
+    agent_id: 'a50315160ce91a930',
+    agent_type: 'general-purpose',
+    created_at_ms: nowMs,
+    expires_at_ms: nowMs + 30_000,
+    remaining_ms: 25_200,
+  }
+  const subAsk = {
+    id: 'sub-req-2',
+    tool_name: 'AskUserQuestion',
+    tool_input: { questions: [{ question: 'Run migrations?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+    agent_id: 'b9999',
+    agent_type: 'Explore',
+    created_at_ms: nowMs + 1000,
+    expires_at_ms: nowMs + 31_000,
+  }
+  const mainWithTypeOnly = {
+    id: 'main-req-1',
+    tool_name: 'Bash',
+    tool_input: { command: 'ls' },
+    agent_type: 'code-reviewer',
+    created_at_ms: nowMs,
+    expires_at_ms: nowMs + 600_000,
+  }
+
+  assert.equal(isSubagentPermissionRequest(subBash), true)
+  assert.equal(isSubagentPermissionRequest(mainWithTypeOnly), false, 'agent_type without agent_id must be main agent')
+
+  // Attribution headings in zh and en.
+  i18n.setLang('zh-CN')
+  assert.equal(formatPermissionCardHeading(subBash, 'Bash', false, i18n.t), '子智能体（general-purpose）请求运行 Bash')
+  assert.equal(formatPermissionCardHeading(subAsk, '', true, i18n.t), '子智能体（Explore）提问')
+  assert.equal(formatPermissionCardHeading({ ...subBash, agent_type: '' }, 'Bash', false, i18n.t), '子智能体请求运行 Bash')
+  assert.equal(formatPermissionCardHeading(mainWithTypeOnly, 'Bash', false, i18n.t), '允许运行 Bash？')
+
+  i18n.setLang('en')
+  assert.equal(formatPermissionCardHeading(subBash, 'Bash', false, i18n.t), 'Subagent (general-purpose) wants to run Bash')
+  assert.equal(formatPermissionCardHeading(subAsk, '', true, i18n.t), 'Subagent (Explore) asks')
+  assert.equal(formatPermissionCardHeading({ ...subAsk, agent_type: '' }, '', true, i18n.t), 'Subagent asks')
+
+  // Countdown math prefers clock-skew-safe remaining_ms when provided, else expires_at_ms.
+  const dl1 = initialSubagentDeadlineMs(subBash, nowMs)
+  assert.equal(dl1, nowMs + 25_200)
+  assert.equal(remainingSubagentSeconds(dl1, nowMs), 26)
+  assert.equal(remainingSubagentSeconds(dl1, nowMs + 25_200), 0)
+  assert.equal(remainingSubagentSeconds(initialSubagentDeadlineMs(subAsk, nowMs), nowMs), 31)
+
+  // Screen-card suppression holds ONLY while a request is actively held (not released or expired).
+  assert.equal(shouldSuppressScreenCard([subBash], nowMs), true)
+  assert.equal(shouldSuppressScreenCard([subBash], nowMs, new Set(['sub-req-1'])), false, 'releasing card must stop screen-card suppression')
+  assert.equal(shouldSuppressScreenCard([{ ...subBash, remaining_ms: 0 }], nowMs), false, 'expired remaining_ms must stop screen-card suppression')
+  assert.equal(shouldSuppressScreenCard([subAsk], nowMs + 31_000), false, 'expired expires_at_ms must stop screen-card suppression')
+  assert.equal(shouldSuppressScreenCard([], nowMs), false)
+
+  // Multiple subagents keep arrival order and filter cleanly for a subagent thread.
+  const held = activeHeldPermissionRequests([subBash, subAsk], nowMs)
+  assert.deepEqual(held.map((r) => r.id), ['sub-req-1', 'sub-req-2'])
+  assert.deepEqual(mergeSubagentPermRequests([subBash, subAsk], [subAsk], 'b9999').map((r) => r.id), ['sub-req-2'])
+  assert.deepEqual(mergeSubagentPermRequests([subBash, subAsk], [subAsk], 'b9999', new Set(['sub-req-2'])), [])
+
+  // Outcome classification for move-to-terminal.
+  assert.equal(classifyPermissionOutcome({ id: '1', tool_name: 'Bash', reason: 'to_terminal', at_ms: 1 }), 'moved_to_terminal')
+  assert.equal(isFallbackOutcome({ id: '1', tool_name: 'Bash', reason: 'to_terminal', at_ms: 1 }), true)
+
+  // Card component includes countdown, release button, release endpoint, and subagent heading.
+  assert.ok(cardSrc.includes('permHook.subagentCountdown'), 'StructuredPermissionCard must render subagent countdown')
+  assert.ok(cardSrc.includes('permHook.moveToTerminal'), 'StructuredPermissionCard must render Move to terminal button')
+  assert.ok(cardSrc.includes('/conversation/permission/release'), 'StructuredPermissionCard must POST to /conversation/permission/release')
+  assert.ok(cardSrc.includes('formatPermissionCardHeading'), 'StructuredPermissionCard must use formatPermissionCardHeading')
+
+  // All phase 2b zh/en i18n keys exist in both locales.
+  for (const key of [
+    'settings.subagentPermHold',
+    'settings.subagentPermHoldHint',
+    'settings.subagentPermHold0',
+    'settings.subagentPermHold15',
+    'settings.subagentPermHold30',
+    'settings.subagentPermHold60',
+    'settings.subagentPermHold120',
+    'settings.subagentPermHold300',
+    'settings.subagentPermHold600',
+    'permHook.subagentToolApproval',
+    'permHook.subagentToolApprovalAnon',
+    'permHook.subagentQuestion',
+    'permHook.subagentQuestionAnon',
+    'permHook.subagentCountdown',
+    'permHook.moveToTerminal',
+    'permHook.movedToTerminal',
+  ]) {
+    const count = i18nSrc.split(`'${key}':`).length - 1
+    assert.equal(count, 2, `${key} must be defined in both zh and en (found ${count})`)
+  }
+}
+
+// 11. Round 2: screen card subagent attribution heading matches structured card wording.
+{
+  const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8')
+  const { promptBlock } = await import(toDataUrl(menuSrc))
+
+  const subScreen = [
+    '────────────────────────────────────────────────────────────────────────',
+    ' Bash command · from the general-purpose agent',
+    ' Tip: auto mode handles these prompts for you — choose "switch to auto mode" below',
+    ' Sub marker',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    ' touch /home/alice/ccprobe/sub-approved',
+    '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    ' Do you want to proceed?',
+    ' ❯ 1. Yes',
+    '   2. No',
+    ' Esc to cancel · Tab to amend',
+  ].join('\n')
+  const block = promptBlock(subScreen)
+  assert.ok(block && block.head === 'Bash command' && block.agent === 'general-purpose')
+
+  i18n.setLang('zh-CN')
+  assert.equal(formatScreenSubagentHeading(block, i18n.t), '子智能体（general-purpose）请求运行 Bash')
+  assert.equal(
+    formatScreenSubagentHeading(block, i18n.t),
+    formatPermissionCardHeading({ id: 'r1', tool_name: 'Bash', agent_id: 'a1', agent_type: 'general-purpose', created_at_ms: 1, expires_at_ms: 2 }, 'Bash', false, i18n.t),
+    'screen card attribution must match structured card heading in zh-CN',
+  )
+
+  i18n.setLang('en')
+  assert.equal(formatScreenSubagentHeading(block, i18n.t), 'Subagent (general-purpose) wants to run Bash')
+  assert.equal(
+    formatScreenSubagentHeading(block, i18n.t),
+    formatPermissionCardHeading({ id: 'r1', tool_name: 'Bash', agent_id: 'a1', agent_type: 'general-purpose', created_at_ms: 1, expires_at_ms: 2 }, 'Bash', false, i18n.t),
+    'screen card attribution must match structured card heading in en',
+  )
+
+  // Head-to-tool mapping across Claude Code prompt heads.
+  assert.equal(promptHeadToolName('Bash command'), 'Bash')
+  assert.equal(promptHeadToolName('Edit file'), 'Edit')
+  assert.equal(promptHeadToolName('Write file'), 'Write')
+  assert.equal(promptHeadToolName('Create file'), 'Write')
+  assert.equal(promptHeadToolName('Overwrite file'), 'Write')
+  assert.equal(promptHeadToolName('Read file'), 'Read')
+  assert.equal(promptHeadToolName('Edit notebook'), 'NotebookEdit')
+  assert.equal(promptHeadToolName('Web fetch'), 'WebFetch')
+  assert.equal(promptHeadToolName('Web search'), 'WebSearch')
+
+  // Main-agent promptBlock (no agent) produces empty subagent attribution heading.
+  const mainBlock = promptBlock(subScreen.replace(' Bash command · from the general-purpose agent', ' Bash command'))
+  assert.ok(mainBlock && !mainBlock.agent)
+  assert.equal(formatScreenSubagentHeading(mainBlock, i18n.t), '')
+
+  // ReplyDialog.tsx uses formatScreenSubagentHeading in both ReplyDialog and ReplyCard.
+  const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  const headingUses = replySrc.split('formatScreenSubagentHeading(block, t)').length - 1
+  assert.equal(headingUses, 2, `ReplyDialog.tsx must use formatScreenSubagentHeading(block, t) in both ReplyDialog and ReplyCard (found ${headingUses})`)
+}
 
 console.log('structured perm tests: all passed')

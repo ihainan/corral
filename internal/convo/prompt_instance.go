@@ -3,7 +3,9 @@ package convo
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // InstanceStatus describes the result of resolving or verifying a Claude Code
@@ -237,18 +239,18 @@ func claudeToolMatchesPrompt(logToolName string, kind PromptKind, screenToolName
 		switch {
 		case strings.HasPrefix(st, "bash"), strings.HasPrefix(st, "shell command"), strings.HasPrefix(st, "run command"), st == "command":
 			return lt == "bash"
+		case strings.HasPrefix(st, "edit notebook"), strings.HasPrefix(st, "notebookedit"):
+			return lt == "notebookedit"
 		case strings.HasPrefix(st, "edit"), strings.HasPrefix(st, "update file"), strings.HasPrefix(st, "file edit"):
 			return lt == "edit" || lt == "multiedit" || lt == "notebookedit"
 		case strings.HasPrefix(st, "write"), strings.HasPrefix(st, "create file"), strings.HasPrefix(st, "overwrite file"):
 			return lt == "write"
 		case strings.HasPrefix(st, "read"):
 			return lt == "read"
-		case strings.HasPrefix(st, "webfetch"), strings.HasPrefix(st, "fetch"):
+		case strings.HasPrefix(st, "webfetch"), strings.HasPrefix(st, "web fetch"), strings.HasPrefix(st, "fetch"):
 			return lt == "webfetch"
-		case strings.HasPrefix(st, "websearch"):
+		case strings.HasPrefix(st, "websearch"), strings.HasPrefix(st, "web search"):
 			return lt == "websearch"
-		case strings.HasPrefix(st, "notebookedit"):
-			return lt == "notebookedit"
 		default:
 			// Exact tool name, MCP tool name suffix, or generic tool header.
 			if st == lt || strings.Contains(st, lt) || strings.HasSuffix(lt, "__"+st) {
@@ -868,6 +870,406 @@ func (t *ClaudePermissionTracker) CheckResolvedExcluding(jsonlData []byte, claim
 	}
 	if st.TurnEnded && !t.BaselineTurnEnded {
 		return true
+	}
+	return false
+}
+
+const (
+	// ReleasedSubagentInstancePrefix namespaces synthetic prompt instance IDs
+	// backed by a released subagent PermissionRequest hook so they never collide
+	// with main-session Claude tool_use IDs ("toolu_...").
+	ReleasedSubagentInstancePrefix = "subperm:"
+
+	// DefaultReleasedSubagentTTL is the maximum time a released subagent hook
+	// record stays eligible for screen-card reply verification.
+	DefaultReleasedSubagentTTL = 15 * time.Minute
+
+	// DefaultReleasedSubagentMaxPerAgent caps retained released subagent
+	// records per agent launch/session.
+	DefaultReleasedSubagentMaxPerAgent = 32
+)
+
+// FormatReleasedSubagentInstanceID builds the synthetic prompt instance ID for
+// a released subagent permission request.
+func FormatReleasedSubagentInstanceID(reqID string) string {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return ""
+	}
+	return ReleasedSubagentInstancePrefix + reqID
+}
+
+// ParseReleasedSubagentInstanceID extracts the underlying PermissionRequest ID
+// from a synthetic released-subagent instance ID.
+func ParseReleasedSubagentInstanceID(instanceID string) (string, bool) {
+	if !strings.HasPrefix(instanceID, ReleasedSubagentInstancePrefix) {
+		return "", false
+	}
+	id := strings.TrimSpace(strings.TrimPrefix(instanceID, ReleasedSubagentInstancePrefix))
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// ReleasedSubagentPrompt holds the minimal identifying fields of a held
+// subagent PermissionRequest hook released to Claude Code's terminal dialog
+// (via timeout or explicit "Move to terminal").
+type ReleasedSubagentPrompt struct {
+	ID          string
+	ToolName    string
+	Command     string   // Bash: tool_input.command
+	Description string   // Bash: optional tool_input.description (for unruled screen disambiguation)
+	FilePath    string   // Edit/MultiEdit/Write/Read: file_path; NotebookEdit: notebook_path
+	CWD         string   // optional working directory for relative screen path matching
+	Questions   []string // AskUserQuestion: question texts
+	URL         string   // WebFetch: url
+	Query       string   // WebSearch: query
+	AgentID     string
+	AgentType   string
+	ReleasedAt  time.Time
+}
+
+// ExtractReleasedSubagentPrompt extracts the identifying fields used by the 2a
+// permission matcher from a released subagent PermissionRequest. Returns false
+// when required attribution (agent_id, agent_type) or identifying input fields
+// are absent so matching remains fail-closed.
+func ExtractReleasedSubagentPrompt(id, toolName string, toolInput json.RawMessage, cwd, agentID, agentType string, releasedAt time.Time) (ReleasedSubagentPrompt, bool) {
+	id = strings.TrimSpace(id)
+	toolName = strings.TrimSpace(toolName)
+	agentID = strings.TrimSpace(agentID)
+	agentType = strings.TrimSpace(agentType)
+	cwd = strings.TrimSpace(cwd)
+	if id == "" || toolName == "" || agentID == "" || agentType == "" {
+		return ReleasedSubagentPrompt{}, false
+	}
+	rec := ReleasedSubagentPrompt{
+		ID:         id,
+		ToolName:   toolName,
+		CWD:        cwd,
+		AgentID:    agentID,
+		AgentType:  agentType,
+		ReleasedAt: releasedAt,
+	}
+	switch toolName {
+	case "Bash":
+		rec.Command = extractJSONStringField(toolInput, "command")
+		if rec.Command == "" {
+			return ReleasedSubagentPrompt{}, false
+		}
+		rec.Description = extractJSONStringField(toolInput, "description")
+	case "Edit", "MultiEdit", "Write", "Read":
+		rec.FilePath = extractJSONStringField(toolInput, "file_path")
+		if rec.FilePath == "" {
+			return ReleasedSubagentPrompt{}, false
+		}
+	case "NotebookEdit":
+		rec.FilePath = extractJSONStringField(toolInput, "notebook_path")
+		if rec.FilePath == "" {
+			rec.FilePath = extractJSONStringField(toolInput, "file_path")
+		}
+		if rec.FilePath == "" {
+			return ReleasedSubagentPrompt{}, false
+		}
+	case "AskUserQuestion":
+		rec.Questions = extractAskQuestionTexts(toolInput)
+		if len(rec.Questions) == 0 {
+			return ReleasedSubagentPrompt{}, false
+		}
+	case "WebFetch":
+		rec.URL = extractJSONStringField(toolInput, "url")
+		if rec.URL == "" {
+			return ReleasedSubagentPrompt{}, false
+		}
+	case "WebSearch":
+		rec.Query = extractJSONStringField(toolInput, "query")
+		if rec.Query == "" {
+			return ReleasedSubagentPrompt{}, false
+		}
+	default:
+		return ReleasedSubagentPrompt{}, false
+	}
+	return rec, true
+}
+
+// MatchesPromptSemantic reports whether sem (parsed from the live terminal
+// screen) exactly matches this released subagent request: same agent type
+// ("· from the <type> agent"), same tool header, and same identifying input.
+func (r ReleasedSubagentPrompt) MatchesPromptSemantic(sem *PromptSemantic) bool {
+	if sem == nil {
+		return false
+	}
+	if r.AgentType == "" || sem.AgentType == "" || !strings.EqualFold(strings.TrimSpace(r.AgentType), strings.TrimSpace(sem.AgentType)) {
+		return false
+	}
+	if sem.Kind == PromptKindClaudePermission && strings.TrimSpace(sem.ToolName) == "" {
+		return false
+	}
+	if !claudeToolMatchesPrompt(r.ToolName, sem.Kind, sem.ToolName) {
+		return false
+	}
+	switch r.ToolName {
+	case "Bash":
+		return bashPromptMatchesCommand(r.Command, r.Description, sem)
+	case "Edit", "MultiEdit", "Write", "Read", "NotebookEdit":
+		return filePromptMatchesPath(r.FilePath, r.CWD, sem)
+	case "AskUserQuestion":
+		return askPromptMatchesQuestions(r.Questions, sem)
+	case "WebFetch":
+		return singleValuePromptMatches(r.URL, "url:", sem)
+	case "WebSearch":
+		return singleValuePromptMatches(r.Query, "query:", sem)
+	default:
+		return false
+	}
+}
+
+// MatchReleasedSubagentPrompts matches sem against a slice of active,
+// unexpired, unconsumed released subagent records for one agent.
+//
+// Fail-closed contract:
+//   - 0 matches -> InstanceNotFound
+//   - >1 matches -> InstanceAmbiguous (refuse rather than guess)
+//   - exactly 1 match -> InstanceOK with synthetic ID "subperm:<reqID>"
+func MatchReleasedSubagentPrompts(records []ReleasedSubagentPrompt, sem *PromptSemantic) ClaudeInstanceMatch {
+	if sem == nil || strings.TrimSpace(sem.AgentType) == "" {
+		return ClaudeInstanceMatch{Status: InstanceNotFound}
+	}
+	var matches []ReleasedSubagentPrompt
+	for _, rec := range records {
+		if rec.MatchesPromptSemantic(sem) {
+			matches = append(matches, rec)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return ClaudeInstanceMatch{Status: InstanceNotFound}
+	case 1:
+		return ClaudeInstanceMatch{
+			Status:   InstanceOK,
+			ID:       FormatReleasedSubagentInstanceID(matches[0].ID),
+			ToolName: matches[0].ToolName,
+		}
+	default:
+		ids := make([]string, len(matches))
+		for i, m := range matches {
+			ids[i] = FormatReleasedSubagentInstanceID(m.ID)
+		}
+		return ClaudeInstanceMatch{
+			Status:     InstanceAmbiguous,
+			Candidates: ids,
+		}
+	}
+}
+
+func normCommandLines(s string) []string {
+	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		if t := normMenuText(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func commandLinesEqual(bodyLines, wantLines []string, rawWant string) bool {
+	if len(bodyLines) == 0 || len(wantLines) == 0 {
+		return false
+	}
+	if strings.Join(bodyLines, "\n") == strings.Join(wantLines, "\n") {
+		return true
+	}
+	wantFlat := normMenuText(strings.ReplaceAll(rawWant, "\n", " "))
+	if normMenuText(strings.Join(bodyLines, " ")) == wantFlat {
+		return true
+	}
+	// Handle narrow terminal wrapping mid-token on a single-line command.
+	if len(bodyLines) > 1 && len(wantLines) == 1 {
+		if normMenuText(strings.Join(bodyLines, "")) == wantFlat {
+			return true
+		}
+	}
+	return false
+}
+
+func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) bool {
+	wantLines := normCommandLines(wantCmd)
+	if len(wantLines) == 0 {
+		return false
+	}
+	bodyLines := normCommandLines(sem.SubjectBody)
+	if commandLinesEqual(bodyLines, wantLines, wantCmd) {
+		return true
+	}
+	// When no dashed rules frame the command, Claude Code may show the tool's
+	// description alongside the command; strip only an exact description match.
+	if !sem.SubjectHasRules && strings.TrimSpace(wantDesc) != "" && len(bodyLines) > 1 {
+		descNorm := normMenuText(wantDesc)
+		filtered := make([]string, 0, len(bodyLines))
+		removed := false
+		for _, l := range bodyLines {
+			if !removed && l == descNorm {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, l)
+		}
+		if removed && commandLinesEqual(filtered, wantLines, wantCmd) {
+			return true
+		}
+	}
+	return false
+}
+
+func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
+	wantPath = strings.TrimSpace(wantPath)
+	if wantPath == "" {
+		return false
+	}
+	cleanWant := filepath.Clean(wantPath)
+	candidates := []string{wantPath}
+	if cleanWant != wantPath {
+		candidates = append(candidates, cleanWant)
+	}
+	if cwd != "" && filepath.IsAbs(cleanWant) && filepath.IsAbs(cwd) {
+		if rel, err := filepath.Rel(filepath.Clean(cwd), cleanWant); err == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
+			candidates = append(candidates, rel)
+		}
+	}
+	matchesCand := func(s string) bool {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return false
+		}
+		low := strings.ToLower(t)
+		for _, pfx := range []string{"file:", "path:", "notebook:"} {
+			if strings.HasPrefix(low, pfx) {
+				t = strings.TrimSpace(t[len(pfx):])
+				break
+			}
+		}
+		t = strings.Trim(t, "`\"'")
+		if t == "" {
+			return false
+		}
+		ct := filepath.Clean(t)
+		for _, c := range candidates {
+			if t == c || ct == c {
+				return true
+			}
+		}
+		return false
+	}
+	for _, rawLine := range strings.Split(sem.Subject, "\n") {
+		if matchesCand(rawLine) {
+			return true
+		}
+	}
+	// Some Claude Code prompts name the target path directly in the question
+	// line (e.g. "Do you want to create /path/to/file.txt?").
+	q := normMenuText(sem.Question)
+	if q != "" {
+		for _, c := range candidates {
+			if containsBoundedToken(q, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsBoundedToken(haystack, needle string) bool {
+	if needle == "" || haystack == "" {
+		return false
+	}
+	isBound := func(b byte) bool {
+		switch b {
+		case ' ', '\t', '\n', '?', '!', ',', ';', ':', '(', ')', '[', ']', '`', '"', '\'':
+			return true
+		}
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		leftOK := pos == 0 || isBound(haystack[pos-1])
+		end := pos + len(needle)
+		rightOK := end == len(haystack) || isBound(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
+}
+
+func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool {
+	if len(wantQuestions) == 0 {
+		return false
+	}
+	switch sem.Kind {
+	case PromptKindClaudeAsk:
+		got := normMenuText(sem.Question)
+		if got == "" {
+			return false
+		}
+		for _, q := range wantQuestions {
+			if normMenuText(q) == got {
+				return true
+			}
+		}
+		return false
+	case PromptKindClaudeReview:
+		if len(sem.ReviewSummary) == 0 {
+			return false
+		}
+		for _, q := range wantQuestions {
+			qn := normMenuText(q)
+			if qn == "" {
+				return false
+			}
+			found := false
+			for _, line := range sem.ReviewSummary {
+				if strings.Contains(normMenuText(line), qn) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) bool {
+	wantNorm := normMenuText(want)
+	if wantNorm == "" {
+		return false
+	}
+	bodyLines := normCommandLines(sem.SubjectBody)
+	if len(bodyLines) > 0 {
+		if normMenuText(strings.Join(bodyLines, " ")) == wantNorm || normMenuText(strings.Join(bodyLines, "")) == wantNorm {
+			return true
+		}
+	}
+	for _, rawLine := range strings.Split(sem.Subject, "\n") {
+		t := normMenuText(rawLine)
+		if t == wantNorm {
+			return true
+		}
+		if labelPrefix != "" && strings.HasPrefix(strings.ToLower(t), labelPrefix) {
+			if strings.TrimSpace(t[len(labelPrefix):]) == wantNorm {
+				return true
+			}
+		}
 	}
 	return false
 }

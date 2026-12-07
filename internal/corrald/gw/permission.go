@@ -10,10 +10,12 @@ import (
 )
 
 // PermissionHookTarget describes the host-side corrald binary and Unix socket
-// paths passed inline to Claude Code's PermissionRequest hook.
+// paths passed inline to Claude Code's PermissionRequest hook, plus whether
+// the connected corrald supports subagent hold and release-to-terminal.
 type PermissionHookTarget struct {
-	BinPath    string
-	SocketPath string
+	BinPath          string
+	SocketPath       string
+	SupportsSubagent bool
 }
 
 const maxPermissionListPages = 64
@@ -63,6 +65,16 @@ func (c *Client) PermissionList(ctx context.Context) ([]proto.PermissionRequestI
 func (c *Client) PermissionDecide(ctx context.Context, params proto.PermissionDecideParams) (*proto.PermissionDecideResult, error) {
 	var res proto.PermissionDecideResult
 	if err := c.Call(ctx, proto.MethodPermissionDecide, params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// PermissionRelease releases a pending PermissionRequest hook immediately so
+// Claude Code falls back to its terminal dialog.
+func (c *Client) PermissionRelease(ctx context.Context, params proto.PermissionReleaseParams) (*proto.PermissionReleaseResult, error) {
+	var res proto.PermissionReleaseResult
+	if err := c.Call(ctx, proto.MethodPermissionRelease, params, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -120,8 +132,9 @@ func (m *Manager) PermissionHookTargetForHost(userID, hostID int64) (PermissionH
 		return PermissionHookTarget{}, false
 	}
 	return PermissionHookTarget{
-		BinPath:    binPath,
-		SocketPath: sockPath,
+		BinPath:          binPath,
+		SocketPath:       sockPath,
+		SupportsSubagent: sc.hello.HasFeature(proto.FeaturePermissionHookSubagent),
 	}, true
 }
 
@@ -133,6 +146,16 @@ func (m *Manager) PermissionDecide(ctx context.Context, userID, hostID int64, pa
 		return nil, ErrNotConnected
 	}
 	return client.PermissionDecide(ctx, params)
+}
+
+// PermissionRelease forwards a release-to-terminal request to the host's
+// corrald daemon for (userID, hostID).
+func (m *Manager) PermissionRelease(ctx context.Context, userID, hostID int64, params proto.PermissionReleaseParams) (*proto.PermissionReleaseResult, error) {
+	client, _, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)
+	if !ok || client == nil {
+		return nil, ErrNotConnected
+	}
+	return client.PermissionRelease(ctx, params)
 }
 
 func isCleanHostPath(p string) bool {
