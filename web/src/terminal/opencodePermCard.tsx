@@ -650,7 +650,7 @@ export function OpenCodePermissionCard({
           <span className="convo-ask-key is-num" aria-hidden="true">2</span>
           <span className="convo-ask-what">
             <span className="convo-ask-label">{t('permHook.oc.allowAlways')}</span>
-            {save.length > 0 && <span className="convo-ask-desc is-lasting">{save.join(', ')}</span>}
+            {save.length > 0 && <span className="convo-ask-desc is-lasting">{t('permHook.oc.alwaysCovers', { patterns: save.join(', ') })}</span>}
           </span>
         </button>
         <button
