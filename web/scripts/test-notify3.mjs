@@ -266,8 +266,8 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
     'InPageAlerts must suppress and dismiss alerts already shown in parent waiting-subagent banner',
   )
   assert.ok(
-    /\.convo-subwait-btn\s*\{[^}]*min-height:\s*44px[^}]*min-width:\s*44px/s.test(terminalCss),
-    '.convo-subwait-btn must enforce >= 44px touch target',
+    /@media \(pointer: coarse\) \{ \.convo-subwait-btn \{[^}]*min-height:\s*44px[^}]*min-width:\s*44px/s.test(terminalCss),
+    '.convo-subwait-btn must enforce >= 44px touch target on touch screens',
   )
   assert.ok(
     /\.convo-subwait-head\s*\{[^}]*min-height:\s*44px/s.test(terminalCss),
