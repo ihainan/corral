@@ -137,10 +137,11 @@ type ConsentInfo struct {
 }
 
 type ScopeChangeInfo struct {
-	TargetVersion string   `json:"target_version,omitempty"`
-	Added         []string `json:"added"`
-	Summary       string   `json:"summary,omitempty"`
-	ManifestHash  string   `json:"manifest_hash,omitempty"`
+	TargetVersion    string   `json:"target_version,omitempty"`
+	Added            []string `json:"added"`
+	Summary          string   `json:"summary,omitempty"`
+	ManifestHash     string   `json:"manifest_hash,omitempty"`
+	BaseManifestHash string   `json:"base_manifest_hash,omitempty"`
 }
 
 type AutoAddedScopeEntry struct {
@@ -150,13 +151,14 @@ type AutoAddedScopeEntry struct {
 }
 
 type PendingScopeChange struct {
-	HostID        int64    `json:"host_id"`
-	HostName      string   `json:"host_name"`
-	TargetVersion string   `json:"target_version"`
-	Added         []string `json:"added"`
-	Summary       string   `json:"summary,omitempty"`
-	ManifestHash  string   `json:"manifest_hash,omitempty"`
-	CanConsent    bool     `json:"can_consent"`
+	HostID           int64    `json:"host_id"`
+	HostName         string   `json:"host_name"`
+	TargetVersion    string   `json:"target_version"`
+	Added            []string `json:"added"`
+	Summary          string   `json:"summary,omitempty"`
+	ManifestHash     string   `json:"manifest_hash,omitempty"`
+	BaseManifestHash string   `json:"base_manifest_hash,omitempty"`
+	CanConsent       bool     `json:"can_consent"`
 }
 
 type OpView struct {
@@ -1018,9 +1020,10 @@ func (m *Manager) Status(ctx context.Context, userID, hostID int64) (*StatusResp
 	if res.State != StateOff && res.State != StateIncompatible && res.State != StateRemoving && res.State != StateRemovePending && res.State != StateRebind && res.State != StatePaused {
 		if pending := m.computeHostScopeConsent(ch, liveHello, dist, scFailed); pending != nil {
 			res.ScopeChange = &ScopeChangeInfo{
-				TargetVersion: pending.TargetVersion,
-				Added:         slices.Clone(pending.Added),
-				ManifestHash:  pending.ManifestHash,
+				TargetVersion:    pending.TargetVersion,
+				Added:            slices.Clone(pending.Added),
+				ManifestHash:     pending.ManifestHash,
+				BaseManifestHash: pending.BaseManifestHash,
 			}
 			if pending.ManifestHash != "" {
 				res.ManifestHash = pending.ManifestHash
@@ -1448,6 +1451,10 @@ func (m *Manager) StartRemove(ctx context.Context, userID, hostID int64) (*OpVie
 // StartUpdate starts an explicit user-approved update (after scope growth or
 // when replacing an incompatible daemon with the gateway's bundled version).
 func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralUser, manifestHash string, replace bool) (*OpView, error) {
+	return m.StartUpdateWithBase(ctx, userID, hostID, corralUser, manifestHash, "", replace)
+}
+
+func (m *Manager) StartUpdateWithBase(ctx context.Context, userID, hostID int64, corralUser, manifestHash, baseManifestHash string, replace bool) (*OpView, error) {
 	dist := m.Dist()
 	if dist == nil {
 		return nil, ErrUnavailable
@@ -1456,6 +1463,7 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		return nil, ErrAdminDisabled
 	}
 	manifestHash = strings.TrimSpace(manifestHash)
+	baseManifestHash = strings.TrimSpace(baseManifestHash)
 	if manifestHash == "" {
 		return nil, ErrManifestRequired
 	}
@@ -1486,6 +1494,11 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		}
 		scFailed = slices.Clone(sc.failedReleases)
 		sc.mu.Unlock()
+	}
+
+	storedBaseHash := ""
+	if curConsented, hasCur := parseManifestJSON(ch.ManifestJSON); hasCur {
+		storedBaseHash, _ = proto.ManifestSHA256(curConsented)
 	}
 
 	commitLiveManifest := func(targetHello *proto.HelloResult) (*OpView, error) {
@@ -1525,6 +1538,14 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		if !claimed {
 			op.State = OpCancelled
 			_, _ = m.store.UpdateCorraldOpIfActive(context.Background(), op)
+			if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil {
+				if fresh.ManifestJSON != ch.ManifestJSON {
+					return nil, ErrManifestChanged
+				}
+				if fresh.ActiveOpID != "" {
+					return nil, store.ErrOpInProgress
+				}
+			}
 			return nil, ErrInvalidState
 		}
 		opFinalized := false
@@ -1551,6 +1572,9 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		}
 		opFinalized = true
 		if !committed {
+			if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil && fresh.ManifestJSON != ch.ManifestJSON {
+				return nil, ErrManifestChanged
+			}
 			return nil, ErrInvalidState
 		}
 		m.setColdStartPending(hostID, nil)
@@ -1558,16 +1582,29 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 	}
 
 	if !replace {
+		// Refuse stale dialogs whose base consented manifest no longer matches
+		// the stored record (e.g. another tab updated or already consented).
+		if baseManifestHash != "" && (storedBaseHash == "" || baseManifestHash != storedBaseHash) {
+			return nil, ErrManifestChanged
+		}
+
 		pending := m.computeHostScopeConsent(ch, liveHello, dist, scFailed)
 		if pending != nil {
-			// Server MUST reject any consent whose manifest_hash does not match
-			// the exact delta it would show for this host right now.
+			// Server MUST reject any consent whose target or base hash does not
+			// match the exact delta it would show for this host right now.
 			if manifestHash != pending.ManifestHash {
+				return nil, ErrManifestChanged
+			}
+			if pending.BaseManifestHash != "" && baseManifestHash != pending.BaseManifestHash {
 				return nil, ErrManifestChanged
 			}
 			switch pending.Source {
 			case scopeSourceLive:
-				return commitLiveManifest(liveHello)
+				view, err := commitLiveManifest(liveHello)
+				if err == nil {
+					m.reEvaluateGroupUpdateAfterConsent(userID, hostID, corralUser, fp, sshUser)
+				}
+				return view, err
 			case scopeSourceColdInstalled:
 				failed := mergeReleaseLists(ch.FailedReleases, scFailed)
 				if slices.Contains(failed, pending.TargetRelease) {
@@ -1578,9 +1615,7 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 					return nil, ErrInvalidState
 				}
 				mb, _ := proto.MarshalManifest(pending.TargetManifest)
-				m.setColdStartPending(hostID, nil)
 				expectedMJ := ch.ManifestJSON
-				ch.ManifestJSON = string(mb)
 				return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, false)
 			case scopeSourceDist:
 				failed := mergeReleaseLists(ch.FailedReleases, scFailed)
@@ -1593,7 +1628,6 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 				}
 				mb, _ := proto.MarshalManifest(dist.Manifest)
 				expectedMJ := ch.ManifestJSON
-				ch.ManifestJSON = string(mb)
 				return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, false)
 			}
 		}
@@ -1603,7 +1637,11 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 		if liveHello != nil && liveHello.Release >= dist.Release {
 			liveHash, _ := proto.ManifestSHA256(liveHello.Manifest)
 			if liveHash != "" && manifestHash == liveHash {
-				return commitLiveManifest(liveHello)
+				view, err := commitLiveManifest(liveHello)
+				if err == nil {
+					m.reEvaluateGroupUpdateAfterConsent(userID, hostID, corralUser, fp, sshUser)
+				}
+				return view, err
 			}
 		}
 	}
@@ -1631,7 +1669,6 @@ func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralU
 	if !replace {
 		expectedMJ = ch.ManifestJSON
 	}
-	ch.ManifestJSON = string(mb)
 	return m.launchUpdateOpChecked(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, string(mb), expectedMJ, userID, replace)
 }
 
@@ -3164,13 +3201,18 @@ func (m *Manager) launchUpdateOpChecked(ctx context.Context, userID, hostID int6
 		if err != nil {
 			return nil, err
 		}
-		if expectedManifestJSON != "" {
-			if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil && fresh.ManifestJSON != expectedManifestJSON {
+		if fresh, ferr := m.store.CorraldHostByID(context.Background(), hostID); ferr == nil {
+			if expectedManifestJSON != "" && fresh.ManifestJSON != expectedManifestJSON {
 				return nil, ErrManifestChanged
+			}
+			if fresh.ActiveOpID != "" {
+				return nil, store.ErrOpInProgress
 			}
 		}
 		return nil, ErrInvalidState
 	}
+	// Only consume any pending cold-start consent AFTER the operation is claimed.
+	m.setColdStartPending(hostID, nil)
 	ch.State = StateUpdating
 	ch.ActiveOpID = opID
 	ch.LastError = ""
@@ -5274,6 +5316,29 @@ func (m *Manager) evaluateUpdateAfterConnect(
 		}
 		_, _ = m.launchUpdateOp(ctx, userID, hostID, corralUser, fp, sshUser, ch, dist, "", false)
 	}
+}
+
+// reEvaluateGroupUpdateAfterConsent immediately re-runs the shared-group
+// update decision after a consent write (e.g. when the sole blocker of a
+// shared daemon auto-update consents to the running version), using the same
+// code path as after SSH connect.
+func (m *Manager) reEvaluateGroupUpdateAfterConsent(userID, hostID int64, corralUser, fp, sshUser string) {
+	if m == nil || m.store == nil || m.AdminDisabled() || hostID <= 0 {
+		return
+	}
+	sc := m.sharedConnForHost(hostID, fp, sshUser)
+	if sc == nil {
+		return
+	}
+	if fp == "" {
+		fp = sc.key.Fingerprint
+	}
+	if sshUser == "" {
+		sshUser = sc.key.Username
+	}
+	evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m.evaluateUpdateAfterConnect(evalCtx, userID, hostID, corralUser, fp, sshUser, nil, nil)
 }
 
 func (m *Manager) reconcileHost(

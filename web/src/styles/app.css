@@ -3068,6 +3068,11 @@ details.adv > .form { margin-top: 16px; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.corrald-banner-err {
+  margin-left: 8px;
+  color: var(--danger);
+  font-weight: 500;
+}
 .corrald-banner-link {
   color: var(--accent-text);
   font-weight: 500;

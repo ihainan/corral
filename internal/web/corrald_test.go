@@ -644,7 +644,14 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 	}
 
 	// User consents and approves update.
-	ur := admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", hostID), map[string]any{"manifest_hash": distV2.ManifestHash})
+	baseHash, _ := sc["base_manifest_hash"].(string)
+	if baseHash == "" {
+		t.Fatalf("expected base_manifest_hash in scope_change, got %v", sc)
+	}
+	ur := admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", hostID), map[string]any{
+		"manifest_hash":      distV2.ManifestHash,
+		"base_manifest_hash": baseHash,
+	})
 	mustStatus(t, ur, http.StatusAccepted, "approve update")
 	st = waitCorraldState(t, admin, hostID, "running")
 	if st["version"] != "0.3.2" {

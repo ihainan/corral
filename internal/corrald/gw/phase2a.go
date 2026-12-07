@@ -1183,13 +1183,14 @@ type coldStartPending struct {
 }
 
 type hostScopeConsent struct {
-	Source         scopeConsentSource
-	TargetVersion  string
-	TargetRelease  int64
-	TargetManifest proto.Manifest
-	ManifestHash   string
-	Added          []string
-	ConsentedJSON  string
+	Source           scopeConsentSource
+	TargetVersion    string
+	TargetRelease    int64
+	TargetManifest   proto.Manifest
+	ManifestHash     string
+	BaseManifestHash string
+	Added            []string
+	ConsentedJSON    string
 }
 
 func (m *Manager) setColdStartPending(hostID int64, p *coldStartPending) {
@@ -1240,6 +1241,10 @@ func (m *Manager) computeHostScopeConsent(
 	if !hasConsented {
 		return nil
 	}
+	baseHash, err := proto.ManifestSHA256(consented)
+	if err != nil || baseHash == "" {
+		return nil
+	}
 	allFailed := mergeReleaseLists(ch.FailedReleases, extraFailed)
 
 	// 1. Live daemon already running with unconsented high-risk scope growth.
@@ -1250,13 +1255,14 @@ func (m *Manager) computeHostScopeConsent(
 			mh, err := proto.ManifestSHA256(liveHello.Manifest)
 			if err == nil && mh != "" {
 				return &hostScopeConsent{
-					Source:         scopeSourceLive,
-					TargetVersion:  liveHello.Version,
-					TargetRelease:  liveHello.Release,
-					TargetManifest: liveHello.Manifest,
-					ManifestHash:   mh,
-					Added:          added,
-					ConsentedJSON:  ch.ManifestJSON,
+					Source:           scopeSourceLive,
+					TargetVersion:    liveHello.Version,
+					TargetRelease:    liveHello.Release,
+					TargetManifest:   liveHello.Manifest,
+					ManifestHash:     mh,
+					BaseManifestHash: baseHash,
+					Added:            added,
+					ConsentedJSON:    ch.ManifestJSON,
 				}
 			}
 		}
@@ -1272,13 +1278,14 @@ func (m *Manager) computeHostScopeConsent(
 				!slices.Contains(allFailed, cold.Release) {
 				if added := proto.ScopeGrew(consented, cold.Manifest); len(added) > 0 && !proto.AllScopeItemsLowRisk(added) {
 					return &hostScopeConsent{
-						Source:         scopeSourceColdInstalled,
-						TargetVersion:  cold.Version,
-						TargetRelease:  cold.Release,
-						TargetManifest: cold.Manifest,
-						ManifestHash:   cold.ManifestHash,
-						Added:          added,
-						ConsentedJSON:  ch.ManifestJSON,
+						Source:           scopeSourceColdInstalled,
+						TargetVersion:    cold.Version,
+						TargetRelease:    cold.Release,
+						TargetManifest:   cold.Manifest,
+						ManifestHash:     cold.ManifestHash,
+						BaseManifestHash: baseHash,
+						Added:            added,
+						ConsentedJSON:    ch.ManifestJSON,
 					}
 				}
 			}
@@ -1298,13 +1305,14 @@ func (m *Manager) computeHostScopeConsent(
 			dec := DecideUpdate(curRel, curProto, consented, dist.Release, dist.Manifest, allFailed, m.protoMin, m.protoMax)
 			if dec.Action == UpdateNeedConsent {
 				return &hostScopeConsent{
-					Source:         scopeSourceDist,
-					TargetVersion:  dist.Version,
-					TargetRelease:  dist.Release,
-					TargetManifest: dist.Manifest,
-					ManifestHash:   dist.ManifestHash,
-					Added:          dec.Added,
-					ConsentedJSON:  ch.ManifestJSON,
+					Source:           scopeSourceDist,
+					TargetVersion:    dist.Version,
+					TargetRelease:    dist.Release,
+					TargetManifest:   dist.Manifest,
+					ManifestHash:     dist.ManifestHash,
+					BaseManifestHash: baseHash,
+					Added:            dec.Added,
+					ConsentedJSON:    ch.ManifestJSON,
 				}
 			}
 		}
@@ -1861,6 +1869,7 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 		consent  bool
 	}
 	var toNotify []notifyItem
+	var evalHostID, evalOwnerID int64
 
 	for _, hid := range hostIDs {
 		ch, err := m.store.CorraldHostByID(ctx, hid)
@@ -1922,6 +1931,10 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 			})
 			if casOK {
 				m.setColdStartPending(hid, nil)
+				if !paused && evalHostID == 0 {
+					evalHostID = hid
+					evalOwnerID = ownerID
+				}
 				if !paused {
 					notices = append(notices, store.CorraldUpdateNotice{
 						UserID:     ownerID,
@@ -1964,6 +1977,15 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 		} else if onAuto != nil {
 			go onAuto(item.userID, item.hostID, item.hostName, item.fromVer, hello.Version, helloHash, item.added)
 		}
+	}
+	if evalHostID > 0 {
+		corralUser := ""
+		sc.mu.Lock()
+		if ref := sc.hostRefs[evalHostID]; ref != nil {
+			corralUser = ref.CorralUser
+		}
+		sc.mu.Unlock()
+		m.reEvaluateGroupUpdateAfterConsent(evalOwnerID, evalHostID, corralUser, sc.key.Fingerprint, sc.key.Username)
 	}
 }
 
@@ -2032,12 +2054,13 @@ func (m *Manager) PendingScopeChanges(ctx context.Context, userID int64) []Pendi
 		}
 		canConsent := h.OwnerID == userID && !m.AdminDisabled() && Transition(snap, Event{Kind: EvUpdateStart}).Allowed && eff != StatePaused
 		out = append(out, PendingScopeChange{
-			HostID:        h.ID,
-			HostName:      h.Name,
-			TargetVersion: targetVer,
-			Added:         slices.Clone(pending.Added),
-			ManifestHash:  pending.ManifestHash,
-			CanConsent:    canConsent,
+			HostID:           h.ID,
+			HostName:         h.Name,
+			TargetVersion:    targetVer,
+			Added:            slices.Clone(pending.Added),
+			ManifestHash:     pending.ManifestHash,
+			BaseManifestHash: pending.BaseManifestHash,
+			CanConsent:       canConsent,
 		})
 	}
 	return out

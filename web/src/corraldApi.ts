@@ -105,7 +105,7 @@ export async function removeHostCorrald(hostId: number): Promise<CorraldOp> {
 
 export async function updateHostCorrald(
   hostId: number,
-  body: { manifest_hash?: string; replace?: boolean } = {},
+  body: { manifest_hash?: string; base_manifest_hash?: string; replace?: boolean } = {},
 ): Promise<CorraldOp> {
   return api<CorraldOp>('POST', `/api/hosts/${hostId}/corrald/update`, body)
 }

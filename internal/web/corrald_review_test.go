@@ -319,9 +319,16 @@ func TestCorraldReview_RunningManifestScopeAndNoFirstEnableDowngrade(t *testing.
 		t.Fatal("expected previously consented agent.state to remain usable")
 	}
 
-	// User explicitly consents via /update with the running manifest's manifest_hash -> scope_change clears!
+	// User explicitly consents via /update with the running manifest's manifest_hash + base_manifest_hash -> scope_change clears!
 	expandedHash, _ := proto.ManifestSHA256(expanded)
-	mustStatus(t, admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", hostID), map[string]any{"manifest_hash": expandedHash}), http.StatusAccepted, "consent expanded running manifest")
+	baseHash, _ := scObj["base_manifest_hash"].(string)
+	if baseHash == "" {
+		t.Fatalf("expected base_manifest_hash in scope_change, got %v", scObj)
+	}
+	mustStatus(t, admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", hostID), map[string]any{
+		"manifest_hash":      expandedHash,
+		"base_manifest_hash": baseHash,
+	}), http.StatusAccepted, "consent expanded running manifest")
 	stAfter := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil).json()
 	if stAfter["scope_change"] != nil {
 		t.Fatalf("expected scope_change cleared after consent, got %v", stAfter["scope_change"])

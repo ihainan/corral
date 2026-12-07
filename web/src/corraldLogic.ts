@@ -60,6 +60,7 @@ export interface CorraldScopeChange {
   added: string[]
   summary?: string
   manifest_hash?: string
+  base_manifest_hash?: string
 }
 
 export interface CorraldAutoAddedScope {
@@ -75,6 +76,7 @@ export interface CorraldPendingScopeChange {
   added: string[]
   summary?: string
   manifest_hash?: string
+  base_manifest_hash?: string
   can_consent: boolean
 }
 
@@ -278,7 +280,13 @@ export interface CorraldSectionModel {
   mode: CorraldSectionMode
   poll: boolean
   progress: CorraldProgressModel | null
-  scopeChange: { targetVersion: string; added: string[]; summary?: string; manifestHash?: string } | null
+  scopeChange: {
+    targetVersion: string
+    added: string[]
+    summary?: string
+    manifestHash?: string
+    baseManifestHash?: string
+  } | null
   degraded: string[]
   updateFailure: { targetVersion: string; fallbackVersion: string } | null
   failure: CorraldFailureModel | null
@@ -562,6 +570,7 @@ export function corraldSectionModel(
           added: sc.added,
           summary: sc.summary,
           ...(sc.manifest_hash ? { manifestHash: sc.manifest_hash } : {}),
+          ...(sc.base_manifest_hash ? { baseManifestHash: sc.base_manifest_hash } : {}),
         }
       : null
 

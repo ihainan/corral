@@ -219,17 +219,21 @@ func TestAutoScopeRound2_Item1_BannerDeltaMatchesManifestHashAndNoSharedCache(t 
 	}
 
 	// 3. Submitting distHash for Host A (whose shown delta is liveM) MUST be rejected with ErrManifestChanged!
-	if _, err := mgr.StartUpdate(ctx, alice.ID, hA.ID, "alice", distHash, false); !errors.Is(err, ErrManifestChanged) {
-		t.Fatalf("StartUpdate(distHash) err = %v, want ErrManifestChanged", err)
+	baseHash, _ := proto.ManifestSHA256(baseM)
+	if pendingA[0].BaseManifestHash != baseHash || statusA.ScopeChange.BaseManifestHash != baseHash {
+		t.Fatalf("expected BaseManifestHash %q, got pending=%q status=%q", baseHash, pendingA[0].BaseManifestHash, statusA.ScopeChange.BaseManifestHash)
+	}
+	if _, err := mgr.StartUpdateWithBase(ctx, alice.ID, hA.ID, "alice", distHash, baseHash, false); !errors.Is(err, ErrManifestChanged) {
+		t.Fatalf("StartUpdateWithBase(distHash) err = %v, want ErrManifestChanged", err)
 	}
 	afterReject, _ := st.CorraldHostByID(ctx, hA.ID)
 	if afterReject.ManifestJSON != string(baseJSON) {
 		t.Fatalf("rejected StartUpdate mutated manifest_json: %s", afterReject.ManifestJSON)
 	}
 
-	// 4. Submitting liveHash for Host A succeeds and writes ONLY liveM (NOT distM's egress:dist-only!).
-	if _, err := mgr.StartUpdate(ctx, alice.ID, hA.ID, "alice", liveHash, false); err != nil {
-		t.Fatalf("StartUpdate(liveHash) err = %v", err)
+	// 4. Submitting liveHash + baseHash for Host A succeeds and writes ONLY liveM (NOT distM's egress:dist-only!).
+	if _, err := mgr.StartUpdateWithBase(ctx, alice.ID, hA.ID, "alice", liveHash, baseHash, false); err != nil {
+		t.Fatalf("StartUpdateWithBase(liveHash) err = %v", err)
 	}
 	afterAccept, _ := st.CorraldHostByID(ctx, hA.ID)
 	var storedA proto.Manifest

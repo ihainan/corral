@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:af948983394d -->
+<!-- i18n-source: docs/hosts.md sha256:88b15ee4610c -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -40,6 +40,10 @@ Corral 在 Linux 目标主机上以隔离模式（`python3 -I`）调用 Python �
 - **前提条件**：已保存主机凭据、按主机明确获得用户授权，以及 OpenSSH Unix 套接字转发（`direct-streamlocal@openssh.com`）。
 - **运行行为**：以用户自身账户非特权运行（安装于 `~/.local/lib/corral/`，套接字位于 `~/.local/state/corral/corrald/<machine-id>/corrald.sock`），提供即时的 `herdr` 与智能体状态更新，并降低 SSH `"session"` 通道压力。在无网关连接满 10 分钟后自动退出。
 - **自动更新与权限范围变化**：当网关携带的新版 `corrald` 未超出已授权范围，或仅新增**低风险读取项**——新的编程智能体会话日志（`reads:agent-logs:<agent>`）、新的窗格屏幕读取（`reads:pane-screen:<kind>`），或不似密钥的环境变量（`reads:env:<NAME>`，变量名不区分大小写不包含 `TOKEN`、`KEY`、`SECRET`、`PASSWORD`、`PASSWD`、`AUTH`、`CREDENTIAL`、`COOKIE`、`SESSION_ID`）时，会自动完成热更新；更新完成后会自动更新主机已保存的权限清单、写入 `corrald.scope_auto_extended` 系统审计日志（操作者为 `system`）、在全应用顶部提示条中展示可关闭的通知（开启推送/Webhook 时额外发送一次通知），并在主机设置页面的**自动新增的读取范围**中附日期列出。凡涉及**高风险新增项**——清单 schema 升级、新增操作（actions）、写入（writes）、出站目标（egress）、资源预算上调、可选能力（optional）、其他读取类别（如 `proc`）或疑似包含密钥的环境变量名——仍会暂停更新并等待用户确认，同时通过全应用顶部横幅以及按主机和目标版本去重的 Web Push/Webhook 通知提醒。
+- **已知限制**：
+  - 网关只检查附着在自身上的主机；多个网关共享同一台主机时，附着在其他网关上的主机不在检查范围内。
+  - 若网关在提交授权范围变更与写入或发送通知之间停止，该次通知可能会丢失。
+  - 沿用相同版本号字符串与能力清单的新发布不会再次通知。
 
 ### 主机可用功能级别
 

@@ -159,13 +159,15 @@ export function CorraldSection({
   )
 
   const refresh = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal): Promise<CorraldStatus | null> => {
       try {
         const s = await getHostCorrald(hostId, signal)
         applyStatus(s)
+        return s
       } catch (e) {
-        if (e instanceof ApiError && e.code === 'aborted') return
+        if (e instanceof ApiError && e.code === 'aborted') return null
         // Non-404 transient error on initial load: do not break the host settings page.
+        return null
       }
     },
     [hostId, applyStatus],
@@ -293,16 +295,22 @@ export function CorraldSection({
 
   const doAgreeUpdate = () => {
     setScopeOpen(false)
-    const submitHash = status.scope_change?.manifest_hash ?? status.manifest_hash
+    const submitHash = model.scopeChange?.manifestHash ?? status.scope_change?.manifest_hash ?? status.manifest_hash
+    const submitBaseHash = model.scopeChange?.baseManifestHash ?? status.scope_change?.base_manifest_hash
     void runAction(async () => {
       try {
-        const op = await updateHostCorrald(hostId, submitHash ? { manifest_hash: submitHash } : {})
+        const body: { manifest_hash?: string; base_manifest_hash?: string } = {}
+        if (submitHash) body.manifest_hash = submitHash
+        if (submitBaseHash) body.base_manifest_hash = submitBaseHash
+        const op = await updateHostCorrald(hostId, body)
         if (op) applyStatus({ ...status, state: 'updating', op, scope_change: null })
         triggerCorraldNoticesCheck()
       } catch (e) {
         if (e instanceof ApiError && e.code === 'manifest_changed') {
-          await refresh()
-          setScopeOpen(true)
+          const latest = await refresh()
+          if (latest?.scope_change && latest.scope_change.added?.length > 0) {
+            setScopeOpen(true)
+          }
           triggerCorraldNoticesCheck()
         }
         throw e

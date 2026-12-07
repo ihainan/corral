@@ -527,8 +527,9 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b struct {
-		ManifestHash string `json:"manifest_hash"`
-		Replace      bool   `json:"replace"`
+		ManifestHash     string `json:"manifest_hash"`
+		BaseManifestHash string `json:"base_manifest_hash"`
+		Replace          bool   `json:"replace"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {
@@ -537,7 +538,7 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := currentUser(r)
-	op, err := s.corrald.StartUpdate(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), b.Replace)
+	op, err := s.corrald.StartUpdateWithBase(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), strings.TrimSpace(b.BaseManifestHash), b.Replace)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return

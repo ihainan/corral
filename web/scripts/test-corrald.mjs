@@ -1898,6 +1898,33 @@ function baseStatus(overrides = {}) {
   assert.ok(termCssSrc.includes('padding-top: var(--corrald-banner-h, 0px)'), 'terminal/conversation root must shift down by --corrald-banner-h')
   const sectionCompSrc = readFileSync(fileURLToPath(new URL('../src/components/CorraldSection.tsx', import.meta.url)), 'utf8')
   assert.ok(sectionCompSrc.includes('corrald.row.autoAddedScope'), 'CorraldSection must display auto-added read scope history')
+
+  // 7. Round 3 checks: base_manifest_hash propagated & sent by both banner and host-page dialog,
+  // and op_in_progress keeps banner visible with inline retryable error (Items A & B).
+  const mBase = corraldSectionModel(
+    baseStatus({
+      state: 'running',
+      version: '0.3.1',
+      scope_change: {
+        target_version: '0.3.2',
+        added: ['writes:extra'],
+        manifest_hash: 'target-h',
+        base_manifest_hash: 'base-h',
+      },
+    }),
+  )
+  assert.equal(mBase.scopeChange?.manifestHash, 'target-h')
+  assert.equal(mBase.scopeChange?.baseManifestHash, 'base-h')
+
+  assert.ok(noticesCompSrc.includes('base_manifest_hash'), 'CorraldUpdateNotices must send base_manifest_hash on consent submit')
+  assert.ok(noticesCompSrc.includes("e.code === 'op_in_progress'"), 'CorraldUpdateNotices must handle op_in_progress specifically')
+  assert.ok(noticesCompSrc.includes('corrald.banner.opInProgress'), 'CorraldUpdateNotices must display retryable op_in_progress banner text')
+  assert.ok(noticesCompSrc.includes('corrald-banner-err'), 'CorraldUpdateNotices must render inline error text inside the banner')
+  assert.ok(sectionCompSrc.includes('base_manifest_hash'), 'CorraldSection host-page dialog must send base_manifest_hash on consent submit')
+  assert.ok(sectionCompSrc.includes("e.code === 'manifest_changed'"), 'CorraldSection host-page dialog must re-show current delta on manifest_changed')
+  const i18nR3Src = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  assert.ok(i18nR3Src.includes("'corrald.banner.opInProgress': '另一项操作进行中，稍后再试'"), 'zh-CN opInProgress banner text must match spec')
+  assert.ok(i18nR3Src.includes("'corrald.banner.opInProgress': 'Another operation is in progress."), 'en opInProgress banner text must be present')
 }
 
 console.log('test-corrald.mjs: all assertions passed')

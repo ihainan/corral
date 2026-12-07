@@ -48,6 +48,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   )
   const [activeScope, setActiveScope] = useState<CorraldPendingScopeChange | null>(null)
   const [busyHostId, setBusyHostId] = useState<number | null>(null)
+  const [bannerError, setBannerError] = useState<{ hostId: number; message: string } | null>(null)
 
   const bannerRef = useRef<HTMLDivElement | null>(null)
   const toastRef = useRef(toast)
@@ -70,17 +71,22 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     setScopeChanges([])
     setActiveScope(null)
     setBusyHostId(null)
+    setBannerError(null)
     setDismissedScopeMap(userId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
   }, [userId])
 
-  const check = useCallback(async (): Promise<CorraldPendingScopeChange[] | null> => {
+  const check = useCallback(async (force = false): Promise<CorraldPendingScopeChange[] | null> => {
     const reqUser = latestUserIdRef.current
     if (!reqUser) return null
 
     // Sync local dismissed scope map in case the host page updated it.
     setDismissedScopeMap(parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)))
 
-    if (activeControllerRef.current) return null
+    if (activeControllerRef.current) {
+      if (!force) return null
+      activeControllerRef.current.abort()
+      activeControllerRef.current = null
+    }
     const ctl = new AbortController()
     const reqGen = ++genRef.current
     activeControllerRef.current = ctl
@@ -132,6 +138,9 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
 
       // 3. Pending high-risk scope consent items.
       setScopeChanges(payload.scope_changes)
+      setBannerError((prev) =>
+        prev && payload.scope_changes.some((c) => c.host_id === prev.hostId) ? prev : null,
+      )
       return payload.scope_changes
     } catch (e) {
       if (isStale()) return null
@@ -230,17 +239,21 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     if (activeScope && items.some((i) => i.host_id === activeScope.host_id)) {
       setActiveScope(null)
     }
+    if (bannerError && items.some((i) => i.host_id === bannerError.hostId)) {
+      setBannerError(null)
+    }
   }
 
   const agreePendingScope = async (item: CorraldPendingScopeChange) => {
     if (busyHostId !== null) return
     setBusyHostId(item.host_id)
     setActiveScope(null)
+    setBannerError((prev) => (prev?.hostId === item.host_id ? null : prev))
     try {
-      const op = await updateHostCorrald(
-        item.host_id,
-        item.manifest_hash ? { manifest_hash: item.manifest_hash } : {},
-      )
+      const body: { manifest_hash?: string; base_manifest_hash?: string } = {}
+      if (item.manifest_hash) body.manifest_hash = item.manifest_hash
+      if (item.base_manifest_hash) body.base_manifest_hash = item.base_manifest_hash
+      const op = await updateHostCorrald(item.host_id, body)
       setScopeChanges((prev) => prev.filter((c) => c.host_id !== item.host_id))
       const cached = readCachedCorrald(item.host_id)
       if (cached?.status && op) {
@@ -252,11 +265,16 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       }
       triggerCorraldNoticesCheck()
     } catch (e) {
-      toastRef.current(errorText(e), true)
-      const latest = await check()
-      if (e instanceof ApiError && e.code === 'manifest_changed' && latest) {
-        const refreshed = latest.find((c) => c.host_id === item.host_id && c.can_consent)
-        if (refreshed) setActiveScope(refreshed)
+      if (e instanceof ApiError && e.code === 'op_in_progress') {
+        setBannerError({ hostId: item.host_id, message: t('corrald.banner.opInProgress') })
+        await check(true)
+      } else {
+        toastRef.current(errorText(e), true)
+        const latest = await check(true)
+        if (e instanceof ApiError && e.code === 'manifest_changed' && latest) {
+          const refreshed = latest.find((c) => c.host_id === item.host_id && c.can_consent)
+          if (refreshed) setActiveScope(refreshed)
+        }
       }
     } finally {
       setBusyHostId(null)
@@ -291,6 +309,11 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                       {item.can_consent
                         ? t('corrald.banner.needConsent', { name })
                         : t('corrald.banner.needConsentReadOnly', { name })}
+                      {bannerError?.hostId === item.host_id && (
+                        <span className="corrald-banner-err" role="alert">
+                          {bannerError.message}
+                        </span>
+                      )}
                     </p>
                     <div className="corrald-banner-acts">
                       {item.can_consent && (

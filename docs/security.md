@@ -130,6 +130,9 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - Queued messages shown above the composer reflect what the log recorded for the current process since it started; a process of the same session restarted within one second of the previous one cannot be distinguished (host boot time has one-second resolution).
 - Multiple tabs viewing the same `tmux` or `herdr` session are ordered by when they were opened; closing one can shift the positions of the other tabs for that session.
 - Claude Code's suggested next prompt is read from greyed placeholder text in its terminal input box; another program rendering a matching input box could also be offered in the composer, though it is only inserted as a draft and never sent automatically.
+- For `corrald` shared-daemon updates, a gateway only checks the hosts attached to it; when several gateways share one host, a host attached to another gateway is not part of the check.
+- A `corrald` scope-update notice can be lost if the gateway stops between committing the consent change and writing or sending the notice.
+- A new `corrald` release that keeps the same version string and capability manifest is not announced again.
 
 ## Frequently Asked Questions
 
