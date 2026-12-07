@@ -36,24 +36,24 @@ type gatedReq struct {
 	TmuxServerPID string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
 	TmuxSocket    string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
 	Pane          string
-	Socket    string
-	PID       int64
-	Start     int64
-	SID       string
-	LenSpec   string   // optional explicit length spec (e.g. "12+", "12~", "12!", "12-", "12@"); empty derives from Keys/Text
-	Keys      []string // nil = text paste mode; non-nil (including empty slice) = keys/read mode
-	Read      int
-	Text      string
-	MaxOut    int
-	Release   func() // invoked once when host execution completes
-	AwaitSlot time.Duration
-	What       string             // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
-	Agent      string             // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
-	MenuWant   string             // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
-	LogPath    string             // optional Claude Code JSONL path for host-side sem: tool_use instance verification
-	PromptKind string             // optional parsed PromptKind for sem: verification
-	PromptTool string             // optional parsed ToolName for sem: verification
-	RefusalOut **gatedRefusalMeta // optional out-parameter receiving structured corrald refusal evidence
+	Socket        string
+	PID           int64
+	Start         int64
+	SID           string
+	LenSpec       string   // optional explicit length spec (e.g. "12+", "12~", "12!", "12-", "12@"); empty derives from Keys/Text
+	Keys          []string // nil = text paste mode; non-nil (including empty slice) = keys/read mode
+	Read          int
+	Text          string
+	MaxOut        int
+	Release       func() // invoked once when host execution completes
+	AwaitSlot     time.Duration
+	What          string             // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
+	Agent         string             // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
+	MenuWant      string             // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
+	LogPath       string             // optional Claude Code JSONL path for host-side sem: tool_use instance verification
+	PromptKind    string             // optional parsed PromptKind for sem: verification
+	PromptTool    string             // optional parsed ToolName for sem: verification
+	RefusalOut    **gatedRefusalMeta // optional out-parameter receiving structured corrald refusal evidence
 }
 
 func (s *Server) corraldSupportsSemanticGate(sess *term.Session) bool {

@@ -77,10 +77,10 @@ func TestDingTalkAndFeishuFixedSignVectors(t *testing.T) {
 	//   urllib.parse.quote(..., safe="")
 	//   => "Y4At%2BTruAh3C4rXZwD748s2rqrapbJWKRagqLANB690%3D"
 	const (
-		dtSecret         = "SECtestsecret123"
-		dtMillis   int64 = 1700000000000
-		wantDTB64        = "Y4At+TruAh3C4rXZwD748s2rqrapbJWKRagqLANB690="
-		wantDTEsc        = "Y4At%2BTruAh3C4rXZwD748s2rqrapbJWKRagqLANB690%3D"
+		dtSecret        = "SECtestsecret123"
+		dtMillis  int64 = 1700000000000
+		wantDTB64       = "Y4At+TruAh3C4rXZwD748s2rqrapbJWKRagqLANB690="
+		wantDTEsc       = "Y4At%2BTruAh3C4rXZwD748s2rqrapbJWKRagqLANB690%3D"
 	)
 	ts, b64, esc := DingTalkSign(dtSecret, dtMillis)
 	if ts != "1700000000000" {
@@ -1025,22 +1025,22 @@ func TestTitleOnlyAppliesToAllChannelsAndTransportErrorClassifies(t *testing.T) 
 	}
 
 	note := Note{
-		Title:    "Approval needed: rotate prod secret prompt",
-		TitleZh:  "需要审批：轮换生产密钥提示词",
-		Body:     "Claude Code wants to run: cat /etc/shadow && rm -rf /tmp/x",
-		BodyZh:   "Claude Code 要运行命令：cat /etc/shadow && rm -rf /tmp/x",
-		Agent:    "Claude Code",
-		AgentZh:  "Claude Code",
-		Host:     "prod-host-99",
-		Parent:   "parent-secret-session",
-		Task:     "rotate prod secret prompt",
-		TaskZh:   "轮换生产密钥提示词",
-		Detail:   "cat /etc/shadow",
-		Targets:  []string{"/agents?s=1&pane=p1"},
-		Actions:  []Action{{Action: "1", Title: "Yes"}},
-		Answer:   "secret-answer-tok",
-		Kind:     "needs",
-		URL:      "/agents?s=1&pane=p1",
+		Title:   "Approval needed: rotate prod secret prompt",
+		TitleZh: "需要审批：轮换生产密钥提示词",
+		Body:    "Claude Code wants to run: cat /etc/shadow && rm -rf /tmp/x",
+		BodyZh:  "Claude Code 要运行命令：cat /etc/shadow && rm -rf /tmp/x",
+		Agent:   "Claude Code",
+		AgentZh: "Claude Code",
+		Host:    "prod-host-99",
+		Parent:  "parent-secret-session",
+		Task:    "rotate prod secret prompt",
+		TaskZh:  "轮换生产密钥提示词",
+		Detail:  "cat /etc/shadow",
+		Targets: []string{"/agents?s=1&pane=p1"},
+		Actions: []Action{{Action: "1", Title: "Yes"}},
+		Answer:  "secret-answer-tok",
+		Kind:    "needs",
+		URL:     "/agents?s=1&pane=p1",
 	}
 
 	// Verify Web Push payload strips Host, Parent, Targets, commands, and prompt text.

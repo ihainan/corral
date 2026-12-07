@@ -250,19 +250,6 @@ func (s *Server) alertWhoDetail(sess *term.Session, h *store.Host, tr herdr.Tran
 	return meta
 }
 
-// alertWho computes a pane's task name (in English/Chinese) and second-line
-// context string according to the design priority:
-//  1. pane rename (Label)
-//  2. existing in-memory conversation title (convos.peek parser.Title, Codex thread title, Agy title)
-//  3. workspace name (when not "~")
-//  4. "<program> · <dir>" (or "<program>" when in home dir / unknown cwd)
-//
-// No extra SSH reads are performed.
-func (s *Server) alertWho(sess *term.Session, h *store.Host, tr herdr.Transition, parentPane string) (taskEn, taskZh, ctxEn, ctxZh string) {
-	m := s.alertWhoDetail(sess, h, tr, parentPane)
-	return m.taskEn, m.taskZh, m.ctxEn, m.ctxZh
-}
-
 func (s *Server) paneTaskName(sessionID string, pane herdr.Pane, workspace string) (string, string) {
 	if lbl := strings.TrimSpace(pane.Label); lbl != "" {
 		return lbl, lbl
@@ -721,10 +708,10 @@ func (w waitAsk) reasonFor(agent string) (en, zh string) {
 
 var (
 	// Menu lines: numbered choices with optional cursor and optional AskUserQuestion checkbox.
-	waitMenuLine = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(?:\[[ ✔✓xX]\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	waitBorder   = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘├┤]*$`)
-	waitRuleLine = regexp.MustCompile(`^\s*[╭┌]?[─━╌]{3,}[╮┐]?\s*$`)
-	waitChatLine = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
+	waitMenuLine  = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(?:\[[ ✔✓xX]\]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	waitBorder    = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘├┤]*$`)
+	waitRuleLine  = regexp.MustCompile(`^\s*[╭┌]?[─━╌]{3,}[╮┐]?\s*$`)
+	waitChatLine  = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
 	waitNotesCont = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 
 	// Exact whole-line key-hint patterns matching real Claude Code, Codex, and
@@ -758,15 +745,15 @@ var (
 	// Classification regexes.
 	// Relogin matches only explicit agent authentication/sign-in prompts, never
 	// bare "login" in file paths (e.g. src/login.ts) or shell commands (cat login.log).
-	reReloginText = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
-	reConfirmText   = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
-	reUpdateHeader  = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update available(?:\s*[·!:]\s*\S.*|\s*!)?$`)
-	reUpdateOpt     = regexp.MustCompile(`(?i)^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)`)
-	rePlanText    = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
-	reApproveText = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
-	reApproveOpt  = regexp.MustCompile(`(?i)^(?:yes,? proceed|yes,? run command|yes,? and don['’]t ask again|yes,? and always allow|yes,? allow all edits|yes,? and switch to|no,? and tell (?:claude|codex) what to do differently|no,? cancel)\b`)
-	reCmdPrompt   = regexp.MustCompile(`(?i)\b(?:run (?:the following |this )?command|allow command|bash command|shell command|run command|execute command)\b`)
-	reReviewLine  = regexp.MustCompile(`(?i)^review your answers$`)
+	reReloginText  = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
+	reConfirmText  = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
+	reUpdateHeader = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update available(?:\s*[·!:]\s*\S.*|\s*!)?$`)
+	reUpdateOpt    = regexp.MustCompile(`(?i)^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)`)
+	rePlanText     = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
+	reApproveText  = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
+	reApproveOpt   = regexp.MustCompile(`(?i)^(?:yes,? proceed|yes,? run command|yes,? and don['’]t ask again|yes,? and always allow|yes,? allow all edits|yes,? and switch to|no,? and tell (?:claude|codex) what to do differently|no,? cancel)\b`)
+	reCmdPrompt    = regexp.MustCompile(`(?i)\b(?:run (?:the following |this )?command|allow command|bash command|shell command|run command|execute command)\b`)
+	reReviewLine   = regexp.MustCompile(`(?i)^review your answers$`)
 )
 
 // isHintOrStatus reports whether l is a blank line, border, key hint, empty
@@ -809,11 +796,6 @@ func isHintOrStatus(agent, l string) bool {
 		return true
 	}
 	return false
-}
-
-// isHint keeps backward-compatible name for hint/border checks.
-func isHint(l string) bool {
-	return isHintOrStatus("", l)
 }
 
 // waitQuestion parses a pane screen without knowing the agent type.

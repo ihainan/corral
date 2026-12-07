@@ -57,30 +57,30 @@ type dvCall struct {
 }
 
 type dvRow struct {
-	K     string       `json:"k"`
-	N     int64        `json:"n"`
-	ID    string       `json:"id"`
-	T     string       `json:"t"`
-	C     string       `json:"c"`
-	Th    string       `json:"th"`
-	TC    []dvToolCall `json:"tc"`
-	Fin   string       `json:"fin"`
-	Model string       `json:"model"`
-	Ctx   int64        `json:"ctx"`
-	Out   int64        `json:"out"`
-	Ms    int64        `json:"ms"`
-	Call  string       `json:"call"`
-	Lines int          `json:"lines"`
-	OK    *bool        `json:"ok"`
-	Exit  *int         `json:"exit"`
-	Ops   []dvFileOp   `json:"ops"`
-	Fail  string       `json:"fail"`
-	Title   string   `json:"title"`
-	Mode    string   `json:"mode"`
-	ACU     *float64 `json:"acu"`
-	Credits *float64 `json:"credits"`
-	Bytes   int64    `json:"bytes"`
-	Role    string   `json:"role"`
+	K       string       `json:"k"`
+	N       int64        `json:"n"`
+	ID      string       `json:"id"`
+	T       string       `json:"t"`
+	C       string       `json:"c"`
+	Th      string       `json:"th"`
+	TC      []dvToolCall `json:"tc"`
+	Fin     string       `json:"fin"`
+	Model   string       `json:"model"`
+	Ctx     int64        `json:"ctx"`
+	Out     int64        `json:"out"`
+	Ms      int64        `json:"ms"`
+	Call    string       `json:"call"`
+	Lines   int          `json:"lines"`
+	OK      *bool        `json:"ok"`
+	Exit    *int         `json:"exit"`
+	Ops     []dvFileOp   `json:"ops"`
+	Fail    string       `json:"fail"`
+	Title   string       `json:"title"`
+	Mode    string       `json:"mode"`
+	ACU     *float64     `json:"acu"`
+	Credits *float64     `json:"credits"`
+	Bytes   int64        `json:"bytes"`
+	Role    string       `json:"role"`
 }
 
 type dvToolCall struct {

@@ -23,7 +23,7 @@ func TestChimeCounts(t *testing.T) {
 	p.AgentSession = &herdr.AgentSessionInfo{Value: "0b5d3f0e-1c1a-4f7e-9d1e-2a3b4c5d6e7f"} // (as herdr tells it: the gateway does not look for it)
 	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusBlocked, To: herdr.StatusBlocked})
-	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusIdle, To: herdr.StatusDone}) // (not from work: not a finish)
+	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusIdle, To: herdr.StatusDone})    // (not from work: not a finish)
 	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusBlocked, To: herdr.StatusDone}) // (answered, done at once: a finish)
 	s.chimeOn(sess, herdr.Transition{Pane: p, From: herdr.StatusWorking, To: herdr.StatusDone})
 	var got chimeN

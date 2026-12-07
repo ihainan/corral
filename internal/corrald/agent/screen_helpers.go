@@ -190,11 +190,6 @@ func ownerPlaceholder(box []string) bool {
 	return ownerPlaceholderRe.MatchString(strings.Join(parts, " "))
 }
 
-// claudeOwner mirrors claudeOwnerAwk on `printf '%s\n' "$os"`.
-func claudeOwner(osStr string, after bool) string {
-	return claudeOwnerFor(osStr, after, "")
-}
-
 func ownerShellFooter(said string) bool {
 	return strings.Contains(said, "!forshellmode") || strings.Contains(said, "pasteagaintoexpand")
 }
@@ -1139,9 +1134,4 @@ func devinBoxDigest(dvs string) (string, bool) {
 // devinApprovalSelectedTarget delegates to the single unified convo.MenuSelectedTarget.
 func devinApprovalSelectedTarget(raw []byte) (string, bool) {
 	return convo.MenuSelectedTarget(string(raw))
-}
-
-// devinApprovalTargetMatches delegates to the single unified convo.MenuTargetMatches.
-func devinApprovalTargetMatches(sel, want string) bool {
-	return convo.MenuTargetMatches(sel, want)
 }

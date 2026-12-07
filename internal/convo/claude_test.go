@@ -2032,7 +2032,7 @@ func makeThinkingSignature(tag string, withSiblings bool) []byte {
 	var inner []byte
 	if withSiblings {
 		// Preceding varint (field 1), fixed64 (field 2), length-delimited (field 3), fixed32 (field 4)
-		inner = binary.AppendUvarint(inner, (1<<3)|0)
+		inner = binary.AppendUvarint(inner, 1<<3)
 		inner = binary.AppendUvarint(inner, 42)
 		inner = binary.AppendUvarint(inner, (2<<3)|1)
 		inner = append(inner, 1, 2, 3, 4, 5, 6, 7, 8)

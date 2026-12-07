@@ -88,7 +88,7 @@ func TestCleanAndFilterAgyPrompts(t *testing.T) {
 
 func TestCleanAgyLLMTitle(t *testing.T) {
 	cases := map[string]string{
-		"「侧边栏小标题优化」":          "侧边栏小标题优化",
+		"「侧边栏小标题优化」":           "侧边栏小标题优化",
 		"标题：Corral 聊天菜单修复。":    "Corral 聊天菜单修复",
 		"\n\"生产 k8s 智能体上限\"\n": "生产 k8s 智能体上限",
 	}

@@ -90,15 +90,15 @@ type OpenCodeRow struct {
 	// NP, how many pieces it holds (its parts, numbered after it: those
 	// numbered after these, held before, are no longer of it). "q": Q,
 	// what waits to be taken in, all of it.
-	RevertOrder int64      `json:"rvo,omitempty"`
-	Busy        *bool      `json:"busy,omitempty"`
+	RevertOrder  int64      `json:"rvo,omitempty"`
+	Busy         *bool      `json:"busy,omitempty"`
 	Model        string     `json:"model,omitempty"`
 	DefaultModel string     `json:"dm,omitempty"`
 	Variant      string     `json:"variant,omitempty"`
-	Agent       string     `json:"agent,omitempty"`
-	O           int64      `json:"o,omitempty"`
-	NP          *int       `json:"np,omitempty"`
-	Q           []ocQueued `json:"q,omitempty"`
+	Agent        string     `json:"agent,omitempty"`
+	O            int64      `json:"o,omitempty"`
+	NP           *int       `json:"np,omitempty"`
+	Q            []ocQueued `json:"q,omitempty"`
 	// "ids": the messages there are now, of those made before U (the
 	// last look's cursor) from the first read (sent when fewer are there
 	// than were read: some were deleted).
@@ -217,8 +217,8 @@ func NewOpenCode() *OpenCode {
 	return &OpenCode{msgs: map[string]*ocMsg{}, orphans: map[string]map[string]ocPart{}}
 }
 
-func (c *OpenCode) Rev() int           { return c.rev }
-func (c *OpenCode) Title() string      { return c.title }
+func (c *OpenCode) Rev() int      { return c.rev }
+func (c *OpenCode) Title() string { return c.title }
 func (c *OpenCode) Meta() Meta {
 	m := c.meta
 	if c.sessModel != "" {

@@ -72,14 +72,14 @@ type Watcher struct {
 	// Log receives disconnect and recovery logs (defaults to slog.Default()).
 	Log *slog.Logger
 
-	baseBackoff      time.Duration                                    // defaults to time.Second; overridden in tests
-	maxBackoff       time.Duration                                    // defaults to time.Minute; overridden in tests
-	refreshRetryBase time.Duration                                    // defaults to time.Second; overridden in tests
-	refreshRetryMax  time.Duration                                    // defaults to 10 * time.Second; overridden in tests
-	refreshGiveUp    time.Duration                                    // defaults to 20 * time.Second; overridden in tests
-	kickSettle       time.Duration                                    // defaults to 250 * time.Millisecond; overridden in tests
-	nowFunc          func() time.Time                                 // defaults to time.Now; overridden in tests
-	retryTimerFunc   func(time.Duration) (<-chan time.Time, func())   // defaults to time.NewTimer; overridden in tests
+	baseBackoff      time.Duration                                  // defaults to time.Second; overridden in tests
+	maxBackoff       time.Duration                                  // defaults to time.Minute; overridden in tests
+	refreshRetryBase time.Duration                                  // defaults to time.Second; overridden in tests
+	refreshRetryMax  time.Duration                                  // defaults to 10 * time.Second; overridden in tests
+	refreshGiveUp    time.Duration                                  // defaults to 20 * time.Second; overridden in tests
+	kickSettle       time.Duration                                  // defaults to 250 * time.Millisecond; overridden in tests
+	nowFunc          func() time.Time                               // defaults to time.Now; overridden in tests
+	retryTimerFunc   func(time.Duration) (<-chan time.Time, func()) // defaults to time.NewTimer; overridden in tests
 
 	mu     sync.Mutex
 	last   *Snapshot

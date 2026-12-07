@@ -356,6 +356,7 @@ func TestEnterReconnectingWithPendingCloseDoesNotInvokeCallback(t *testing.T) {
 		// Re-acquiring callerMu here would self-deadlock if EnterReconnecting
 		// invoked s.end synchronously while callerMu was held.
 		callerMu.Lock()
+		//lint:ignore SA2001 intentionally acquires callerMu to detect synchronous self-deadlock
 		callerMu.Unlock()
 		onEndCalled <- state
 	}

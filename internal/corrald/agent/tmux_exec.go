@@ -41,25 +41,25 @@ var (
 
 	tmuxSessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	tmuxSessionIDRe   = regexp.MustCompile(`^\$[0-9]+$`)
-	tmuxDigitsRe     = regexp.MustCompile(`^[0-9]+$`)
-	tmuxPaneIDRe     = regexp.MustCompile(`^%[0-9]{1,9}$`)
-	tmuxSocketNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	tmuxBufNameRe    = regexp.MustCompile(`^corral-send-[0-9]{1,10}-[0-9]{1,12}$`)
-	tmuxSingleKeyRe  = regexp.MustCompile(`^[A-Za-z0-9._/]$`)
+	tmuxDigitsRe      = regexp.MustCompile(`^[0-9]+$`)
+	tmuxPaneIDRe      = regexp.MustCompile(`^%[0-9]{1,9}$`)
+	tmuxSocketNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	tmuxBufNameRe     = regexp.MustCompile(`^corral-send-[0-9]{1,10}-[0-9]{1,12}$`)
+	tmuxSingleKeyRe   = regexp.MustCompile(`^[A-Za-z0-9._/]$`)
 
 	allowedTmuxNamedKeys = map[string]bool{
-		"Enter":  true,
-		"Escape": true,
-		"Tab":    true,
-		"BTab":   true,
-		"Space":  true,
-		"BSpace": true,
-		"Up":     true,
-		"Down":   true,
-		"Left":   true,
-		"Right":  true,
-		"C-x":    true,
-		"C-s":    true,
+		"Enter":   true,
+		"Escape":  true,
+		"Tab":     true,
+		"BTab":    true,
+		"Space":   true,
+		"BSpace":  true,
+		"Up":      true,
+		"Down":    true,
+		"Left":    true,
+		"Right":   true,
+		"C-x":     true,
+		"C-s":     true,
 		"C-c":     true,
 		"M-m":     true,
 		"M-Enter": true,

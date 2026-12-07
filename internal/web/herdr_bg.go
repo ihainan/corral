@@ -1041,6 +1041,7 @@ func interruptedIn(lines [][]byte) (bool, string, int) {
 	}
 	return false, "", -1
 }
+
 var errorKind = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
 // endedIn is the subagents a log's line says ended (their task ids): a notice of

@@ -327,7 +327,7 @@ func TestWatcherLogsBusyOnPostSubscribeRefresh(t *testing.T) {
 	}
 	close(sendEvent)
 
-	recs := rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
+	_ = rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
 		for _, r := range list {
 			if r.Level == slog.LevelWarn {
 				return true
@@ -338,7 +338,7 @@ func TestWatcherLogsBusyOnPostSubscribeRefresh(t *testing.T) {
 	// Release the hogged watch slot so the watcher can recover cleanly.
 	hog.Close()
 
-	recs = rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
+	recs := rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
 		return list[len(list)-1].Level == slog.LevelInfo
 	})
 	cancel()

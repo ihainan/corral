@@ -539,16 +539,8 @@ func (e *devinDBError) Error() string {
 	return fmt.Sprintf("devin db error (%s)", e.code)
 }
 
-// readDevin reads what is new of the session st is of: at first its last
+// readDevinWithCtx reads what is new of the session st is of: at first its last
 // dvTail rows, then those after the tip last read.
-func (s *Server) readDevin(sess *term.Session, st *convoState) error {
-	return s.readDevinWithCtx(context.Background(), sess, st, false)
-}
-
-func (s *Server) readDevinWith(sess *term.Session, st *convoState, interactive bool) error {
-	return s.readDevinWithCtx(context.Background(), sess, st, interactive)
-}
-
 func (s *Server) readDevinWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) error {
 	if !devinSessionID.MatchString(st.sid) {
 		return nil
@@ -559,21 +551,13 @@ func (s *Server) readDevinWithCtx(parentCtx context.Context, sess *term.Session,
 	return s.dvReadCtx(parentCtx, sess, st, "since", interactive, strconv.FormatInt(st.dvTip, 10), strconv.Itoa(dvTail))
 }
 
-// readOlderDevin reads in the rows before the first read.
-func (s *Server) readOlderDevin(sess *term.Session, st *convoState) error {
-	return s.readOlderDevinCtx(context.Background(), sess, st)
-}
-
+// readOlderDevinCtx reads in the rows before the first read.
 func (s *Server) readOlderDevinCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
 	dv, ok := st.parser.(*convo.Devin)
 	if !st.older || !ok || dv.Trimmed() || !devinSessionID.MatchString(st.sid) || dv.Floor() <= 0 {
 		return nil
 	}
 	return s.dvReadCtx(parentCtx, sess, st, "older", true, strconv.FormatInt(dv.Floor(), 10), strconv.Itoa(dvTail))
-}
-
-func (s *Server) dvRead(sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
-	return s.dvReadCtx(context.Background(), sess, st, mode, interactive, args...)
 }
 
 func (s *Server) dvReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {

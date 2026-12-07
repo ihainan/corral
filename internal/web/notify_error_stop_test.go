@@ -45,7 +45,7 @@ func notifyTestPBVarint(v uint64) []byte {
 }
 
 func notifyTestPBFieldVarint(field, v uint64) []byte {
-	return append(notifyTestPBVarint(field<<3|0), notifyTestPBVarint(v)...)
+	return append(notifyTestPBVarint(field<<3), notifyTestPBVarint(v)...)
 }
 
 func notifyTestPBFieldBytes(field uint64, b []byte) []byte {

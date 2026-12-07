@@ -58,19 +58,19 @@ type Layout struct {
 	ReadmePath     string // ~/.local/lib/corral/README.txt
 	SharedLockPath string // ~/.local/lib/corral/.corrald-shared.lock
 
-	StateRoot     string // ~/.local/state/corral/corrald
-	RunDir        string // ~/.local/state/corral/run (shared flock dir with convoGated)
-	StateDir      string // ~/.local/state/corral/corrald/<mid>
-	InstallJSON   string // .../<mid>/install.json
-	LockPath      string // .../<mid>/corrald.lock
-	OpLockPath    string // .../<mid>/op.lock
+	StateRoot         string // ~/.local/state/corral/corrald
+	RunDir            string // ~/.local/state/corral/run (shared flock dir with convoGated)
+	StateDir          string // ~/.local/state/corral/corrald/<mid>
+	InstallJSON       string // .../<mid>/install.json
+	LockPath          string // .../<mid>/corrald.lock
+	OpLockPath        string // .../<mid>/op.lock
 	MetaJSON          string // .../<mid>/meta.json
 	InstanceTokenPath string // .../<mid>/instance-token
 	ClientsJSON       string // .../<mid>/clients.json
-	LogPath       string // .../<mid>/corrald.log
-	OpsDir        string // .../<mid>/ops
-	TombstonePath string // .../<mid>/removing
-	FailedJSON    string // .../<mid>/failed.json
+	LogPath           string // .../<mid>/corrald.log
+	OpsDir            string // .../<mid>/ops
+	TombstonePath     string // .../<mid>/removing
+	FailedJSON        string // .../<mid>/failed.json
 
 	SocketPath       string // .../<mid>/corrald.sock or /tmp/corrald-<uid>-<hash>/corrald.sock
 	SocketDir        string // parent directory of SocketPath
@@ -259,26 +259,26 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		MachineID:         mid,
 		MachineIDSource:   midSrc,
 		VerifiedMachineID: verifiedMID,
-		LibDir:           libDir,
-		CurrentSymlink:   filepath.Join(libDir, "corrald"),
-		ReadmePath:       filepath.Join(libDir, "README.txt"),
-		SharedLockPath:   filepath.Join(libDir, ".corrald-shared.lock"),
-		StateRoot:        stateRoot,
-		RunDir:           runDir,
-		StateDir:         stateDir,
-		InstallJSON:      filepath.Join(stateDir, "install.json"),
-		LockPath:         filepath.Join(stateDir, "corrald.lock"),
-		OpLockPath:       filepath.Join(stateDir, "op.lock"),
+		LibDir:            libDir,
+		CurrentSymlink:    filepath.Join(libDir, "corrald"),
+		ReadmePath:        filepath.Join(libDir, "README.txt"),
+		SharedLockPath:    filepath.Join(libDir, ".corrald-shared.lock"),
+		StateRoot:         stateRoot,
+		RunDir:            runDir,
+		StateDir:          stateDir,
+		InstallJSON:       filepath.Join(stateDir, "install.json"),
+		LockPath:          filepath.Join(stateDir, "corrald.lock"),
+		OpLockPath:        filepath.Join(stateDir, "op.lock"),
 		MetaJSON:          filepath.Join(stateDir, "meta.json"),
 		InstanceTokenPath: filepath.Join(stateDir, InstanceTokenFileName),
 		ClientsJSON:       filepath.Join(stateDir, "clients.json"),
-		LogPath:          filepath.Join(stateDir, "corrald.log"),
-		OpsDir:           filepath.Join(stateDir, "ops"),
-		TombstonePath:    filepath.Join(stateDir, "removing"),
-		FailedJSON:       filepath.Join(stateDir, "failed.json"),
-		SocketPath:       sockPath,
-		SocketDir:        sockDir,
-		SocketUsesTmpDir: usesTmp,
+		LogPath:           filepath.Join(stateDir, "corrald.log"),
+		OpsDir:            filepath.Join(stateDir, "ops"),
+		TombstonePath:     filepath.Join(stateDir, "removing"),
+		FailedJSON:        filepath.Join(stateDir, "failed.json"),
+		SocketPath:        sockPath,
+		SocketDir:         sockDir,
+		SocketUsesTmpDir:  usesTmp,
 	}, nil
 }
 

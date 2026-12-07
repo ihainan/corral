@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -74,9 +75,27 @@ func cleanServerEnv(dataDir, listenAddr, masterKey string) []string {
 	)
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) WriteLine(line string) {
+	b.mu.Lock()
+	b.buf.WriteString(line)
+	b.buf.WriteByte('\n')
+	b.mu.Unlock()
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type runningServer struct {
 	cmd    *exec.Cmd
-	stderr *bytes.Buffer
+	stderr *lockedBuffer
 	done   chan error
 }
 
@@ -91,7 +110,7 @@ func runHelperWithEnv(t *testing.T, env []string) (*runningServer, error) {
 	cmd.Env = env
 
 	pr, pw := io.Pipe()
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	cmd.Stderr = pw
 	cmd.Stdout = io.Discard
 
@@ -115,8 +134,7 @@ func runHelperWithEnv(t *testing.T, env []string) (*runningServer, error) {
 		signaled := false
 		for sc.Scan() {
 			line := sc.Text()
-			buf.WriteString(line)
-			buf.WriteByte('\n')
+			buf.WriteLine(line)
 			if !signaled && strings.Contains(line, "corral listening") {
 				signaled = true
 				close(ready)

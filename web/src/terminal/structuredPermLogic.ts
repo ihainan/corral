@@ -131,7 +131,7 @@ export function isPermissionRequestHeld(
 ): boolean {
   if (!req || !req.id || !req.tool_name) return false
   if (releasedIds?.has(req.id)) return false
-  if (isSubagentPermissionRequest(req) && nowMs !== undefined && req.expires_at_ms > 0) {
+  if ((isSubagentPermissionRequest(req) || req.agent_kind === 'codex') && nowMs !== undefined && req.expires_at_ms > 0) {
     if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
       return req.remaining_ms > 0
     }

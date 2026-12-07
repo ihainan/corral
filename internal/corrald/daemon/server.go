@@ -157,11 +157,11 @@ var errAlreadyReplied = errors.New("response already enqueued")
 
 // Server is the corrald Unix domain socket RPC and event server.
 type Server struct {
-	cfg         ServerConfig
-	layout      *Layout
-	build       proto.BuildInfo
-	expectedUID uint32
-	log         *slog.Logger
+	cfg           ServerConfig
+	layout        *Layout
+	build         proto.BuildInfo
+	expectedUID   uint32
+	log           *slog.Logger
 	startedAt     time.Time
 	procStart     string
 	instanceToken string
@@ -1249,16 +1249,16 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 	s.log.Info("client hello", "gateway", p.Gateway, "user", p.Client.CorralUser, "host_id", p.Client.HostID)
 
 	return proto.HelloResult{
-		Version:   s.build.Version,
-		Release:   s.build.Release,
-		Commit:    s.build.Commit,
-		Protocol:  proto.Protocol,
-		Epoch:     s.bus.Epoch(),
-		Seq:       s.bus.CurrentSeq(),
-		PID:       os.Getpid(),
-		StartTime: s.procStart,
-		Manifest:  daemonManifest(s.cfg.Build),
-		Clients:   clients,
+		Version:       s.build.Version,
+		Release:       s.build.Release,
+		Commit:        s.build.Commit,
+		Protocol:      proto.Protocol,
+		Epoch:         s.bus.Epoch(),
+		Seq:           s.bus.CurrentSeq(),
+		PID:           os.Getpid(),
+		StartTime:     s.procStart,
+		Manifest:      daemonManifest(s.cfg.Build),
+		Clients:       clients,
 		State:         s.currentState(),
 		Features:      proto.DefaultFeatures(),
 		MachineID:     s.layout.VerifiedMachineID,

@@ -18,14 +18,10 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// agyScreenCommand prints the live bottom of an agy pane (plain text). In
+// agyScreenForSession prints the live bottom of an agy pane (plain text). In
 // herdr, --source recent --lines 60 reads the live tail even when the user
 // scrolled up in the pane (whereas --source visible returns the scrolled-up
 // viewport without the input box), falling back to --source visible if needed.
-func agyScreenCommand(mode, pane, socket string) string {
-	return agyScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
-}
-
 func agyScreenForSession(sess *term.Session, pane, socket string) string {
 	return agyScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
 }
@@ -48,13 +44,9 @@ fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
-// agyColorScreenCommand is agyScreenCommand with ANSI SGR colours preserved,
+// agyColorScreenForSession is agyScreenForSession with ANSI SGR colours preserved,
 // used to distinguish greyed placeholders/suggestions from user drafts and to
 // show the live bottom in PanelWindow even if the herdr pane was scrolled up.
-func agyColorScreenCommand(mode, pane, socket string) string {
-	return agyColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
-}
-
 func agyColorScreenForSession(sess *term.Session, pane, socket string) string {
 	return agyColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
 }

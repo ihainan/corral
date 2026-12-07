@@ -15,13 +15,9 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// devinScreenCommand prints the live bottom of a Devin CLI pane (plain text).
+// devinScreenForSession prints the live bottom of a Devin CLI pane (plain text).
 // In herdr, --source recent --lines 60 reads the live tail even when scrolled up,
 // falling back to --source visible.
-func devinScreenCommand(mode, pane, socket string) string {
-	return devinScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
-}
-
 func devinScreenForSession(sess *term.Session, pane, socket string) string {
 	return devinScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
 }
@@ -44,12 +40,8 @@ fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
-// devinColorScreenCommand is devinScreenCommand with ANSI SGR colours preserved,
+// devinColorScreenForSession is devinScreenForSession with ANSI SGR colours preserved,
 // used to distinguish grey placeholders from user drafts before sending.
-func devinColorScreenCommand(mode, pane, socket string) string {
-	return devinColorScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
-}
-
 func devinColorScreenForSession(sess *term.Session, pane, socket string) string {
 	return devinColorScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
 }

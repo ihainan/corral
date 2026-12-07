@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 RELEASE ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
-.PHONY: build corralctl corrald herdr web web-deps test check notices clean codex-check codex-bench codex-contract codex-browser
+.PHONY: build corralctl corrald herdr web web-deps test race lint check notices clean codex-check codex-bench codex-contract codex-browser
 
 build: web corralctl
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o corral ./cmd/corral
@@ -30,7 +30,14 @@ test:
 	go vet ./...
 	go test -timeout 25m ./...
 
-check: test web-deps
+race:
+	go test -race -timeout 40m ./...
+
+lint:
+	@out=$$(gofmt -l $$(git ls-files '*.go')); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+	go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+check: test lint web-deps
 	cd web && pnpm run typecheck
 	cd web && pnpm run test
 	python3 scripts/gen-notices.py --check

@@ -326,11 +326,7 @@ func overlayRewindEntries(st *convoState, targetID string, entries []convo.Entry
 // Remote shell scripts & real pane implementations (herdr + tmux)
 // ---------------------------------------------------------------------------
 
-// claudeRewindCheckVarsSh sets PATH and identity variables for remote scripts.
-func claudeRewindCheckVarsSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string) string {
-	return claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxTargetID{})
-}
-
+// claudeRewindCheckVarsShWithTmux sets PATH and identity variables for remote scripts.
 func claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string, tmuxID tmuxTargetID) string {
 	q := sshx.QuoteShell
 	var b strings.Builder
@@ -798,13 +794,9 @@ func parseClaudeRewindCommitOut(out []byte) (bool, time.Time) {
 	return true, time.Time{}
 }
 
-// claudeRewindGuardedEnterSh builds the atomic remote script that verifies
+// claudeRewindGuardedEnterShWithTmux builds the atomic remote script that verifies
 // identity, captures the live screen, validates it with awkProg (preserving
 // awk's non-zero exit code without sending Enter), re-verifies identity, and sends Enter.
-func claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText, awkProg string, mismatchExit int, withTimestamp bool, extraEnv [][2]string) (string, error) {
-	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, awkProg, mismatchExit, withTimestamp, extraEnv, tmuxTargetID{})
-}
-
 func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText, awkProg string, mismatchExit int, withTimestamp bool, extraEnv [][2]string, tmuxID tmuxTargetID) (string, error) {
 	wantFirst, wantTrunc := claudeRewindTargetPrefix(targetText)
 	if wantFirst == "" {
@@ -861,14 +853,6 @@ func claudeRewindPickerEnterSh(mode, pane, socket, tmuxPanePID string, pid, star
 
 func claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, tmuxID tmuxTargetID) (string, error) {
 	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindPickerAwk, 36, false, nil, tmuxID)
-}
-
-// claudeRewindCommitSh atomically verifies identity, captures the live screen,
-// confirms "Restore conversation" and target's first line on the confirm panel,
-// and only then sends Enter in the same remote script. Exits 35 on mismatch
-// without sending Enter. Prints "ok <remote_unix_sec>" on success.
-func claudeRewindCommitSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string) (string, error) {
-	return claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, false, nil, tmuxTargetID{})
 }
 
 // claudeRewindCommitOptSh builds the atomic remote commit script for either
@@ -951,10 +935,6 @@ func normalizeRewindFiles(files []string) (bases []string, cleaned []string, err
 	}
 	slices.Sort(bases)
 	return bases, cleaned, nil
-}
-
-func claudeRewindTmuxPaneSh(pane string) string {
-	return claudeRewindTmuxPaneShWithIdentity(pane, tmuxTargetID{})
 }
 
 func claudeRewindTmuxPaneShWithIdentity(pane string, id tmuxTargetID) string {

@@ -170,13 +170,13 @@ type twoHostHarness struct {
 	sshUsr   string
 	stateDir string
 
-	mu     sync.Mutex
-	tokA   string
-	tokB   string
-	errA   error
-	errB   error
-	sockA  string
-	sockB  string
+	mu    sync.Mutex
+	tokA  string
+	tokB  string
+	errA  error
+	errB  error
+	sockA string
+	sockB string
 }
 
 func (h *twoHostHarness) setHostTokens(tokA, tokB string, errA, errB error) {

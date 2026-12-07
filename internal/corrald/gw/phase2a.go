@@ -107,20 +107,6 @@ func (m *Manager) AdminDisabled() bool {
 	return m.adminDisabled.Load()
 }
 
-// clientsHaveOtherGateway reports whether any registered client belongs to a
-// gateway other than gatewayID (or if gatewayID itself is unknown).
-func clientsHaveOtherGateway(clients []proto.ClientInfo, gatewayID string) bool {
-	if gatewayID == "" {
-		return true
-	}
-	for _, c := range clients {
-		if c.Gateway != gatewayID {
-			return true
-		}
-	}
-	return false
-}
-
 // SetAdminDisabled updates the administrator policy at runtime and returns
 // immediately; per-host shutdown/cleanup runs asynchronously with bounded
 // concurrency (adminDisableConcurrency = 4). Same-value updates are idempotent

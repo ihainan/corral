@@ -58,6 +58,7 @@ const (
 //	tail  <sid> <n>                    the last n messages, with their parts
 //	older <sid> <c> <id> <n>           the n messages before (c, id), with theirs
 //	find  <cwd> <since>                the latest top-level session begun in cwd and written since
+//
 // ocCfgModelPy is shared by ocQueryScript and ocDefaultModelScript so both
 // extract only the configured default model ("provider/model") on the host
 // without ever transmitting opencode.json / config.json (which may hold API
@@ -659,16 +660,8 @@ func (c *ocContests) ended(key string, at, seen int64) {
 	}
 }
 
-// readOpenCode reads what is new of the session st is of: at first its last
+// readOpenCodeWithCtx reads what is new of the session st is of: at first its last
 // ocTail messages, then the rows written since the last look.
-func (s *Server) readOpenCode(sess *term.Session, st *convoState) error {
-	return s.readOpenCodeWithCtx(context.Background(), sess, st, false)
-}
-
-func (s *Server) readOpenCodeWith(sess *term.Session, st *convoState, interactive bool) error {
-	return s.readOpenCodeWithCtx(context.Background(), sess, st, interactive)
-}
-
 func (s *Server) readOpenCodeWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) error {
 	if !ocSessionID.MatchString(st.sid) {
 		return nil
@@ -687,11 +680,7 @@ func (s *Server) readOpenCodeWithCtx(parentCtx context.Context, sess *term.Sessi
 	return s.ocReadCtx(parentCtx, sess, st, "since", interactive, args...)
 }
 
-// readOlderOpenCode reads in the messages before the first read.
-func (s *Server) readOlderOpenCode(sess *term.Session, st *convoState) error {
-	return s.readOlderOpenCodeCtx(context.Background(), sess, st)
-}
-
+// readOlderOpenCodeCtx reads in the messages before the first read.
 func (s *Server) readOlderOpenCodeCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
 	oc, ok := st.parser.(*convo.OpenCode)
 	if !st.older || !ok || oc.Trimmed() || !ocSessionID.MatchString(st.sid) {
@@ -709,10 +698,6 @@ var (
 	ocMessageID = regexp.MustCompile(`^msg_[A-Za-z0-9]{8,64}$`)
 	ocRowID     = regexp.MustCompile(`^(msg|prt)_[A-Za-z0-9]{8,64}$`)
 )
-
-func (s *Server) ocRead(sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
-	return s.ocReadCtx(context.Background(), sess, st, mode, interactive, args...)
-}
 
 func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
 	if parentCtx == nil {

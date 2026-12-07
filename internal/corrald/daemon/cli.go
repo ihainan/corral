@@ -1529,23 +1529,6 @@ func acquireServeLockOrConfirmRunning(layout *Layout, wait time.Duration) (lock 
 	}
 }
 
-func waitForRunningMeta(layout *Layout, wait time.Duration) (int, string) {
-	deadline := time.Now().Add(wait)
-	for {
-		if meta, err := ReadMetaRecord(layout.MetaJSON); err == nil && meta.PID > 0 {
-			sock := meta.SocketPath
-			if sock == "" {
-				sock = layout.SocketPath
-			}
-			return meta.PID, sock
-		}
-		if time.Now().After(deadline) {
-			return 0, layout.SocketPath
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
-
 func cmdStatus(stdout io.Writer) int {
 	layout, err := resolveDefaultLayout()
 	if err != nil {
@@ -1658,9 +1641,6 @@ func StopDaemon(layout *Layout) (stopped bool, pid int, err error) {
 		meta = freshMeta
 		metaErr = nil
 		pid = meta.PID
-		if meta.SocketPath != "" {
-			sockPath = meta.SocketPath
-		}
 	}
 
 	if metaErr == nil && ProcessMatches(meta.PID, meta.StartTime) {

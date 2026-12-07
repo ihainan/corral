@@ -729,12 +729,12 @@ func main() {
 			SessionID: "$0",
 			ServerPID: "504",
 			Pane:      "%1",
-			PID:     pid,
-			Start:   start,
-			SID:     "cuddly-dime",
-			LenSpec: "keys",
-			Keys:    []string{"Up", "Up", "Up", "Enter"},
-			Gate:    wantAllowGate,
+			PID:       pid,
+			Start:     start,
+			SID:       "cuddly-dime",
+			LenSpec:   "keys",
+			Keys:      []string{"Up", "Up", "Up", "Enter"},
+			Gate:      wantAllowGate,
 		})
 		loggedBytes, _ := os.ReadFile(logFile)
 		logged := string(loggedBytes)
@@ -910,12 +910,12 @@ func main() {
 		SessionID: "$0",
 		ServerPID: "504",
 		Pane:      "%1",
-		PID:     pid,
-		Start:   start,
-		SID:     "cuddly-dime",
-		LenSpec: "keys",
-		Keys:    []string{"M-Enter"},
-		Gate:    "look:" + lookDig,
+		PID:       pid,
+		Start:     start,
+		SID:       "cuddly-dime",
+		LenSpec:   "keys",
+		Keys:      []string{"M-Enter"},
+		Gate:      "look:" + lookDig,
 	})
 	loggedBytes, _ := os.ReadFile(logFile)
 	logged := strings.TrimSpace(string(loggedBytes))
@@ -1342,12 +1342,12 @@ func main() {
 				SessionID: "$0",
 				ServerPID: "504",
 				Pane:      "%1",
-				PID:     pid,
-				Start:   start,
-				SID:     sid,
-				LenSpec: fmt.Sprintf("%d", len(tc.msg)),
-				Text:    []byte(tc.msg),
-				Gate:    "free",
+				PID:       pid,
+				Start:     start,
+				SID:       sid,
+				LenSpec:   fmt.Sprintf("%d", len(tc.msg)),
+				Text:      []byte(tc.msg),
+				Gate:      "free",
 			})
 			if res.Exit != tc.wantExit {
 				t.Fatalf("exit = %d, want %d", res.Exit, tc.wantExit)

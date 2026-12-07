@@ -182,8 +182,9 @@ const codexArgsAwk = `BEGIN { RS = "\001" } NR == 1 { next } skip { skip = 0; ne
   }`
 
 var (
-	errPaneForbidden = errors.New("pane does not belong to this tmux session")
-	errPaneMissing   = errors.New("pane does not exist in this tmux session")
+	errPaneForbidden  = errors.New("pane does not belong to this tmux session")
+	errPaneMissing    = errors.New("pane does not exist in this tmux session")
+	errPaneUnverified = errors.New("pane ownership could not be verified")
 )
 
 const exitTmuxPaneMoved = 22
@@ -291,10 +292,6 @@ func convoStateKey(sess *term.Session, pane string) string {
 
 func convoLocateCommand(mode, tmuxName, tmuxPane string) string {
 	return convoLocateWith(mode, tmuxName, tmuxPane, "", "")
-}
-
-func convoLocateTmuxCommand(tmuxName, tmuxSessionID, tmuxPane string) string {
-	return convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, "", "", tmuxPane)
 }
 
 func convoLocateTmuxWithIdentity(tmuxName, tmuxSessionID, tmuxServerPID, tmuxSocketPath, tmuxPane string) string {
@@ -2239,12 +2236,8 @@ func (c *convoClaims) ownsOn(hostKey, sid string, p procID) bool {
 	return ok && was.pid != 0 && was.of() == p
 }
 
-// ownedByAnother: the conversation was found to be another Codex's, one
+// ownedByAnotherOn: the conversation was found to be another Codex's, one
 // running now.
-func (c *convoClaims) ownedByAnother(sid string, p procID, alive map[procID]bool) bool {
-	return c.ownedByAnotherOn("", sid, p, alive)
-}
-
 func (c *convoClaims) ownedByAnotherOn(hostKey, sid string, p procID, alive map[procID]bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2289,11 +2282,7 @@ func (c *convoClaims) takeOn(hostKey, sid string, p procID, started int64, alive
 	return c.set(k, convoClaim{pid: p.pid, start: p.start, seen: now, disputed: ok && (was.pid == 0 || was.disputed), host: hostKey})
 }
 
-// contested: it could be either of two (and is of none yet, or was once).
-func (c *convoClaims) contested(sid string) bool {
-	return c.contestedOn("", sid)
-}
-
+// contestedOn: it could be either of two (and is of none yet, or was once).
 func (c *convoClaims) contestedOn(hostKey, sid string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2326,12 +2315,6 @@ func (c *convoClaims) hostStateLocked(hostKey string) *convoHostAlive {
 		c.hosts[hostKey] = st
 	}
 	return st
-}
-
-// seeAlive: the Codexes a conversation the host's daemons hold is of, seen
-// running now (now: the host's clock), whichever is read.
-func (c *convoClaims) seeAlive(l convoLocated, alive map[procID]bool, now int64) {
-	c.seeAliveOn("", l, alive, now)
 }
 
 // seeAliveOn updates liveness for claims belonging to hostKey and records
@@ -2914,6 +2897,7 @@ func (s *Server) revokeDerivedPaneCaches(sess *term.Session, key, pane, oldLog s
 	}
 	s.turns.forget(key)
 	s.subConvos.forgetPrefix(key + "\x00")
+	s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, key)
 	if oldLog != "" {
 		images.forget(sess.ID, oldLog)
 		s.subScans.forget(sess.ID, oldLog)
@@ -2966,16 +2950,38 @@ func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
 // runs one lightweight display-message check. On ownership mismatch or missing
 // pane, it revokes all derived reading state for that pane.
 func (s *Server) verifyTmuxPaneAccess(ctx context.Context, sess *term.Session, pane string) error {
-	if s == nil || sess == nil || sess.CurrentPersistence() != "tmux" || pane == "" {
+	return s.verifyTmuxPaneAccessMode(ctx, sess, pane, true)
+}
+
+// verifyTmuxPaneAccessLive performs a non-cached live tmux pane ownership check
+// against the bound tmux server and session_id, failing closed if ownership
+// cannot be verified.
+func (s *Server) verifyTmuxPaneAccessLive(ctx context.Context, sess *term.Session, pane string) error {
+	return s.verifyTmuxPaneAccessMode(ctx, sess, pane, false)
+}
+
+func (s *Server) verifyTmuxPaneAccessMode(ctx context.Context, sess *term.Session, pane string, useCache bool) error {
+	if s == nil || sess == nil || sess.CurrentPersistence() != "tmux" {
 		return nil
 	}
-	if _, _, _, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheHit {
+	if pane == "" {
+		if !useCache {
+			return errPaneMissing
+		}
 		return nil
-	} else if state == tmuxCacheForbidden {
-		s.revokeTmuxPaneState(sess, pane)
-		return errPaneForbidden
+	}
+	if useCache {
+		if _, _, _, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheHit {
+			return nil
+		} else if state == tmuxCacheForbidden {
+			s.revokeTmuxPaneState(sess, pane)
+			return errPaneForbidden
+		}
 	}
 	if sess.Client() == nil {
+		if !useCache {
+			return errPaneUnverified
+		}
 		return nil
 	}
 	id := s.ensureTmuxTarget(ctx, sess)
@@ -2995,6 +3001,9 @@ func (s *Server) verifyTmuxPaneAccess(ctx context.Context, sess *term.Session, p
 		s.revokeTmuxPaneState(sess, pane)
 		s.nudgeTmuxWatch(sess)
 		return errPaneMissing
+	}
+	if !useCache && chk.tmuxActive != pane && chk.paneTTY == "" {
+		return errPaneUnverified
 	}
 	return nil
 }
@@ -3265,9 +3274,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	// For explicit tmux pane reads, reject immediately if a fresh watcher
 	// snapshot already knows the pane moved out; if we hold cached binding/log
 	// state and the watcher snapshot is stale, verify pane ownership before
-	// serving cached data. Cold uncached opens skip a redundant pre-check so
-	// concurrent opens coalesce onto locateScan's O(1) shared list-panes scan.
+	// serving cached data. When a pending Codex card exists for this pane,
+	// always run a live (non-cached) ownership check before serving it.
 	key := convoStateKey(sess, pane)
+	liveCodexPaneOK := false
+	liveCodexPaneFailed := false
 	if sess.CurrentPersistence() == "tmux" && pane != "" {
 		_, _, _, cacheState := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL)
 		hasCached := false
@@ -3276,7 +3287,39 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			hasCached = prev.bind != nil || prev.log != ""
 			prev.mu.Unlock()
 		}
-		if cacheState == tmuxCacheForbidden || (cacheState == tmuxCacheMiss && hasCached) {
+		needCachedCheck := cacheState == tmuxCacheForbidden || (cacheState == tmuxCacheMiss && hasCached)
+		hasPendingCodex := s.permHooks.hasPendingCodexForPane(s.permSessionCtx(sess, pane))
+		if hasPendingCodex {
+			if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					perfOutcome = "forbidden"
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return nil, false
+				}
+				if errors.Is(err, errPaneMissing) {
+					perfOutcome = convoNoAgent
+					writeJSON(w, http.StatusOK, convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}})
+					return nil, false
+				}
+				if needCachedCheck {
+					s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+					s.logConvoReadWarn(sess, pane, "", "verify_pane", perfStart, err)
+					if errors.Is(err, sshx.ErrBusy) {
+						perfOutcome = "busy"
+						writeSSHChannelsBusy(w)
+					} else {
+						perfOutcome = "host_error"
+						writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+					}
+					return nil, false
+				}
+				// Live check could not be confirmed: fail closed by hiding Codex cards
+				// without returning 500 for the conversation read.
+				liveCodexPaneFailed = true
+			} else {
+				liveCodexPaneOK = true
+			}
+		} else if needCachedCheck {
 			if err := s.verifyTmuxPaneAccess(r.Context(), sess, pane); err != nil {
 				if errors.Is(err, errPaneForbidden) {
 					perfOutcome = "forbidden"
@@ -3338,7 +3381,12 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}()
 	reqStart := time.Now()
 	st.mu.Lock()
-	defer st.mu.Unlock()
+	stLocked := true
+	defer func() {
+		if stLocked {
+			st.mu.Unlock()
+		}
+	}()
 	if err := r.Context().Err(); err != nil {
 		s.logConvoReadWarn(sess, pane, st.agent, "lock", reqStart, err)
 		return nil, false
@@ -3672,6 +3720,26 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	s.attachConversationPermission(sess, pane, st, &ans)
+	st.mu.Unlock()
+	stLocked = false
+	if sess.CurrentPersistence() == "tmux" && pane != "" && hasCodexPermissionRequests(ans.PermissionRequests) {
+		if liveCodexPaneFailed {
+			stripCodexPermissionRequests(&ans)
+		} else if !liveCodexPaneOK {
+			if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					perfOutcome = "forbidden"
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return nil, false
+				}
+				if errors.Is(err, errPaneMissing) {
+					perfOutcome = convoNoAgent
+					return &convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}}, true
+				}
+				stripCodexPermissionRequests(&ans)
+			}
+		}
+	}
 	return &ans, true
 }
 
@@ -3738,16 +3806,6 @@ type convoScans struct {
 	m    map[string]*convoScan
 	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
 	now  func() time.Time      // optional clock override for tests
-}
-
-func (c *convoScans) nowTime() time.Time {
-	c.mu.Lock()
-	fn := c.now
-	c.mu.Unlock()
-	if fn != nil {
-		return fn()
-	}
-	return time.Now()
 }
 
 type convoScan struct {
@@ -3838,19 +3896,10 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 // scan is available and the caller's rate-limit gate declines starting one.
 var errScanRateLimited = errors.New("conversation scan rate-limited")
 
-// run gives the output of the scan cmd on sess's host, when it was made
+// runWithGate gives the output of the scan cmd on sess's host, when it was made
 // and when it began: one made within convoScanShared, or the one under
 // way, else a new one (not bound to the asking request: others may be
 // waiting on it).
-func (c *convoScans) run(ctx context.Context, sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool, error) {
-	return c.runWith(ctx, sess, cmd, after, nil)
-}
-
-func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool)) ([]byte, time.Time, time.Time, bool, error) {
-	out, at, began, shared, _, err := c.runWithGate(ctx, sess, cmd, after, tryAlt, nil)
-	return out, at, began, shared, err
-}
-
 func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
 	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
@@ -7595,7 +7644,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				if instStatus != convo.InstanceOK || instID == "" {
 					ended.Done()
-					detail := string(instStatus)
+					var detail string
 					switch instStatus {
 					case convo.InstanceAmbiguous:
 						detail = "multiple_candidates"
@@ -9110,6 +9159,9 @@ func (s *Server) convoRelocNow(sess *term.Session, pane string) {
 	now := time.Now().UnixNano()
 	key := convoStateKey(sess, pane)
 	markConvoRelocAt(s.convos.peek(key), now)
+	if sess != nil {
+		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, key)
+	}
 	// Also invalidate the legacy empty-pane tmux state when relocating a pane.
 	if sess != nil && sess.CurrentPersistence() == "tmux" && pane != "" {
 		markConvoRelocAt(s.convos.peek(sess.ID+"\x00"), now)

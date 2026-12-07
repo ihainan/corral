@@ -930,7 +930,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 				return true, err
 			}
 			if gone != none || !bytes.Equal(now, saved) {
-				return true, errors.New("Codex's config.toml changed")
+				return true, errors.New("codex config.toml changed")
 			}
 			return false, nil
 		}

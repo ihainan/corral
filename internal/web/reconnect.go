@@ -134,13 +134,6 @@ func (rm *reconnectManager) now() time.Time {
 	return time.Now()
 }
 
-func (rm *reconnectManager) delayFor(idx int) time.Duration {
-	rm.mu.Lock()
-	d := rm.delayForLocked(idx)
-	rm.mu.Unlock()
-	return d
-}
-
 func (rm *reconnectManager) delayForLocked(idx int) time.Duration {
 	schedule := rm.backoffs
 	jitter := rm.jitterFn
