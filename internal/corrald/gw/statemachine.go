@@ -481,11 +481,13 @@ const (
 // UpdateDecision is the pure result of DecideUpdate.
 type UpdateDecision struct {
 	Action UpdateAction
-	Added  []string // non-empty when Action == UpdateNeedConsent
+	Added  []string // non-empty when Action == UpdateNeedConsent, or UpdateAuto with low-risk additions
 }
 
 // DecideUpdate applies spec §2 & §6 compatibility, monotonicity, failed.json,
-// and manifest scope growth rules.
+// and manifest scope growth rules. Low-risk scope additions return UpdateAuto
+// carrying Added; any high-risk addition returns UpdateNeedConsent listing all
+// added items (low-risk items included).
 func DecideUpdate(
 	hostRelease int64,
 	hostProto int,
@@ -506,6 +508,9 @@ func DecideUpdate(
 	}
 	added := proto.ScopeGrew(consentedManifest, distManifest)
 	if len(added) > 0 {
+		if proto.AllScopeItemsLowRisk(added) {
+			return UpdateDecision{Action: UpdateAuto, Added: added}
+		}
 		return UpdateDecision{Action: UpdateNeedConsent, Added: added}
 	}
 	return UpdateDecision{Action: UpdateAuto}
@@ -513,16 +518,20 @@ func DecideUpdate(
 
 // CapAllowedByScope reports whether capName may be served by a running daemon
 // whose actual manifest is runningManifest, given the user's previously
-// consentedManifest. When the running daemon expands global scope (schema,
-// writes, egress, or resource budget), all capabilities are blocked until the
-// user consents. When only specific reads/actions/optional items grew, newly
-// added capabilities are blocked while previously consented ones remain usable.
+// consentedManifest. Low-risk scope additions are always allowed. When the
+// running daemon expands global scope (schema, writes, egress, or resource
+// budget), all capabilities are blocked until the user consents. When specific
+// high-risk reads/actions/optional items grew, newly added capabilities are
+// blocked while previously consented ones remain usable.
 func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 	added := proto.ScopeGrew(consented, running)
-	if len(added) == 0 {
+	if len(added) == 0 || proto.AllScopeItemsLowRisk(added) {
 		return true
 	}
 	for _, item := range added {
+		if proto.ClassifyScopeItem(item) == proto.ScopeRiskLow {
+			continue
+		}
 		if strings.HasPrefix(item, "schema:") ||
 			strings.HasPrefix(item, "writes:") ||
 			strings.HasPrefix(item, "egress:") ||
@@ -535,6 +544,9 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 		return false
 	}
 	for _, item := range added {
+		if proto.ClassifyScopeItem(item) == proto.ScopeRiskLow {
+			continue
+		}
 		if item == capName ||
 			item == "reads:"+capName ||
 			item == "actions:"+capName ||

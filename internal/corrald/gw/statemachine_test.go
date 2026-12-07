@@ -276,8 +276,23 @@ func TestEffectiveUserStatePauseOverlay(t *testing.T) {
 
 func TestDecideUpdate(t *testing.T) {
 	base := proto.DefaultManifest()
-	grown := proto.DefaultManifest()
-	grown.Reads = append(grown.Reads, "agent-logs:newagent")
+
+	lowRiskGrown := proto.DefaultManifest()
+	lowRiskGrown.Reads = append(lowRiskGrown.Reads,
+		"agent-logs:newagent",
+		"pane-screen:zellij",
+		"env:NEWAGENT_CONFIG_DIR",
+	)
+
+	secretEnvGrown := proto.DefaultManifest()
+	secretEnvGrown.Reads = append(secretEnvGrown.Reads, "env:FOO_API_KEY")
+
+	mixedGrown := proto.DefaultManifest()
+	mixedGrown.Reads = append(mixedGrown.Reads, "agent-logs:newagent", "env:NEWAGENT_DIR")
+	mixedGrown.Actions = append(mixedGrown.Actions, "new-action")
+
+	highRiskBudget := proto.DefaultManifest()
+	highRiskBudget.Budget.RSSMB = base.Budget.RSSMB + 50
 
 	tests := []struct {
 		name      string
@@ -288,7 +303,7 @@ func TestDecideUpdate(t *testing.T) {
 		distMan   proto.Manifest
 		failed    []int64
 		want      UpdateAction
-		wantAdded int
+		wantAdded []string
 	}{
 		{
 			name:      "same release does nothing",
@@ -337,14 +352,52 @@ func TestDecideUpdate(t *testing.T) {
 			want:      UpdateSkippedFailed,
 		},
 		{
-			name:      "newer release with scope growth requires consent",
+			name:      "newer release with only low-risk growth auto-updates carrying added items",
 			hostRel:   100,
 			hostProto: 1,
 			consented: base,
 			distRel:   200,
-			distMan:   grown,
+			distMan:   lowRiskGrown,
+			want:      UpdateAuto,
+			wantAdded: []string{
+				"reads:agent-logs:newagent",
+				"reads:env:NEWAGENT_CONFIG_DIR",
+				"reads:pane-screen:zellij",
+			},
+		},
+		{
+			name:      "newer release with secret-looking env requires consent",
+			hostRel:   100,
+			hostProto: 1,
+			consented: base,
+			distRel:   200,
+			distMan:   secretEnvGrown,
 			want:      UpdateNeedConsent,
-			wantAdded: 1,
+			wantAdded: []string{"reads:env:FOO_API_KEY"},
+		},
+		{
+			name:      "newer release with mixed low and high risk requires consent listing all added",
+			hostRel:   100,
+			hostProto: 1,
+			consented: base,
+			distRel:   200,
+			distMan:   mixedGrown,
+			want:      UpdateNeedConsent,
+			wantAdded: []string{
+				"reads:agent-logs:newagent",
+				"reads:env:NEWAGENT_DIR",
+				"actions:new-action",
+			},
+		},
+		{
+			name:      "newer release with budget increase requires consent",
+			hostRel:   100,
+			hostProto: 1,
+			consented: base,
+			distRel:   200,
+			distMan:   highRiskBudget,
+			want:      UpdateNeedConsent,
+			wantAdded: []string{"budget:rss_mb"},
 		},
 	}
 
@@ -354,8 +407,13 @@ func TestDecideUpdate(t *testing.T) {
 			if dec.Action != tc.want {
 				t.Fatalf("Action = %q, want %q", dec.Action, tc.want)
 			}
-			if len(dec.Added) != tc.wantAdded {
-				t.Fatalf("Added len = %d (%v), want %d", len(dec.Added), dec.Added, tc.wantAdded)
+			if len(dec.Added) != len(tc.wantAdded) {
+				t.Fatalf("Added = %v, want %v", dec.Added, tc.wantAdded)
+			}
+			for i := range tc.wantAdded {
+				if dec.Added[i] != tc.wantAdded[i] {
+					t.Fatalf("Added[%d] = %q, want %q (full=%v)", i, dec.Added[i], tc.wantAdded[i], dec.Added)
+				}
 			}
 		})
 	}
@@ -488,6 +546,20 @@ func TestCapAllowedByScope(t *testing.T) {
 	// No scope growth -> all caps allowed.
 	if !CapAllowedByScope(base, base, "agent.state") || !CapAllowedByScope(base, base, "pane.send") || !CapAllowedByScope(base, base, "") {
 		t.Fatal("expected all caps allowed when scope did not grow")
+	}
+
+	// Low-risk scope growth -> all caps allowed.
+	lowRisk := proto.DefaultManifest()
+	lowRisk.Reads = append(lowRisk.Reads, "agent-logs:newagent", "env:NEWAGENT_DIR", "pane-screen:zellij")
+	if !CapAllowedByScope(base, lowRisk, "agent.state") || !CapAllowedByScope(base, lowRisk, "pane.send") || !CapAllowedByScope(base, lowRisk, "") {
+		t.Fatal("expected all caps allowed when running daemon grew only by low-risk items")
+	}
+
+	// Secret-looking env read added -> agent/locate/tails caps blocked.
+	secretEnv := proto.DefaultManifest()
+	secretEnv.Reads = append(secretEnv.Reads, "env:FOO_API_KEY")
+	if CapAllowedByScope(base, secretEnv, "agent.state") {
+		t.Fatal("expected agent.state blocked when secret-looking env read is not consented")
 	}
 
 	// Optional capability added -> previously consented caps remain usable, new optional cap is blocked.

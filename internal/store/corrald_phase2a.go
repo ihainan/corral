@@ -136,16 +136,17 @@ func (s *Store) CorraldPerfDailyRows(ctx context.Context, hostID int64) ([]Corra
 // CorraldUpdateNotice records one host's update outcome (success or rolled-back
 // failure) waiting to be shown to an enabled user.
 type CorraldUpdateNotice struct {
-	ID         int64  `json:"id"`
-	UserID     int64  `json:"-"`
-	HostID     int64  `json:"host_id"`
-	HostName   string `json:"host_name"`
-	OldVersion string `json:"old_version"`
-	NewVersion string `json:"new_version"`
-	NewRelease int64  `json:"new_release"`
-	Success    bool   `json:"success"`
-	CreatedAt  int64  `json:"created_at"`
-	SeenAt     int64  `json:"-"`
+	ID         int64    `json:"id"`
+	UserID     int64    `json:"-"`
+	HostID     int64    `json:"host_id"`
+	HostName   string   `json:"host_name"`
+	OldVersion string   `json:"old_version"`
+	NewVersion string   `json:"new_version"`
+	NewRelease int64    `json:"new_release"`
+	Success    bool     `json:"success"`
+	AddedScope []string `json:"added_scope,omitempty"`
+	CreatedAt  int64    `json:"created_at"`
+	SeenAt     int64    `json:"-"`
 }
 
 // RecordCorraldUpdateNotices inserts pending update notices in a single
@@ -161,8 +162,8 @@ func (s *Store) RecordCorraldUpdateNotices(ctx context.Context, entries []Corral
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO corrald_update_notices (user_id, host_id, old_version, new_version, new_release, success, created_at, seen_at)
-		SELECT ?, ?, ?, ?, ?, ?, ?, 0
+		INSERT INTO corrald_update_notices (user_id, host_id, old_version, new_version, new_release, success, added_scope_json, created_at, seen_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0
 		WHERE EXISTS (SELECT 1 FROM users WHERE id = ?) AND EXISTS (SELECT 1 FROM hosts WHERE id = ?)`)
 	if err != nil {
 		return err
@@ -182,7 +183,13 @@ func (s *Store) RecordCorraldUpdateNotices(ctx context.Context, entries []Corral
 		if e.Success {
 			succ = 1
 		}
-		if _, err := stmt.ExecContext(ctx, e.UserID, e.HostID, e.OldVersion, e.NewVersion, e.NewRelease, succ, ts, e.UserID, e.HostID); err != nil {
+		addedJSON := "[]"
+		if len(e.AddedScope) > 0 {
+			if b, merr := json.Marshal(e.AddedScope); merr == nil {
+				addedJSON = string(b)
+			}
+		}
+		if _, err := stmt.ExecContext(ctx, e.UserID, e.HostID, e.OldVersion, e.NewVersion, e.NewRelease, succ, addedJSON, ts, e.UserID, e.HostID); err != nil {
 			return err
 		}
 	}
@@ -193,7 +200,7 @@ func (s *Store) RecordCorraldUpdateNotices(ctx context.Context, entries []Corral
 // joined with each host's display name.
 func (s *Store) ListUnseenCorraldUpdateNotices(ctx context.Context, userID int64) ([]CorraldUpdateNotice, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, n.user_id, n.host_id, COALESCE(h.name, ''), n.old_version, n.new_version, n.new_release, n.success, n.created_at, n.seen_at
+		SELECT n.id, n.user_id, n.host_id, COALESCE(h.name, ''), n.old_version, n.new_version, n.new_release, n.success, n.added_scope_json, n.created_at, n.seen_at
 		FROM corrald_update_notices n
 		JOIN hosts h ON h.id = n.host_id
 		WHERE n.user_id = ? AND n.seen_at = 0
@@ -207,10 +214,14 @@ func (s *Store) ListUnseenCorraldUpdateNotices(ctx context.Context, userID int64
 	for rows.Next() {
 		var n CorraldUpdateNotice
 		var succ int
-		if err := rows.Scan(&n.ID, &n.UserID, &n.HostID, &n.HostName, &n.OldVersion, &n.NewVersion, &n.NewRelease, &succ, &n.CreatedAt, &n.SeenAt); err != nil {
+		var addedJSON string
+		if err := rows.Scan(&n.ID, &n.UserID, &n.HostID, &n.HostName, &n.OldVersion, &n.NewVersion, &n.NewRelease, &succ, &addedJSON, &n.CreatedAt, &n.SeenAt); err != nil {
 			return nil, err
 		}
 		n.Success = succ != 0
+		if addedJSON != "" && addedJSON != "[]" {
+			_ = json.Unmarshal([]byte(addedJSON), &n.AddedScope)
+		}
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -286,6 +297,236 @@ func (s *Store) HostOwnerID(ctx context.Context, hostID int64) (int64, error) {
 		return 0, notFound(err)
 	}
 	return ownerID, nil
+}
+
+// HostMeta returns (ownerID, name) for hostID (internal gateway use).
+func (s *Store) HostMeta(ctx context.Context, hostID int64) (int64, string, error) {
+	var ownerID int64
+	var name string
+	err := s.db.QueryRowContext(ctx, `SELECT owner_id, COALESCE(name, '') FROM hosts WHERE id = ?`, hostID).Scan(&ownerID, &name)
+	if err != nil {
+		return 0, "", notFound(err)
+	}
+	return ownerID, name, nil
+}
+
+// CorraldAutoAddedScope records one automatic low-risk scope extension on a
+// host so the host page can list auto-added read items with dates.
+type CorraldAutoAddedScope struct {
+	ID          int64    `json:"id,omitempty"`
+	HostID      int64    `json:"-"`
+	FromVersion string   `json:"from_version,omitempty"`
+	ToVersion   string   `json:"version,omitempty"`
+	Added       []string `json:"added"`
+	CreatedAt   int64    `json:"at"`
+}
+
+// RecordCorraldAutoAddedScope appends a low-risk scope auto-extension entry
+// for hostID. Skips safely if hostID no longer exists or added is empty.
+func (s *Store) RecordCorraldAutoAddedScope(ctx context.Context, hostID int64, fromVersion, toVersion string, added []string) error {
+	if hostID <= 0 || len(added) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(added)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO corrald_scope_auto_added (host_id, from_version, to_version, added_json, created_at)
+		SELECT ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM hosts WHERE id = ?)`,
+		hostID, fromVersion, toVersion, string(b), s.unix(), hostID)
+	return err
+}
+
+// ListCorraldAutoAddedScopes returns recorded low-risk scope auto-extensions
+// for hostID, newest first.
+func (s *Store) ListCorraldAutoAddedScopes(ctx context.Context, hostID int64) ([]CorraldAutoAddedScope, error) {
+	if hostID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, host_id, from_version, to_version, added_json, created_at
+		FROM corrald_scope_auto_added
+		WHERE host_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT 50`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CorraldAutoAddedScope
+	for rows.Next() {
+		var e CorraldAutoAddedScope
+		var addedJSON string
+		if err := rows.Scan(&e.ID, &e.HostID, &e.FromVersion, &e.ToVersion, &addedJSON, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		if addedJSON != "" {
+			_ = json.Unmarshal([]byte(addedJSON), &e.Added)
+		}
+		if len(e.Added) > 0 {
+			out = append(out, e)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ClearCorraldAutoAddedScopes removes recorded auto-added scope entries for
+// hostID (called on fresh install or removal).
+func (s *Store) ClearCorraldAutoAddedScopes(ctx context.Context, hostID int64) error {
+	if hostID <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM corrald_scope_auto_added WHERE host_id = ?`, hostID)
+	return err
+}
+
+// ClaimCorraldScopeNotification atomically records that a Web Push / webhook
+// notification for (userID, hostID, kind, targetVersion, manifestHash) is being
+// sent. Returns true on the first call and false on subsequent duplicates.
+// Callers must call ReleaseCorraldScopeNotification if delivery fails or is
+// dropped so a later check can retry.
+func (s *Store) ClaimCorraldScopeNotification(ctx context.Context, userID, hostID int64, kind, targetVersion, manifestHash string) (bool, error) {
+	if userID <= 0 || hostID <= 0 || kind == "" || targetVersion == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO corrald_scope_notifications (user_id, host_id, kind, target_version, manifest_hash, sent_at)
+		SELECT ?, ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM users WHERE id = ?) AND EXISTS (SELECT 1 FROM hosts WHERE id = ?)`,
+		userID, hostID, kind, targetVersion, manifestHash, s.unix(), userID, hostID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ReleaseCorraldScopeNotification removes a previously claimed notification
+// dedup record when delivery was dropped or failed, allowing a subsequent
+// check to retry.
+func (s *Store) ReleaseCorraldScopeNotification(ctx context.Context, userID, hostID int64, kind, targetVersion, manifestHash string) error {
+	if userID <= 0 || hostID <= 0 || kind == "" || targetVersion == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM corrald_scope_notifications
+		WHERE user_id = ? AND host_id = ? AND kind = ? AND target_version = ? AND manifest_hash = ?`,
+		userID, hostID, kind, targetVersion, manifestHash)
+	return err
+}
+
+// CorraldAutoScopeExtendParams describes an atomic low-risk scope auto-extension
+// that updates corrald_hosts.manifest_json, records the system audit entry, and
+// inserts the corrald_scope_auto_added history row in a single transaction.
+type CorraldAutoScopeExtendParams struct {
+	HostID               int64
+	HostName             string
+	ExpectedManifestJSON string
+	NextManifestJSON     string
+	BoundFingerprint     string
+	BoundUsername        string
+	BoundGateway         string
+	AllowedOpID          string // optional; when empty requires active_op_id = ''
+	FromVersion          string
+	ToVersion            string
+	Added                []string
+}
+
+// ApplyCorraldAutoScopeExtension atomically updates manifest_json (ONLY when
+// manifest_json, binding triple, and state still match and host is not in
+// off/removing/remove_pending/rebind) AND inserts the system
+// corrald.scope_auto_extended audit row AND the corrald_scope_auto_added
+// history row in one SQLite transaction.
+func (s *Store) ApplyCorraldAutoScopeExtension(ctx context.Context, p CorraldAutoScopeExtendParams) (bool, error) {
+	if p.HostID <= 0 || p.NextManifestJSON == "" || len(p.Added) == 0 ||
+		p.BoundFingerprint == "" || p.BoundUsername == "" || p.BoundGateway == "" {
+		return false, nil
+	}
+	addedJSON, err := json.Marshal(p.Added)
+	if err != nil {
+		return false, err
+	}
+	auditDetail, err := json.Marshal(map[string]any{
+		"host":         p.HostName,
+		"from_version": p.FromVersion,
+		"to_version":   p.ToVersion,
+		"added":        p.Added,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	now := s.unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE corrald_hosts
+		SET manifest_json = ?, updated_at = ?
+		WHERE host_id = ?
+		  AND manifest_json = ?
+		  AND bound_fingerprint = ?
+		  AND bound_username = ?
+		  AND bound_gateway = ?
+		  AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')
+		  AND (active_op_id = '' OR (? != '' AND active_op_id = ?))`,
+		p.NextManifestJSON, now,
+		p.HostID, p.ExpectedManifestJSON,
+		p.BoundFingerprint, p.BoundUsername, p.BoundGateway,
+		p.AllowedOpID, p.AllowedOpID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO audit_log (ts, user_id, username, action, target, ip, detail) VALUES (?, NULL, 'system', 'corrald.scope_auto_extended', ?, '', ?)`,
+		now, p.HostName, string(auditDetail)); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO corrald_scope_auto_added (host_id, from_version, to_version, added_json, created_at)
+		SELECT ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM hosts WHERE id = ?)`,
+		p.HostID, p.FromVersion, p.ToVersion, string(addedJSON), now, p.HostID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// UpdateCorraldManifestIfMatch atomically updates manifest_json on hostID ONLY
+// when manifest_json and binding still match, no op is active, and the host is
+// not off/removing/remove_pending/rebind.
+func (s *Store) UpdateCorraldManifestIfMatch(ctx context.Context, hostID int64, expectedManifestJSON, nextManifestJSON, boundFingerprint, boundUsername, boundGateway string) (bool, error) {
+	if hostID <= 0 || nextManifestJSON == "" || boundFingerprint == "" || boundUsername == "" || boundGateway == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE corrald_hosts
+		SET manifest_json = ?, updated_at = ?
+		WHERE host_id = ?
+		  AND manifest_json = ?
+		  AND bound_fingerprint = ?
+		  AND bound_username = ?
+		  AND bound_gateway = ?
+		  AND active_op_id = ''
+		  AND state NOT IN ('off', 'removing', 'remove_pending', 'rebind')`,
+		nextManifestJSON, s.unix(), hostID, expectedManifestJSON, boundFingerprint, boundUsername, boundGateway)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // MarkCorraldHostsRemovePending transitions the given host IDs (and any non-off

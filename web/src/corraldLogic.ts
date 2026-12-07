@@ -59,6 +59,30 @@ export interface CorraldScopeChange {
   target_version?: string
   added: string[]
   summary?: string
+  manifest_hash?: string
+  base_manifest_hash?: string
+}
+
+export interface CorraldAutoAddedScope {
+  version?: string
+  added: string[]
+  at: number
+}
+
+export interface CorraldPendingScopeChange {
+  host_id: number
+  host_name: string
+  target_version: string
+  added: string[]
+  summary?: string
+  manifest_hash?: string
+  base_manifest_hash?: string
+  can_consent: boolean
+}
+
+export interface CorraldNoticesPayload {
+  notices: CorraldUpdateNotice[]
+  scope_changes: CorraldPendingScopeChange[]
 }
 
 export interface CorraldError {
@@ -90,6 +114,7 @@ export interface CorraldUpdateNotice {
   new_version: string
   new_release: number
   success: boolean
+  added_scope?: string[]
   created_at: number
 }
 
@@ -141,6 +166,7 @@ export interface CorraldStatus {
   can_replace_with_gateway?: boolean
   machine_id?: string
   perf_comparison?: CorraldPerfCompareItem[]
+  auto_added_scopes?: CorraldAutoAddedScope[]
 }
 
 export interface DeleteHostOptions {
@@ -254,7 +280,13 @@ export interface CorraldSectionModel {
   mode: CorraldSectionMode
   poll: boolean
   progress: CorraldProgressModel | null
-  scopeChange: { targetVersion: string; added: string[]; summary?: string } | null
+  scopeChange: {
+    targetVersion: string
+    added: string[]
+    summary?: string
+    manifestHash?: string
+    baseManifestHash?: string
+  } | null
   degraded: string[]
   updateFailure: { targetVersion: string; fallbackVersion: string } | null
   failure: CorraldFailureModel | null
@@ -267,6 +299,7 @@ export interface CorraldSectionModel {
   showChangelogLink: boolean
   showFiles: boolean
   perfComparison: CorraldPerfCompareItem[]
+  autoAddedScopes: CorraldAutoAddedScope[]
   rssMb: number | null
   uptimeSec: number | null
   otherUsers: number
@@ -518,9 +551,10 @@ export function corraldSectionModel(
   else if (mode === 'updating') progress = opProgress(op, 'update')
   else if (mode === 'removing') progress = opProgress(op, 'remove')
 
-  // Scope change banner (shown when running/stopped/paused and not dismissed for this version).
+  // Scope change banner (shown when running/stopped/paused and not dismissed for this version+manifest_hash).
   const sc = status.scope_change
   const targetVer = sc?.target_version ?? status.gateway_version ?? ''
+  const dismissTok = scopeDismissVersionToken(targetVer, sc?.manifest_hash)
   const scopeChange =
     !status.admin_disabled &&
     mode !== 'installing' &&
@@ -530,8 +564,14 @@ export function corraldSectionModel(
     sc &&
     Array.isArray(sc.added) &&
     sc.added.length > 0 &&
-    !(opts?.dismissedScopeVersion && opts.dismissedScopeVersion === (targetVer || '__pending__'))
-      ? { targetVersion: targetVer, added: sc.added, summary: sc.summary }
+    !(opts?.dismissedScopeVersion && opts.dismissedScopeVersion === dismissTok)
+      ? {
+          targetVersion: targetVer,
+          added: sc.added,
+          summary: sc.summary,
+          ...(sc.manifest_hash ? { manifestHash: sc.manifest_hash } : {}),
+          ...(sc.base_manifest_hash ? { baseManifestHash: sc.base_manifest_hash } : {}),
+        }
       : null
 
   // Remove outcomes (partial / stop_failed / remove_pending).
@@ -663,6 +703,20 @@ export function corraldSectionModel(
         )
       : []
 
+  const autoAddedScopes =
+    !status.admin_disabled &&
+    mode !== 'off' &&
+    Array.isArray(status.auto_added_scopes)
+      ? status.auto_added_scopes.filter(
+          (entry) =>
+            entry &&
+            Array.isArray(entry.added) &&
+            entry.added.length > 0 &&
+            typeof entry.at === 'number' &&
+            Number.isFinite(entry.at),
+        )
+      : []
+
   return {
     mode,
     poll,
@@ -680,6 +734,7 @@ export function corraldSectionModel(
     showChangelogLink: !status.admin_disabled,
     showFiles,
     perfComparison,
+    autoAddedScopes,
     rssMb,
     uptimeSec,
     otherUsers,
@@ -1611,5 +1666,234 @@ export function createCorraldHintController(deps: CorraldHintControllerDeps): Co
       cancelClaim()
       clearAllDismisses()
     },
+  }
+}
+
+export interface ScopeItemLabelSpec {
+  exactKey: string
+  genericKey?: string
+  params?: Record<string, string>
+  fallback: string
+}
+
+// Maps a manifest scope item (as returned by proto.ScopeGrew) to its exact
+// i18n key and an optional generic parameterized fallback key.
+export function scopeItemLabelSpec(item: string): ScopeItemLabelSpec {
+  const raw = (item ?? '').trim()
+  const exactKey = 'corrald.scope.' + raw
+  if (raw.startsWith('reads:agent-logs:')) {
+    const name = raw.slice('reads:agent-logs:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.agentLogs', params: { name }, fallback: raw }
+  } else if (raw.startsWith('reads:pane-screen:')) {
+    const name = raw.slice('reads:pane-screen:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.paneScreen', params: { name }, fallback: raw }
+  } else if (raw.startsWith('reads:env:')) {
+    const name = raw.slice('reads:env:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.env', params: { name }, fallback: raw }
+  } else if (raw.startsWith('actions:')) {
+    const name = raw.slice('actions:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.action', params: { name }, fallback: raw }
+  } else if (raw.startsWith('writes:')) {
+    const name = raw.slice('writes:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.write', params: { name }, fallback: raw }
+  } else if (raw.startsWith('egress:')) {
+    const name = raw.slice('egress:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.egress', params: { name }, fallback: raw }
+  } else if (raw.startsWith('optional:')) {
+    const name = raw.slice('optional:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.optional', params: { name }, fallback: raw }
+  } else if (raw.startsWith('schema:')) {
+    const version = raw.slice('schema:'.length).trim()
+    if (version) return { exactKey, genericKey: 'corrald.scope.generic.schema', params: { version }, fallback: raw }
+  }
+  return { exactKey, fallback: raw }
+}
+
+// Formats a manifest scope item into plain human-readable text using the
+// provided i18n lookup callback (returning null when a key is not defined).
+export function formatScopeItem(
+  item: string,
+  lookup?: (key: string, params?: Record<string, string>) => string | null,
+): string {
+  const spec = scopeItemLabelSpec(item)
+  if (lookup) {
+    const exact = lookup(spec.exactKey)
+    if (exact !== null) return exact
+    if (spec.genericKey) {
+      const generic = lookup(spec.genericKey, spec.params)
+      if (generic !== null) return generic
+    }
+  }
+  return spec.fallback
+}
+
+export const CORRALD_SCOPE_DISMISSED_KEY = 'corral.corraldScopeDismissed'
+
+export function parseDismissedScopeMap(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim() !== '') {
+        out[k] = v
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function scopeDismissVersionToken(
+  targetVersion: string | undefined,
+  manifestHash?: string | undefined,
+): string {
+  const v = (targetVersion ?? '').trim() || '__pending__'
+  const h = (manifestHash ?? '').trim()
+  return h ? `${v}@${h}` : v
+}
+
+export function isScopeChangeDismissed(
+  dismissed: Record<string, string>,
+  hostId: number,
+  targetVersion: string | undefined,
+  manifestHash?: string | undefined,
+): boolean {
+  if (!hostId || hostId <= 0) return false
+  const stored = dismissed[String(hostId)]
+  if (!stored) return false
+  return stored === scopeDismissVersionToken(targetVersion, manifestHash)
+}
+
+export function dismissScopeChangeVersion(
+  dismissed: Record<string, string>,
+  hostId: number,
+  targetVersion: string | undefined,
+  manifestHash?: string | undefined,
+): Record<string, string> {
+  if (!hostId || hostId <= 0) return { ...dismissed }
+  return {
+    ...dismissed,
+    [String(hostId)]: scopeDismissVersionToken(targetVersion, manifestHash),
+  }
+}
+
+export function filterVisibleScopeChanges(
+  changes: readonly CorraldPendingScopeChange[],
+  dismissed: Record<string, string>,
+): CorraldPendingScopeChange[] {
+  return changes.filter(
+    (c) =>
+      c &&
+      typeof c.host_id === 'number' &&
+      c.host_id > 0 &&
+      Array.isArray(c.added) &&
+      c.added.length > 0 &&
+      !isScopeChangeDismissed(dismissed, c.host_id, c.target_version, c.manifest_hash),
+  )
+}
+
+// Separates auto-extended low-risk scope update notices (shown as dismissible
+// app-wide banners until the user closes them) from standard update toasts.
+export function splitCorraldUpdateNotices(notices: readonly CorraldUpdateNotice[]): {
+  autoScope: CorraldUpdateNotice[]
+  standard: CorraldUpdateNotice[]
+} {
+  const autoScope: CorraldUpdateNotice[] = []
+  const standard: CorraldUpdateNotice[] = []
+  for (const n of notices) {
+    if (!n || typeof n.id !== 'number') continue
+    if (n.success && Array.isArray(n.added_scope) && n.added_scope.length > 0) {
+      autoScope.push(n)
+    } else {
+      standard.push(n)
+    }
+  }
+  return { autoScope, standard }
+}
+
+export interface CollapsedAutoScopeBanner {
+  kind: 'single' | 'multi'
+  hostCount: number
+  noticeIds: number[]
+  hostId?: number
+  hostName?: string
+  addedScope?: string[]
+}
+
+// Collapses multiple auto-extended low-risk scope notices into a single compact
+// banner when more than one host is affected, keeping a single-host notice
+// detailed with a direct link to that host.
+export function collapseAutoScopeNotices(notices: readonly CorraldUpdateNotice[]): CollapsedAutoScopeBanner | null {
+  if (!notices.length) return null
+  const noticeIds: number[] = []
+  const hostMap = new Map<number, { hostName: string; added: string[] }>()
+  for (const n of notices) {
+    if (!n || typeof n.id !== 'number') continue
+    noticeIds.push(n.id)
+    const existing = hostMap.get(n.host_id)
+    if (!existing) {
+      hostMap.set(n.host_id, {
+        hostName: n.host_name || `#${n.host_id}`,
+        added: Array.isArray(n.added_scope) ? [...n.added_scope] : [],
+      })
+    } else {
+      if (n.host_name && existing.hostName.startsWith('#')) existing.hostName = n.host_name
+      if (Array.isArray(n.added_scope)) {
+        for (const item of n.added_scope) {
+          if (!existing.added.includes(item)) existing.added.push(item)
+        }
+      }
+    }
+  }
+  if (noticeIds.length === 0 || hostMap.size === 0) return null
+  if (hostMap.size === 1) {
+    const [[hostId, info]] = hostMap.entries()
+    return {
+      kind: 'single',
+      hostCount: 1,
+      noticeIds,
+      hostId,
+      hostName: info.hostName,
+      addedScope: info.added,
+    }
+  }
+  return {
+    kind: 'multi',
+    hostCount: hostMap.size,
+    noticeIds,
+  }
+}
+
+export interface CollapsedConsentBanner {
+  kind: 'single' | 'multi'
+  hostCount: number
+  items: CorraldPendingScopeChange[]
+  single?: CorraldPendingScopeChange
+}
+
+// Collapses multiple pending high-risk scope consent prompts into one compact
+// banner with a link to the hosts page so the top bar stays at most two rows.
+export function collapsePendingScopeChanges(
+  changes: readonly CorraldPendingScopeChange[],
+): CollapsedConsentBanner | null {
+  const valid = changes.filter(
+    (c) => c && typeof c.host_id === 'number' && c.host_id > 0 && Array.isArray(c.added) && c.added.length > 0,
+  )
+  if (valid.length === 0) return null
+  if (valid.length === 1) {
+    return {
+      kind: 'single',
+      hostCount: 1,
+      items: valid,
+      single: valid[0],
+    }
+  }
+  return {
+    kind: 'multi',
+    hostCount: valid.length,
+    items: valid,
   }
 }

@@ -18,6 +18,7 @@ import {
   buildDiagnostics,
   classifyDeleteHostCleanup,
   corraldFailureKind,
+  formatScopeItem as formatScopeItemLogic,
   hasInstalledCorrald,
   otherUsersCount,
   type CorraldFailureKind,
@@ -126,9 +127,7 @@ export function corraldFailureText(
 
 // Human-readable label for a manifest scope item (reads/actions/writes/egress/budget/optional).
 export function formatScopeItem(item: string): string {
-  const key = 'corrald.scope.' + item
-  if (hasKey(key)) return t(key as I18nKey)
-  return item
+  return formatScopeItemLogic(item, (key, params) => (hasKey(key) ? t(key as I18nKey, params) : null))
 }
 
 export function formatCapName(cap: string): string {

@@ -545,6 +545,14 @@ func VersionCommand(binPath string) string {
 `, "BIN", binPath)
 }
 
+// ManifestCommand runs `<bin> manifest` to inspect an installed binary's
+// declared capability manifest before starting it.
+func ManifestCommand(binPath string) string {
+	return shellScript(`if [ ! -x "$BIN" ]; then echo "error=not_installed"; exit 1; fi
+"$BIN" manifest
+`, "BIN", binPath)
+}
+
 // StatusCommand runs `<bin> status`.
 func StatusCommand(binPath string) string {
 	return shellScript(`if [ ! -x "$BIN" ]; then echo "result=ok"; echo "state=not_installed"; exit 0; fi

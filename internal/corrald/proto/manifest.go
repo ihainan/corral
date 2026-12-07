@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // ManifestSchema is the current schema version of Manifest.
@@ -201,6 +202,124 @@ func ScopeGrew(old, next Manifest) []string {
 
 	added = append(added, diffAdded("optional", old.Optional, next.Optional)...)
 	return added
+}
+
+// ScopeRisk classifies the risk level of a single scope addition string
+// returned by ScopeGrew.
+type ScopeRisk string
+
+const (
+	ScopeRiskLow  ScopeRisk = "low"
+	ScopeRiskHigh ScopeRisk = "high"
+)
+
+var secretEnvNameTokens = []string{
+	"TOKEN",
+	"KEY",
+	"SECRET",
+	"PASS", // PASSWORD, PASSWD, PASSPHRASE, FOO_PASS
+	"PRIVATE",
+	"CERT",
+	"AUTH",
+	"CREDENTIAL",
+	"COOKIE",
+	"SESSION_ID",
+}
+
+// ClassifyScopeItem classifies an added scope item (as returned by ScopeGrew)
+// as ScopeRiskLow or ScopeRiskHigh.
+//
+// Low risk (eligible for automatic update with user notification):
+//   - "reads:agent-logs:<agent>" (non-empty <agent>)
+//   - "reads:pane-screen:<kind>" (non-empty <kind>)
+//   - "reads:env:<NAME>" (non-empty <NAME>) unless NAME contains any
+//     secret-looking substring (TOKEN, KEY, SECRET, PASS, PRIVATE, CERT, AUTH,
+//     CREDENTIAL, COOKIE, SESSION_ID, case-insensitive).
+//
+// High risk (requires explicit user consent): everything else, including schema
+// bumps, actions, writes, egress, budget increases, optional items, other reads
+// (such as "reads:proc"), and secret-looking env names.
+func ClassifyScopeItem(item string) ScopeRisk {
+	if agent, ok := strings.CutPrefix(item, "reads:agent-logs:"); ok {
+		if strings.TrimSpace(agent) != "" {
+			return ScopeRiskLow
+		}
+		return ScopeRiskHigh
+	}
+	if kind, ok := strings.CutPrefix(item, "reads:pane-screen:"); ok {
+		if strings.TrimSpace(kind) != "" {
+			return ScopeRiskLow
+		}
+		return ScopeRiskHigh
+	}
+	if name, ok := strings.CutPrefix(item, "reads:env:"); ok {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return ScopeRiskHigh
+		}
+		upper := strings.ToUpper(name)
+		for _, tok := range secretEnvNameTokens {
+			if strings.Contains(upper, tok) {
+				return ScopeRiskHigh
+			}
+		}
+		return ScopeRiskLow
+	}
+	return ScopeRiskHigh
+}
+
+// AllScopeItemsLowRisk reports whether added is non-empty and every item in
+// added is classified as ScopeRiskLow.
+func AllScopeItemsLowRisk(added []string) bool {
+	if len(added) == 0 {
+		return false
+	}
+	for _, item := range added {
+		if ClassifyScopeItem(item) != ScopeRiskLow {
+			return false
+		}
+	}
+	return true
+}
+
+// ExtendManifestWithLowRisk returns the union of old and the low-risk read
+// items present in actual that are not already in old, along with the sorted
+// list of actually added scope item strings (as returned by ScopeGrew).
+//
+// It only extends when ScopeGrew(old, actual) is non-empty and every added
+// item is ScopeRiskLow. It never adds high-risk items, never removes
+// previously consented items, and never lowers Schema or Budget fields (so
+// crash rollbacks to an earlier version remain within consented scope).
+func ExtendManifestWithLowRisk(old, actual Manifest) (Manifest, []string) {
+	added := ScopeGrew(old, actual)
+	if !AllScopeItemsLowRisk(added) {
+		return old, nil
+	}
+	next := Manifest{
+		Schema:   old.Schema,
+		Reads:    nonNilSlice(old.Reads),
+		Actions:  nonNilSlice(old.Actions),
+		Writes:   nonNilSlice(old.Writes),
+		Egress:   nonNilSlice(old.Egress),
+		Budget:   old.Budget,
+		Optional: nonNilSlice(old.Optional),
+	}
+	seenReads := make(map[string]struct{}, len(next.Reads))
+	for _, r := range next.Reads {
+		seenReads[r] = struct{}{}
+	}
+	for _, item := range added {
+		raw, ok := strings.CutPrefix(item, "reads:")
+		if !ok || raw == "" {
+			continue
+		}
+		if _, dup := seenReads[raw]; dup {
+			continue
+		}
+		seenReads[raw] = struct{}{}
+		next.Reads = append(next.Reads, raw)
+	}
+	return next, added
 }
 
 func diffAdded(prefix string, oldItems, nextItems []string) []string {

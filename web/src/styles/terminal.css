@@ -8,6 +8,7 @@ html.term-mode body { position: fixed; inset: 0; }
 
 .term-root {
   position: fixed; top: 0; left: 0; right: 0; height: 100dvh;
+  padding-top: var(--corrald-banner-h, 0px);
   display: flex; flex-direction: column;
   background: var(--term-bg); color: var(--term-fg);
 }
@@ -54,13 +55,15 @@ html.term-mode body { position: fixed; inset: 0; }
     }
   }
 }
-.term-root.wb-on { padding: 0 0 var(--wb-status) var(--wb-rail); }
+.term-root.wb-on { padding: var(--corrald-banner-h, 0px) 0 var(--wb-status) var(--wb-rail); }
 /* (The workbench agents layout: sidebar full-height on the left beside the rail, tabs + conversation on the right.) */
 .wb-agent-layout { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
 .wb-side-slot { display: contents; }
 .wb-agent-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .wb-agent-main > .term-bar { padding-left: 0; }
 .wb-agent-layout > .convo-side { padding-top: env(safe-area-inset-top, 0px); }
+html.has-corrald-banner .wb-agent-layout > .convo-side { padding-top: 0; }
+html.has-corrald-banner .term-bar { padding-top: 0; }
 /* (The status bar under them keeps the home indicator's strip (--wb-status): none kept again — review E, 11-24) */
 .term-root.wb-on .convo-dock, .term-root.wb-on .keybar { padding-bottom: 6px; }
 .term-root.wb-on .term-ended { padding-bottom: 8px; }
