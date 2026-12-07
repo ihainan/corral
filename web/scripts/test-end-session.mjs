@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const sessionNameSrc = readFileSync(fileURLToPath(new URL('../src/terminal/sessionName.ts', import.meta.url)), 'utf8')
 const endPolicySrc = readFileSync(fileURLToPath(new URL('../src/terminal/endSessionPolicy.ts', import.meta.url)), 'utf8')

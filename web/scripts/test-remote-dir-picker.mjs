@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 // 1. Unit tests for pure helpers in remoteDirPickerLogic.ts.
 const logicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/remoteDirPickerLogic.ts', import.meta.url)), 'utf8')

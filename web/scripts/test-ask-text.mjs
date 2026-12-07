@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const dataPath = fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url))
 const askData = JSON.parse(readFileSync(dataPath, 'utf8'))

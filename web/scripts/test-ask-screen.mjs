@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 // Lightweight TS/TSX loader so we can test askScreen.ts, steadyReply.ts, and
 // askCard.tsx directly under Node without a bundler.
