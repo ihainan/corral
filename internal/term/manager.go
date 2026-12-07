@@ -489,8 +489,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			s.rec = m.NewRecorder(s)
 		}
 		pumps.Add(2)
-		go s.pumpWG(stdout, pumps, 1)
-		go s.pumpWG(stderr, pumps, 1)
+		go s.pumpStream(stdout, pumps, 1, true)
+		go s.pumpStream(stderr, pumps, 1, false)
 		done <- setup{sess: sess, s: s, pumps: pumps, stdin: stdin, input: input, connStop: connStop}
 	}()
 
@@ -966,8 +966,8 @@ func (m *Manager) Reattach(ctx context.Context, s *Session, client *ssh.Client, 
 	s.touchActivity()
 	pumps := &sync.WaitGroup{}
 	pumps.Add(2)
-	go s.pumpWG(st.stdout, pumps, gen)
-	go s.pumpWG(st.stderr, pumps, gen)
+	go s.pumpStream(st.stdout, pumps, gen, false)
+	go s.pumpStream(st.stderr, pumps, gen, false)
 	s.broadcastEventLocked(Event{State: StateRunning, Offset: s.buf.end(), ConnGen: gen}, false)
 	s.mu.Unlock()
 	if releaseInstall != nil {
