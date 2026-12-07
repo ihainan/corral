@@ -597,6 +597,20 @@ func toolInputsMatchSemantically(toolName string, a, b json.RawMessage) bool {
 		pa := extractJSONStringField(a, "notebook_path")
 		pb := extractJSONStringField(b, "notebook_path")
 		return pa != "" && pa == pb
+	case "ExitPlanMode":
+		pa := extractJSONStringField(a, "planFilePath")
+		pb := extractJSONStringField(b, "planFilePath")
+		if pa != "" && pb != "" {
+			return pa == pb
+		}
+		plA := extractJSONStringField(a, "plan")
+		plB := extractJSONStringField(b, "plan")
+		if plA != "" && plB != "" {
+			return plA == plB || strings.HasPrefix(plA, plB) || strings.HasPrefix(plB, plA)
+		}
+		// Claude Code injects plan/planFilePath into hooks after the model emits
+		// an empty {} ExitPlanMode tool_use in the transcript.
+		return true
 	default:
 		return false
 	}

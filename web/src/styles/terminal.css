@@ -3853,6 +3853,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-ask-answers dt { color: var(--term-fg-3); }
 .convo-ask-answers dd { margin: 0; color: var(--term-fg); }
 .convo-ask-plan { max-height: 50vh; overflow: auto; margin: 0; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-line); background: var(--term-chrome); }
+.convo-ask-plan.is-expanded { max-height: 60vh; }
 
 /* What came since it was last read; the way to one's own messages */
 .convo-unread { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-accent-text); }
