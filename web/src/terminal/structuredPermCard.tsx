@@ -4,6 +4,8 @@ import { t } from '../i18n'
 import { OwnBox } from './askCard'
 import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
 import { normalizeInlineText } from './sendText'
+import { StructuredPlanCard } from './structuredPlanCard'
+import { parseStructuredPlanRequest, type ExitPlanApproveMode } from './structuredPlanLogic'
 import {
   areAllQuestionsAnswered,
   buildQuestionAnswersPayload,
@@ -67,6 +69,7 @@ export function StructuredPermissionCard({
   onDone?: (resolvedBy?: string) => void
 }) {
   const questions = parseStructuredAskQuestions(request)
+  const planReq = parseStructuredPlanRequest(request)
   const isSubagent = isSubagentPermissionRequest(request)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -166,6 +169,7 @@ export function StructuredPermissionCard({
     behavior: 'allow' | 'deny'
     message?: string
     answers?: ReturnType<typeof buildQuestionAnswersPayload>
+    mode?: ExitPlanApproveMode
   }) => {
     if (busy) return
     onAct?.()
@@ -208,6 +212,20 @@ export function StructuredPermissionCard({
       <p className="convo-ask-sent" role="status">
         {resolvedStatus}
       </p>
+    )
+  }
+
+  if (planReq) {
+    return (
+      <StructuredPlanCard
+        request={request}
+        planReq={planReq}
+        busy={busy}
+        error={error}
+        onAct={onAct}
+        onSubmit={submitDecision}
+        onRelease={releaseToTerminal}
+      />
     )
   }
 
