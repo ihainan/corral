@@ -464,9 +464,7 @@ export function CorraldSection({
                 <TriangleAlert size={15} />
               </span>
               <div className="corrald-k">
-                {model.scopeChange.targetVersion
-                  ? t('corrald.scopeTitle', { version: model.scopeChange.targetVersion })
-                  : t('corrald.scopeTitleGeneric')}
+                {t('corrald.scopeTitleGeneric')}
                 <small>
                   {model.scopeChange.summary ||
                     t('corrald.scopeInlineSummary', {

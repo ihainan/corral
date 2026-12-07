@@ -39,6 +39,10 @@ func TestHostCodeStaticConstraints(t *testing.T) {
 	allowedOSExecImport := map[string]bool{
 		"internal/corrald/agent/tmux_exec.go": true,
 	}
+	// (The Codex control-socket WebSocket dial: its client can only dial a unix socket; see codex_ws_dial.go.)
+	allowedNetHTTPImport := map[string]bool{
+		"internal/corrald/agent/codex_ws_dial.go": true,
+	}
 	allowedExecCommandContext := map[string]bool{
 		"internal/corrald/agent/tmux_exec.go:run": true,
 	}
@@ -85,7 +89,13 @@ func TestHostCodeStaticConstraints(t *testing.T) {
 					if !allowedOSExecImport[relPath] {
 						t.Errorf("%s imports forbidden package %q (only allowlisted tmux executor may import os/exec)", relPath, p)
 					}
-				case "C", "net/http":
+				case "net/http":
+					if !allowedNetHTTPImport[relPath] {
+						t.Errorf("%s imports forbidden package %q (only the allowlisted Codex unix-socket dial may)", relPath, p)
+					} else {
+						checkUnixOnlyHTTP(t, relPath, file)
+					}
+				case "C":
 					t.Errorf("%s imports forbidden package %q", relPath, p)
 				}
 			}
@@ -162,4 +172,37 @@ func isTestBuildTagged(src string) bool {
 		}
 	}
 	return false
+}
+
+// checkUnixOnlyHTTP holds the one file allowed to import net/http to a client
+// whose transport dials only "unix": no package-level helpers that make
+// requests or serve, no default client or transport.
+func checkUnixOnlyHTTP(t *testing.T, relPath string, file *ast.File) {
+	t.Helper()
+	banned := map[string]bool{"Get": true, "Post": true, "PostForm": true, "Head": true, "NewRequest": true,
+		"NewRequestWithContext": true, "ListenAndServe": true, "ListenAndServeTLS": true, "Serve": true, "ServeTLS": true,
+		"DefaultClient": true, "DefaultTransport": true, "Server": true, "ProxyFromEnvironment": true}
+	sawUnixDial := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok && id.Name == "http" && banned[x.Sel.Name] {
+				t.Errorf("%s uses http.%s; only a unix-socket client is allowed there", relPath, x.Sel.Name)
+			}
+		case *ast.BasicLit:
+			if x.Value == `"unix"` {
+				sawUnixDial = true
+			}
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "DialContext" && len(x.Args) == 3 {
+				if lit, ok := x.Args[1].(*ast.BasicLit); !ok || lit.Value != `"unix"` {
+					t.Errorf("%s dials something other than a unix socket", relPath)
+				}
+			}
+		}
+		return true
+	})
+	if !sawUnixDial {
+		t.Errorf("%s: no unix dial found", relPath)
+	}
 }

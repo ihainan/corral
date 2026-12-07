@@ -2407,15 +2407,17 @@ details.adv > .form { margin-top: 16px; }
 }
 .alert-link:hover { text-decoration: underline; }
 .alert-actions {
-  flex: none; display: flex; gap: 8px; width: 100%; padding: 12px 16px 16px;
+  flex: none; display: flex; flex-wrap: wrap; gap: 8px; width: 100%; padding: 12px 16px 16px;
 }
 .alert-btn {
   flex: 1 1 0; min-width: 0; min-height: 28px; padding: 4px 10px;
   border: 0; border-radius: var(--r-sm); background: var(--bg-active); color: var(--fg);
   font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
-  cursor: pointer; white-space: normal; overflow-wrap: anywhere; text-align: center;
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; text-align: center;
   transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
 }
+/* (A label never breaks inside a button: two that do not fit side by side go one above the other — consent-1207.) */
+.alert-actions > .alert-btn { flex: 1 1 0; min-width: fit-content; }
 .alert-btn:hover:not(:disabled) { background: var(--bg-hover); }
 .alert-btn:disabled { opacity: 0.5; cursor: default; }
 .alert-btn.is-primary { background: var(--accent); color: var(--accent-fg); }

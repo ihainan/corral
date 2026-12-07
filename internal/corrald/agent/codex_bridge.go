@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -493,19 +491,7 @@ func (c *codexSocketClient) dialControlSocket(ctx context.Context) (*websocket.C
 	}
 	assertDeclaredEgress(proto.EgressCodexAppServer)
 
-	dialCtx, cancel := context.WithTimeout(ctx, codexDialTimeout)
-	defer cancel()
-	nd := &net.Dialer{Timeout: codexDialTimeout}
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-				return nd.DialContext(dctx, "unix", c.sockPath)
-			},
-		},
-	}
-	ws, _, err := websocket.Dial(dialCtx, "ws://localhost/", &websocket.DialOptions{
-		HTTPClient: httpClient,
-	})
+	ws, err := dialCodexUnixWebSocket(ctx, c.sockPath, codexDialTimeout)
 	if err != nil {
 		return nil, err
 	}

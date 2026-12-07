@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:3b773994808f -->
+<!-- i18n-source: docs/operations.md sha256:09314244e965 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -156,7 +156,7 @@ docker start corral
 
 ### 回答卡片被拒与排查
 
-- **结构化审批钩子（`permission_hook` / `permission_hook_subagent`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）和常规工具审批，不再依赖终端按键。当 `corrald` 同时声明 `permission_hook_subagent` 时，Corral 会传入 `--subagent-hold <秒>`（可在**设置 → 对话与智能体 → 子智能体审批在网页等待**中按用户配置，默认 `30` 秒，`0` 为不等待、上限 `600` 秒，修改后对之后启动的智能体生效），让子智能体的审批与提问也以带来源标识的卡片形式出现在父对话（及已打开的子智能体线程）中，附带倒计时与**转到终端处理**按钮，并在等待期间发送提醒通知。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。`ExitPlanMode`、在 Corral 之外启动的会话以及未启用 `corrald` 的主机（以及未声明 `permission_hook_subagent` 的旧版 `corrald` 或将子智能体等待设为 `0` 时的子智能体提示）保持终端屏幕路径不变（当钩子超时、点击转到终端处理或断开时，卡片也会自动切回屏幕路径）。已由钩子拦截并在超时或点击**转到终端处理**后移交终端的子智能体请求，在 15 分钟内仍可通过带来源标识的屏幕卡片作答（每次释放限作答一次，按工具、关键输入与子智能体类型精确匹配；若有两条已释放请求同时匹配同一提示，则在终端中作答）。
+- **结构化审批钩子（`permission_hook` / `permission_hook_subagent`）**：当主机上的 `corrald` 声明支持 `permission_hook` 能力时，由 Corral 启动的 Claude Code 会话会在启动命令中通过 `--settings` 内联传入一个 `PermissionRequest` 审批钩子，以便通过结构化 JSON 直接回答主智能体的提问（`AskUserQuestion`）、计划确认（`ExitPlanMode`）和常规工具审批，不再依赖终端按键。对于主智能体的 `ExitPlanMode`，Corral 会在可折叠的 Markdown 卡片中渲染计划正文，将批准选项映射为带 `updatedInput` 和会话级 `setMode`（按会话可用模式提供 `acceptEdits`、`default`、`auto` 或 `bypassPermissions`）的 `allow`，将**继续规划**映射为带可选修改意见的 `deny`；计划超过 256 KiB 钩子上限时仅展示开头并提示其余部分在终端查看（批准时仍回传完整未截断的原始计划输入）。当 `corrald` 同时声明 `permission_hook_subagent` 时，Corral 会传入 `--subagent-hold <秒>`（可在**设置 → 对话与智能体 → 子智能体审批在网页等待**中按用户配置，默认 `30` 秒，`0` 为不等待、上限 `600` 秒，修改后对之后启动的智能体生效），让子智能体的审批与提问也以带来源标识的卡片形式出现在父对话（及已打开的子智能体线程）中，附带倒计时与**转到终端处理**按钮，并在等待期间发送提醒通知。不会在主机上写入任何设置或配置文件（如 `~/.claude/settings.json`），`corrald` 仅照常写入自身日志（`corrald.log`），你自行启动的 Claude Code 会话不受影响。子智能体的 `ExitPlanMode`、`EnterPlanMode`、在 Corral 之外启动的会话以及未启用 `corrald` 的主机（以及未声明 `permission_hook_subagent` 的旧版 `corrald` 或将子智能体等待设为 `0` 时的子智能体提示）保持终端屏幕路径不变（当钩子超时、点击转到终端处理或断开时，卡片也会自动切回屏幕路径）。已由钩子拦截并在超时或点击**转到终端处理**后移交终端的子智能体请求，在 15 分钟内仍可通过带来源标识的屏幕卡片作答（每次释放限作答一次，按工具、关键输入与子智能体类型精确匹配；若有两条已释放请求同时匹配同一提示，则在终端中作答）。
 
   已知限制：
   - 主机上同一账号下的进程可以通过本地 `corrald` 套接字读取并作答待处理请求。
@@ -165,8 +165,9 @@ docker start corral
   - 如果智能体所在窗口被移到另一个 `tmux` 会话，它的卡片仍留在原 `tmux` 会话中。
   - 题干完全相同的多个问题会共用同一个答案，因为 Claude Code 以题干文本作为答案的键。
   - 同一轮次中并行发起的两条完全相同的命令，它们的卡片可能会互相错位。
+  - `ExitPlanMode` 的终端专属操作（例如按 `Ctrl+G` 用编辑器修改计划文件，或开启 `showClearContextOnPlanAccept` 时的清空上下文并批准）无法通过钩子触发；需要时可点击**转到终端处理**。超过 256 KiB 的计划在卡片中只显示开头，超过 2 MiB 的计划直接回退到终端屏幕路径。
   - 主密钥轮换完成并移除旧密钥后，轮换前启动的智能体会继续正常运行，但它们的提问会改为显示基于终端屏幕的卡片，直到重启这些智能体为止。
-- **Codex app-server 结构化审批与提问（`codex_app_server`）**：当主机上的 `corrald` 声明支持 `codex_app_server` 能力，且用户已在主机页面同意清单中的 `reads:codex-app-server` 与 `egress:codex-app-server` 权限项时，`corrald` **仅在 Corral 已知的 Codex 对话运行期间**通过 WebSocket 连接当前用户的 Codex app-server 守护进程控制套接字（`~/.codex/app-server-control/app-server-control.sock`，或 `$CODEX_HOME` 下的对应路径）。不会修改任何用户配置文件（如 `~/.codex/config.toml`），Corral 启动 Codex 时仅传入 `--model`、`--worktree`、`resume` 或 `fork` 以保持守护进程模式开启。连接后会对已识别的线程执行 `thread/resume` 回放待处理请求，并以结构化卡片呈现命令审批（展示目录、命令与原因）、文件修改审批（展示文件列表与差异）、1–3 题提问（`requestUserInput`）、运行时权限申请以及简单表单型 MCP 补充信息请求，提供**允许 / 本会话都允许 / 拒绝 / 取消本轮**选项。采用先答先生效：在终端作答后会通过 `serverRequest/resolved` 广播关闭网页卡片，在网页作答后 TUI 弹窗也会随之关闭；审批决定记入 `session.permission_answer` 审计日志（`agent: "codex"`），不记录命令或回答正文。对话结束或断开时，`corrald` 会调用 `thread/unsubscribe`，在无活跃 Codex 窗格时关闭控制套接字连接。
+- **Codex app-server 结构化审批与提问（`codex_app_server`）**：当主机上的 `corrald` 声明支持 `codex_app_server` 能力，且用户已在主机页面同意清单中的 `reads:codex-app-server` 与 `egress:codex-app-server` 权限项时，`corrald` **仅在 Corral 已知的 Codex 对话运行期间**通过 WebSocket 连接当前用户的 Codex app-server 守护进程控制套接字（`~/.codex/app-server-control/app-server-control.sock`，或 `$CODEX_HOME` 下的对应路径）。这个连接只指向本机的这个 unix 套接字，`corrald` 依然不监听网络端口，除网关外也不发起任何网络连接。不会修改任何用户配置文件（如 `~/.codex/config.toml`），Corral 启动 Codex 时仅传入 `--model`、`--worktree`、`resume` 或 `fork` 以保持守护进程模式开启。连接后会对已识别的线程执行 `thread/resume` 回放待处理请求，并以结构化卡片呈现命令审批（展示目录、命令与原因）、文件修改审批（展示文件列表与差异）、1–3 题提问（`requestUserInput`）、运行时权限申请以及简单表单型 MCP 补充信息请求，提供**允许 / 本会话都允许 / 拒绝 / 取消本轮**选项。采用先答先生效：在终端作答后会通过 `serverRequest/resolved` 广播关闭网页卡片，在网页作答后 TUI 弹窗也会随之关闭；审批决定记入 `session.permission_answer` 审计日志（`agent: "codex"`），不记录命令或回答正文。对话结束或断开时，`corrald` 会调用 `thread/unsubscribe`，在无活跃 Codex 窗格时关闭控制套接字连接。
 
   已知限制：
   - 以内嵌模式启动的 Codex 会话（使用 `--no-daemon`、`--profile`、`--strict-config`、`--dangerously-bypass-hook-trust` 或非 `features.*` 的 `-c` 覆盖参数）不经过守护进程控制套接字，将自动回退到终端屏幕路径。

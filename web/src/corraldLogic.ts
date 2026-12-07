@@ -1690,6 +1690,10 @@ export function scopeItemLabelSpec(item: string): ScopeItemLabelSpec {
   } else if (raw.startsWith('reads:env:')) {
     const name = raw.slice('reads:env:'.length).trim()
     if (name) return { exactKey, genericKey: 'corrald.scope.generic.env', params: { name }, fallback: raw }
+  } else if (raw.startsWith('reads:')) {
+    // (Any other read without a label of its own: a sentence, never the raw id — consent-1207.)
+    const name = raw.slice('reads:'.length).trim()
+    if (name) return { exactKey, genericKey: 'corrald.scope.generic.read', params: { name }, fallback: raw }
   } else if (raw.startsWith('actions:')) {
     const name = raw.slice('actions:'.length).trim()
     if (name) return { exactKey, genericKey: 'corrald.scope.generic.action', params: { name }, fallback: raw }

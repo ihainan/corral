@@ -30,11 +30,15 @@ var defaultChangelog = []ChangelogEntry{
 			"从 Corral 启动的 Claude Code，提问和工具审批直接通过它的审批接口送到网页，卡片显示要批准的全部内容；在终端里先回答，网页上的卡片会自动收起。",
 			"子智能体的审批也能在网页上回答；等待多久转到终端可在「设置 → 对话与智能体」里调整。",
 			"新版本如果只新增低风险的读取范围，会自动更新并告诉你新增了什么；需要更多权限时，会在页面顶部请你确认。",
+			"Claude Code 写好计划后，可以在网页上直接看到完整计划并选择批准方式，或附上意见让它继续规划。",
+			"Codex 要运行命令、改文件或向你提问时，网页上会出现对应的卡片，可以允许、本会话都允许、拒绝或取消本轮；这需要你在主机页同意新增的两项 Codex 权限。",
 		},
 		En: []string{
 			"For Claude Code started from Corral, questions and tool approvals now reach the page through its approval hook, and the card shows everything being approved. Answering in the terminal first closes the card.",
 			"Subagent approvals can be answered on the page too; how long they wait before moving to the terminal is set in Settings → Chat & Agents.",
 			"A release that only adds low-risk read access now updates automatically and tells you what was added; one that needs more asks you at the top of the page.",
+			"When Claude Code finishes a plan, the page shows the whole plan and lets you approve it the way the terminal does, or send feedback and keep planning.",
+			"When Codex wants to run a command, change files or ask you something, the page shows a card to allow it, allow it for the session, decline, or cancel the turn. This needs your OK for two new Codex permissions on the host page.",
 		},
 	},
 	{
