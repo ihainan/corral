@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const srcPath = fileURLToPath(new URL('../src/terminal/subscriptions.ts', import.meta.url))
 const src = readFileSync(srcPath, 'utf8')

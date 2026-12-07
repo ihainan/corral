@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const sendTextPath = fileURLToPath(new URL('../src/terminal/sendText.ts', import.meta.url))
 const sendTextSrc = readFileSync(sendTextPath, 'utf8')
