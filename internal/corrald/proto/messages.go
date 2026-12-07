@@ -28,6 +28,7 @@ const (
 	MethodPermissionList     = "permission.list"
 	MethodPermissionDecide   = "permission.decide"
 	MethodPermissionRelease  = "permission.release"
+	MethodCodexWatchThreads  = "codex.watch_threads"
 )
 
 // Server-pushed event names.
@@ -98,11 +99,15 @@ const (
 	// agent_id / agent_type attribution, and explicit release-to-terminal
 	// (`permission.release`).
 	FeaturePermissionHookSubagent = "permission_hook_subagent"
+	// FeatureCodexAppServer indicates the daemon supports bridging structured
+	// approval and question requests from the local Codex app-server daemon
+	// control socket for Corral-known Codex threads (`codex.watch_threads`).
+	FeatureCodexAppServer = "codex_app_server"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

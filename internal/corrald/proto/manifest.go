@@ -23,6 +23,7 @@ const (
 	ReadAgentLogsPi       = "agent-logs:pi"
 	ReadPaneScreenTmux    = "pane-screen:tmux"
 	ReadPaneScreenHerdr   = "pane-screen:herdr"
+	ReadCodexAppServer    = "codex-app-server"
 
 	// Declared environment variable reads. Only these variables are inspected
 	// from target /proc/<pid>/environ (and /proc/self/environ where needed);
@@ -51,7 +52,8 @@ const (
 
 	WriteSelf = "self"
 
-	EgressGateway = "gateway"
+	EgressGateway        = "gateway"
+	EgressCodexAppServer = "codex-app-server"
 )
 
 // Budget declares the upper resource envelope promised by a corrald build.
@@ -88,6 +90,7 @@ func DefaultManifest() Manifest {
 			ReadAgentLogsPi,
 			ReadPaneScreenTmux,
 			ReadPaneScreenHerdr,
+			ReadCodexAppServer,
 			ReadEnvClaudeConfigDir,
 			ReadEnvCodexHome,
 			ReadEnvHerdrPaneID,
@@ -115,6 +118,7 @@ func DefaultManifest() Manifest {
 		},
 		Egress: []string{
 			EgressGateway,
+			EgressCodexAppServer,
 		},
 		Budget: Budget{
 			RSSMB:  50,
@@ -139,6 +143,16 @@ func IsDeclaredRead(category string) bool {
 func IsDeclaredAction(category string) bool {
 	for _, a := range DefaultManifest().Actions {
 		if a == category {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDeclaredEgress reports whether category is present in DefaultManifest().Egress.
+func IsDeclaredEgress(category string) bool {
+	for _, e := range DefaultManifest().Egress {
+		if e == category {
 			return true
 		}
 	}

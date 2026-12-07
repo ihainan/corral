@@ -23,15 +23,17 @@ type connWatchState struct {
 // Service wires Locator, PathValidator, Tails, MessageTails, Watcher,
 // PaneSender, and PermissionRegistry into a corrald daemon.Server.
 type Service struct {
-	srv     *daemon.Server
-	locator *Locator
-	val     *PathValidator
-	watcher *Watcher
-	sender  *PaneSender
-	perms   *PermissionRegistry
+	srv         *daemon.Server
+	locator     *Locator
+	val         *PathValidator
+	watcher     *Watcher
+	sender      *PaneSender
+	perms       *PermissionRegistry
+	codexBridge *CodexBridge
 
 	watchMu    sync.Mutex
 	watchConns map[*daemon.Conn]*connWatchState
+	codexConns map[*daemon.Conn]chan struct{}
 }
 
 // ServiceOptions overrides default host paths or watcher parameters (mainly for
@@ -46,6 +48,7 @@ type ServiceOptions struct {
 	PermissionHoldTimeout         time.Duration
 	PermissionSubagentHoldTimeout time.Duration
 	PermissionPollInterval        time.Duration
+	CodexSocketPathFn             func(codexHome string) string
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -134,14 +137,26 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	})
 	sender.SetPermissions(perms)
 
+	codexBridge := NewCodexBridge(CodexBridgeOptions{
+		Home:         locOpts.Home,
+		UID:          valUID,
+		CheckUID:     opts.CodexSocketPathFn == nil,
+		Reader:       loc.rd,
+		Perms:        perms,
+		Logger:       srv.Logger(),
+		SocketPathFn: opts.CodexSocketPathFn,
+	})
+
 	svc = &Service{
-		srv:        srv,
-		locator:    loc,
-		val:        val,
-		watcher:    watcher,
-		sender:     sender,
-		perms:      perms,
-		watchConns: make(map[*daemon.Conn]*connWatchState),
+		srv:         srv,
+		locator:     loc,
+		val:         val,
+		watcher:     watcher,
+		sender:      sender,
+		perms:       perms,
+		codexBridge: codexBridge,
+		watchConns:  make(map[*daemon.Conn]*connWatchState),
+		codexConns:  make(map[*daemon.Conn]chan struct{}),
 	}
 
 	srv.Register(proto.MethodAgentLocate, daemon.MethodOptions{}, svc.handleLocate)
@@ -154,6 +169,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodPermissionList, daemon.MethodOptions{}, svc.handlePermissionList)
 	srv.Register(proto.MethodPermissionDecide, daemon.MethodOptions{}, svc.handlePermissionDecide)
 	srv.Register(proto.MethodPermissionRelease, daemon.MethodOptions{}, svc.handlePermissionRelease)
+	srv.Register(proto.MethodCodexWatchThreads, daemon.MethodOptions{}, svc.handleCodexWatchThreads)
 
 	srv.RegisterHealthCheck("locate", svc.healthLocate)
 	srv.RegisterHealthCheck("tails", svc.healthTails)
@@ -172,11 +188,18 @@ func (s *Service) close() {
 	for c := range s.watchConns {
 		conns = append(conns, c)
 	}
+	for c, stopCh := range s.codexConns {
+		close(stopCh)
+		delete(s.codexConns, c)
+	}
 	s.watchMu.Unlock()
 	for _, c := range conns {
 		s.detachWatchConn(c)
 	}
 	s.watcher.Stop()
+	if s.codexBridge != nil {
+		s.codexBridge.Close()
+	}
 	if s.perms != nil {
 		s.perms.Close()
 	}
@@ -196,6 +219,54 @@ func (s *Service) Sender() *PaneSender { return s.sender }
 
 // Permissions returns the service's underlying PermissionRegistry.
 func (s *Service) Permissions() *PermissionRegistry { return s.perms }
+
+// CodexBridge returns the service's underlying CodexBridge.
+func (s *Service) CodexBridge() *CodexBridge { return s.codexBridge }
+
+func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	var p proto.CodexWatchThreadsParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	if s.codexBridge == nil {
+		return proto.CodexWatchThreadsResult{}, nil
+	}
+	if c != nil {
+		select {
+		case <-c.Done():
+			s.codexBridge.DetachConn(c)
+			return proto.CodexWatchThreadsResult{}, nil
+		default:
+		}
+		s.watchMu.Lock()
+		if len(p.Threads) > 0 {
+			if _, watching := s.codexConns[c]; !watching {
+				stopCh := make(chan struct{})
+				s.codexConns[c] = stopCh
+				go func(conn *daemon.Conn, stop <-chan struct{}) {
+					select {
+					case <-conn.Done():
+						s.watchMu.Lock()
+						if s.codexConns[conn] == stopCh {
+							delete(s.codexConns, conn)
+						}
+						s.watchMu.Unlock()
+						s.codexBridge.DetachConn(conn)
+					case <-stop:
+					}
+				}(c, stopCh)
+			}
+		} else if stopCh, watching := s.codexConns[c]; watching {
+			delete(s.codexConns, c)
+			close(stopCh)
+		}
+		s.watchMu.Unlock()
+	}
+	n := s.codexBridge.UpdateConn(c, p.Threads)
+	return proto.CodexWatchThreadsResult{WatchedThreads: n}, nil
+}
 
 func (s *Service) handlePermissionRegister(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	if adm, ok := ctx.Value(permAdmittedKey{}).(*permAdmission); ok && adm != nil {

@@ -315,6 +315,7 @@ export interface ConvoBind {
 
 export interface ConvoPermissionRequest {
   id: string
+  agent_kind?: string
   tool_name: string
   tool_input?: unknown
   permission_mode?: string
@@ -327,6 +328,7 @@ export interface ConvoPermissionRequest {
 
 export interface ConvoPermissionOutcome {
   id: string
+  agent_kind?: string
   tool_name: string
   agent_id?: string
   agent_type?: string

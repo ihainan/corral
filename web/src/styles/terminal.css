@@ -2785,6 +2785,7 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 .convo-ask-field-label { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); overflow-wrap: anywhere; }
 .convo-ask-field-label.is-raw { font-family: var(--font-mono); }
 .convo-ask-field > p.convo-ask-desc { margin: 0; white-space: pre-wrap; }
+.convo-ask-check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); cursor: pointer; }
 .convo-ask-expand-btn { font-size: var(--fs-note); line-height: var(--lh-note); flex-shrink: 0; }
 .convo-ask-unread { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-warn-text); }
 .convo-ask-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; max-width: 100%; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-warn-text, var(--warn)); background: color-mix(in srgb, var(--term-warn-text, var(--warn)) 8%, transparent); }
