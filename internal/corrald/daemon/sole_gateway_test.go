@@ -29,10 +29,18 @@ func randomHexMid(t *testing.T) string {
 	return hex.EncodeToString(b[:])
 }
 
+func soleGWTestTmpBase() string {
+	tb := os.TempDir()
+	if tb != "" && tb != "/tmp" && len(filepath.Join(tb, "corrald-4294967295-00000000", "corrald.sock")) <= MaxSocketPath {
+		return tb
+	}
+	return ""
+}
+
 func startTestServerForSoleGW(t *testing.T, home, mid string) (*Server, *Layout, context.CancelFunc, <-chan error) {
 	t.Helper()
 	uid := uint32(os.Getuid())
-	layout, err := ResolveLayout(PathOptions{Home: home, UID: &uid, MachineID: mid})
+	layout, err := ResolveLayout(PathOptions{Home: home, UID: &uid, MachineID: mid, TmpBase: soleGWTestTmpBase()})
 	if err != nil {
 		t.Fatalf("ResolveLayout: %v", err)
 	}
@@ -42,38 +50,38 @@ func startTestServerForSoleGW(t *testing.T, home, mid string) (*Server, *Layout,
 	if layout.SocketUsesTmpDir {
 		t.Cleanup(func() { _ = os.RemoveAll(layout.SocketDir) })
 	}
+	readyCh := make(chan struct{})
 	srv, err := NewServer(ServerConfig{
 		Layout:              layout,
 		Build:               proto.BuildInfo{Version: "0.3.2", Release: 2000, Commit: "test"},
 		IdleTimeout:         30 * time.Second,
 		SocketWatchInterval: 30 * time.Second,
 		OldVersionGCDelay:   30 * time.Second,
+		OnReady:             func() { close(readyCh) },
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
+	stoppedCh := make(chan struct{})
 	go func() {
+		defer close(stoppedCh)
 		doneCh <- srv.Serve(ctx)
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var h proto.HealthResult
-		if err := callLocalRPC(layout.SocketPath, proto.MethodDaemonHealth, nil, &h, 300*time.Millisecond); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatalf("daemon server failed to become ready at %s", layout.SocketPath)
-		}
-		time.Sleep(15 * time.Millisecond)
+	select {
+	case <-readyCh:
+	case err := <-doneCh:
+		t.Fatalf("daemon server exited before ready at %s: %v", layout.SocketPath, err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("daemon server failed to become ready at %s", layout.SocketPath)
 	}
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-doneCh:
+		case <-stoppedCh:
 		case <-time.After(3 * time.Second):
 		}
 	})
@@ -228,7 +236,7 @@ func TestDaemonConditionalShutdownSoleGateway(t *testing.T) {
 	})
 
 	t.Run("refuses_when_other_gateway_only_in_clients_registry", func(t *testing.T) {
-		_, layout, _, doneCh := startTestServerForSoleGW(t, t.TempDir(), randomHexMid(t))
+		srv, layout, _, doneCh := startTestServerForSoleGW(t, t.TempDir(), randomHexMid(t))
 
 		cA := dialUnixRPC(t, layout.SocketPath)
 		var hA proto.HelloResult
@@ -251,7 +259,13 @@ func TestDaemonConditionalShutdownSoleGateway(t *testing.T) {
 			t.Fatalf("Hello B: %v / %v", err, rpcErr)
 		}
 		_ = cB.Close()
-		time.Sleep(40 * time.Millisecond)
+		deadline := time.Now().Add(3 * time.Second)
+		for srv.connectedCount() != 1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for gw-b disconnect, connectedCount=%d", srv.connectedCount())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 
 		var sRes proto.ShutdownResult
 		if rpcErr, err := rpcCallConn(cA, 2, proto.MethodDaemonShutdown, proto.ShutdownParams{

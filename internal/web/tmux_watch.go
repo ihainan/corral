@@ -1662,6 +1662,7 @@ type tmuxWatchManager struct {
 	s *Server
 
 	mu         sync.Mutex
+	closed     bool
 	hosts      map[tmuxHostKey]*tmuxHostWatcher
 	sessToHost map[string]*tmuxHostWatcher
 	notified   map[tmuxNotifyDedupKey]time.Time
@@ -1721,6 +1722,10 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 	}
 	key := tmuxHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	// Re-verify under m.mu that sess is still a live tmux session so a concurrent
 	// fallback to plain shell (stopTmuxWatch) can never be missed.
 	if sess.CurrentPersistence() != store.PersistTmux || !sessRunning(sess) {
@@ -1822,6 +1827,32 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	}
 	if m.s != nil && !stillWatched {
 		m.s.endSessionAlerts(sess)
+	}
+}
+
+func (m *tmuxWatchManager) shutdown() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	cancels := make([]context.CancelFunc, 0, len(m.hosts))
+	for key, w := range m.hosts {
+		w.mu.Lock()
+		for id, ws := range w.sessions {
+			ws.markRemoved()
+			delete(w.sessions, id)
+		}
+		if w.cancel != nil {
+			cancels = append(cancels, w.cancel)
+		}
+		w.mu.Unlock()
+		delete(m.hosts, key)
+	}
+	clear(m.sessToHost)
+	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 

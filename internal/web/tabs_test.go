@@ -361,8 +361,8 @@ func TestOpenCancelledByStop(t *testing.T) {
 // than deleting it as failed:probe; and at the minimum valid config cap (4),
 // restore succeeds on an empty connection.
 func TestRestoreBusyKeepsRecordAndMinCapRestores(t *testing.T) {
-	oldCap := sshx.MaxSessionChannels
-	t.Cleanup(func() { sshx.MaxSessionChannels = oldCap })
+	oldCap := sshx.GetMaxSessionChannels()
+	t.Cleanup(func() { sshx.SetMaxSessionChannelsForTest(oldCap) })
 
 	h := newHarness(t)
 	admin := h.admin()
@@ -374,7 +374,7 @@ func TestRestoreBusyKeepsRecordAndMinCapRestores(t *testing.T) {
 	h.restart()
 
 	// Force muxRunning's background probe to hit sshx.ErrBusy (cap < 1+1+2).
-	sshx.MaxSessionChannels = 3
+	sshx.SetMaxSessionChannelsForTest(3)
 	h.restoreNow(h.kept())
 	if got := h.restored()["work"]; got != "cancelled:busy" {
 		t.Fatalf("outcome on ErrBusy probe = %q, want cancelled:busy", got)
@@ -389,7 +389,7 @@ func TestRestoreBusyKeepsRecordAndMinCapRestores(t *testing.T) {
 	}
 
 	// At the minimum valid CORRAL_SSH_MAX_SESSIONS (4), the kept record restores cleanly.
-	sshx.MaxSessionChannels = sshx.MinMaxSessionChannels
+	sshx.SetMaxSessionChannels(sshx.MinMaxSessionChannels)
 	h.restoreNow(h.kept())
 	running := h.terms.List(ownerID)
 	if len(running) != 1 || running[0].MuxSession != "work" {

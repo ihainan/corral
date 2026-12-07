@@ -16,9 +16,8 @@ import (
 
 func setMaxSessionChannels(t *testing.T, n int) {
 	t.Helper()
-	old := MaxSessionChannels
-	MaxSessionChannels = n
-	t.Cleanup(func() { MaxSessionChannels = old })
+	old := SetMaxSessionChannelsForTest(n)
+	t.Cleanup(func() { SetMaxSessionChannelsForTest(old) })
 }
 
 // Concurrent acquisitions across all four session classes (Terminal, Aux,

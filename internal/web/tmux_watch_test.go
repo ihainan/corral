@@ -1729,3 +1729,43 @@ func TestTmuxListPanes22ColAndSummaryTitles(t *testing.T) {
 		t.Fatalf("w2.Agents[0] expected BareTitle=true and CurrentCmd=sleep, got %+v", w2.Agents[0])
 	}
 }
+
+func TestTmuxWatchAddAfterShutdownNoOp(t *testing.T) {
+	var scans atomic.Int32
+	var m tmuxWatchManager
+	m.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		scans.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	host := &store.Host{ID: 1, Name: "box"}
+	s1 := &term.Session{ID: "tmux-before-shutdown", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	m.add(s1, host)
+
+	m.mu.Lock()
+	if len(m.hosts) != 1 || len(m.sessToHost) != 1 {
+		m.mu.Unlock()
+		t.Fatalf("expected 1 watcher before shutdown, got hosts=%d sessToHost=%d", len(m.hosts), len(m.sessToHost))
+	}
+	m.mu.Unlock()
+
+	m.shutdown()
+
+	scansAfterShutdown := scans.Load()
+	s2 := &term.Session{ID: "tmux-after-shutdown", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "beta", TmuxSessionID: "$2"}
+	m.add(s2, host)
+
+	m.mu.Lock()
+	hostsLen := len(m.hosts)
+	sessLen := len(m.sessToHost)
+	closed := m.closed
+	m.mu.Unlock()
+
+	if !closed || hostsLen != 0 || sessLen != 0 {
+		t.Fatalf("add after shutdown must be a no-op: closed=%v hosts=%d sessToHost=%d", closed, hostsLen, sessLen)
+	}
+	if got := scans.Load(); got != scansAfterShutdown {
+		t.Fatalf("add after shutdown launched watcher scan: before=%d after=%d", scansAfterShutdown, got)
+	}
+}

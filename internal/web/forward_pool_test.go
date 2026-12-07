@@ -388,3 +388,75 @@ func TestForwardedStreamsEndWithTheLogin(t *testing.T) {
 		}
 	})
 }
+
+// Concurrent Server.Close callers must all wait until the single shutdown pass
+// finishes closing pooled forwarding connections.
+func TestCloseConcurrentWaitsForForwardShutdown(t *testing.T) {
+	h := newHarness(t)
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	c := sshClient(t, sshSrv)
+
+	key := [2]int64{1, 2}
+	_, d, lead, err := h.srv.fwd.acquire(key, 1, func() {})
+	if err != nil || !lead {
+		t.Fatalf("acquire forward dial: lead=%v err=%v", lead, err)
+	}
+	fc, err := h.srv.fwd.finishDial(d, c, 1, nil)
+	if err != nil {
+		t.Fatalf("finishDial: %v", err)
+	}
+	h.srv.fwd.release(fc)
+
+	// Hold WaitReconnects inside Close #1 so it pauses after marking closed and
+	// before reaching fwd.shutdown().
+	h.srv.reconnects.wg.Add(1)
+	released := false
+	defer func() {
+		if !released {
+			h.srv.reconnects.wg.Done()
+		}
+	}()
+
+	close1Done := make(chan struct{})
+	go func() {
+		h.srv.Close()
+		close(close1Done)
+	}()
+
+	// Wait until Close #1 has called stopReconnects() and is waiting in WaitReconnects().
+	<-h.srv.reconnects.ctx.Done()
+
+	close2Started := make(chan struct{})
+	close2Done := make(chan struct{})
+	var close2SawFwdClosed atomic.Bool
+	var close2SawConnClosed atomic.Bool
+	go func() {
+		close(close2Started)
+		h.srv.Close()
+		h.srv.fwd.mu.Lock()
+		close2SawFwdClosed.Store(h.srv.fwd.closed && len(h.srv.fwd.conns) == 0)
+		h.srv.fwd.mu.Unlock()
+		close2SawConnClosed.Store(closedSoon(c))
+		close(close2Done)
+	}()
+
+	<-close2Started
+	select {
+	case <-close2Done:
+		t.Fatal("second Close returned before first Close closed forwarding connections")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	released = true
+	h.srv.reconnects.wg.Done()
+
+	<-close1Done
+	<-close2Done
+
+	if !close2SawFwdClosed.Load() {
+		t.Fatal("forwarder was not closed when second Close returned")
+	}
+	if !close2SawConnClosed.Load() {
+		t.Fatal("pooled SSH forward connection was still open when second Close returned")
+	}
+}

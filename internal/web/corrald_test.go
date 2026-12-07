@@ -97,6 +97,11 @@ func buildTestCorraldDist(t *testing.T) (v1Dir, v2Dir string) {
 func startCorraldSSH(t *testing.T, extraEnv ...string) (*testutil.SSHServer, string) {
 	t.Helper()
 	home := t.TempDir()
+	var tmpBase string
+	if tb := os.TempDir(); tb != "" && tb != "/tmp" && len(filepath.Join(tb, "corrald-4294967295-00000000", "corrald.sock")) <= daemon.MaxSocketPath {
+		tmpBase = tb
+		extraEnv = append(append([]string(nil), extraEnv...), "CORRALD_TEST_TMP_BASE="+tb)
+	}
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, gw.CommandTag) || strings.Contains(cmd, "corrald")
@@ -106,6 +111,9 @@ func startCorraldSSH(t *testing.T, extraEnv ...string) (*testutil.SSHServer, str
 		if _, err := os.Stat(bin); err == nil {
 			c := exec.Command(bin, "stop")
 			c.Env = append(os.Environ(), "HOME="+home)
+			if tmpBase != "" {
+				c.Env = append(c.Env, "CORRALD_TEST_TMP_BASE="+tmpBase)
+			}
 			_ = c.Run()
 		}
 		// Clean up only this test's own /tmp/corrald-<uid>-<hash> fallback socket
@@ -117,7 +125,7 @@ func startCorraldSSH(t *testing.T, extraEnv ...string) (*testutil.SSHServer, str
 			}
 		}
 		uid := uint32(os.Getuid())
-		if layout, err := daemon.ResolveLayout(daemon.PathOptions{Home: home, UID: &uid, MachineID: mid}); err == nil && layout.SocketUsesTmpDir {
+		if layout, err := daemon.ResolveLayout(daemon.PathOptions{Home: home, UID: &uid, MachineID: mid, TmpBase: tmpBase}); err == nil && layout.SocketUsesTmpDir {
 			_ = os.RemoveAll(layout.SocketDir)
 		}
 	})

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -627,6 +628,7 @@ type agyQuotaCache struct {
 	last       map[string]time.Time // last fetch attempt (succeeded, failed, unavailable, or host-throttled)
 	lastErr    map[string]error     // non-nil when the last attempt within agyQuotaEvery failed
 	flight     map[string]*agyQuotaFlight
+	doneGen    atomic.Uint64
 	nowFn      func() time.Time
 	fetchLimit time.Duration // optional test override; 0 uses agyQuotaFetchLimit
 }
@@ -767,6 +769,7 @@ func (c *agyQuotaCache) startFetchLocked(
 			fl.q = best
 			fl.nextAt = c.last[key].Add(agyQuotaEvery)
 		}
+		c.doneGen.Add(1)
 		delete(c.flight, key)
 		close(fl.done)
 		c.mu.Unlock()

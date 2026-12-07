@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -609,38 +610,76 @@ func TestRunGatedSSHFallbackReplyCDEnterOnly(t *testing.T) {
 	convo.MenuEnterRepaintPause = 0
 	t.Cleanup(func() { convo.MenuEnterRepaintPause = origPause })
 
+	origSysRunBase := convoSystemRunBase
+	convoSystemRunBase = filepath.Join(t.TempDir(), "run-user")
+	t.Cleanup(func() { convoSystemRunBase = origSysRunBase })
+
+	cleanEnv := func(extra ...string) []string {
+		out := make([]string, 0, len(os.Environ())+len(extra))
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch k {
+			case "TMUX", "TMUX_PANE", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "CLAUDE_CONFIG_DIR", "HOME", "XDG_RUNTIME_DIR":
+				continue
+			}
+			out = append(out, kv)
+		}
+		return append(out, extra...)
+	}
+
 	dir := t.TempDir()
 	typed := filepath.Join(dir, "typed")
 	screenFile := filepath.Join(dir, "screen.txt")
 
-	helper := exec.Command("python3", "-c", `import pty, os, time
-pid, fd = pty.fork()
+	helper := exec.Command("python3", "-c", `
+import fcntl, os, pty, signal, sys, termios, time
+m, s = pty.openpty()
+pid = os.fork()
 if pid == 0:
-    os.environ["HERDR_PANE_ID"] = "p1"
-    os.execvp("sleep", ["sleep", "30"])
-print(pid, flush=True)
-time.sleep(30)`)
-	out, err := helper.StdoutPipe()
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+os.close(3)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`)
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
+	helper.ExtraFiles = []*os.File{pw}
+	helper.Env = cleanEnv("HERDR_PANE_ID=p1", "HOME="+dir)
 	if err := helper.Start(); err != nil {
+		pw.Close()
+		pr.Close()
 		t.Fatal(err)
 	}
-	var pid int
-	if _, err := fmt.Fscan(out, &pid); err != nil {
+	pw.Close()
+	t.Cleanup(func() {
 		_ = helper.Process.Kill()
 		_ = helper.Wait()
+	})
+	pidLine, err := bufio.NewReader(pr).ReadString('\n')
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(pidLine))
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		if pid > 0 {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
-		_ = helper.Process.Kill()
-		_ = helper.Wait()
 	})
-	time.Sleep(150 * time.Millisecond)
 
 	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
@@ -671,7 +710,7 @@ printf '%%s\n' "$*" >> %q
 		t.Fatal(err)
 	}
 
-	env := append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
+	env := cleanEnv("PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
 
 	var hookMu sync.Mutex
 	var onExec func(cmd string)
@@ -708,6 +747,7 @@ printf '%%s\n' "$*" >> %q
 					code = 1
 				}
 			}
+			_ = ch.CloseWrite()
 			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{code}))
 		}
 	})
