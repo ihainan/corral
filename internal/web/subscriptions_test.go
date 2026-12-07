@@ -2205,4 +2205,118 @@ func TestSubscriptionsListConsistencyLoop(t *testing.T) {
 		r := alice.do("GET", "/api/subscriptions", nil)
 		mustStatus(t, r, http.StatusInternalServerError, "GET /api/subscriptions must fail when snapshot re-read fails")
 	})
+
+	t.Run("starts_refresh_for_card_appearing_on_reread", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		aliceUser, err := h.store.UserByName(context.Background(), "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Truncate(time.Second)
+		h.store.SetClock(func() time.Time { return now })
+
+		var ocCalls atomic.Int32
+		gate := make(chan struct{})
+		var closeGateOnce sync.Once
+		closeGate := func() { closeGateOnce.Do(func() { close(gate) }) }
+		started := make(chan struct{}, 2)
+
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			if !strings.Contains(cmd, "experimental.usage.limits") {
+				return nil
+			}
+			ocCalls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			return func(ch ssh.Channel) {
+				<-gate
+				out := fmt.Sprintf(
+					`{"data":{"workspace":{"id":"wrk_reread","name":"ignored"},"go":{"weekly":{"percent":42,"limited":false,"resetsAt":%d}}}}`,
+					now.Add(48*time.Hour).UnixMilli(),
+				)
+				_, _ = ch.Write([]byte(out + "\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		})
+
+		rHost := alice.do("POST", "/api/hosts", map[string]any{
+			"name": "box-oc-late", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+		})
+		mustStatus(t, rHost, http.StatusCreated, "create host")
+		hostID := int64(rHost.json()["id"].(float64))
+
+		rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+		mustStatus(t, rSess, http.StatusCreated, "open session")
+
+		hostKey := fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID)
+		placeholderKey := fmt.Sprintf("host:%d", hostID)
+
+		t.Cleanup(func() {
+			closeGate()
+			h.srv.opencodeRefresh.mu.Lock()
+			fl := h.srv.opencodeRefresh.flight[hostKey]
+			h.srv.opencodeRefresh.mu.Unlock()
+			if fl != nil {
+				<-fl.done
+			}
+		})
+
+		var roundCalls atomic.Int32
+		var injectErr error
+		h.srv.agyQuota.nowFn = func() time.Time {
+			if roundCalls.Add(1) == 1 {
+				// Simulate a background probe writing a new OpenCode placeholder
+				// (no cooldown) after round 0's snapshot read, while another
+				// provider's refresh completes and triggers round 1.
+				injectErr = h.store.EnsureSubscriptionHost(context.Background(), aliceUser.ID, "opencode", placeholderKey, hostID, "box-oc-late")
+				h.srv.devinQuota.doneGen.Add(1)
+			}
+			return now
+		}
+
+		r := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, r, http.StatusOK, "GET /api/subscriptions starts refresh on reread")
+		if injectErr != nil {
+			t.Fatalf("EnsureSubscriptionHost failed: %v", injectErr)
+		}
+		var resp subscriptionsListResponse
+		if err := json.Unmarshal(r.Body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if roundCalls.Load() != 2 {
+			t.Fatalf("expected 2 consistency rounds, got %d", roundCalls.Load())
+		}
+		if !resp.Refreshing {
+			t.Fatalf("expected top-level refreshing=true for newly discovered OpenCode card, got %+v", resp)
+		}
+		var gotOC *subscriptionItem
+		for i := range resp.Items {
+			if resp.Items[i].Provider == "opencode" && resp.Items[i].AccountKey == placeholderKey {
+				gotOC = &resp.Items[i]
+				break
+			}
+		}
+		if gotOC == nil || !gotOC.Refreshing {
+			t.Fatalf("expected newly discovered opencode item refreshing=true, got %+v (items=%+v)", gotOC, resp.Items)
+		}
+
+		<-started
+		if ocCalls.Load() != 1 {
+			t.Fatalf("expected 1 opencode refresh call, got %d", ocCalls.Load())
+		}
+		h.srv.opencodeRefresh.mu.Lock()
+		fl := h.srv.opencodeRefresh.flight[hostKey]
+		h.srv.opencodeRefresh.mu.Unlock()
+		closeGate()
+		if fl != nil {
+			<-fl.done
+		}
+	})
 }

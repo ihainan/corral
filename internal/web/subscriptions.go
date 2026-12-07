@@ -347,11 +347,11 @@ func (s *Server) sessionHasAgyPane(sessID string) bool {
 }
 
 // refreshStaleAgyOnSubscriptionsView reports host IDs with an in-flight
-// Antigravity refresh and, when allowStart is true, starts non-blocking
-// on-demand refreshes strictly for online hosts whose cached snapshot is
-// missing (with an active agy pane) or older than 15 minutes, subject to both
-// gateway memory and SQLite host cooldowns. Never waits for SSH.
-func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time, allowStart bool) map[int64]bool {
+// Antigravity refresh and starts non-blocking on-demand refreshes strictly for
+// online hosts whose cached snapshot is missing (with an active agy pane) or
+// older than 15 minutes, subject to both gateway memory and SQLite host
+// cooldowns. Never waits for SSH.
+func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
 	if s.terms == nil {
 		return nil
 	}
@@ -387,9 +387,6 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		if sess.OwnerID == ownerID && sess.State() == term.StateRunning && sess.HostID > 0 {
 			checkInFlight(sess.HostID)
 		}
-	}
-	if !allowStart {
-		return refreshing
 	}
 	nowSec := nowTime.Unix()
 	agyCooldownSec := int64(agyQuotaEvery / time.Second)
@@ -527,12 +524,11 @@ func (s *Server) openCodeSnapInFlight(ownerID int64, sn *store.SubscriptionSnaps
 }
 
 // refreshStaleOpenCodeOnSubscriptionsView reports OpenCode accounts with an
-// in-flight refresh and, when allowStart is true, starts non-blocking
-// background refreshes strictly for accounts whose cached snapshot is missing
-// or older than 15 minutes on an online host. Uses the exact same SQLite
-// per-account + per-host 5-minute cooldowns, workspace account verification,
-// and singleflight as manual Refresh.
-func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time, allowStart bool) map[string]bool {
+// in-flight refresh and starts non-blocking background refreshes strictly for
+// accounts whose cached snapshot is missing or older than 15 minutes on an
+// online host. Uses the exact same SQLite per-account + per-host 5-minute
+// cooldowns, workspace account verification, and singleflight as manual Refresh.
+func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[string]bool {
 	if s.terms == nil || s.store == nil {
 		return nil
 	}
@@ -565,9 +561,6 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 			if s.openCodeSnapInFlight(ownerID, sn) {
 				markRefreshing(sn.AccountKey)
 			}
-			continue
-		}
-		if !allowStart {
 			continue
 		}
 		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < staleSec {
@@ -615,12 +608,11 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 }
 
 // refreshDevinOnSubscriptionsView reports host IDs with an in-flight Devin
-// cache refresh and, when allowStart is true, starts non-blocking read-only
-// re-reads of Devin CLI's local user_status.*.bin cache on online hosts that
-// have a recorded Devin subscription, subject to the shared 5-minute per-host
-// limit and singleflight. Never invokes any Devin API, credential file, or
-// devin CLI.
-func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time, allowStart bool) map[int64]bool {
+// cache refresh and starts non-blocking read-only re-reads of Devin CLI's local
+// user_status.*.bin cache on online hosts that have a recorded Devin
+// subscription, subject to the shared 5-minute per-host limit and singleflight.
+// Never invokes any Devin API, credential file, or devin CLI.
+func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
 	if s.terms == nil || s.store == nil {
 		return nil
 	}
@@ -655,9 +647,6 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 		for _, h := range sn.Hosts {
 			checkInFlight(h.HostID)
 		}
-		if !allowStart {
-			continue
-		}
 		sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
 		if sess == nil {
 			continue
@@ -666,7 +655,7 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 		targets[sess.HostID] = sess
 		targetAccounts[sess.HostID] = append(targetAccounts[sess.HostID], sn.AccountKey)
 	}
-	if !allowStart || len(targets) == 0 {
+	if len(targets) == 0 {
 		return refreshing
 	}
 
@@ -749,6 +738,10 @@ func (s *Server) subscriptionDoneGen() [3]uint64 {
 // refreshes for online hosts when eligible (Antigravity >15m or missing,
 // OpenCode >15m or missing, Devin local cache re-read within 5m per-host limit),
 // marking `refreshing: true` on the response and affected items until complete.
+//
+// Known limitations: consistency is best-effort and does not guard against a
+// workspace refreshing across multiple online hosts, post-loop metadata/cooldown
+// drift, wall-clock jumps, SQLite write failures, or failed cooldown rollbacks.
 func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	const maxConsistencyRounds = 3
@@ -762,9 +755,9 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	)
 	// Re-read snapshots and recompute refreshing sets if any background refresh
 	// finishes mid-request, so the response never combines stale snapshots with
-	// refreshing=false. Only round 0 may launch new background refreshes; if
-	// completions are still churning after maxConsistencyRounds, force
-	// refreshing=true so the client keeps polling.
+	// refreshing=false. Each round may start eligible refreshes (cooldowns and
+	// singleflight prevent duplicates); if completions are still churning after
+	// maxConsistencyRounds, force refreshing=true so the client keeps polling.
 	for round := 0; round < maxConsistencyRounds; round++ {
 		genBefore := s.subscriptionDoneGen()
 		var err error
@@ -774,10 +767,9 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nowTime = s.subscriptionNow()
-		allowStart := round == 0
-		refreshingAgyHosts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime, allowStart)
-		refreshingOpenCodeKeys = s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime, allowStart)
-		refreshingDevinHosts = s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime, allowStart)
+		refreshingAgyHosts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingOpenCodeKeys = s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingDevinHosts = s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 		if s.subscriptionDoneGen() == genBefore {
 			forceRefreshing = false
 			break
