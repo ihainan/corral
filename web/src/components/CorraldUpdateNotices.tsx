@@ -413,6 +413,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
 
       {activeScope && (
         <CorraldScopeAlert
+          hostName={activeScope.host_name || `#${activeScope.host_id}`}
           targetVersion={activeScope.target_version}
           added={activeScope.added}
           summary={activeScope.summary}
