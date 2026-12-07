@@ -321,11 +321,11 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                   <TriangleAlert size={15} strokeWidth={1.75} />
                 </span>
                 <p className="corrald-banner-text">
-                  {t('corrald.banner.needConsentMulti', { n: consentBanner.hostCount })}{' '}
-                  <AppLink href="/hosts" className="corrald-banner-link">
-                    {t('corrald.banner.viewHosts')}
-                  </AppLink>
+                  {t('corrald.banner.needConsentMulti', { n: consentBanner.hostCount })}
                 </p>
+                <AppLink href="/hosts" className="corrald-banner-link">
+                  {t('corrald.banner.viewHosts')}
+                </AppLink>
                 <div className="corrald-banner-acts">
                   <button
                     type="button"
@@ -348,11 +348,11 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                   {t('corrald.banner.autoExtended', {
                     name: autoBanner.hostName || `#${autoBanner.hostId}`,
                     items: formatList((autoBanner.addedScope ?? []).map(formatScopeItem)),
-                  })}{' '}
-                  <AppLink href={`/hosts/${autoBanner.hostId}/edit`} className="corrald-banner-link">
-                    {t('corrald.banner.viewHost')}
-                  </AppLink>
+                  })}
                 </p>
+                <AppLink href={`/hosts/${autoBanner.hostId}/edit`} className="corrald-banner-link">
+                  {t('corrald.banner.viewHost')}
+                </AppLink>
                 <button
                   type="button"
                   className="corrald-banner-close"
@@ -369,11 +369,11 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                   <Info size={15} strokeWidth={1.75} />
                 </span>
                 <p className="corrald-banner-text">
-                  {t('corrald.banner.autoExtendedMulti', { n: autoBanner.hostCount })}{' '}
-                  <AppLink href="/hosts" className="corrald-banner-link">
-                    {t('corrald.banner.viewHosts')}
-                  </AppLink>
+                  {t('corrald.banner.autoExtendedMulti', { n: autoBanner.hostCount })}
                 </p>
+                <AppLink href="/hosts" className="corrald-banner-link">
+                  {t('corrald.banner.viewHosts')}
+                </AppLink>
                 <button
                   type="button"
                   className="corrald-banner-close"

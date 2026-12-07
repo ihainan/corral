@@ -3071,6 +3071,7 @@ details.adv > .form { margin-top: 16px; }
   font-weight: 500;
   text-decoration: none;
   white-space: nowrap;
+  flex: 0 0 auto; /* (Beside the clamped text, never cut off with it.) */
 }
 .corrald-banner-link:hover { text-decoration: underline; }
 .corrald-banner-acts {
