@@ -5,6 +5,8 @@ package daemon
 import (
 	"fmt"
 	"time"
+
+	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
 // Production stubs: no test RPCs, no extra environment variable reads.
@@ -26,6 +28,8 @@ func defaultRunDirLockTimeout() time.Duration {
 }
 
 func applyTestServerConfig(_ *ServerConfig) {}
+
+func daemonManifest(_ proto.BuildInfo) proto.Manifest { return proto.DefaultManifest() }
 
 func registerTestMethods(_ *Server) {}
 

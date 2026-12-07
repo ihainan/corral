@@ -16,14 +16,19 @@ import {
   type CorraldStatus,
 } from '../corraldApi'
 import {
+  CORRALD_SCOPE_DISMISSED_KEY,
   buildDiagnostics,
   corraldSectionModel,
   detectCorraldTransition,
+  dismissScopeChangeVersion,
   formatPerfSeconds,
+  parseDismissedScopeMap,
+  scopeDismissVersionToken,
   shouldPollCorrald,
   type CorraldRemoveOutcome,
 } from '../corraldLogic'
-import { formatList, hasKey, relTime, t, type I18nKey } from '../i18n'
+import { formatList, formatShortDate, hasKey, relTime, t, type I18nKey } from '../i18n'
+import { local } from '../storage'
 import { isCorraldEffectivelyRunning } from '../terminal/accessHint'
 import { navigate } from '../router'
 import { copyText, useToast } from './ui'
@@ -76,7 +81,10 @@ export function CorraldSection({
   const [readmeOpen, setReadmeOpen] = useState(false)
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [scopeOpen, setScopeOpen] = useState(false)
-  const [dismissedScopeVer, setDismissedScopeVer] = useState('')
+  const [dismissedScopeVer, setDismissedScopeVer] = useState(() => {
+    const m = parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY))
+    return m[String(hostId)] ?? ''
+  })
   const [copiedDiag, setCopiedDiag] = useState(false)
 
   const prevRef = useRef<CorraldStatus | null>(null)
@@ -151,13 +159,15 @@ export function CorraldSection({
   )
 
   const refresh = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal): Promise<CorraldStatus | null> => {
       try {
         const s = await getHostCorrald(hostId, signal)
         applyStatus(s)
+        return s
       } catch (e) {
-        if (e instanceof ApiError && e.code === 'aborted') return
+        if (e instanceof ApiError && e.code === 'aborted') return null
         // Non-404 transient error on initial load: do not break the host settings page.
+        return null
       }
     },
     [hostId, applyStatus],
@@ -285,9 +295,26 @@ export function CorraldSection({
 
   const doAgreeUpdate = () => {
     setScopeOpen(false)
+    const submitHash = model.scopeChange?.manifestHash ?? status.scope_change?.manifest_hash ?? status.manifest_hash
+    const submitBaseHash = model.scopeChange?.baseManifestHash ?? status.scope_change?.base_manifest_hash
     void runAction(async () => {
-      const op = await updateHostCorrald(hostId, status.manifest_hash ? { manifest_hash: status.manifest_hash } : {})
-      if (op) applyStatus({ ...status, state: 'updating', op, scope_change: null })
+      try {
+        const body: { manifest_hash?: string; base_manifest_hash?: string } = {}
+        if (submitHash) body.manifest_hash = submitHash
+        if (submitBaseHash) body.base_manifest_hash = submitBaseHash
+        const op = await updateHostCorrald(hostId, body)
+        if (op) applyStatus({ ...status, state: 'updating', op, scope_change: null })
+        triggerCorraldNoticesCheck()
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'manifest_changed') {
+          const latest = await refresh()
+          if (latest?.scope_change && latest.scope_change.added?.length > 0) {
+            setScopeOpen(true)
+          }
+          triggerCorraldNoticesCheck()
+        }
+        throw e
+      }
     })
   }
 
@@ -303,8 +330,14 @@ export function CorraldSection({
 
   const dismissScope = () => {
     if (!model.scopeChange) return
-    setDismissedScopeVer(model.scopeChange.targetVersion || '__pending__')
+    const ver = model.scopeChange.targetVersion || '__pending__'
+    const hash = model.scopeChange.manifestHash
+    const tok = scopeDismissVersionToken(ver, hash)
+    setDismissedScopeVer(tok)
+    const next = dismissScopeChangeVersion(parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)), hostId, ver, hash)
+    local.set(CORRALD_SCOPE_DISMISSED_KEY, JSON.stringify(next))
     setScopeOpen(false)
+    triggerCorraldNoticesCheck()
   }
 
   const copyDiag = async () => {
@@ -648,6 +681,24 @@ export function CorraldSection({
                   </li>
                 )
               })}
+            </ul>
+          </div>
+        )}
+
+        {model.autoAddedScopes.length > 0 && (
+          <div className="corrald-row is-stack">
+            <div className="corrald-k">{t('corrald.row.autoAddedScope')}</div>
+            <ul className="corrald-auto-scope-list">
+              {model.autoAddedScopes.map((entry, idx) => (
+                <li key={`${entry.at}-${entry.version ?? ''}-${idx}`}>
+                  <span className="corrald-auto-scope-items">
+                    {formatList(entry.added.map(formatScopeItem))}
+                  </span>
+                  <span className="corrald-auto-scope-date">
+                    {formatShortDate(entry.at * 1000)}
+                  </span>
+                </li>
+              ))}
             </ul>
           </div>
         )}
