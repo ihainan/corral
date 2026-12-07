@@ -42,8 +42,8 @@ importers:
         specifier: 19.3.0
         version: 19.3.0(react@19.3.0)
       uqr:
-        specifier: 0.1.2
-        version: 0.1.2
+        specifier: 0.1.3
+        version: 0.1.3
     devDependencies:
       '@types/hast':
         specifier: 3.0.4
@@ -414,8 +414,8 @@ packages:
     engines: {node: '>=14.17'}
     hasBin: true
 
-  uqr@0.1.2:
-    resolution: {integrity: sha512-MJu7ypHq6QasgF5YRTjqscSzQp/W11zoUk6kvmlH+fmWEs63Y0Eib13hYFwAzagRJcVY8WVnlV+eBDUGMJ5IbA==}
+  uqr@0.1.3:
+    resolution: {integrity: sha512-0rjE8iEJe4YmT9TOhwsZtqCMRLc5DXZUI2UEYUUg63ikBkqqE5EYWaI0etFe/5KUcmcYwLih2RND1kq+hrUJXA==}
 
   vite@8.3.8:
     resolution: {integrity: sha512-LzOn3h9rG/0vhLdXrV4yJ4QFA9eEoqCl+Yx+kGJd7aB9w6nfNgVHKSYwLPZUHrz4ZGa+t+kXjV9itvcHDLQouA==}
@@ -716,7 +716,7 @@ snapshots:
 
   typescript@5.9.3: {}
 
-  uqr@0.1.2: {}
+  uqr@0.1.3: {}
 
   vite@8.3.8:
     dependencies:
