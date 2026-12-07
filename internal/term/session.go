@@ -729,6 +729,14 @@ func (s *Session) SetReconnectDeadline(deadline time.Time) {
 func (s *Session) pump(r io.Reader) { s.pumpWG(r, &s.pumps, 0) }
 
 func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
+	s.pumpStream(r, wg, gen, true)
+}
+
+// pumpStream copies one remote output stream into the ring and fans it out to
+// viewers. Only the primary stdout/PTY stream passes probeMux=true: startup
+// mux/fallback/mismatch markers are only emitted on stdout, so stderr must not
+// share muxProbe's partial-prefix buffer or finish muxProbe early on EOF.
+func (s *Session) pumpStream(r io.Reader, wg *sync.WaitGroup, gen uint64, probeMux bool) {
 	defer wg.Done()
 	buf := make([]byte, readChunk)
 	for {
@@ -741,7 +749,7 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 				return
 			}
 			data := buf[:n]
-			if s.mux != nil && !s.mux.done {
+			if probeMux && s.mux != nil && !s.mux.done {
 				var fellBack bool
 				data, fellBack = s.mux.filter(data, time.Now())
 				if fellBack {
@@ -769,11 +777,13 @@ func (s *Session) pumpWG(r io.Reader, wg *sync.WaitGroup, gen uint64) {
 			}
 		}
 		if err != nil {
-			s.mu.Lock()
-			if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
-				s.finishMuxProbeLocked()
+			if probeMux {
+				s.mu.Lock()
+				if gen == 0 || (s.connGen == gen && s.state == StateRunning) {
+					s.finishMuxProbeLocked()
+				}
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 			return
 		}
 	}
