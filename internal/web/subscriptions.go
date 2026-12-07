@@ -652,6 +652,7 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 // marking `refreshing: true` on the response and affected items until complete.
 func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	genBefore := s.agyQuota.doneGen.Load() + s.opencodeRefresh.doneGen.Load() + s.devinQuota.doneGen.Load()
 	snaps, err := s.store.ListSubscriptionSnapshots(r.Context(), u.ID)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -661,6 +662,15 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	refreshingAgyHosts := s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 	refreshingOpenCodeKeys := s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 	refreshingDevinHosts := s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+	// If any background refresh finished between the initial snapshot read and the
+	// in-flight checks above, re-read snapshots so a response with refreshing=false
+	// never returns pre-refresh stale data.
+	genAfter := s.agyQuota.doneGen.Load() + s.opencodeRefresh.doneGen.Load() + s.devinQuota.doneGen.Load()
+	if genAfter != genBefore {
+		if fresh, ferr := s.store.ListSubscriptionSnapshots(r.Context(), u.ID); ferr == nil {
+			snaps = fresh
+		}
+	}
 	now := nowTime.Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {

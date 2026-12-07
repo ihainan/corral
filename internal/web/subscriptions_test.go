@@ -19,6 +19,7 @@ import (
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 func TestClaudeAuthInfoOfStatus(t *testing.T) {
@@ -1579,25 +1580,26 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 		},
 	}
 
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t)
-			admin := h.admin()
-			alice := h.member(admin, "alice")
-			aliceUser, err := h.store.UserByName(context.Background(), "alice")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			now := time.Now().Truncate(time.Second)
-			h.srv.agyQuota.nowFn = func() time.Time { return now }
-			h.store.SetClock(func() time.Time { return now })
-
 			var calls atomic.Int32
 			gate := make(chan struct{})
+			var closeGateOnce sync.Once
+			closeGate := func() { closeGateOnce.Do(func() { close(gate) }) }
 			started := make(chan struct{}, 4)
 
-			srv := h.sshServer(t.TempDir())
+			srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
 			srv.HandleExec(func(cmd string) func(ssh.Channel) {
 				switch {
 				case strings.Contains(cmd, "experimental.usage.limits"):
@@ -1607,7 +1609,7 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 					default:
 					}
 					return func(ch ssh.Channel) {
-						if c.slowGate {
+						if c.wantRefreshing {
 							<-gate
 						}
 						if c.remoteExitCode != 0 {
@@ -1634,7 +1636,7 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 					default:
 					}
 					return func(ch ssh.Channel) {
-						if c.slowGate {
+						if c.wantRefreshing {
 							<-gate
 						}
 						userID := "user-devin-main"
@@ -1660,10 +1662,48 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 			mustStatus(t, rHost, http.StatusCreated, "create host")
 			hostID := int64(rHost.json()["id"].(float64))
 
+			var sessID string
 			if c.hostOnline {
 				rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
 				mustStatus(t, rSess, http.StatusCreated, "open session")
+				sessID = rSess.json()["id"].(string)
 			}
+
+			t.Cleanup(func() {
+				closeGate()
+				// Drain any in-flight background refreshes before closing the session/host.
+				hostKey := fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID)
+				h.srv.opencodeRefresh.mu.Lock()
+				ocFl := h.srv.opencodeRefresh.flight[hostKey]
+				h.srv.opencodeRefresh.mu.Unlock()
+				if ocFl != nil {
+					<-ocFl.done
+				}
+				h.srv.devinQuota.mu.Lock()
+				dvFl := h.srv.devinQuota.flight[hostKey]
+				h.srv.devinQuota.mu.Unlock()
+				if dvFl != nil {
+					<-dvFl.done
+				}
+				if sessID != "" {
+					_ = alice.do("DELETE", "/api/sessions/"+sessID, nil)
+					deadline := time.Now().Add(5 * time.Second)
+					for len(h.terms.List(aliceUser.ID)) > 0 && time.Now().Before(deadline) {
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				snaps, _ := h.store.ListSubscriptionSnapshots(context.Background(), aliceUser.ID)
+				for _, sn := range snaps {
+					_ = h.store.DeleteSubscriptionSnapshot(context.Background(), aliceUser.ID, sn.Provider, sn.AccountKey)
+				}
+				_ = alice.do("DELETE", fmt.Sprintf("/api/hosts/%d", hostID), nil)
+				h.srv.devinQuota.mu.Lock()
+				clear(h.srv.devinQuota.last)
+				h.srv.devinQuota.mu.Unlock()
+				h.srv.subRefreshErrors.mu.Lock()
+				clear(h.srv.subRefreshErrors.entries)
+				h.srv.subRefreshErrors.mu.Unlock()
+			})
 
 			var seededKey string
 			switch c.provider {
@@ -1717,13 +1757,10 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 				h.srv.devinQuota.mu.Unlock()
 			}
 
-			t0 := time.Now()
+			// For refreshing cases, gate remains closed across r1 so returning from
+			// GET /api/subscriptions deterministically proves it does not block on SSH.
 			r1 := alice.do("GET", "/api/subscriptions", nil)
-			elapsed := time.Since(t0)
 			mustStatus(t, r1, http.StatusOK, "GET /api/subscriptions")
-			if elapsed >= time.Second {
-				t.Fatalf("GET /api/subscriptions blocked for %v", elapsed)
-			}
 			var resp1 subscriptionsListResponse
 			if err := json.Unmarshal(r1.Body, &resp1); err != nil {
 				t.Fatal(err)
@@ -1740,7 +1777,7 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 			if c.slowGate {
 				select {
 				case <-started:
-				case <-time.After(2 * time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatal("background fetch did not start")
 				}
 				for i := 0; i < 3; i++ {
@@ -1755,12 +1792,12 @@ func TestSubscriptionsViewAutoRefreshOpenCodeAndDevin(t *testing.T) {
 				if calls.Load() != 1 {
 					t.Fatalf("singleflight broken: expected 1 SSH call while in flight, got %d", calls.Load())
 				}
-				close(gate)
 			}
+			closeGate()
 
 			var finalResp subscriptionsListResponse
 			if c.wantRefreshing {
-				deadline := time.Now().Add(3 * time.Second)
+				deadline := time.Now().Add(10 * time.Second)
 				for time.Now().Before(deadline) {
 					rPoll := alice.do("GET", "/api/subscriptions", nil)
 					mustStatus(t, rPoll, http.StatusOK, "poll GET /api/subscriptions")

@@ -1825,6 +1825,31 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	}
 }
 
+func (m *tmuxWatchManager) shutdown() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(m.hosts))
+	for key, w := range m.hosts {
+		w.mu.Lock()
+		for id, ws := range w.sessions {
+			ws.markRemoved()
+			delete(w.sessions, id)
+		}
+		if w.cancel != nil {
+			cancels = append(cancels, w.cancel)
+		}
+		w.mu.Unlock()
+		delete(m.hosts, key)
+	}
+	clear(m.sessToHost)
+	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
 func sameTmuxTarget(a, b *tmuxWatchedSession) bool {
 	if a == nil || b == nil {
 		return false

@@ -1346,7 +1346,7 @@ func (s *Server) handleShutdown(_ context.Context, caller *Conn, raw json.RawMes
 		// registered in clients.json.
 		s.connMu.Lock()
 		for other := range s.conns {
-			if other == caller || other.IsHook() {
+			if other == caller || other.IsHook() || !other.HasHello() {
 				continue
 			}
 			other.mu.Lock()

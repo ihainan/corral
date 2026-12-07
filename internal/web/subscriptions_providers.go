@@ -10,6 +10,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -674,9 +675,10 @@ type devinQuotaFlight struct {
 // singleflight deduplication across passive (convo/herdr), Subscriptions-view
 // background, and manual Devin local cache reads.
 type devinQuotaTracker struct {
-	mu     sync.Mutex
-	last   map[string]time.Time
-	flight map[string]*devinQuotaFlight
+	mu      sync.Mutex
+	last    map[string]time.Time
+	flight  map[string]*devinQuotaFlight
+	doneGen atomic.Uint64
 }
 
 func (d *devinQuotaTracker) lastRun(key string) time.Time {
@@ -730,6 +732,7 @@ func (d *devinQuotaTracker) startLocked(key string, now time.Time, fetch func(co
 		cancel()
 		d.mu.Lock()
 		fl.q, fl.accKey, fl.err = q, accKey, err
+		d.doneGen.Add(1)
 		delete(d.flight, key)
 		close(fl.done)
 		d.mu.Unlock()
@@ -796,8 +799,9 @@ type openCodeRefreshFlight struct {
 // openCodeRefreshTracker singleflights OpenCode quota refreshes per
 // (owner, host) across manual Refresh clicks and Subscriptions page views.
 type openCodeRefreshTracker struct {
-	mu     sync.Mutex
-	flight map[string]*openCodeRefreshFlight
+	mu      sync.Mutex
+	flight  map[string]*openCodeRefreshFlight
+	doneGen atomic.Uint64
 }
 
 func (o *openCodeRefreshTracker) inFlightAccount(hostKey string) (string, bool) {
@@ -839,6 +843,7 @@ func (o *openCodeRefreshTracker) startOrJoin(
 		cancel()
 		o.mu.Lock()
 		fl.resolvedKey, fl.err = resolved, err
+		o.doneGen.Add(1)
 		delete(o.flight, hostKey)
 		close(fl.done)
 		o.mu.Unlock()
