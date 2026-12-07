@@ -282,6 +282,46 @@ func AllScopeItemsLowRisk(added []string) bool {
 	return true
 }
 
+// ExtendManifestWithLowRisk returns the union of old and the low-risk read
+// items present in actual that are not already in old, along with the sorted
+// list of actually added scope item strings (as returned by ScopeGrew).
+//
+// It only extends when ScopeGrew(old, actual) is non-empty and every added
+// item is ScopeRiskLow. It never adds high-risk items, never removes
+// previously consented items, and never lowers Schema or Budget fields (so
+// crash rollbacks to an earlier version remain within consented scope).
+func ExtendManifestWithLowRisk(old, actual Manifest) (Manifest, []string) {
+	added := ScopeGrew(old, actual)
+	if !AllScopeItemsLowRisk(added) {
+		return old, nil
+	}
+	next := Manifest{
+		Schema:   old.Schema,
+		Reads:    nonNilSlice(old.Reads),
+		Actions:  nonNilSlice(old.Actions),
+		Writes:   nonNilSlice(old.Writes),
+		Egress:   nonNilSlice(old.Egress),
+		Budget:   old.Budget,
+		Optional: nonNilSlice(old.Optional),
+	}
+	seenReads := make(map[string]struct{}, len(next.Reads))
+	for _, r := range next.Reads {
+		seenReads[r] = struct{}{}
+	}
+	for _, item := range added {
+		raw, ok := strings.CutPrefix(item, "reads:")
+		if !ok || raw == "" {
+			continue
+		}
+		if _, dup := seenReads[raw]; dup {
+			continue
+		}
+		seenReads[raw] = struct{}{}
+		next.Reads = append(next.Reads, raw)
+	}
+	return next, added
+}
+
 func diffAdded(prefix string, oldItems, nextItems []string) []string {
 	existing := make(map[string]struct{}, len(oldItems))
 	for _, item := range oldItems {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -131,6 +132,21 @@ func applyTestServerConfig(cfg *ServerConfig) {
 			gateFile: os.Getenv("CORRALD_TEST_BLOCK_LOG_GATE"),
 		})
 	}
+}
+
+func daemonManifest(build proto.BuildInfo) proto.Manifest {
+	m := proto.DefaultManifest()
+	if spec := os.Getenv("CORRALD_TEST_EXTRA_READS_FOR_VERSION"); spec != "" {
+		ver, readsCSV, ok := strings.Cut(spec, "=")
+		if ok && ver == build.Version {
+			for _, r := range strings.Split(readsCSV, ",") {
+				if r = strings.TrimSpace(r); r != "" {
+					m.Reads = append(m.Reads, r)
+				}
+			}
+		}
+	}
+	return m
 }
 
 func shouldFailBeforeReady(handoff bool) bool {

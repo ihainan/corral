@@ -23,6 +23,7 @@ import {
   dismissScopeChangeVersion,
   formatPerfSeconds,
   parseDismissedScopeMap,
+  scopeDismissVersionToken,
   shouldPollCorrald,
   type CorraldRemoveOutcome,
 } from '../corraldLogic'
@@ -292,10 +293,20 @@ export function CorraldSection({
 
   const doAgreeUpdate = () => {
     setScopeOpen(false)
+    const submitHash = status.scope_change?.manifest_hash ?? status.manifest_hash
     void runAction(async () => {
-      const op = await updateHostCorrald(hostId, status.manifest_hash ? { manifest_hash: status.manifest_hash } : {})
-      if (op) applyStatus({ ...status, state: 'updating', op, scope_change: null })
-      triggerCorraldNoticesCheck()
+      try {
+        const op = await updateHostCorrald(hostId, submitHash ? { manifest_hash: submitHash } : {})
+        if (op) applyStatus({ ...status, state: 'updating', op, scope_change: null })
+        triggerCorraldNoticesCheck()
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'manifest_changed') {
+          await refresh()
+          setScopeOpen(true)
+          triggerCorraldNoticesCheck()
+        }
+        throw e
+      }
     })
   }
 
@@ -312,8 +323,10 @@ export function CorraldSection({
   const dismissScope = () => {
     if (!model.scopeChange) return
     const ver = model.scopeChange.targetVersion || '__pending__'
-    setDismissedScopeVer(ver)
-    const next = dismissScopeChangeVersion(parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)), hostId, ver)
+    const hash = model.scopeChange.manifestHash
+    const tok = scopeDismissVersionToken(ver, hash)
+    setDismissedScopeVer(tok)
+    const next = dismissScopeChangeVersion(parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)), hostId, ver, hash)
     local.set(CORRALD_SCOPE_DISMISSED_KEY, JSON.stringify(next))
     setScopeOpen(false)
     triggerCorraldNoticesCheck()

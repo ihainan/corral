@@ -312,6 +312,44 @@ func TestClassifyScopeItem(t *testing.T) {
 	}
 }
 
+func TestExtendManifestWithLowRisk_UnionAndRollbackSafe(t *testing.T) {
+	old := DefaultManifest()
+	old.Budget = Budget{RSSMB: 60, DiskMB: 40, LogMB: 15}
+	old.Reads = []string{ReadProc, ReadAgentLogsClaude, ReadAgentLogsCodex}
+
+	// Newer actual manifest adds a low-risk read, drops codex logs, and lowers all budgets.
+	actual := DefaultManifest()
+	actual.Budget = Budget{RSSMB: 30, DiskMB: 20, LogMB: 5}
+	actual.Reads = []string{ReadProc, ReadAgentLogsClaude, "agent-logs:newagent", "env:NEWAGENT_DIR"}
+
+	next, added := ExtendManifestWithLowRisk(old, actual)
+	wantAdded := []string{"reads:agent-logs:newagent", "reads:env:NEWAGENT_DIR"}
+	if !reflect.DeepEqual(added, wantAdded) {
+		t.Fatalf("added = %v, want %v", added, wantAdded)
+	}
+	if next.Budget != old.Budget {
+		t.Fatalf("budgets lowered: got %+v, want %+v", next.Budget, old.Budget)
+	}
+	// Union must retain old reads (codex) AND include the newly added low-risk reads.
+	if grewBack := ScopeGrew(next, old); len(grewBack) != 0 {
+		t.Fatalf("rolling back from extended manifest to old produced unexpected growth: %v", grewBack)
+	}
+	if grewFwd := ScopeGrew(next, actual); len(grewFwd) != 0 {
+		t.Fatalf("actual manifest still exceeds extended manifest: %v", grewFwd)
+	}
+
+	// High-risk addition must NEVER be extended.
+	highRisk := actual
+	highRisk.Writes = append(append([]string(nil), actual.Writes...), "other-file")
+	unchanged, highAdded := ExtendManifestWithLowRisk(old, highRisk)
+	if len(highAdded) != 0 {
+		t.Fatalf("expected nil added for high-risk manifest, got %v", highAdded)
+	}
+	if !reflect.DeepEqual(unchanged, old) {
+		t.Fatalf("expected old manifest unchanged on high-risk growth")
+	}
+}
+
 func TestManifestSerializationStable(t *testing.T) {
 	m1, err := MarshalManifest(DefaultManifest())
 	if err != nil {

@@ -702,15 +702,25 @@ func formatCorraldScopeList(items []string, zh bool) string {
 	return strings.Join(out, ", ")
 }
 
-func (s *Server) deliverCorraldScopeNote(ctx context.Context, userID int64, note notify.Note) {
+func (s *Server) deliverCorraldScopeNote(ctx context.Context, userID int64, note notify.Note) bool {
 	if hook := getSendAlertHook(); hook != nil {
-		hook(userID, note)
-		return
+		return hook(userID, note)
 	}
-	s.sendCorraldNotification(ctx, userID, note)
+	return s.sendCorraldNotification(ctx, userID, note)
 }
 
-func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, fromVer, toVer string, added []string) {
+func scopeNotifyTagSuffix(manifestHash string) string {
+	h := strings.TrimSpace(manifestHash)
+	if len(h) > 12 {
+		return "-" + h[:12]
+	}
+	if h != "" {
+		return "-" + h
+	}
+	return ""
+}
+
+func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, fromVer, toVer, manifestHash string, added []string) {
 	if s == nil || s.closed.Load() || s.store == nil || userID <= 0 || hostID <= 0 || toVer == "" || len(added) == 0 {
 		return
 	}
@@ -719,7 +729,7 @@ func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, from
 	if getSendAlertHook() == nil && !s.userHasNotificationsEnabled(ctx, userID) {
 		return
 	}
-	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "auto_extended", toVer)
+	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "auto_extended", toVer, manifestHash)
 	if err != nil || !claimed {
 		return
 	}
@@ -733,15 +743,17 @@ func (s *Server) onCorraldScopeAutoExtended(userID, hostID int64, hostName, from
 		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件已自动更新到新版本，新增读取：%s。", hostName, formatCorraldScopeList(added, true)),
 		Host:    hostName,
 		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
-		Tag:     fmt.Sprintf("corrald-auto-%d-%s", hostID, toVer),
+		Tag:     fmt.Sprintf("corrald-auto-%d-%s%s", hostID, toVer, scopeNotifyTagSuffix(manifestHash)),
 		Quiet:   true,
 		Kind:    "done",
 		At:      time.Now().UnixMilli(),
 	}
-	s.deliverCorraldScopeNote(ctx, userID, note)
+	if !s.deliverCorraldScopeNote(ctx, userID, note) {
+		_ = s.store.ReleaseCorraldScopeNotification(context.Background(), userID, hostID, "auto_extended", toVer, manifestHash)
+	}
 }
 
-func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, targetVer string, added []string) {
+func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, targetVer, manifestHash string, added []string) {
 	if s == nil || s.closed.Load() || s.store == nil || userID <= 0 || hostID <= 0 || targetVer == "" || len(added) == 0 {
 		return
 	}
@@ -750,7 +762,7 @@ func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, tar
 	if getSendAlertHook() == nil && !s.userHasNotificationsEnabled(ctx, userID) {
 		return
 	}
-	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "need_consent", targetVer)
+	claimed, err := s.store.ClaimCorraldScopeNotification(ctx, userID, hostID, "need_consent", targetVer, manifestHash)
 	if err != nil || !claimed {
 		return
 	}
@@ -764,10 +776,12 @@ func (s *Server) onCorraldScopeConsentNeeded(userID, hostID int64, hostName, tar
 		BodyZh:  fmt.Sprintf("主机「%s」的辅助组件有新版本（%s），需要你确认新增的权限后才会更新：%s。", hostName, targetVer, formatCorraldScopeList(added, true)),
 		Host:    hostName,
 		URL:     fmt.Sprintf("/hosts/%d/edit", hostID),
-		Tag:     fmt.Sprintf("corrald-consent-%d-%s", hostID, targetVer),
+		Tag:     fmt.Sprintf("corrald-consent-%d-%s%s", hostID, targetVer, scopeNotifyTagSuffix(manifestHash)),
 		Quiet:   false,
 		Kind:    "needs",
 		At:      time.Now().UnixMilli(),
 	}
-	s.deliverCorraldScopeNote(ctx, userID, note)
+	if !s.deliverCorraldScopeNote(ctx, userID, note) {
+		_ = s.store.ReleaseCorraldScopeNotification(context.Background(), userID, hostID, "need_consent", targetVer, manifestHash)
+	}
 }

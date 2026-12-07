@@ -59,6 +59,7 @@ export interface CorraldScopeChange {
   target_version?: string
   added: string[]
   summary?: string
+  manifest_hash?: string
 }
 
 export interface CorraldAutoAddedScope {
@@ -277,7 +278,7 @@ export interface CorraldSectionModel {
   mode: CorraldSectionMode
   poll: boolean
   progress: CorraldProgressModel | null
-  scopeChange: { targetVersion: string; added: string[]; summary?: string } | null
+  scopeChange: { targetVersion: string; added: string[]; summary?: string; manifestHash?: string } | null
   degraded: string[]
   updateFailure: { targetVersion: string; fallbackVersion: string } | null
   failure: CorraldFailureModel | null
@@ -542,9 +543,10 @@ export function corraldSectionModel(
   else if (mode === 'updating') progress = opProgress(op, 'update')
   else if (mode === 'removing') progress = opProgress(op, 'remove')
 
-  // Scope change banner (shown when running/stopped/paused and not dismissed for this version).
+  // Scope change banner (shown when running/stopped/paused and not dismissed for this version+manifest_hash).
   const sc = status.scope_change
   const targetVer = sc?.target_version ?? status.gateway_version ?? ''
+  const dismissTok = scopeDismissVersionToken(targetVer, sc?.manifest_hash)
   const scopeChange =
     !status.admin_disabled &&
     mode !== 'installing' &&
@@ -554,8 +556,13 @@ export function corraldSectionModel(
     sc &&
     Array.isArray(sc.added) &&
     sc.added.length > 0 &&
-    !(opts?.dismissedScopeVersion && opts.dismissedScopeVersion === (targetVer || '__pending__'))
-      ? { targetVersion: targetVer, added: sc.added, summary: sc.summary }
+    !(opts?.dismissedScopeVersion && opts.dismissedScopeVersion === dismissTok)
+      ? {
+          targetVersion: targetVer,
+          added: sc.added,
+          summary: sc.summary,
+          ...(sc.manifest_hash ? { manifestHash: sc.manifest_hash } : {}),
+        }
       : null
 
   // Remove outcomes (partial / stop_failed / remove_pending).
@@ -1730,31 +1737,37 @@ export function parseDismissedScopeMap(raw: string | null | undefined): Record<s
   }
 }
 
-export function scopeDismissVersionToken(targetVersion: string | undefined): string {
-  const v = (targetVersion ?? '').trim()
-  return v || '__pending__'
+export function scopeDismissVersionToken(
+  targetVersion: string | undefined,
+  manifestHash?: string | undefined,
+): string {
+  const v = (targetVersion ?? '').trim() || '__pending__'
+  const h = (manifestHash ?? '').trim()
+  return h ? `${v}@${h}` : v
 }
 
 export function isScopeChangeDismissed(
   dismissed: Record<string, string>,
   hostId: number,
   targetVersion: string | undefined,
+  manifestHash?: string | undefined,
 ): boolean {
   if (!hostId || hostId <= 0) return false
   const stored = dismissed[String(hostId)]
   if (!stored) return false
-  return stored === scopeDismissVersionToken(targetVersion)
+  return stored === scopeDismissVersionToken(targetVersion, manifestHash)
 }
 
 export function dismissScopeChangeVersion(
   dismissed: Record<string, string>,
   hostId: number,
   targetVersion: string | undefined,
+  manifestHash?: string | undefined,
 ): Record<string, string> {
   if (!hostId || hostId <= 0) return { ...dismissed }
   return {
     ...dismissed,
-    [String(hostId)]: scopeDismissVersionToken(targetVersion),
+    [String(hostId)]: scopeDismissVersionToken(targetVersion, manifestHash),
   }
 }
 
@@ -1769,7 +1782,7 @@ export function filterVisibleScopeChanges(
       c.host_id > 0 &&
       Array.isArray(c.added) &&
       c.added.length > 0 &&
-      !isScopeChangeDismissed(dismissed, c.host_id, c.target_version),
+      !isScopeChangeDismissed(dismissed, c.host_id, c.target_version, c.manifest_hash),
   )
 }
 
@@ -1790,4 +1803,88 @@ export function splitCorraldUpdateNotices(notices: readonly CorraldUpdateNotice[
     }
   }
   return { autoScope, standard }
+}
+
+export interface CollapsedAutoScopeBanner {
+  kind: 'single' | 'multi'
+  hostCount: number
+  noticeIds: number[]
+  hostId?: number
+  hostName?: string
+  addedScope?: string[]
+}
+
+// Collapses multiple auto-extended low-risk scope notices into a single compact
+// banner when more than one host is affected, keeping a single-host notice
+// detailed with a direct link to that host.
+export function collapseAutoScopeNotices(notices: readonly CorraldUpdateNotice[]): CollapsedAutoScopeBanner | null {
+  if (!notices.length) return null
+  const noticeIds: number[] = []
+  const hostMap = new Map<number, { hostName: string; added: string[] }>()
+  for (const n of notices) {
+    if (!n || typeof n.id !== 'number') continue
+    noticeIds.push(n.id)
+    const existing = hostMap.get(n.host_id)
+    if (!existing) {
+      hostMap.set(n.host_id, {
+        hostName: n.host_name || `#${n.host_id}`,
+        added: Array.isArray(n.added_scope) ? [...n.added_scope] : [],
+      })
+    } else {
+      if (n.host_name && existing.hostName.startsWith('#')) existing.hostName = n.host_name
+      if (Array.isArray(n.added_scope)) {
+        for (const item of n.added_scope) {
+          if (!existing.added.includes(item)) existing.added.push(item)
+        }
+      }
+    }
+  }
+  if (noticeIds.length === 0 || hostMap.size === 0) return null
+  if (hostMap.size === 1) {
+    const [[hostId, info]] = hostMap.entries()
+    return {
+      kind: 'single',
+      hostCount: 1,
+      noticeIds,
+      hostId,
+      hostName: info.hostName,
+      addedScope: info.added,
+    }
+  }
+  return {
+    kind: 'multi',
+    hostCount: hostMap.size,
+    noticeIds,
+  }
+}
+
+export interface CollapsedConsentBanner {
+  kind: 'single' | 'multi'
+  hostCount: number
+  items: CorraldPendingScopeChange[]
+  single?: CorraldPendingScopeChange
+}
+
+// Collapses multiple pending high-risk scope consent prompts into one compact
+// banner with a link to the hosts page so the top bar stays at most two rows.
+export function collapsePendingScopeChanges(
+  changes: readonly CorraldPendingScopeChange[],
+): CollapsedConsentBanner | null {
+  const valid = changes.filter(
+    (c) => c && typeof c.host_id === 'number' && c.host_id > 0 && Array.isArray(c.added) && c.added.length > 0,
+  )
+  if (valid.length === 0) return null
+  if (valid.length === 1) {
+    return {
+      kind: 'single',
+      hostCount: 1,
+      items: valid,
+      single: valid[0],
+    }
+  }
+  return {
+    kind: 'multi',
+    hostCount: valid.length,
+    items: valid,
+  }
 }

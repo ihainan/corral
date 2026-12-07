@@ -667,7 +667,7 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 		c.GatewayID = "gw-autoscope.local"
 	})
 	admin := h.admin()
-	srv, _ := startCorraldSSH(t)
+	srv, _ := startCorraldSSH(t, "CORRALD_TEST_EXTRA_READS_FOR_VERSION=0.3.2=agent-logs:future-agent,env:FUTURE_AGENT_DIR")
 	hostID, _ := createAndPinHost(t, admin, srv, "autobox")
 
 	var sentMu sync.Mutex
@@ -684,7 +684,9 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 	startCorraldInstall(t, admin, hostID)
 	waitCorraldState(t, admin, hostID, "running")
 
-	// Prepare v2 Dist with ONLY low-risk additions (new agent logs + non-secret config dir env).
+	// Prepare v2 Dist whose manifest matches the real v2 binary's hello.Manifest
+	// (which genuinely adds agent-logs:future-agent + env:FUTURE_AGENT_DIR via
+	// CORRALD_TEST_EXTRA_READS_FOR_VERSION in -tags corrald_test).
 	distV2, err := gw.LoadDist(v2Dir)
 	if err != nil {
 		t.Fatal(err)
@@ -805,6 +807,60 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 	sentMu.Unlock()
 	if autoNotifs != 1 {
 		t.Fatalf("expected 1 auto-extended notification, got %d", autoNotifs)
+	}
+}
+
+// Item 6: Notification dedup key includes manifest_hash, and dropped/failed
+// sends release their claim so a subsequent check retries delivery.
+func TestCorraldScopeNotificationDedupByHashAndRetryOnDrop(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	host, err := h.store.CreateHost(context.Background(), &store.Host{
+		OwnerID: uid, Name: "notif-box", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	allowSend := false
+	var delivered []notify.Note
+	origHook := sendAlertHook
+	sendAlertHook = func(_ int64, note notify.Note) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if !allowSend {
+			return false // simulate rate-limit drop or delivery failure
+		}
+		delivered = append(delivered, note)
+		return true
+	}
+	t.Cleanup(func() { sendAlertHook = origHook })
+
+	// 1. First attempt drops -> claim must be released so retry succeeds!
+	h.srv.onCorraldScopeConsentNeeded(uid, host.ID, "notif-box", "0.4.0", "hash-aaaa11112222", []string{"writes:extra"})
+	mu.Lock()
+	if len(delivered) != 0 {
+		t.Fatalf("expected 0 delivered while drop simulated, got %d", len(delivered))
+	}
+	allowSend = true
+	mu.Unlock()
+
+	// 2. Retry for the SAME (user, host, kind, version, hash) now succeeds!
+	h.srv.onCorraldScopeConsentNeeded(uid, host.ID, "notif-box", "0.4.0", "hash-aaaa11112222", []string{"writes:extra"})
+	// 3. Duplicate for the exact same (version, hash) is deduped!
+	h.srv.onCorraldScopeConsentNeeded(uid, host.ID, "notif-box", "0.4.0", "hash-aaaa11112222", []string{"writes:extra"})
+	// 4. Same version string ("0.4.0") with a DIFFERENT manifest_hash MUST send!
+	h.srv.onCorraldScopeConsentNeeded(uid, host.ID, "notif-box", "0.4.0", "hash-bbbb33334444", []string{"egress:other"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 2 {
+		t.Fatalf("expected 2 delivered notifications (retry + different hash), got %d: %+v", len(delivered), delivered)
+	}
+	if delivered[0].Tag == delivered[1].Tag {
+		t.Fatalf("expected distinct notification tags per manifest_hash, both got %q", delivered[0].Tag)
 	}
 }
 

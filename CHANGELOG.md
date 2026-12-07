@@ -5,6 +5,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Database migrations are one-way.** Migration `0047` advances the SQLite schema for `corrald` scope auto-extension history and notification deduplication; downgrading to a previous gateway binary after upgrading fails with `database too new`. Rolling back requires restoring the pre-upgrade database backup (see [Operations](docs/operations.md)).
+
 ### Changed
 - `corrald` updates now classify manifest scope additions by risk: low-risk read additions (`agent-logs:<agent>`, `pane-screen:<kind>`, and non-secret `env:<NAME>` variables excluding `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `COOKIE`, and `SESSION_ID`) update automatically, advance the host's stored `manifest_json`, record a system `corrald.scope_auto_extended` audit entry, list the auto-added read items with dates in the host page's helper section, and inform users via a dismissible app-wide banner and one Web Push/webhook notification per update. High-risk scope expansions continue to require explicit user confirmation, now surfaced in a responsive app-wide top banner across every page (with per-device/version dismissal and role-gated consent controls) and one Web Push/webhook notification per host and target version.
 - Answer cards for Claude Code questions (single-question, multi-tab, multi-select, Review page) and tool permission prompts now verify prompt identity by combining the pending `tool_use` instance ID from the session JSONL log with a shared semantic prompt fingerprint (`sem:` gate negotiated via `corrald` capability `reply_semantic_gate`), so live status bars, timers, background tasks, tips, and unknown footer lines no longer trigger false `screen_changed` refusals. Hosts without `corrald` or running older `corrald` binaries keep the existing `reply:` / `replycd:` path unchanged.

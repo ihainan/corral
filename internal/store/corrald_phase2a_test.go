@@ -247,40 +247,186 @@ func TestCorraldAutoAddedScopesAndNotificationDedup(t *testing.T) {
 		t.Fatalf("expected empty history after clear, got %+v", hist2)
 	}
 
-	// Notification dedup claims once per (user, host, kind, version).
-	c1, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0")
+	// Notification dedup claims once per (user, host, kind, version, manifest_hash)
+	// and allows retry after ReleaseCorraldScopeNotification.
+	c1, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0", "hash-a")
 	if err != nil || !c1 {
 		t.Fatalf("first claim = (%v, %v), want (true, nil)", c1, err)
 	}
-	c2, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0")
+	c2, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0", "hash-a")
 	if err != nil || c2 {
 		t.Fatalf("duplicate claim = (%v, %v), want (false, nil)", c2, err)
 	}
-	c3, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.1")
+	// Same version string but different manifest_hash must NOT be deduped.
+	cDiffHash, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0", "hash-b")
+	if err != nil || !cDiffHash {
+		t.Fatalf("different manifest_hash claim = (%v, %v), want (true, nil)", cDiffHash, err)
+	}
+	// Releasing a dropped/failed delivery allows retry on a later check.
+	if err := st.ReleaseCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0", "hash-b"); err != nil {
+		t.Fatalf("ReleaseCorraldScopeNotification: %v", err)
+	}
+	cRetry, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.0", "hash-b")
+	if err != nil || !cRetry {
+		t.Fatalf("retry claim after release = (%v, %v), want (true, nil)", cRetry, err)
+	}
+	c3, err := st.ClaimCorraldScopeNotification(ctx, uid, hid, "need_consent", "0.4.1", "hash-c")
 	if err != nil || !c3 {
 		t.Fatalf("newer version claim = (%v, %v), want (true, nil)", c3, err)
 	}
 
-	// UpdateCorraldManifestIfMatch CAS + ListUserCorraldHosts.
+	// UpdateCorraldManifestIfMatch CAS + binding + rebind refusal + ListUserCorraldHosts.
 	if err := st.UpsertCorraldHost(ctx, &CorraldHost{
-		HostID:       hid,
-		State:        "running",
-		ManifestJSON: `{"schema":1,"reads":["proc"]}`,
-		Version:      "0.3.1",
-		Release:      1000,
+		HostID:           hid,
+		State:            "running",
+		BoundFingerprint: "fp-1",
+		BoundUsername:    "alice",
+		BoundGateway:     "gw-1",
+		ManifestJSON:     `{"schema":1,"reads":["proc"]}`,
+		Version:          "0.3.1",
+		Release:          1000,
 	}); err != nil {
 		t.Fatalf("UpsertCorraldHost: %v", err)
 	}
-	ok, err := st.UpdateCorraldManifestIfMatch(ctx, hid, `{"wrong":true}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`)
+	ok, err := st.UpdateCorraldManifestIfMatch(ctx, hid, `{"wrong":true}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`, "fp-1", "alice", "gw-1")
 	if err != nil || ok {
 		t.Fatalf("mismatched CAS = (%v, %v), want (false, nil)", ok, err)
 	}
-	ok, err = st.UpdateCorraldManifestIfMatch(ctx, hid, `{"schema":1,"reads":["proc"]}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`)
+	ok, err = st.UpdateCorraldManifestIfMatch(ctx, hid, `{"schema":1,"reads":["proc"]}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`, "fp-other", "alice", "gw-1")
+	if err != nil || ok {
+		t.Fatalf("changed binding CAS = (%v, %v), want (false, nil)", ok, err)
+	}
+	ok, err = st.UpdateCorraldManifestIfMatch(ctx, hid, `{"schema":1,"reads":["proc"]}`, `{"schema":1,"reads":["proc","agent-logs:pi"]}`, "fp-1", "alice", "gw-1")
 	if err != nil || !ok {
 		t.Fatalf("matching CAS = (%v, %v), want (true, nil)", ok, err)
 	}
 	hosts, states, err := st.ListUserCorraldHosts(ctx, uid)
 	if err != nil || len(hosts) != 1 || len(states) != 1 || hosts[0].Name != "box-a" {
 		t.Fatalf("ListUserCorraldHosts = (%+v, %+v, %v)", hosts, states, err)
+	}
+}
+
+func TestApplyCorraldAutoScopeExtension_AtomicTxAndRebindRefusal(t *testing.T) {
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatalf("OpenMemory: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	_, hid := seedTestUserAndHost(t, st, "alice", "box-tx")
+
+	baseMJ := `{"schema":1,"reads":["proc"]}`
+	nextMJ := `{"schema":1,"reads":["proc","agent-logs:newagent"]}`
+	if err := st.UpsertCorraldHost(ctx, &CorraldHost{
+		HostID:           hid,
+		State:            "running",
+		BoundFingerprint: "fp-1",
+		BoundUsername:    "alice",
+		BoundGateway:     "gw-1",
+		ManifestJSON:     baseMJ,
+		Version:          "0.3.1",
+		Release:          1000,
+	}); err != nil {
+		t.Fatalf("UpsertCorraldHost: %v", err)
+	}
+
+	// 1. Refuse when host is in rebind.
+	if _, err := st.db.ExecContext(ctx, `UPDATE corrald_hosts SET state = 'rebind' WHERE host_id = ?`, hid); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := st.ApplyCorraldAutoScopeExtension(ctx, CorraldAutoScopeExtendParams{
+		HostID:               hid,
+		HostName:             "box-tx",
+		ExpectedManifestJSON: baseMJ,
+		NextManifestJSON:     nextMJ,
+		BoundFingerprint:     "fp-1",
+		BoundUsername:        "alice",
+		BoundGateway:         "gw-1",
+		FromVersion:          "0.3.1",
+		ToVersion:            "0.3.2",
+		Added:                []string{"reads:agent-logs:newagent"},
+	})
+	if err != nil || ok {
+		t.Fatalf("rebind ApplyCorraldAutoScopeExtension = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE corrald_hosts SET state = 'running' WHERE host_id = ?`, hid); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Atomicity: force audit_log insert failure via trigger and verify
+	// manifest_json and corrald_scope_auto_added are BOTH rolled back.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TEMP TRIGGER fail_audit_once BEFORE INSERT ON audit_log
+		WHEN NEW.action = 'corrald.scope_auto_extended'
+		BEGIN
+			SELECT RAISE(ABORT, 'injected audit failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.ApplyCorraldAutoScopeExtension(ctx, CorraldAutoScopeExtendParams{
+		HostID:               hid,
+		HostName:             "box-tx",
+		ExpectedManifestJSON: baseMJ,
+		NextManifestJSON:     nextMJ,
+		BoundFingerprint:     "fp-1",
+		BoundUsername:        "alice",
+		BoundGateway:         "gw-1",
+		FromVersion:          "0.3.1",
+		ToVersion:            "0.3.2",
+		Added:                []string{"reads:agent-logs:newagent"},
+	})
+	if err == nil || ok {
+		t.Fatalf("expected injected audit error, got (%v, %v)", ok, err)
+	}
+	chAfterFail, err := st.CorraldHostByID(ctx, hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chAfterFail.ManifestJSON != baseMJ {
+		t.Fatalf("manifest_json committed despite audit rollback: %s", chAfterFail.ManifestJSON)
+	}
+	if hist, _ := st.ListCorraldAutoAddedScopes(ctx, hid); len(hist) != 0 {
+		t.Fatalf("history row committed despite audit rollback: %+v", hist)
+	}
+
+	// 3. Drop trigger and verify all three (manifest_json, audit, history) commit together.
+	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER fail_audit_once`); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.ApplyCorraldAutoScopeExtension(ctx, CorraldAutoScopeExtendParams{
+		HostID:               hid,
+		HostName:             "box-tx",
+		ExpectedManifestJSON: baseMJ,
+		NextManifestJSON:     nextMJ,
+		BoundFingerprint:     "fp-1",
+		BoundUsername:        "alice",
+		BoundGateway:         "gw-1",
+		FromVersion:          "0.3.1",
+		ToVersion:            "0.3.2",
+		Added:                []string{"reads:agent-logs:newagent"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("ApplyCorraldAutoScopeExtension = (%v, %v), want (true, nil)", ok, err)
+	}
+	chAfterOK, _ := st.CorraldHostByID(ctx, hid)
+	if chAfterOK.ManifestJSON != nextMJ {
+		t.Fatalf("manifest_json = %s, want %s", chAfterOK.ManifestJSON, nextMJ)
+	}
+	if hist, _ := st.ListCorraldAutoAddedScopes(ctx, hid); len(hist) != 1 || hist[0].ToVersion != "0.3.2" {
+		t.Fatalf("unexpected auto-added history: %+v", hist)
+	}
+	audits, err := st.ListAudit(ctx, AuditQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	foundAudit := 0
+	for _, a := range audits {
+		if a.Action == "corrald.scope_auto_extended" {
+			foundAudit++
+		}
+	}
+	if foundAudit != 1 {
+		t.Fatalf("expected 1 corrald.scope_auto_extended audit entry, got %d (%+v)", foundAudit, audits)
 	}
 }

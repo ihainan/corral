@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Info, TriangleAlert, X } from 'lucide-react'
 import { ApiError, errorText } from '../api'
 import {
@@ -14,6 +14,8 @@ import {
 } from '../corraldApi'
 import {
   CORRALD_SCOPE_DISMISSED_KEY,
+  collapseAutoScopeNotices,
+  collapsePendingScopeChanges,
   dismissScopeChangeVersion,
   filterVisibleScopeChanges,
   groupCorraldUpdateNotices,
@@ -24,7 +26,6 @@ import { formatList, t } from '../i18n'
 import { local } from '../storage'
 import { AppLink } from './AppLink'
 import { CorraldChangelogDialog, CorraldScopeAlert, formatScopeItem } from './CorraldDialogs'
-import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import { useToast } from './ui'
 
 const POLL_MS = 60_000
@@ -32,8 +33,11 @@ const POLL_MS = 60_000
 // Fetches unseen corrald update notices and pending high-risk scope consent
 // requests across the entire app:
 //   - Standard update outcomes -> corner toast (merged success / per-host failure)
-//   - Low-risk auto-extended updates -> dismissible app-wide top banner with host link
-//   - High-risk scope changes -> app-wide top banner with review/confirm or info line
+//   - Low-risk auto-extended updates -> compact top bar (collapsed when >1 host)
+//   - High-risk scope changes -> compact top bar (collapsed when >1 host)
+// The top bar publishes its measured height to --corrald-banner-h so every
+// layout (desktop, tablet, phone, conversations, terminals, and standard pages)
+// shifts down cleanly without ever covering page content.
 export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   const toast = useToast()
   const [changelogVersion, setChangelogVersion] = useState<string | null>(null)
@@ -44,8 +48,8 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   )
   const [activeScope, setActiveScope] = useState<CorraldPendingScopeChange | null>(null)
   const [busyHostId, setBusyHostId] = useState<number | null>(null)
-  const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
 
+  const bannerRef = useRef<HTMLDivElement | null>(null)
   const toastRef = useRef(toast)
   toastRef.current = toast
   const latestUserIdRef = useRef<number | undefined>(userId)
@@ -69,14 +73,14 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     setDismissedScopeMap(userId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
   }, [userId])
 
-  const check = useCallback(async () => {
+  const check = useCallback(async (): Promise<CorraldPendingScopeChange[] | null> => {
     const reqUser = latestUserIdRef.current
-    if (!reqUser) return
+    if (!reqUser) return null
 
     // Sync local dismissed scope map in case the host page updated it.
     setDismissedScopeMap(parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)))
 
-    if (activeControllerRef.current) return
+    if (activeControllerRef.current) return null
     const ctl = new AbortController()
     const reqGen = ++genRef.current
     activeControllerRef.current = ctl
@@ -86,7 +90,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
 
     try {
       const payload = await getCorraldNoticesPayload(ctl.signal)
-      if (isStale()) return
+      if (isStale()) return null
 
       const { autoScope, standard } = splitCorraldUpdateNotices(payload.notices)
 
@@ -128,9 +132,11 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
 
       // 3. Pending high-risk scope consent items.
       setScopeChanges(payload.scope_changes)
+      return payload.scope_changes
     } catch (e) {
-      if (isStale()) return
-      if (e instanceof ApiError && (e.code === 'aborted' || e.status === 404)) return
+      if (isStale()) return null
+      if (e instanceof ApiError && (e.code === 'aborted' || e.status === 404)) return null
+      return null
     } finally {
       if (activeControllerRef.current === ctl) {
         activeControllerRef.current = null
@@ -166,24 +172,64 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   }, [userId, check])
 
   const visibleScopeChanges = filterVisibleScopeChanges(scopeChanges, dismissedScopeMap)
-  const hasBanners = autoScopeNotices.length > 0 || visibleScopeChanges.length > 0
+  const consentBanner = collapsePendingScopeChanges(visibleScopeChanges)
+  const autoBanner = collapseAutoScopeNotices(autoScopeNotices)
+  const hasBanners = consentBanner !== null || autoBanner !== null
 
-  useEffect(() => {
-    if (!hasBanners) return
-    return observeMainContentAnchor(setAnchor)
-  }, [hasBanners])
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    const clear = () => {
+      root.style.removeProperty('--corrald-banner-h')
+      root.classList.remove('has-corrald-banner')
+    }
+    if (!hasBanners) {
+      clear()
+      return
+    }
+    const el = bannerRef.current
+    if (!el) {
+      clear()
+      return
+    }
+    const apply = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height)
+      if (h > 0) {
+        root.style.setProperty('--corrald-banner-h', `${h}px`)
+        root.classList.add('has-corrald-banner')
+      } else {
+        clear()
+      }
+    }
+    apply()
+    if (typeof ResizeObserver === 'undefined') {
+      return clear
+    }
+    const ro = new ResizeObserver(apply)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      clear()
+    }
+  }, [hasBanners, consentBanner?.kind, consentBanner?.hostCount, autoBanner?.kind, autoBanner?.hostCount])
 
-  const dismissAutoNotice = (notice: CorraldUpdateNotice) => {
-    dismissedNoticeIdsRef.current.add(notice.id)
-    setAutoScopeNotices((prev) => prev.filter((n) => n.id !== notice.id))
-    void markCorraldNoticesSeen([notice.id]).catch(() => {})
+  const dismissAutoBanner = (ids: number[]) => {
+    if (!ids.length) return
+    const idSet = new Set(ids)
+    for (const id of ids) dismissedNoticeIdsRef.current.add(id)
+    setAutoScopeNotices((prev) => prev.filter((n) => !idSet.has(n.id)))
+    void markCorraldNoticesSeen(ids).catch(() => {})
   }
 
-  const dismissPendingScope = (item: CorraldPendingScopeChange) => {
-    const next = dismissScopeChangeVersion(dismissedScopeMap, item.host_id, item.target_version)
+  const dismissPendingScopeItems = (items: CorraldPendingScopeChange[]) => {
+    let next = dismissedScopeMap
+    for (const item of items) {
+      next = dismissScopeChangeVersion(next, item.host_id, item.target_version, item.manifest_hash)
+    }
     setDismissedScopeMap(next)
     local.set(CORRALD_SCOPE_DISMISSED_KEY, JSON.stringify(next))
-    if (activeScope?.host_id === item.host_id) setActiveScope(null)
+    if (activeScope && items.some((i) => i.host_id === activeScope.host_id)) {
+      setActiveScope(null)
+    }
   }
 
   const agreePendingScope = async (item: CorraldPendingScopeChange) => {
@@ -207,82 +253,103 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       triggerCorraldNoticesCheck()
     } catch (e) {
       toastRef.current(errorText(e), true)
-      void check()
+      const latest = await check()
+      if (e instanceof ApiError && e.code === 'manifest_changed' && latest) {
+        const refreshed = latest.find((c) => c.host_id === item.host_id && c.can_consent)
+        if (refreshed) setActiveScope(refreshed)
+      }
     } finally {
       setBusyHostId(null)
     }
   }
 
-  const bannerStyle = {
-    '--corrald-banner-top': `${anchor.top}px`,
-    '--corrald-banner-right': `${anchor.right}px`,
-    '--corrald-banner-left': `${anchor.left}px`,
-  } as CSSProperties
-
   return (
     <>
       {hasBanners && (
         <div
+          ref={bannerRef}
           className="corrald-global-banners"
-          style={bannerStyle}
           role="region"
           aria-label={t('corrald.banner.regionLabel')}
         >
-          {visibleScopeChanges.map((item) => {
-            const name = item.host_name || `#${item.host_id}`
-            const isBusy = busyHostId === item.host_id
-            return (
-              <div
-                key={`consent-${item.host_id}-${item.target_version}`}
-                className="corrald-banner is-consent"
-                role="status"
-              >
+          {consentBanner &&
+            (consentBanner.kind === 'single' && consentBanner.single ? (
+              (() => {
+                const item = consentBanner.single
+                const name = item.host_name || `#${item.host_id}`
+                const isBusy = busyHostId === item.host_id
+                return (
+                  <div
+                    key={`consent-${item.host_id}-${item.target_version}-${item.manifest_hash ?? ''}`}
+                    className="corrald-banner is-consent"
+                    role="status"
+                  >
+                    <span className="corrald-banner-ic is-warn" aria-hidden="true">
+                      <TriangleAlert size={15} strokeWidth={1.75} />
+                    </span>
+                    <p className="corrald-banner-text">
+                      {item.can_consent
+                        ? t('corrald.banner.needConsent', { name })
+                        : t('corrald.banner.needConsentReadOnly', { name })}
+                    </p>
+                    <div className="corrald-banner-acts">
+                      {item.can_consent && (
+                        <button
+                          type="button"
+                          className="corrald-banner-btn is-primary"
+                          disabled={isBusy}
+                          onClick={() => setActiveScope(item)}
+                        >
+                          {t('corrald.banner.reviewConfirm')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="corrald-banner-btn"
+                        disabled={isBusy}
+                        onClick={() => dismissPendingScopeItems([item])}
+                      >
+                        {t('corrald.banner.later')}
+                      </button>
+                    </div>
+                  </div>
+                )
+              })()
+            ) : (
+              <div key="consent-multi" className="corrald-banner is-consent" role="status">
                 <span className="corrald-banner-ic is-warn" aria-hidden="true">
-                  <TriangleAlert size={16} strokeWidth={1.75} />
+                  <TriangleAlert size={15} strokeWidth={1.75} />
                 </span>
                 <p className="corrald-banner-text">
-                  {item.can_consent
-                    ? t('corrald.banner.needConsent', { name })
-                    : t('corrald.banner.needConsentReadOnly', { name })}
+                  {t('corrald.banner.needConsentMulti', { n: consentBanner.hostCount })}{' '}
+                  <AppLink href="/hosts" className="corrald-banner-link">
+                    {t('corrald.banner.viewHosts')}
+                  </AppLink>
                 </p>
                 <div className="corrald-banner-acts">
-                  {item.can_consent && (
-                    <button
-                      type="button"
-                      className="corrald-banner-btn is-primary"
-                      disabled={isBusy}
-                      onClick={() => setActiveScope(item)}
-                    >
-                      {t('corrald.banner.reviewConfirm')}
-                    </button>
-                  )}
                   <button
                     type="button"
                     className="corrald-banner-btn"
-                    disabled={isBusy}
-                    onClick={() => dismissPendingScope(item)}
+                    onClick={() => dismissPendingScopeItems(consentBanner.items)}
                   >
                     {t('corrald.banner.later')}
                   </button>
                 </div>
               </div>
-            )
-          })}
+            ))}
 
-          {autoScopeNotices.map((notice) => {
-            const name = notice.host_name || `#${notice.host_id}`
-            const items = formatList((notice.added_scope ?? []).map(formatScopeItem))
-            return (
-              <div key={`auto-${notice.id}`} className="corrald-banner is-auto" role="status">
+          {autoBanner &&
+            (autoBanner.kind === 'single' && autoBanner.hostId ? (
+              <div key={`auto-host-${autoBanner.hostId}`} className="corrald-banner is-auto" role="status">
                 <span className="corrald-banner-ic is-info" aria-hidden="true">
-                  <Info size={16} strokeWidth={1.75} />
+                  <Info size={15} strokeWidth={1.75} />
                 </span>
                 <p className="corrald-banner-text">
-                  {t('corrald.banner.autoExtended', { name, items })}{' '}
-                  <AppLink
-                    href={`/hosts/${notice.host_id}/edit`}
-                    className="corrald-banner-link"
-                  >
+                  {t('corrald.banner.autoExtended', {
+                    name: autoBanner.hostName || `#${autoBanner.hostId}`,
+                    items: formatList((autoBanner.addedScope ?? []).map(formatScopeItem)),
+                  })}{' '}
+                  <AppLink href={`/hosts/${autoBanner.hostId}/edit`} className="corrald-banner-link">
                     {t('corrald.banner.viewHost')}
                   </AppLink>
                 </p>
@@ -291,13 +358,33 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                   className="corrald-banner-close"
                   aria-label={t('corrald.banner.dismiss')}
                   title={t('corrald.banner.dismiss')}
-                  onClick={() => dismissAutoNotice(notice)}
+                  onClick={() => dismissAutoBanner(autoBanner.noticeIds)}
                 >
                   <X size={14} strokeWidth={1.75} aria-hidden="true" />
                 </button>
               </div>
-            )
-          })}
+            ) : (
+              <div key="auto-multi" className="corrald-banner is-auto" role="status">
+                <span className="corrald-banner-ic is-info" aria-hidden="true">
+                  <Info size={15} strokeWidth={1.75} />
+                </span>
+                <p className="corrald-banner-text">
+                  {t('corrald.banner.autoExtendedMulti', { n: autoBanner.hostCount })}{' '}
+                  <AppLink href="/hosts" className="corrald-banner-link">
+                    {t('corrald.banner.viewHosts')}
+                  </AppLink>
+                </p>
+                <button
+                  type="button"
+                  className="corrald-banner-close"
+                  aria-label={t('corrald.banner.dismiss')}
+                  title={t('corrald.banner.dismiss')}
+                  onClick={() => dismissAutoBanner(autoBanner.noticeIds)}
+                >
+                  <X size={14} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
         </div>
       )}
 
@@ -308,7 +395,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
           summary={activeScope.summary}
           busy={busyHostId === activeScope.host_id}
           onAgree={() => void agreePendingScope(activeScope)}
-          onDismiss={() => dismissPendingScope(activeScope)}
+          onDismiss={() => dismissPendingScopeItems([activeScope])}
           onClose={() => setActiveScope(null)}
         />
       )}

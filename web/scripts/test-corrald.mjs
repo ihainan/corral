@@ -15,6 +15,8 @@ const {
   buildStopCommand,
   canClaimCorraldHint,
   classifyDeleteHostResult,
+  collapseAutoScopeNotices,
+  collapsePendingScopeChanges,
   corraldFailureKind,
   corraldHintMessageKey,
   corraldSectionModel,
@@ -1813,30 +1815,62 @@ function baseStatus(overrides = {}) {
   assert.deepEqual(split.autoScope.map((n) => n.id), [2])
   assert.deepEqual(split.standard.map((n) => n.id), [1, 3])
 
-  // 3. Per-device scope consent dismissal hides current version and returns on newer version.
+  // 3. Per-device scope consent dismissal hides (host, version, manifest_hash)
+  // and returns on either a newer version OR a different manifest_hash.
   assert.deepEqual(parseDismissedScopeMap('not-json'), {})
   assert.deepEqual(parseDismissedScopeMap('[]'), {})
   let dismissed = parseDismissedScopeMap(null)
   const pending = [
-    { host_id: 10, host_name: 'prod', target_version: '0.4.0', added: ['actions:exec'], can_consent: true },
-    { host_id: 20, host_name: 'shared', target_version: '0.4.0', added: ['reads:env:API_KEY'], can_consent: false },
+    { host_id: 10, host_name: 'prod', target_version: '0.4.0', manifest_hash: 'hash-a', added: ['actions:exec'], can_consent: true },
+    { host_id: 20, host_name: 'shared', target_version: '0.4.0', manifest_hash: 'hash-a', added: ['reads:env:API_KEY'], can_consent: false },
   ]
   assert.equal(filterVisibleScopeChanges(pending, dismissed).length, 2)
-  dismissed = dismissScopeChangeVersion(dismissed, 10, '0.4.0')
-  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.0'), true)
-  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.1'), false)
+  dismissed = dismissScopeChangeVersion(dismissed, 10, '0.4.0', 'hash-a')
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.0', 'hash-a'), true)
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.0', 'hash-b'), false)
+  assert.equal(isScopeChangeDismissed(dismissed, 10, '0.4.1', 'hash-a'), false)
   assert.deepEqual(
     filterVisibleScopeChanges(pending, dismissed).map((c) => c.host_id),
     [20],
   )
-  // Newer target version comes back automatically.
+  // Same version string with a different manifest_hash comes back immediately!
+  const diffHash = [{ ...pending[0], manifest_hash: 'hash-b' }, pending[1]]
+  assert.deepEqual(
+    filterVisibleScopeChanges(diffHash, dismissed).map((c) => c.host_id),
+    [10, 20],
+  )
+  // Newer target version also comes back automatically.
   const newer = [{ ...pending[0], target_version: '0.4.1' }, pending[1]]
   assert.deepEqual(
     filterVisibleScopeChanges(newer, dismissed).map((c) => c.host_id),
     [10, 20],
   )
 
-  // 4. corraldSectionModel exposes autoAddedScopes when active and hides when off/admin_disabled.
+  // 4. Multi-host collapsing for auto-scope and consent banners (Item 10).
+  const singleAuto = collapseAutoScopeNotices([
+    { id: 1, host_id: 10, host_name: 'alpha', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+  ])
+  assert.equal(singleAuto?.kind, 'single')
+  assert.equal(singleAuto?.hostId, 10)
+  assert.deepEqual(singleAuto?.noticeIds, [1])
+
+  const multiAuto = collapseAutoScopeNotices([
+    { id: 1, host_id: 10, host_name: 'alpha', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+    { id: 2, host_id: 11, host_name: 'beta', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+    { id: 3, host_id: 12, host_name: 'gamma', old_version: '0.3.1', new_version: '0.3.2', new_release: 2, success: true, added_scope: ['reads:agent-logs:pi'] },
+  ])
+  assert.equal(multiAuto?.kind, 'multi')
+  assert.equal(multiAuto?.hostCount, 3)
+  assert.deepEqual(multiAuto?.noticeIds, [1, 2, 3])
+
+  const singleConsent = collapsePendingScopeChanges([pending[0]])
+  assert.equal(singleConsent?.kind, 'single')
+  assert.equal(singleConsent?.hostCount, 1)
+  const multiConsent = collapsePendingScopeChanges(pending)
+  assert.equal(multiConsent?.kind, 'multi')
+  assert.equal(multiConsent?.hostCount, 2)
+
+  // 5. corraldSectionModel exposes autoAddedScopes when active and hides when off/admin_disabled.
   const autoEntry = { version: '0.3.2', added: ['reads:agent-logs:pi'], at: 1733500000 }
   const mActive = corraldSectionModel(baseStatus({ state: 'running', version: '0.3.2', auto_added_scopes: [autoEntry] }))
   assert.equal(mActive.autoAddedScopes.length, 1)
@@ -1847,12 +1881,21 @@ function baseStatus(overrides = {}) {
     0,
   )
 
-  // 5. UI component wiring checks for app-wide banner & host section.
+  // 6. UI component & layout wiring checks for docked push-down banners (Item 10).
   const noticesCompSrc = readFileSync(fileURLToPath(new URL('../src/components/CorraldUpdateNotices.tsx', import.meta.url)), 'utf8')
-  assert.ok(noticesCompSrc.includes('observeMainContentAnchor'), 'CorraldUpdateNotices must anchor below top bars/above composer')
+  assert.ok(!noticesCompSrc.includes('observeMainContentAnchor'), 'CorraldUpdateNotices must NOT float over content via observeMainContentAnchor')
+  assert.ok(noticesCompSrc.includes('--corrald-banner-h'), 'CorraldUpdateNotices must publish height to --corrald-banner-h so content shifts down')
+  assert.ok(noticesCompSrc.includes('collapseAutoScopeNotices'), 'CorraldUpdateNotices must collapse multi-host auto-scope notices')
+  assert.ok(noticesCompSrc.includes('collapsePendingScopeChanges'), 'CorraldUpdateNotices must collapse multi-host consent notices')
+  assert.ok(noticesCompSrc.includes('href="/hosts"'), 'collapsed multi-host banner must link to /hosts')
   assert.ok(noticesCompSrc.includes('item.can_consent'), 'CorraldUpdateNotices must gate consent button on can_consent')
   assert.ok(noticesCompSrc.includes('<CorraldScopeAlert'), 'CorraldUpdateNotices must open existing CorraldScopeAlert dialog')
-  assert.ok(noticesCompSrc.includes('markCorraldNoticesSeen([notice.id])'), 'dismissing auto-scope banner must mark notice seen')
+  assert.ok(noticesCompSrc.includes('markCorraldNoticesSeen(ids)'), 'dismissing auto-scope banner must mark all collapsed notice ids seen')
+  const appCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  const termCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.ok(appCssSrc.includes('-webkit-line-clamp: 2'), 'banner text must be clamped to at most 2 lines on desktop')
+  assert.ok(appCssSrc.includes('.shell.wb-shell { display: block; padding: var(--corrald-banner-h, 0px)'), 'desktop workbench shell must shift down by --corrald-banner-h')
+  assert.ok(termCssSrc.includes('padding-top: var(--corrald-banner-h, 0px)'), 'terminal/conversation root must shift down by --corrald-banner-h')
   const sectionCompSrc = readFileSync(fileURLToPath(new URL('../src/components/CorraldSection.tsx', import.meta.url)), 'utf8')
   assert.ok(sectionCompSrc.includes('corrald.row.autoAddedScope'), 'CorraldSection must display auto-added read scope history')
 }

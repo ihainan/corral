@@ -1257,7 +1257,7 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 		Seq:       s.bus.CurrentSeq(),
 		PID:       os.Getpid(),
 		StartTime: s.procStart,
-		Manifest:  proto.DefaultManifest(),
+		Manifest:  daemonManifest(s.cfg.Build),
 		Clients:   clients,
 		State:         s.currentState(),
 		Features:      proto.DefaultFeatures(),
