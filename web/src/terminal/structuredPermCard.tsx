@@ -3,6 +3,8 @@ import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { OwnBox } from './askCard'
 import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
+import { OpenCodePermissionCard } from './opencodePermCard'
+import { isOpenCodePermissionRequest } from './opencodePermLogic'
 import { normalizeInlineText } from './sendText'
 import {
   areAllQuestionsAnswered,
@@ -66,6 +68,9 @@ export function StructuredPermissionCard({
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
+  if (isOpenCodePermissionRequest(request)) {
+    return <OpenCodePermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
+  }
   const questions = parseStructuredAskQuestions(request)
   const isSubagent = isSubagentPermissionRequest(request)
   const [busy, setBusy] = useState(false)

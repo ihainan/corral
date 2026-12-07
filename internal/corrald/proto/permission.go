@@ -88,10 +88,29 @@ const (
 	PermissionActionRelease  = "release"
 )
 
-// Permission decision behaviors for Claude Code PermissionRequest hooks.
+// Permission decision behaviors for Claude Code PermissionRequest hooks and
+// OpenCode 2.x permission/form replies.
 const (
 	PermissionBehaviorAllow = "allow"
 	PermissionBehaviorDeny  = "deny"
+
+	// OpenCode 2.x permission reply decisions (exact wire values).
+	PermissionBehaviorOnce   = "once"
+	PermissionBehaviorAlways = "always"
+	PermissionBehaviorReject = "reject"
+
+	// OpenCode 2.x form reply/cancel decisions.
+	PermissionBehaviorAnswer = "answer"
+	PermissionBehaviorCancel = "cancel"
+)
+
+// Agent kinds and structured request kinds carried over the permission pipeline.
+const (
+	PermissionAgentClaude   = "claude"
+	PermissionAgentOpenCode = "opencode"
+
+	PermissionKindPermission = "permission"
+	PermissionKindForm       = "form"
 )
 
 // Permission resolution reasons emitted in permission.resolved events.
@@ -132,11 +151,13 @@ type PermissionRegisterResult struct {
 	Reason string          `json:"reason,omitempty"`
 }
 
-// PermissionRequestInfo describes one pending Claude Code PermissionRequest
-// tracked by corrald (returned in permission.list and pushed in
-// permission.request events).
+// PermissionRequestInfo describes one pending structured permission or form
+// request tracked by corrald (returned in permission.list and pushed in
+// permission.request events). Empty AgentKind means Claude Code ("claude").
 type PermissionRequestInfo struct {
 	ID             string          `json:"id"`
+	AgentKind      string          `json:"agent_kind,omitempty"`
+	Kind           string          `json:"kind,omitempty"`
 	LaunchToken    string          `json:"launch_token,omitempty"`
 	SessionID      string          `json:"session_id"`
 	TranscriptPath string          `json:"transcript_path,omitempty"`
@@ -166,12 +187,13 @@ type PermissionListResult struct {
 }
 
 // PermissionDecideParams are sent by the gateway to answer a pending
-// PermissionRequest.
+// structured permission or form request.
 type PermissionDecideParams struct {
 	ID           string          `json:"id"`
-	Behavior     string          `json:"behavior"` // "allow" or "deny"
+	Behavior     string          `json:"behavior"` // claude: "allow"|"deny"; opencode: "once"|"always"|"reject"|"answer"|"cancel"
 	Message      string          `json:"message,omitempty"`
 	UpdatedInput json.RawMessage `json:"updated_input,omitempty"`
+	Answer       json.RawMessage `json:"answer,omitempty"` // opencode form answer object
 }
 
 // PermissionDecideResult is returned by permission.decide on success.
@@ -197,6 +219,8 @@ type PermissionReleaseResult struct {
 // PermissionResolvedEventData is pushed in permission.resolved events.
 type PermissionResolvedEventData struct {
 	ID             string `json:"id"`
+	AgentKind      string `json:"agent_kind,omitempty"`
+	Kind           string `json:"kind,omitempty"`
 	LaunchToken    string `json:"launch_token,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	TranscriptPath string `json:"transcript_path,omitempty"`

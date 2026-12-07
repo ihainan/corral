@@ -1,0 +1,228 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+async function loadTS(relPath) {
+  const full = fileURLToPath(new URL(relPath, import.meta.url))
+  const src = readFileSync(full, 'utf8')
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const oc = await loadTS('../src/terminal/opencodePermLogic.ts')
+const sp = await loadTS('../src/terminal/structuredPermLogic.ts')
+
+// 1. OpenCode permission parsing & screen-card suppression.
+const permReq = {
+  id: 'oc:perm:p1',
+  agent_kind: 'opencode',
+  kind: 'permission',
+  tool_name: 'shell',
+  tool_input: {
+    request_id: 'p1',
+    action: 'shell',
+    resources: ['git status', 'git diff'],
+    save: ['git *'],
+    message: 'Check workspace status',
+  },
+  created_at_ms: 1700000000000,
+  expires_at_ms: 0,
+}
+
+assert.equal(oc.isOpenCodePermissionRequest(permReq), true)
+assert.equal(oc.isOpenCodePermissionRequest({ id: 'c1', tool_name: 'Bash', created_at_ms: 1, expires_at_ms: 2 }), false)
+assert.equal(sp.shouldSuppressScreenCard([permReq]), true)
+assert.equal(sp.shouldSuppressScreenCard([permReq], undefined, new Set(['oc:perm:p1'])), false)
+assert.equal(sp.shouldSuppressScreenCard([]), false)
+
+const parsedPerm = oc.parseOpenCodePermission(permReq)
+assert.deepEqual(parsedPerm, {
+  requestId: 'p1',
+  action: 'shell',
+  resources: ['git status', 'git diff'],
+  save: ['git *'],
+  message: 'Check workspace status',
+})
+assert.equal(oc.parseOpenCodeForm(permReq), null)
+
+// 2. OpenCode form parsing: string (options + custom), number, integer, boolean, multiselect (options + custom), when, hidden.
+const formReq = {
+  id: 'oc:form:f1',
+  agent_kind: 'opencode',
+  kind: 'form',
+  tool_name: 'opencode_form',
+  tool_input: {
+    form_id: 'f1',
+    title: 'Release config',
+    fields: [
+      {
+        key: 'env',
+        title: 'Environment',
+        type: 'string',
+        required: true,
+        options: [
+          { value: 'staging', label: 'Staging', description: 'Pre-prod' },
+          { value: 'prod', label: 'Production' },
+        ],
+        custom: true,
+        default: 'staging',
+      },
+      {
+        key: 'replicas',
+        title: 'Replicas',
+        type: 'integer',
+        required: true,
+        minimum: 1,
+        maximum: 10,
+        default: 2,
+      },
+      {
+        key: 'ratio',
+        title: 'Canary ratio',
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+      },
+      {
+        key: 'dryRun',
+        title: 'Dry run',
+        type: 'boolean',
+        required: true,
+        default: false,
+      },
+      {
+        key: 'tags',
+        title: 'Tags',
+        type: 'multiselect',
+        required: true,
+        minItems: 1,
+        maxItems: 3,
+        options: [
+          { value: 'fast', label: 'Fast' },
+          { value: 'safe', label: 'Safe' },
+        ],
+        custom: true,
+        default: ['fast'],
+      },
+      {
+        key: 'prodTicket',
+        title: 'Prod ticket',
+        type: 'string',
+        required: true,
+        when: [{ key: 'env', op: 'eq', value: 'prod' }],
+      },
+      {
+        key: 'secretFlag',
+        type: 'string',
+        hidden: true,
+        default: 'v2',
+      },
+    ],
+  },
+  created_at_ms: 1700000000000,
+  expires_at_ms: 0,
+}
+
+assert.equal(sp.shouldSuppressScreenCard([formReq]), true)
+const form = oc.parseOpenCodeForm(formReq)
+assert.ok(form)
+assert.equal(form.formId, 'f1')
+assert.equal(form.title, 'Release config')
+assert.equal(form.fields.length, 7)
+assert.equal(oc.formHasExternalField(form.fields), false)
+
+const draft = oc.createOpenCodeFormDraft(form.fields)
+assert.equal(draft.values.env, 'staging')
+assert.equal(draft.values.replicas, 2)
+assert.equal(draft.rawNumbers.replicas, '2')
+assert.equal(draft.values.dryRun, false)
+assert.deepEqual(draft.values.tags, ['fast'])
+
+// When env === 'staging', prodTicket is hidden by `when`, and secretFlag is hidden by `hidden: true`.
+const visibleStaging = oc.visibleOpenCodeFormFields(form.fields, draft.values)
+assert.deepEqual(
+  visibleStaging.map((f) => f.key),
+  ['env', 'replicas', 'ratio', 'dryRun', 'tags'],
+)
+assert.equal(oc.isSinglePickOpenCodeForm(visibleStaging), false)
+
+// Valid submission when env === 'staging' omits inactive prodTicket.
+const builtStaging = oc.buildOpenCodeFormAnswer(form.fields, draft)
+assert.deepEqual(builtStaging.errors, [])
+assert.deepEqual(builtStaging.answer, {
+  env: 'staging',
+  replicas: 2,
+  dryRun: false,
+  tags: ['fast'],
+  secretFlag: 'v2',
+})
+
+// Switching env to 'prod' activates prodTicket and makes it required.
+const prodDraft = {
+  ...draft,
+  values: { ...draft.values, env: 'prod', ratio: 0.25 },
+  rawNumbers: { ...draft.rawNumbers, ratio: '0.25' },
+}
+assert.deepEqual(
+  oc.visibleOpenCodeFormFields(form.fields, prodDraft.values).map((f) => f.key),
+  ['env', 'replicas', 'ratio', 'dryRun', 'tags', 'prodTicket'],
+)
+const missingTicket = oc.buildOpenCodeFormAnswer(form.fields, prodDraft)
+assert.deepEqual(missingTicket.errors, [{ key: 'prodTicket', code: 'required' }])
+
+// Integer validation rejects non-integer raw input.
+const badIntDraft = {
+  ...draft,
+  values: { ...draft.values, replicas: oc.parseNumberInput('2.5', true) },
+  rawNumbers: { ...draft.rawNumbers, replicas: '2.5' },
+}
+const badInt = oc.buildOpenCodeFormAnswer(form.fields, badIntDraft)
+assert.deepEqual(badInt.errors, [{ key: 'replicas', code: 'invalid_integer' }])
+
+// Multiselect toggle & custom value updates.
+const toggled = oc.toggleOpenCodeMultiselect(['fast'], 'safe')
+assert.deepEqual(toggled, ['fast', 'safe'])
+const withCustom = oc.setOpenCodeMultiselectCustom(toggled, '', 'urgent')
+assert.deepEqual(withCustom, ['fast', 'safe', 'urgent'])
+const updatedCustom = oc.setOpenCodeMultiselectCustom(withCustom, 'urgent', 'hotfix')
+assert.deepEqual(updatedCustom, ['fast', 'safe', 'hotfix'])
+const clearedCustom = oc.setOpenCodeMultiselectCustom(updatedCustom, 'hotfix', '')
+assert.deepEqual(clearedCustom, ['fast', 'safe'])
+
+// 3. Single-pick form detection (sole boolean or closed string options).
+const singleBool = oc.parseOpenCodeForm({
+  id: 'oc:form:fb',
+  agent_kind: 'opencode',
+  kind: 'form',
+  tool_name: 'opencode_form',
+  tool_input: { form_id: 'fb', title: 'Proceed?', fields: [{ key: 'go', type: 'boolean', required: true }] },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(singleBool)
+assert.equal(oc.isSinglePickOpenCodeForm(oc.visibleOpenCodeFormFields(singleBool.fields, {})), true)
+
+// 4. External field marks form for terminal handling and blocks web submission.
+const extReq = {
+  id: 'oc:form:fext',
+  agent_kind: 'opencode',
+  kind: 'form',
+  tool_name: 'opencode_form',
+  tool_input: {
+    form_id: 'fext',
+    title: 'Authenticate',
+    fields: [{ key: 'oauth', type: 'external', url: 'https://example.com/oauth', title: 'Sign in' }],
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+}
+const extForm = oc.parseOpenCodeForm(extReq)
+assert.ok(extForm)
+assert.equal(oc.formHasExternalField(extForm.fields), true)
+const extBuild = oc.buildOpenCodeFormAnswer(extForm.fields, oc.createOpenCodeFormDraft(extForm.fields))
+assert.deepEqual(extBuild.errors, [{ key: 'oauth', code: 'external' }])
+
+console.log('opencode perm card logic tests passed')

@@ -71,6 +71,7 @@ func RenderReadme(d ReadmeData) string {
 	b.WriteString("  - 进程列表，以及智能体进程的启动参数、打开的文件和少数用于定位配置目录的环境变量\n")
 	b.WriteString("    （CLAUDE_CONFIG_DIR、CLAUDE_CODE_SESSION_ID、CODEX_HOME），其他环境变量不保存、不发送。\n")
 	b.WriteString("  - 智能体的对话记录（例如 ~/.claude/projects/、~/.codex/sessions/ 等）。\n")
+	b.WriteString("  - 当主机上运行 OpenCode 2.x 智能体时，读取 ~/.local/state/opencode/service.json 并连接本机回环地址的 OpenCode 共享服务，用于结构化权限审批与提问表单。\n")
 	b.WriteString("  - herdr 和 tmux 窗格的屏幕内容。\n")
 	b.WriteString("  读取的内容只经当前 SSH 连接发给 Corral 网关，不发送给其他位置。\n\n")
 	b.WriteString("代为执行的操作\n")
@@ -127,6 +128,7 @@ func RenderReadme(d ReadmeData) string {
 	b.WriteString("    environment variables (CLAUDE_CONFIG_DIR, CLAUDE_CODE_SESSION_ID, CODEX_HOME);\n")
 	b.WriteString("    other environment variables are neither saved nor transmitted.\n")
 	b.WriteString("  - Agent conversation logs (such as ~/.claude/projects/, ~/.codex/sessions/).\n")
+	b.WriteString("  - While an OpenCode 2.x agent is running, reads ~/.local/state/opencode/service.json and connects to the local loopback OpenCode shared service for structured permissions and question forms.\n")
 	b.WriteString("  - herdr and tmux pane screen contents.\n")
 	b.WriteString("  All data is sent only to the connected Corral gateway over SSH.\n\n")
 	b.WriteString("Actions performed\n")
@@ -209,6 +211,7 @@ func RenderReadmeMarkdown(d ReadmeData, lang string) string {
 		b.WriteString("- Process list, agent command-line arguments, open files, and specific config-locating environment variables ")
 		b.WriteString("(`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SESSION_ID`, `CODEX_HOME`). Other environment variables are neither saved nor sent.\n")
 		b.WriteString("- Agent conversation logs (such as `~/.claude/projects/` and `~/.codex/sessions/`).\n")
+		b.WriteString("- While an OpenCode 2.x agent is running, reads `~/.local/state/opencode/service.json` and connects to the local loopback OpenCode shared service for structured permissions and question forms.\n")
 		b.WriteString("- `herdr` and `tmux` pane screen contents.\n")
 		b.WriteString("- All data is sent only to the connected Corral gateway over SSH.\n\n")
 
@@ -251,6 +254,7 @@ func RenderReadmeMarkdown(d ReadmeData, lang string) string {
 	b.WriteString("- 进程列表、智能体进程启动参数、打开的文件，以及用于定位配置目录的少数环境变量")
 	b.WriteString("（`CLAUDE_CONFIG_DIR`、`CLAUDE_CODE_SESSION_ID`、`CODEX_HOME`）；其他环境变量不保存、不发送。\n")
 	b.WriteString("- 智能体对话记录（例如 `~/.claude/projects/`、`~/.codex/sessions/` 等）。\n")
+	b.WriteString("- 当主机上运行 OpenCode 2.x 智能体时，读取 `~/.local/state/opencode/service.json` 并连接本机回环地址的 OpenCode 共享服务，用于结构化权限审批与提问表单。\n")
 	b.WriteString("- `herdr` 和 `tmux` 窗格的屏幕内容。\n")
 	b.WriteString("- 以上内容只经当前 SSH 连接发给 Corral 网关，不会发送到其他地方。\n\n")
 

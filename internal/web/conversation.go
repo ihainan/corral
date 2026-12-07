@@ -2699,6 +2699,7 @@ type convoState struct {
 	ocCursor              int64 // (OpenCode) rows written since this are read next (unix ms)
 	ocCursorK             int   // (OpenCode) and, stopped within its millisecond, the last row read in it
 	ocCursorID            string
+	ocService             bool // (OpenCode 2.x) connected to shared background service (false for --standalone / 1.x)
 	noReaderAt            time.Time // (OpenCode, Devin) when reading found no python3
 	dvTip                 int64     // (Devin) the node its line was at when last read: what is after it is read next
 	dvLastLiveCanceled    bool      // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
@@ -4490,6 +4491,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			}
 		}
 		st.named = named
+		st.ocService = p != nil && p.agent == "opencode" && p.ocService
 		st.bind = nil
 		if p != nil {
 			b := &convoBind{PID: p.pid, Start: p.start, Session: p.sid, Agent: p.agent, Pane: p.herdrPane, Via: p.ep, Auth: p.auth, ac: p.ac}

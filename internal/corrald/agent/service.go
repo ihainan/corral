@@ -23,12 +23,13 @@ type connWatchState struct {
 // Service wires Locator, PathValidator, Tails, MessageTails, Watcher,
 // PaneSender, and PermissionRegistry into a corrald daemon.Server.
 type Service struct {
-	srv     *daemon.Server
-	locator *Locator
-	val     *PathValidator
-	watcher *Watcher
-	sender  *PaneSender
-	perms   *PermissionRegistry
+	srv      *daemon.Server
+	locator  *Locator
+	val      *PathValidator
+	watcher  *Watcher
+	sender   *PaneSender
+	perms    *PermissionRegistry
+	ocBridge *OpenCodeBridge
 
 	watchMu    sync.Mutex
 	watchConns map[*daemon.Conn]*connWatchState
@@ -46,6 +47,7 @@ type ServiceOptions struct {
 	PermissionHoldTimeout         time.Duration
 	PermissionSubagentHoldTimeout time.Duration
 	PermissionPollInterval        time.Duration
+	OpenCodeBridgeOpts            OpenCodeBridgeOptions
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -99,6 +101,16 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		}
 	}
 
+	userOnOCPIDs := locOpts.OnOpenCodeServicePIDs
+	locOpts.OnOpenCodeServicePIDs = func(pids []int) {
+		if svc != nil && svc.ocBridge != nil {
+			svc.ocBridge.UpdatePIDs(pids)
+		}
+		if userOnOCPIDs != nil {
+			userOnOCPIDs(pids)
+		}
+	}
+
 	loc, err := NewLocator(locOpts)
 	if err != nil {
 		return nil, err
@@ -134,6 +146,28 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	})
 	sender.SetPermissions(perms)
 
+	ocOpts := opts.OpenCodeBridgeOpts
+	if ocOpts.Perms == nil {
+		ocOpts.Perms = perms
+	}
+	if ocOpts.Reader == nil {
+		ocOpts.Reader = loc.rd
+	}
+	if ocOpts.Home == "" {
+		ocOpts.Home = loc.home
+	}
+	if ocOpts.UID == nil {
+		u := loc.uid
+		ocOpts.UID = &u
+	}
+	if ocOpts.ProcRoot == "" {
+		ocOpts.ProcRoot = loc.procRoot
+	}
+	if ocOpts.Logger == nil {
+		ocOpts.Logger = srv.Logger()
+	}
+	ocBridge := NewOpenCodeBridge(ocOpts)
+
 	svc = &Service{
 		srv:        srv,
 		locator:    loc,
@@ -141,6 +175,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		watcher:    watcher,
 		sender:     sender,
 		perms:      perms,
+		ocBridge:   ocBridge,
 		watchConns: make(map[*daemon.Conn]*connWatchState),
 	}
 
@@ -177,6 +212,9 @@ func (s *Service) close() {
 		s.detachWatchConn(c)
 	}
 	s.watcher.Stop()
+	if s.ocBridge != nil {
+		s.ocBridge.Stop()
+	}
 	if s.perms != nil {
 		s.perms.Close()
 	}
@@ -196,6 +234,9 @@ func (s *Service) Sender() *PaneSender { return s.sender }
 
 // Permissions returns the service's underlying PermissionRegistry.
 func (s *Service) Permissions() *PermissionRegistry { return s.perms }
+
+// OpenCodeBridge returns the service's OpenCode 2.x permission/form bridge.
+func (s *Service) OpenCodeBridge() *OpenCodeBridge { return s.ocBridge }
 
 func (s *Service) handlePermissionRegister(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	if adm, ok := ctx.Value(permAdmittedKey{}).(*permAdmission); ok && adm != nil {
@@ -221,7 +262,7 @@ func (s *Service) handlePermissionList(_ context.Context, _ *daemon.Conn, raw js
 	return s.perms.ListPage(p.Cursor, p.MaxBytes), nil
 }
 
-func (s *Service) handlePermissionDecide(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+func (s *Service) handlePermissionDecide(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	var p proto.PermissionDecideParams
 	if len(raw) == 0 {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}
@@ -229,7 +270,7 @@ func (s *Service) handlePermissionDecide(_ context.Context, _ *daemon.Conn, raw 
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 	}
-	return s.perms.Decide(p)
+	return s.perms.DecideCtx(ctx, p)
 }
 
 func (s *Service) handlePermissionRelease(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {

@@ -571,6 +571,7 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 			}
 		case "pane.answer", proto.ActionAnswerCard:
 			if item == "actions:"+proto.ActionAnswerCard ||
+				item == "reads:"+proto.ReadOpenCodeService ||
 				strings.HasPrefix(item, "reads:pane-screen:") ||
 				item == "reads:"+proto.ReadProc {
 				return false

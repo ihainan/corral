@@ -38,8 +38,9 @@ type LocatorOptions struct {
 	ClaudeConfigDir *string // override for /proc/self/environ CLAUDE_CONFIG_DIR
 	XDGDataHome     *string // override for /proc/self/environ XDG_DATA_HOME
 	Now             func() time.Time
-	OnDiscovered    func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
-	OnHerdrSockets  func(scope string, sockets []string)
+	OnDiscovered          func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
+	OnHerdrSockets        func(scope string, sockets []string)
+	OnOpenCodeServicePIDs func(pids []int)
 }
 
 // Locator implements the host-side agent discovery logic matching Corral's
@@ -55,8 +56,9 @@ type Locator struct {
 	claudeConfigDirOverride *string
 	xdgDataHomeOverride     *string
 	nowFn                   func() time.Time
-	onDiscovered            func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
-	onHerdrSockets          func(scope string, sockets []string)
+	onDiscovered          func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
+	onHerdrSockets        func(scope string, sockets []string)
+	onOpenCodeServicePIDs func(pids []int)
 }
 
 // NewLocator creates a Locator with the supplied options.
@@ -97,6 +99,7 @@ func NewLocator(opts LocatorOptions) (*Locator, error) {
 		nowFn:                   nowFn,
 		onDiscovered:            opts.OnDiscovered,
 		onHerdrSockets:          opts.OnHerdrSockets,
+		onOpenCodeServicePIDs:   opts.OnOpenCodeServicePIDs,
 	}, nil
 }
 
@@ -511,6 +514,7 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 	}
 
 	// 6. OpenCode processes (including OpenCode 2 serve + TCP loopback matching).
+	var ocServicePIDs []int
 	if len(opencodes) > 0 {
 		var svdb []ocServerInfo
 		inodeOwner := map[string]string{}
@@ -554,8 +558,16 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 			if !ok {
 				continue
 			}
+			if via == "service" {
+				if pidNum, err := strconv.Atoi(pid); err == nil && pidNum > 0 {
+					ocServicePIDs = append(ocServicePIDs, pidNum)
+				}
+			}
 			emitRec(pid, st.start, st.fg, st.start, zeroSessionID, logPath, "opencode", via)
 		}
+	}
+	if l.onOpenCodeServicePIDs != nil && !strings.HasPrefix(only, "tree:") {
+		l.onOpenCodeServicePIDs(ocServicePIDs)
 	}
 
 	// 7. Antigravity CLI (agy) processes.

@@ -98,11 +98,15 @@ const (
 	// agent_id / agent_type attribution, and explicit release-to-terminal
 	// (`permission.release`).
 	FeaturePermissionHookSubagent = "permission_hook_subagent"
+	// FeaturePermissionOpenCode indicates the daemon supports bridging
+	// OpenCode 2.x shared-service permission requests and forms over the
+	// structured permission pipeline.
+	FeaturePermissionOpenCode = "permission_opencode"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

@@ -42,10 +42,12 @@ const (
 	permLaunchTokenPurpose  = "permission-launch-token-v1"
 )
 
-// convoPermissionRequest is the structured pending PermissionRequest exposed to
-// the conversation view when a corrald hook is waiting for a decision.
+// convoPermissionRequest is the structured pending permission or form request
+// exposed to the conversation view when corrald is holding or bridging one.
 type convoPermissionRequest struct {
 	ID             string          `json:"id"`
+	AgentKind      string          `json:"agent_kind,omitempty"`
+	Kind           string          `json:"kind,omitempty"`
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
@@ -57,10 +59,12 @@ type convoPermissionRequest struct {
 }
 
 // convoPermissionOutcome reports the recent resolution of a structured
-// PermissionRequest for the conversation view (answered here, answered in
-// terminal, or hook released/timed out and falling back to the screen path).
+// permission or form request for the conversation view (answered here, answered
+// in terminal, or hook released/timed out and falling back to the screen path).
 type convoPermissionOutcome struct {
 	ID        string `json:"id"`
+	AgentKind string `json:"agent_kind,omitempty"`
+	Kind      string `json:"kind,omitempty"`
 	ToolName  string `json:"tool_name"`
 	AgentID   string `json:"agent_id,omitempty"`
 	AgentType string `json:"agent_type,omitempty"`
@@ -1183,6 +1187,9 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 	}
 	var matches []matchedEntry
 	for _, ent := range b.pending {
+		if ent.req.AgentKind == proto.PermissionAgentOpenCode {
+			continue
+		}
 		if subagentID != "" && ent.req.AgentID != subagentID {
 			continue
 		}
@@ -1244,6 +1251,9 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 
 	var latest *permResolvedRec
 	for _, rec := range b.resolved {
+		if rec.req.AgentKind == proto.PermissionAgentOpenCode {
+			continue
+		}
 		if subagentID != "" && rec.req.AgentID != subagentID {
 			continue
 		}
@@ -1355,6 +1365,10 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 	if s == nil || len(refs) == 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 		return
 	}
+	if req.AgentKind == proto.PermissionAgentOpenCode {
+		s.onOpenCodePermissionRequest(refs, req)
+		return
+	}
 	tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		// Unknown, missing, or mismatched-host launch token: ignore so the
@@ -1375,6 +1389,10 @@ func (s *Server) onCorraldPermissionResolved(refs []gw.HostUserRef, ev proto.Per
 	if s == nil || len(refs) == 0 || ev.ID == "" {
 		return
 	}
+	if ev.AgentKind == proto.PermissionAgentOpenCode {
+		s.onOpenCodePermissionResolved(refs, ev)
+		return
+	}
 	tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken)
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		return
@@ -1389,8 +1407,15 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		return
 	}
 	grouped := make(map[permScopeKey][]resolvedLaunchReq)
+	var ocReqs []proto.PermissionRequestInfo
 	for _, req := range reqs {
 		if req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
+			continue
+		}
+		if req.AgentKind == proto.PermissionAgentOpenCode {
+			if strings.TrimSpace(req.SessionID) != "" {
+				ocReqs = append(ocReqs, req)
+			}
 			continue
 		}
 		tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
@@ -1405,9 +1430,16 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 			continue
 		}
 		k := permScopeKey{ownerID: ref.UserID, hostID: ref.HostID}
-		changed := s.permHooks.syncHost(ref.UserID, ref.HostID, grouped[k], syncSeq)
+		items := append([]resolvedLaunchReq(nil), grouped[k]...)
+		for _, ocReq := range ocReqs {
+			items = append(items, resolvedLaunchReq{req: ocReq})
+		}
+		changed, changedOCSessions := s.permHooks.syncHostWithSessions(ref.UserID, ref.HostID, items, syncSeq)
 		for _, tgt := range changed {
 			s.wakeMatchingPermissionSessions(tgt)
+		}
+		for _, ocSID := range changedOCSessions {
+			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
 		}
 	}
 }
@@ -1420,9 +1452,12 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 		if ref.UserID <= 0 || ref.HostID <= 0 {
 			continue
 		}
-		affected := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
+		affected, affectedOCSessions := s.permHooks.onHostDisconnectedWithSessions(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
+		}
+		for _, ocSID := range affectedOCSessions {
+			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
 		}
 	}
 }
@@ -1454,6 +1489,10 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	agent := st.agent
 	if st.bind != nil && agent == "" {
 		agent = st.bind.Agent
+	}
+	if agent == proto.PermissionAgentOpenCode {
+		s.attachOpenCodeConversationPermission(sess, st, ans)
+		return
 	}
 	if agent != "" && agent != "claude" {
 		return
@@ -1881,9 +1920,10 @@ type permissionQuestionAnswer struct {
 type permissionAnswerBody struct {
 	RequestID string                     `json:"request_id"`
 	Pane      string                     `json:"pane,omitempty"`
-	Behavior  string                     `json:"behavior"` // "allow" or "deny"
+	Behavior  string                     `json:"behavior"` // claude: "allow"|"deny"; opencode: "once"|"always"|"reject"|"answer"|"cancel"
 	Message   string                     `json:"message,omitempty"`
 	Answers   []permissionQuestionAnswer `json:"answers,omitempty"`
+	Answer    json.RawMessage            `json:"answer,omitempty"` // opencode form answer object
 }
 
 // formatPermissionDecision validates the user's submission and constructs the
@@ -2060,16 +2100,32 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 		return
 	}
-	// Validate behavior BEFORE any lookup or audit log write.
+	// Validate behavior syntax BEFORE any lookup or audit log write.
 	behavior := strings.TrimSpace(b.Behavior)
-	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
-		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
+	switch behavior {
+	case proto.PermissionBehaviorAllow,
+		proto.PermissionBehaviorDeny,
+		proto.PermissionBehaviorOnce,
+		proto.PermissionBehaviorAlways,
+		proto.PermissionBehaviorReject,
+		proto.PermissionBehaviorAnswer,
+		proto.PermissionBehaviorCancel:
+	default:
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
 		return
 	}
 
 	lookup, found := s.permHooks.lookup(sess.OwnerID, sess.HostID, reqID)
 	if !found {
 		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+		return
+	}
+	if lookup.req.AgentKind == proto.PermissionAgentOpenCode {
+		s.apiConversationOpenCodePermission(w, r, sess, pane, lookup, b, behavior)
+		return
+	}
+	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
+		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
 		return
 	}
 
