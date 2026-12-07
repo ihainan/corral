@@ -282,6 +282,7 @@ export function StructuredPermissionCard({
           </p>
         )}
         {subQuestionHeading && <div className="convo-ask-sub-heading">{subQuestionHeading}</div>}
+        {subagentBar}
         <div className="convo-ask-structured">
           {multiQuestion && (
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
@@ -372,7 +373,6 @@ export function StructuredPermissionCard({
             {t('permHook.cancel')}
           </button>
         </div>
-        {subagentBar}
       </div>
     )
   }
@@ -401,6 +401,7 @@ export function StructuredPermissionCard({
         </p>
       )}
       <div className="convo-ask-q">{approvalHeading}</div>
+      {subagentBar}
       {(view.description || view.fields.length > 0) && (
         <div className="convo-ask-asked">
           {view.description && <p className="convo-ask-desc">{view.description}</p>}
@@ -490,7 +491,6 @@ export function StructuredPermissionCard({
           </button>
         </div>
       </form>
-      {subagentBar}
     </div>
   )
 }
