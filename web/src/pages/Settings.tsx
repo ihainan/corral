@@ -163,6 +163,7 @@ import {
 } from './speechSettingsLogic'
 import { Avatar, AvatarTooLarge, squareAvatar } from '../components/Avatar'
 import { SubscriptionsSection } from './Subscriptions'
+import { AccessTokensSubpage } from './AccessTokens'
 import { isBuiltin, layoutIn } from '../terminal/layout'
 
 // Desktop Settings modal event: opens the two-column native-style Settings
@@ -2626,6 +2627,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       )
 
     case 'account':
+      if (sub === 'tokens') return <AccessTokensSubpage />
       return (
         <>
           <section className="section">
@@ -2651,6 +2653,13 @@ function SettingsCategoryContent(props: SettingsContentProps) {
               <PasswordSetting />
               {isSettingItemVisible('sso', visibility) && <SSOSetting />}
               <TwoStepSetting />
+              <SettingNavRow
+                label={t('settings.sub.tokens')}
+                hint={t('settings.sub.tokensHint')}
+                icon={<KeyRound {...ROW_ICON} />}
+                itemId="accessTokens"
+                onClick={() => onOpenSub('tokens')}
+              />
             </div>
           </section>
           <section className="section">

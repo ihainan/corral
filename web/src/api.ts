@@ -44,6 +44,7 @@ export interface Bootstrap {
   herdr_version?: string // bundled herdr version (e.g. "0.9.5")
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
+  personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
 }
 
 export type CapState = 'installed' | 'missing' | 'unknown'
@@ -291,6 +292,32 @@ export interface AdminSession {
 }
 
 export type AdminInviteStatus = 'unused' | 'used' | 'expired' | 'revoked'
+
+export type TokenScope = 'read' | 'write'
+export type TokenStatus = 'active' | 'expired' | 'revoked'
+
+export interface PersonalAccessToken {
+  id: number
+  name: string
+  prefix: string
+  scope: TokenScope
+  created_at: number
+  expires_at?: number
+  last_used_at?: number
+  last_used_ip?: string
+  revoked_at?: number
+  status: TokenStatus
+}
+
+export interface CreatedPersonalAccessToken extends PersonalAccessToken {
+  token: string
+}
+
+export interface AdminPersonalAccessToken extends PersonalAccessToken {
+  user_id: number
+  username: string
+  user_display_name: string
+}
 
 export interface AdminInvite {
   id: string

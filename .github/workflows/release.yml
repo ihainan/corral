@@ -58,6 +58,7 @@ jobs:
             d="corral-$v-linux-$arch"
             mkdir -p "dist/$d"
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v -X main.commit=$commit" -o "dist/$d/corral" ./cmd/corral
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v -X main.commit=$commit" -o "dist/$d/corralctl" ./cmd/corralctl
             cp -R dist/corrald "dist/$d/corrald"
             cp -R dist/herdr "dist/$d/herdr"
             cp LICENSE README.md CHANGELOG.md web/public/THIRD-PARTY-NOTICES.txt "dist/$d/"

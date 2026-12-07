@@ -84,7 +84,7 @@ const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
   ],
   storage: ['recording', 'recording_days', 'recording_max_mb', 'upload_max_mb'],
   sessions: ['max_sessions_per_user', 'ssh_max_sessions', 'detach_timeout'],
-  security: ['login_idle_timeout', 'login_max_age'],
+  security: ['login_idle_timeout', 'login_max_age', 'personal_access_tokens'],
   features: ['code_server', 'corrald_enabled', 'default_language', 'webhook_prefixes'],
 }
 

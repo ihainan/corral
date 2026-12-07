@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminReplyRefusalsResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord } from '../api'
+import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord } from '../api'
+import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { formatDateTime, formatParen, joinLabel, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
@@ -26,7 +27,7 @@ function isPendingSSO(u: Pick<AdminUser, 'disabled' | 'has_password' | 'last_see
 type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
 const USER_SEARCH_FROM = 8 // (users: more than this, and the search shows)
-type AdminUsersTab = 'users' | 'sessions' | 'invites'
+type AdminUsersTab = 'users' | 'sessions' | 'invites' | 'tokens'
 
 const DISMISS_CORRALD_NOTICE_KEY = 'corral.admin.dismissCorraldNotice'
 const DISMISS_SECURITY_NOTICE_KEY = 'corral.admin.dismissSecurityNotice'
@@ -42,7 +43,7 @@ function writeNoticeDismissed(key: string): void {
 function initialAdminUsersTab(): AdminUsersTab {
   try {
     const raw = new URLSearchParams(location.search).get('tab')
-    if (raw === 'sessions' || raw === 'invites' || raw === 'users') return raw
+    if (raw === 'sessions' || raw === 'invites' || raw === 'tokens' || raw === 'users') return raw
   } catch {
     // ignore
   }
@@ -155,6 +156,9 @@ export function AdminUsersPage() {
   const [invitesVisible, setInvitesVisible] = useState(INVITES_PAGE_SIZE)
   const [unusedInviteCount, setUnusedInviteCount] = useState<number | null>(null)
   const invitesGen = useRef(0)
+  const [adminTokens, setAdminTokens] = useState<AdminPersonalAccessToken[] | null>(null)
+  const [tokensFailed, setTokensFailed] = useState(false)
+  const [tokensShowAll, setTokensShowAll] = useState(false)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
   const [detailRefreshKey, setDetailRefreshKey] = useState(0)
   const bumpDetail = () => setDetailRefreshKey((n) => n + 1)
@@ -206,10 +210,36 @@ export function AdminUsersPage() {
     setInvitesFailed(false)
     void loadInvites(next)
   }
+  const loadTokens = () =>
+    api<AdminPersonalAccessToken[]>('GET', '/api/admin/tokens')
+      .then((l) => {
+        setAdminTokens(l)
+        setTokensFailed(false)
+      })
+      .catch(() => setTokensFailed(true))
+  const confirmRevokeToken = (tok: AdminPersonalAccessToken) =>
+    setDialog(
+      <Confirm
+        title={t('admin.tokens.revokeTitle')}
+        body={t('admin.tokens.revokeBody', {
+          user: tok.user_display_name || tok.username,
+          name: tok.name,
+        })}
+        confirm={t('tokens.revoke')}
+        danger
+        onClose={() => setDialog(null)}
+        onConfirm={async () => {
+          await api('POST', '/api/admin/tokens/' + tok.id + '/revoke')
+          toast(t('admin.tokens.revokeDone'))
+          loadTokens()
+        }}
+      />,
+    )
   useEffect(() => {
     load()
     loadSessions()
     loadInvites(false)
+    loadTokens()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -258,6 +288,7 @@ export function AdminUsersPage() {
           load()
           loadSessions()
           void loadInvites()
+          loadTokens()
         }}
       />,
     )
@@ -460,10 +491,12 @@ export function AdminUsersPage() {
     pageEl.current?.querySelector<HTMLElement>(`tr[data-user="${u.id}"]`)?.focus()
   })
 
+  const activeTokenCount = adminTokens ? adminTokens.filter((x) => x.status === 'active').length : null
   const tabItems: { id: AdminUsersTab; label: string; count: number | null }[] = [
     { id: 'users', label: t('admin.tabs.users'), count: users ? users.length : null },
     { id: 'sessions', label: t('admin.tabs.sessions'), count: sessions ? sessions.length : null },
     { id: 'invites', label: t('admin.tabs.invites'), count: unusedInviteCount },
+    { id: 'tokens', label: t('admin.tabs.tokens'), count: activeTokenCount },
   ]
 
   const renderTabs = (isDesk: boolean) => (
@@ -714,6 +747,19 @@ export function AdminUsersPage() {
             />
           </div>
         )}
+        {activeTab === 'tokens' && (
+          <div id="admin-panel-tokens" role="tabpanel" aria-labelledby="admin-tab-tokens">
+            <TokensPanel
+              desk
+              tokens={adminTokens}
+              showAll={tokensShowAll}
+              failed={tokensFailed}
+              onRetry={loadTokens}
+              onToggleShowAll={() => setTokensShowAll((v) => !v)}
+              onRevoke={confirmRevokeToken}
+            />
+          </div>
+        )}
         {dialog}
       </main>
     )
@@ -852,6 +898,18 @@ export function AdminUsersPage() {
             onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
             onCreate={invite}
             onRevoke={confirmRevokeInvite}
+          />
+        </div>
+      )}
+      {activeTab === 'tokens' && (
+        <div id="admin-panel-tokens" role="tabpanel" aria-labelledby="admin-tab-tokens">
+          <TokensPanel
+            tokens={adminTokens}
+            showAll={tokensShowAll}
+            failed={tokensFailed}
+            onRetry={loadTokens}
+            onToggleShowAll={() => setTokensShowAll((v) => !v)}
+            onRevoke={confirmRevokeToken}
           />
         </div>
       )}
@@ -1209,6 +1267,174 @@ function InvitesPanel({
               </button>
             </div>
           )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function TokensPanel({
+  desk,
+  tokens,
+  showAll,
+  failed,
+  onRetry,
+  onToggleShowAll,
+  onRevoke,
+}: {
+  desk?: boolean
+  tokens: AdminPersonalAccessToken[] | null
+  showAll: boolean
+  failed: boolean
+  onRetry: () => void
+  onToggleShowAll: () => void
+  onRevoke: (tok: AdminPersonalAccessToken) => void
+}) {
+  const shown = tokens ? filterAdminTokens(tokens, showAll) : []
+  const userLabel = (tok: AdminPersonalAccessToken) => tok.user_display_name || tok.username || '—'
+  return (
+    <section className={desk ? 'admin-desk-section is-tab-panel' : 'section admin-section is-tab-panel'} aria-labelledby="admin-tokens-title">
+      <div className="admin-section-head">
+        <h2 id="admin-tokens-title">{t('admin.tokens.title')}</h2>
+        {tokens && <span className="desk-n tnum">{shown.length}</span>}
+        <div className="spacer" />
+        <button
+          type="button"
+          className={desk ? 'btn desk-btn' : 'btn'}
+          aria-pressed={showAll}
+          onClick={onToggleShowAll}
+        >
+          {showAll ? t('admin.tokens.showActive') : t('admin.tokens.showAll')}
+        </button>
+      </div>
+      {failed ? (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      ) : tokens === null ? (
+        <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
+      ) : shown.length === 0 ? (
+        <p className={desk ? 'hint admin-desk-body' : 'hint'}>
+          {showAll ? t('admin.tokens.empty') : t('admin.tokens.emptyActive')}
+        </p>
+      ) : desk ? (
+        <table className="desk-table admin-desk-table admin-tokens-table" aria-label={t('admin.tokens.title')}>
+          <thead>
+            <tr>
+              <th>{t('tokens.col.name')}</th>
+              <th>{t('admin.tokens.col.user')}</th>
+              <th>{t('tokens.col.prefix')}</th>
+              <th>{t('tokens.col.scope')}</th>
+              <th>{t('tokens.col.lastUsed')}</th>
+              <th>{t('tokens.col.expires')}</th>
+              <th>{t('tokens.col.status')}</th>
+              <th className="admin-col-action">{t('tokens.col.action')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((tok) => (
+              <tr key={tok.id}>
+                <td><span className="desk-ellipsis" title={tok.name}>{tok.name}</span></td>
+                <td><span className="desk-ellipsis" title={tok.username}>{userLabel(tok)}</span></td>
+                <td className="mono desk-dim">{tok.prefix}…</td>
+                <td>{t(tokenScopeLabelKey(tok.scope))}</td>
+                <td className="tnum desk-dim" title={tok.last_used_at ? formatDateTime(tok.last_used_at * 1000) : undefined}>
+                  {tok.last_used_at ? whenText(tok.last_used_at) : t('tokens.neverUsed')}
+                </td>
+                <td className="tnum desk-dim" title={tok.expires_at ? formatDateTime(tok.expires_at * 1000) : undefined}>
+                  {tok.expires_at ? shortDateTime(tok.expires_at) : t('tokens.neverExpires')}
+                </td>
+                <td><span className={`tokens-status is-${tok.status}`}>{t(tokenStatusLabelKey(tok.status))}</span></td>
+                <td className="admin-col-action">
+                  {tok.status === 'active' ? (
+                    <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(tok)}>
+                      {t('tokens.revoke')}
+                    </button>
+                  ) : (
+                    <span className="desk-dim">—</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <>
+          <table className="admin-table admin-tokens-table" aria-label={t('admin.tokens.title')}>
+            <thead>
+              <tr>
+                <th>{t('tokens.col.name')}</th>
+                <th>{t('admin.tokens.col.user')}</th>
+                <th>{t('tokens.col.prefix')}</th>
+                <th>{t('tokens.col.scope')}</th>
+                <th>{t('tokens.col.expires')}</th>
+                <th>{t('tokens.col.status')}</th>
+                <th className="admin-col-action">{t('tokens.col.action')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((tok) => (
+                <tr key={tok.id}>
+                  <td>{tok.name}</td>
+                  <td title={tok.username}>{userLabel(tok)}</td>
+                  <td className="mono desk-dim">{tok.prefix}…</td>
+                  <td>{t(tokenScopeLabelKey(tok.scope))}</td>
+                  <td className="tnum desk-dim">
+                    {tok.expires_at ? shortDateTime(tok.expires_at) : t('tokens.neverExpires')}
+                  </td>
+                  <td><span className={`tokens-status is-${tok.status}`}>{t(tokenStatusLabelKey(tok.status))}</span></td>
+                  <td className="admin-col-action">
+                    {tok.status === 'active' ? (
+                      <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(tok)}>
+                        {t('tokens.revoke')}
+                      </button>
+                    ) : (
+                      <span className="desk-dim">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <ul className="admin-cards" aria-label={t('admin.tokens.title')}>
+            {shown.map((tok) => (
+              <li className="admin-card" key={tok.id}>
+                <div className="admin-card-top">
+                  <span className="admin-card-title">{tok.name}</span>
+                  <span className={`tokens-status is-${tok.status}`}>{t(tokenStatusLabelKey(tok.status))}</span>
+                </div>
+                <dl className="admin-card-meta">
+                  <div>
+                    <dt>{t('admin.tokens.col.user')}</dt>
+                    <dd>{userLabel(tok)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('tokens.col.prefix')}</dt>
+                    <dd className="mono">{tok.prefix}…</dd>
+                  </div>
+                  <div>
+                    <dt>{t('tokens.col.scope')}</dt>
+                    <dd>{t(tokenScopeLabelKey(tok.scope))}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('tokens.col.lastUsed')}</dt>
+                    <dd className="tnum">{tok.last_used_at ? whenText(tok.last_used_at) : t('tokens.neverUsed')}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('tokens.col.expires')}</dt>
+                    <dd className="tnum">{tok.expires_at ? shortDateTime(tok.expires_at) : t('tokens.neverExpires')}</dd>
+                  </div>
+                </dl>
+                {tok.status === 'active' && (
+                  <div className="admin-card-actions">
+                    <button type="button" className="btn btn-danger-ghost" onClick={() => onRevoke(tok)}>
+                      {t('tokens.revoke')}
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
         </>
       )}
     </section>
