@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -141,32 +143,53 @@ func (c *Conn) ReadPane(ctx context.Context, paneID string, lines int) (string, 
 	return c.ReadPaneSource(ctx, paneID, "visible", lines)
 }
 
-// ReadPaneSource reads pane text from the specified herdr source with ANSI
-// escape sequences stripped.
-func (c *Conn) ReadPaneSource(ctx context.Context, paneID, source string, lines int) (string, error) {
-	var res struct {
-		Read struct {
-			Text string `json:"text"`
-		} `json:"read"`
+// RecentBlank reports whether a "recent" read came back with nothing on it.
+// A full-screen program (Devin, Antigravity, OpenCode) draws on the
+// terminal's alternate screen, which has no scrollback: herdr answers
+// "recent" for such a pane with no text and no error. Its screen is then
+// only in "visible".
+func RecentBlank(source, text string) bool {
+	if source != "recent" {
+		return false
 	}
-	params := map[string]any{"pane_id": paneID, "source": source, "strip_ansi": true}
-	if lines > 0 {
-		params["lines"] = lines
-	}
-	if err := c.Call(ctx, "pane.read", params, &res); err != nil {
-		return "", err
-	}
-	return res.Read.Text, nil
+	return strings.TrimSpace(ansiSeq.ReplaceAllString(text, "")) == ""
 }
 
-// ReadPaneANSI reads pane text with ANSI color escape sequences intact.
+var ansiSeq = regexp.MustCompile("\x1b\\[[0-9;:?]*[A-Za-z]")
+
+// ReadPaneSource reads pane text from the specified herdr source with ANSI
+// escape sequences stripped. A blank "recent" read is read again from
+// "visible" (RecentBlank).
+func (c *Conn) ReadPaneSource(ctx context.Context, paneID, source string, lines int) (string, error) {
+	text, err := c.readPane(ctx, paneID, source, lines, false)
+	if err == nil && RecentBlank(source, text) {
+		return c.readPane(ctx, paneID, "visible", 0, false)
+	}
+	return text, err
+}
+
+// ReadPaneANSI reads pane text with ANSI color escape sequences intact. A
+// blank "recent" read is read again from "visible" (RecentBlank).
 func (c *Conn) ReadPaneANSI(ctx context.Context, paneID, source string, lines int) (string, error) {
+	text, err := c.readPane(ctx, paneID, source, lines, true)
+	if err == nil && RecentBlank(source, text) {
+		return c.readPane(ctx, paneID, "visible", 0, true)
+	}
+	return text, err
+}
+
+func (c *Conn) readPane(ctx context.Context, paneID, source string, lines int, ansi bool) (string, error) {
 	var res struct {
 		Read struct {
 			Text string `json:"text"`
 		} `json:"read"`
 	}
-	params := map[string]any{"pane_id": paneID, "source": source, "format": "ansi"}
+	params := map[string]any{"pane_id": paneID, "source": source}
+	if ansi {
+		params["format"] = "ansi"
+	} else {
+		params["strip_ansi"] = true
+	}
 	if lines > 0 {
 		params["lines"] = lines
 	}

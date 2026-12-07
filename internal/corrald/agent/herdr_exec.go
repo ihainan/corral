@@ -136,6 +136,11 @@ func (e *HerdrExecutor) ReadPane(ctx context.Context, sockPath, paneID, source s
 	if err := c.CallWithin(ctx, e.callTimeoutDur(), "pane.read", params, &res); err != nil {
 		return "", err
 	}
+	if wire.RecentBlank(source, res.Read.Text) {
+		// (A full-screen program's alternate screen has no scrollback:
+		// its screen is only in "visible". Asked on a new connection.)
+		return e.ReadPane(ctx, sockPath, paneID, "visible", 0, ansi)
+	}
 	return res.Read.Text, nil
 }
 

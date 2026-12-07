@@ -5637,7 +5637,7 @@ screen() {
     check_tmux_pane || exit 22
     s=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 8
     check_tmux_pane || exit 22
-  elif [ "$kind" = agy ]; then s=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 8
+  elif [ "$kind" = agy ]; then s=$(` + herdrTailSh(`"$p"`, false) + `) || exit 8
   else s=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 8; fi
   printf '%s\n' "$s" | awk -v n="$rd" '{ a[NR] = $0 } NF { last = NR } END { for (i = last - n + 1; i <= last; i++) if (i > 0) print a[i] }'
 }
@@ -5949,7 +5949,7 @@ waiting() {
       check_tmux_pane || exit 22
       ags=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
       check_tmux_pane || exit 22
-    else ags=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
+    else ags=$(` + herdrTailSh(`"$p"`, false) + `) || return 0; fi
     [ -n "$ags" ] || return 0
     box=$(printf '%s\n' "$ags" | AGYBOXPIPE 2>/dev/null)
     if [ "$agy" = reply ]; then
@@ -5974,7 +5974,7 @@ waiting() {
       dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
       check_tmux_pane || exit 22
     elif [ "$dv" = reply ]; then dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0
-    else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
+    else dvs=$(` + herdrTailSh(`"$p"`, false) + `) || return 0; fi
     [ -n "$dvs" ] || return 0
     box=$(printf '%s\n' "$dvs" | DVBOXPIPE 2>/dev/null)
     if [ "$dv" = reply ]; then
@@ -6200,7 +6200,7 @@ if [ -n "$gate" ]; then
       tmux_cap -e
     else
       lk=$(mktemp) || exit 10
-      if [ "$kind" = agy ]; then { HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 --format ansi >"$lk" 2>/dev/null || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null; } || { rm -f "$lk"; lk=; exit 10; }
+      if [ "$kind" = agy ]; then { ` + herdrTailSh(`"$p"`, true) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 10; }
       else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; lk=; exit 10; }; fi
     fi
     [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
