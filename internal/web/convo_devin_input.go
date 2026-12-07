@@ -35,7 +35,7 @@ tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22
 cat "$f"
 else
-  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible 2>/dev/null 9>&-
+  ` + herdrTailSh(`"$pane"`, false) + `
 fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
@@ -59,7 +59,7 @@ tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22
 cat "$f"
 else
-  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent --lines 60 --format ansi 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible --format ansi 2>/dev/null 9>&-
+  ` + herdrTailSh(`"$pane"`, true) + `
 fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }

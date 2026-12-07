@@ -5,6 +5,9 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
+### Fixed
+- Messages to Devin (and Antigravity, OpenCode) in herdr were refused as "its input is not seen": a full-screen program has no scrollback, and herdr answers a "recent" read of it with nothing. Corral now reads its screen when the tail comes back blank.
+
 ### Upgrade notes
 
 - **Database migrations are one-way.** Migrations `0047` (`corrald` scope auto-extension history and notification deduplication) and `0048` (personal access tokens) advance the SQLite schema; downgrading to a previous gateway binary after upgrading fails with `database too new`. Rolling back requires restoring the pre-upgrade database backup (see [Operations](docs/operations.md)).
