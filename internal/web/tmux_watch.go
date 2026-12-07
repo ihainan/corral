@@ -2656,6 +2656,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		if cfgSock := sampleSess.CurrentTmuxSocket(); cfgSock != sock {
 			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocket(cfgSock), out, now, began)
 		}
+		for _, proc := range located.procs {
+			if proc.agent == "opencode" && proc.ocService {
+				w.mgr.s.nudgeOpenCodeBridge(sampleSess.OwnerID, sampleSess.HostID)
+				break
+			}
+		}
 	}
 
 	matched := matchTmuxPaneProcs(panes, located.procs)

@@ -584,6 +584,7 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 		case "pane.answer", proto.ActionAnswerCard:
 			if item == "actions:"+proto.ActionAnswerCard ||
 				item == "reads:"+proto.ReadCodexAppServer ||
+				item == "reads:"+proto.ReadOpenCodeService ||
 				strings.HasPrefix(item, "reads:pane-screen:") ||
 				item == "reads:"+proto.ReadProc {
 				return false
@@ -592,6 +593,14 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 			if item == "actions:"+proto.ActionAnswerCard ||
 				item == "reads:"+proto.ReadCodexAppServer ||
 				item == "egress:"+proto.EgressCodexAppServer ||
+				strings.HasPrefix(item, "reads:pane-screen:") ||
+				item == "reads:"+proto.ReadProc {
+				return false
+			}
+		case proto.ReadOpenCodeService, proto.EgressOpenCodeLocal:
+			if item == "actions:"+proto.ActionAnswerCard ||
+				item == "reads:"+proto.ReadOpenCodeService ||
+				item == "egress:"+proto.EgressOpenCodeLocal ||
 				strings.HasPrefix(item, "reads:pane-screen:") ||
 				item == "reads:"+proto.ReadProc {
 				return false
@@ -614,6 +623,25 @@ func manifestHasCodexAppServer(m proto.Manifest) bool {
 	}
 	for _, e := range m.Egress {
 		if e == proto.EgressCodexAppServer {
+			return true
+		}
+	}
+	return false
+}
+
+func manifestHasOpenCodeService(m proto.Manifest) bool {
+	hasRead := false
+	for _, r := range m.Reads {
+		if r == proto.ReadOpenCodeService {
+			hasRead = true
+			break
+		}
+	}
+	if !hasRead {
+		return false
+	}
+	for _, e := range m.Egress {
+		if e == proto.EgressOpenCodeLocal {
 			return true
 		}
 	}

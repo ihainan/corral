@@ -138,6 +138,21 @@ func (m *Manager) PermissionHookTargetForHost(userID, hostID int64) (PermissionH
 	}, true
 }
 
+// SupportsOpenCodePermission reports whether (userID, hostID) has an active,
+// scope-consented corrald connection advertising FeaturePermissionOpenCode.
+func (m *Manager) SupportsOpenCodePermission(userID, hostID int64) bool {
+	if m == nil {
+		return false
+	}
+	_, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ReadOpenCodeService)
+	if !ok || sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionOpenCode)
+}
+
 // PermissionDecide forwards a structured permission decision to the host's
 // corrald daemon for (userID, hostID).
 func (m *Manager) PermissionDecide(ctx context.Context, userID, hostID int64, params proto.PermissionDecideParams) (*proto.PermissionDecideResult, error) {
@@ -162,6 +177,19 @@ func isCleanHostPath(p string) bool {
 	return strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "\x00\r\n")
 }
 
+func (m *Manager) filterOpenCodeScopeRefs(refs []HostUserRef) []HostUserRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]HostUserRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.UserID > 0 && ref.HostID > 0 && m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
 func (m *Manager) handlePermissionRequestEvent(sc *sharedConn, ev proto.Event) {
 	if len(ev.Data) == 0 {
 		return
@@ -173,6 +201,12 @@ func (m *Manager) handlePermissionRequestEvent(sc *sharedConn, ev proto.Event) {
 	refs := m.connHostRefs(sc)
 	if len(refs) == 0 {
 		return
+	}
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		refs = m.filterOpenCodeScopeRefs(refs)
+		if len(refs) == 0 {
+			return
+		}
 	}
 	m.watchCbMu.RLock()
 	fn := m.onPermissionRequest
@@ -194,6 +228,12 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 	if len(refs) == 0 {
 		return
 	}
+	if proto.NormalizePermissionAgentKind(data.AgentKind) == proto.PermissionAgentOpenCode {
+		refs = m.filterOpenCodeScopeRefs(refs)
+		if len(refs) == 0 {
+			return
+		}
+	}
 	m.watchCbMu.RLock()
 	fn := m.onPermissionResolved
 	m.watchCbMu.RUnlock()
@@ -204,7 +244,7 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 
 func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *proto.HelloResult) {
 	if m == nil || sc == nil || client == nil || hello == nil ||
-		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer)) {
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode)) {
 		return
 	}
 	m.watchCbMu.RLock()
@@ -240,6 +280,26 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 		if !stillActive || len(refs) == 0 {
 			return
 		}
-		fn(refs, reqs, syncSeq)
+		var ocAllowedRefs, ocDeniedRefs []HostUserRef
+		for _, ref := range refs {
+			if ref.UserID > 0 && ref.HostID > 0 && m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
+				ocAllowedRefs = append(ocAllowedRefs, ref)
+			} else {
+				ocDeniedRefs = append(ocDeniedRefs, ref)
+			}
+		}
+		if len(ocAllowedRefs) > 0 {
+			fn(ocAllowedRefs, reqs, syncSeq)
+		}
+		if len(ocDeniedRefs) > 0 {
+			nonOC := make([]proto.PermissionRequestInfo, 0, len(reqs))
+			for _, req := range reqs {
+				if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+					continue
+				}
+				nonOC = append(nonOC, req)
+			}
+			fn(ocDeniedRefs, nonOC, syncSeq)
+		}
 	}()
 }

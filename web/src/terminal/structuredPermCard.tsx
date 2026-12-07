@@ -5,6 +5,8 @@ import { OwnBox } from './askCard'
 import { CodexPermissionCard } from './codexPermCard'
 import { isCodexPermissionRequest } from './codexPermLogic'
 import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
+import { OpenCodePermissionCard } from './opencodePermCard'
+import { isOpenCodePermissionRequest } from './opencodePermLogic'
 import { normalizeInlineText } from './sendText'
 import { StructuredPlanCard } from './structuredPlanCard'
 import { parseStructuredPlanRequest, type ExitPlanApproveMode } from './structuredPlanLogic'
@@ -70,6 +72,9 @@ export function StructuredPermissionCard({
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
+  if (isOpenCodePermissionRequest(request)) {
+    return <OpenCodePermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
+  }
   if (isCodexPermissionRequest(request)) {
     return <CodexPermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
   }

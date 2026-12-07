@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -63,6 +64,11 @@ type permTranscriptCache struct {
 	fallbackPath string    // non-empty once a fallback transcript path was found
 	lastScanAt   time.Time // timestamp of the most recent fallback scan attempt
 }
+
+// errExternalAlreadyTerminal may be returned by an externalRespond callback
+// when the external agent daemon reports the request was already settled in
+// the terminal (e.g. OpenCode 404/409 PermissionNotFoundError).
+var errExternalAlreadyTerminal = errors.New("already answered in the terminal")
 
 type pendingPermEntry struct {
 	info             proto.PermissionRequestInfo
@@ -730,36 +736,24 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 
 		behavior := strings.TrimSpace(params.Behavior)
 		if err := respond(params); err != nil {
-			r.mu.Lock()
-			r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", proto.PermissionReasonDisconnected, "")
-			r.mu.Unlock()
-			r.logAndEmitResolved(info, proto.PermissionReasonDisconnected, "")
-			if r.log != nil {
-				r.log.Warn("permission external respond failed", "id", id, "agent_kind", info.AgentKind, "error", err.Error())
+			reason := proto.PermissionReasonDisconnected
+			if errors.Is(err, errExternalAlreadyTerminal) {
+				reason = proto.PermissionReasonTerminal
 			}
-			return nil, alreadyResolvedRPCError(proto.PermissionReasonDisconnected)
+			r.mu.Lock()
+			r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", reason, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, reason, "")
+			if r.log != nil {
+				r.log.Warn("permission external respond failed", "id", id, "agent_kind", info.AgentKind, "reason", reason, "error", err.Error())
+			}
+			return nil, alreadyResolvedRPCError(reason)
 		}
 
 		r.mu.Lock()
 		r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", proto.PermissionReasonCorral, behavior)
 		r.mu.Unlock()
-		if r.log != nil {
-			r.log.Info("permission request decided", "id", id, "agent_kind", info.AgentKind, "tool", info.ToolName, "behavior", behavior)
-		}
-		if r.emit != nil {
-			_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
-				ID:             id,
-				AgentKind:      info.AgentKind,
-				LaunchToken:    info.LaunchToken,
-				SessionID:      info.SessionID,
-				TranscriptPath: info.TranscriptPath,
-				ToolName:       info.ToolName,
-				AgentID:        info.AgentID,
-				AgentType:      info.AgentType,
-				Reason:         proto.PermissionReasonCorral,
-				Behavior:       behavior,
-			})
-		}
+		r.logAndEmitDecided(info, behavior)
 		return &proto.PermissionDecideResult{
 			OK:         true,
 			ID:         id,
@@ -846,12 +840,23 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	}, proto.PermissionReasonCorral, behavior)
 	r.mu.Unlock()
 
+	r.logAndEmitDecided(info, behavior)
+	return &proto.PermissionDecideResult{
+		OK:         true,
+		ID:         id,
+		ResolvedBy: proto.PermissionReasonCorral,
+	}, nil
+}
+
+func (r *PermissionRegistry) logAndEmitDecided(info proto.PermissionRequestInfo, behavior string) {
 	if r.log != nil {
-		r.log.Info("permission request decided", "id", id, "tool", info.ToolName, "behavior", behavior, "subagent", info.AgentID != "", "agent_type", info.AgentType)
+		r.log.Info("permission request decided", "id", info.ID, "agent_kind", info.AgentKind, "kind", info.Kind, "tool", info.ToolName, "behavior", behavior, "subagent", info.AgentID != "", "agent_type", info.AgentType)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
-			ID:             id,
+			ID:             info.ID,
+			AgentKind:      info.AgentKind,
+			Kind:           info.Kind,
 			LaunchToken:    info.LaunchToken,
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
@@ -862,11 +867,6 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			Behavior:       behavior,
 		})
 	}
-	return &proto.PermissionDecideResult{
-		OK:         true,
-		ID:         id,
-		ResolvedBy: proto.PermissionReasonCorral,
-	}, nil
 }
 
 // Release releases a pending PermissionRequest hook immediately with no output
@@ -1255,12 +1255,13 @@ func (r *PermissionRegistry) ConsumeReleasedSubagent(reqID string) bool {
 
 func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo, reason, behavior string) {
 	if r.log != nil {
-		r.log.Info("permission request released", "id", info.ID, "agent_kind", info.AgentKind, "tool", info.ToolName, "reason", reason, "subagent", info.AgentID != "", "agent_type", info.AgentType)
+		r.log.Info("permission request released", "id", info.ID, "agent_kind", info.AgentKind, "kind", info.Kind, "tool", info.ToolName, "reason", reason, "subagent", info.AgentID != "", "agent_type", info.AgentType)
 	}
 	if r.emit != nil {
 		_, _ = r.emit(proto.EventPermissionResolved, proto.PermissionResolvedEventData{
 			ID:             info.ID,
 			AgentKind:      info.AgentKind,
+			Kind:           info.Kind,
 			LaunchToken:    info.LaunchToken,
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,

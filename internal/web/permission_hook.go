@@ -43,11 +43,12 @@ const (
 	permLaunchTokenPurpose       = "permission-launch-token-v1"
 )
 
-// convoPermissionRequest is the structured pending PermissionRequest exposed to
-// the conversation view when a corrald hook is waiting for a decision.
+// convoPermissionRequest is the structured pending permission or form request
+// exposed to the conversation view when corrald is holding or bridging one.
 type convoPermissionRequest struct {
 	ID                    string          `json:"id"`
 	AgentKind             string          `json:"agent_kind,omitempty"`
+	Kind                  string          `json:"kind,omitempty"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionMode        string          `json:"permission_mode,omitempty"`
@@ -62,11 +63,12 @@ type convoPermissionRequest struct {
 }
 
 // convoPermissionOutcome reports the recent resolution of a structured
-// PermissionRequest for the conversation view (answered here, answered in
-// terminal, or hook released/timed out and falling back to the screen path).
+// permission or form request for the conversation view (answered here, answered
+// in terminal, or hook released/timed out and falling back to the screen path).
 type convoPermissionOutcome struct {
 	ID        string `json:"id"`
 	AgentKind string `json:"agent_kind,omitempty"`
+	Kind      string `json:"kind,omitempty"`
 	ToolName  string `json:"tool_name"`
 	AgentID   string `json:"agent_id,omitempty"`
 	AgentType string `json:"agent_type,omitempty"`
@@ -136,6 +138,8 @@ type permSessionCtx struct {
 	TmuxSocket     string
 	Pane           string
 	ThreadID       string // active Codex thread ID (strictly matched for Codex requests)
+	OCSessionID    string // active OpenCode session ID (strictly matched for OpenCode requests)
+	OCService      bool   // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
 }
 
 func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
@@ -420,12 +424,22 @@ func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
 // only (including in-process tmux $N/%N upgrades); routing verifies and decodes
 // tokens statelessly via signer so tokens survive gateway restarts.
 type permHookStore struct {
-	mu       sync.Mutex
-	signer   permTokenMAC
-	seq      uint64
-	launches map[string]permLaunchTarget // bounded cache only; not required for routing
-	buckets  map[permScopeKey]*permHostBucket
-	nowFn    func() time.Time
+	mu               sync.Mutex
+	signer           permTokenMAC
+	seq              uint64
+	launches         map[string]permLaunchTarget // bounded cache only; not required for routing
+	buckets          map[permScopeKey]*permHostBucket
+	deletedHosts     map[permScopeKey]struct{} // hosts removed via forgetHost; late syncs/events cannot recreate buckets
+	forgottenUserSeq map[int64]uint64          // seq at last forgetUser(ownerID); older sync snapshots are ignored
+	nowFn            func() time.Time
+}
+
+func (p *permHookStore) isHostDeletedLocked(ownerID, hostID int64) bool {
+	if p.deletedHosts == nil {
+		return false
+	}
+	_, deleted := p.deletedHosts[permScopeKey{ownerID: ownerID, hostID: hostID}]
+	return deleted
 }
 
 func (p *permHookStore) now() time.Time {
@@ -917,6 +931,9 @@ func (p *permHookStore) consumeReleasedSubagent(ownerID, hostID int64, reqID str
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false
+	}
 	b := p.bucketLocked(ownerID, hostID, false)
 	if b == nil || len(b.releasedSubagent) == 0 {
 		return false
@@ -941,12 +958,20 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 	if ownerID <= 0 || hostID <= 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 		return false, false
 	}
-	if target.OwnerID != ownerID || target.HostID != hostID {
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		if strings.TrimSpace(req.SessionID) == "" {
+			return false, false
+		}
+		target = permLaunchTarget{OwnerID: ownerID, HostID: hostID}
+	} else if target.OwnerID != ownerID || target.HostID != hostID {
 		return false, false
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false, false
+	}
 	b := p.bucketLocked(ownerID, hostID, true)
 	if rec, alreadyResolved := b.resolved[req.ID]; alreadyResolved {
 		if rec.reason != proto.PermissionReasonDisconnected {
@@ -971,13 +996,16 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 	return true, true
 }
 
-func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionResolvedEventData, target permLaunchTarget) {
+func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionResolvedEventData, target permLaunchTarget) string {
 	if ownerID <= 0 || hostID <= 0 || ev.ID == "" {
-		return
+		return ""
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return ""
+	}
 	b := p.bucketLocked(ownerID, hostID, true)
 	ent, existed := b.pending[ev.ID]
 	delete(b.pending, ev.ID)
@@ -996,6 +1024,7 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 		req = proto.PermissionRequestInfo{
 			ID:             ev.ID,
 			AgentKind:      ev.AgentKind,
+			Kind:           ev.Kind,
 			LaunchToken:    ev.LaunchToken,
 			SessionID:      ev.SessionID,
 			TranscriptPath: ev.TranscriptPath,
@@ -1014,6 +1043,7 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	}
 	p.updateReleasedSubagentLocked(b, req, target, reason, now)
 	p.pruneResolvedLocked(b, now)
+	return req.SessionID
 }
 
 // syncHost reconciles pending requests for (ownerID, hostID) against a
@@ -1022,16 +1052,24 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 //     permission.list reports them still pending on the host.
 //   - Requests added via live events after syncBeforeSeq (addedSeq > syncBeforeSeq)
 //     are never closed by a stale snapshot taken before they arrived.
-func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq, syncBeforeSeq uint64) (changed []permLaunchTarget) {
+func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq, syncBeforeSeq uint64) (changed []permLaunchTarget, changedOCSessions []string) {
 	if ownerID <= 0 || hostID <= 0 {
-		return nil
+		return nil, nil
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return nil, nil
+	}
+	if p.forgottenUserSeq != nil {
+		if fseq := p.forgottenUserSeq[ownerID]; fseq > 0 && syncBeforeSeq < fseq {
+			return nil, nil
+		}
+	}
 	b := p.bucketLocked(ownerID, hostID, len(reqs) > 0)
 	if b == nil {
-		return nil
+		return nil, nil
 	}
 	live := make(map[string]resolvedLaunchReq, len(reqs))
 	for _, item := range reqs {
@@ -1039,6 +1077,19 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 			continue
 		}
 		live[item.req.ID] = item
+	}
+	ocSeen := make(map[string]struct{})
+	addChanged := func(req proto.PermissionRequestInfo, tgt permLaunchTarget) {
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+			if req.SessionID != "" {
+				if _, dup := ocSeen[req.SessionID]; !dup {
+					ocSeen[req.SessionID] = struct{}{}
+					changedOCSessions = append(changedOCSessions, req.SessionID)
+				}
+			}
+			return
+		}
+		changed = append(changed, tgt)
 	}
 	for id, oldEnt := range b.pending {
 		if _, ok := live[id]; !ok {
@@ -1054,7 +1105,7 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 				reason: proto.PermissionReasonClosed,
 				at:     now,
 			}
-			changed = append(changed, oldEnt.target)
+			addChanged(oldEnt.req, oldEnt.target)
 		}
 	}
 	for id, item := range live {
@@ -1078,24 +1129,27 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 			addedSeq:   p.seq,
 			receivedAt: now,
 		}
-		changed = append(changed, item.target)
+		addChanged(item.req, item.target)
 	}
 	p.pruneResolvedLocked(b, now)
-	return changed
+	return changed, changedOCSessions
 }
 
-func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) []permLaunchTarget {
+func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []permLaunchTarget, affectedOCSessions []string) {
 	if ownerID <= 0 || hostID <= 0 {
-		return nil
+		return nil, nil
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return nil, nil
+	}
 	b := p.bucketLocked(ownerID, hostID, false)
 	if b == nil || len(b.pending) == 0 {
-		return nil
+		return nil, nil
 	}
-	affected := make([]permLaunchTarget, 0, len(b.pending))
+	ocSeen := make(map[string]struct{})
 	for id, ent := range b.pending {
 		delete(b.pending, id)
 		b.resolved[id] = permResolvedRec{
@@ -1104,10 +1158,39 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) []permLaunchTa
 			reason: proto.PermissionReasonDisconnected,
 			at:     now,
 		}
-		affected = append(affected, ent.target)
+		if proto.NormalizePermissionAgentKind(ent.req.AgentKind) == proto.PermissionAgentOpenCode {
+			if ent.req.SessionID != "" {
+				if _, dup := ocSeen[ent.req.SessionID]; !dup {
+					ocSeen[ent.req.SessionID] = struct{}{}
+					affectedOCSessions = append(affectedOCSessions, ent.req.SessionID)
+				}
+			}
+		} else {
+			affected = append(affected, ent.target)
+		}
 	}
 	p.pruneResolvedLocked(b, now)
-	return affected
+	return affected, affectedOCSessions
+}
+
+func (p *permHookStore) forgetHost(ownerID, hostID int64) {
+	if p == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seq++
+	key := permScopeKey{ownerID: ownerID, hostID: hostID}
+	if p.deletedHosts == nil {
+		p.deletedHosts = make(map[permScopeKey]struct{})
+	}
+	p.deletedHosts[key] = struct{}{}
+	delete(p.buckets, key)
+	for tok, tgt := range p.launches {
+		if tgt.OwnerID == ownerID && tgt.HostID == hostID {
+			delete(p.launches, tok)
+		}
+	}
 }
 
 func (p *permHookStore) forgetUser(ownerID int64) {
@@ -1116,6 +1199,11 @@ func (p *permHookStore) forgetUser(ownerID int64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.seq++
+	if p.forgottenUserSeq == nil {
+		p.forgottenUserSeq = make(map[int64]uint64)
+	}
+	p.forgottenUserSeq[ownerID] = p.seq
 	for k := range p.buckets {
 		if k.ownerID == ownerID {
 			delete(p.buckets, k)
@@ -1250,6 +1338,21 @@ func codexThreadMatches(ctxThreadID, reqSessionID string) bool {
 	return want != "" && got != "" && want == got
 }
 
+func matchesOpenCodeSessionCtx(ctx permSessionCtx, reqSessionID string) bool {
+	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
+		return false
+	}
+	if ctx.Persistence != "tmux" && ctx.Persistence != store.PersistHerdr {
+		return false
+	}
+	if !ctx.OCService || ctx.Pane == "" || !validSessionPane(ctx.Persistence, ctx.Pane) {
+		return false
+	}
+	want := strings.TrimSpace(ctx.OCSessionID)
+	got := strings.TrimSpace(reqSessionID)
+	return want != "" && got != "" && ocSessionID.MatchString(want) && want == got
+}
+
 // matchAllForConversation returns all pending PermissionRequests whose launch
 // target matches ctx, ordered by arrival (oldest first), or the most recent
 // resolution outcome within permOutcomeTTL when none is pending. When
@@ -1258,7 +1361,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
 		return nil, nil
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
 		return nil, nil
 	}
 	now := p.now()
@@ -1300,6 +1403,20 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 			})
 			continue
 		}
+		if reqAgent == proto.PermissionAgentOpenCode {
+			if ent.req.ExpiresAtMs > 0 && now.UnixMilli() >= ent.req.ExpiresAtMs {
+				continue
+			}
+			if !matchesOpenCodeSessionCtx(ctx, ent.req.SessionID) {
+				continue
+			}
+			matches = append(matches, matchedEntry{
+				req:        ent.req,
+				addedSeq:   ent.addedSeq,
+				receivedAt: ent.receivedAt,
+			})
+			continue
+		}
 		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
 			continue
 		}
@@ -1327,6 +1444,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 			item := convoPermissionRequest{
 				ID:                    m.req.ID,
 				AgentKind:             m.req.AgentKind,
+				Kind:                  m.req.Kind,
 				ToolName:              m.req.ToolName,
 				ToolInput:             m.req.ToolInput,
 				PermissionMode:        m.req.PermissionMode,
@@ -1337,8 +1455,8 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 				CreatedAtMs:           m.req.CreatedAtMs,
 				ExpiresAtMs:           m.req.ExpiresAtMs,
 			}
-			isCodex := proto.NormalizePermissionAgentKind(m.req.AgentKind) == proto.PermissionAgentCodex
-			if (m.req.AgentID != "" || isCodex) && m.req.ExpiresAtMs > 0 {
+			normAgent := proto.NormalizePermissionAgentKind(m.req.AgentKind)
+			if (m.req.AgentID != "" || normAgent == proto.PermissionAgentCodex || normAgent == proto.PermissionAgentOpenCode) && m.req.ExpiresAtMs > 0 {
 				var remMs int64
 				if m.req.CreatedAtMs > 0 && m.req.ExpiresAtMs > m.req.CreatedAtMs && !m.receivedAt.IsZero() {
 					holdMs := m.req.ExpiresAtMs - m.req.CreatedAtMs
@@ -1372,13 +1490,19 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 		if now.Sub(rec.at) > permOutcomeTTL {
 			continue
 		}
-		tgt := p.targetForEntryLocked(rec.req.LaunchToken, rec.target)
-		if reqAgent == proto.PermissionAgentCodex {
-			if !codexThreadMatches(ctx.ThreadID, rec.req.SessionID) || !matchesCodexLaunchTarget(ctx, tgt) {
+		if reqAgent == proto.PermissionAgentOpenCode {
+			if !matchesOpenCodeSessionCtx(ctx, rec.req.SessionID) {
 				continue
 			}
-		} else if !matchesLaunchTarget(ctx, tgt) {
-			continue
+		} else {
+			tgt := p.targetForEntryLocked(rec.req.LaunchToken, rec.target)
+			if reqAgent == proto.PermissionAgentCodex {
+				if !codexThreadMatches(ctx.ThreadID, rec.req.SessionID) || !matchesCodexLaunchTarget(ctx, tgt) {
+					continue
+				}
+			} else if !matchesLaunchTarget(ctx, tgt) {
+				continue
+			}
 		}
 		if latest == nil || rec.at.After(latest.at) {
 			cp := rec
@@ -1389,6 +1513,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 		return nil, &convoPermissionOutcome{
 			ID:        latest.req.ID,
 			AgentKind: latest.req.AgentKind,
+			Kind:      latest.req.Kind,
 			ToolName:  latest.req.ToolName,
 			AgentID:   latest.req.AgentID,
 			AgentType: latest.req.AgentType,
@@ -1491,8 +1616,30 @@ func (s *Server) wakeMatchingPermissionSessions(tgt permLaunchTarget) {
 	}
 }
 
+func (s *Server) wakeResolvedPermission(ownerID, hostID int64, req proto.PermissionRequestInfo, tgt permLaunchTarget) {
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		s.wakeMatchingOpenCodeSessions(ownerID, hostID, req.SessionID)
+		return
+	}
+	s.wakeMatchingPermissionSessions(tgt)
+}
+
 func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.PermissionRequestInfo) {
 	if s == nil || len(refs) == 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
+		return
+	}
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		if strings.TrimSpace(req.SessionID) == "" {
+			return
+		}
+		for _, ref := range refs {
+			if ref.UserID <= 0 || ref.HostID <= 0 || !s.openCodePermissionAllowed(ref.UserID, ref.HostID) {
+				continue
+			}
+			if stored, _ := s.permHooks.upsertRequestTracked(ref.UserID, ref.HostID, req, permLaunchTarget{}); stored {
+				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, req.SessionID)
+			}
+		}
 		return
 	}
 	tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
@@ -1515,6 +1662,19 @@ func (s *Server) onCorraldPermissionResolved(refs []gw.HostUserRef, ev proto.Per
 	if s == nil || len(refs) == 0 || ev.ID == "" {
 		return
 	}
+	if proto.NormalizePermissionAgentKind(ev.AgentKind) == proto.PermissionAgentOpenCode {
+		for _, ref := range refs {
+			if ref.UserID <= 0 || ref.HostID <= 0 {
+				continue
+			}
+			sid := s.permHooks.markResolved(ref.UserID, ref.HostID, ev, permLaunchTarget{})
+			if sid == "" {
+				sid = ev.SessionID
+			}
+			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, sid)
+		}
+		return
+	}
 	tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken)
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		return
@@ -1529,8 +1689,15 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		return
 	}
 	grouped := make(map[permScopeKey][]resolvedLaunchReq)
+	var ocReqs []proto.PermissionRequestInfo
 	for _, req := range reqs {
 		if req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
+			continue
+		}
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+			if strings.TrimSpace(req.SessionID) != "" {
+				ocReqs = append(ocReqs, req)
+			}
 			continue
 		}
 		tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
@@ -1545,9 +1712,18 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 			continue
 		}
 		k := permScopeKey{ownerID: ref.UserID, hostID: ref.HostID}
-		changed := s.permHooks.syncHost(ref.UserID, ref.HostID, grouped[k], syncSeq)
+		items := append([]resolvedLaunchReq(nil), grouped[k]...)
+		if s.openCodePermissionAllowed(ref.UserID, ref.HostID) {
+			for _, ocReq := range ocReqs {
+				items = append(items, resolvedLaunchReq{req: ocReq})
+			}
+		}
+		changed, changedOCSessions := s.permHooks.syncHost(ref.UserID, ref.HostID, items, syncSeq)
 		for _, tgt := range changed {
 			s.wakeMatchingPermissionSessions(tgt)
+		}
+		for _, ocSID := range changedOCSessions {
+			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
 		}
 	}
 	s.codexPerms.resyncRefs(s, refs)
@@ -1562,9 +1738,13 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 			continue
 		}
 		s.codexPerms.onHostDisconnected(ref.UserID, ref.HostID)
-		affected := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
+		s.ocBridgeNudge.forgetHost(ref.UserID, ref.HostID)
+		affected, affectedOCSessions := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
+		}
+		for _, ocSID := range affectedOCSessions {
+			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
 		}
 	}
 }
@@ -1615,22 +1795,79 @@ func (p *permHookStore) hasPendingCodexForPane(ctx permSessionCtx) bool {
 	return false
 }
 
-func hasCodexPermissionRequests(reqs []convoPermissionRequest) bool {
-	for _, req := range reqs {
-		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentCodex {
+func (p *permHookStore) hasPendingOpenCodeForSession(ownerID, hostID int64, ocSID string) bool {
+	if p == nil || ownerID <= 0 || hostID <= 0 || !ocSessionID.MatchString(ocSID) {
+		return false
+	}
+	nowMs := p.now().UnixMilli()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil {
+		return false
+	}
+	for _, ent := range b.pending {
+		if proto.NormalizePermissionAgentKind(ent.req.AgentKind) != proto.PermissionAgentOpenCode {
+			continue
+		}
+		if ent.req.ExpiresAtMs > 0 && nowMs >= ent.req.ExpiresAtMs {
+			continue
+		}
+		if ent.req.SessionID == ocSID {
 			return true
 		}
 	}
 	return false
 }
 
-func stripCodexPermissionRequests(ans *convoAnswer) {
+func (s *Server) hasPendingOpenCodeForPane(sess *term.Session, pane string) bool {
+	if s == nil || sess == nil || pane == "" {
+		return false
+	}
+	st := s.convos.peek(convoStateKey(sess, pane))
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	agent := st.agent
+	if agent == "" && st.bind != nil {
+		agent = st.bind.Agent
+	}
+	isService := st.ocService
+	reason := st.reason
+	sub := st.sub
+	ocSID := strings.TrimSpace(st.sid)
+	if ocSID == "" && st.bind != nil {
+		ocSID = strings.TrimSpace(st.bind.Session)
+	}
+	st.mu.Unlock()
+	if sub || reason != "" || agent != proto.PermissionAgentOpenCode || !isService {
+		return false
+	}
+	return s.permHooks.hasPendingOpenCodeForSession(sess.OwnerID, sess.HostID, ocSID)
+}
+
+func isStrictPanePermissionAgent(agentKind string) bool {
+	a := proto.NormalizePermissionAgentKind(agentKind)
+	return a == proto.PermissionAgentCodex || a == proto.PermissionAgentOpenCode
+}
+
+func hasStrictPanePermissionRequests(reqs []convoPermissionRequest) bool {
+	for _, req := range reqs {
+		if isStrictPanePermissionAgent(req.AgentKind) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripStrictPanePermissionRequests(ans *convoAnswer) {
 	if ans == nil || len(ans.PermissionRequests) == 0 {
 		return
 	}
 	kept := ans.PermissionRequests[:0]
 	for _, req := range ans.PermissionRequests {
-		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentCodex {
+		if isStrictPanePermissionAgent(req.AgentKind) {
 			continue
 		}
 		kept = append(kept, req)
@@ -1654,7 +1891,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	if st.bind != nil && agent == "" {
 		agent = st.bind.Agent
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
 		return
 	}
 	subagentID := ""
@@ -1671,6 +1908,19 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 			sid = strings.ToLower(strings.TrimSpace(st.bind.Session))
 		}
 		pctx.ThreadID = sid
+	}
+	if agent == proto.PermissionAgentOpenCode && st.reason == "" && st.ocService {
+		if s.openCodePermissionAllowed(sess.OwnerID, sess.HostID) {
+			ocSID := strings.TrimSpace(st.sid)
+			if ocSID == "" && st.bind != nil {
+				ocSID = strings.TrimSpace(st.bind.Session)
+			}
+			pctx.OCService = true
+			pctx.OCSessionID = ocSID
+			if sess.CurrentPersistence() == "tmux" {
+				s.nudgeOpenCodeBridge(sess.OwnerID, sess.HostID)
+			}
+		}
 	}
 	reqs, outcome := s.permHooks.matchAllForConversation(pctx, agent, subagentID)
 	if len(reqs) > 0 {
@@ -2090,11 +2340,12 @@ type permissionQuestionAnswer struct {
 type permissionAnswerBody struct {
 	RequestID  string                     `json:"request_id"`
 	Pane       string                     `json:"pane,omitempty"`
-	Behavior   string                     `json:"behavior"` // "allow", "allow_session", "deny", or "cancel"
+	Behavior   string                     `json:"behavior"` // claude/codex: "allow"|"allow_session"|"deny"|"cancel"; opencode: "once"|"always"|"reject"|"answer"|"cancel"
 	Message    string                     `json:"message,omitempty"`
 	Answers    []permissionQuestionAnswer `json:"answers,omitempty"`
 	FormValues map[string]any             `json:"form_values,omitempty"`
-	Mode       string                     `json:"mode,omitempty"` // ExitPlanMode allow target mode
+	Answer     json.RawMessage            `json:"answer,omitempty"` // opencode form answer object
+	Mode       string                     `json:"mode,omitempty"`   // ExitPlanMode allow target mode
 }
 
 // formatPermissionDecision validates the user's submission and constructs the
@@ -2274,10 +2525,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 		return
 	}
-	// Validate behavior BEFORE any lookup or audit log write.
+	// Validate behavior syntax BEFORE any lookup or audit log write.
 	behavior := strings.TrimSpace(b.Behavior)
-	if !isCodexDecisionBehavior(behavior) {
-		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow, allow_session, deny, or cancel")
+	if !isCodexDecisionBehavior(behavior) && !isOpenCodeDecisionBehavior(behavior) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
 		return
 	}
 
@@ -2291,50 +2542,67 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
 		return
 	}
+	if reqAgent == proto.PermissionAgentCodex && !isCodexDecisionBehavior(behavior) {
+		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow, allow_session, deny, or cancel")
+		return
+	}
+	if reqAgent == proto.PermissionAgentOpenCode && !isOpenCodeDecisionBehavior(behavior) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
+		return
+	}
 
-	// Fail closed: the request's launch token MUST exist and match this caller's
-	// owner, host, and either herdr server+pane (and workspace when known) or
-	// bound tmux session id+socket (and pane when the request has one).
-	// For Codex, strictly match WebSessionID, non-empty pane, and bound thread ID.
-	target, tokOK := s.permHooks.lookupLaunch(lookup.req.LaunchToken)
-	pctx := s.permSessionCtx(sess, pane)
-	if reqAgent == proto.PermissionAgentCodex {
-		if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
+	// Fail closed: the request MUST match this caller's owner, host, web session,
+	// and pane. For Claude/Codex this uses the launch token (with Codex requiring
+	// exact WebSessionID, non-empty pane, and bound thread ID). For OpenCode this
+	// requires a non-empty valid pane bound to the exact service-backed session.
+	var target permLaunchTarget
+	var sessionModes []string
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if !s.authorizeOpenCodePermission(sess, pane, lookup.req) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
-	} else if !tokOK || !matchesLaunchTarget(pctx, target) {
-		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
-		return
-	}
-	var sessionModes []string
-	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-		st.mu.Lock()
-		if reqAgent != proto.PermissionAgentCodex && lookup.req.ToolName == "ExitPlanMode" {
-			sessionModes = sessionPlanModes(st)
-		}
-		convAgent := st.agent
-		if convAgent == "" && st.bind != nil {
-			convAgent = st.bind.Agent
-		}
-		convSID := strings.ToLower(strings.TrimSpace(st.sid))
-		if convSID == "" && st.bind != nil {
-			convSID = strings.ToLower(strings.TrimSpace(st.bind.Session))
-		}
-		convReason := st.reason
-		st.mu.Unlock()
+	} else {
+		var tokOK bool
+		target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		pctx := s.permSessionCtx(sess, pane)
 		if reqAgent == proto.PermissionAgentCodex {
-			if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+			if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
 				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 				return
 			}
-		} else if convAgent != "" && convAgent != reqAgent {
+		} else if !tokOK || !matchesLaunchTarget(pctx, target) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
-	} else if reqAgent == proto.PermissionAgentCodex {
-		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
-		return
+		if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+			st.mu.Lock()
+			if reqAgent != proto.PermissionAgentCodex && lookup.req.ToolName == "ExitPlanMode" {
+				sessionModes = sessionPlanModes(st)
+			}
+			convAgent := st.agent
+			if convAgent == "" && st.bind != nil {
+				convAgent = st.bind.Agent
+			}
+			convSID := strings.ToLower(strings.TrimSpace(st.sid))
+			if convSID == "" && st.bind != nil {
+				convSID = strings.ToLower(strings.TrimSpace(st.bind.Session))
+			}
+			convReason := st.reason
+			st.mu.Unlock()
+			if reqAgent == proto.PermissionAgentCodex {
+				if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
+			} else if convAgent != "" && convAgent != reqAgent {
+				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+				return
+			}
+		} else if reqAgent == proto.PermissionAgentCodex {
+			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+			return
+		}
 	}
 
 	// Audit records the web session the decision came from and the tmux session
@@ -2351,6 +2619,9 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		}
 		if reqAgent != proto.PermissionAgentClaude {
 			d["agent"] = reqAgent
+		}
+		if lookup.req.Kind != "" {
+			d["kind"] = lookup.req.Kind
 		}
 		if choice != "" {
 			d["choice"] = choice
@@ -2372,23 +2643,31 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return d
 	}
 
+	disconnectedMsg := func() string {
+		if reqAgent == proto.PermissionAgentOpenCode {
+			return "OpenCode disconnected. Please answer in the terminal."
+		}
+		return "Codex disconnected. Please answer in the terminal."
+	}
+
 	if !lookup.pending {
 		s.audit(r, "session.permission_answer", sess.HostName, auditDetail(behavior, "already_resolved", lookup.reason))
 		msg := "this permission request was already resolved"
 		if lookup.reason == proto.PermissionReasonTerminal {
 			msg = "already answered in the terminal"
 		} else if lookup.reason == proto.PermissionReasonDisconnected {
-			msg = "Codex disconnected. Please answer in the terminal."
+			msg = disconnectedMsg()
 		}
 		writeErrorExtra(w, http.StatusConflict, "already_resolved", msg, map[string]any{
 			"resolved_by": lookup.reason,
 		})
 		return
 	}
-	if reqAgent == proto.PermissionAgentCodex && lookup.req.ExpiresAtMs > 0 && s.permHooks.now().UnixMilli() >= lookup.req.ExpiresAtMs {
+	if isStrictPanePermissionAgent(reqAgent) && lookup.req.ExpiresAtMs > 0 && s.permHooks.now().UnixMilli() >= lookup.req.ExpiresAtMs {
 		s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 			ID:             lookup.req.ID,
 			AgentKind:      lookup.req.AgentKind,
+			Kind:           lookup.req.Kind,
 			LaunchToken:    lookup.req.LaunchToken,
 			SessionID:      lookup.req.SessionID,
 			TranscriptPath: lookup.req.TranscriptPath,
@@ -2398,7 +2677,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			Reason:         proto.PermissionReasonTimeout,
 		}, target)
 		s.clearSubagentPermAlert(lookup.req.ID)
-		s.wakeMatchingPermissionSessions(target)
+		s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 		s.audit(r, "session.permission_answer", sess.HostName, auditDetail(behavior, "already_resolved", proto.PermissionReasonTimeout))
 		writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request has expired", map[string]any{
 			"resolved_by": proto.PermissionReasonTimeout,
@@ -2412,6 +2691,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	)
 	if strings.TrimSpace(b.Mode) != "" && lookup.req.ToolName != "ExitPlanMode" {
 		err = fmt.Errorf("mode is only allowed for ExitPlanMode")
+	} else if reqAgent != proto.PermissionAgentOpenCode && len(bytes.TrimSpace(b.Answer)) > 0 {
+		err = fmt.Errorf("answer is only allowed for OpenCode forms")
+	} else if reqAgent == proto.PermissionAgentOpenCode {
+		decideParams, err = formatOpenCodePermissionDecision(lookup.req, b)
 	} else if reqAgent == proto.PermissionAgentCodex {
 		decideParams, err = formatCodexPermissionDecision(lookup.req, b)
 	} else if lookup.req.ToolName == "ExitPlanMode" {
@@ -2424,7 +2707,15 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if reqAgent == proto.PermissionAgentCodex && sess.CurrentPersistence() == "tmux" {
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, lookup.req.SessionID); err != nil {
+			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
+	} else if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
 		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
@@ -2444,11 +2735,16 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	res, err := s.corrald.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
 	if err != nil {
 		var rpcErr *proto.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrInvalidParams {
+			writeError(w, http.StatusBadRequest, "bad_request", rpcErr.Message)
+			return
+		}
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {
 			reason := parsePermResolvedReason(rpcErr.Message)
 			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
+				Kind:           lookup.req.Kind,
 				LaunchToken:    lookup.req.LaunchToken,
 				SessionID:      lookup.req.SessionID,
 				TranscriptPath: lookup.req.TranscriptPath,
@@ -2458,13 +2754,13 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 				Reason:         reason,
 			}, target)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", reason))
 			msg := "this permission request was already resolved"
 			if reason == proto.PermissionReasonTerminal {
 				msg = "already answered in the terminal"
 			} else if reason == proto.PermissionReasonDisconnected {
-				msg = "Codex disconnected. Please answer in the terminal."
+				msg = disconnectedMsg()
 			}
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", msg, map[string]any{
 				"resolved_by": reason,
@@ -2475,6 +2771,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
+				Kind:           lookup.req.Kind,
 				LaunchToken:    lookup.req.LaunchToken,
 				SessionID:      lookup.req.SessionID,
 				TranscriptPath: lookup.req.TranscriptPath,
@@ -2484,7 +2781,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 				Reason:         proto.PermissionReasonClosed,
 			}, target)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
 				"resolved_by": proto.PermissionReasonClosed,
@@ -2492,9 +2789,15 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if errors.Is(err, gw.ErrNotConnected) {
-			s.permHooks.onHostDisconnected(sess.OwnerID, sess.HostID)
+			affected, affectedOC := s.permHooks.onHostDisconnected(sess.OwnerID, sess.HostID)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			for _, tgt := range affected {
+				s.wakeMatchingPermissionSessions(tgt)
+			}
+			for _, ocSID := range affectedOC {
+				s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, ocSID)
+			}
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "hook_unavailable", ""))
 			writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon disconnected; answer in the terminal card")
 			return
@@ -2507,6 +2810,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 		ID:             lookup.req.ID,
 		AgentKind:      lookup.req.AgentKind,
+		Kind:           lookup.req.Kind,
 		LaunchToken:    lookup.req.LaunchToken,
 		SessionID:      lookup.req.SessionID,
 		TranscriptPath: lookup.req.TranscriptPath,
@@ -2517,7 +2821,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		Behavior:       decideParams.Behavior,
 	}, target)
 	s.clearSubagentPermAlert(lookup.req.ID)
-	s.wakeMatchingPermissionSessions(target)
+	s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 	s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "answered", ""))
 
 	resolvedBy := proto.PermissionReasonCorral
@@ -2570,42 +2874,51 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 		return
 	}
-	target, tokOK := s.permHooks.lookupLaunch(lookup.req.LaunchToken)
 	reqAgent := proto.NormalizePermissionAgentKind(lookup.req.AgentKind)
-	pctx := s.permSessionCtx(sess, pane)
-	if reqAgent == proto.PermissionAgentCodex {
-		if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
+	var target permLaunchTarget
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if !s.authorizeOpenCodePermission(sess, pane, lookup.req) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
-	} else if !tokOK || !matchesLaunchTarget(pctx, target) {
-		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
-		return
-	}
-	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-		st.mu.Lock()
-		convAgent := st.agent
-		if convAgent == "" && st.bind != nil {
-			convAgent = st.bind.Agent
-		}
-		convSID := strings.ToLower(strings.TrimSpace(st.sid))
-		if convSID == "" && st.bind != nil {
-			convSID = strings.ToLower(strings.TrimSpace(st.bind.Session))
-		}
-		convReason := st.reason
-		st.mu.Unlock()
+	} else {
+		var tokOK bool
+		target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		pctx := s.permSessionCtx(sess, pane)
 		if reqAgent == proto.PermissionAgentCodex {
-			if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+			if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
 				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 				return
 			}
-		} else if convAgent != "" && convAgent != reqAgent {
+		} else if !tokOK || !matchesLaunchTarget(pctx, target) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
-	} else if reqAgent == proto.PermissionAgentCodex {
-		writeError(w, http.StatusNotFound, "not_found", "permission request not found")
-		return
+		if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+			st.mu.Lock()
+			convAgent := st.agent
+			if convAgent == "" && st.bind != nil {
+				convAgent = st.bind.Agent
+			}
+			convSID := strings.ToLower(strings.TrimSpace(st.sid))
+			if convSID == "" && st.bind != nil {
+				convSID = strings.ToLower(strings.TrimSpace(st.bind.Session))
+			}
+			convReason := st.reason
+			st.mu.Unlock()
+			if reqAgent == proto.PermissionAgentCodex {
+				if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
+			} else if convAgent != "" && convAgent != reqAgent {
+				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+				return
+			}
+		} else if reqAgent == proto.PermissionAgentCodex {
+			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+			return
+		}
 	}
 
 	auditDetail := func(outcome, resolvedBy string) map[string]any {
@@ -2616,6 +2929,9 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		}
 		if reqAgent != proto.PermissionAgentClaude {
 			d["agent"] = reqAgent
+		}
+		if lookup.req.Kind != "" {
+			d["kind"] = lookup.req.Kind
 		}
 		if resolvedBy != "" {
 			d["resolved_by"] = resolvedBy
@@ -2641,7 +2957,15 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		})
 		return
 	}
-	if reqAgent == proto.PermissionAgentCodex && sess.CurrentPersistence() == "tmux" {
+	if reqAgent == proto.PermissionAgentOpenCode {
+		if err := s.verifyOpenCodeSessionLive(r.Context(), sess, pane, lookup.req.SessionID); err != nil {
+			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
+			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
+				"resolved_by": proto.PermissionReasonClosed,
+			})
+			return
+		}
+	} else if isStrictPanePermissionAgent(reqAgent) && sess.CurrentPersistence() == "tmux" {
 		if err := s.verifyTmuxPaneAccessLive(r.Context(), sess, pane); err != nil {
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
@@ -2665,6 +2989,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
+				Kind:           lookup.req.Kind,
 				LaunchToken:    lookup.req.LaunchToken,
 				SessionID:      lookup.req.SessionID,
 				TranscriptPath: lookup.req.TranscriptPath,
@@ -2674,7 +2999,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 				Reason:         reason,
 			}, target)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", reason))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request was already resolved", map[string]any{
 				"resolved_by": reason,
@@ -2685,6 +3010,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
+				Kind:           lookup.req.Kind,
 				LaunchToken:    lookup.req.LaunchToken,
 				SessionID:      lookup.req.SessionID,
 				TranscriptPath: lookup.req.TranscriptPath,
@@ -2694,7 +3020,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 				Reason:         proto.PermissionReasonClosed,
 			}, target)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", proto.PermissionReasonClosed))
 			writeErrorExtra(w, http.StatusConflict, "already_resolved", "this permission request is no longer pending", map[string]any{
 				"resolved_by": proto.PermissionReasonClosed,
@@ -2702,9 +3028,15 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			return
 		}
 		if errors.Is(err, gw.ErrNotConnected) {
-			s.permHooks.onHostDisconnected(sess.OwnerID, sess.HostID)
+			affected, affectedOC := s.permHooks.onHostDisconnected(sess.OwnerID, sess.HostID)
 			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
+			for _, tgt := range affected {
+				s.wakeMatchingPermissionSessions(tgt)
+			}
+			for _, ocSID := range affectedOC {
+				s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, ocSID)
+			}
+			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("hook_unavailable", ""))
 			writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon disconnected; answer in the terminal card")
 			return
@@ -2717,6 +3049,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 	s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 		ID:             lookup.req.ID,
 		AgentKind:      lookup.req.AgentKind,
+		Kind:           lookup.req.Kind,
 		LaunchToken:    lookup.req.LaunchToken,
 		SessionID:      lookup.req.SessionID,
 		TranscriptPath: lookup.req.TranscriptPath,
@@ -2726,7 +3059,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		Reason:         proto.PermissionReasonToTerminal,
 	}, target)
 	s.clearSubagentPermAlert(lookup.req.ID)
-	s.wakeMatchingPermissionSessions(target)
+	s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 	s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("released", proto.PermissionReasonToTerminal))
 
 	resolvedBy := proto.PermissionReasonToTerminal
