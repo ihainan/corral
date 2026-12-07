@@ -492,13 +492,28 @@ exit $rc
 `, "BIN", binPath)
 }
 
+// InstallOptions controls optional mode flags passed to `corrald install`.
+// Upgrade and Replace are mutually exclusive.
+type InstallOptions struct {
+	// Upgrade passes --upgrade so the shared symlink is not switched until hot
+	// handoff cutover.
+	Upgrade bool
+	// Replace passes --replace so the shared symlink, install.json, and
+	// README.txt switch to the newly installed version even when its release is
+	// lower than the current symlink target.
+	Replace bool
+}
+
 // InstallCommand executes `<bin> install ...` from the staging directory.
-func InstallCommand(binPath, stageDir, opID, gateway, by string, upgrade bool) string {
-	upFlag := ""
-	if upgrade {
-		upFlag = " --upgrade"
+func InstallCommand(binPath, stageDir, opID, gateway, by string, opts InstallOptions) string {
+	extra := ""
+	if opts.Upgrade {
+		extra += " --upgrade"
 	}
-	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+upFlag+`
+	if opts.Replace {
+		extra += " --replace"
+	}
+	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+extra+`
 `, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway, "BY", by)
 }
 
