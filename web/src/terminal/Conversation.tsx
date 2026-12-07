@@ -70,6 +70,8 @@ import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChi
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
+import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
+import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 
 const PeerCtx = createContext<{
@@ -822,7 +824,8 @@ export function ConversationView({
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [active])
-  const list = useMemo(() => items(convo.entries, working || waits, working), [convo.entries, working, waits])
+  const isClaude = isClaudeAgent(convo.bind?.agent, agent?.program)
+  const list = useMemo(() => items(convo.entries, working || waits, working, { claudeBang: isClaude }), [convo.entries, working, waits, isClaude])
   // A compaction and the summary it wrote, next to each other: one line, the
   // summary opened from it (not a line for each).
   const compactSum = useMemo(() => {
@@ -1701,6 +1704,7 @@ export function ConversationView({
         if (!to) return gone()
         // (A card already shown keeps its own state: opened here.)
         cardIn(to)?.querySelector<HTMLElement>(':scope > .convo-step-head[aria-expanded="false"]')?.click()
+        if (field === 'output') to.querySelector<HTMLElement>('.convo-shell-card-toggle[aria-expanded="false"]')?.click()
         if (field === 'summary') {
           if (to instanceof HTMLDetailsElement) to.open = true
           to.querySelectorAll('details:not([open])').forEach((d) => d.setAttribute('open', ''))
@@ -1999,16 +2003,35 @@ export function ConversationView({
   // What was sent, not in the log yet (also before a new conversation's log is written).
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
+    const meta = (
+      <div className="convo-meta">
+        <span role="status">{t(p.unknownResult ? 'corrald.unknownResultLabel' : p.opened ? 'convo.sentOnly' : p.state === 'sending' ? 'convo.sending' : went ? 'convo.wentSub' : p.state === 'stuck' ? 'convo.stuck' : 'convo.sent')}</span>
+        {(went || p.quiet || p.queued || p.state === 'stuck' || p.unknownResult) && (
+          <button type="button" className="link-btn" onClick={() => onDismiss(p.id)}>{t('common.close')}</button>
+        )}
+      </div>
+    )
+    const note = <SentNote p={p} onEnter={onEnter && (() => onEnter(p.id))} onResend={onResend && (() => onResend(p.id))} onShowTerminal={onLook ?? onShowTerminal} />
+    const bangCmd = isClaude ? parsePendingBangCommand(p.shown ?? p.text) : null
+    if (bangCmd !== null) {
+      return (
+        <ShellCommandCard
+          key={p.id}
+          cmd={bangCmd}
+          running
+          pending
+          sending={p.state === 'sending'}
+          onCopy={copy}
+          meta={meta}
+          after={note}
+        />
+      )
+    }
     return (
       <div key={p.id} className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
         <div className="convo-user-text">{p.shown ?? p.text}</div>
-        <div className="convo-meta">
-          <span role="status">{t(p.unknownResult ? 'corrald.unknownResultLabel' : p.opened ? 'convo.sentOnly' : p.state === 'sending' ? 'convo.sending' : went ? 'convo.wentSub' : p.state === 'stuck' ? 'convo.stuck' : 'convo.sent')}</span>
-          {(went || p.quiet || p.queued || p.state === 'stuck' || p.unknownResult) && (
-            <button type="button" className="link-btn" onClick={() => onDismiss(p.id)}>{t('common.close')}</button>
-          )}
-        </div>
-        <SentNote p={p} onEnter={onEnter && (() => onEnter(p.id))} onResend={onResend && (() => onResend(p.id))} onShowTerminal={onLook ?? onShowTerminal} />
+        {meta}
+        {note}
       </div>
     )
   })
@@ -2510,6 +2533,7 @@ export function ConversationView({
   ) : null
   return (
     <OpenAllOf.Provider value={allOpen}>
+    <ClaudeBangOf.Provider value={isClaude}>
     <ForkAtOf.Provider value={forkAt}>
     <RewindAtOf.Provider value={rewindAt}>
     <FileActsOf.Provider value={files}>
@@ -3360,6 +3384,7 @@ export function ConversationView({
     </FileActsOf.Provider>
     </RewindAtOf.Provider>
     </ForkAtOf.Provider>
+    </ClaudeBangOf.Provider>
     </OpenAllOf.Provider>
   )
 }
@@ -8013,7 +8038,7 @@ const ListItem = memo(
   function ListItem({ it, sum, copy, open, onToggle, onShow }: { it: Item; sum?: ConvoEntry; copy: (s: string) => void; open: boolean; onToggle: (key: string, open: boolean) => void; onShow: (key: string, path?: string) => void }) {
     switch (it.kind) {
       case 'user':
-        return <UserTurn e={it.e} onCopy={copy} />
+        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} onCopy={copy} /> : <UserTurn e={it.e} onCopy={copy} />
       case 'note': {
         const p = it.e.parts[0]
         if (p?.event) return <EventNote ev={p.event} idle={it.idle} sum={sum} />
@@ -8074,6 +8099,10 @@ function sameItem(a: Item, b: Item): boolean {
     case 'note': {
       const o = b as typeof a
       return a.e === o.e && a.idle === o.idle && a.last === o.last
+    }
+    case 'user': {
+      const o = b as typeof a
+      return a.e === o.e && a.bang?.cmd === o.bang?.cmd && a.bang?.shell === o.bang?.shell && a.bang?.running === o.bang?.running
     }
     default:
       return a.e === (b as typeof a).e
@@ -8448,6 +8477,7 @@ const ForkAtOf = createContext<{ go: (e: ConvoEntry) => void; can: (e: ConvoEntr
 const RewindAtOf = createContext<{ idle: boolean; go: (e: ConvoEntry, text: string) => void } | undefined>(undefined)
 type ExpandLevel = 0 | 1 | 2
 const OpenAllOf = createContext<ExpandLevel>(0)
+const ClaudeBangOf = createContext<boolean>(false)
 
 // A file a step acted on: its whole path, and what can be done with it.
 // (acts: only what can be done, the path being said beside it already.)
@@ -8857,8 +8887,9 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
   const [open, setOpen] = useState(false)
   const [opened, setOpened] = useState<Record<string, boolean>>({})
   const toggle = useCallback((key: string, o: boolean) => setOpened((m) => ({ ...m, [key]: o })), [])
+  const claudeBang = useContext(ClaudeBangOf)
   // (Shown as they showed: as entries not taken back, or they would fold into this line again.)
-  const inner = useMemo(() => (open ? items(it.entries.map((e) => ({ ...e, gone: false })), false, false) : []), [open, it.entries])
+  const inner = useMemo(() => (open ? items(it.entries.map((e) => ({ ...e, gone: false })), false, false, { claudeBang }) : []), [open, it.entries, claudeBang])
   const said = it.entries.filter((e) => e.role === 'user').length
   return (
     <div className="convo-gone">
@@ -9108,6 +9139,39 @@ function PicTile({ path, n, one, thumb, onOpen }: { path: string | null; n: numb
         </span>
       )}
     </button>
+  )
+}
+
+function BangUserTurn({ e, bang, onCopy }: { e: ConvoEntry; bang: BangCardData; onCopy: (s: string) => void }) {
+  const text = e.parts
+    .filter((p) => p.kind === 'text')
+    .map((p) => p.text)
+    .join('\n')
+  const forkAt = useContext(ForkAtOf)
+  const rewindAt = useContext(RewindAtOf)
+  const metaActs = (
+    <MetaActs
+      copy={text ? () => onCopy(text) : undefined}
+      fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
+      rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, onSelect: () => rewindAt.go(e, text) } : undefined}
+    />
+  )
+  return (
+    <ShellCommandCard
+      cmd={bang.cmd}
+      shell={bang.shell}
+      running={bang.running}
+      time={clock(e.ts)}
+      mid={e.mid}
+      truncated={e.parts.some((p) => p.truncated)}
+      onCopy={onCopy}
+      meta={
+        <div className="convo-meta">
+          {e.mid && <span>{t('convo.midSent')}</span>}
+          {metaActs}
+        </div>
+      }
+    />
   )
 }
 

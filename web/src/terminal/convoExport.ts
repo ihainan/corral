@@ -1,5 +1,6 @@
 import type { Item } from './convoItems'
 import type { ConvoEntry, ConvoPart, ConvoTool } from './conversation'
+import { isNoOutputStdout } from './shellCard'
 
 // A conversation as read in, as Markdown: what the person said and what the
 // agent answered; its steps one line each (output not put in); thinking
@@ -41,7 +42,7 @@ function partsText(parts: ConvoPart[], say: Say): string {
       if (p.kind === 'trouble') return say.trouble(p)
       if (p.kind === 'shell' && p.shell) {
         const sh = p.shell
-        const out = sh.out_tail ? (sh.out ?? '') + '\n' + say.cut + '\n' + sh.out_tail : (sh.out ?? '')
+        const out = isNoOutputStdout(sh.out, sh.out_tail) ? '' : sh.out_tail ? (sh.out ?? '') + '\n' + say.cut + '\n' + sh.out_tail : (sh.out ?? '')
         const fence = (x: string) => '```\n' + x.replace(/```/g, '`\u200b``') + '\n```'
         return [out && fence(out), sh.err && fence(sh.err + (sh.err_cut ? '\n' + say.cut : ''))].filter(Boolean).join('\n\n')
       }
@@ -61,8 +62,11 @@ function toolLine(t: ConvoTool, say: Say): string {
 // One item's Markdown (empty: nothing of it is put in).
 function itemText(it: Item, say: Say): string {
   switch (it.kind) {
-    case 'user':
-      return `---\n\n**${say.you}**\n\n` + partsText(it.e.parts, say)
+    case 'user': {
+      const cmd = partsText(it.e.parts, say)
+      const out = it.bang?.shell ? partsText([{ kind: 'shell', shell: it.bang.shell }], say) : ''
+      return `---\n\n**${say.you}**\n\n` + [cmd, out].filter(Boolean).join('\n\n')
+    }
     case 'summary':
       return `*${say.summary}*\n\n` + quote(partsText(it.e.parts, say))
     case 'note': {
