@@ -40,6 +40,10 @@ var DefaultCallTimeout = 15 * time.Second
 // DefaultDialTimeout bounds opening the direct-streamlocal channel.
 var DefaultDialTimeout = 10 * time.Second
 
+// DefaultEventQueueSize bounds the per-Client asynchronous event dispatch queue
+// so slow event callbacks can never stall readLoop or RPC responses.
+const DefaultEventQueueSize = 256
+
 // NewWriteOpID generates a protocol-compliant timestamped op_id for mutating
 // RPC calls (pane.send, pane.answer, etc.) using proto.NewOpID.
 func NewWriteOpID() string {
@@ -59,8 +63,13 @@ type Client struct {
 	err     error
 	done    chan struct{}
 
-	eventMu sync.RWMutex
-	onEvent func(proto.Event)
+	eventQ        chan proto.Event
+	overflowCh    chan struct{}
+	droppedEvents atomic.Uint64
+
+	eventMu         sync.RWMutex
+	onEvent         func(proto.Event)
+	onEventOverflow func(dropped uint64)
 
 	metaMu  sync.RWMutex
 	epoch   string
@@ -88,15 +97,30 @@ func Dial(ctx context.Context, sshClient *ssh.Client, socketPath string, onEvent
 
 // NewClient wraps an already-established stream (used by Dial and unit tests).
 func NewClient(conn net.Conn, onEvent func(proto.Event)) *Client {
+	return NewClientWithEventQueue(conn, onEvent, DefaultEventQueueSize)
+}
+
+// NewClientWithEventQueue wraps conn with an explicit bounded event queue
+// capacity. Events are dispatched in FIFO order on a dedicated goroutine so
+// callbacks never block readLoop or concurrent RPC responses. When the queue is
+// full, incoming events are dropped non-blockingly, DroppedEvents is
+// incremented, and the optional overflow handler is signalled once drained.
+func NewClientWithEventQueue(conn net.Conn, onEvent func(proto.Event), queueSize int) *Client {
+	if queueSize <= 0 {
+		queueSize = DefaultEventQueueSize
+	}
 	wsem := make(chan struct{}, 1)
 	wsem <- struct{}{}
 	c := &Client{
-		conn:    conn,
-		wsem:    wsem,
-		pending: make(map[uint64]chan proto.Response),
-		done:    make(chan struct{}),
-		onEvent: onEvent,
+		conn:       conn,
+		wsem:       wsem,
+		pending:    make(map[uint64]chan proto.Response),
+		done:       make(chan struct{}),
+		eventQ:     make(chan proto.Event, queueSize),
+		overflowCh: make(chan struct{}, 1),
+		onEvent:    onEvent,
 	}
+	go c.eventLoop()
 	go c.readLoop()
 	return c
 }
@@ -106,6 +130,21 @@ func (c *Client) SetEventHandler(fn func(proto.Event)) {
 	c.eventMu.Lock()
 	c.onEvent = fn
 	c.eventMu.Unlock()
+}
+
+// SetEventOverflowHandler registers a callback invoked on the event dispatch
+// goroutine whenever one or more incoming events were dropped because the
+// bounded event queue was full.
+func (c *Client) SetEventOverflowHandler(fn func(dropped uint64)) {
+	c.eventMu.Lock()
+	c.onEventOverflow = fn
+	c.eventMu.Unlock()
+}
+
+// DroppedEvents reports how many incoming events were dropped due to event
+// queue overflow on this connection.
+func (c *Client) DroppedEvents() uint64 {
+	return c.droppedEvents.Load()
 }
 
 // Done is closed when the underlying connection terminates.
@@ -168,7 +207,33 @@ func (c *Client) fail(err error) {
 	c.mu.Unlock()
 }
 
+func (c *Client) eventLoop() {
+	checkOverflow := func() {
+		select {
+		case <-c.overflowCh:
+			c.eventMu.RLock()
+			fn := c.onEventOverflow
+			c.eventMu.RUnlock()
+			if fn != nil {
+				fn(c.droppedEvents.Load())
+			}
+		default:
+		}
+	}
+	for ev := range c.eventQ {
+		c.eventMu.RLock()
+		fn := c.onEvent
+		c.eventMu.RUnlock()
+		if fn != nil {
+			fn(ev)
+		}
+		checkOverflow()
+	}
+	checkOverflow()
+}
+
 func (c *Client) readLoop() {
+	defer close(c.eventQ)
 	for {
 		var env proto.Envelope
 		if err := proto.ReadJSON(c.conn, &env); err != nil {
@@ -186,11 +251,14 @@ func (c *Client) readLoop() {
 				c.lastSeq = ev.Seq
 			}
 			c.metaMu.Unlock()
-			c.eventMu.RLock()
-			fn := c.onEvent
-			c.eventMu.RUnlock()
-			if fn != nil {
-				fn(ev)
+			select {
+			case c.eventQ <- ev:
+			default:
+				c.droppedEvents.Add(1)
+				select {
+				case c.overflowCh <- struct{}{}:
+				default:
+				}
 			}
 			continue
 		}

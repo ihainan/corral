@@ -33,6 +33,7 @@ var defaultChangelog = []ChangelogEntry{
 			"Claude Code 写好计划后，可以在网页上直接看到完整计划并选择批准方式，或附上意见让它继续规划。",
 			"把主机上的辅助进程换成网关的版本后，主机重启也会保持这个版本。",
 			"Codex 要运行命令、改文件或向你提问时，网页上会出现对应的卡片，可以允许、本会话都允许、拒绝或取消本轮；这需要你在主机页同意新增的两项 Codex 权限。",
+			"OpenCode 2.x 需要权限确认或填写提问表单时，网页上会出现对应的结构化卡片，可以允许一次、总是允许、拒绝或提交表单；这需要你在主机页同意新增的 OpenCode 权限。",
 			"修复在 herdr 里给 Devin、Antigravity、OpenCode 发消息时提示「没在终端里看到输入框」而发不出去的问题。",
 		},
 		En: []string{
@@ -42,6 +43,7 @@ var defaultChangelog = []ChangelogEntry{
 			"When Claude Code finishes a plan, the page shows the whole plan and lets you approve it the way the terminal does, or send feedback and keep planning.",
 			"After replacing the host's helper daemon with the gateway's version, host restarts keep that version.",
 			"When Codex wants to run a command, change files or ask you something, the page shows a card to allow it, allow it for the session, decline, or cancel the turn. This needs your OK for two new Codex permissions on the host page.",
+			"When OpenCode 2.x asks for permission or shows a question form, the page displays a structured card to allow once, always allow, reject, or submit the form. This needs your OK for the new OpenCode permissions on the host page.",
 			"Fixed messages to Devin, Antigravity and OpenCode in herdr being refused because their input box was \"not seen\".",
 		},
 	},

@@ -1,5 +1,14 @@
 name: ci
-on: [push, pull_request]
+# Once per change: pushes to main, and pull requests (a branch's own push
+# would run the same commit a second time). A newer commit to the same
+# branch or pull request cancels the run it makes stale.
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

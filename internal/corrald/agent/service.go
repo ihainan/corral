@@ -37,6 +37,7 @@ type Service struct {
 	watcher     *Watcher
 	sender      *PaneSender
 	perms       *PermissionRegistry
+	ocBridge    *OpenCodeBridge
 	codexBridge *CodexBridge
 
 	watchMu    sync.Mutex
@@ -56,6 +57,7 @@ type ServiceOptions struct {
 	PermissionHoldTimeout         time.Duration
 	PermissionSubagentHoldTimeout time.Duration
 	PermissionPollInterval        time.Duration
+	OpenCodeBridgeOpts            OpenCodeBridgeOptions
 	CodexSocketPathFn             func(codexHome string) string
 }
 
@@ -110,6 +112,16 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		}
 	}
 
+	userOnOCPIDs := locOpts.OnOpenCodeServicePIDs
+	locOpts.OnOpenCodeServicePIDs = func(pids []int) {
+		if svc != nil && svc.ocBridge != nil {
+			svc.ocBridge.UpdatePIDs(pids)
+		}
+		if userOnOCPIDs != nil {
+			userOnOCPIDs(pids)
+		}
+	}
+
 	loc, err := NewLocator(locOpts)
 	if err != nil {
 		return nil, err
@@ -145,6 +157,28 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	})
 	sender.SetPermissions(perms)
 
+	ocOpts := opts.OpenCodeBridgeOpts
+	if ocOpts.Perms == nil {
+		ocOpts.Perms = perms
+	}
+	if ocOpts.Reader == nil {
+		ocOpts.Reader = loc.rd
+	}
+	if ocOpts.Home == "" {
+		ocOpts.Home = loc.home
+	}
+	if ocOpts.UID == nil {
+		u := loc.uid
+		ocOpts.UID = &u
+	}
+	if ocOpts.ProcRoot == "" {
+		ocOpts.ProcRoot = loc.procRoot
+	}
+	if ocOpts.Logger == nil {
+		ocOpts.Logger = srv.Logger()
+	}
+	ocBridge := NewOpenCodeBridge(ocOpts)
+
 	codexBridge := NewCodexBridge(CodexBridgeOptions{
 		Home:         locOpts.Home,
 		UID:          valUID,
@@ -163,6 +197,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		watcher:     watcher,
 		sender:      sender,
 		perms:       perms,
+		ocBridge:    ocBridge,
 		codexBridge: codexBridge,
 		watchConns:  make(map[*daemon.Conn]*connWatchState),
 		codexConns:  make(map[*daemon.Conn]*codexConnState),
@@ -217,6 +252,9 @@ func (s *Service) close() {
 		s.detachWatchConn(c)
 	}
 	s.watcher.Stop()
+	if s.ocBridge != nil {
+		s.ocBridge.Stop()
+	}
 	if s.codexBridge != nil {
 		s.codexBridge.Close()
 	}
@@ -239,6 +277,9 @@ func (s *Service) Sender() *PaneSender { return s.sender }
 
 // Permissions returns the service's underlying PermissionRegistry.
 func (s *Service) Permissions() *PermissionRegistry { return s.perms }
+
+// OpenCodeBridge returns the service's OpenCode 2.x permission/form bridge.
+func (s *Service) OpenCodeBridge() *OpenCodeBridge { return s.ocBridge }
 
 // CodexBridge returns the service's underlying CodexBridge.
 func (s *Service) CodexBridge() *CodexBridge { return s.codexBridge }

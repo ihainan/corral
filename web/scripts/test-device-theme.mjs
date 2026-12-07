@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const prefsPath = fileURLToPath(new URL('../src/prefs.ts', import.meta.url))
 const rawPrefsSrc = readFileSync(prefsPath, 'utf8')

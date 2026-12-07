@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import ts from 'typescript'
+import ts from 'typescript-api'
 
 const webDir = dirname(dirname(fileURLToPath(import.meta.url)))
 const readSrc = (rel) => readFileSync(join(webDir, rel), 'utf8')

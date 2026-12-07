@@ -454,3 +454,90 @@ func TestManagerCallMutatingRejectsRetryAfterEpochChange(t *testing.T) {
 		t.Fatal("epoch-2 must not have received the retried op_id")
 	}
 }
+
+func TestPermissionEventCallbackDoesNotBlockRPCAndOverflowPolicy(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	firstEvEntered := make(chan struct{})
+	releaseFirstEv := make(chan struct{})
+	received := make(chan uint64, 16)
+	overflowed := make(chan uint64, 4)
+
+	client := NewClientWithEventQueue(a, func(ev proto.Event) {
+		if ev.Seq == 1 {
+			close(firstEvEntered)
+			<-releaseFirstEv
+		}
+		received <- ev.Seq
+	}, 2)
+	defer client.Close()
+	client.SetEventOverflowHandler(func(dropped uint64) {
+		select {
+		case overflowed <- dropped:
+		default:
+		}
+	})
+
+	// Fake daemon pushes 6 events rapidly, then answers a health RPC.
+	// If the event callback blocked readLoop, the RPC response would never be read
+	// and the server's writes beyond queue capacity would deadlock.
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		for seq := uint64(1); seq <= 6; seq++ {
+			if err := proto.WriteJSON(b, proto.Event{
+				Event: proto.EventPermissionRequest,
+				Epoch: "ep-1",
+				Seq:   seq,
+			}); err != nil {
+				return
+			}
+		}
+		var req proto.Request
+		if err := proto.ReadJSON(b, &req); err != nil {
+			return
+		}
+		res, _ := json.Marshal(proto.HealthResult{PID: 77, State: proto.StateRunning})
+		_ = proto.WriteJSON(b, proto.Response{ID: req.ID, Result: res})
+	}()
+
+	select {
+	case <-firstEvEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first event callback")
+	}
+
+	// While event callback 1 is still blocked, a concurrent RPC MUST complete promptly.
+	rpcCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var health proto.HealthResult
+	if err := client.Call(rpcCtx, proto.MethodDaemonHealth, nil, &health); err != nil {
+		close(releaseFirstEv)
+		t.Fatalf("RPC blocked while event callback was stalled: %v", err)
+	}
+	if health.PID != 77 {
+		close(releaseFirstEv)
+		t.Fatalf("unexpected health response: %+v", health)
+	}
+
+	// Because queue cap is 2 and 6 events arrived while #1 was blocked in the worker,
+	// at least 3 events must have been dropped without blocking readLoop.
+	if dropped := client.DroppedEvents(); dropped < 3 {
+		close(releaseFirstEv)
+		t.Fatalf("expected >=3 dropped events under queue overflow, got %d", dropped)
+	}
+
+	// Unblock callback 1 and verify overflow handler is notified for resync.
+	close(releaseFirstEv)
+	select {
+	case d := <-overflowed:
+		if d < 3 {
+			t.Fatalf("overflow callback reported dropped=%d, want >=3", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for event overflow notification")
+	}
+	<-serverDone
+}

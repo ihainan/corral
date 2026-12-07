@@ -79,7 +79,7 @@ export class TermConnection {
   private hostReconnecting = false
   private connGen: number | null = null // SSH transport generation last seen from the gateway
   // Input typed while disconnected, with the output position and SSH generation it was typed at.
-  private queue: { at: number; data: Uint8Array; offset: number | null; connGen: number | null }[] = []
+  private queue: { at: number; data: Uint8Array<ArrayBuffer>; offset: number | null; connGen: number | null }[] = []
   private size: { cols: number; rows: number } | null = null
   private backlog = false
   private full = false
@@ -169,7 +169,7 @@ export class TermConnection {
   // is reconnecting to the host, input is rejected immediately (never queued
   // or replayed) so the user sees it was not sent.
   send(data: string | Uint8Array): SendResult {
-    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : ownBuffer(data)
     if (this.watch) return 'dropped'
     if (this.hostReconnecting) {
       const { unsent, unsentBytes } = this.previewBytes([bytes])
@@ -589,4 +589,12 @@ export class TermConnection {
     if (this.closed || this.ended || this.full) return
     this.setStatus('offline')
   }
+}
+
+// WebSocket.send takes views of an ordinary ArrayBuffer (not a
+// SharedArrayBuffer); the queue keeps such views. A view of anything else is
+// copied, which in practice never happens (xterm and TextEncoder give
+// ordinary ones).
+function ownBuffer(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  return data.buffer instanceof ArrayBuffer ? (data as Uint8Array<ArrayBuffer>) : new Uint8Array(data)
 }

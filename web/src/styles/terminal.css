@@ -2753,6 +2753,11 @@ button.gch-ut:hover { background: var(--term-hover); }
 .reply-rule { display: block; white-space: pre; overflow: hidden; color: var(--term-fg-3); opacity: 0.6; }
 .convo-ask .reply-screen { max-height: 260px; }
 .convo-ask-sent { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
+.convo-ask-oc-form { display: flex; flex-direction: column; gap: 12px; }
+.convo-ask-oc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }
+.convo-ask-oc-input-row { margin-top: 4px; }
+.convo-ask-oc-field-err { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-oc-badge { font-size: var(--fs-sub); line-height: var(--lh-sub); padding: 2px 8px; border-radius: var(--r-sm); border: 1px solid var(--term-warn-text); color: var(--term-warn-text); }
 /* The card over the composer, its own scroll where the screen is short */
 .convo-dock-ask { display: flex; flex-direction: column; max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-lg); }
 .convo-dock-ask > * { flex: none; }
