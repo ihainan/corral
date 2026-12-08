@@ -9,6 +9,7 @@ import {
   buildCodexQuestionAnswersPayload,
   buildElicitationFormPayload,
   classifyCodexPermSubmitError,
+  codexFileChangeAllowsQuickApprove,
   codexPermDeadlineMs,
   codexQuestionDraftKey,
   formatCodexFilePath,
@@ -278,12 +279,15 @@ export function CodexPermissionCard({
         : 0
     const diffOmittedNotice = isZh
       ? omittedKB > 0
-        ? `改动太大，差异没有显示，批准将应用完整改动（原始大小约 ${omittedKB} KB）。`
-        : '改动太大，差异没有显示，批准将应用完整改动。'
+        ? `改动太大，差异没有显示，已停用网页直接批准，请到终端查看处理（原始大小约 ${omittedKB} KB）。`
+        : '改动太大，差异没有显示，已停用网页直接批准，请到终端查看处理。'
       : omittedKB > 0
-        ? `Changes are too large to display diffs; approving will apply the full change (~${omittedKB} KB).`
-        : 'Changes are too large to display diffs; approving will apply the full change.'
+        ? `Changes are too large to display diffs; direct web approval is disabled — review in the terminal (~${omittedKB} KB).`
+        : 'Changes are too large to display diffs; direct web approval is disabled — review in the terminal.'
     const viewInTerminalLabel = isZh ? '在终端查看' : 'View in terminal'
+    const visibleDecisions = codexFileChangeAllowsQuickApprove(fileChangeView)
+      ? fileChangeView.decisions
+      : fileChangeView.decisions.filter((d) => d.behavior !== 'allow' && d.behavior !== 'allow_session')
     return (
       <div className="convo-ask is-new" role="group" aria-label={t('permHook.codex.fileChangeTitle')} aria-busy={busy}>
         {error && (
@@ -373,7 +377,7 @@ export function CodexPermissionCard({
           </div>
         )}
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
-          {fileChangeView.decisions.map((opt, idx) => (
+          {visibleDecisions.map((opt, idx) => (
             <button
               key={opt.behavior}
               type="button"

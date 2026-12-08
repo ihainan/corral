@@ -197,14 +197,31 @@ type releasedSubagentEntry struct {
 	prompt      convo.ReleasedSubagentPrompt
 	launchToken string
 	target      permLaunchTarget
+	createdAtMs int64
 	consumed    bool
 	consumedAt  time.Time
 }
 
+type permOverflowReleaseState struct {
+	req      proto.PermissionRequestInfo
+	reason   string
+	started  time.Time
+	inFlight bool
+	done     bool
+	attempts int
+}
+
+const (
+	maxOverflowReleasePerHost  = 128
+	overflowReleaseStateTTL    = 10 * time.Minute
+	maxOverflowReleaseAttempts = 3
+)
+
 type permHostBucket struct {
-	pending          map[string]permPendingEntry
-	resolved         map[string]permResolvedRec
-	releasedSubagent map[string]releasedSubagentEntry
+	pending           map[string]permPendingEntry
+	resolved          map[string]permResolvedRec
+	releasedSubagent  map[string]releasedSubagentEntry
+	overflowReleasing map[string]permOverflowReleaseState
 }
 
 type permHookLookup struct {
@@ -443,6 +460,8 @@ type permHookStore struct {
 	forgottenUserSeq     map[int64]uint64           // seq at last forgetUser(ownerID); older sync snapshots are ignored
 	maxPendingPerHost    int                        // overrideable in tests; defaults to maxGatewayPendingPerHost
 	maxPendingPerSession int                        // overrideable in tests; defaults to maxGatewayPendingPerSession
+	overflowRetryDelay   time.Duration              // overrideable in tests; defaults to 500ms
+	overflowReleaseFn    func(ctx context.Context, ownerID, hostID int64, reqID string) error
 	nowFn                func() time.Time
 }
 
@@ -471,6 +490,166 @@ func permSessionCapKey(req proto.PermissionRequestInfo) string {
 		return "sid:" + sid
 	}
 	return "default"
+}
+
+// invalidatePriorReleasedSubagentLocked marks earlier active released subagent
+// records for the same AgentID as consumed when a newer request from that
+// subagent arrives (shared by both live events and permission.list snapshot sync).
+// When both records carry CreatedAtMs, older stale snapshots never invalidate a
+// newer released record.
+func (p *permHookStore) invalidatePriorReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, now time.Time) {
+	if b == nil || req.AgentID == "" || len(b.releasedSubagent) == 0 {
+		return
+	}
+	changed := false
+	for id, rel := range b.releasedSubagent {
+		if id == req.ID || rel.consumed || rel.prompt.AgentID != req.AgentID {
+			continue
+		}
+		if req.CreatedAtMs > 0 && rel.createdAtMs > 0 && req.CreatedAtMs < rel.createdAtMs {
+			continue
+		}
+		rel.consumed = true
+		rel.consumedAt = now
+		b.releasedSubagent[id] = rel
+		changed = true
+	}
+	if changed {
+		p.pruneReleasedSubagentLocked(b, now)
+	}
+}
+
+func (p *permHookStore) pruneOverflowReleaseLocked(b *permHostBucket, now time.Time) {
+	if b == nil || len(b.overflowReleasing) == 0 {
+		return
+	}
+	for id, st := range b.overflowReleasing {
+		if !st.inFlight && now.Sub(st.started) > overflowReleaseStateTTL {
+			delete(b.overflowReleasing, id)
+		}
+	}
+	if len(b.overflowReleasing) <= maxOverflowReleasePerHost {
+		return
+	}
+	type item struct {
+		id      string
+		done    bool
+		started time.Time
+	}
+	cands := make([]item, 0, len(b.overflowReleasing))
+	for id, st := range b.overflowReleasing {
+		if st.inFlight {
+			continue
+		}
+		cands = append(cands, item{id: id, done: st.done, started: st.started})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].done != cands[j].done {
+			return cands[i].done // evict finished markers before pending retries
+		}
+		if !cands[i].started.Equal(cands[j].started) {
+			return cands[i].started.Before(cands[j].started)
+		}
+		return cands[i].id < cands[j].id
+	})
+	excess := len(b.overflowReleasing) - maxOverflowReleasePerHost
+	for i := 0; i < len(cands) && excess > 0; i++ {
+		delete(b.overflowReleasing, cands[i].id)
+		excess--
+	}
+}
+
+// beginOverflowRelease registers or deduplicates a gateway-initiated release
+// for an overflowed permission request. Returns shouldStart=true only when no
+// release is currently in flight and the request has not already been released,
+// and shouldAudit=true only on the first overflow observation for req.ID.
+func (p *permHookStore) beginOverflowRelease(ownerID, hostID int64, req proto.PermissionRequestInfo, reason string) (shouldStart, shouldAudit bool) {
+	if ownerID <= 0 || hostID <= 0 || req.ID == "" {
+		return false, false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false, false
+	}
+	b := p.bucketLocked(ownerID, hostID, true)
+	if rec, ok := b.resolved[req.ID]; ok && rec.reason != proto.PermissionReasonDisconnected {
+		delete(b.overflowReleasing, req.ID)
+		return false, false
+	}
+	if _, pending := b.pending[req.ID]; pending {
+		delete(b.overflowReleasing, req.ID)
+		return false, false
+	}
+	if b.overflowReleasing == nil {
+		b.overflowReleasing = make(map[string]permOverflowReleaseState)
+	}
+	p.pruneOverflowReleaseLocked(b, now)
+	if st, exists := b.overflowReleasing[req.ID]; exists {
+		if st.inFlight || st.done {
+			return false, false
+		}
+		st.inFlight = true
+		st.attempts++
+		st.started = now
+		b.overflowReleasing[req.ID] = st
+		return true, false
+	}
+	b.overflowReleasing[req.ID] = permOverflowReleaseState{
+		req:      req,
+		reason:   reason,
+		started:  now,
+		inFlight: true,
+		attempts: 1,
+	}
+	p.pruneOverflowReleaseLocked(b, now)
+	return true, true
+}
+
+func (p *permHookStore) finishOverflowRelease(ownerID, hostID int64, reqID string, succeeded bool) {
+	if ownerID <= 0 || hostID <= 0 || reqID == "" {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil || len(b.overflowReleasing) == 0 {
+		return
+	}
+	st, exists := b.overflowReleasing[reqID]
+	if !exists {
+		return
+	}
+	st.inFlight = false
+	if succeeded {
+		st.done = true
+	}
+	b.overflowReleasing[reqID] = st
+	p.pruneOverflowReleaseLocked(b, now)
+}
+
+func (p *permHookStore) isOverflowResolved(ownerID, hostID int64, reqID string) bool {
+	if ownerID <= 0 || hostID <= 0 || reqID == "" {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return true
+	}
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil {
+		return false
+	}
+	if rec, ok := b.resolved[reqID]; ok && rec.reason != proto.PermissionReasonDisconnected {
+		return true
+	}
+	if _, ok := b.pending[reqID]; ok {
+		return true
+	}
+	return false
 }
 
 func (p *permHookStore) checkPendingCapLocked(b *permHostBucket, req proto.PermissionRequestInfo) string {
@@ -983,6 +1162,7 @@ func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req prot
 					prompt:      prompt,
 					launchToken: req.LaunchToken,
 					target:      target,
+					createdAtMs: req.CreatedAtMs,
 				}
 			}
 		}
@@ -1131,18 +1311,8 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 		addedSeq:   p.seq,
 		receivedAt: now,
 	}
-	if req.AgentID != "" && len(b.releasedSubagent) > 0 {
-		// A new request from the same subagent supersedes any earlier released
-		// prompt from that subagent so it cannot match a later screen dialog.
-		for id, rel := range b.releasedSubagent {
-			if !rel.consumed && rel.prompt.AgentID == req.AgentID {
-				rel.consumed = true
-				rel.consumedAt = now
-				b.releasedSubagent[id] = rel
-			}
-		}
-		p.pruneReleasedSubagentLocked(b, now)
-	}
+	delete(b.overflowReleasing, req.ID)
+	p.invalidatePriorReleasedSubagentLocked(b, req, now)
 	return true, true, ""
 }
 
@@ -1159,6 +1329,7 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	b := p.bucketLocked(ownerID, hostID, true)
 	ent, existed := b.pending[ev.ID]
 	delete(b.pending, ev.ID)
+	delete(b.overflowReleasing, ev.ID)
 	var req proto.PermissionRequestInfo
 	if existed {
 		req = ent.req
@@ -1297,7 +1468,15 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			addedSeq:   p.seq,
 			receivedAt: now,
 		}
+		delete(b.overflowReleasing, id)
+		p.invalidatePriorReleasedSubagentLocked(b, item.req, now)
 		addChanged(item.req, item.target)
+	}
+	// Drop finished overflow markers for requests no longer present on the host.
+	for id, st := range b.overflowReleasing {
+		if _, stillLive := live[id]; !stillLive && !st.inFlight {
+			delete(b.overflowReleasing, id)
+		}
 	}
 	p.pruneResolvedLocked(b, now)
 	return changed, changedOCSessions, overflow
@@ -1314,7 +1493,16 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 		return nil, nil
 	}
 	b := p.bucketLocked(ownerID, hostID, false)
-	if b == nil || len(b.pending) == 0 {
+	if b == nil {
+		return nil, nil
+	}
+	for id, st := range b.overflowReleasing {
+		if st.inFlight {
+			st.inFlight = false
+			b.overflowReleasing[id] = st
+		}
+	}
+	if len(b.pending) == 0 {
 		return nil, nil
 	}
 	ocSeen := make(map[string]struct{})
@@ -1794,45 +1982,87 @@ func (s *Server) wakeResolvedPermission(ownerID, hostID int64, req proto.Permiss
 	s.wakeMatchingPermissionSessions(tgt)
 }
 
+func isOverflowReleaseDoneErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not_found") || strings.Contains(low, "not found") || strings.Contains(low, "already")
+}
+
 func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.PermissionRequestInfo, capReason string) {
-	if s == nil {
+	if s == nil || req.ID == "" {
+		return
+	}
+	shouldStart, shouldAudit := s.permHooks.beginOverflowRelease(ownerID, hostID, req, capReason)
+	if !shouldStart {
 		return
 	}
 	agentKind := proto.NormalizePermissionAgentKind(req.AgentKind)
-	if s.log != nil {
-		s.log.Warn("gateway pending permission cap reached; releasing to terminal",
-			"user_id", ownerID,
-			"host_id", hostID,
-			"request_id", req.ID,
-			"agent", agentKind,
-			"tool", req.ToolName,
-			"reason", capReason,
-		)
+	if shouldAudit {
+		if s.log != nil {
+			s.log.Warn("gateway pending permission cap reached; releasing to terminal",
+				"user_id", ownerID,
+				"host_id", hostID,
+				"request_id", req.ID,
+				"agent", agentKind,
+				"tool", req.ToolName,
+				"reason", capReason,
+			)
+		}
+		if s.store != nil {
+			go func() {
+				actx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+				defer cancel()
+				uid := ownerID
+				target := fmt.Sprintf("host %d", hostID)
+				if h, err := s.store.Host(actx, ownerID, hostID); err == nil && h != nil {
+					target = hostTarget(h)
+				}
+				_ = s.store.Audit(actx, &uid, "", "session.permission_overflow", target, "", map[string]any{
+					"request_id": req.ID,
+					"agent":      agentKind,
+					"tool":       req.ToolName,
+					"reason":     capReason,
+				})
+			}()
+		}
 	}
-	if s.store != nil {
-		go func() {
-			actx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
-			defer cancel()
-			uid := ownerID
-			target := fmt.Sprintf("host %d", hostID)
-			if h, err := s.store.Host(actx, ownerID, hostID); err == nil && h != nil {
-				target = hostTarget(h)
+	releaseFn := s.permHooks.overflowReleaseFn
+	if releaseFn == nil {
+		if s.corrald == nil {
+			s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, false)
+			return
+		}
+		releaseFn = func(ctx context.Context, uid, hid int64, id string) error {
+			_, err := s.corrald.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
+			return err
+		}
+	}
+	retryDelay := s.permHooks.overflowRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 500 * time.Millisecond
+	}
+	go func() {
+		succeeded := false
+		for attempt := 0; attempt < maxOverflowReleaseAttempts; attempt++ {
+			if s.closed.Load() || s.permHooks.isOverflowResolved(ownerID, hostID, req.ID) {
+				succeeded = true
+				break
 			}
-			_ = s.store.Audit(actx, &uid, "", "session.permission_overflow", target, "", map[string]any{
-				"request_id": req.ID,
-				"agent":      agentKind,
-				"tool":       req.ToolName,
-				"reason":     capReason,
-			})
-		}()
-	}
-	if s.corrald != nil && req.ID != "" {
-		go func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = s.corrald.PermissionRelease(rctx, ownerID, hostID, proto.PermissionReleaseParams{ID: req.ID})
-		}()
-	}
+			err := releaseFn(rctx, ownerID, hostID, req.ID)
+			cancel()
+			if isOverflowReleaseDoneErr(err) {
+				succeeded = true
+				break
+			}
+			if attempt+1 < maxOverflowReleaseAttempts {
+				time.Sleep(retryDelay * time.Duration(1<<attempt))
+			}
+		}
+		s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, succeeded)
+	}()
 }
 
 func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.PermissionRequestInfo) {
@@ -2273,15 +2503,27 @@ func isFileWriteScreenTool(screenTool string) bool {
 	return false
 }
 
-// permNotifyAllowsQuickApprove checks whether a notification body safely shows
+// permNotifyRendered carries the dedicated content/diff actually rendered in a
+// notification body (distinct from tool name / file path summary) along with
+// explicit truncation and secret-masking flags.
+type permNotifyRendered struct {
+	ContentEn string
+	ContentZh string
+	Truncated bool
+	Masked    bool
+}
+
+// permNotifyAllowsQuickApprove checks whether a notification safely renders
 // enough information to attach a quick-approve ("Allow") button:
 //   - If tool_input sets diff_omitted=true (e.g. oversized Codex file change),
 //     quick-approve is always suppressed.
 //   - For file-modifying tools (Write, Edit, MultiEdit, NotebookEdit, etc.),
-//     quick-approve is allowed ONLY when the notification body (both EN and ZH)
-//     contains the complete written content or diff verbatim without masking.
-//     A filename-only summary never qualifies for quick-approve.
-func permNotifyAllowsQuickApprove(toolName string, toolInput json.RawMessage, bodyEn, bodyZh string) bool {
+//     quick-approve is allowed ONLY when the dedicated rendered content/diff
+//     fields (both EN and ZH) match the complete unclipped, unmasked content
+//     or diff verbatim. Filename-only summaries pass an empty permNotifyRendered
+//     and therefore NEVER qualify, even if the content happens to be a substring
+//     of the file path.
+func permNotifyAllowsQuickApprove(toolName string, toolInput json.RawMessage, rendered permNotifyRendered) bool {
 	var fields map[string]any
 	if len(toolInput) > 0 {
 		_ = json.Unmarshal(toolInput, &fields)
@@ -2294,88 +2536,99 @@ func permNotifyAllowsQuickApprove(toolName string, toolInput json.RawMessage, bo
 	if !isFileWritePermTool(toolName) {
 		return true
 	}
-	if len(fields) == 0 {
+	if len(fields) == 0 || rendered.Truncated || rendered.Masked {
 		return false
 	}
-	bodyContainsVerbatim := func(raw string) bool {
-		norm := normalizeSpace(raw)
-		if norm == "" {
+	normCRLF := func(s string) string {
+		return strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	renEn := normCRLF(rendered.ContentEn)
+	renZh := normCRLF(rendered.ContentZh)
+	if renEn == "" || renZh == "" {
+		return false
+	}
+	exactContent := func(raw string) bool {
+		exp := normCRLF(raw)
+		if strings.TrimSpace(exp) == "" {
 			return false
 		}
-		if maskSecrets(norm) != norm {
+		if maskSecrets(exp) != exp {
 			return false
 		}
-		return strings.Contains(normalizeSpace(bodyEn), norm) && strings.Contains(normalizeSpace(bodyZh), norm)
+		return renEn == exp && renZh == exp
 	}
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "write", "write_file", "create_file":
 		content, ok := fields["content"].(string)
-		return ok && bodyContainsVerbatim(content)
+		return ok && exactContent(content)
 	case "edit", "edit_file", "str_replace", "str_replace_editor":
 		if diff, ok := fields["diff"].(string); ok && strings.TrimSpace(diff) != "" {
-			return bodyContainsVerbatim(diff)
+			return exactContent(diff)
 		}
 		newStr, hasNew := fields["new_string"].(string)
 		if !hasNew {
 			newStr, hasNew = fields["new_str"].(string)
 		}
-		if !hasNew || !bodyContainsVerbatim(newStr) {
+		if !hasNew || strings.TrimSpace(newStr) == "" {
 			return false
 		}
-		if oldStr, hasOld := fields["old_string"].(string); hasOld && strings.TrimSpace(oldStr) != "" {
-			if !bodyContainsVerbatim(oldStr) {
-				return false
-			}
-		} else if oldStr, hasOld := fields["old_str"].(string); hasOld && strings.TrimSpace(oldStr) != "" {
-			if !bodyContainsVerbatim(oldStr) {
-				return false
-			}
+		oldStr, hasOld := fields["old_string"].(string)
+		if !hasOld {
+			oldStr, _ = fields["old_str"].(string)
 		}
-		return true
+		expected := newStr
+		if strings.TrimSpace(oldStr) != "" {
+			expected = oldStr + "\n---\n" + newStr
+		}
+		return exactContent(expected)
 	case "notebookedit":
 		src, ok := fields["new_source"].(string)
-		return ok && bodyContainsVerbatim(src)
+		return ok && exactContent(src)
 	case "multiedit":
 		edits, ok := fields["edits"].([]any)
 		if !ok || len(edits) == 0 {
 			return false
 		}
+		parts := make([]string, 0, len(edits))
 		for _, item := range edits {
 			m, ok := item.(map[string]any)
 			if !ok {
 				return false
 			}
 			ns, ok := m["new_string"].(string)
-			if !ok || !bodyContainsVerbatim(ns) {
+			if !ok || strings.TrimSpace(ns) == "" {
 				return false
 			}
-			if os, ok := m["old_string"].(string); ok && strings.TrimSpace(os) != "" {
-				if !bodyContainsVerbatim(os) {
-					return false
-				}
+			os, _ := m["old_string"].(string)
+			if strings.TrimSpace(os) != "" {
+				parts = append(parts, os+"\n---\n"+ns)
+			} else {
+				parts = append(parts, ns)
 			}
 		}
-		return true
+		return exactContent(strings.Join(parts, "\n===\n"))
 	case "codex.file_change":
 		files, ok := fields["files"].([]any)
 		if !ok || len(files) == 0 {
 			return false
 		}
+		parts := make([]string, 0, len(files))
 		for _, item := range files {
 			m, ok := item.(map[string]any)
 			if !ok {
 				return false
 			}
 			diff, ok := m["diff"].(string)
-			if !ok || !bodyContainsVerbatim(diff) {
+			if !ok || strings.TrimSpace(diff) == "" {
 				return false
 			}
+			parts = append(parts, diff)
 		}
-		return true
+		return exactContent(strings.Join(parts, "\n===\n"))
 	case "apply_patch", "patch":
 		for _, k := range []string{"patch", "diff", "input"} {
 			if s, ok := fields[k].(string); ok && strings.TrimSpace(s) != "" {
-				return bodyContainsVerbatim(s)
+				return exactContent(s)
 			}
 		}
 		return false
@@ -2534,7 +2787,7 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	// allowing blind approval from a filename-only summary or diff-omitted payload).
 	if req.ToolName != "AskUserQuestion" && !prefs.NotifyTitleOnly &&
 		rawEn != "" && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) &&
-		permNotifyAllowsQuickApprove(req.ToolName, req.ToolInput, bEn, bZh) {
+		permNotifyAllowsQuickApprove(req.ToolName, req.ToolInput, permNotifyRendered{}) {
 		wait := s.waitAlerts.begin(tag)
 		// Re-check pending right after begin in case resolved concurrently.
 		if lookup, found := s.permHooks.lookup(tgt.OwnerID, tgt.HostID, req.ID); !found || !lookup.pending {

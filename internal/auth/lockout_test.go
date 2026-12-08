@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 func newLockoutTestService(t *testing.T) (*Service, *time.Time) {
@@ -529,19 +530,24 @@ func TestIPLimiterHardCapAndOverflowWithoutEvictingActive(t *testing.T) {
 		}
 	}
 	// Exhaust 198.51.100.0 (already has 1 hit; 2 more reach limit 3, 4th denied).
-	if !lim.allow("198.51.100.0", now) || !lim.allow("198.51.100.0", now) {
-		t.Fatalf("expected 2nd and 3rd attempts for ip-0 to succeed")
+	if !lim.allow("198.51.100.0", now) {
+		t.Fatalf("expected 2nd attempt for ip-0 to succeed")
+	}
+	if !lim.allow("198.51.100.0", now) {
+		t.Fatalf("expected 3rd attempt for ip-0 to succeed")
 	}
 	if lim.allow("198.51.100.0", now) {
 		t.Fatalf("expected 4th attempt for ip-0 to be denied")
 	}
 
-	// Flood 20 new distinct IPs while table is full: table size must remain capped
-	// at 4, overflow bucket must enforce limit (3 allowed, rest denied), and ip-0
-	// must NOT be evicted.
+	// Flood 20 attempts from one overflow IP while table is full: table size must
+	// remain capped at 4, that IP's overflow shard must enforce limit (3 allowed,
+	// rest denied), ip-0 must NOT be evicted, and an unrelated IP hashing to a
+	// different overflow shard must still be allowed (#5).
+	attackerIP := "203.0.113.10"
 	allowedOverflow := 0
-	for i := 10; i < 30; i++ {
-		if lim.allow(fmt.Sprintf("203.0.113.%d", i), now.Add(time.Second)) {
+	for i := 0; i < 10; i++ {
+		if lim.allow(attackerIP, now.Add(time.Second)) {
 			allowedOverflow++
 		}
 	}
@@ -549,18 +555,71 @@ func TestIPLimiterHardCapAndOverflowWithoutEvictingActive(t *testing.T) {
 		t.Fatalf("ipLimiter map size = %d, want hard cap 4", len(lim.hits))
 	}
 	if allowedOverflow != 3 {
-		t.Fatalf("overflow allowed = %d, want 3", allowedOverflow)
+		t.Fatalf("overflow shard allowed = %d, want 3", allowedOverflow)
 	}
-	if !lim.over("203.0.113.99", now.Add(2*time.Second)) {
-		t.Fatalf("new overflow IP should report over=true once overflow bucket exhausted")
+	if !lim.over(attackerIP, now.Add(2*time.Second)) {
+		t.Fatalf("exhausted overflow IP should report over=true")
 	}
 	if lim.allow("198.51.100.0", now.Add(2*time.Second)) {
 		t.Fatalf("active exhausted ip-0 must not have been evicted by overflow traffic")
 	}
+	// Pick a distinct IP that hashes to a different overflow shard and verify it
+	// is NOT blocked by attackerIP's exhausted shard.
+	attackerShard := overflowShardIndex(attackerIP, overflowShardCount)
+	var otherIP string
+	for i := 1; i < 250; i++ {
+		cand := fmt.Sprintf("203.0.114.%d", i)
+		if overflowShardIndex(cand, overflowShardCount) != attackerShard {
+			otherIP = cand
+			break
+		}
+	}
+	if otherIP == "" {
+		t.Fatal("failed to find IP in a distinct overflow shard")
+	}
+	if lim.over(otherIP, now.Add(2*time.Second)) {
+		t.Fatalf("unrelated overflow IP %s in another shard should not be over limit", otherIP)
+	}
+	if !lim.allow(otherIP, now.Add(2*time.Second)) {
+		t.Fatalf("unrelated overflow IP %s in another shard should be allowed", otherIP)
+	}
+
+	// Stable overflow window (#6): even if a primary entry expires and frees a
+	// table slot before attackerIP's overflow shard window ends, attackerIP must
+	// stay on its exhausted overflow shard until the shard window expires.
+	// Advance ip-0..ip-3 slightly earlier by creating a fresh limiter where a
+	// primary slot expires at t+1m while attackerIP's overflow shard started at t+30s.
+	limStable := &ipLimiter{
+		limit:      2,
+		window:     5 * time.Minute,
+		maxEntries: 2,
+		hits:       map[string]*ipWindowEntry{},
+	}
+	limStable.allow("198.51.100.1", now)
+	limStable.allow("198.51.100.2", now.Add(2*time.Minute))
+	// Table full at now+2m. Exhaust attackerIP in its overflow shard at now+2m.
+	if !limStable.allow(attackerIP, now.Add(2*time.Minute)) {
+		t.Fatal("1st overflow attempt should succeed")
+	}
+	if !limStable.allow(attackerIP, now.Add(2*time.Minute)) {
+		t.Fatal("2nd overflow attempt should succeed")
+	}
+	if limStable.allow(attackerIP, now.Add(2*time.Minute)) {
+		t.Fatal("3rd overflow attempt should be denied")
+	}
+	// At now+5m10s, primary entry 198.51.100.1 has expired (freeing 1 slot in hits),
+	// but attackerIP's overflow shard window (started at now+2m) is still active until now+7m.
+	tMid := now.Add(5*time.Minute + 10*time.Second)
+	if !limStable.over(attackerIP, tMid) {
+		t.Fatal("attackerIP must remain over=true after a primary slot frees up while shard window is active")
+	}
+	if limStable.allow(attackerIP, tMid) {
+		t.Fatal("attackerIP must remain denied after a primary slot frees up while shard window is active")
+	}
 
 	// Once the window expires, amortized pruning reclaims expired entries and allows
 	// new IPs into the table cleanly.
-	after := now.Add(5*time.Minute + time.Second)
+	after := now.Add(5*time.Minute + 10*time.Second)
 	if !lim.allow("203.0.113.200", after) {
 		t.Fatalf("new IP after window expiry should be allowed")
 	}
@@ -593,13 +652,16 @@ func TestLoginLockoutCapacityOverflowPreservesActiveLocks(t *testing.T) {
 	tr.recordFailure("bob", "198.51.100.1", now.Add(2*time.Second))
 	tr.recordFailure("bob", "198.51.100.2", now.Add(2*time.Second))
 
-	// Flood many new (user, ip) pairs while tables are full:
+	// Exhaust one overflow source IP's shard with FreeAttempts failures while
+	// tables are full:
 	// - Neither map may exceed its hard cap.
 	// - Active lockout on (alice, 203.0.113.1) must NOT be evicted early.
 	// - Alice's global failure history must NOT be evicted early.
-	// - Overflow pairs must still lock after FreeAttempts failures.
-	for i := 0; i < 20; i++ {
-		tr.recordFailure(fmt.Sprintf("spray-%d", i), fmt.Sprintf("192.0.2.%d", i+1), now.Add(3*time.Second))
+	// - That overflow source IP's shard must be throttled (overloaded=true),
+	//   while an unrelated source IP in a different shard is NOT throttled (#5).
+	overflowIP := "192.0.2.10"
+	for i := 0; i < FreeAttempts; i++ {
+		tr.recordFailure("spray-a", overflowIP, now.Add(3*time.Second))
 	}
 	if len(tr.pairs) > 3 {
 		t.Fatalf("pairs exceeded cap: %d > 3", len(tr.pairs))
@@ -613,24 +675,184 @@ func TestLoginLockoutCapacityOverflowPreservesActiveLocks(t *testing.T) {
 	if d := tr.globalDelay("alice", now.Add(4*time.Second)); d <= 0 {
 		t.Fatalf("alice global delay must survive global table saturation, got %v", d)
 	}
-	if _, locked := tr.lockoutUntil("new-user", "192.0.2.250", now.Add(4*time.Second)); !locked {
-		t.Fatalf("overflow bucket should be locked after >= FreeAttempts overflow failures")
+	if attempt, _, locked, overloaded := tr.beginAttempt("spray-a", overflowIP, now.Add(4*time.Second)); !locked || !overloaded || attempt != nil {
+		t.Fatalf("exhausted overflow shard should return locked=true overloaded=true, got locked=%v overloaded=%v attempt=%v", locked, overloaded, attempt)
 	}
-	// A successful attempt from an overflow source must NOT clear the shared overflow lock.
-	if attempt, _, locked := tr.beginAttempt("new-user", "192.0.2.251", now.Add(4*time.Second)); !locked || attempt != nil {
-		t.Fatalf("expected overflow source to be rejected while overflow bucket is locked")
+
+	// Unrelated source IP hashing to a different shard must NOT be locked/throttled (#5).
+	ovShard := overflowShardIndex(normalizeSourceIP(overflowIP), overflowShardCount)
+	var otherIP string
+	for i := 1; i < 250; i++ {
+		cand := fmt.Sprintf("192.0.2.%d", i)
+		if overflowShardIndex(normalizeSourceIP(cand), overflowShardCount) != ovShard {
+			otherIP = cand
+			break
+		}
+	}
+	if otherIP == "" {
+		t.Fatal("failed to find IP in a distinct overflow shard")
+	}
+	if attempt, _, locked, overloaded := tr.beginAttempt("good-user", otherIP, now.Add(4*time.Second)); locked || overloaded || attempt == nil {
+		t.Fatalf("unrelated source IP %s in distinct shard must not be blocked, got locked=%v overloaded=%v", otherIP, locked, overloaded)
+	} else {
+		attempt.release()
+	}
+
+	// Stable overflow assignment (#6): freeing a slot in pairs (e.g. alice at
+	// 203.0.113.2, which is tracked in pairs, succeeds) must NOT prematurely
+	// unlock overflowIP while its overflow shard is still locked.
+	aliceAtt, _, aliceLocked, _ := tr.beginAttempt("alice", "203.0.113.2", now.Add(4*time.Second))
+	if aliceLocked || aliceAtt == nil {
+		t.Fatalf("expected (alice, 203.0.113.2) in primary table to be allowed, locked=%v", aliceLocked)
+	}
+	aliceAtt.succeed()
+	if len(tr.pairs) >= tr.maxPairs {
+		t.Fatalf("expected freeing alice's slot to drop pairs below cap, got %d", len(tr.pairs))
+	}
+	if attempt, _, locked, overloaded := tr.beginAttempt("spray-a", overflowIP, now.Add(5*time.Second)); !locked || !overloaded || attempt != nil {
+		t.Fatalf("overflowIP must stay throttled after a primary slot frees up: locked=%v overloaded=%v", locked, overloaded)
+	}
+
+	// Global overflow shards isolate unrelated usernames (#5) and stay stable
+	// until window expires (#6).
+	for i := 0; i < GlobalDelayThreshold; i++ {
+		tr.recordFailure("ov-user-a", fmt.Sprintf("198.51.101.%d", i+1), now.Add(6*time.Second))
+	}
+	if d := tr.globalDelay("ov-user-a", now.Add(7*time.Second)); d <= 0 {
+		t.Fatalf("expected global overflow delay for ov-user-a, got %v", d)
+	}
+	ovUserShard := overflowShardIndex("ov-user-a", overflowShardCount)
+	var otherUser string
+	for i := 0; i < 200; i++ {
+		cand := fmt.Sprintf("clean-user-%d", i)
+		if overflowShardIndex(cand, overflowShardCount) != ovUserShard {
+			otherUser = cand
+			break
+		}
+	}
+	if d := tr.globalDelay(otherUser, now.Add(7*time.Second)); d != 0 {
+		t.Fatalf("unrelated username %s in distinct global shard should have 0 delay, got %v", otherUser, d)
 	}
 
 	// After FailureDecayWindow, expired entries are reclaimed and new sources get individual slots.
 	later := now.Add(FailureDecayWindow + time.Minute)
-	attempt, _, locked := tr.beginAttempt("fresh", "192.0.2.252", later)
-	if locked || attempt == nil {
-		t.Fatalf("fresh source after decay window should not be locked")
+	attempt, _, locked, overloaded := tr.beginAttempt("fresh", "192.0.2.252", later)
+	if locked || overloaded || attempt == nil {
+		t.Fatalf("fresh source after decay window should not be locked/overloaded: locked=%v overloaded=%v", locked, overloaded)
 	}
 	if attempt.isOverflow {
 		t.Fatalf("fresh source after decay window should reclaim expired slot instead of overflowing")
 	}
 	attempt.release()
+}
+
+func TestLoginServiceSeparatesOverloadThrottleFromAccountLockout(t *testing.T) {
+	svc, _ := newLockoutTestService(t)
+	ctx := context.Background()
+	svc.limiter = newIPLimiter(100, 5*time.Minute)
+	svc.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		return encoded != dummyHash && pw == "alice-password-1", nil
+	})
+	svc.failures().maxPairs = 1
+
+	// Occupy the single primary slot with alice from IP 1.
+	if _, _, err := svc.Login(ctx, "alice", "wrong", "198.51.100.1", "ua"); !errors.Is(err, ErrInvalidLogin) {
+		t.Fatalf("prime primary slot: %v", err)
+	}
+
+	// Overflow IP 2 exhausts its overflow shard -> subsequent attempts return
+	// ErrRateLimited (overload throttle), NOT LockedError (account failure lockout).
+	for i := 0; i < FreeAttempts; i++ {
+		if _, _, err := svc.Login(ctx, "alice", "wrong", "203.0.113.50", "ua"); !errors.Is(err, ErrInvalidLogin) {
+			t.Fatalf("overflow fail %d: %v", i, err)
+		}
+	}
+	_, _, err := svc.Login(ctx, "alice", "alice-password-1", "203.0.113.50", "ua")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("saturated overflow shard must return ErrRateLimited (not LockedError), got %v", err)
+	}
+	var lk *LockedError
+	if errors.As(err, &lk) {
+		t.Fatalf("overload throttle must not masquerade as account LockedError: %v", err)
+	}
+}
+
+func TestLoginMFAPreCheckLockDoesNotExhaustChallengeTries(t *testing.T) {
+	svc, _ := newLockoutTestService(t)
+	ctx := context.Background()
+	svc.limiter = newIPLimiter(100, 5*time.Minute)
+
+	// Attach a test vault and enroll TOTP for alice.
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(0x40 + i)
+	}
+	v, err := vault.New(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.UseVault(v)
+	alice, err := svc.store.UserByName(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := make([]byte, 20)
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	sealed, err := v.Seal(secret, totpAAD(alice.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, initTok, err := svc.Login(ctx, "alice", "alice-password-1", "127.0.0.1", "ua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.EnableTOTP(ctx, alice.ID, store.TOTPSecret{
+		Ciphertext: sealed.Ciphertext,
+		WrappedKey: sealed.WrappedKey,
+		KeyID:      sealed.KeyID,
+	}, nil, alice.PasswordHash(), HashToken(initTok)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sign in with correct password from IP to obtain an MFA challenge token.
+	const ip = "203.0.113.90"
+	_, _, err = svc.Login(ctx, "alice", "alice-password-1", ip, "ua")
+	var mfaErr *MFARequiredError
+	if !errors.As(err, &mfaErr) {
+		t.Fatalf("expected MFARequiredError, got %v", err)
+	}
+
+	// Record 4 failures and hold a 5th in-flight attempt so beginAttempt rejects
+	// LoginMFA before code verification starts.
+	now := svc.Now()
+	for i := 0; i < FreeAttempts-1; i++ {
+		svc.failures().recordFailure("alice", ip, now)
+	}
+	held, _, locked, _ := svc.failures().beginAttempt("alice", ip, now)
+	if locked || held == nil {
+		t.Fatal("expected 5th in-flight slot to be reserved")
+	}
+
+	// Call LoginMFA challengeTries+2 times while the in-flight slot is full:
+	// each call must return LockedError without consuming challenge tries.
+	validCode := TOTPCode(secret, svc.now())
+	for i := 0; i < challengeTries+2; i++ {
+		_, _, err := svc.LoginMFA(ctx, mfaErr.Token, validCode, ip, "ua")
+		var lk *LockedError
+		if !errors.As(err, &lk) {
+			held.release()
+			t.Fatalf("attempt %d while pre-check locked: want LockedError, got %v", i, err)
+		}
+	}
+
+	// Release the in-flight slot: the original MFA challenge must still work.
+	held.release()
+	u, sessTok, err := svc.LoginMFA(ctx, mfaErr.Token, validCode, ip, "ua")
+	if err != nil || u == nil || sessTok == "" {
+		t.Fatalf("LoginMFA should succeed after in-flight slot released, got u=%v tok=%q err=%v", u, sessTok, err)
+	}
 }
 
 func TestConcurrentLoginRespectsLockoutThreshold(t *testing.T) {

@@ -206,7 +206,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 			}
 			return nil, 10, "no_screen"
 		}
-		sem, parsed := convo.ParseClaudePromptSemantic(string(raw))
+		sem, parsed := convo.ParseClaudePromptSemanticWithJoined(string(raw), r.readJoinedPlainScreen(raw))
 		if !parsed {
 			return nil, 21, "menu_unreadable"
 		}

@@ -1058,7 +1058,9 @@ func (c *manualDeadlineCtx) Err() error {
 func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	var paneSendCalls atomic.Int32
 	sid := "11111111-1111-4111-8111-111111111111"
-	approvalScreen := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	logPath := "/home/u/.claude/projects/-tmp/" + sid + ".jsonl"
+	approvalScreen := "────────────────────────────────────────────────────────────────────────\n Bash command\n   echo ok\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel\n"
+	approvalLog := `{"type":"assistant","cwd":"/tmp","message":{"content":[{"type":"tool_use","id":"toolu_dedup_1","name":"Bash","input":{"command":"echo ok"}}]}}` + "\n"
 	_, digest, _ := screenOf([]byte(approvalScreen))
 
 	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
@@ -1067,7 +1069,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 			// Locate response showing Claude Code running in tmux pane %0 (pid=100, start=200, fg=1).
 			out := "tmux=%0 99 /dev/pts/1\x00" +
 				"panetty=/dev/pts/1\x00" +
-				"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=/tmp/fake.jsonl\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+				"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=" + logPath + "\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
 			resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(out)})
 			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 		case proto.MethodPaneSend:
@@ -1080,6 +1082,8 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
 			switch {
+			case strings.Contains(cmd, sid+".jsonl"):
+				_, _ = ch.Write([]byte(approvalLog))
 			case strings.Contains(cmd, "corral-send-"):
 				_, _ = io.Copy(io.Discard, ch)
 				env.sshCount.Add(1)

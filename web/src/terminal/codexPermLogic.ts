@@ -234,13 +234,16 @@ export function parseCodexFileChangeRequest(req: ConvoPermissionRequest): CodexF
     typeof input.original_bytes === 'number' && Number.isFinite(input.original_bytes) && input.original_bytes > 0
       ? input.original_bytes
       : undefined
+  const decisions = diffOmitted
+    ? CODEX_ALL_DECISIONS.filter((d) => d.behavior !== 'allow' && d.behavior !== 'allow_session')
+    : [...CODEX_ALL_DECISIONS]
   return {
     files,
     reason: asStr(input.reason),
     grantRoot: asStr(input.grant_root),
     diffOmitted,
     ...(originalBytes !== undefined ? { originalBytes } : {}),
-    decisions: [...CODEX_ALL_DECISIONS],
+    decisions,
   }
 }
 

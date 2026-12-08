@@ -56,6 +56,28 @@ func (s *Server) paneRound(sessionID, paneID string) int64 {
 	return 0
 }
 
+// paneWaitRound returns the pane's wait-round identifier (> 0), which only
+// advances when the pane changes waiting/status round, herdr state mark, or
+// switches between two distinct non-empty agent sessions (not when herdr
+// late-populates AgentSession metadata on an unchanged blocked pane).
+func (s *Server) paneWaitRound(sessionID, paneID string) int64 {
+	if s == nil || sessionID == "" || paneID == "" {
+		return 0
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		if cur, ok := rs.current(paneID); ok {
+			if cur.waitRound > 0 {
+				return cur.waitRound
+			}
+			return cur.n
+		}
+	}
+	if rn, _, _, ok := s.tmuxWatch.currentRound(sessionID, paneID); ok {
+		return rn
+	}
+	return 0
+}
+
 // mayMarkRoundInterrupted is the SINGLE whitelist entrypoint for marking a
 // pane's round as interrupted (suppressing its "done" badge and notification),
 // or arming the immediate next transition out of an active working/blocked

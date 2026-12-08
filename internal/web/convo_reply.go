@@ -79,12 +79,8 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
 	if agent == "claude" {
-		if sem, ok := convo.ParseClaudePromptSemantic(string(shown)); ok {
-			match, releasedID := s.resolveClaudeScreenInstance(ctx, sess, pane, logPath, sem)
-			contentMismatch := false
-			if releasedID == "" && match.Status == convo.InstanceOK {
-				contentMismatch = !convo.ClaudeToolInputMatchesPrompt(match.ToolName, match.ToolInput, match.CWD, sem)
-			}
+		if sem, ok := convo.ParseClaudePromptSemanticWithJoined(string(shown), joined); ok {
+			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
 			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
 				sem:                sem,
 				instanceID:         match.ID,
@@ -115,11 +111,39 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 				if contentMismatch {
 					resp["content_mismatch"] = true
 				}
+			} else if contentMismatch {
+				resp["content_mismatch"] = true
 			}
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resolveAndVerifyClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool, string) {
+	if sem == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, false, ""
+	}
+	if strings.TrimSpace(sem.AgentType) != "" {
+		match, relID := s.resolveClaudeScreenInstance(ctx, sess, pane, logPath, sem)
+		return match, false, relID
+	}
+	match, mismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, sem)
+	return match, mismatch, ""
+}
+
+func (s *Server) verifyClaudePromptAgainstLog(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool) {
+	if sem == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, false
+	}
+	if strings.TrimSpace(logPath) == "" || sess == nil {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
+	}
+	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
+	if !ok {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
+	}
+	return convo.VerifyClaudePromptAgainstLog(raw, sem)
 }
 
 func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, string) {

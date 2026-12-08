@@ -2388,7 +2388,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed && strings.TrimSpace(liveSem.AgentType) == "" {
 			if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
 				if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-					if m := convo.FindPendingClaudeToolUse(raw, liveSem.Kind, liveSem.ToolName); m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, liveSem) {
+					if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, liveSem)) {
 						recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
 						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 							"detail":     "prompt_content_mismatch",

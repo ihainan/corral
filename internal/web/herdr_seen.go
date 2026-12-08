@@ -55,6 +55,7 @@ type seenRounds struct {
 	at     map[string]seenRound // pane → the round it is in
 	seen   map[string]seenRound // pane → the round of "done" looked at
 	n      int64
+	waitN  int64  // monotonic wait-round counter (does not advance on late AgentSession backfill)
 	poke   func() // (has the watcher's last summary go again)
 	prior  map[string]store.AgentSeen
 	keep   func(pane string, a store.AgentSeen) error
@@ -119,6 +120,7 @@ const seenAwayMax = 60 * time.Second
 type seenRound struct {
 	status, session string
 	n               int64
+	waitRound       int64  // advances only on status change, non-empty mark change, or non-empty session switch
 	at              int64  // (seen: when it was looked at, unix ms)
 	mark            string // which status of herdr's, as its last summary said (see statusMark)
 }
@@ -162,8 +164,15 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	} else if status == herdr.StatusDone && r.turnAt[pane] == 0 {
 		setMs(&r.turnAt, pane, now)
 	}
+	waitRound := was.waitRound
+	sessionSwitched := was.session != "" && session != "" && was.session != session
+	markChanged := was.mark != "" && mark != "" && was.mark != mark
+	if !had || waitRound == 0 || was.status != status || sessionSwitched || markChanged {
+		r.waitN++
+		waitRound = r.waitN
+	}
 	r.n++
-	x := seenRound{status: status, session: session, n: r.n, mark: mark}
+	x := seenRound{status: status, session: session, n: r.n, waitRound: waitRound, mark: mark}
 	r.at[pane] = x
 	delete(r.quiet, pane) // (of a round over)
 	if status == herdr.StatusWorking || status == herdr.StatusBlocked {
@@ -437,6 +446,10 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 			if !old && a.Mark != "" && x.mark != a.Mark {
 				was := x.mark
 				x.mark = a.Mark // (the latest: a look keeps what it was when looked at)
+				if was != "" {
+					r.waitN++
+					x.waitRound = r.waitN
+				}
 				r.at[a.PaneID] = x
 				if was == "" {
 					if k, kept := r.prior[a.PaneID]; kept && k.Session == x.session && sameTerminal(k.Mark, a.Mark) && k.Mark == a.Mark {

@@ -190,6 +190,7 @@ type Server struct {
 	tokenUnauthLog       *ipWindowThrottle
 	tokenNowFn           func() time.Time // optional test clock for token expiry, touch throttle, and rate limit
 	afterCreateTokenBody func()           // optional test hook called after decoding POST /api/me/tokens body, before re-checks and DB write
+	beforeInsertToken    func()           // optional test hook called after final CheckLogin and before DB insert transaction
 	v1TargetFallbackKey  [32]byte         // fallback MAC key only when Vault is nil (tests)
 }
 
@@ -266,6 +267,13 @@ func New(d Deps) *Server {
 	go s.fwd.reap()
 	s.terms.OnAlert = s.onTerminalAlert
 	s.terms.OnLost = s.onSessionLost
+	s.waitAlerts.isSessionEnded = func(user int64, sessionID string) bool {
+		if sessionID == "" {
+			return false
+		}
+		sess, err := s.terms.Get(user, sessionID)
+		return err != nil || !sessRunning(sess)
+	}
 	s.terms.SetReconnectWindow(s.cfg.EffectiveReconnectWindow())
 	s.terms.OnReconnectExpired = func(sess *term.Session, disconnectedAt time.Time, attempts int) {
 		s.auditReconnectFailed(&reconnectEntry{

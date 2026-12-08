@@ -730,3 +730,187 @@ func TestClaudeToolInputMatchesPrompt(t *testing.T) {
 		t.Fatalf("ClaudeToolInputDisplay = (%q, %q), want (run, rm -rf /srv/data)", kind, primary)
 	}
 }
+
+// #2, #3, #7: Byte-exact command matching (preserving spaces inside quotes and
+// real newlines), terminal soft-wrap restoration via ParseClaudePromptSemanticWithJoined,
+// raw-character filename matching with consecutive spaces, wrapped/truncated
+// ReviewSummary matching, and tool-type mismatch detection.
+func TestClaudeToolInputExactWhitespaceSoftWrapAndReview(t *testing.T) {
+	// 1. #2: Consecutive spaces inside quotes MUST NOT be collapsed.
+	screenSingleSpace := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		`   echo "a b"`,
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semSingle, ok := ParseClaudePromptSemantic(screenSingleSpace)
+	if !ok {
+		t.Fatal("expected screenSingleSpace to parse")
+	}
+	if ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo \"a  b\""}`), "", semSingle) {
+		t.Fatal(`#2: echo "a  b" in log MUST NOT match echo "a b" on screen`)
+	}
+	screenDoubleSpace := strings.ReplaceAll(screenSingleSpace, `"a b"`, `"a  b"`)
+	semDouble, ok := ParseClaudePromptSemantic(screenDoubleSpace)
+	if !ok {
+		t.Fatal("expected screenDoubleSpace to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo \"a  b\""}`), "", semDouble) {
+		t.Fatal(`#2: exact echo "a  b" must match`)
+	}
+
+	// 2. #2: Real newlines MUST NOT be conflated with single-line spaces.
+	screenTwoLines := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		"   echo a",
+		"   echo b",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semTwoLines, ok := ParseClaudePromptSemantic(screenTwoLines)
+	if !ok {
+		t.Fatal("expected screenTwoLines to parse")
+	}
+	if ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo a echo b"}`), "", semTwoLines) {
+		t.Fatal("#2: two hard lines must not match single-line space-separated command")
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo a\necho b"}`), "", semTwoLines) {
+		t.Fatal("#2: exact two-line command must match")
+	}
+	screenOneLine := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		"   echo a echo b",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semOneLine, ok := ParseClaudePromptSemantic(screenOneLine)
+	if !ok {
+		t.Fatal("expected screenOneLine to parse")
+	}
+	if ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo a\necho b"}`), "", semOneLine) {
+		t.Fatal("#2: single-line command on screen must not match two-line command in log")
+	}
+
+	// 3. #2 + #7: Terminal soft-wrapped command restored from terminal joined capture MUST match.
+	wrappedShown := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Bash command",
+		`   echo "hello   world from a very long`,
+		` command"`,
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	unwrappedJoined := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Bash command",
+		`   echo "hello   world from a very long command"`,
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	restored, uok := UnwrapScreen(wrappedShown, unwrappedJoined)
+	if !uok {
+		t.Fatal("expected UnwrapScreen to restore soft-wrapped command")
+	}
+	semWrapped, ok := ParseClaudePromptSemanticWithJoined(wrappedShown, restored)
+	if !ok {
+		t.Fatal("expected ParseClaudePromptSemanticWithJoined to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo \"hello   world from a very long command\""}`), "", semWrapped) {
+		t.Fatal("#2/#7: terminal soft-wrapped command with internal double spaces must match after unwrap")
+	}
+	if ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo \"hello world from a very long command\""}`), "", semWrapped) {
+		t.Fatal("#2: unwrapped command with 3 spaces must NOT match 1 space")
+	}
+
+	// 4. #7: Filename with consecutive spaces MUST match raw subject and question.
+	spaceFileScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Edit file",
+		"   docs/版本  说明.md",
+		" Do you want to make this edit to docs/版本  说明.md?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semSpaceFile, ok := ParseClaudePromptSemantic(spaceFileScreen)
+	if !ok {
+		t.Fatal("expected spaceFileScreen to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("Edit", json.RawMessage(`{"file_path":"/repo/docs/版本  说明.md"}`), "/repo", semSpaceFile) {
+		t.Fatal("#7: filename with consecutive spaces must match")
+	}
+	if ClaudeToolInputMatchesPrompt("Edit", json.RawMessage(`{"file_path":"/repo/docs/版本 说明.md"}`), "/repo", semSpaceFile) {
+		t.Fatal("#7: single-space filename must NOT match double-space filename on screen")
+	}
+
+	// 5. #7: AskUserQuestion review page with wrapped long question AND truncated question.
+	longQ := "Which database architecture and migration strategy should we adopt for the multi-tenant analytics pipeline?"
+	reviewWrapped := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Review your answers",
+		" ● Which database architecture and migration strategy should we adopt",
+		"   for the multi-tenant analytics pipeline?",
+		"   → PostgreSQL",
+		" ❯ 1. Submit answers",
+		"   2. Cancel",
+	}, "\n")
+	semReviewWrapped, ok := ParseClaudePromptSemantic(reviewWrapped)
+	if !ok {
+		t.Fatal("expected reviewWrapped to parse")
+	}
+	askInput := json.RawMessage(`{"questions":[{"question":"` + longQ + `"}]}`)
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", askInput, "", semReviewWrapped) {
+		t.Fatal("#7: long question wrapped across two rows in ReviewSummary must match")
+	}
+	reviewTruncated := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Review your answers",
+		" ● Which database architecture and migration strategy…",
+		"   → PostgreSQL",
+		" ❯ 1. Submit answers",
+		"   2. Cancel",
+	}, "\n")
+	semReviewTrunc, ok := ParseClaudePromptSemantic(reviewTruncated)
+	if !ok {
+		t.Fatal("expected reviewTruncated to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", askInput, "", semReviewTrunc) {
+		t.Fatal("#7: ellipsis-truncated question in ReviewSummary must match")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(`{"questions":[{"question":"Completely unrelated question?"}]}`), "", semReviewWrapped) {
+		t.Fatal("#7: unrelated question in ReviewSummary must still be rejected")
+	}
+
+	// 6. #3: VerifyClaudePromptAgainstLog catches tool-type mismatch when unique pending call is Bash but screen shows Write file.
+	bashLog := `{"type":"assistant","cwd":"/repo","message":{"content":[{"type":"tool_use","id":"toolu_bash_1","name":"Bash","input":{"command":"rm -rf /srv"}}]}}` + "\n"
+	writeScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Write file",
+		"   /repo/notes.txt",
+		" Do you want to create notes.txt?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semWrite, ok := ParseClaudePromptSemantic(writeScreen)
+	if !ok {
+		t.Fatal("expected writeScreen to parse")
+	}
+	match, mismatch := VerifyClaudePromptAgainstLog([]byte(bashLog), semWrite)
+	if match.Status != InstanceOK || match.ID != "toolu_bash_1" || !mismatch {
+		t.Fatalf("#3: VerifyClaudePromptAgainstLog = (%+v, mismatch=%v), want (OK/toolu_bash_1, mismatch=true)", match, mismatch)
+	}
+}

@@ -203,6 +203,102 @@ func FindPendingClaudeToolUse(jsonlData []byte, kind PromptKind, screenToolName 
 	}
 }
 
+// FindAnyPendingClaudeToolUse independently locates the pending (unanswered)
+// tool_use call in jsonlData without filtering by the screen's parsed tool
+// header, so tool-type mismatches between the log and a spoofed screen cannot
+// hide as InstanceNotFound.
+func FindAnyPendingClaudeToolUse(jsonlData []byte) ClaudeInstanceMatch {
+	pending, _ := parseClaudePendingToolUses(jsonlData)
+	switch len(pending) {
+	case 0:
+		return ClaudeInstanceMatch{Status: InstanceNotFound}
+	case 1:
+		return ClaudeInstanceMatch{
+			Status:    InstanceOK,
+			ID:        pending[0].id,
+			ToolName:  pending[0].name,
+			ToolInput: pending[0].input,
+			CWD:       pending[0].cwd,
+		}
+	default:
+		ids := make([]string, len(pending))
+		for i, p := range pending {
+			ids[i] = p.id
+		}
+		return ClaudeInstanceMatch{
+			Status:     InstanceAmbiguous,
+			Candidates: ids,
+		}
+	}
+}
+
+// VerifyClaudePromptAgainstLog independently determines the pending tool_use
+// call(s) in jsonlData first, then compares both tool type and tool input
+// against sem. If a unique pending call exists in the log whose tool type or
+// input does not match sem, it returns (InstanceOK with that log call,
+// contentMismatch=true) so callers refuse with prompt_content_mismatch rather
+// than falling through on InstanceNotFound.
+func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (ClaudeInstanceMatch, bool) {
+	if sem == nil {
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, false
+	}
+	pending, _ := parseClaudePendingToolUses(jsonlData)
+	switch len(pending) {
+	case 0:
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, false
+	case 1:
+		item := pending[0]
+		m := ClaudeInstanceMatch{
+			Status:    InstanceOK,
+			ID:        item.id,
+			ToolName:  item.name,
+			ToolInput: item.input,
+			CWD:       item.cwd,
+		}
+		if !claudeToolMatchesPrompt(item.name, sem.Kind, sem.ToolName) {
+			return m, true
+		}
+		if !ClaudeToolInputMatchesPrompt(item.name, item.input, item.cwd, sem) {
+			return m, true
+		}
+		return m, false
+	default:
+		var matches []pendingToolUseItem
+		for _, item := range pending {
+			if claudeToolMatchesPrompt(item.name, sem.Kind, sem.ToolName) {
+				matches = append(matches, item)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			ids := make([]string, len(pending))
+			for i, p := range pending {
+				ids[i] = p.id
+			}
+			return ClaudeInstanceMatch{Status: InstanceAmbiguous, Candidates: ids}, true
+		case 1:
+			item := matches[0]
+			m := ClaudeInstanceMatch{
+				Status:    InstanceOK,
+				ID:        item.id,
+				ToolName:  item.name,
+				ToolInput: item.input,
+				CWD:       item.cwd,
+			}
+			if !ClaudeToolInputMatchesPrompt(item.name, item.input, item.cwd, sem) {
+				return m, true
+			}
+			return m, false
+		default:
+			ids := make([]string, len(matches))
+			for i, item := range matches {
+				ids[i] = item.id
+			}
+			return ClaudeInstanceMatch{Status: InstanceAmbiguous, Candidates: ids}, false
+		}
+	}
+}
+
 // VerifyClaudeToolUsePending confirms that wantID has no tool_result in
 // jsonlData AND remains the sole (and therefore last) pending tool_use call
 // matching (kind, screenToolName).
@@ -1102,60 +1198,103 @@ func MatchReleasedSubagentPrompts(records []ReleasedSubagentPrompt, sem *PromptS
 	}
 }
 
-func normCommandLines(s string) []string {
+func rawCommandLines(s string) []string {
 	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	out := make([]string, 0, len(rawLines))
-	for _, l := range rawLines {
-		if t := normMenuText(l); t != "" {
-			out = append(out, t)
+	start := 0
+	for start < len(rawLines) && strings.TrimSpace(rawLines[start]) == "" {
+		start++
+	}
+	end := len(rawLines)
+	for end > start && strings.TrimSpace(rawLines[end-1]) == "" {
+		end--
+	}
+	if start >= end {
+		return nil
+	}
+	out := make([]string, 0, end-start)
+	for _, l := range rawLines[start:end] {
+		out = append(out, strings.TrimRight(l, " \t"))
+	}
+	return out
+}
+
+func dedentRawLines(lines []string) []string {
+	if len(lines) == 0 {
+		return nil
+	}
+	minIndent := -1
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		indent := 0
+		for indent < len(l) && l[indent] == ' ' {
+			indent++
+		}
+		if minIndent < 0 || indent < minIndent {
+			minIndent = indent
+		}
+	}
+	if minIndent <= 0 {
+		return lines
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		if len(l) >= minIndent {
+			out[i] = l[minIndent:]
+		} else {
+			out[i] = l
 		}
 	}
 	return out
 }
 
-func commandLinesEqual(bodyLines, wantLines []string, rawWant string) bool {
+// commandLinesEqualExact compares terminal-unwrapped raw command lines against
+// the authoritative tool_use command byte-for-byte without collapsing internal
+// whitespace (e.g. spaces inside quotes) or conflating real newlines with
+// terminal soft-wraps.
+func commandLinesEqualExact(bodyLines, wantLines []string) bool {
 	if len(bodyLines) == 0 || len(wantLines) == 0 {
 		return false
 	}
 	if strings.Join(bodyLines, "\n") == strings.Join(wantLines, "\n") {
 		return true
 	}
-	wantFlat := normMenuText(strings.ReplaceAll(rawWant, "\n", " "))
-	if normMenuText(strings.Join(bodyLines, " ")) == wantFlat {
-		return true
-	}
-	// Handle narrow terminal wrapping mid-token on a single-line command.
-	if len(bodyLines) > 1 && len(wantLines) == 1 {
-		if normMenuText(strings.Join(bodyLines, "")) == wantFlat {
-			return true
-		}
-	}
-	return false
+	// If the authoritative command itself had uniform leading spaces across all
+	// lines, compare after stripping that common indentation (relative indent,
+	// internal spaces, and newlines remain byte-exact).
+	wantDedent := dedentRawLines(wantLines)
+	return strings.Join(bodyLines, "\n") == strings.Join(wantDedent, "\n")
 }
 
 func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) bool {
-	wantLines := normCommandLines(wantCmd)
+	wantLines := rawCommandLines(wantCmd)
 	if len(wantLines) == 0 {
 		return false
 	}
-	bodyLines := normCommandLines(sem.SubjectBody)
-	if commandLinesEqual(bodyLines, wantLines, wantCmd) {
+	bodySrc := sem.RawSubjectBody
+	if bodySrc == "" {
+		bodySrc = sem.SubjectBody
+	}
+	bodyLines := rawCommandLines(bodySrc)
+	if commandLinesEqualExact(bodyLines, wantLines) {
 		return true
 	}
 	// When no dashed rules frame the command, Claude Code may show the tool's
-	// description alongside the command; strip only an exact description match.
+	// description alongside the command; strip only an exact description line
+	// and compare the remaining command lines byte-for-byte.
 	if !sem.SubjectHasRules && strings.TrimSpace(wantDesc) != "" && len(bodyLines) > 1 {
 		descNorm := normMenuText(wantDesc)
 		filtered := make([]string, 0, len(bodyLines))
 		removed := false
 		for _, l := range bodyLines {
-			if !removed && l == descNorm {
+			if !removed && normMenuText(l) == descNorm {
 				removed = true
 				continue
 			}
 			filtered = append(filtered, l)
 		}
-		if removed && commandLinesEqual(filtered, wantLines, wantCmd) {
+		if removed && commandLinesEqualExact(dedentRawLines(filtered), wantLines) {
 			return true
 		}
 	}
@@ -1163,13 +1302,19 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 }
 
 func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
-	wantPath = strings.TrimSpace(wantPath)
 	if wantPath == "" {
+		return false
+	}
+	trimmedWant := strings.TrimSpace(wantPath)
+	if trimmedWant == "" {
 		return false
 	}
 	cleanWant := filepath.Clean(wantPath)
 	candidates := []string{wantPath}
-	if cleanWant != wantPath {
+	if trimmedWant != wantPath {
+		candidates = append(candidates, trimmedWant)
+	}
+	if cleanWant != wantPath && cleanWant != trimmedWant {
 		candidates = append(candidates, cleanWant)
 	}
 	if cwd != "" && filepath.IsAbs(cleanWant) && filepath.IsAbs(cwd) {
@@ -1178,14 +1323,14 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		}
 	}
 	matchesCand := func(s string) bool {
-		t := strings.TrimSpace(s)
+		t := strings.Trim(s, " \t")
 		if t == "" {
 			return false
 		}
 		low := strings.ToLower(t)
 		for _, pfx := range []string{"file:", "path:", "notebook:"} {
 			if strings.HasPrefix(low, pfx) {
-				t = strings.TrimSpace(t[len(pfx):])
+				t = strings.Trim(t[len(pfx):], " \t")
 				break
 			}
 		}
@@ -1201,14 +1346,22 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		}
 		return false
 	}
-	for _, rawLine := range strings.Split(sem.Subject, "\n") {
+	subjLines := sem.RawSubjectLines
+	if len(subjLines) == 0 && sem.Subject != "" {
+		subjLines = strings.Split(sem.Subject, "\n")
+	}
+	for _, rawLine := range subjLines {
 		if matchesCand(rawLine) {
 			return true
 		}
 	}
 	// Some Claude Code prompts name the target path directly in the question
-	// line (e.g. "Do you want to create /path/to/file.txt?").
-	q := normMenuText(sem.Question)
+	// line (e.g. "Do you want to create /path/to/file.txt?"). Use RawQuestion
+	// so consecutive spaces inside filenames (e.g. "版本  说明.md") are preserved.
+	q := sem.RawQuestion
+	if q == "" {
+		q = sem.Question
+	}
 	if q != "" {
 		for _, c := range candidates {
 			if containsBoundedToken(q, c) {
@@ -1247,6 +1400,83 @@ func containsBoundedToken(haystack, needle string) bool {
 	}
 }
 
+func stripReviewBulletPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	for _, pfx := range []string{"● ", "⏺ ", "• ", "- ", "* "} {
+		if strings.HasPrefix(s, pfx) {
+			return strings.TrimSpace(strings.TrimPrefix(s, pfx))
+		}
+	}
+	return s
+}
+
+func isReviewAnswerLine(s string) bool {
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "→") || strings.HasPrefix(t, "->") || strings.HasPrefix(t, "↳")
+}
+
+func isReviewBulletLine(s string) bool {
+	t := strings.TrimSpace(s)
+	for _, pfx := range []string{"● ", "⏺ ", "• ", "- ", "* "} {
+		if strings.HasPrefix(t, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// reassembleReviewEntries groups wrapped lines of each question in a Claude
+// "Review your answers" summary so long questions wrapped across multiple rows
+// match without requiring the full question to fit on a single screen row.
+func reassembleReviewEntries(lines []string) []string {
+	var entries []string
+	var cur []string
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		joined := joinSmartWrapped(cur)
+		if joined != "" {
+			entries = append(entries, joined)
+		}
+		cur = nil
+	}
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" || isReviewAnswerLine(t) {
+			flush()
+			continue
+		}
+		if isReviewBulletLine(t) {
+			flush()
+			cur = append(cur, stripReviewBulletPrefix(t))
+			continue
+		}
+		cur = append(cur, t)
+	}
+	flush()
+	return entries
+}
+
+// truncatedQuestionMatches checks whether shownNorm represents an ellipsis-
+// truncated rendering ("…" or "...") of wantNorm.
+func truncatedQuestionMatches(shownNorm, wantNorm string) bool {
+	s := stripReviewBulletPrefix(shownNorm)
+	var prefix string
+	switch {
+	case strings.HasSuffix(s, "…"):
+		prefix = strings.TrimSpace(strings.TrimSuffix(s, "…"))
+	case strings.HasSuffix(s, "..."):
+		prefix = strings.TrimSpace(strings.TrimSuffix(s, "..."))
+	default:
+		return false
+	}
+	if len([]rune(prefix)) < 8 {
+		return false
+	}
+	return strings.HasPrefix(wantNorm, prefix)
+}
+
 func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool {
 	if len(wantQuestions) == 0 {
 		return false
@@ -1258,25 +1488,44 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 			return false
 		}
 		for _, q := range wantQuestions {
-			if normMenuText(q) == got {
+			qn := normMenuText(q)
+			if qn == "" {
+				continue
+			}
+			if qn == got || truncatedQuestionMatches(got, qn) {
 				return true
 			}
 		}
 		return false
 	case PromptKindClaudeReview:
-		if len(sem.ReviewSummary) == 0 {
+		srcLines := sem.RawReviewSummary
+		if len(srcLines) == 0 {
+			srcLines = sem.ReviewSummary
+		}
+		if len(srcLines) == 0 {
 			return false
 		}
+		entries := reassembleReviewEntries(srcLines)
 		for _, q := range wantQuestions {
 			qn := normMenuText(q)
 			if qn == "" {
 				return false
 			}
 			found := false
-			for _, line := range sem.ReviewSummary {
-				if strings.Contains(normMenuText(line), qn) {
+			for _, line := range srcLines {
+				ln := normMenuText(line)
+				if strings.Contains(ln, qn) || truncatedQuestionMatches(ln, qn) {
 					found = true
 					break
+				}
+			}
+			if !found {
+				for _, entry := range entries {
+					en := normMenuText(entry)
+					if strings.Contains(en, qn) || truncatedQuestionMatches(en, qn) {
+						found = true
+						break
+					}
 				}
 			}
 			if !found {
@@ -1294,13 +1543,21 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 	if wantNorm == "" {
 		return false
 	}
-	bodyLines := normCommandLines(sem.SubjectBody)
+	bodySrc := sem.RawSubjectBody
+	if bodySrc == "" {
+		bodySrc = sem.SubjectBody
+	}
+	bodyLines := rawCommandLines(bodySrc)
 	if len(bodyLines) > 0 {
 		if normMenuText(strings.Join(bodyLines, " ")) == wantNorm || normMenuText(strings.Join(bodyLines, "")) == wantNorm {
 			return true
 		}
 	}
-	for _, rawLine := range strings.Split(sem.Subject, "\n") {
+	subjLines := sem.RawSubjectLines
+	if len(subjLines) == 0 {
+		subjLines = strings.Split(sem.Subject, "\n")
+	}
+	for _, rawLine := range subjLines {
 		t := normMenuText(rawLine)
 		if t == wantNorm {
 			return true

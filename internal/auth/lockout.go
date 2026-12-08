@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"hash/fnv"
 	"net/netip"
 	"strings"
 	"sync"
@@ -42,7 +43,14 @@ const (
 	maxGlobalFailureAccounts = 20000
 	maxGlobalFailureHistory  = 64
 	lockoutPruneBatch        = 16
+	overflowShardCount       = 64
 )
+
+func overflowShardIndex(key string, shards int) int {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	return int(h.Sum64() % uint64(shards))
+}
 
 // normalizeUsername folds a username the same way SQLite's COLLATE NOCASE
 // matches users.username (trimmed, ASCII A-Z lowered).
@@ -132,21 +140,22 @@ type loginAttempt struct {
 }
 
 // loginTracker tracks failed sign-ins in memory per (normalized username, source
-// bucket) and globally per normalized username, with bounded size, shared
-// overflow buckets (never evicting active/locked entries), atomic in-flight
+// bucket) and globally per normalized username, with bounded size, fixed-count
+// sharded overflow throttling (never evicting active/locked entries, with stable
+// overflow shard assignment across table slot openings), atomic in-flight
 // reservation, and amortized O(1) expiration cleanup. Existing and nonexistent
 // usernames share the exact same tracking and serialization rules.
 type loginTracker struct {
-	mu           sync.Mutex
-	pairs        map[failPairKey]*failPairEntry
-	pairHead     *failPairEntry
-	pairTail     *failPairEntry
-	overflowPair failPairEntry
+	mu            sync.Mutex
+	pairs         map[failPairKey]*failPairEntry
+	pairHead      *failPairEntry
+	pairTail      *failPairEntry
+	overflowPairs [overflowShardCount]failPairEntry
 
 	global         map[string]*globalFailEntry
 	globalHead     *globalFailEntry
 	globalTail     *globalFailEntry
-	overflowGlobal []time.Time
+	overflowGlobal [overflowShardCount][]time.Time
 
 	gates     map[string]*userGate
 	maxPairs  int
@@ -318,18 +327,24 @@ func (t *loginTracker) pairLockedUntilLocked(e *failPairEntry, now time.Time) (t
 	return time.Time{}, false
 }
 
-func (t *loginTracker) resetOverflowIfExpiredLocked(now time.Time) {
-	if t.isPairExpired(&t.overflowPair, now) {
-		t.overflowPair.failures = 0
-		t.overflowPair.lastFail = time.Time{}
-		t.overflowPair.lockedUntil = time.Time{}
+func (t *loginTracker) pairOverflowShardLocked(ip string, now time.Time) (shard *failPairEntry, active bool) {
+	shard = &t.overflowPairs[overflowShardIndex(ip, overflowShardCount)]
+	if t.isPairExpired(shard, now) {
+		shard.failures = 0
+		shard.lastFail = time.Time{}
+		shard.lockedUntil = time.Time{}
 	}
+	active = shard.inFlight > 0 || shard.failures > 0 || shard.lockedUntil.After(now)
+	return shard, active
 }
 
 // beginAttempt atomically checks whether (user, ip) is locked or has already
 // reached its attempt quota (including in-flight checks) and, if allowed,
 // reserves one in-flight slot before password verification runs.
-func (t *loginTracker) beginAttempt(user, ip string, now time.Time) (*loginAttempt, time.Time, bool) {
+// When the attempt is rejected by a saturated overflow shard rather than an
+// individual account's failure lockout, overloaded is true so callers can
+// surface overload throttling separately from account lockout.
+func (t *loginTracker) beginAttempt(user, ip string, now time.Time) (*loginAttempt, time.Time, bool, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ensureInitLocked()
@@ -343,14 +358,16 @@ func (t *loginTracker) beginAttempt(user, ip string, now time.Time) (*loginAttem
 	}
 
 	isOverflow := false
-	if e == nil && t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
-		t.resetOverflowIfExpiredLocked(now)
-		e = &t.overflowPair
-		isOverflow = true
+	if e == nil {
+		shard, shardActive := t.pairOverflowShardLocked(k.ip, now)
+		if shardActive || (t.maxPairs > 0 && len(t.pairs) >= t.maxPairs) {
+			e = shard
+			isOverflow = true
+		}
 	}
 
 	if until, locked := t.pairLockedUntilLocked(e, now); locked {
-		return nil, until, true
+		return nil, until, true, isOverflow
 	}
 
 	if e == nil {
@@ -364,7 +381,7 @@ func (t *loginTracker) beginAttempt(user, ip string, now time.Time) (*loginAttem
 		key:        k,
 		entry:      e,
 		isOverflow: isOverflow,
-	}, time.Time{}, false
+	}, time.Time{}, false, false
 }
 
 // explicitLockoutUntil reports whether the reserved pair entry has an active
@@ -481,9 +498,11 @@ func (t *loginTracker) lockoutUntil(user, ip string, now time.Time) (time.Time, 
 		t.removePairLocked(k, e)
 		e = nil
 	}
-	if e == nil && t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
-		t.resetOverflowIfExpiredLocked(now)
-		e = &t.overflowPair
+	if e == nil {
+		shard, shardActive := t.pairOverflowShardLocked(k.ip, now)
+		if shardActive || (t.maxPairs > 0 && len(t.pairs) >= t.maxPairs) {
+			e = shard
+		}
 	}
 	return t.pairLockedUntilLocked(e, now)
 }
@@ -503,9 +522,9 @@ func (t *loginTracker) recordFailure(user, ip string, now time.Time) {
 	}
 	isOverflow := false
 	if e == nil {
-		if t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
-			t.resetOverflowIfExpiredLocked(now)
-			e = &t.overflowPair
+		shard, shardActive := t.pairOverflowShardLocked(k.ip, now)
+		if shardActive || (t.maxPairs > 0 && len(t.pairs) >= t.maxPairs) {
+			e = shard
 			isOverflow = true
 		} else {
 			e = &failPairEntry{key: k}
@@ -555,8 +574,10 @@ func (t *loginTracker) recordGlobalFailureLocked(user string, now time.Time) {
 		t.pushGlobalTailLocked(ge)
 		return
 	}
-	if t.maxGlobal > 0 && len(t.global) >= t.maxGlobal {
-		t.overflowGlobal = appendCappedTime(pruneTimes(t.overflowGlobal, cutoff), now)
+	gshard := &t.overflowGlobal[overflowShardIndex(user, overflowShardCount)]
+	*gshard = pruneTimes(*gshard, cutoff)
+	if len(*gshard) > 0 || (t.maxGlobal > 0 && len(t.global) >= t.maxGlobal) {
+		*gshard = appendCappedTime(*gshard, now)
 		return
 	}
 	ge = &globalFailEntry{user: user, times: []time.Time{now}}
@@ -581,9 +602,10 @@ func (t *loginTracker) globalDelay(user string, now time.Time) time.Duration {
 		}
 		return computeGlobalDelay(len(ge.times))
 	}
-	if t.maxGlobal > 0 && len(t.global) >= t.maxGlobal {
-		t.overflowGlobal = pruneTimes(t.overflowGlobal, cutoff)
-		return computeGlobalDelay(len(t.overflowGlobal))
+	gshard := &t.overflowGlobal[overflowShardIndex(user, overflowShardCount)]
+	*gshard = pruneTimes(*gshard, cutoff)
+	if len(*gshard) > 0 {
+		return computeGlobalDelay(len(*gshard))
 	}
 	return 0
 }
@@ -658,22 +680,6 @@ func (t *loginTracker) acquireUserGate(ctx context.Context, user string, waitLim
 			dropRef()
 		})
 	}, false, nil
-}
-
-// resetPair clears failure state for a single (user, ip) pair after a
-// successful sign-in from that source.
-func (t *loginTracker) resetPair(user, ip string) {
-	t.mu.Lock()
-	k := makePairKey(user, ip)
-	if e := t.pairs[k]; e != nil {
-		e.failures = 0
-		e.lastFail = time.Time{}
-		e.lockedUntil = time.Time{}
-		if e.inFlight == 0 {
-			t.removePairLocked(k, e)
-		}
-	}
-	t.mu.Unlock()
 }
 
 // resetUser clears all failure and global-delay state for user (e.g. after an

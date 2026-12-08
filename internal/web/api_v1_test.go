@@ -1367,4 +1367,31 @@ func TestCreateTokenPostBodyRecheckAndAccountGates(t *testing.T) {
 			t.Fatalf("expected 0 tokens for alice, got %d err=%v", len(aliceList), err)
 		}
 	})
+
+	t.Run("disable_and_reenable_after_final_check_login_blocks_insert", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		aliceID := h.userID(alice)
+
+		// Pause right after the last CheckLogin and right before the DB insert
+		// transaction; admin disables AND re-enables alice in the meantime.
+		// Because the insert transaction checks both account enabled AND the
+		// initiating login session, the stale request must fail with 401 and
+		// insert zero tokens.
+		h.srv.beforeInsertToken = func() {
+			h.srv.beforeInsertToken = nil
+			mustStatus(t, admin.do("PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true}), http.StatusOK, "disable alice after final CheckLogin")
+			mustStatus(t, admin.do("PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false}), http.StatusOK, "re-enable alice before insert")
+		}
+		r := alice.do("POST", "/api/me/tokens", map[string]any{"name": "post-check-race", "scope": "read"})
+		mustStatus(t, r, http.StatusUnauthorized, "disable after CheckLogin -> 401")
+		list, err := h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("expected 0 tokens after post-CheckLogin disable race, got %d", len(list))
+		}
+	})
 }

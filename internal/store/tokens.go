@@ -82,6 +82,19 @@ func scanPersonalAccessToken(sc interface{ Scan(...any) error }, withUser bool) 
 // CreatePersonalAccessToken inserts a new token for userID after enforcing the
 // per-user active token limit atomically inside a transaction.
 func (s *Store) CreatePersonalAccessToken(ctx context.Context, userID int64, name, tokenHash, prefix, scope string, expiresAt *int64) (*PersonalAccessToken, error) {
+	return s.createPersonalAccessToken(ctx, userID, "", nil, name, tokenHash, prefix, scope, expiresAt)
+}
+
+// CreatePersonalAccessTokenForLogin inserts a new token for userID inside a
+// single transaction that also verifies the account is enabled and the
+// initiating login session (loginHash) is still valid under rule. If the
+// account was disabled or the login session revoked before this transaction
+// commits, ErrNoLogin is returned and no token is inserted.
+func (s *Store) CreatePersonalAccessTokenForLogin(ctx context.Context, userID int64, loginHash string, rule LoginRule, name, tokenHash, prefix, scope string, expiresAt *int64) (*PersonalAccessToken, error) {
+	return s.createPersonalAccessToken(ctx, userID, loginHash, &rule, name, tokenHash, prefix, scope, expiresAt)
+}
+
+func (s *Store) createPersonalAccessToken(ctx context.Context, userID int64, loginHash string, rule *LoginRule, name, tokenHash, prefix, scope string, expiresAt *int64) (*PersonalAccessToken, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -89,6 +102,20 @@ func (s *Store) CreatePersonalAccessToken(ctx context.Context, userID int64, nam
 	defer func() { _ = tx.Rollback() }()
 
 	now := s.unix()
+	if rule != nil {
+		var uid int64
+		err = tx.QueryRowContext(ctx,
+			`SELECT ls.user_id `+validLogins+rule.methodCond()+` AND ls.token_hash = ? AND (ls.cookie_expires_at = 0 OR ls.cookie_expires_at > ?)`,
+			rule.SeenSince, rule.CreatedSince, loginHash, now,
+		).Scan(&uid)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && uid != userID) {
+			return nil, ErrNoLogin
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var active int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM personal_access_tokens

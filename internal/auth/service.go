@@ -315,7 +315,10 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	normUser := normalizeUsername(username)
 	normIP := normalizeSourceIP(ip)
 
-	attempt, until, locked := s.failures().beginAttempt(normUser, normIP, now)
+	attempt, until, locked, overloaded := s.failures().beginAttempt(normUser, normIP, now)
+	if overloaded {
+		return nil, "", ErrRateLimited
+	}
 	if locked {
 		return nil, "", lockedError(until, now)
 	}
@@ -339,6 +342,9 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 		now = s.Now()
 		// Re-check explicit lockout in case a prior attempt locked this pair while we waited.
 		if until, locked := attempt.explicitLockoutUntil(now); locked {
+			if attempt.isOverflow {
+				return nil, "", ErrRateLimited
+			}
 			return nil, "", lockedError(until, now)
 		}
 		delay = s.failures().globalDelay(normUser, now)
@@ -716,7 +722,10 @@ const (
 
 // ipLimiter is a bounded fixed-window counter per client address for login
 // attempts. When the table is at capacity with no expired entries to reclaim,
-// new addresses share an overflow bucket rather than evicting active windows.
+// new addresses are hashed into a fixed array of overflow shards rather than
+// evicting active windows. Once an overflow shard has an active window, un-tracked
+// addresses hashing to that shard stay on it until the window expires even if
+// slots free up in the primary table.
 type ipLimiter struct {
 	mu         sync.Mutex
 	limit      int
@@ -724,7 +733,7 @@ type ipLimiter struct {
 	maxEntries int
 	hits       map[string]*ipWindowEntry
 	head, tail *ipWindowEntry
-	overflow   *window
+	overflow   []window
 }
 
 type window struct {
@@ -745,7 +754,15 @@ func newIPLimiter(limit int, w time.Duration) *ipLimiter {
 		window:     w,
 		maxEntries: maxIPLimiterEntries,
 		hits:       map[string]*ipWindowEntry{},
+		overflow:   make([]window, overflowShardCount),
 	}
+}
+
+func (l *ipLimiter) overflowShardLocked(ip string) *window {
+	if len(l.overflow) == 0 {
+		l.overflow = make([]window, overflowShardCount)
+	}
+	return &l.overflow[overflowShardIndex(ip, len(l.overflow))]
 }
 
 func (l *ipLimiter) unlinkLocked(e *ipWindowEntry) {
@@ -792,10 +809,9 @@ func (l *ipLimiter) over(ip string, now time.Time) bool {
 	if w := l.hits[ip]; w != nil {
 		return now.Sub(w.start) <= l.window && w.n >= l.limit
 	}
-	if l.maxEntries > 0 && len(l.hits) >= l.maxEntries {
-		if l.head == nil || now.Sub(l.head.start) <= l.window {
-			return l.overflow != nil && now.Sub(l.overflow.start) <= l.window && l.overflow.n >= l.limit
-		}
+	s := l.overflowShardLocked(ip)
+	if !s.start.IsZero() && now.Sub(s.start) <= l.window {
+		return s.n >= l.limit
 	}
 	return false
 }
@@ -815,16 +831,18 @@ func (l *ipLimiter) allow(ip string, now time.Time) bool {
 		return w.n <= l.limit
 	}
 	l.pruneBatchLocked(now, ipLimiterPruneBatch)
+	s := l.overflowShardLocked(ip)
+	if !s.start.IsZero() && now.Sub(s.start) <= l.window {
+		s.n++
+		return s.n <= l.limit
+	}
 	if l.maxEntries <= 0 || len(l.hits) < l.maxEntries {
 		e := &ipWindowEntry{key: ip, start: now, n: 1}
 		l.hits[ip] = e
 		l.pushTailLocked(e)
 		return true
 	}
-	if l.overflow == nil || now.Sub(l.overflow.start) > l.window {
-		l.overflow = &window{start: now, n: 1}
-		return true
-	}
-	l.overflow.n++
-	return l.overflow.n <= l.limit
+	s.start = now
+	s.n = 1
+	return true
 }
