@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/api.md sha256:6f1f549378ff -->
+<!-- i18n-source: docs/api.md sha256:b5e5abcb00c6 -->
 [English](../api.md) | **简体中文**
 
 # 脚本接口（`/api/v1`）与 `corralctl`

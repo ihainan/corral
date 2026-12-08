@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:88b15ee4610c -->
+<!-- i18n-source: docs/hosts.md sha256:205270e0f80a -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
