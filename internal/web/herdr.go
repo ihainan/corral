@@ -2258,6 +2258,14 @@ var herdrDialWaitFn = herdr.DialWait
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
 func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func() bool) {
+	var check func(context.Context, *herdr.Client, string) bool
+	if still != nil {
+		check = func(context.Context, *herdr.Client, string) bool { return still() }
+	}
+	s.replyToPaneWithCheck(w, r, sess, socket, pane, digest, keys, text, wantChoice, check)
+}
+
+func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool) {
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -2333,11 +2341,12 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
 	devinPane := s.isDevinHerdrPane(sess.ID, pane)
 	fullShown, shown, shownDigest, shownCut, err := paneScreenFullFor(ctx, reader, pane, agyPane)
-	reader.Close()
 	if err != nil {
+		reader.Close()
 		writeHerdrError(w, err)
 		return
 	}
+	defer reader.Close()
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
@@ -2358,19 +2367,40 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	if still != nil && !still() {
+	if still != nil && !still(ctx, reader, fullShown) {
 		writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 		return
 	}
 	var menuWant string
 	var agentHint string
-	if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+	var hp herdr.Pane
+	hasHP := false
+	if hp, hasHP = s.herdrSocks.paneOf(sess.ID, pane); hasHP {
 		agentHint = hp.Agent
 	}
 	agentKind := agentHint
 	if devinPane {
 		agentKind = "devin"
 	}
+	// Verify Claude Code fallback screen content matches the actual pending
+	// tool_use in the session log when available (prevents pane output spoofing).
+	if agentKind == "claude" {
+		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed && strings.TrimSpace(liveSem.AgentType) == "" {
+			if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
+				if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
+					if m := convo.FindPendingClaudeToolUse(raw, liveSem.Kind, liveSem.ToolName); m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, liveSem) {
+						recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
+						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+							"detail":     "prompt_content_mismatch",
+							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+						})
+						return
+					}
+				}
+			}
+		}
+	}
+	_ = reader.Close()
 	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
 		var code, msg string
 		var ok bool

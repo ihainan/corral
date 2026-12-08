@@ -1240,7 +1240,7 @@ func parseCodexFileChanges(raw []json.RawMessage) []codexFileChangeSummary {
 			Kind json.RawMessage `json:"kind"`
 			Diff string          `json:"diff"`
 		}
-		if json.Unmarshal(item, &entry) != nil || strings.TrimSpace(entry.Path) == "" {
+		if json.Unmarshal(item, &entry) != nil || entry.Path == "" {
 			continue
 		}
 		kindStr, movePath := parseCodexPatchKind(entry.Kind)
@@ -1448,12 +1448,18 @@ func (c *codexSocketClient) handleFileChangeApproval(ws *websocket.Conn, connGen
 }
 
 func marshalFileChangeToolInput(files []codexFileChangeSummary, reason, grantRoot, itemID string) json.RawMessage {
-	build := func(fs []codexFileChangeSummary) json.RawMessage {
+	build := func(fs []codexFileChangeSummary, diffOmitted bool, originalBytes int) json.RawMessage {
 		obj := map[string]any{
 			"files":      fs,
 			"reason":     reason,
 			"grant_root": grantRoot,
 			"item_id":    itemID,
+		}
+		if diffOmitted {
+			obj["diff_omitted"] = true
+			if originalBytes > 0 {
+				obj["original_bytes"] = originalBytes
+			}
 		}
 		b, err := json.Marshal(obj)
 		if err != nil {
@@ -1461,11 +1467,13 @@ func marshalFileChangeToolInput(files []codexFileChangeSummary, reason, grantRoo
 		}
 		return b
 	}
-	b := build(files)
+	b := build(files, false, 0)
 	if len(b) <= proto.MaxPermissionToolInputBytes {
 		return b
 	}
-	// Strip diffs if diffs alone blew the wire cap, preserving every file path and kind.
+	origBytes := len(b)
+	// Strip diffs if diffs alone blew the wire cap, preserving every file path
+	// and kind while explicitly flagging that diffs were omitted.
 	stripped := make([]codexFileChangeSummary, len(files))
 	for i, f := range files {
 		stripped[i] = codexFileChangeSummary{
@@ -1474,7 +1482,7 @@ func marshalFileChangeToolInput(files []codexFileChangeSummary, reason, grantRoo
 			MovePath: f.MovePath,
 		}
 	}
-	b = build(stripped)
+	b = build(stripped, true, origBytes)
 	if len(b) <= proto.MaxPermissionToolInputBytes {
 		return b
 	}

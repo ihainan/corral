@@ -674,3 +674,59 @@ func TestPromptSemanticAndReleasedSubagentMatcher(t *testing.T) {
 		t.Fatalf("wrong question must not match, got %+v", mWrongAsk)
 	}
 }
+
+func TestClaudeToolInputMatchesPrompt(t *testing.T) {
+	bashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		"   echo safe-output",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel · Tab to amend",
+	}, "\n")
+	semBash, ok := ParseClaudePromptSemantic(bashScreen)
+	if !ok {
+		t.Fatal("expected bashScreen to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"echo safe-output"}`), "", semBash) {
+		t.Fatal("expected matching Bash command to pass")
+	}
+	if ClaudeToolInputMatchesPrompt("Bash", json.RawMessage(`{"command":"rm -rf /srv/data"}`), "", semBash) {
+		t.Fatal("spoofed screen command X vs log command Y must be rejected")
+	}
+
+	editScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Edit file",
+		"   src/safe.go",
+		" Do you want to make this edit to src/safe.go?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	semEdit, ok := ParseClaudePromptSemantic(editScreen)
+	if !ok {
+		t.Fatal("expected editScreen to parse")
+	}
+	if !ClaudeToolInputMatchesPrompt("Edit", json.RawMessage(`{"file_path":"/repo/src/safe.go"}`), "/repo", semEdit) {
+		t.Fatal("expected matching relative Edit path with CWD to pass")
+	}
+	if ClaudeToolInputMatchesPrompt("Edit", json.RawMessage(`{"file_path":"/etc/passwd"}`), "/repo", semEdit) {
+		t.Fatal("spoofed Edit path must be rejected")
+	}
+
+	// FindPendingClaudeToolUse returns ToolInput + CWD for gateway verification.
+	log := `{"type":"assistant","cwd":"/repo","message":{"content":[{"type":"tool_use","id":"toolu_real_1","name":"Bash","input":{"command":"rm -rf /srv/data"}}]}}` + "\n"
+	m := FindPendingClaudeToolUse([]byte(log), PromptKindClaudePermission, "Bash command")
+	if m.Status != InstanceOK || m.ID != "toolu_real_1" || m.CWD != "/repo" {
+		t.Fatalf("FindPendingClaudeToolUse = %+v, want OK/toolu_real_1/cwd=/repo", m)
+	}
+	if ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, semBash) {
+		t.Fatal("mismatched pending tool_use must fail ClaudeToolInputMatchesPrompt")
+	}
+	kind, primary, _ := ClaudeToolInputDisplay(m.ToolName, m.ToolInput)
+	if kind != "run" || primary != "rm -rf /srv/data" {
+		t.Fatalf("ClaudeToolInputDisplay = (%q, %q), want (run, rm -rf /srv/data)", kind, primary)
+	}
+}

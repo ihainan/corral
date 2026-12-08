@@ -320,4 +320,51 @@ assert.ok(workRunning && workRunning.busy)
 assert.equal(workRunning.live, true)
 assert.equal(workRunning.moving, true, 'step line must switch to moving=true (正在运行) after approval')
 
+// 12. B3: diff_omitted flag and original_bytes on oversized Codex file change.
+const fcOmitted = cx.parseCodexFileChangeRequest({
+  id: 'cx-omitted',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'huge.bin', kind: 'update' }],
+    reason: 'large change',
+    grant_root: '/home/alice/app',
+    diff_omitted: true,
+    original_bytes: 320000,
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(fcOmitted)
+assert.equal(fcOmitted.diffOmitted, true)
+assert.equal(fcOmitted.originalBytes, 320000)
+assert.equal(cx.codexFileChangeAllowsQuickApprove(fcOmitted), false)
+assert.equal(cx.codexFileChangeAllowsQuickApprove(fcView), true)
+assert.ok(cardSrc.includes('改动太大，差异没有显示，批准将应用完整改动'), 'B3: card must render Chinese diff-omitted warning')
+assert.ok(cardSrc.includes('在终端查看'), 'B3: card must provide View in terminal button in Chinese')
+assert.ok(cardSrc.includes('View in terminal'), 'B3: card must provide View in terminal button in English')
+
+// 13. B4: file paths with leading/trailing whitespace must never be trimmed and must render visibly quoted.
+const fcSpace = cx.parseCodexFileChangeRequest({
+  id: 'cx-space',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'report.txt ', kind: 'update', move_path: ' final.txt  ' }],
+    reason: 'rename',
+    grant_root: '/home/alice/app',
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(fcSpace)
+assert.equal(fcSpace.files.length, 1)
+assert.equal(fcSpace.files[0].path, 'report.txt ', 'B4: trailing whitespace in path must not be trimmed')
+assert.equal(fcSpace.files[0].movePath, ' final.txt  ', 'B4: leading/trailing whitespace in movePath must not be trimmed')
+assert.equal(cx.formatCodexFilePath('report.txt '), '"report.txt "', 'B4: edge whitespace path must be quoted')
+assert.equal(cx.formatCodexFilePath(' final.txt  '), '" final.txt  "', 'B4: movePath edge whitespace must be quoted')
+assert.equal(cx.formatCodexFilePath('src/normal.ts'), 'src/normal.ts', 'B4: normal path remains unquoted')
+assert.ok(cardSrc.includes('formatCodexFilePath('), 'B4: card must format file paths with formatCodexFilePath')
+assert.ok(cardSrc.includes("whiteSpace: 'pre-wrap'"), 'B4: card must preserve whitespace visually')
+
 console.log('test-codex-perm: ok')

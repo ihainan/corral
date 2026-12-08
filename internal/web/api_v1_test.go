@@ -209,26 +209,36 @@ func TestPersonalAccessTokenAuthGates(t *testing.T) {
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
 	mustStatus(t, res, http.StatusOK, "never-expiring token still works")
 
-	// Disabled user -> 401.
+	// Disabled user -> 401 and permanently revokes all personal access tokens.
 	r = admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true})
 	mustStatus(t, r, http.StatusOK, "disable alice")
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
 	mustStatus(t, res, http.StatusUnauthorized, "disabled user -> 401")
 
-	// Re-enable user, then revoke token -> 401.
+	// Re-enable user -> old token issued before disabling remains permanently revoked (401).
 	r = admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false})
 	mustStatus(t, r, http.StatusOK, "re-enable alice")
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
-	mustStatus(t, res, http.StatusOK, "re-enabled user token works")
+	mustStatus(t, res, http.StatusUnauthorized, "old token stays revoked after re-enable")
+	if tokRow, err := h.store.PersonalAccessTokenByID(context.Background(), permID); err != nil || tokRow.RevokedAt == nil {
+		t.Fatalf("expected permID to have revoked_at set after disable, got tok=%+v err=%v", tokRow, err)
+	}
 
-	r = admin.do("POST", fmt.Sprintf("/api/admin/tokens/%d/revoke", permID), nil)
+	// Re-enabled user must sign in and create a fresh token; admin revoke -> 401.
+	alice = h.login("alice")
+	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "post-reenable", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "create new token after re-enable")
+	newTok := r.json()["token"].(string)
+	newTokID := int64(r.json()["id"].(float64))
+	res, _ = h.bearerDo("GET", "/api/v1/me", newTok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "new token works after re-enable")
+
+	r = admin.do("POST", fmt.Sprintf("/api/admin/tokens/%d/revoke", newTokID), nil)
 	mustStatus(t, r, http.StatusOK, "revoke token")
-	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
+	res, _ = h.bearerDo("GET", "/api/v1/me", newTok, nil, nil)
 	mustStatus(t, res, http.StatusUnauthorized, "revoked token -> 401")
 
 	// Deleted user -> 401 (cascade deletes tokens as well).
-	// Disabling alice revoked her earlier cookie login, so sign in again first.
-	alice = h.login("alice")
 	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "for-delete", "scope": "read"})
 	mustStatus(t, r, http.StatusCreated, "create token before delete")
 	delTok := r.json()["token"].(string)

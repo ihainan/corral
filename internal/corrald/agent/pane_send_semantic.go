@@ -156,6 +156,9 @@ func (r *gatedRun) verifySemInstance() (convo.ClaudeInstanceCheck, int, string) 
 	chk := convo.VerifyClaudeToolUsePending(tail, r.pg.semInstanceID, kind, tool)
 	switch chk.Status {
 	case convo.InstanceOK:
+		if r.curSem != nil && !convo.ClaudeToolInputMatchesPrompt(chk.ToolName, chk.ToolInput, chk.CWD, r.curSem) {
+			return chk, 10, "prompt_content_mismatch"
+		}
 		return chk, 0, ""
 	case convo.InstanceAnswered:
 		return chk, 10, "already_answered"
@@ -186,7 +189,8 @@ func (r *gatedRun) checkSemInitialGate() int {
 	}
 
 	// 1. Instance check (fail immediately if answered/superseded/ambiguous/unreadable).
-	if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+	chk, exitCode, reason := r.verifySemInstance()
+	if exitCode != 0 {
 		r.refusalReason = reason
 		return exitCode
 	}
@@ -194,7 +198,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 	// 2. Semantic screen check with at most ONE 0-key retry if the first frame
 	// fails to parse or transiently mismatches while instance + semantics
 	// settle on the live screen.
-	checkScreen := func() (*convo.PromptSemantic, int, string) {
+	checkScreen := func(instChk convo.ClaudeInstanceCheck) (*convo.PromptSemantic, int, string) {
 		raw, ok := r.readPlainScreen(false)
 		if !ok {
 			if r.paneMoved {
@@ -217,16 +221,18 @@ func (r *gatedRun) checkSemInitialGate() int {
 			if _, instExit, instReason := r.verifyReleasedSubagentInstance(reqID, sem); instExit != 0 {
 				return sem, instExit, instReason
 			}
+		} else if !convo.ClaudeToolInputMatchesPrompt(instChk.ToolName, instChk.ToolInput, instChk.CWD, sem) {
+			return sem, 10, "prompt_content_mismatch"
 		}
 		return sem, 0, ""
 	}
 
-	sem, exitCode, reason := checkScreen()
+	sem, exitCode, reason := checkScreen(chk)
 	if exitCode == 0 {
 		r.curSem = sem
 		return 0
 	}
-	if exitCode == exitTmuxPaneMoved || exitCode == 11 {
+	if exitCode == exitTmuxPaneMoved || exitCode == 11 || reason == "prompt_content_mismatch" {
 		r.refusalReason = reason
 		return exitCode
 	}
@@ -252,11 +258,12 @@ func (r *gatedRun) checkSemInitialGate() int {
 		r.refusalReason = "not_waiting"
 		return 9
 	}
-	if _, instExit, instReason := r.verifySemInstance(); instExit != 0 {
+	chk2, instExit, instReason := r.verifySemInstance()
+	if instExit != 0 {
 		r.refusalReason = instReason
 		return instExit
 	}
-	sem2, exitCode2, reason2 := checkScreen()
+	sem2, exitCode2, reason2 := checkScreen(chk2)
 	if exitCode2 == 0 {
 		r.curSem = sem2
 		return 0

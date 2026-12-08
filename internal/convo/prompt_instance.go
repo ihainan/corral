@@ -23,18 +23,23 @@ const (
 
 // ClaudeInstanceMatch is returned by FindPendingClaudeToolUse.
 type ClaudeInstanceMatch struct {
-	Status     InstanceStatus `json:"status"`
-	ID         string         `json:"id,omitempty"`
-	ToolName   string         `json:"tool_name,omitempty"`
-	Candidates []string       `json:"candidates,omitempty"`
+	Status     InstanceStatus  `json:"status"`
+	ID         string          `json:"id,omitempty"`
+	ToolName   string          `json:"tool_name,omitempty"`
+	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
+	CWD        string          `json:"cwd,omitempty"`
+	Candidates []string        `json:"candidates,omitempty"`
 }
 
 // ClaudeInstanceCheck is returned by VerifyClaudeToolUsePending.
 type ClaudeInstanceCheck struct {
-	Status     InstanceStatus `json:"status"`
-	WantID     string         `json:"want_id,omitempty"`
-	CurrentID  string         `json:"current_id,omitempty"`
-	Candidates []string       `json:"candidates,omitempty"`
+	Status     InstanceStatus  `json:"status"`
+	WantID     string          `json:"want_id,omitempty"`
+	CurrentID  string          `json:"current_id,omitempty"`
+	ToolName   string          `json:"tool_name,omitempty"`
+	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
+	CWD        string          `json:"cwd,omitempty"`
+	Candidates []string        `json:"candidates,omitempty"`
 }
 
 // OK reports whether the target tool_use instance is uniquely verified as still pending.
@@ -43,8 +48,10 @@ func (c ClaudeInstanceCheck) OK() bool {
 }
 
 type pendingToolUseItem struct {
-	id   string
-	name string
+	id    string
+	name  string
+	input json.RawMessage
+	cwd   string
 }
 
 // parseClaudePendingToolUses scans Claude Code JSONL log bytes (full file or a
@@ -55,6 +62,7 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 	answered = make(map[string]bool)
 	seenTool := make(map[string]int) // tool_use id -> index in allTools
 	var allTools []pendingToolUseItem
+	lastCwd := ""
 
 	lines := bytes.Split(jsonlData, []byte("\n"))
 	for _, rawLine := range lines {
@@ -66,7 +74,13 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 		if json.Unmarshal(line, &r) != nil {
 			continue
 		}
-		if r.IsSidechain || r.Message == nil || len(r.Message.Content) == 0 {
+		if r.IsSidechain {
+			continue
+		}
+		if cw := strings.TrimSpace(r.Cwd); cw != "" {
+			lastCwd = cw
+		}
+		if r.Message == nil || len(r.Message.Content) == 0 {
 			continue
 		}
 		// A person's own message starts a new turn: a prompt on screen now
@@ -90,11 +104,18 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 					if id == "" {
 						continue
 					}
+					inp := append(json.RawMessage(nil), bytes.TrimSpace(b.Input)...)
 					if idx, dup := seenTool[id]; dup {
 						allTools[idx].name = b.Name
+						if len(inp) > 0 {
+							allTools[idx].input = inp
+						}
+						if lastCwd != "" {
+							allTools[idx].cwd = lastCwd
+						}
 					} else {
 						seenTool[id] = len(allTools)
-						allTools = append(allTools, pendingToolUseItem{id: id, name: b.Name})
+						allTools = append(allTools, pendingToolUseItem{id: id, name: b.Name, input: inp, cwd: lastCwd})
 					}
 				default:
 					if strings.HasSuffix(b.Type, "_tool_result") && b.ToolUseID != "" {
@@ -164,9 +185,11 @@ func FindPendingClaudeToolUse(jsonlData []byte, kind PromptKind, screenToolName 
 		return ClaudeInstanceMatch{Status: InstanceNotFound}
 	case 1:
 		return ClaudeInstanceMatch{
-			Status:   InstanceOK,
-			ID:       matches[0].id,
-			ToolName: matches[0].name,
+			Status:    InstanceOK,
+			ID:        matches[0].id,
+			ToolName:  matches[0].name,
+			ToolInput: matches[0].input,
+			CWD:       matches[0].cwd,
 		}
 	default:
 		ids := make([]string, len(matches))
@@ -205,6 +228,9 @@ func VerifyClaudeToolUsePending(jsonlData []byte, wantID string, kind PromptKind
 			Status:    InstanceOK,
 			WantID:    wantID,
 			CurrentID: m.ID,
+			ToolName:  m.ToolName,
+			ToolInput: m.ToolInput,
+			CWD:       m.CWD,
 		}
 	case InstanceAmbiguous:
 		return ClaudeInstanceCheck{
@@ -1286,4 +1312,125 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 		}
 	}
 	return false
+}
+
+// ClaudeToolInputMatchesPrompt verifies that the key identifying field(s) of a
+// pending Claude Code tool_use call in the session JSONL log match what is
+// displayed on the terminal screen fallback card (sem). This prevents pane
+// output from spoofing a different command/path than the actual pending call.
+func ClaudeToolInputMatchesPrompt(toolName string, toolInput json.RawMessage, cwd string, sem *PromptSemantic) bool {
+	if sem == nil {
+		return false
+	}
+	name := strings.TrimSpace(toolName)
+	if name == "" {
+		return false
+	}
+	switch name {
+	case "Bash":
+		cmd := extractJSONStringField(toolInput, "command")
+		if cmd == "" {
+			return false
+		}
+		desc := extractJSONStringField(toolInput, "description")
+		return bashPromptMatchesCommand(cmd, desc, sem)
+	case "Edit", "MultiEdit", "Write", "Read":
+		fp := extractJSONStringField(toolInput, "file_path")
+		if fp == "" {
+			fp = extractJSONStringField(toolInput, "path")
+		}
+		if fp == "" {
+			return false
+		}
+		return filePromptMatchesPath(fp, cwd, sem)
+	case "NotebookEdit":
+		fp := extractJSONStringField(toolInput, "notebook_path")
+		if fp == "" {
+			fp = extractJSONStringField(toolInput, "file_path")
+		}
+		if fp == "" {
+			return false
+		}
+		return filePromptMatchesPath(fp, cwd, sem)
+	case "AskUserQuestion":
+		qs := extractAskQuestionTexts(toolInput)
+		if len(qs) == 0 {
+			return false
+		}
+		return askPromptMatchesQuestions(qs, sem)
+	case "WebFetch":
+		u := extractJSONStringField(toolInput, "url")
+		if u == "" {
+			return false
+		}
+		return singleValuePromptMatches(u, "url:", sem)
+	case "WebSearch":
+		q := extractJSONStringField(toolInput, "query")
+		if q == "" {
+			return false
+		}
+		return singleValuePromptMatches(q, "query:", sem)
+	case "Glob", "Grep":
+		if pat := extractJSONStringField(toolInput, "pattern"); pat != "" {
+			return singleValuePromptMatches(pat, "pattern:", sem) || strings.Contains(normMenuText(sem.Subject), normMenuText(pat))
+		}
+		if fp := extractJSONStringField(toolInput, "path"); fp != "" {
+			return filePromptMatchesPath(fp, cwd, sem)
+		}
+		return true
+	case "ExitPlanMode":
+		return true
+	default:
+		// For MCP or custom tools, verify standard identifying fields if present.
+		if cmd := extractJSONStringField(toolInput, "command"); cmd != "" {
+			return bashPromptMatchesCommand(cmd, extractJSONStringField(toolInput, "description"), sem)
+		}
+		if fp := extractJSONStringField(toolInput, "file_path"); fp != "" {
+			return filePromptMatchesPath(fp, cwd, sem)
+		}
+		if u := extractJSONStringField(toolInput, "url"); u != "" {
+			return singleValuePromptMatches(u, "url:", sem)
+		}
+		return true
+	}
+}
+
+// ClaudeToolInputDisplay extracts the authoritative primary command/path/query
+// and optional description from a Claude Code JSONL tool_use input so fallback
+// cards can display what the agent will actually execute.
+func ClaudeToolInputDisplay(toolName string, toolInput json.RawMessage) (kind, primary, desc string) {
+	switch strings.TrimSpace(toolName) {
+	case "Bash":
+		return "run", extractJSONStringField(toolInput, "command"), extractJSONStringField(toolInput, "description")
+	case "Edit", "MultiEdit", "Write":
+		fp := extractJSONStringField(toolInput, "file_path")
+		if fp == "" {
+			fp = extractJSONStringField(toolInput, "path")
+		}
+		return "edit", fp, ""
+	case "NotebookEdit":
+		fp := extractJSONStringField(toolInput, "notebook_path")
+		if fp == "" {
+			fp = extractJSONStringField(toolInput, "file_path")
+		}
+		return "edit", fp, ""
+	case "Read":
+		fp := extractJSONStringField(toolInput, "file_path")
+		if fp == "" {
+			fp = extractJSONStringField(toolInput, "path")
+		}
+		return "read", fp, ""
+	case "WebFetch":
+		return "fetch", extractJSONStringField(toolInput, "url"), ""
+	case "WebSearch":
+		return "search", extractJSONStringField(toolInput, "query"), ""
+	default:
+		if cmd := extractJSONStringField(toolInput, "command"); cmd != "" {
+			return "run", cmd, extractJSONStringField(toolInput, "description")
+		}
+		if fp := extractJSONStringField(toolInput, "file_path"); fp != "" {
+			return "edit", fp, ""
+		}
+		return "", "", ""
+	}
 }

@@ -154,10 +154,10 @@ func TestUnknownUsernameLocksIdentically(t *testing.T) {
 		t.Fatalf("other IP for unknown user should get ErrInvalidLogin, got %v", err)
 	}
 
-	// Bounded memory cap & eviction on loginTracker.
+	// Bounded memory cap with overflow bucket on loginTracker.
 	tr := &loginTracker{
 		pairs:     map[failPairKey]*failPairEntry{},
-		global:    map[string][]time.Time{},
+		global:    map[string]*globalFailEntry{},
 		maxPairs:  3,
 		maxGlobal: 2,
 	}
@@ -509,5 +509,228 @@ func TestUnknownUsernameGlobalSerializationMatchesExisting(t *testing.T) {
 	close(release)
 	if err := <-done; !errors.Is(err, ErrInvalidLogin) {
 		t.Fatalf("unknown holder attempt: got %v, want ErrInvalidLogin", err)
+	}
+}
+
+func TestIPLimiterHardCapAndOverflowWithoutEvictingActive(t *testing.T) {
+	lim := &ipLimiter{
+		limit:      3,
+		window:     5 * time.Minute,
+		maxEntries: 4,
+		hits:       map[string]*ipWindowEntry{},
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Fill the table to capacity and exhaust ip-0's quota.
+	for i := 0; i < 4; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i)
+		if !lim.allow(ip, now) {
+			t.Fatalf("initial allow %s failed", ip)
+		}
+	}
+	// Exhaust 198.51.100.0 (already has 1 hit; 2 more reach limit 3, 4th denied).
+	if !lim.allow("198.51.100.0", now) || !lim.allow("198.51.100.0", now) {
+		t.Fatalf("expected 2nd and 3rd attempts for ip-0 to succeed")
+	}
+	if lim.allow("198.51.100.0", now) {
+		t.Fatalf("expected 4th attempt for ip-0 to be denied")
+	}
+
+	// Flood 20 new distinct IPs while table is full: table size must remain capped
+	// at 4, overflow bucket must enforce limit (3 allowed, rest denied), and ip-0
+	// must NOT be evicted.
+	allowedOverflow := 0
+	for i := 10; i < 30; i++ {
+		if lim.allow(fmt.Sprintf("203.0.113.%d", i), now.Add(time.Second)) {
+			allowedOverflow++
+		}
+	}
+	if len(lim.hits) != 4 {
+		t.Fatalf("ipLimiter map size = %d, want hard cap 4", len(lim.hits))
+	}
+	if allowedOverflow != 3 {
+		t.Fatalf("overflow allowed = %d, want 3", allowedOverflow)
+	}
+	if !lim.over("203.0.113.99", now.Add(2*time.Second)) {
+		t.Fatalf("new overflow IP should report over=true once overflow bucket exhausted")
+	}
+	if lim.allow("198.51.100.0", now.Add(2*time.Second)) {
+		t.Fatalf("active exhausted ip-0 must not have been evicted by overflow traffic")
+	}
+
+	// Once the window expires, amortized pruning reclaims expired entries and allows
+	// new IPs into the table cleanly.
+	after := now.Add(5*time.Minute + time.Second)
+	if !lim.allow("203.0.113.200", after) {
+		t.Fatalf("new IP after window expiry should be allowed")
+	}
+	if _, ok := lim.hits["203.0.113.200"]; !ok {
+		t.Fatalf("new IP after window expiry should be inserted into table after pruning expired head")
+	}
+}
+
+func TestLoginLockoutCapacityOverflowPreservesActiveLocks(t *testing.T) {
+	tr := &loginTracker{
+		pairs:     map[failPairKey]*failPairEntry{},
+		global:    map[string]*globalFailEntry{},
+		maxPairs:  3,
+		maxGlobal: 2,
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Lock (alice, 203.0.113.1) with FreeAttempts failures.
+	for i := 0; i < FreeAttempts; i++ {
+		tr.recordFailure("alice", "203.0.113.1", now)
+	}
+	if _, locked := tr.lockoutUntil("alice", "203.0.113.1", now); !locked {
+		t.Fatalf("expected (alice, 203.0.113.1) to be locked")
+	}
+	// Add global failures for alice to reach GlobalDelayThreshold.
+	for i := 0; i < GlobalDelayThreshold-FreeAttempts; i++ {
+		tr.recordFailure("alice", fmt.Sprintf("203.0.113.%d", i+2), now.Add(time.Second))
+	}
+	// Fill remaining pair and global slots with bob.
+	tr.recordFailure("bob", "198.51.100.1", now.Add(2*time.Second))
+	tr.recordFailure("bob", "198.51.100.2", now.Add(2*time.Second))
+
+	// Flood many new (user, ip) pairs while tables are full:
+	// - Neither map may exceed its hard cap.
+	// - Active lockout on (alice, 203.0.113.1) must NOT be evicted early.
+	// - Alice's global failure history must NOT be evicted early.
+	// - Overflow pairs must still lock after FreeAttempts failures.
+	for i := 0; i < 20; i++ {
+		tr.recordFailure(fmt.Sprintf("spray-%d", i), fmt.Sprintf("192.0.2.%d", i+1), now.Add(3*time.Second))
+	}
+	if len(tr.pairs) > 3 {
+		t.Fatalf("pairs exceeded cap: %d > 3", len(tr.pairs))
+	}
+	if len(tr.global) > 2 {
+		t.Fatalf("global exceeded cap: %d > 2", len(tr.global))
+	}
+	if _, locked := tr.lockoutUntil("alice", "203.0.113.1", now.Add(4*time.Second)); !locked {
+		t.Fatalf("active lockout for (alice, 203.0.113.1) must survive table saturation")
+	}
+	if d := tr.globalDelay("alice", now.Add(4*time.Second)); d <= 0 {
+		t.Fatalf("alice global delay must survive global table saturation, got %v", d)
+	}
+	if _, locked := tr.lockoutUntil("new-user", "192.0.2.250", now.Add(4*time.Second)); !locked {
+		t.Fatalf("overflow bucket should be locked after >= FreeAttempts overflow failures")
+	}
+	// A successful attempt from an overflow source must NOT clear the shared overflow lock.
+	if attempt, _, locked := tr.beginAttempt("new-user", "192.0.2.251", now.Add(4*time.Second)); !locked || attempt != nil {
+		t.Fatalf("expected overflow source to be rejected while overflow bucket is locked")
+	}
+
+	// After FailureDecayWindow, expired entries are reclaimed and new sources get individual slots.
+	later := now.Add(FailureDecayWindow + time.Minute)
+	attempt, _, locked := tr.beginAttempt("fresh", "192.0.2.252", later)
+	if locked || attempt == nil {
+		t.Fatalf("fresh source after decay window should not be locked")
+	}
+	if attempt.isOverflow {
+		t.Fatalf("fresh source after decay window should reclaim expired slot instead of overflowing")
+	}
+	attempt.release()
+}
+
+func TestConcurrentLoginRespectsLockoutThreshold(t *testing.T) {
+	svc, _ := newLockoutTestService(t)
+	ctx := context.Background()
+	// Raise per-IP limiter above 50 so all 50 concurrent requests reach the
+	// per-(username, IP) lockout reservation path.
+	svc.limiter = newIPLimiter(100, 5*time.Minute)
+
+	var verifyCount atomic.Int32
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 50)
+	svc.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		verifyCount.Add(1)
+		entered <- struct{}{}
+		<-gate
+		return encoded != dummyHash && pw == "alice-password-1", nil
+	})
+
+	const total = 50
+	var wg sync.WaitGroup
+	errs := make([]error, total)
+	start := make(chan struct{})
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, _, errs[i] = svc.Login(ctx, "alice", "wrong-pass", "203.0.113.77", "ua")
+		}(i)
+	}
+	close(start)
+
+	// Wait until FreeAttempts checks have entered verification, then give the
+	// remaining goroutines a brief moment to hit the reservation barrier before releasing.
+	for i := 0; i < FreeAttempts; i++ {
+		<-entered
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := verifyCount.Load(); got > FreeAttempts {
+		t.Fatalf("password verification ran %d times concurrently, must not exceed FreeAttempts (%d)", got, FreeAttempts)
+	}
+	if got := verifyCount.Load(); got != FreeAttempts {
+		t.Fatalf("password verification ran %d times, expected %d", got, FreeAttempts)
+	}
+	invalidCount, lockedCount := 0, 0
+	for i, err := range errs {
+		var lk *LockedError
+		switch {
+		case errors.Is(err, ErrInvalidLogin):
+			invalidCount++
+		case errors.As(err, &lk):
+			lockedCount++
+		default:
+			t.Fatalf("request %d: unexpected error %v", i, err)
+		}
+	}
+	if invalidCount != FreeAttempts || lockedCount != total-FreeAttempts {
+		t.Fatalf("results: invalid=%d locked=%d, want invalid=%d locked=%d", invalidCount, lockedCount, FreeAttempts, total-FreeAttempts)
+	}
+
+	// Also verify the race where 4 failures already exist and a wrong-password
+	// attempt is in flight: a concurrent right-password attempt cannot sneak past.
+	svc2, _ := newLockoutTestService(t)
+	svc2.limiter = newIPLimiter(100, 5*time.Minute)
+	svc2.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		return encoded != dummyHash && pw == "alice-password-1", nil
+	})
+	for i := 0; i < FreeAttempts-1; i++ {
+		if _, _, err := svc2.Login(ctx, "alice", "wrong-pass", "203.0.113.88", "ua"); !errors.Is(err, ErrInvalidLogin) {
+			t.Fatalf("prime %d: %v", i, err)
+		}
+	}
+	inCheck := make(chan struct{})
+	unblock := make(chan struct{})
+	svc2.SetPasswordChecker(func(pw, encoded string) (bool, error) {
+		if pw == "wrong-pass" {
+			close(inCheck)
+			<-unblock
+		}
+		return encoded != dummyHash && pw == "alice-password-1", nil
+	})
+	wrongDone := make(chan error, 1)
+	go func() {
+		_, _, err := svc2.Login(ctx, "alice", "wrong-pass", "203.0.113.88", "ua")
+		wrongDone <- err
+	}()
+	<-inCheck
+
+	var lk *LockedError
+	if _, _, err := svc2.Login(ctx, "alice", "alice-password-1", "203.0.113.88", "ua"); !errors.As(err, &lk) {
+		close(unblock)
+		<-wrongDone
+		t.Fatalf("concurrent right-password attempt while 5th wrong attempt is in flight must be locked, got %v", err)
+	}
+	close(unblock)
+	if err := <-wrongDone; !errors.Is(err, ErrInvalidLogin) {
+		t.Fatalf("5th wrong attempt: got %v, want ErrInvalidLogin", err)
 	}
 }

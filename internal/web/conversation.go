@@ -7640,7 +7640,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	switch {
 	case what == "reply":
 		useSem := false
-		if front.agent == "claude" && !b.Fill && text == "" && len(b.Keys) > 0 && s.corraldSupportsSemanticGate(sess) {
+		semAvailable := front.agent == "claude" && !b.Fill && text == "" && len(b.Keys) > 0 && s.corraldSupportsSemanticGate(sess)
+		_, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
+		if semAvailable {
 			if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 				useSem = true
 				semExpected = semEntry.sem
@@ -7653,6 +7655,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				instID := semEntry.instanceID
 				instStatus := semEntry.instanceStatus
+				instToolName := semEntry.toolName
+				instToolInput := semEntry.toolInput
+				instToolCWD := semEntry.toolCWD
 				if strings.TrimSpace(semEntry.sem.AgentType) != "" || semEntry.releasedSubagentID != "" {
 					// Always re-verify released subagent records live right
 					// before sending keys so expired, consumed, ended, or newly
@@ -7667,6 +7672,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					fresh := s.resolveClaudePromptInstance(ctx, sess, logPath, semEntry.sem)
 					instID = fresh.ID
 					instStatus = fresh.Status
+					instToolName = fresh.ToolName
+					instToolInput = fresh.ToolInput
+					instToolCWD = fresh.CWD
 				}
 				wantInst := strings.TrimSpace(b.InstanceID)
 				if wantInst != "" && instID != "" && wantInst != instID {
@@ -7690,6 +7698,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if releasedSubagentID == "" && (semEntry.contentMismatch || (instToolName != "" && !convo.ClaudeToolInputMatchesPrompt(instToolName, instToolInput, instToolCWD, semEntry.sem))) {
+					ended.Done()
+					reason = "prompt_content_mismatch"
+					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+						"detail":     "prompt_content_mismatch",
+						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+					})
+					return
+				}
 				if keysHasEnter(b.Keys) {
 					wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
 					if rerr != nil || wantTarget == "" {
@@ -7711,6 +7728,50 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 		}
 		if !useSem {
+			if strings.TrimSpace(b.InstanceID) != "" {
+				ended.Done()
+				detail := "semantic_unavailable"
+				if front.agent == "claude" && !s.corraldSupportsSemanticGate(sess) {
+					detail = "corrald_unavailable"
+				} else if semAvailable && !hadSemCache {
+					detail = "screen_cache_expired"
+				}
+				reason = detail
+				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
+				return
+			}
+			if front.agent == "claude" && !b.Fill {
+				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil && strings.TrimSpace(semEntry.sem.AgentType) == "" {
+					if semEntry.contentMismatch {
+						replyPromptStruct = semEntry.sem
+						replyPromptRegion = semEntry.sem.RegionText
+						ended.Done()
+						reason = "prompt_content_mismatch"
+						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+							"detail":     "prompt_content_mismatch",
+							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+						})
+						return
+					}
+					logPath := front.log
+					if logPath == "" {
+						logPath = semEntry.logPath
+					}
+					if logPath != "" {
+						if logMatch := s.resolveClaudePromptInstance(ctx, sess, logPath, semEntry.sem); logMatch.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(logMatch.ToolName, logMatch.ToolInput, logMatch.CWD, semEntry.sem) {
+							replyPromptStruct = semEntry.sem
+							replyPromptRegion = semEntry.sem.RegionText
+							ended.Done()
+							reason = "prompt_content_mismatch"
+							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+								"detail":     "prompt_content_mismatch",
+								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+							})
+							return
+						}
+					}
+				}
+			}
 			gate = "reply:" + b.Digest
 			if front.agent == "claude" {
 				if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
@@ -7757,6 +7818,20 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					reason = "no_screen"
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
+				}
+				if front.agent == "claude" && front.log != "" {
+					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed && strings.TrimSpace(liveSem.AgentType) == "" {
+						if logMatch := s.resolveClaudePromptInstance(ctx, sess, front.log, liveSem); logMatch.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(logMatch.ToolName, logMatch.ToolInput, logMatch.CWD, liveSem) {
+							replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
+							ended.Done()
+							reason = "prompt_content_mismatch"
+							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+								"detail":     "prompt_content_mismatch",
+								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+							})
+							return
+						}
+					}
 				}
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 				if !ok {
@@ -8176,7 +8251,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		canRetry := err != nil && !errors.Is(err, gw.ErrUnknownResult) &&
 			(refusalMeta == nil || (refusalMeta.KeysSent == 0 && !refusalMeta.Retried)) &&
 			errors.As(err, &firstExit) && (firstExit.Status == 10 || firstExit.Status == 21) &&
-			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
+			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "prompt_content_mismatch" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
 		if canRetry && semExpected != nil && semInstanceID != "" {
 			// Re-verify instance + semantic state before retrying ONCE (strictly 0 keys sent).
 			instMatch, _ := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, semLogPath, semExpected)
@@ -8315,6 +8390,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			case "instance_changed":
 				reason = "instance_changed"
 				writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+				return
+			case "prompt_content_mismatch":
+				reason = "prompt_content_mismatch"
+				writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+					"detail":     "prompt_content_mismatch",
+					"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+				})
 				return
 			case "prompt_changed":
 				reason = "prompt_changed"

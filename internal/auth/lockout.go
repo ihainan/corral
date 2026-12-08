@@ -41,6 +41,7 @@ const (
 	maxFailureEntries        = 50000
 	maxGlobalFailureAccounts = 20000
 	maxGlobalFailureHistory  = 64
+	lockoutPruneBatch        = 16
 )
 
 // normalizeUsername folds a username the same way SQLite's COLLATE NOCASE
@@ -79,6 +80,13 @@ func normalizeSourceIP(raw string) string {
 	return s
 }
 
+func lockoutDuration(failures int) time.Duration {
+	if failures < FreeAttempts {
+		return 0
+	}
+	return min(time.Minute<<min(failures-FreeAttempts, 4), MaxLockout)
+}
+
 type failPairKey struct {
 	user string
 	ip   string
@@ -89,9 +97,20 @@ func makePairKey(user, ip string) failPairKey {
 }
 
 type failPairEntry struct {
+	key         failPairKey
 	failures    int
+	inFlight    int
 	lastFail    time.Time
 	lockedUntil time.Time
+	prev, next  *failPairEntry
+	inList      bool
+}
+
+type globalFailEntry struct {
+	user       string
+	times      []time.Time
+	prev, next *globalFailEntry
+	inList     bool
 }
 
 // userGate serializes password verification for one normalized username while
@@ -102,14 +121,33 @@ type userGate struct {
 	refs int
 }
 
+// loginAttempt is a reserved attempt slot for a (username, source) pair.
+// Exactly one of fail, succeed, or release must be called; extra calls are no-ops.
+type loginAttempt struct {
+	tracker    *loginTracker
+	key        failPairKey
+	entry      *failPairEntry
+	isOverflow bool
+	done       bool
+}
+
 // loginTracker tracks failed sign-ins in memory per (normalized username, source
-// bucket) and globally per normalized username, with bounded size and
-// time-window decay. Existing and nonexistent usernames share the exact same
-// tracking and serialization rules.
+// bucket) and globally per normalized username, with bounded size, shared
+// overflow buckets (never evicting active/locked entries), atomic in-flight
+// reservation, and amortized O(1) expiration cleanup. Existing and nonexistent
+// usernames share the exact same tracking and serialization rules.
 type loginTracker struct {
-	mu        sync.Mutex
-	pairs     map[failPairKey]*failPairEntry
-	global    map[string][]time.Time
+	mu           sync.Mutex
+	pairs        map[failPairKey]*failPairEntry
+	pairHead     *failPairEntry
+	pairTail     *failPairEntry
+	overflowPair failPairEntry
+
+	global         map[string]*globalFailEntry
+	globalHead     *globalFailEntry
+	globalTail     *globalFailEntry
+	overflowGlobal []time.Time
+
 	gates     map[string]*userGate
 	maxPairs  int
 	maxGlobal int
@@ -118,15 +156,315 @@ type loginTracker struct {
 func newLoginTracker() *loginTracker {
 	return &loginTracker{
 		pairs:     map[failPairKey]*failPairEntry{},
-		global:    map[string][]time.Time{},
+		global:    map[string]*globalFailEntry{},
 		gates:     map[string]*userGate{},
 		maxPairs:  maxFailureEntries,
 		maxGlobal: maxGlobalFailureAccounts,
 	}
 }
 
+func (t *loginTracker) ensureInitLocked() {
+	if t.pairs == nil {
+		t.pairs = map[failPairKey]*failPairEntry{}
+	}
+	if t.global == nil {
+		t.global = map[string]*globalFailEntry{}
+	}
+	if t.gates == nil {
+		t.gates = map[string]*userGate{}
+	}
+}
+
 func (t *loginTracker) isPairExpired(e *failPairEntry, now time.Time) bool {
-	return !e.lockedUntil.After(now) && !now.Before(e.lastFail.Add(FailureDecayWindow))
+	if e.inFlight > 0 || e.lockedUntil.After(now) {
+		return false
+	}
+	return e.lastFail.IsZero() || !now.Before(e.lastFail.Add(FailureDecayWindow))
+}
+
+func (t *loginTracker) unlinkPairLocked(e *failPairEntry) {
+	if !e.inList {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		t.pairHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		t.pairTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	e.inList = false
+}
+
+func (t *loginTracker) pushPairTailLocked(e *failPairEntry) {
+	if e.inList {
+		t.unlinkPairLocked(e)
+	}
+	e.prev = t.pairTail
+	e.next = nil
+	if t.pairTail != nil {
+		t.pairTail.next = e
+	} else {
+		t.pairHead = e
+	}
+	t.pairTail = e
+	e.inList = true
+}
+
+func (t *loginTracker) removePairLocked(k failPairKey, e *failPairEntry) {
+	delete(t.pairs, k)
+	t.unlinkPairLocked(e)
+}
+
+func (t *loginTracker) prunePairsBatchLocked(now time.Time, limit int) {
+	cur := t.pairHead
+	checked := 0
+	for cur != nil && checked < limit {
+		next := cur.next
+		checked++
+		if cur.inFlight > 0 {
+			cur = next
+			continue
+		}
+		if t.isPairExpired(cur, now) {
+			t.removePairLocked(cur.key, cur)
+			cur = next
+			continue
+		}
+		// Entries are appended/moved to the tail in non-decreasing lastFail order,
+		// so once we reach an active idle entry the rest are also non-expired.
+		break
+	}
+}
+
+func (t *loginTracker) unlinkGlobalLocked(e *globalFailEntry) {
+	if !e.inList {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		t.globalHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		t.globalTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	e.inList = false
+}
+
+func (t *loginTracker) pushGlobalTailLocked(e *globalFailEntry) {
+	if e.inList {
+		t.unlinkGlobalLocked(e)
+	}
+	e.prev = t.globalTail
+	e.next = nil
+	if t.globalTail != nil {
+		t.globalTail.next = e
+	} else {
+		t.globalHead = e
+	}
+	t.globalTail = e
+	e.inList = true
+}
+
+func (t *loginTracker) removeGlobalLocked(user string, e *globalFailEntry) {
+	delete(t.global, user)
+	t.unlinkGlobalLocked(e)
+}
+
+func (t *loginTracker) pruneGlobalBatchLocked(now time.Time, limit int) {
+	cutoff := now.Add(-GlobalFailureWindow)
+	cur := t.globalHead
+	checked := 0
+	for cur != nil && checked < limit {
+		next := cur.next
+		checked++
+		if len(cur.times) == 0 || !cur.times[len(cur.times)-1].After(cutoff) {
+			t.removeGlobalLocked(cur.user, cur)
+			cur = next
+			continue
+		}
+		break
+	}
+}
+
+func (t *loginTracker) pairLockedUntilLocked(e *failPairEntry, now time.Time) (time.Time, bool) {
+	if e == nil {
+		return time.Time{}, false
+	}
+	if e.lockedUntil.After(now) {
+		return e.lockedUntil, true
+	}
+	if e.failures < FreeAttempts {
+		if total := e.failures + e.inFlight; total >= FreeAttempts {
+			return now.Add(lockoutDuration(total)), true
+		}
+		return time.Time{}, false
+	}
+	// Previous lockout window has expired (not yet decayed): allow at most one
+	// in-flight check at a time so concurrent attempts cannot bypass the next lock.
+	if e.inFlight > 0 {
+		return now.Add(lockoutDuration(e.failures + e.inFlight)), true
+	}
+	return time.Time{}, false
+}
+
+func (t *loginTracker) resetOverflowIfExpiredLocked(now time.Time) {
+	if t.isPairExpired(&t.overflowPair, now) {
+		t.overflowPair.failures = 0
+		t.overflowPair.lastFail = time.Time{}
+		t.overflowPair.lockedUntil = time.Time{}
+	}
+}
+
+// beginAttempt atomically checks whether (user, ip) is locked or has already
+// reached its attempt quota (including in-flight checks) and, if allowed,
+// reserves one in-flight slot before password verification runs.
+func (t *loginTracker) beginAttempt(user, ip string, now time.Time) (*loginAttempt, time.Time, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ensureInitLocked()
+	t.prunePairsBatchLocked(now, lockoutPruneBatch)
+
+	k := makePairKey(user, ip)
+	e := t.pairs[k]
+	if e != nil && t.isPairExpired(e, now) {
+		t.removePairLocked(k, e)
+		e = nil
+	}
+
+	isOverflow := false
+	if e == nil && t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
+		t.resetOverflowIfExpiredLocked(now)
+		e = &t.overflowPair
+		isOverflow = true
+	}
+
+	if until, locked := t.pairLockedUntilLocked(e, now); locked {
+		return nil, until, true
+	}
+
+	if e == nil {
+		e = &failPairEntry{key: k}
+		t.pairs[k] = e
+		t.pushPairTailLocked(e)
+	}
+	e.inFlight++
+	return &loginAttempt{
+		tracker:    t,
+		key:        k,
+		entry:      e,
+		isOverflow: isOverflow,
+	}, time.Time{}, false
+}
+
+// explicitLockoutUntil reports whether the reserved pair entry has an active
+// lockout window at now (ignoring this attempt's own in-flight reservation).
+func (a *loginAttempt) explicitLockoutUntil(now time.Time) (time.Time, bool) {
+	if a == nil {
+		return time.Time{}, false
+	}
+	t := a.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.entry.lockedUntil.After(now) {
+		return a.entry.lockedUntil, true
+	}
+	return time.Time{}, false
+}
+
+// release frees an in-flight reservation without recording failure or clearing
+// existing failure history (used on ErrBusy, cancellation, disabled accounts, or
+// pending MFA).
+func (a *loginAttempt) release() {
+	if a == nil {
+		return
+	}
+	t := a.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
+	e := a.entry
+	if e.inFlight > 0 {
+		e.inFlight--
+	}
+	if !a.isOverflow && t.pairs[a.key] == e && e.inFlight == 0 && e.failures == 0 && e.lockedUntil.IsZero() {
+		t.removePairLocked(a.key, e)
+	}
+}
+
+// succeed frees an in-flight reservation and resets failure state for a normal
+// (non-overflow) pair entry. Overflow bucket failures are not cleared by a
+// single successful login so unrelated sources cannot reset shared overflow state.
+func (a *loginAttempt) succeed() {
+	if a == nil {
+		return
+	}
+	t := a.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
+	e := a.entry
+	if e.inFlight > 0 {
+		e.inFlight--
+	}
+	if !a.isOverflow && t.pairs[a.key] == e {
+		e.failures = 0
+		e.lastFail = time.Time{}
+		e.lockedUntil = time.Time{}
+		if e.inFlight == 0 {
+			t.removePairLocked(a.key, e)
+		}
+	}
+}
+
+// fail converts an in-flight reservation into a recorded failed attempt and
+// updates both per-(user, ip) backoff and global per-username failure history.
+func (a *loginAttempt) fail(now time.Time) {
+	if a == nil {
+		return
+	}
+	t := a.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
+	e := a.entry
+	if e.inFlight > 0 {
+		e.inFlight--
+	}
+	if !a.isOverflow && t.pairs[a.key] != e {
+		// Entry was explicitly cleared (e.g. admin password reset) while in flight.
+		return
+	}
+	e.failures++
+	e.lastFail = now
+	if wait := lockoutDuration(e.failures); wait > 0 {
+		if until := now.Add(wait); until.After(e.lockedUntil) {
+			e.lockedUntil = until
+		}
+	}
+	if !a.isOverflow {
+		t.pushPairTailLocked(e)
+	}
+	t.recordGlobalFailureLocked(a.key.user, now)
 }
 
 // lockoutUntil reports whether (user, ip) is currently locked and when the lock
@@ -134,53 +472,96 @@ func (t *loginTracker) isPairExpired(e *failPairEntry, now time.Time) bool {
 func (t *loginTracker) lockoutUntil(user, ip string, now time.Time) (time.Time, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.ensureInitLocked()
+	t.prunePairsBatchLocked(now, lockoutPruneBatch)
+
 	k := makePairKey(user, ip)
 	e := t.pairs[k]
-	if e == nil {
-		return time.Time{}, false
+	if e != nil && t.isPairExpired(e, now) {
+		t.removePairLocked(k, e)
+		e = nil
 	}
-	if e.lockedUntil.After(now) {
-		return e.lockedUntil, true
+	if e == nil && t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
+		t.resetOverflowIfExpiredLocked(now)
+		e = &t.overflowPair
 	}
-	if t.isPairExpired(e, now) {
-		delete(t.pairs, k)
-	}
-	return time.Time{}, false
+	return t.pairLockedUntilLocked(e, now)
 }
 
 // recordFailure records one failed sign-in attempt for (user, ip).
 func (t *loginTracker) recordFailure(user, ip string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.ensureInitLocked()
+	t.prunePairsBatchLocked(now, lockoutPruneBatch)
+
 	k := makePairKey(user, ip)
 	e := t.pairs[k]
 	if e != nil && t.isPairExpired(e, now) {
-		delete(t.pairs, k)
+		t.removePairLocked(k, e)
 		e = nil
 	}
+	isOverflow := false
 	if e == nil {
-		t.evictPairsLocked(now)
-		e = &failPairEntry{}
-		t.pairs[k] = e
+		if t.maxPairs > 0 && len(t.pairs) >= t.maxPairs {
+			t.resetOverflowIfExpiredLocked(now)
+			e = &t.overflowPair
+			isOverflow = true
+		} else {
+			e = &failPairEntry{key: k}
+			t.pairs[k] = e
+		}
 	}
 	e.failures++
 	e.lastFail = now
-	if e.failures >= FreeAttempts {
-		wait := min(time.Minute<<min(e.failures-FreeAttempts, 4), MaxLockout)
+	if wait := lockoutDuration(e.failures); wait > 0 {
 		if until := now.Add(wait); until.After(e.lockedUntil) {
 			e.lockedUntil = until
 		}
 	}
+	if !isOverflow {
+		t.pushPairTailLocked(e)
+	}
+	t.recordGlobalFailureLocked(user, now)
+}
 
-	recent := t.pruneGlobalLocked(user, now)
-	if len(recent) == 0 {
-		t.evictGlobalLocked(now)
+func pruneTimes(list []time.Time, cutoff time.Time) []time.Time {
+	if len(list) == 0 {
+		return nil
 	}
-	recent = append(recent, now)
-	if len(recent) > maxGlobalFailureHistory {
-		recent = append([]time.Time(nil), recent[len(recent)-maxGlobalFailureHistory:]...)
+	out := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			out = append(out, ts)
+		}
 	}
-	t.global[user] = recent
+	return out
+}
+
+func appendCappedTime(list []time.Time, now time.Time) []time.Time {
+	list = append(list, now)
+	if len(list) > maxGlobalFailureHistory {
+		list = append([]time.Time(nil), list[len(list)-maxGlobalFailureHistory:]...)
+	}
+	return list
+}
+
+func (t *loginTracker) recordGlobalFailureLocked(user string, now time.Time) {
+	t.pruneGlobalBatchLocked(now, lockoutPruneBatch)
+	cutoff := now.Add(-GlobalFailureWindow)
+	ge := t.global[user]
+	if ge != nil {
+		ge.times = appendCappedTime(pruneTimes(ge.times, cutoff), now)
+		t.pushGlobalTailLocked(ge)
+		return
+	}
+	if t.maxGlobal > 0 && len(t.global) >= t.maxGlobal {
+		t.overflowGlobal = appendCappedTime(pruneTimes(t.overflowGlobal, cutoff), now)
+		return
+	}
+	ge = &globalFailEntry{user: user, times: []time.Time{now}}
+	t.global[user] = ge
+	t.pushGlobalTailLocked(ge)
 }
 
 // globalDelay returns the extra delay to apply for user based on recent
@@ -188,16 +569,30 @@ func (t *loginTracker) recordFailure(user, ip string, now time.Time) {
 func (t *loginTracker) globalDelay(user string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	recent := t.pruneGlobalLocked(user, now)
-	if len(recent) == 0 {
-		delete(t.global, user)
+	t.ensureInitLocked()
+	t.pruneGlobalBatchLocked(now, lockoutPruneBatch)
+
+	cutoff := now.Add(-GlobalFailureWindow)
+	if ge := t.global[user]; ge != nil {
+		ge.times = pruneTimes(ge.times, cutoff)
+		if len(ge.times) == 0 {
+			t.removeGlobalLocked(user, ge)
+			return 0
+		}
+		return computeGlobalDelay(len(ge.times))
+	}
+	if t.maxGlobal > 0 && len(t.global) >= t.maxGlobal {
+		t.overflowGlobal = pruneTimes(t.overflowGlobal, cutoff)
+		return computeGlobalDelay(len(t.overflowGlobal))
+	}
+	return 0
+}
+
+func computeGlobalDelay(n int) time.Duration {
+	if n < GlobalDelayThreshold {
 		return 0
 	}
-	t.global[user] = recent
-	if len(recent) < GlobalDelayThreshold {
-		return 0
-	}
-	d := GlobalDelayStep * time.Duration(len(recent)-GlobalDelayThreshold+1)
+	d := GlobalDelayStep * time.Duration(n-GlobalDelayThreshold+1)
 	return min(d, GlobalDelayMax)
 }
 
@@ -269,7 +664,15 @@ func (t *loginTracker) acquireUserGate(ctx context.Context, user string, waitLim
 // successful sign-in from that source.
 func (t *loginTracker) resetPair(user, ip string) {
 	t.mu.Lock()
-	delete(t.pairs, makePairKey(user, ip))
+	k := makePairKey(user, ip)
+	if e := t.pairs[k]; e != nil {
+		e.failures = 0
+		e.lastFail = time.Time{}
+		e.lockedUntil = time.Time{}
+		if e.inFlight == 0 {
+			t.removePairLocked(k, e)
+		}
+	}
 	t.mu.Unlock()
 }
 
@@ -277,80 +680,15 @@ func (t *loginTracker) resetPair(user, ip string) {
 // administrator password reset).
 func (t *loginTracker) resetUser(user string) {
 	t.mu.Lock()
-	for k := range t.pairs {
+	for k, e := range t.pairs {
 		if k.user == user {
-			delete(t.pairs, k)
+			t.removePairLocked(k, e)
 		}
 	}
-	delete(t.global, user)
+	if ge := t.global[user]; ge != nil {
+		t.removeGlobalLocked(user, ge)
+	}
 	t.mu.Unlock()
-}
-
-func (t *loginTracker) pruneGlobalLocked(user string, now time.Time) []time.Time {
-	list := t.global[user]
-	if len(list) == 0 {
-		return nil
-	}
-	cutoff := now.Add(-GlobalFailureWindow)
-	out := list[:0]
-	for _, ts := range list {
-		if ts.After(cutoff) {
-			out = append(out, ts)
-		}
-	}
-	return out
-}
-
-func (t *loginTracker) evictPairsLocked(now time.Time) {
-	if len(t.pairs) < t.maxPairs {
-		return
-	}
-	for k, e := range t.pairs {
-		if t.isPairExpired(e, now) {
-			delete(t.pairs, k)
-		}
-	}
-	if len(t.pairs) < t.maxPairs {
-		return
-	}
-	var oldestKey failPairKey
-	var oldestTime time.Time
-	first := true
-	for k, e := range t.pairs {
-		if first || e.lastFail.Before(oldestTime) {
-			oldestKey, oldestTime, first = k, e.lastFail, false
-		}
-	}
-	if !first {
-		delete(t.pairs, oldestKey)
-	}
-}
-
-func (t *loginTracker) evictGlobalLocked(now time.Time) {
-	if len(t.global) < t.maxGlobal {
-		return
-	}
-	cutoff := now.Add(-GlobalFailureWindow)
-	for user, list := range t.global {
-		if len(list) == 0 || !list[len(list)-1].After(cutoff) {
-			delete(t.global, user)
-		}
-	}
-	if len(t.global) < t.maxGlobal {
-		return
-	}
-	var oldestUser string
-	var oldestTime time.Time
-	first := true
-	for user, list := range t.global {
-		last := list[len(list)-1]
-		if first || last.Before(oldestTime) {
-			oldestUser, oldestTime, first = user, last, false
-		}
-	}
-	if !first {
-		delete(t.global, oldestUser)
-	}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

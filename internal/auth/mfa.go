@@ -232,10 +232,12 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 	}
 	normUser := normalizeUsername(u.Username)
 	normIP := normalizeSourceIP(ip)
-	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
+	attempt, until, locked := s.failures().beginAttempt(normUser, normIP, now)
+	if locked {
 		release(false)
 		return u, "", lockedError(until, now)
 	}
+	defer attempt.release()
 	if u.Disabled || u.PasswordHash() != c.pwHash {
 		release(true)
 		return nil, "", ErrChallengeGone
@@ -252,12 +254,11 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		}
 		release(false)
 		if errors.Is(err, ErrBadCode) {
-			s.failures().recordFailure(normUser, normIP, s.Now())
+			attempt.fail(s.Now())
 		}
 		return u, "", err
 	}
 	release(true)
-	s.failures().resetPair(normUser, normIP)
 	tok, thash, err := NewToken()
 	if err != nil {
 		return nil, "", err
@@ -271,6 +272,7 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		}
 		return nil, "", err
 	}
+	attempt.succeed()
 	return u, tok, nil
 }
 

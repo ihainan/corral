@@ -202,6 +202,10 @@ type semScreenEntry struct {
 	sem                *convo.PromptSemantic
 	instanceID         string
 	instanceStatus     convo.InstanceStatus
+	toolName           string
+	toolInput          json.RawMessage
+	toolCWD            string
+	contentMismatch    bool
 	releasedSubagentID string
 	logPath            string
 	at                 time.Time
