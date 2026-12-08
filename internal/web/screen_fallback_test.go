@@ -11,7 +11,7 @@ import (
 func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T) {
 	h := newHarness(t)
 	var logBuf bytes.Buffer
-	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	h.srv.screenFallbacks.nowFn = func() time.Time { return now }
@@ -169,7 +169,7 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
 	h := newHarness(t)
 	var logBuf bytes.Buffer
-	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
 	now := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
 	h.srv.screenFallbacks.nowFn = func() time.Time { return now }
@@ -241,4 +241,16 @@ func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
 	if gotLen > screenFallbackMaxEntries {
 		t.Fatalf("dedup map exceeded cap: %d > %d", gotLen, screenFallbackMaxEntries)
 	}
+}
+
+// noTimeLogOpts drops the timestamp from captured logs: the leak checks above
+// look for digit strings such as "42", which a time like 08:35:42 would match.
+var noTimeLogOpts = &slog.HandlerOptions{
+	Level: slog.LevelInfo,
+	ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if len(groups) == 0 && a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	},
 }
