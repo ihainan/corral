@@ -30,6 +30,10 @@ const (
 	stepSubscribe = "subscribe"
 	stepStream    = "stream"
 	stepRefresh   = "refresh"
+
+	// resubscribeAwaitSlot bounds how long a watcher waits for a closing
+	// watch-channel slot when resubscribing after a normal pane-set change.
+	resubscribeAwaitSlot = 2 * time.Second
 )
 
 type watchError struct {
@@ -82,6 +86,7 @@ type Watcher struct {
 	refreshRetryMax  time.Duration                                  // defaults to 10 * time.Second; overridden in tests
 	refreshGiveUp    time.Duration                                  // defaults to 20 * time.Second; overridden in tests
 	kickSettle       time.Duration                                  // defaults to 250 * time.Millisecond; overridden in tests
+	resubscribeAwait time.Duration                                  // defaults to resubscribeAwaitSlot; overridden in tests
 	nowFunc          func() time.Time                               // defaults to time.Now; overridden in tests
 	retryTimerFunc   func(time.Duration) (<-chan time.Time, func()) // defaults to time.NewTimer; overridden in tests
 
@@ -159,10 +164,15 @@ func (w *Watcher) Run(ctx context.Context) {
 	if capBackoff <= 0 {
 		capBackoff = time.Minute
 	}
+	resubAwait := w.resubscribeAwait
+	if resubAwait <= 0 {
+		resubAwait = resubscribeAwaitSlot
+	}
 	backoff := base
 	var (
 		failCount   int
 		firstFailAt time.Time
+		awaitSlot   time.Duration
 	)
 	onConnected := func() {
 		if failCount == 0 {
@@ -188,9 +198,14 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 	for ctx.Err() == nil {
 		began := time.Now()
-		err := w.once(ctx, onConnected)
+		err := w.once(ctx, onConnected, awaitSlot)
 		if ctx.Err() != nil {
 			return
+		}
+		if err == nil {
+			awaitSlot = resubAwait
+		} else {
+			awaitSlot = 0
 		}
 		// A connection that ran a while before it ended starts the waits over.
 		if err == nil || time.Since(began) > 30*time.Second {
@@ -241,8 +256,8 @@ func (w *Watcher) Run(ctx context.Context) {
 
 // once refreshes the snapshot, subscribes, and returns when the pane set changes
 // (so the per-pane subscriptions are rebuilt) or the stream breaks.
-func (w *Watcher) once(ctx context.Context, onConnected func()) error {
-	snap, err := w.refresh(ctx)
+func (w *Watcher) once(ctx context.Context, onConnected func(), awaitSlot time.Duration) error {
+	snap, err := w.refresh(ctx, awaitSlot)
 	if err != nil {
 		return err
 	}
@@ -261,7 +276,7 @@ func (w *Watcher) once(ctx context.Context, onConnected func()) error {
 		extSubs = append(extSubs, perPane)
 	}
 
-	ev, err := DialWatch(ctx, w.client, w.socketPath)
+	ev, err := DialWatchWait(ctx, w.client, w.socketPath, awaitSlot)
 	if err != nil {
 		return &watchError{step: stepDial, err: err}
 	}
@@ -273,7 +288,7 @@ func (w *Watcher) once(ctx context.Context, onConnected func()) error {
 		}
 		// Older herdr versions reject newer subscription types (pane.moved / pane.updated)
 		// and close the connection after an error: re-Dial cleanly with legacy subscriptions.
-		ev, err = DialWatch(ctx, w.client, w.socketPath)
+		ev, err = DialWatchWait(ctx, w.client, w.socketPath, awaitSlot)
 		if err != nil {
 			return &watchError{step: stepDial, err: err}
 		}
@@ -382,7 +397,7 @@ func (w *Watcher) refreshWithRetry(ctx context.Context, errc <-chan error) (*Sna
 		attempts  int
 	)
 	for {
-		s, err := w.refresh(ctx)
+		s, err := w.refresh(ctx, 0)
 		if err == nil {
 			return s, nil
 		}
@@ -447,8 +462,8 @@ func (w *Watcher) refreshWithRetry(ctx context.Context, errc <-chan error) (*Sna
 	}
 }
 
-func (w *Watcher) refresh(ctx context.Context) (*Snapshot, error) {
-	c, err := DialWatch(ctx, w.client, w.socketPath)
+func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapshot, error) {
+	c, err := DialWatchWait(ctx, w.client, w.socketPath, awaitSlot)
 	if err != nil {
 		return nil, &watchError{step: stepDial, err: err}
 	}
