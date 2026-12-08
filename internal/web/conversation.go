@@ -5725,7 +5725,7 @@ if [ "$len" != keys ]; then cat >"$f" || exit 4; fi
 _lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)` + lockSockTag + `"
 _u=$(id -u 2>/dev/null)
 _d1= _d2=
-if [ -n "$_u" ]; then _d1="` + convoSystemRunBase + `/$_u"; fi
+if [ -n "$_u" ]; then _d1=` + sshx.QuoteShell(convoSystemRunBase) + `"/$_u"; fi
 if [ -n "${HOME:-}" ]; then _d2="$HOME/.local/state/corral/run"; fi
 _locked=0 _n=0
 _lock_one() {

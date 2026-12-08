@@ -133,8 +133,10 @@ func TestForkFindCodexHomes(t *testing.T) {
 // A message queued after Codex's turn: its length read as said ("5~": five
 // bytes, Tab in Enter's place), the script going on past it.
 func TestQueueLengthRead(t *testing.T) {
+	dir := t.TempDir()
 	cmd := convoGatedQueueCommand("cfree", "tmux", "s", "%0", "", 1, 1, "sid", 5, nil, 0)
 	c := exec.Command("sh", "-c", cmd)
+	c.Env = append(os.Environ(), "HOME="+dir, "XDG_RUNTIME_DIR="+dir)
 	c.Stdin = strings.NewReader("hello")
 	err := c.Run()
 	var ee *exec.ExitError

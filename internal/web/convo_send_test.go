@@ -187,7 +187,7 @@ func TestConvoSendCommandChecksFirst(t *testing.T) {
 	run := func(text string, length int, pid, st int64) int {
 		cmd := convoSendCommand("herdr", "", "p1", "/run/x.sock", pid, st, sidA, length, nil, 0)
 		c := exec.Command("sh", "-c", cmd) // (as the host runs it)
-		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
 		c.Stdin = strings.NewReader(text)
 		err := c.Run()
 		var ee *exec.ExitError
@@ -269,7 +269,7 @@ func TestConvoPasteParts(t *testing.T) {
 		cmd := convoGatedCommand("", "herdr", "", "p1", "/run/x.sock", int64(agent.Process.Pid), start, sidA, 0, nil, 0)
 		cmd = strings.Replace(cmd, " 0 '/run/x.sock'", " "+lens+" '/run/x.sock'", 1) // (the length as convoGatedPasteCommand gives it, or not)
 		c := exec.Command("sh", "-c", cmd)
-		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "TMPDIR="+tmp)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir, "TMPDIR="+tmp)
 		c.Stdin = strings.NewReader(text)
 		err := c.Run()
 		var ee *exec.ExitError
@@ -335,7 +335,7 @@ func TestConvoFillLength(t *testing.T) {
 	}
 	run := func(text, n string) int {
 		c := exec.Command("sh", "-c", strings.Replace(cmd, " 5- '/run/x.sock'", " "+n+" '/run/x.sock'", 1))
-		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
 		c.Stdin = strings.NewReader(text)
 		err := c.Run()
 		var ee *exec.ExitError
