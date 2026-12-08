@@ -5,6 +5,19 @@
 // against what its log says it asked, and where each key would go; anything
 // not drawn as known is 'unknown' (the screen itself is shown then).
 
+import {
+  checkDecorativeTail,
+  isAskKeyHintLine,
+  isBlankLine,
+  isBoxBotLine,
+  isBoxLine,
+  isBoxTopLine,
+  isPreviewCutLine,
+  isRuleLine,
+  isScrollHint,
+  stripBar,
+} from './screenDecor'
+
 export interface ScreenOption {
   n: number // its number, the key that moves to it (or picks it)
   label: string
@@ -53,12 +66,12 @@ const isTabLine = (l: string) => isMultiTabLine(l) || loneTabLine.test(l)
 // H; 11-24).
 function findTabTop(lines: string[], hint: number): number {
   const ruled = (i: number) => {
-    for (let j = i - 1; j >= 0; j--) if (lines[j].trim()) return rule.test(lines[j])
+    for (let j = i - 1; j >= 0; j--) if (!isBlankLine(lines[j])) return isRuleLine(lines[j]) || isBoxTopLine(lines[j])
     return false
   }
   const latest = (ok: (l: string, i: number) => boolean) => lines.findLastIndex((l, i) => i < hint && ok(l, i))
   const endsBetween = (a: number, b: number, choices: boolean) =>
-    lines.slice(a + 1, b).some((l) => rule.test(l) || titledRule(l) || /^\s*Review your answers\s*$/.test(l) || hintLine(l) || (choices && optionLine.test(besideAt(l))))
+    lines.slice(a + 1, b).some((l) => isRuleLine(l) || isBoxTopLine(l) || /^\s*Review your answers\s*$/.test(l) || isAskKeyHintLine(l) || (choices && optionLine.test(besideAt(l))))
   const under = latest((l, i) => isTabLine(l) && ruled(i))
   const bar = latest((l) => multiTabLine.test(l))
   if (under >= 0) return bar > under && endsBetween(under, bar, false) ? bar : under
@@ -67,18 +80,8 @@ function findTabTop(lines: string[], hint: number): number {
   return endsBetween(bar, top, true) ? top : bar
 }
 const ownLabel = /^Type something\.?$/
-const rule = /^\s*[─━╌]{8,}\s*$/
-// Border rule with an embedded title/session name/hint between horizontal rule
-// characters (e.g. Claude Code's bottom border "────… ZGCAI 两院内部博客系统 ─").
-// Kept in parity with backend askHintRule; excludes cursor (❯) and preview cut (✂).
-const titledRule = (l: string) =>
-  !l.includes('❯') &&
-  !l.includes('✂') &&
-  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
-const scrollNote = /^[↑↓]\s+\d+\s+more\s+lines?$/
 const cjk = /[\u3000-\u9fff\uff00-\uffef]/
 const joinWrapped = (a: string, b: string) => (!a ? b : cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b)
-const stripBar = (l: string) => l.replace(/^\s*\u2502\s?/, '').trim()
 
 // Parse tab labels without splitting on "✔" inside a label such as "Color ✔ dark".
 function parseTabs(line: string): { label: string; answered: boolean }[] {
@@ -91,7 +94,6 @@ function parseTabs(line: string): { label: string; answered: boolean }[] {
 // (Words that ran to their column's edge: what is beside them, a preview's
 // box, begins at most 4 spaces after.)
 const previewBoxBesideRe = /\s{2,}(?:[┌╭][─━]+[┐╮]|[└╰][─━]+[┘╯]|[├┣][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫]|[├┣][─━]+.*[┤┫]|[│┃].*[│┃])\s*$/i
-const previewCutLineRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$/i
 
 const besideMatch = (s: string) => /\s{3,}[\u2500-\u257f]/.exec(s) ?? previewBoxBesideRe.exec(s)
 
@@ -136,11 +138,11 @@ function options(lines: string[], beside = false): ScreenOption[] {
         last &&
         words &&
         !/^[\u2500-\u257f]/.test(words) &&
-        !previewCutLineRe.test(words) &&
+        !isPreviewCutLine(words) &&
         !/^(?:❯\s*)?Submit$/.test(words) &&
         !/^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) &&
         !/^Notes: press n/.test(words) &&
-        !scrollNote.test(words) &&
+        !isScrollHint(words) &&
         (optIndent < 0 || indent <= optIndent + 8)
       ) {
         last.under = (last.under ?? '') + words
@@ -168,7 +170,7 @@ function described(lines: string[]): ScreenOption[] {
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || scrollNote.test(words) || previewCutLineRe.test(words) || l.search(/\S/) <= indent) continue
+    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || isScrollHint(l) || isPreviewCutLine(words) || l.search(/\S/) <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
   }
   return out
@@ -180,11 +182,11 @@ function described(lines: string[]): ScreenOption[] {
 // None where the screen does not show where it began.
 export function askLead(text: string): string[] {
   const lines = lastLines(text)
-  const hint = lines.findLastIndex((l, i) => /Enter to select/.test(l) && /navigate/.test(l + ' ' + (lines[i + 1] ?? '')))
+  const hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
   const top = hint >= 0 ? findTabTop(lines, hint) : -1
   if (hint < 0 || top < 0) return []
   // (The dialog's own rule over it, then the words; the person's message, ❯ or >, before them.)
-  const over = lines.slice(0, top).findLastIndex((l) => rule.test(l))
+  const over = lines.slice(0, top).findLastIndex((l) => isRuleLine(l) || isBoxTopLine(l))
   const end = over >= 0 ? over : top
   const asked = lines.slice(0, end).findLastIndex((l) => /^[❯>] \S/.test(l))
   if (asked < 0) return []
@@ -221,58 +223,71 @@ const whole = (o: ScreenOption[], cursorElsewhere = false) =>
 const contiguous = (o: ScreenOption[], cursorElsewhere = false) =>
   o.length > 0 && o[0].n >= 1 && o.every((x, i) => x.n === o[0].n + i) && o.filter((x) => x.cursor).length === (cursorElsewhere ? 0 : 1)
 
-// (Lines after a menu that are its own: known key hint segments, its file.
-// Anything else: the menu is not the last thing on the screen, so not what a
-// key would answer.)
-const hintSegments = [
-  /^shift\+tab to approve with this feedback$/i,
-  /^ctrl\+g to edit in Vim$/i,
-  /^Enter to (?:select|confirm)$/i,
-  /^(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to navigate$/i,
-  /^Tab to (?:switch questions|amend)$/i,
-  /^n to add notes$/i,
-  /^Esc to cancel$/i,
-]
-const hintLine = (l: string) => {
-  const s = l.trim()
-  if (!s) return false
-  // Plan dialogs may append a plan file path (which can contain spaces) after "ctrl+g to edit in Vim · ".
-  if (/^ctrl\+g to edit in Vim(?: · \S.*)?$/i.test(s)) return true
-  const parts = s.split(/\s*·\s*/).filter(Boolean)
-  return parts.length > 0 && parts.every((p) => hintSegments.some((h) => h.test(p)))
+export interface AskScreenFailure {
+  rule: string
+  lineIndex: number // 0-based index in lastLines(text), or -1
+  lineText: string
 }
-const tailOK = (rest: string[]) => rest.length <= 4 && rest.every((l) => !l.trim() || /^[\s\u2500-\u257f]+$/.test(l) || titledRule(l) || hintLine(l))
-const askHintTailOK = (tail: string[]) => {
-  if (tail.length === 0 || tail.length > 3) return false
-  if (tailOK(tail)) return true
-  const nonRule = tail.filter((l) => l.trim() && !/^[\s\u2500-\u257f]+$/.test(l) && !titledRule(l))
-  return nonRule.length > 0 && hintLine(nonRule.join(' '))
-}
+
+const isQuestionHintAt = (lines: string[], i: number) =>
+  /Enter to (?:select|submit)/i.test(lines[i]) && /(?:navigate|Space to toggle)/i.test(lines[i] + ' ' + (lines[i + 1] ?? ''))
 
 // Parse Claude Code's "Review your answers" page, which may appear with or
 // without "Ready to submit your answers?", with a leading "│" gutter and
 // multi-line wrapped questions/answers, scroll notes ("↑ 1 more line"), and
-// either no footer or known "Enter to select · ... · Esc to cancel" hints.
-function parseReview(lines: string[]): Extract<AskScreen, { kind: 'review' }> | null {
+// either no footer or known "Enter to select · ... · Esc to cancel" hints
+// plus decorative borders.
+function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'review' }> | null; fail?: AskScreenFailure } {
   const review = lines.findLastIndex((l) => /^\s*Review your answers\s*$/.test(l))
-  if (review < 0) return null
+  if (review < 0) return { screen: null }
   const rest = lines.slice(review + 1)
   // (A tab bar after "Review your answers" belongs to a newer question drawn below an old review in scrollback.)
-  if (rest.some((l) => isTabLine(l))) return null
+  if (rest.some((l) => isTabLine(l))) return { screen: null }
   const ready = rest.findIndex((l) => /Ready to submit your answers\?/.test(l))
   const firstOpt = rest.findIndex((l, i) => i > ready && optionLine.test(besideAt(l)))
-  if (firstOpt < 0) return null
+  if (firstOpt < 0) return { screen: null, fail: { rule: 'review_no_options', lineIndex: review, lineText: lines[review] } }
   const summaryEnd = ready >= 0 ? ready : firstOpt
   // Any divider rule between "Review your answers" and the menu means another
   // dialog (such as a permission prompt) started below a stale review summary.
-  if (rest.slice(0, firstOpt).some((l) => rule.test(l) || titledRule(l))) return null
-  if (ready >= 0 && rest.slice(ready + 1, firstOpt).some((l) => l.trim() && !scrollNote.test(stripBar(l)))) return null
+  const ruleBetween = rest.slice(0, firstOpt).findIndex((l) => isRuleLine(l) || isBoxTopLine(l))
+  if (ruleBetween >= 0) {
+    return {
+      screen: null,
+      fail: { rule: 'review_rule_before_menu', lineIndex: review + 1 + ruleBetween, lineText: rest[ruleBetween] },
+    }
+  }
+  if (ready >= 0) {
+    const badAfterReady = rest.slice(ready + 1, firstOpt).findIndex((l) => l.trim() && !isScrollHint(l) && !isBoxLine(l))
+    if (badAfterReady >= 0) {
+      const idx = ready + 1 + badAfterReady
+      return {
+        screen: null,
+        fail: { rule: 'review_unexpected_between_ready_and_menu', lineIndex: review + 1 + idx, lineText: rest[idx] },
+      }
+    }
+  }
   const after = rest.slice(firstOpt)
   const opts = options(after)
   const last = after.findLastIndex((l) => optionLine.test(besideAt(l)))
-  if (!whole(opts) || !tailOK(after.slice(last + 1))) return null
+  if (!whole(opts)) {
+    return { screen: null, fail: { rule: 'review_bad_options', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
+  }
+  const tail = checkDecorativeTail(after.slice(last + 1))
+  if (!tail.ok) {
+    const failOff = tail.failOffset ?? 0
+    return {
+      screen: null,
+      fail: {
+        rule: 'review_bad_tail',
+        lineIndex: review + 1 + firstOpt + last + 1 + failOff,
+        lineText: tail.failLine ?? '',
+      },
+    }
+  }
   const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-  if (ready < 0 && !isSubmitMenu) return null
+  if (ready < 0 && !isSubmitMenu) {
+    return { screen: null, fail: { rule: 'review_not_submit_menu', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
+  }
 
   const summary = rest.slice(0, summaryEnd)
   const answers: { question: string; answer: string }[] = []
@@ -282,8 +297,9 @@ function parseReview(lines: string[]): Extract<AskScreen, { kind: 'review' }> | 
     if (cur && cur.question && cur.answer) answers.push({ question: cur.question, answer: cur.answer })
     cur = null
   }
-  for (const raw of summary) {
-    if (!raw.trim()) {
+  for (let sIdx = 0; sIdx < summary.length; sIdx++) {
+    const raw = summary[sIdx]
+    if (isBlankLine(raw)) {
       blankSeen = true
       continue
     }
@@ -294,7 +310,7 @@ function parseReview(lines: string[]): Extract<AskScreen, { kind: 'review' }> | 
       blankSeen = true
       continue
     }
-    if (scrollNote.test(l)) {
+    if (isScrollHint(raw)) {
       blankSeen = false
       continue
     }
@@ -324,161 +340,236 @@ function parseReview(lines: string[]): Extract<AskScreen, { kind: 'review' }> | 
     }
     // Unrecognized text inside the summary region (e.g. a subsequent permission
     // dialog below a stale review) disqualifies this as a review screen.
-    return null
+    return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: review + 1 + sIdx, lineText: raw } }
   }
   flush()
   const incomplete = summary.some((l) => /not answered all questions/i.test(l))
-  return { kind: 'review', answers, incomplete, options: opts }
+  return { screen: { kind: 'review', answers, incomplete, options: opts } }
 }
 
-export function readAskScreen(text: string): AskScreen {
+export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {
   const lines = lastLines(text)
+  if (!lines.length) return { screen: { kind: 'unknown' }, reason: { rule: 'empty_screen', lineIndex: -1, lineText: '' } }
   // Check the review page first so a review screen carrying both the tab bar
   // and "Enter to select · ... navigate ..." is not hijacked as a question.
   const reviewed = parseReview(lines)
-  if (reviewed) return reviewed
-  // (The key hints, last: wrapped on a narrow screen.)
-  const hint = lines.findLastIndex((l, i) => /Enter to select/.test(l) && /navigate/.test(l + ' ' + (lines[i + 1] ?? '')))
+  if (reviewed.screen) return { screen: reviewed.screen }
+  let bestFail: AskScreenFailure | undefined = reviewed.fail
+
+  // (The key hints, last: wrapped on a narrow screen, followed only by decorative chrome.)
+  const hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
   // A question: its tabs (or a lone one's header), the question, its choices
   // to the rule above "Chat about this", the key hints last. On a narrow pane
   // the dialog may scroll, clipping the header/question and/or some choices:
   // those parse as partial (matched against the unfinished log call only).
-  if (hint >= 0 && hint >= lines.length - 3) {
-    const top = findTabTop(lines, hint)
-    if (top < 0 && !askHintTailOK(lines.slice(hint))) return { kind: 'unknown' }
-    // Strip trailing footer chrome between the options and the key hint:
-    // blank lines, scroll notes ("↑ 7 more lines"), non-cursor "Chat about this",
-    // and the divider rule directly above "Chat about this".
-    let optEnd = hint - 1
-    let sawFooterScroll = false
-    let chatN: number | undefined
-    let sawChat = false
-    while (optEnd >= 0) {
-      const l = lines[optEnd]
-      if (!l.trim()) {
-        optEnd--
-        continue
+  if (hint >= 0) {
+    const tail = checkDecorativeTail(lines.slice(hint))
+    if (!tail.ok) {
+      bestFail = {
+        rule: 'ask_bad_tail',
+        lineIndex: hint + (tail.failOffset ?? 0),
+        lineText: tail.failLine ?? lines[hint],
       }
-      if (scrollNote.test(stripBar(l))) {
-        sawFooterScroll = true
-        optEnd--
-        continue
-      }
-      if (!l.includes('❯') && chatLine.test(l)) {
-        const cm = chatLine.exec(l)!
-        if (cm[1]) chatN = Number(cm[1])
-        sawChat = true
-        optEnd--
-        continue
-      }
-      if (sawChat && rule.test(l)) {
-        optEnd--
+    } else {
+      const top = findTabTop(lines, hint)
+      // Strip trailing footer chrome between the options and the key hint:
+      // blank lines, scroll notes ("↑ 7 more lines"), box bottom borders,
+      // non-cursor "Chat about this", and the divider rule directly above "Chat about this".
+      let optEnd = hint - 1
+      let sawFooterScroll = false
+      let chatN: number | undefined
+      let sawChat = false
+      while (optEnd >= 0) {
+        const l = lines[optEnd]
+        if (isBlankLine(l)) {
+          optEnd--
+          continue
+        }
+        if (isScrollHint(l)) {
+          sawFooterScroll = true
+          optEnd--
+          continue
+        }
+        if (isBoxBotLine(l)) {
+          optEnd--
+          continue
+        }
+        if (!l.includes('❯') && chatLine.test(l)) {
+          const cm = chatLine.exec(l)!
+          if (cm[1]) chatN = Number(cm[1])
+          sawChat = true
+          optEnd--
+          continue
+        }
+        if (sawChat && isRuleLine(l)) {
+          optEnd--
+          break
+        }
         break
       }
-      break
-    }
-    if (optEnd < 0) return { kind: 'unknown' }
+      if (optEnd < 0) {
+        bestFail = { rule: 'ask_no_options', lineIndex: hint, lineText: lines[hint] }
+      } else {
+        let tabs: { label: string; answered: boolean }[] = []
+        let question = ''
+        let optBlock: string[] | null = null
+        let headLines: string[] = []
 
-    let tabs: { label: string; answered: boolean }[] = []
-    let question = ''
-    let optBlock: string[]
-    let headLines: string[] = []
-
-    if (top >= 0) {
-      if (optEnd <= top) return { kind: 'unknown' }
-      tabs = parseTabs(lines[top])
-      const body = lines.slice(top + 1, optEnd + 1)
-      const first = body.findIndex((l) => optionLine.test(besideAt(l)))
-      if (first <= 0) return { kind: 'unknown' }
-      headLines = body.slice(0, first)
-      const afterFirst = body.slice(first)
-      const end = afterFirst.findIndex((l) => rule.test(l))
-      optBlock = end >= 0 ? afterFirst.slice(0, end) : afterFirst
-      // (A long question is drawn with a bar at its left, "│", on each line.)
-      question = headLines
-        .filter((l) => !rule.test(l))
-        .map(stripBar)
-        .filter((l) => !!l && !scrollNote.test(l))
-        .join(' ')
-    } else {
-      // Tab header (and possibly question text) scrolled off the top.
-      // Scan backwards from optEnd up to any dialog boundary (rule, review, or earlier hint).
-      let start = optEnd
-      while (start >= 0 && !rule.test(lines[start]) && !titledRule(lines[start]) && !/^\s*Review your answers\s*$/.test(lines[start]) && !hintLine(lines[start])) start--
-      const region = lines.slice(start + 1, optEnd + 1)
-      // Walk backwards to locate the contiguous numbered option run at the bottom
-      // of the viewport without taking numbered prose above option 1.
-      let first = -1
-      let wantNum = 0
-      for (let i = region.length - 1; i >= 0; i--) {
-        const m = optionLine.exec(besideAt(region[i]))
-        if (!m) continue
-        const num = Number(m[2])
-        if (wantNum === 0) {
-          wantNum = num
-          first = i
-        } else if (num === wantNum - 1) {
-          wantNum = num
-          first = i
+        if (top >= 0) {
+          if (optEnd <= top) {
+            bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
+          } else {
+            tabs = parseTabs(lines[top])
+            const body = lines.slice(top + 1, optEnd + 1)
+            const first = body.findIndex((l) => optionLine.test(besideAt(l)))
+            if (first <= 0) {
+              bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
+            } else {
+              headLines = body.slice(0, first)
+              const afterFirst = body.slice(first)
+              const end = afterFirst.findIndex((l) => isRuleLine(l))
+              optBlock = end >= 0 ? afterFirst.slice(0, end) : afterFirst
+              // (A long question is drawn with a bar at its left, "│", on each line.)
+              question = headLines
+                .filter((l) => !isRuleLine(l) && !isBoxLine(l))
+                .map(stripBar)
+                .filter((l) => !!l && !isScrollHint(l))
+                .reduce(joinWrapped, '')
+            }
+          }
         } else {
-          return { kind: 'unknown' }
+          // Tab header (and possibly question text) scrolled off the top.
+          // Scan backwards from optEnd up to any dialog boundary (rule, review, or earlier hint).
+          let start = optEnd
+          while (
+            start >= 0 &&
+            !isRuleLine(lines[start]) &&
+            !isBoxTopLine(lines[start]) &&
+            !/^\s*Review your answers\s*$/.test(lines[start]) &&
+            !isAskKeyHintLine(lines[start])
+          )
+            start--
+          const region = lines.slice(start + 1, optEnd + 1)
+          // Walk backwards to locate the contiguous numbered option run at the bottom
+          // of the viewport without taking numbered prose above option 1.
+          let first = -1
+          let wantNum = 0
+          let nonContig = -1
+          for (let i = region.length - 1; i >= 0; i--) {
+            const m = optionLine.exec(besideAt(region[i]))
+            if (!m) continue
+            const num = Number(m[2])
+            if (wantNum === 0) {
+              wantNum = num
+              first = i
+            } else if (num === wantNum - 1) {
+              wantNum = num
+              first = i
+            } else {
+              nonContig = start + 1 + i
+              break
+            }
+            if (wantNum === 1) break
+          }
+          if (nonContig >= 0) {
+            bestFail = { rule: 'ask_non_contiguous_options', lineIndex: nonContig, lineText: lines[nonContig] }
+          } else if (first < 0) {
+            bestFail = { rule: 'ask_no_options', lineIndex: optEnd, lineText: lines[optEnd] }
+          } else {
+            optBlock = region.slice(first)
+          }
         }
-        if (wantNum === 1) break
+
+        if (optBlock) {
+          const besideNow = optBlock.some((l) => !!besideMatch(l)) || optBlock.some((l) => /Notes: press n/.test(l))
+          let opts = besideNow ? options(optBlock, true) : described(optBlock)
+          // (Some versions draw "Chat about this" after "Type something." without a divider rule.)
+          if (opts.length >= 2 && /^Chat about this$/i.test(opts[opts.length - 1].label) && ownLabel.test(opts[opts.length - 2].label)) {
+            opts = opts.slice(0, -1)
+          }
+          const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
+          if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) {
+            bestFail = bestFail ?? { rule: 'ask_submit_menu_without_review', lineIndex: optEnd, lineText: lines[optEnd] }
+          } else {
+            const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(besideAt(l)))
+            const subCursor = !!sub && /❯/.test(besideAt(sub))
+
+            let badAfterLastOpt = -1
+            if (top < 0 && !besideNow) {
+              const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))
+              if (lastOptIdx < 0) {
+                badAfterLastOpt = optEnd
+              } else {
+                const lm = optionLine.exec(optBlock[lastOptIdx])!
+                const lastIndent = optBlock[lastOptIdx].indexOf(lm[2] + '.')
+                for (let k = lastOptIdx + 1; k < optBlock.length; k++) {
+                  const l = optBlock[k]
+                  const w = l.trim()
+                  if (!w || /^\s*(❯\s*)?Submit\s*$/.test(l) || isScrollHint(l) || isBoxLine(l)) continue
+                  if (l.search(/\S/) <= lastIndent) {
+                    badAfterLastOpt = optEnd - (optBlock.length - 1 - k)
+                    break
+                  }
+                }
+              }
+            }
+
+            if (badAfterLastOpt >= 0) {
+              bestFail = { rule: 'ask_unexpected_after_options', lineIndex: badAfterLastOpt, lineText: lines[badAfterLastOpt] ?? '' }
+            } else {
+              const own = opts.find((o) => ownLabel.test(o.label))?.n
+              const hasScrollArrow = optBlock.some((l) => scrolledOptLine.test(besideAt(l)))
+              const hasChatGap = chatN !== undefined && opts.length > 0 && chatN > opts[opts.length - 1].n + 1
+              const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
+
+              if (isPartial) {
+                if (!contiguous(opts, subCursor)) {
+                  bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
+                } else if (top >= 0 && !question) {
+                  bestFail = { rule: 'ask_empty_question', lineIndex: top, lineText: lines[top] }
+                } else {
+                  const multi = opts.some((o) => o.ticked !== undefined)
+                  return {
+                    screen: {
+                      kind: 'question',
+                      tabs: tabs.length > 1 ? tabs : [],
+                      question,
+                      options: opts,
+                      ...(own ? { own } : {}),
+                      multi,
+                      beside: besideNow,
+                      ...(sub ? { submit: { cursor: subCursor } } : {}),
+                      partial: true,
+                    },
+                  }
+                }
+              } else if (!question) {
+                bestFail = { rule: 'ask_empty_question', lineIndex: top >= 0 ? top : optEnd, lineText: lines[top >= 0 ? top : optEnd] }
+              } else if (!whole(opts, subCursor)) {
+                bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
+              } else {
+                const multi = opts.some((o) => o.ticked !== undefined)
+                // (Tabs of one question shown as one: a lone question.)
+                return {
+                  screen: {
+                    kind: 'question',
+                    tabs: tabs.length > 1 ? tabs : [],
+                    question,
+                    options: opts,
+                    ...(own ? { own } : {}),
+                    multi,
+                    beside: besideNow,
+                    ...(sub ? { submit: { cursor: subCursor } } : {}),
+                  },
+                }
+              }
+            }
+          }
+        }
       }
-      if (first < 0) return { kind: 'unknown' }
-      optBlock = region.slice(first)
-    }
-
-    const besideNow = optBlock.some((l) => !!besideMatch(l)) || optBlock.some((l) => /Notes: press n/.test(l))
-    let opts = besideNow ? options(optBlock, true) : described(optBlock)
-    // (Some versions draw "Chat about this" after "Type something." without a divider rule.)
-    if (opts.length >= 2 && /^Chat about this$/i.test(opts[opts.length - 1].label) && ownLabel.test(opts[opts.length - 2].label)) {
-      opts = opts.slice(0, -1)
-    }
-    const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-    if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) return { kind: 'unknown' }
-    const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(besideAt(l)))
-    const subCursor = !!sub && /❯/.test(besideAt(sub))
-
-    if (top < 0 && !besideNow) {
-      const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))
-      if (lastOptIdx < 0) return { kind: 'unknown' }
-      const lm = optionLine.exec(optBlock[lastOptIdx])!
-      const lastIndent = optBlock[lastOptIdx].indexOf(lm[2] + '.')
-      for (const l of optBlock.slice(lastOptIdx + 1)) {
-        const w = l.trim()
-        if (!w || /^\s*(❯\s*)?Submit\s*$/.test(l) || scrollNote.test(stripBar(l))) continue
-        if (l.search(/\S/) <= lastIndent) return { kind: 'unknown' }
-      }
-    }
-
-    const own = opts.find((o) => ownLabel.test(o.label))?.n
-    const hasScrollArrow = optBlock.some((l) => scrolledOptLine.test(besideAt(l)))
-    const hasChatGap = chatN !== undefined && opts.length > 0 && chatN > opts[opts.length - 1].n + 1
-    const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
-
-    if (isPartial) {
-      if (!contiguous(opts, subCursor)) return { kind: 'unknown' }
-      if (top >= 0 && !question) return { kind: 'unknown' }
-    } else {
-      if (!question || !whole(opts, subCursor)) return { kind: 'unknown' }
-    }
-
-    const multi = opts.some((o) => o.ticked !== undefined)
-    const beside = besideNow
-    // (Tabs of one question shown as one: a lone question.)
-    return {
-      kind: 'question',
-      tabs: tabs.length > 1 ? tabs : [],
-      question,
-      options: opts,
-      ...(own ? { own } : {}),
-      multi,
-      beside,
-      ...(sub ? { submit: { cursor: subCursor } } : {}),
-      ...(isPartial ? { partial: true } : {}),
     }
   }
+
   // (Codex's plan put to the person — plan mode, 0.167: "Implement this
   // plan?", its choices marked "›", what each does beside it, its keys
   // last.)
@@ -494,9 +585,14 @@ export function readAskScreen(text: string): AskScreen {
       opts.push({ n: Number(m[2]), label, cursor: !!m[1], ...(desc ? { desc } : {}) })
       last = i
     })
-    const keys = after.slice(last + 1).filter((l) => l.trim())
-    if (whole(opts) && keys.length === 1 && /^\s*enter (?:to )?select\b.*\besc\b/i.test(keys[0])) return { kind: 'plan', options: opts }
-    return { kind: 'unknown' }
+    const keys = after.slice(last + 1).filter((l) => !isBlankLine(l) && !isRuleLine(l) && !isBoxLine(l) && !isScrollHint(l))
+    if (whole(opts) && keys.length === 1 && /^\s*enter (?:to )?select\b.*\besc\b/i.test(keys[0])) {
+      return { screen: { kind: 'plan', options: opts } }
+    }
+    return {
+      screen: { kind: 'unknown' },
+      reason: { rule: 'codex_plan_bad_tail', lineIndex: cx + 1 + last + 1, lineText: keys[0] ?? lines[cx] },
+    }
   }
   // (A plan's question, the last one on the screen, its menu last.)
   const asks = lines.findLastIndex((l) => /Would you like to proceed\?|Claude wants to exit plan mode/.test(l))
@@ -504,9 +600,23 @@ export function readAskScreen(text: string): AskScreen {
     const after = lines.slice(asks + 1)
     const opts = options(after)
     const last = after.findLastIndex((l) => optionLine.test(besideAt(l)))
-    if (whole(opts) && tailOK(after.slice(last + 1))) return { kind: 'plan', options: opts }
+    const tail = checkDecorativeTail(after.slice(last + 1))
+    if (whole(opts) && tail.ok) return { screen: { kind: 'plan', options: opts } }
+    if (!whole(opts)) {
+      bestFail = { rule: 'plan_bad_options', lineIndex: asks, lineText: lines[asks] }
+    } else {
+      const failOff = tail.failOffset ?? 0
+      bestFail = { rule: 'plan_bad_tail', lineIndex: asks + 1 + last + 1 + failOff, lineText: tail.failLine ?? '' }
+    }
   }
-  return { kind: 'unknown' }
+  return {
+    screen: { kind: 'unknown' },
+    reason: bestFail ?? { rule: 'no_matching_dialog', lineIndex: lines.length - 1, lineText: lines[lines.length - 1] },
+  }
+}
+
+export function readAskScreen(text: string): AskScreen {
+  return diagnoseAskScreen(text).screen
 }
 
 // A review page with nothing in a log to check it against: only as Claude

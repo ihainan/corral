@@ -1,0 +1,11 @@
+←  ☒ A  ☒ B  ✔ Submit  →
+
+Review your answers
+
+ │ ● Q one?
+   → Yes
+
+❯ 1. Submit answers
+  2. Cancel
+
+↑/↓ to navigate command history

@@ -1,0 +1,36 @@
+{
+  "name": "review-wrapped-answer-en",
+  "description": "Review page with multi-line wrapped English question and answer",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "Plan",
+      "answered": true
+    },
+    {
+      "label": "Notes",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "Which deployment window should we use?",
+      "answer": "Window 1 with full backup and dry run first"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

@@ -1,0 +1,21 @@
+────────────────────────────────────────────────────────────
+←  ☒ Scope  ☒ Deploy  ✔ Submit  →
+
+Review your answers
+
+  ● Which deployment window and backup strategy should we
+    use for tonight's rollout?
+    → Use Window 1 with a full database
+    backup and verify rollback on staging
+    before opening production traffic.
+  ● Should we keep read-only fallback cache enabled while
+    the primary service restarts?
+    → Keep the read-only fallback cache
+    enabled with a visible stale-data
+    timestamp during the restart window.
+  ↑ 1 more line
+❯ 1. Submit answers
+  2. Cancel
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

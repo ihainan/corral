@@ -1,0 +1,22 @@
+{
+  "name": "notice-clipped-automode",
+  "description": "Known clipped Claude Code auto-mode notice whose footer scrolled off on a short pane",
+  "agent": "claude",
+  "kind": "notice",
+  "cursor": -1,
+  "notice": {
+    "title": "We're changing auto mode to no longer charge for classifier requests in Claude Code.",
+    "actions": [
+      {
+        "key": "enter",
+        "hint": "continue"
+      },
+      {
+        "key": "esc",
+        "hint": "cancel"
+      }
+    ],
+    "clipped": true
+  },
+  "notify_kind": "unknown"
+}

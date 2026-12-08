@@ -1,0 +1,7 @@
+────────────────────────────────────────────────────────────────────────────────
+Important configuration change notice
+
+Settings will take effect after restarting the session.
+
+Enter to continue · Esc to cancel
+──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─

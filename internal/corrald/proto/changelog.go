@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-08",
 		Zh: []string{
 			"Claude Code 的「检查你的答案」页面在输入框边框里显示会话名时，不再被当成无法识别的画面而转到终端，可以直接在卡片上提交。",
+			"网页和主机组件识别提问、审批与确认页面时改用同一套规则：窄屏折行、带标题或虚线的边框、末尾的「还有几行」提示都能认出来，显示成卡片；确实认不出的画面仍转到终端。",
 		},
 		En: []string{
 			"Claude Code's Review your answers page no longer falls back to the terminal when the session name is shown in the input box border; you can submit it from the card.",
+			"The web page and the host component now recognise question, approval and review screens with one shared set of rules: wrapped lines on narrow terminals, titled or dashed borders and a trailing \"more lines\" hint no longer push the screen to the terminal; screens that really can't be read still go there.",
 		},
 	},
 	{

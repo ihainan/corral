@@ -1,0 +1,35 @@
+{
+  "name": "menu-agy-boxed-trust",
+  "description": "Antigravity CLI boxed folder trust cursor menu",
+  "agent": "agy",
+  "kind": "menu",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes, I trust this folder",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "No, exit",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "ask_screen",
+    "prompt_semantic",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "ask_screen": "askScreen only parses AskUserQuestion, Review, and Plan dialogs",
+    "prompt_semantic": "prompt_semantic is Claude Code specific",
+    "convo_panel_go": "askDialogBounds is Claude Code Ask/Review specific",
+    "convo_panel_awk": "steadyAwk is Claude Code Ask/Review specific",
+    "screen_helpers": "corrald screen_helpers is Claude Code Ask/Review specific",
+    "notify_text": "notify_text cursorTrustWaitAsk matches unboxed trust dialogs without trailing ╰──╯ box border"
+  }
+}

@@ -1,0 +1,11 @@
+────────────────────────────────────────────────────────────
+←  ☐ 范围  ☐ 方案  ✔ Submit  →
+
+今晚是否发布？
+❯ 1. 立即发布
+  2. 延后一天
+  3. Type something.
+ ↑ 1 more line
+Enter to select · Tab/Arrow keys to
+navigate · Esc to cancel
+─────────────────────────────────────── ZGCAI 两院内部博客系统 ─

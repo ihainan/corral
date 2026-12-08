@@ -55,24 +55,24 @@ const (
 )
 
 var (
-	menuSGRRe         = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
-	menuBroadScopeRe  = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
-	menuNumberedRowRe = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
-	menuMoreLineRe    = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
-	menuKeyHintRe     = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])`)
-	menuHintOrBlankRe = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
-	menuTitledRuleRe  = regexp.MustCompile(`^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$`)
-	menuBetweenRuleRe = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
-	menuCursorFootRe  = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
-	menuCursorRowRe   = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	menuChoiceHeadRe  = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
-	menuDescribesRe   = regexp.MustCompile(`(?i)to navigate`)
-	menuOwnAnswerRe   = regexp.MustCompile(`^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$`)
-	menuCheckboxRe    = regexp.MustCompile(`^\[[ ✔✓xX]\]\s+`)
-	menuNumPrefixRe   = regexp.MustCompile(`^[1-9][.)]\s+`)
-	menuCodexHintRe   = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
-	menuCodexCleanRe  = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
-	menuASCIIWordRe   = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
+	menuSGRRe           = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+	menuBroadScopeRe    = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
+	menuNumberedRowRe   = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
+	menuMoreLineRe      = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
+	menuKeyHintRe       = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])`)
+	menuHintOrBlankRe   = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
+	menuBetweenRuleRe   = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
+	menuCursorFootRe    = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
+	menuCursorRowRe     = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	menuChoiceHeadRe    = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
+	menuChoiceHeadNumRe = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+`)
+	menuDescribesRe     = regexp.MustCompile(`(?i)to navigate|space to toggle`)
+	menuOwnAnswerRe     = regexp.MustCompile(`^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$`)
+	menuCheckboxRe      = regexp.MustCompile(`^\[[ ✔✓xX]\]\s+`)
+	menuNumPrefixRe     = regexp.MustCompile(`^[1-9][.)]\s+`)
+	menuCodexHintRe     = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
+	menuCodexCleanRe    = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
+	menuASCIIWordRe     = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
 
 	// Claude Code AskUserQuestion side-by-side preview box and footer chrome.
 	// Kept in exact parity with web/src/terminal/menu.ts.
@@ -90,7 +90,6 @@ var (
 	menuNotesContRe    = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 	menuChatFooterRe   = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
 	menuChatRowRe      = regexp.MustCompile(`(?i)^\s*(?:❯\s+)?Chat about this\s*$`)
-	menuScrollNoteRe   = regexp.MustCompile(`(?i)^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$`)
 	menuSubmitRowRe    = regexp.MustCompile(`^(?:\s*(❯)\s+|\s+)Submit\s*$`)
 	menuAskFooterCueRe = regexp.MustCompile(`(?i)\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b`)
 )
@@ -267,7 +266,7 @@ func menuGoesOn(lines []string, i int) bool {
 func menuGoesOnMode(lines []string, i int, beside bool) bool {
 	if !menuMoreLineRe.MatchString(lines[i]) || menuKeyHintRe.MatchString(lines[i]) ||
 		menuBareCutRe.MatchString(lines[i]) || menuNotesHintRe.MatchString(lines[i]) ||
-		menuScrollNoteRe.MatchString(lines[i]) || menuChatRowRe.MatchString(lines[i]) ||
+		IsScrollHint(lines[i]) || menuChatRowRe.MatchString(lines[i]) ||
 		menuSubmitRowRe.MatchString(lines[i]) {
 		return false
 	}
@@ -276,10 +275,14 @@ func menuGoesOnMode(lines []string, i int, beside bool) bool {
 		if head != "" && menuNumberedRowRe.MatchString(lines[j]) {
 			lead := menuLead(lines[i])
 			headLen := len([]rune(head))
-			if beside {
-				return lead >= headLen-1 && lead <= headLen
+			headNumLen := headLen
+			if hn := menuChoiceHeadNumRe.FindString(lines[j]); hn != "" {
+				headNumLen = len([]rune(hn))
 			}
-			return lead == headLen
+			if beside {
+				return lead >= headNumLen-1 && lead <= headLen
+			}
+			return lead == headLen || lead == headNumLen
 		}
 		if !menuMoreLineRe.MatchString(lines[j]) {
 			return false
@@ -319,19 +322,15 @@ func stripMenuPreviewLine(line string, allowTop, allowBot, allowBody bool) (left
 	return "", "", false
 }
 
-func isMenuTitledRule(l string) bool {
-	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && menuTitledRuleRe.MatchString(l)
-}
-
 func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
 	l := lines[i]
 	if strings.TrimSpace(l) == "" {
 		return true
 	}
-	if menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) || isMenuTitledRule(l) {
+	if IsDecorativeLine(l) || menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) {
 		return true
 	}
-	if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuScrollNoteRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
+	if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
 		return true
 	}
 	if i > 0 && menuNotesContRe.MatchString(l) && menuNotesHintRe.MatchString(lines[i-1]) {
@@ -561,7 +560,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				footerLimit++
 				continue
 			}
-			if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuScrollNoteRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
+			if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || IsScrollHint(l) || menuNotesHintRe.MatchString(l)) {
 				end--
 				totalSkipped++
 				footerLimit++
@@ -582,7 +581,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				continue
 			}
 		}
-		if !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) && !isMenuTitledRule(l) {
+		if !IsDecorativeLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
 			break
 		}
 		end--
@@ -726,7 +725,7 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 			footerIdx = i
 			break
 		}
-		if !menuHintOrBlankRe.MatchString(lines[i]) && !isMenuTitledRule(lines[i]) {
+		if !IsDecorativeLine(lines[i]) && !menuHintOrBlankRe.MatchString(lines[i]) {
 			break
 		}
 	}

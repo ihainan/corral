@@ -1,0 +1,39 @@
+{
+  "name": "menu-claude-bash-permission",
+  "description": "Claude Code Bash permission menu with inner ╌╌╌ dashed dividers around command body",
+  "notes": "prompt_semantic intentionally uses solid-only rules (IsSolidRuleLine, excluding ╌) for header boundary scanning so the inner ╌╌╌ command dividers do NOT split Bash command from Do you want to proceed?.",
+  "agent": "claude",
+  "kind": "menu",
+  "question": "Do you want to proceed?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Yes, and always allow access to /work/proj from this project",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "No",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "approve",
+  "skip": [
+    "ask_screen",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers"
+  ],
+  "skip_reasons": {
+    "ask_screen": "askScreen only parses AskUserQuestion, Review, and Plan dialogs (not tool permission prompts)",
+    "convo_panel_go": "askDialogBounds intentionally returns false for permission prompts so full command text stays in the steady digest",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds and keeps full permission prompt in steady digest",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds and keeps full permission prompt in steady digest"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "name": "review-zh-w80-titled-zh-multiline-bar-scroll",
+  "description": "Generated review-zh variant (width=80, border=titled-zh, answer=multiline, bar=true, scroll=true)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "讨论功能",
+      "answered": true
+    },
+    {
+      "label": "段落讨论",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "讨论的类型标签（疑问、纠错、复现结果、合作意向）和作者的标记已处理功能，要不要删？",
+      "answer": "标记已处理并写处理说明的作用是什么，为什么我们要给作者开放这种功能，线上到底有没有真实使用场景。"
+    },
+    {
+      "question": "段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+      "answer": "先保留段落讨论，等灰度观察两周后再看点击数据和反馈情况决定是否继续维护。"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "generated_from": "review-zh"
+}

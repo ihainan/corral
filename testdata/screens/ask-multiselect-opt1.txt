@@ -1,0 +1,16 @@
+←  ☒ Database  ☒ Features  ✔ Submit  →
+
+Which features should be on at launch?
+
+❯ 1. [✔] Search
+         Full-text search
+  2. [ ] Export
+         CSV and JSON export
+  3. [✔] Webhooks
+         Call out on changes
+  4. [ ] Type something
+     Submit
+──────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

@@ -1,0 +1,36 @@
+{
+  "name": "ask-checkmark-in-tab-label",
+  "description": "AskUserQuestion whose tab label itself contains a ✔ glyph",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "Color ✔ dark",
+      "answered": false
+    },
+    {
+      "label": "Size",
+      "answered": false
+    }
+  ],
+  "question": "Pick a theme?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Dark",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Light",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

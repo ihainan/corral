@@ -1,0 +1,47 @@
+{
+  "name": "review-en-w40-pure-short-nobar-scroll",
+  "description": "Generated review-en variant (width=40, border=pure, answer=short, bar=false, scroll=true)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "Scope",
+      "answered": true
+    },
+    {
+      "label": "Deploy",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "Which deployment window and backup strategy should we use for tonight's rollout?",
+      "answer": "Window 1 with full backup"
+    },
+    {
+      "question": "Should we keep read-only fallback cache enabled while the primary service restarts?",
+      "answer": "Yes, keep fallback cache"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text scans single-line hints and does not join wrapped narrow-width key-hint footers"
+  },
+  "generated_from": "review-en"
+}

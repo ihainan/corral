@@ -1,0 +1,40 @@
+{
+  "name": "review-i42-cursor-2",
+  "description": "Review page with cursor on option 2 (Cancel)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "今晚范围",
+      "answered": true
+    },
+    {
+      "label": "可见变化",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "今晚的范围：窗口一前做整库备份（出问题停写、恢复整库、回滚到现版本，中断约10-15 分钟，丢失备份后的写入但可补录），今晚做窗口一、二、三和窗口四到pool/off（白名单只观察），不开pool/on；动手前先用真实备份演练一遍，演练不过就顺延。这样可以吗？",
+      "answer": "可以，按这个范围（推荐）"
+    },
+    {
+      "question": "以下变化写死在这一版代码里，部署后普通用户会看到：金额改美元显示（7.3）；下线钱包、兑换、订阅、Midjourney、Playground、数据看板页面；模型价格接口要求登录；CYY 成员不能再改管理员发的密钥；第三阶段起「改账号分组」停用；协议转换对少数异常请求的报错变化。怎么处理？",
+      "answer": "接受，照常上线"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": false
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": true
+    }
+  ],
+  "cursor": 2,
+  "notify_kind": "question"
+}

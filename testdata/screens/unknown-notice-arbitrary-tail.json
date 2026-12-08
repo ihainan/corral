@@ -1,0 +1,8 @@
+{
+  "name": "unknown-notice-arbitrary-tail",
+  "description": "Notice dialog followed by non-decorative trailing text must be rejected",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown"
+}

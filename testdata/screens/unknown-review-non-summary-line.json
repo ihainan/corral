@@ -1,0 +1,25 @@
+{
+  "name": "unknown-review-non-summary-line",
+  "description": "Unrecognized non-summary prose inside the Review summary block must disqualify review parsing",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "prompt_semantic",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "menu.ts only reads the bottom numbered menu rows",
+    "menu_enter": "menu_enter.go mirrors menu.ts and only reads the bottom numbered menu rows",
+    "prompt_semantic": "prompt_semantic hashes summary lines without enforcing Q/A grammar; askScreen enforces strict Q/A structure",
+    "convo_panel_go": "askDialogBounds bounds-hashes the review region including any changed summary text rather than parsing Q/A grammar",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds",
+    "notify_text": "notify_text reads any valid numbered menu at the bottom of screen"
+  }
+}

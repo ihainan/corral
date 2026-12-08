@@ -1,0 +1,8 @@
+{
+  "name": "unknown-no-cursor-list",
+  "description": "Numbered list without any ❯ cursor mark must be rejected by every parser (strict content rule)",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown"
+}

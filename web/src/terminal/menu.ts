@@ -1,3 +1,5 @@
+import { isDecorativeLine, isPreviewCutLine, isScrollHint, isSolidRuleLine } from './screenDecor'
+
 // The menu an agent asks with, as its screen shows it.
 
 // choices finds the menu an agent asks with at the end of the screen, as
@@ -9,10 +11,6 @@
 // no menu.
 const menuLine = /^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
 const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
-const titledRule = (l: string) =>
-  !l.includes('❯') &&
-  !l.includes('✂') &&
-  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const maxLabel = 120
 const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the end to be said in Chinese)
 
@@ -22,6 +20,7 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
+const choiceHeadNum = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
 const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
@@ -36,12 +35,10 @@ const stackedTopRe = /^\s*[┌╭][─━]+[┐╮]\s*$/
 const stackedBotRe = /^\s*[└╰][─━]+[┘╯]\s*$/
 const stackedBodyRe = /^\s*[│┃].*[│┃]\s*$/
 const stackedMidRe = /^\s*[├┣][─━]+.*[┤┫]\s*$/
-const bareCutRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$/i
 const notesHintRe = /^\s*Notes:\s*press\s+n\b/i
 const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
 const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
-const scrollNoteRe = /^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$/i
 const submitRowRe = /^(?:\s*(❯)\s+|\s+)Submit\s*$/
 const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
 
@@ -53,9 +50,9 @@ function goesOn(lines: string[], i: number, beside = false): boolean {
   if (
     !moreLine.test(lines[i]) ||
     keyHint.test(lines[i]) ||
-    bareCutRe.test(lines[i]) ||
+    isPreviewCutLine(lines[i]) ||
     notesHintRe.test(lines[i]) ||
-    scrollNoteRe.test(lines[i]) ||
+    isScrollHint(lines[i]) ||
     chatRowRe.test(lines[i]) ||
     submitRowRe.test(lines[i])
   ) {
@@ -66,7 +63,8 @@ function goesOn(lines: string[], i: number, beside = false): boolean {
     if (head && menuLine.test(lines[j])) {
       const l = lead(lines[i])
       const h = head[0].length
-      return beside ? l >= h - 1 && l <= h : l === h
+      const hNum = choiceHeadNum.exec(lines[j])?.[0].length ?? h
+      return beside ? l >= hNum - 1 && l <= h : l === h || l === hNum
     }
     if (!moreLine.test(lines[j])) return false
   }
@@ -101,8 +99,8 @@ function stripPreviewLine(
 function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
   const l = lines[i]
   if (!l.trim()) return true
-  if (bareCutRe.test(l) || hintLine.test(l) || keyHint.test(l) || titledRule(l)) return true
-  if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) return true
+  if (isDecorativeLine(l) || isPreviewCutLine(l) || hintLine.test(l) || keyHint.test(l)) return true
+  if (!l.includes('❯') && (chatFooterRe.test(l) || notesHintRe.test(l))) return true
   if (i > 0 && notesContRe.test(l) && notesHintRe.test(lines[i - 1])) return true
   if (
     i > 0 &&
@@ -176,7 +174,7 @@ function matchStackedPreviewTop(lines: string[], bot: number): number {
   const lim = Math.max(0, bot - 40)
   for (let j = bot - 1; j >= lim; j--) {
     if (stackedTopRe.test(lines[j])) return j
-    if (!stackedBodyRe.test(lines[j]) && !stackedMidRe.test(lines[j]) && !bareCutRe.test(lines[j])) return -1
+    if (!stackedBodyRe.test(lines[j]) && !stackedMidRe.test(lines[j]) && !isPreviewCutLine(lines[j])) return -1
   }
   return -1
 }
@@ -212,7 +210,7 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 // end with a choice to type an answer or talk it over; they put a line
 // under each choice that tells of it: there, a choice's further lines are
 // that, not the rest of its words wrapped. A permission prompt has neither.
-const describes = /to navigate/i
+const describes = /to navigate|space to toggle/i
 const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$/
 
 export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
@@ -257,7 +255,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
       footerIdx = i
       break
     }
-    if (!hintLine.test(lines[i]) && !titledRule(lines[i])) break
+    if (!isDecorativeLine(lines[i]) && !hintLine.test(lines[i])) break
   }
   if (footerIdx <= 0) return none
   let e = footerIdx
@@ -334,13 +332,13 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         footerLimit++
         continue
       }
-      if (bareCutRe.test(l)) {
+      if (isPreviewCutLine(l)) {
         end--
         totalSkipped++
         footerLimit++
         continue
       }
-      if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) {
+      if (!l.includes('❯') && (chatFooterRe.test(l) || isScrollHint(l) || notesHintRe.test(l))) {
         end--
         totalSkipped++
         footerLimit++
@@ -366,7 +364,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         continue
       }
     }
-    if (!hintLine.test(l) && !keyHint.test(l) && !bareCutRe.test(l) && !titledRule(l)) break
+    if (!isDecorativeLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
     end--
     totalSkipped++
     footerLimit++
@@ -757,7 +755,6 @@ export function question(text: string): string {
 // the line under it ("This command requires approval", after the last) left
 // out. Null when there is no menu, no rule over its question near enough, or
 // what follows the rule is no head: then the screen itself is to be shown.
-const solidRule = /^[\s─━]*[─━]{8,}[\s─━]*$/
 export const dashedRule = /^[\s╌┄┈]*[╌┄┈]{8,}[\s╌┄┈]*$/
 // The heads Claude Code puts on its permission prompts (any other line after
 // a rule may be a command's own).
@@ -794,7 +791,7 @@ function trustPromptBlock(lines: string[], top: number): { head: string; lines: 
       head = t.replace(/:$/, '')
       break
     }
-    if (solidRule.test(lines[i])) {
+    if (isSolidRuleLine(lines[i])) {
       headIdx = i
       break
     }
@@ -818,7 +815,7 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
   if (q < 1 || !/[?？]\s*$/.test(lines[q])) return trustPromptBlock(lines, top)
   let start = -1
   for (let i = q - 1; i >= 0 && q - i <= 200; i--) {
-    if (solidRule.test(lines[i])) {
+    if (isSolidRuleLine(lines[i])) {
       start = i + 1
       break
     }

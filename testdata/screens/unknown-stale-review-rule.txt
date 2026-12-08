@@ -1,0 +1,18 @@
+←  ☒ Database  ☒ Features  ✔ Submit  →
+
+Review your answers
+
+ │ ● Earlier question?
+   → Yes
+
+────────────────────────────────────────────────────────────
+ Bash command
+
+   rm important.txt
+   Remove a file
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel

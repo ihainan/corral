@@ -1,0 +1,61 @@
+{
+  "name": "ask-multiselect-submit",
+  "description": "Multi-select AskUserQuestion with cursor on the Submit row",
+  "agent": "claude",
+  "kind": "question",
+  "multi": true,
+  "tabs": [
+    {
+      "label": "Database",
+      "answered": true
+    },
+    {
+      "label": "Features",
+      "answered": true
+    }
+  ],
+  "question": "Which features should be on at launch?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Search",
+      "cursor": false,
+      "ticked": true,
+      "desc": "Full-text search"
+    },
+    {
+      "n": 2,
+      "label": "Export",
+      "cursor": false,
+      "ticked": false,
+      "desc": "CSV and JSON export"
+    },
+    {
+      "n": 3,
+      "label": "Webhooks",
+      "cursor": false,
+      "ticked": true,
+      "desc": "Call out on changes"
+    },
+    {
+      "n": 4,
+      "label": "Type something",
+      "cursor": false,
+      "ticked": false
+    },
+    {
+      "n": 0,
+      "label": "Submit",
+      "cursor": true,
+      "is_submit": true
+    }
+  ],
+  "cursor": 0,
+  "submit_cursor": true,
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text intentionally requires contiguous menu rows without interleaved descriptions or Submit row"
+  }
+}

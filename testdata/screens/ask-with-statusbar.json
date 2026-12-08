@@ -1,0 +1,48 @@
+{
+  "name": "ask-with-statusbar",
+  "description": "AskUserQuestion followed by Claude Code bottom status bar (Opus 5.5 │ Ctx ... and auto mode on)",
+  "notes": "Status bar rows are not generic decorative lines: prompt_semantic (menu-anchored) and convo_panel/screen_helpers (explicit volatile bg-footer filter) parse this dialog, while askScreen/menu_ts/menu_enter/notify_text intentionally require decorative-only footers.",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "远程控制",
+      "answered": false
+    },
+    {
+      "label": "登录安全",
+      "answered": false
+    }
+  ],
+  "question": "远程控制用哪种方式？",
+  "options": [
+    {
+      "n": 1,
+      "label": "装应用 (Recommended)",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "走调试桥",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "ask_screen",
+    "menu_ts",
+    "menu_enter",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "ask_screen": "askScreen strictly rejects non-decorative status-bar lines after the key hint footer",
+    "menu_ts": "menu.ts footer scanner does not strip Claude Code Ctx/auto-mode status bars below a menu",
+    "menu_enter": "menu_enter.go mirrors menu.ts footer scanning and does not strip Ctx/auto-mode status bars",
+    "notify_text": "notify_text does not skip interleaved option description lines"
+  }
+}

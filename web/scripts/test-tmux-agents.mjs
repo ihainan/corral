@@ -24,8 +24,9 @@ const sessionNameUrl = transpileToDataURL('../src/terminal/sessionName.ts', [
 ])
 const sideStateUrl = transpileToDataURL('../src/terminal/sideState.ts')
 const agentOrderUrl = transpileToDataURL('../src/terminal/agentOrder.ts')
-const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts')
-const menuUrl = transpileToDataURL('../src/terminal/menu.ts')
+const screenDecorUrl = transpileToDataURL('../src/terminal/screenDecor.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
+const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const agentTabPolicyUrl = transpileToDataURL('../src/terminal/agentTabPolicy.ts')
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
   ["import type { HerdrAgent, SessionInfo } from '../api'", ''],

@@ -1,0 +1,10 @@
+←  ☒ Database  ☒ Features  ✔ Submit  →
+
+Review your answers
+
+ │ ● Earlier question?
+   → Yes
+
+Unrelated confirmation dialog
+❯ 1. Submit answers
+  2. Cancel

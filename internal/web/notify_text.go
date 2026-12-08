@@ -738,7 +738,6 @@ var (
 	statusEmptyPrompt  = regexp.MustCompile(`^[\s│|]*[❯›>]\s*(?:Try\s+"[^"]*"|Ask\s+Codex.*|Type\s+a\s+message.*|Message\s+.*)?$`)
 	statusTokenFooter  = regexp.MustCompile(`(?i)(?:^|\s)[↑↓]\s*[\d.,]+k?\s*tokens\b`)
 	askTabHeaderLine   = regexp.MustCompile(`^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s*)+(?:\s*[✔✓]\s*Submit(?:\s+→)?)?\s*$`)
-	askScrollNoteLine  = regexp.MustCompile(`^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$`)
 	askCommandHeaderRe = regexp.MustCompile(`(?i)^(?:bash command|shell command|run command|command|execute command)$`)
 	askEditHeaderRe    = regexp.MustCompile(`(?i)^(?:edit file|write file|create file|update file|modify file)$`)
 
@@ -760,13 +759,10 @@ var (
 // prompt, or an agent status bar (Antigravity, Claude Code, Codex).
 func isHintOrStatus(agent, l string) bool {
 	trimmed := strings.TrimSpace(l)
-	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || isAskRule(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
+	if trimmed == "" || convo.IsDecorativeLine(l) || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
 		return true
 	}
 	if statusEmptyPrompt.MatchString(l) {
-		return true
-	}
-	if askScrollNoteLine.MatchString(trimmed) {
 		return true
 	}
 	// Never treat a line ending with '?' or '？' as a key hint or status bar.
@@ -911,20 +907,36 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 
 	var q []string
 	top := false
-	for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
-		if waitRuleLine.MatchString(lines[i]) || isAskRule(lines[i]) || agyRule.MatchString(lines[i]) {
-			top = true
-			break
+	// Review your answers page can span >waitAboveMax lines on narrow panes or
+	// lack a visible top border rule. Scan up to 48 lines (stopping at any
+	// horizontal rule so a stale review above another dialog is never matched).
+	if len(menu) == 2 && strings.TrimSpace(menu[0].label) == "Submit answers" && strings.TrimSpace(menu[1].label) == "Cancel" {
+		for i := start - 1; i >= 0 && start-i <= 48; i-- {
+			if waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i]) {
+				break
+			}
+			if reReviewLine.MatchString(trimmed(i)) {
+				q = []string{"Review your answers"}
+				break
+			}
 		}
-		l := trimmed(i)
-		if l == "" || askTabHeaderLine.MatchString(l) || askScrollNoteLine.MatchString(l) || isHintOrStatus(agent, l) {
-			continue
-		}
-		q = append([]string{l}, q...)
 	}
-	if !top {
-		if len(q) > 3 {
-			q = q[len(q)-3:]
+	if len(q) == 0 {
+		for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
+			if waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i]) {
+				top = true
+				break
+			}
+			l := trimmed(i)
+			if l == "" || askTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || isHintOrStatus(agent, l) {
+				continue
+			}
+			q = append([]string{l}, q...)
+		}
+		if !top {
+			if len(q) > 3 {
+				q = q[len(q)-3:]
+			}
 		}
 	}
 

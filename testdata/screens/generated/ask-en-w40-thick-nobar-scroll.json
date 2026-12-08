@@ -1,0 +1,43 @@
+{
+  "name": "ask-en-w40-thick-nobar-scroll",
+  "description": "Generated ask-en variant (width=40, border=thick, bar=false, scroll=true)",
+  "agent": "claude",
+  "kind": "question",
+  "question": "Which storage backend should this service use for persistent session snapshots?",
+  "tabs": [
+    {
+      "label": "Storage",
+      "answered": false
+    },
+    {
+      "label": "Cache",
+      "answered": false
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "SQLite (Recommended)",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "PostgreSQL",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text scans single-line hints and does not join wrapped narrow-width key-hint footers"
+  },
+  "generated_from": "ask-en"
+}

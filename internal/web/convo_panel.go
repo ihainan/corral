@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
@@ -241,311 +242,14 @@ const panelDigestPipe = `tr -d '\000' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:
 // steadyScreen and the host's steadyPipe — compute the exact same bytes.
 var (
 	blinkingMark = regexp.MustCompile(`(?m)^([ \t]*)(?:●|⏺)`)
-	askPureRule  = regexp.MustCompile(`^[ \t]*[─━╌▔]{8,}[ \t]*$`)
-	askHintRule  = regexp.MustCompile(`^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$`)
-	overlinePure = regexp.MustCompile(`^ ?▔{8,}[ \t]*$`)
-	overlineBar  = regexp.MustCompile(`^ ?▔{2,}.*▔+[ \t]*$`)
-	overlineTail = regexp.MustCompile(`^ ?[^ \t].*[ \t]▔+[ \t]*$`)
-	solidRule    = regexp.MustCompile(`^[ \t]*[─━]{8,}[ \t]*$`)
-	promptTop    = regexp.MustCompile(`^[ \t]*❯(?:[ \t]|$)`)
-	dialogTitle  = regexp.MustCompile(`^[ \t]*[A-Z][A-Za-z0-9 ,-]{2,}\?[ \t]*$`)
-	askMultiTab  = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
-	askLoneTab   = regexp.MustCompile(`^[ \t]*(?:☐|☒)[ \t]+[^ \t]`)
-	askOptLine   = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
-	askSubmitLn  = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?Submit[ \t]*$`)
-	askChatLine  = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
-	askReviewHd  = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	askHintSeg   = regexp.MustCompile(`^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys) to navigate|Tab to (?:switch questions|amend)|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: .*)?)$`)
-	askNavSeg    = regexp.MustCompile(`Enter to (?:select|confirm|submit)|to navigate|Tab to switch questions`)
-	bgFooterRe   = regexp.MustCompile(`[0-9]+ background (?:task|agent|shell)s?|[0-9]+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide`)
-	bgStatusRe   = regexp.MustCompile(`│.*(?:Ctx |\$[0-9])|(?:Ctx |\$[0-9]).*│`)
-	bgModeRe     = regexp.MustCompile(`^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])`)
 )
 
-func isAskRule(s string) bool {
-	return askPureRule.MatchString(s) || (askHintRule.MatchString(s) && !bytes.Contains([]byte(s), []byte("❯")) && !bytes.Contains([]byte(s), []byte("✂")))
-}
-
-// isOverlineLine matches Claude Code's full-width input/dialog top border line
-// drawn with `▔`: pure `▔` rule, `▔... <status> ▔` (e.g. effort indicator), or
-// `<temporary notice> ▔` (which disappears after ~8 s). Indented lines, option
-// rows, and lines containing `❯` are excluded so body/plan prose is untouched.
-func isOverlineLine(s string) bool {
-	if strings.Contains(s, "❯") || isIndented(s) || askOptLine.MatchString(s) {
-		return false
-	}
-	return overlinePure.MatchString(s) || overlineBar.MatchString(s) || overlineTail.MatchString(s)
-}
-
-// isOverlineChrome reports whether plain[i] is an overline top-edge chrome row
-// sitting immediately above a dialog or input box (within 0-2 blank lines of a
-// solid ─/━ border rule, ❯ prompt, Ask/Review header, or dialog title).
-func isOverlineChrome(plain []string, i int) bool {
-	if i < 0 || i >= len(plain) || !isOverlineLine(plain[i]) {
-		return false
-	}
-	blanks := 0
-	for j := i + 1; j < len(plain); j++ {
-		if blankLine.MatchString(plain[j]) {
-			blanks++
-			if blanks > 2 {
-				return false
-			}
-			continue
-		}
-		nxt := plain[j]
-		return solidRule.MatchString(nxt) ||
-			promptTop.MatchString(nxt) ||
-			askMultiTab.MatchString(nxt) ||
-			askLoneTab.MatchString(nxt) ||
-			askReviewHd.MatchString(nxt) ||
-			dialogTitle.MatchString(nxt)
-	}
-	return false
-}
-
-func isAskHintLine(s string) bool {
-	t := strings.Trim(s, " \t")
-	if t == "" || strings.Contains(t, "❯") {
-		return false
-	}
-	if strings.HasPrefix(t, "ctrl+g to edit in Vim") && (len(t) == len("ctrl+g to edit in Vim") || strings.HasPrefix(t[len("ctrl+g to edit in Vim"):], " · ")) {
-		return true
-	}
-	parts := strings.Split(t, "·")
-	n := 0
-	for _, p := range parts {
-		p = strings.Trim(p, " \t")
-		if p == "" {
-			continue
-		}
-		if !askHintSeg.MatchString(p) {
-			return false
-		}
-		n++
-	}
-	return n > 0
-}
-
-func isBgFooterLine(s string) bool {
-	if strings.Contains(s, "❯") || askOptLine.MatchString(s) {
-		return false
-	}
-	return bgModeRe.MatchString(s) || bgFooterRe.MatchString(s) || bgStatusRe.MatchString(s)
-}
-
-func isIndented(s string) bool {
-	return strings.HasPrefix(s, "  ") || strings.HasPrefix(s, "\t")
-}
-
-// askDialogBounds returns the [top, end] (0-indexed inclusive) line range of an
-// active Claude Code AskUserQuestion or Review your answers dialog at the
-// bottom of lines (each with trailing \r stripped). Returns ok=false for any
-// other screen (e.g. a permission prompt or stale scrollback under another
-// dialog).
 func askDialogBounds(lines []string) (top, end int, ok bool) {
-	n := len(lines)
-	for n > 0 && blankLine.MatchString(lines[n-1]) {
-		n--
-	}
-	if n < 2 {
-		return 0, 0, false
-	}
-	k := n - 1
-	sawAskHint, sawChat := false, false
-	for k >= 0 {
-		l := lines[k]
-		if blankLine.MatchString(l) {
-			k--
-			continue
-		}
-		if agentRow.MatchString(l) {
-			j, hasMain := k, false
-			for j >= 0 && agentRow.MatchString(lines[j]) {
-				hasMain = hasMain || agentMain.MatchString(lines[j])
-				j--
-			}
-			if hasMain {
-				k = j
-				continue
-			}
-			break
-		}
-		if isAskHintLine(l) {
-			if askNavSeg.MatchString(l) {
-				sawAskHint = true
-			}
-			k--
-			continue
-		}
-		if k >= 1 && !strings.Contains(l, "❯") && !askOptLine.MatchString(l) && !blankLine.MatchString(lines[k-1]) && !strings.Contains(lines[k-1], "❯") && !askOptLine.MatchString(lines[k-1]) {
-			prev := strings.Trim(lines[k-1], " \t")
-			cur := strings.Trim(l, " \t")
-			if joined := prev + " " + cur; isAskHintLine(joined) {
-				if askNavSeg.MatchString(joined) {
-					sawAskHint = true
-				}
-				k -= 2
-				continue
-			}
-			if joined := prev + cur; isAskHintLine(joined) {
-				if askNavSeg.MatchString(joined) {
-					sawAskHint = true
-				}
-				k -= 2
-				continue
-			}
-		}
-		if isAskRule(l) {
-			k--
-			continue
-		}
-		if askChatLine.MatchString(l) {
-			sawChat = true
-			k--
-			continue
-		}
-		if spinnerLine.MatchString(l) || isBgFooterLine(l) {
-			k--
-			continue
-		}
-		break
-	}
-	end = k
-	if end < 1 {
-		return 0, 0, false
-	}
-	submitCursor := 0
-	scanStart := end
-	if askSubmitLn.MatchString(lines[end]) {
-		if strings.Contains(lines[end], "❯") {
-			submitCursor = 1
-		}
-		scanStart = end - 1
-	}
-	optCount, lastNum, cursorCount, firstOpt, maxOptLine := 0, 0, 0, -1, -1
-	opt1Text, opt2Text := "", ""
-	badOpt := false
-	limit := scanStart - 80
-	if limit < 0 {
-		limit = 0
-	}
-	for i := scanStart; i >= limit; i-- {
-		l := lines[i]
-		if isAskRule(l) || askMultiTab.MatchString(l) || askLoneTab.MatchString(l) || askReviewHd.MatchString(l) {
-			break
-		}
-		if m := askOptLine.FindStringSubmatch(l); m != nil {
-			num := 0
-			for _, ch := range m[2] {
-				num = num*10 + int(ch-'0')
-			}
-			if optCount == 0 {
-				lastNum = num
-				maxOptLine = i
-			} else if num != lastNum-1 {
-				badOpt = true
-				break
-			} else {
-				lastNum = num
-			}
-			optCount++
-			if m[1] != "" {
-				cursorCount++
-			}
-			if num == 1 {
-				opt1Text = strings.Trim(m[3], " \t")
-			} else if num == 2 {
-				opt2Text = strings.Trim(m[3], " \t")
-			}
-			firstOpt = i
-			if num == 1 {
-				break
-			}
-		} else if strings.Contains(l, "❯") {
-			badOpt = true
-			break
-		}
-	}
-	if !badOpt && maxOptLine >= 0 {
-		seenBlank := false
-		for m := maxOptLine + 1; m <= end; m++ {
-			if askSubmitLn.MatchString(lines[m]) {
-				continue
-			}
-			if blankLine.MatchString(lines[m]) {
-				seenBlank = true
-				continue
-			}
-			if seenBlank && !isIndented(lines[m]) {
-				badOpt = true
-				break
-			}
-		}
-	}
-	if badOpt || optCount < 2 || lastNum != 1 || cursorCount+submitCursor != 1 || firstOpt <= 0 {
-		return 0, 0, false
-	}
-	// (A) Review your answers dialog.
-	if optCount == 2 && opt1Text == "Submit answers" && opt2Text == "Cancel" {
-		revLimit := firstOpt - 60
-		if revLimit < 0 {
-			revLimit = 0
-		}
-		revIdx := -1
-		for j := firstOpt - 1; j >= revLimit; j-- {
-			l := lines[j]
-			if isAskRule(l) || askMultiTab.MatchString(l) {
-				break
-			}
-			if askReviewHd.MatchString(l) {
-				revIdx = j
-			}
-		}
-		if revIdx >= 0 {
-			top = revIdx
-			for u := revIdx - 1; u >= 0; u-- {
-				if blankLine.MatchString(lines[u]) {
-					continue
-				}
-				if askMultiTab.MatchString(lines[u]) {
-					top = u
-				}
-				break
-			}
-			return top, end, true
-		}
-	}
-	// (B) AskUserQuestion dialog: anchor the tab bar strictly at the first
-	// non-blank line under the dialog's top border rule (or at the very top of
-	// the screen when the rule scrolled off) so a tab-like line inside the
-	// question body (e.g. "☐ Preview ✔ Submit") can never drop earlier lines
-	// of the question from the digest.
-	if !sawAskHint && !sawChat {
-		return 0, 0, false
-	}
-	tabLimit := firstOpt - 60
-	if tabLimit < 0 {
-		tabLimit = 0
-	}
-	firstNonBlank, nonBlankCount := -1, 0
-	hitRule := false
-	for j := firstOpt - 1; j >= tabLimit; j-- {
-		l := lines[j]
-		if isAskRule(l) || isOverlineChrome(lines, j) {
-			hitRule = true
-			break
-		}
-		if !blankLine.MatchString(l) {
-			firstNonBlank = j
-			nonBlankCount++
-		}
-	}
-	if (hitRule || tabLimit == 0) && firstNonBlank >= 0 && nonBlankCount >= 2 &&
-		(askMultiTab.MatchString(lines[firstNonBlank]) || askLoneTab.MatchString(lines[firstNonBlank])) {
-		return firstNonBlank, end, true
-	}
-	return 0, 0, false
+	return convo.AskDialogBounds(lines)
+}
+
+func isOverlineChrome(plain []string, i int) bool {
+	return convo.IsOverlineChrome(plain, i)
 }
 
 // steadyScreen: a screen as it is named: no NUL, each line ended; for an active
@@ -589,13 +293,35 @@ func steadyScreen(raw []byte) []byte {
 const blinkSed = `LC_ALL=C sed -e 's/^\([ 	]*\)●/\1 /' -e 't' -e 's/^\([ 	]*\)⏺/\1 /'`
 
 // steadyAwk is steadyScreen as a POSIX awk program (bytes: LC_ALL=C; works on
-// awk, mawk, gawk; no single quotes).
+// awk, mawk, gawk; no single quotes). Kept in exact parity with
+// convo.AskDialogBounds and convo.IsDecorativeLine via shared screen fixtures.
 const steadyAwk = `function isblank(s) { return s ~ /^[ \t]*$/ }
-function isrule(s) {
-  if (s ~ /^[ \t]*(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)+[ \t]*$/) return 1
+function isrule(s,  r) {
+  r = "(\342\224\200|\342\224\201|\342\225\214|\342\224\204|\342\224\210|\342\226\224)"
+  if (s ~ ("^[ \t]*" r r r r r r r r "+[ \t]*$")) return 1
   if (index(s, "\342\235\257") > 0 || index(s, "\342\234\202") > 0) return 0
-  if (s ~ /^[ \t]*(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224).*(\342\224\200|\342\224\201|\342\225\214|\342\226\224)[ \t]*$/) return 1
-  return s ~ /^[ \t]*(\342\224\200|\342\224\201|\342\225\214|\342\226\224).*(\342\224\200|\342\224\201|\342\225\214|\342\226\224)(\342\224\200|\342\224\201|\342\225\214|\342\226\224)[ \t]*$/
+  if (s ~ ("^[ \t]*" r r ".*" r "[ \t]*$")) return 1
+  return s ~ ("^[ \t]*" r ".*" r r "[ \t]*$")
+}
+function isboxline(s,  t, r) {
+  if (index(s, "\342\235\257") > 0 || index(s, "\342\234\202") > 0) return 0
+  t = s
+  gsub(/[ \t]|(\342\224\200|\342\224\201|\342\224\202|\342\224\203|\342\224\204|\342\224\210|\342\224\214|\342\224\220|\342\224\224|\342\224\230|\342\224\234|\342\224\243|\342\224\244|\342\224\253|\342\225\214|\342\225\255|\342\225\256|\342\225\257|\342\225\260|\342\226\224)/, "", t)
+  if (t == "" && !isblank(s)) return 1
+  r = "(\342\224\200|\342\224\201|\342\225\214|\342\224\204|\342\224\210|\342\226\224)"
+  return s ~ ("^[ \t]*(\342\225\255|\342\224\214|\342\225\260|\342\224\224|\342\224\234|\342\224\243)" r "+.*" r "+(\342\225\256|\342\224\220|\342\225\257|\342\224\230|\342\224\244|\342\224\253)[ \t]*$")
+}
+function isboxtop(s,  sr) {
+  if (index(s, "\342\235\257") > 0 || index(s, "\342\234\202") > 0) return 0
+  sr = "(\342\224\200|\342\224\201)"
+  if (s ~ ("^[ \t]*(\342\225\255|\342\224\214)" sr sr sr sr "+(\342\225\256|\342\224\220)[ \t]*$")) return 1
+  return s ~ ("^[ \t]*(\342\225\255|\342\224\214)" sr "+.*" sr "+(\342\225\256|\342\224\220)[ \t]*$")
+}
+function isscroll(s,  t) {
+  t = s
+  sub(/^[ \t]*\342\224\202[ \t]?/, "", t)
+  t = tolower(trimws(t))
+  return t ~ /^(\342\206\221|\342\206\223)[ \t]+[0-9]+[ \t]+more[ \t]+lines?$/
 }
 function isoverline(s) {
   if (index(s, "\342\235\257") > 0 || isindented(s) || isopt(s)) return 0
@@ -632,24 +358,27 @@ function isrevhead(s) { return s ~ /^[ \t]*Review your answers[ \t]*$/ }
 function isagentrow(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]/ }
 function isagentmain(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
 function isspinner(s) { return s ~ /^(\*|\302\267|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\275) ([A-Za-z0-9 -]*\342\200\246.*|Waiting for [0-9]+ background (task|agent|shell)s?.*)$/ }
-function ishintseg(p) {
-  return p ~ /^(Enter to (select|confirm|submit)|((\342\206\221|\342\206\223|\342\206\220|\342\206\222|\/)+|Tab\/Arrow keys|Arrow keys) to navigate|Tab to (switch questions|amend)|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim( .*)?)$/
+function ishintseg(p,  lp) {
+  lp = tolower(p)
+  return lp ~ /^(enter to (select|confirm|submit)|((\342\206\221|\342\206\223|\342\206\220|\342\206\222|\/)+|tab\/arrow keys|arrow keys)[ \t]+to navigate|tab to (switch questions|amend)|space to toggle|n to add notes|esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in vim)$/
 }
-function ishint(s,  t, parts, np, i, p, c) {
-  t = s; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
+function ishint(s,  t, lt, parts, np, i, p, c) {
+  t = trimws(s)
   if (t == "" || index(t, "\342\235\257") > 0) return 0
-  if (t == "ctrl+g to edit in Vim" || index(t, "ctrl+g to edit in Vim \302\267 ") == 1) return 1
+  lt = tolower(t)
+  if (lt == "ctrl+g to edit in vim" || index(lt, "ctrl+g to edit in vim \302\267 ") == 1 || index(lt, "ctrl+g to edit in vim \342\200\242 ") == 1) return 1
+  gsub(/\342\200\242/, "\302\267", t)
   np = split(t, parts, "\302\267")
   c = 0
   for (i = 1; i <= np; i++) {
-    p = parts[i]; sub(/^[ \t]+/, "", p); sub(/[ \t]+$/, "", p)
+    p = trimws(parts[i])
     if (p == "") continue
     if (!ishintseg(p)) return 0
     c++
   }
   return c > 0
 }
-function isnavhint(s) { return s ~ /(Enter to (select|confirm|submit)|to navigate|Tab to switch questions)/ }
+function isnavhint(s) { return tolower(s) ~ /(enter to (select|confirm|submit)|to navigate|tab to switch questions)/ }
 function isbgfoot(s) {
   if (index(s, "\342\235\257") > 0 || isopt(s)) return 0
   if (s ~ /^[ \t]*(\342\217\265|\342\217\270|\? for shortcuts|Tip:[ \t])/) return 1
@@ -683,7 +412,7 @@ END {
         jt = trimws(L[k-1]) trimws(l)
         if (ishint(jt)) { if (isnavhint(jt)) sawAsk = 1; k -= 2; continue }
       }
-      if (isrule(l)) { k--; continue }
+      if (isrule(l) || isboxline(l) || isscroll(l)) { k--; continue }
       if (ischat(l)) { sawChat = 1; k--; continue }
       if (isspinner(l) || isbgfoot(l)) { k--; continue }
       break
@@ -696,7 +425,7 @@ END {
       lim = ss - 80; if (lim < 1) lim = 1
       for (i = ss; i >= lim; i--) {
         l = L[i]
-        if (isrule(l) || ismultitab(l) || islonetab(l) || isrevhead(l)) break
+        if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isrevhead(l)) break
         if (isopt(l)) {
           num = optnum(l)
           if (oc == 0) { lnum = num; maxopt = i }
@@ -711,11 +440,9 @@ END {
         } else if (index(l, "\342\235\257") > 0) { bad = 1; break }
       }
       if (!bad && maxopt > 0) {
-        sb = 0
         for (m = maxopt + 1; m <= end; m++) {
-          if (issubmit(L[m])) continue
-          if (isblank(L[m])) { sb = 1; continue }
-          if (sb && !isindented(L[m])) { bad = 1; break }
+          if (issubmit(L[m]) || isblank(L[m])) continue
+          if (!isindented(L[m])) { bad = 1; break }
         }
       }
       if (!bad && oc >= 2 && lnum == 1 && ccnt + subcur == 1 && fopt > 1) {
@@ -723,13 +450,13 @@ END {
           rlim = fopt - 60; if (rlim < 1) rlim = 1
           ridx = 0
           for (j = fopt - 1; j >= rlim; j--) {
-            if (isrule(L[j]) || ismultitab(L[j])) break
+            if (isrule(L[j]) || isboxtop(L[j]) || ismultitab(L[j])) break
             if (isrevhead(L[j])) ridx = j
           }
           if (ridx > 0) {
             top = ridx
             for (u = ridx - 1; u >= 1; u--) {
-              if (isblank(L[u])) continue
+              if (isblank(L[u]) || isscroll(L[u]) || (isboxline(L[u]) && !isrule(L[u]) && !isboxtop(L[u]))) continue
               if (ismultitab(L[u])) top = u
               break
             }
@@ -740,8 +467,8 @@ END {
           fnb = 0; nbc = 0; hitrule = 0
           for (j = fopt - 1; j >= tlim; j--) {
             l = L[j]
-            if (isrule(l) || isoverlinechrome(j, NR)) { hitrule = 1; break }
-            if (!isblank(l)) { fnb = j; nbc++ }
+            if (isrule(l) || isboxtop(l) || isoverlinechrome(j, NR)) { hitrule = 1; break }
+            if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
           if ((hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]))) top = fnb
         }

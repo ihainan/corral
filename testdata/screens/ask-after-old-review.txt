@@ -1,0 +1,15 @@
+Review your answers
+  ● Earlier question?
+  → Yes
+────────────────────────────────
+←  ☐ 今晚范围  ☐ 可见变化  ✔ Submit  →
+
+  │ 今晚的范围：窗口一前做整库备份？
+❯ 1. 可以，按这个范围（推荐）
+     先做备份再执行
+  2. 改范围
+  3. Type something.
+────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

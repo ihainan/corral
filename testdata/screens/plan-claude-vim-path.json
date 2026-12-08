@@ -1,0 +1,40 @@
+{
+  "name": "plan-claude-vim-path",
+  "description": "Claude Code plan approval dialog with spaced Vim path and titled bottom border",
+  "agent": "claude",
+  "kind": "plan",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes, clear context and auto-accept edits",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Yes, auto-accept edits",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Yes, manually approve edits",
+      "cursor": false
+    },
+    {
+      "n": 4,
+      "label": "Tell Claude what to change",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "plan",
+  "skip": [
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers"
+  ],
+  "skip_reasons": {
+    "convo_panel_go": "askDialogBounds only narrows steady digest for AskUserQuestion and Review dialogs, not Plan dialogs",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds and only narrows AskUserQuestion and Review dialogs",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds and only narrows AskUserQuestion and Review dialogs"
+  }
+}

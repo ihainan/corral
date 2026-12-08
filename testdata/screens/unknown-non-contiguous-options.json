@@ -1,0 +1,8 @@
+{
+  "name": "unknown-non-contiguous-options",
+  "description": "Options with gap (1 -> 3, missing 2) must be rejected by every parser (strict content rule)",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown"
+}

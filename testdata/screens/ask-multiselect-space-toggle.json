@@ -1,0 +1,44 @@
+{
+  "name": "ask-multiselect-space-toggle",
+  "description": "Multi-select AskUserQuestion with Space to toggle in the key hint bar",
+  "agent": "claude",
+  "kind": "question",
+  "multi": true,
+  "question": "Which features should be enabled?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Dark mode",
+      "cursor": true,
+      "ticked": false,
+      "desc": "Support system dark theme"
+    },
+    {
+      "n": 2,
+      "label": "Offline cache",
+      "cursor": false,
+      "ticked": true,
+      "desc": "Keep read-only copies locally"
+    },
+    {
+      "n": 3,
+      "label": "Telemetry",
+      "cursor": false,
+      "ticked": false
+    },
+    {
+      "n": 0,
+      "label": "Submit",
+      "cursor": false,
+      "is_submit": true
+    }
+  ],
+  "cursor": 1,
+  "submit_cursor": false,
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text intentionally requires contiguous menu rows without interleaved descriptions or Submit row"
+  }
+}

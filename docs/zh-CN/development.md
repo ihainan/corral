@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:d3ef68cc61e2 -->
+<!-- i18n-source: docs/development.md sha256:a9f16f0aea3b -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -80,6 +80,40 @@ make codex-bench  # 合成 Codex 日志解析基准测试
 ```
 
 [Codex 对话验证方案](../internal/codex-chat-validation.md)说明了隔离的真实 CLI 契约测试（`make codex-contract`）、浏览器组件回归测试（`make codex-browser`）与性能度量，并将其与真机及真实模型供应商测试作了区分。
+
+## 智能体画面识别规则与共享样例集
+
+Corral 在多个模块中解析 Claude Code、Codex、Antigravity CLI 与 Devin 的终端画面：前端（`web/src/terminal/askScreen.ts`、`menu.ts`、`noticeDialog.ts`）、Go 解析器（`internal/convo/prompt_semantic.go`、`menu_enter.go`、`ask_bounds.go`）、网关稳态摘要的 Go 与 POSIX `awk` 两条路径（`internal/web/convo_panel.go`）、`corrald`（`internal/corrald/agent/screen_helpers.go`）以及等待通知解析（`internal/web/notify_text.go`）。
+
+### 识别原则：装饰从宽、内容从严
+
+前后端共用同一套装饰行判定——前端位于 [`web/src/terminal/screenDecor.ts`](../../web/src/terminal/screenDecor.ts)，Go 位于 [`internal/convo/screen_decor.go`](../../internal/convo/screen_decor.go)（`steadyAwk` 通过共享样例集保持一致）：
+
+- **装饰行**（出现在标题之前或菜单之后不再导致整页拒绝）：空行；纯横线（`─━╌┄┈▔` 等，≥ 8 个字符）；两端是横线、中间嵌任意文字（如会话名或标题）的边框（排除含 `❯` 或 `✂` 的行）；盒线（`│╭╮╰╯┌┐└┘├┤` 与带角落的标题边框）；滚动提示（`↑ N more line(s)` / `↓ N more line(s)`）；以及已知按键提示行（含折行后的按键提示）。
+- **有意的实线差异**：`internal/convo/prompt_semantic.go` 在查找对话框标题边界和输入框围栏时有意仅接受实线（`─━▔`，不含虚线 `╌┄┈`），以免权限提示内部用于分隔命令/diff 的虚线把标题截断。
+- **内容判定不放松**：问题行、确认页问答对、选项编号与文字必须完整解析；选项编号必须连续且有且仅有一个光标；`Review your answers` 与菜单之间出现横线仍判定为旧确认页残留并拒绝；发送按键前核对选项文字的保护保持不变；既不是装饰行也不能解析为有效内容的行仍判定为认不出，绝不静默忽略未知行。
+
+### 共享样例集与变体生成器
+
+共享样例集位于仓库根目录 [`testdata/screens/`](../../testdata/screens/)：
+
+- 手工样例存放在 `testdata/screens/<名字>.txt`（终端文本）与 `testdata/screens/<名字>.json`（预期结论：`kind`、`answers`、`question`、`tabs`、`options`、`cursor`、`notice`、`notify_kind`，以及可选的显式 `skip` 与 `skip_reasons`——每个跳过的实现都必须写明原因，测试禁止静默跳过）。
+- 自动生成的变体存放在 `testdata/screens/generated/`，由 [`internal/testutil/screen_gen.go`](../../internal/testutil/screen_gen.go) 确定性派生，覆盖 40 / 60 / 80 / 120 列折行（中文按 2 列宽计算）、5 种底部边框（无、纯横线、粗线 `━`、嵌中文会话名、嵌英文会话名）、短答案与跨两行答案（续行无 `→`）、有无 `│` 左侧竖线以及有无 `↑ 1 more line`。
+
+添加新样例的步骤：
+
+1. 将纯文本画面保存为 `testdata/screens/<名字>.txt`，预期结论保存为 `testdata/screens/<名字>.json`。
+2. 若某个实现按设计不负责该类画面，在 `"skip"` 中显式声明并在 `"skip_reasons"` 中写明原因。
+3. 若修改了 `internal/testutil/screen_gen.go` 中的生成器，请重新生成并校验同步：
+   ```sh
+   go test ./internal/testutil -run TestGeneratedScreenFixturesSync -update-screen-fixtures
+   go test ./internal/testutil -run TestGeneratedScreenFixturesSync
+   ```
+4. 运行前端与后端的共享样例及跨实现一致性测试：
+   ```sh
+   node web/scripts/test-screen-fixtures.mjs
+   go test ./internal/convo ./internal/web ./internal/corrald/agent -run TestScreenFixtures
+   ```
 
 ## 文档与翻译
 
