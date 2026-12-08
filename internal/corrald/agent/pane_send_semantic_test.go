@@ -560,3 +560,44 @@ func TestPaneSendSemReleasedSubagentLifecycle(t *testing.T) {
 		t.Fatalf("expired record reply = %+v, want exit=11 instance_not_found", resExp)
 	}
 }
+
+func TestPaneSendSemRefusesScreenLogCommandMismatch(t *testing.T) {
+	// Screen displays benign command X while the actual pending tool_use in
+	// Claude's JSONL log is dangerous command Y.
+	spoofScreen := makePermScreen("echo harmless", 1, 0)
+	sem0, ok := convo.ParseClaudePromptSemantic(spoofScreen)
+	if !ok {
+		t.Fatal("expected spoofScreen to parse")
+	}
+	logJSONL := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_bash_real","name":"Bash","input":{"command":"rm -rf /tmp/prod"}}]}}` + "\n"
+
+	env := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		return makePermScreen("echo harmless", 1, readIdx+1)
+	})
+
+	gate := makeSemGate(sem0, "toolu_bash_real", "1. Yes")
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now()),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       gate,
+		LogPath:    env.logPath,
+		PromptKind: string(sem0.Kind),
+		PromptTool: sem0.ToolName,
+	})
+	if res.Exit != 10 || res.Reason != "prompt_content_mismatch" || res.KeysSent != 0 {
+		t.Fatalf("expected prompt_content_mismatch refusal with 0 keys sent, got %+v", res)
+	}
+	env.mu.Lock()
+	gotSent := append([]string(nil), (*env.sent)...)
+	env.mu.Unlock()
+	if len(gotSent) != 0 {
+		t.Fatalf("expected 0 keys sent to pane, got %v", gotSent)
+	}
+}

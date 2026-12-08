@@ -1,15 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import { OwnBox } from './askCard'
 import type { ConvoPermissionRequest } from './conversation'
+import { ShowTerminal } from './showTerminal'
 import {
   areAllCodexQuestionsAnswered,
   buildCodexQuestionAnswersPayload,
   buildElicitationFormPayload,
   classifyCodexPermSubmitError,
+  codexFileChangeAllowsQuickApprove,
   codexPermDeadlineMs,
   codexQuestionDraftKey,
+  formatCodexFilePath,
+  hasEdgeWhitespace,
   initialElicitationFormValues,
   isCodexQuestionAnswered,
   parseCodexCommandRequest,
@@ -53,6 +57,7 @@ export function CodexPermissionCard({
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
+  const showTerminal = useContext(ShowTerminal)
   const commandView = parseCodexCommandRequest(request)
   const fileChangeView = parseCodexFileChangeRequest(request)
   const questions = parseCodexQuestions(request)
@@ -267,6 +272,22 @@ export function CodexPermissionCard({
 
   // 2. File change approval
   if (fileChangeView) {
+    const isZh = getLang() === 'zh-CN'
+    const omittedKB =
+      fileChangeView.originalBytes && fileChangeView.originalBytes > 0
+        ? Math.max(1, Math.round(fileChangeView.originalBytes / 1024))
+        : 0
+    const diffOmittedNotice = isZh
+      ? omittedKB > 0
+        ? `改动太大，差异没有显示，已停用网页直接批准，请到终端查看处理（原始大小约 ${omittedKB} KB）。`
+        : '改动太大，差异没有显示，已停用网页直接批准，请到终端查看处理。'
+      : omittedKB > 0
+        ? `Changes are too large to display diffs; direct web approval is disabled — review in the terminal (~${omittedKB} KB).`
+        : 'Changes are too large to display diffs; direct web approval is disabled — review in the terminal.'
+    const viewInTerminalLabel = isZh ? '在终端查看' : 'View in terminal'
+    const visibleDecisions = codexFileChangeAllowsQuickApprove(fileChangeView)
+      ? fileChangeView.decisions
+      : fileChangeView.decisions.filter((d) => d.behavior !== 'allow' && d.behavior !== 'allow_session')
     return (
       <div className="convo-ask is-new" role="group" aria-label={t('permHook.codex.fileChangeTitle')} aria-busy={busy}>
         {error && (
@@ -275,6 +296,11 @@ export function CodexPermissionCard({
           </p>
         )}
         <div className="convo-ask-q">{t('permHook.codex.fileChangeTitle')}</div>
+        {fileChangeView.diffOmitted && (
+          <p className="reply-changed" role="alert">
+            {diffOmittedNotice}
+          </p>
+        )}
         <div className="convo-ask-asked">
           {fileChangeView.reason && <p className="convo-ask-desc">{fileChangeView.reason}</p>}
           <div className="convo-ask-fields">
@@ -293,7 +319,7 @@ export function CodexPermissionCard({
                 </div>
                 {fileChangeView.files.map((f, idx) => {
                   const key = `file:${idx}`
-                  const diffField = f.diff ? buildApprovalField(key, f.path, f.diff, true) : null
+                  const diffField = f.diff ? buildApprovalField(key, formatCodexFilePath(f.path), f.diff, true) : null
                   const expanded = expandedKeys.has(key)
                   const kindLabel =
                     f.kind === 'add'
@@ -301,11 +327,19 @@ export function CodexPermissionCard({
                       : f.kind === 'delete'
                         ? t('permHook.codex.fileDelete')
                         : t('permHook.codex.fileUpdate')
-                  const pathText = f.movePath ? `${f.path} → ${f.movePath}` : f.path
+                  const formattedPath = formatCodexFilePath(f.path)
+                  const formattedMove = f.movePath ? formatCodexFilePath(f.movePath) : ''
+                  const pathText = formattedMove ? `${formattedPath} → ${formattedMove}` : formattedPath
+                  const preserveSpaces = hasEdgeWhitespace(f.path) || (!!f.movePath && hasEdgeWhitespace(f.movePath))
                   return (
                     <div key={key} className="convo-ask-field">
                       <div className="convo-ask-field-head">
-                        <span className="convo-ask-field-label is-raw">{`${kindLabel} · ${pathText}`}</span>
+                        <span
+                          className="convo-ask-field-label is-raw"
+                          style={preserveSpaces ? { whiteSpace: 'pre-wrap' } : undefined}
+                        >
+                          {`${kindLabel} · ${pathText}`}
+                        </span>
                         {diffField && (
                           <button
                             type="button"
@@ -327,8 +361,23 @@ export function CodexPermissionCard({
             )}
           </div>
         </div>
+        {fileChangeView.diffOmitted && (
+          <div className="convo-ask-more">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-ask-act"
+              disabled={controlsDisabled}
+              onClick={() => {
+                if (showTerminal) showTerminal()
+                else void releaseToTerminal()
+              }}
+            >
+              {viewInTerminalLabel}
+            </button>
+          </div>
+        )}
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
-          {fileChangeView.decisions.map((opt, idx) => (
+          {visibleDecisions.map((opt, idx) => (
             <button
               key={opt.behavior}
               type="button"

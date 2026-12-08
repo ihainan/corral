@@ -696,13 +696,20 @@ func (s *Server) apiCreateMyToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
 		return
 	}
+	if s.beforeInsertToken != nil {
+		s.beforeInsertToken()
+	}
 	raw, hash, prefix, err := generatePersonalAccessToken()
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	tok, err := s.store.CreatePersonalAccessToken(r.Context(), freshUser.ID, name, hash, prefix, b.Scope, expiresAt)
+	tok, err := s.store.CreatePersonalAccessTokenForLogin(r.Context(), freshUser.ID, loginHash(r), s.auth.LoginRule(), name, hash, prefix, b.Scope, expiresAt)
 	if err != nil {
+		if errors.Is(err, store.ErrNoLogin) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+			return
+		}
 		if errors.Is(err, store.ErrTokenLimit) {
 			writeError(w, http.StatusBadRequest, "token_limit", "maximum of 20 active personal access tokens reached")
 			return

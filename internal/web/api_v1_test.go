@@ -209,26 +209,36 @@ func TestPersonalAccessTokenAuthGates(t *testing.T) {
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
 	mustStatus(t, res, http.StatusOK, "never-expiring token still works")
 
-	// Disabled user -> 401.
+	// Disabled user -> 401 and permanently revokes all personal access tokens.
 	r = admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true})
 	mustStatus(t, r, http.StatusOK, "disable alice")
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
 	mustStatus(t, res, http.StatusUnauthorized, "disabled user -> 401")
 
-	// Re-enable user, then revoke token -> 401.
+	// Re-enable user -> old token issued before disabling remains permanently revoked (401).
 	r = admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false})
 	mustStatus(t, r, http.StatusOK, "re-enable alice")
 	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
-	mustStatus(t, res, http.StatusOK, "re-enabled user token works")
+	mustStatus(t, res, http.StatusUnauthorized, "old token stays revoked after re-enable")
+	if tokRow, err := h.store.PersonalAccessTokenByID(context.Background(), permID); err != nil || tokRow.RevokedAt == nil {
+		t.Fatalf("expected permID to have revoked_at set after disable, got tok=%+v err=%v", tokRow, err)
+	}
 
-	r = admin.do("POST", fmt.Sprintf("/api/admin/tokens/%d/revoke", permID), nil)
+	// Re-enabled user must sign in and create a fresh token; admin revoke -> 401.
+	alice = h.login("alice")
+	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "post-reenable", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "create new token after re-enable")
+	newTok := r.json()["token"].(string)
+	newTokID := int64(r.json()["id"].(float64))
+	res, _ = h.bearerDo("GET", "/api/v1/me", newTok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "new token works after re-enable")
+
+	r = admin.do("POST", fmt.Sprintf("/api/admin/tokens/%d/revoke", newTokID), nil)
 	mustStatus(t, r, http.StatusOK, "revoke token")
-	res, _ = h.bearerDo("GET", "/api/v1/me", permTok, nil, nil)
+	res, _ = h.bearerDo("GET", "/api/v1/me", newTok, nil, nil)
 	mustStatus(t, res, http.StatusUnauthorized, "revoked token -> 401")
 
 	// Deleted user -> 401 (cascade deletes tokens as well).
-	// Disabling alice revoked her earlier cookie login, so sign in again first.
-	alice = h.login("alice")
 	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "for-delete", "scope": "read"})
 	mustStatus(t, r, http.StatusCreated, "create token before delete")
 	delTok := r.json()["token"].(string)
@@ -1355,6 +1365,33 @@ func TestCreateTokenPostBodyRecheckAndAccountGates(t *testing.T) {
 		aliceList, err := h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
 		if err != nil || len(aliceList) != 0 {
 			t.Fatalf("expected 0 tokens for alice, got %d err=%v", len(aliceList), err)
+		}
+	})
+
+	t.Run("disable_and_reenable_after_final_check_login_blocks_insert", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		aliceID := h.userID(alice)
+
+		// Pause right after the last CheckLogin and right before the DB insert
+		// transaction; admin disables AND re-enables alice in the meantime.
+		// Because the insert transaction checks both account enabled AND the
+		// initiating login session, the stale request must fail with 401 and
+		// insert zero tokens.
+		h.srv.beforeInsertToken = func() {
+			h.srv.beforeInsertToken = nil
+			mustStatus(t, admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true}), http.StatusOK, "disable alice after final CheckLogin")
+			mustStatus(t, admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false}), http.StatusOK, "re-enable alice before insert")
+		}
+		r := alice.do("POST", "/api/me/tokens", map[string]any{"name": "post-check-race", "scope": "read"})
+		mustStatus(t, r, http.StatusUnauthorized, "disable after CheckLogin -> 401")
+		list, err := h.store.ListPersonalAccessTokensByUser(context.Background(), aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("expected 0 tokens after post-CheckLogin disable race, got %d", len(list))
 		}
 	})
 }

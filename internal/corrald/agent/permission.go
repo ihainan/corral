@@ -286,6 +286,7 @@ func (r *PermissionRegistry) Admit(ctx context.Context, conn *daemon.Conn, raw j
 		return nil, nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "missing params"}, true
 	}
 	if len(raw) > proto.MaxPermissionRegisterParamsBytes {
+		r.invalidateReleasedSubagentFromRaw(raw)
 		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: "input_too_large"}, nil, true
 	}
 	var p proto.PermissionRegisterParams
@@ -294,9 +295,15 @@ func (r *PermissionRegistry) Admit(ctx context.Context, conn *daemon.Conn, raw j
 	}
 	clean, rejectReason := validatePermissionRegisterParams(p)
 	if rejectReason != "" {
+		if strings.TrimSpace(p.AgentID) != "" {
+			r.invalidateReleasedSubagent(strings.TrimSpace(p.LaunchToken), strings.TrimSpace(p.SessionID), strings.TrimSpace(p.AgentID), strings.TrimSpace(p.AgentType), false)
+		}
 		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: rejectReason}, nil, true
 	}
 	if reason := r.reserveSlot(clean.ToolName); reason != "" {
+		if clean.AgentID != "" && reason != proto.PermissionReasonShutdown {
+			r.invalidateReleasedSubagent(clean.LaunchToken, clean.SessionID, clean.AgentID, clean.AgentType, false)
+		}
 		return nil, proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: reason}, nil, true
 	}
 	return context.WithValue(ctx, permAdmittedKey{}, &permAdmission{params: clean}), nil, nil, false
@@ -336,9 +343,15 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		var rejectReason string
 		clean, rejectReason = validatePermissionRegisterParams(params)
 		if rejectReason != "" {
+			if strings.TrimSpace(params.AgentID) != "" {
+				r.invalidateReleasedSubagent(strings.TrimSpace(params.LaunchToken), strings.TrimSpace(params.SessionID), strings.TrimSpace(params.AgentID), strings.TrimSpace(params.AgentType), false)
+			}
 			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: rejectReason}, nil
 		}
 		if reason := r.reserveSlot(clean.ToolName); reason != "" {
+			if clean.AgentID != "" && reason != proto.PermissionReasonShutdown {
+				r.invalidateReleasedSubagent(clean.LaunchToken, clean.SessionID, clean.AgentID, clean.AgentType, false)
+			}
 			return proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: reason}, nil
 		}
 	}
@@ -449,6 +462,11 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		}
 	}
 	r.pending[id] = entry
+	if isSubagent {
+		// A new request from the same subagent proves any earlier released
+		// prompt from that subagent has already been answered/superseded.
+		r.invalidateReleasedSubagentLocked(clean.LaunchToken, clean.SessionID, clean.AgentID, "", false)
+	}
 	r.mu.Unlock()
 
 	if r.log != nil {
@@ -1159,6 +1177,67 @@ func (r *PermissionRegistry) pruneReleasedSubagentLocked(now time.Time) {
 		})
 		for i := 0; i < len(ids)-maxReleasedSubagentPerAgent; i++ {
 			delete(r.releasedSubagent, ids[i])
+		}
+	}
+}
+
+func (r *PermissionRegistry) invalidateReleasedSubagentFromRaw(raw json.RawMessage) {
+	if r == nil {
+		return
+	}
+	var meta struct {
+		LaunchToken string `json:"launch_token"`
+		SessionID   string `json:"session_id"`
+		AgentID     string `json:"agent_id"`
+		AgentType   string `json:"agent_type"`
+	}
+	if json.Unmarshal(raw, &meta) == nil {
+		if strings.TrimSpace(meta.AgentID) == "" && strings.TrimSpace(meta.AgentType) == "" {
+			return
+		}
+		r.invalidateReleasedSubagent(strings.TrimSpace(meta.LaunchToken), strings.TrimSpace(meta.SessionID), strings.TrimSpace(meta.AgentID), strings.TrimSpace(meta.AgentType), true)
+		return
+	}
+	// Unparseable oversized payload: fail closed and clear all released subagent records.
+	r.mu.Lock()
+	clear(r.releasedSubagent)
+	r.mu.Unlock()
+}
+
+// invalidateReleasedSubagent drops stale released-subagent records that could
+// otherwise be reused to match a newer subagent request entering the terminal
+// (for example when a subsequent request is bypassed directly to the terminal
+// due to pending capacity limits or payload limits, or when the same subagent
+// submits a newer request).
+func (r *PermissionRegistry) invalidateReleasedSubagent(launchToken, sessionID, agentID, agentType string, allInScope bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.invalidateReleasedSubagentLocked(launchToken, sessionID, agentID, agentType, allInScope)
+	r.mu.Unlock()
+}
+
+func (r *PermissionRegistry) invalidateReleasedSubagentLocked(launchToken, sessionID, agentID, agentType string, allInScope bool) {
+	if len(r.releasedSubagent) == 0 {
+		return
+	}
+	scope := releasedSubagentAgentScope(launchToken, sessionID)
+	hasScope := launchToken != "" || sessionID != ""
+	for id, rec := range r.releasedSubagent {
+		if hasScope && releasedSubagentAgentScope(rec.launchToken, rec.sessionID) != scope {
+			continue
+		}
+		if allInScope {
+			delete(r.releasedSubagent, id)
+			continue
+		}
+		if agentID != "" && rec.prompt.AgentID == agentID {
+			delete(r.releasedSubagent, id)
+			continue
+		}
+		if agentType != "" && strings.EqualFold(strings.TrimSpace(rec.prompt.AgentType), strings.TrimSpace(agentType)) {
+			delete(r.releasedSubagent, id)
 		}
 	}
 }

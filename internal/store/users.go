@@ -227,7 +227,11 @@ func (s *Store) UpdateUserGuarded(ctx context.Context, id int64, role *string, d
 			return err
 		}
 		if *disabled {
+			now := s.unix()
 			if _, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE personal_access_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`, now, id); err != nil {
 				return err
 			}
 			// (Nothing of theirs opened again after a restart: with the logins, at once.)

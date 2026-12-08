@@ -87,7 +87,7 @@ func TestFormatCodexPermissionDecision(t *testing.T) {
 		t.Fatalf("cancel: got=%+v err=%v", got, err)
 	}
 
-	// 2. File change approval supports all 4 behaviors.
+	// 2. File change approval supports all 4 behaviors when diffs are present.
 	fcReq := proto.PermissionRequestInfo{
 		ID:        "req-fc",
 		AgentKind: proto.PermissionAgentCodex,
@@ -97,6 +97,25 @@ func TestFormatCodexPermissionDecision(t *testing.T) {
 	for _, b := range []string{proto.PermissionBehaviorAllow, proto.PermissionBehaviorAllowSession, proto.PermissionBehaviorDeny, proto.PermissionBehaviorCancel} {
 		if got, err := formatCodexPermissionDecision(fcReq, permissionAnswerBody{Behavior: b}); err != nil || got.Behavior != b {
 			t.Fatalf("file change %q: got=%+v err=%v", b, got, err)
+		}
+	}
+
+	// 2b. #4: File change approval with diff_omitted=true MUST reject allow and
+	// allow_session while still permitting deny and cancel.
+	fcOmittedReq := proto.PermissionRequestInfo{
+		ID:        "req-fc-omitted",
+		AgentKind: proto.PermissionAgentCodex,
+		ToolName:  proto.CodexToolFileChange,
+		ToolInput: json.RawMessage(`{"files":[{"path":"big.go","kind":"update"}],"diff_omitted":true,"original_bytes":320000}`),
+	}
+	for _, b := range []string{proto.PermissionBehaviorAllow, proto.PermissionBehaviorAllowSession} {
+		if _, err := formatCodexPermissionDecision(fcOmittedReq, permissionAnswerBody{Behavior: b}); err == nil {
+			t.Fatalf("#4: diff_omitted file change must reject %q", b)
+		}
+	}
+	for _, b := range []string{proto.PermissionBehaviorDeny, proto.PermissionBehaviorCancel} {
+		if got, err := formatCodexPermissionDecision(fcOmittedReq, permissionAnswerBody{Behavior: b}); err != nil || got.Behavior != b {
+			t.Fatalf("#4: diff_omitted file change must still permit %q: got=%+v err=%v", b, got, err)
 		}
 	}
 
