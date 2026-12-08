@@ -654,4 +654,150 @@ const { adminEndSessionCopy } = await import(pageTextUrl)
   }
 }
 
+// 10. F6: Terminal WebSocket ignores non-JSON, unknown types, and unknown `state` values
+//     without throwing or ending the session; unknown `input_rejected` reasons display
+//     generic copy without claiming disconnect/switch and keep the session alive.
+{
+  const origWS = globalThis.WebSocket
+  const origWin = globalThis.window
+  const origLoc = globalThis.location
+  const origDoc = globalThis.document
+
+  const instances = []
+  let closedCount = 0
+  class FakeWS {
+    static OPEN = 1
+    static CLOSED = 3
+    constructor(url) {
+      this.url = url
+      this.readyState = 1
+      this.binaryType = ''
+      instances.push(this)
+    }
+    send() {}
+    close() {
+      this.readyState = 3
+      closedCount++
+    }
+  }
+
+  globalThis.WebSocket = FakeWS
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout: () => 0,
+    setInterval: () => 0,
+  }
+  globalThis.location = { protocol: 'http:', host: 'localhost:8080' }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  try {
+    const leaveStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const allowLeave = () => {}\nexport const isActiveTerminalStatus = () => false\nexport const setLeaveGuardTerminal = () => {}\n`,
+    ).toString('base64')}`
+    const storageStubUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const clearUserStorage = async () => {}\nexport const setStorageUser = () => {}\n`,
+    ).toString('base64')}`
+    const connUrl = loadTs('../src/terminal/connection.ts', {
+      '../leaveGuard': leaveStubUrl,
+      '../storage': storageStubUrl,
+    })
+    const { TermConnection } = await import(connUrl)
+
+    const endedCalls = []
+    const statuses = []
+    const rejections = []
+    const conn = new TermConnection('s-f6', {
+      onReset: () => true,
+      onData: () => true,
+      onStatus: (s) => statuses.push(s),
+      onEnd: (info) => endedCalls.push(info),
+      onLatency: () => {},
+      onInputRejected: (reason, detail) => rejections.push({ reason, detail }),
+    })
+
+    const ws = instances.at(-1)
+    ws.onmessage({ data: JSON.stringify({ t: 'hello', offset: 0, reset: false, state: 'running', version: '1', instance: 'a' }) })
+    ws.onmessage({ data: JSON.stringify({ t: 'live' }) })
+    assert.equal(conn.status, 'open')
+
+    // Non-JSON text, non-object JSON, missing type, and unknown message type must not throw or end session.
+    for (const bad of ['not valid json {', 'null', '42', '[1,2]', '{}', JSON.stringify({ t: 'future_event', x: 1 })]) {
+      assert.doesNotThrow(() => ws.onmessage({ data: bad }), `must ignore malformed ws payload: ${bad}`)
+    }
+    assert.equal(endedCalls.length, 0)
+    assert.equal(closedCount, 0)
+    assert.equal(conn.status, 'open')
+
+    // Unknown `state` values must be ignored and must NOT close the socket or call onEnd.
+    for (const badState of [
+      { t: 'state', state: 'paused' },
+      { t: 'state', state: 'unknown_future_state' },
+      { t: 'state', state: 123 },
+      { t: 'state' },
+    ]) {
+      ws.onmessage({ data: JSON.stringify(badState) })
+    }
+    assert.equal(endedCalls.length, 0, 'unknown state must not end session')
+    assert.equal(closedCount, 0, 'unknown state must not close WebSocket')
+    assert.equal(conn.status, 'open')
+
+    // Unknown `input_rejected` reason must report reason='unknown' (NOT 'reconnecting') and keep session alive.
+    ws.onmessage({
+      data: JSON.stringify({ t: 'input_rejected', reason: 'policy_hold', unsent: 'echo hi', unsent_bytes: 7 }),
+    })
+    assert.equal(endedCalls.length, 0, 'unknown input_rejected must not end session')
+    assert.equal(closedCount, 0, 'unknown input_rejected must not close WebSocket')
+    assert.equal(conn.status, 'open')
+    assert.equal(rejections.length, 1)
+    assert.equal(rejections[0].reason, 'unknown')
+    assert.equal(rejections[0].detail?.reason, 'unknown')
+    assert.equal(rejections[0].detail?.unsent, 'echo hi')
+
+    // InputRejectedNotice with reason='unknown' displays generic copy without specific disconnect reason.
+    i18n.setLang('zh-CN')
+    const genericZh = renderToStaticMarkup(
+      React.createElement(InputRejectedNotice, {
+        reason: 'unknown',
+        unsent: 'echo hi',
+        unsentBytes: 7,
+        onDismiss: () => {},
+      }),
+    )
+    assert.ok(genericZh.includes('未能发送'), `generic zh notice: ${genericZh}`)
+    assert.ok(!genericZh.includes('主机断线'), `generic zh notice must not claim disconnect: ${genericZh}`)
+
+    const genericZhNoPreview = renderToStaticMarkup(
+      React.createElement(InputRejectedNotice, { reason: 'unknown', onDismiss: () => {} }),
+    )
+    assert.ok(genericZhNoPreview.includes('刚才有输入未能发送'), `generic zh no-preview: ${genericZhNoPreview}`)
+    assert.ok(!genericZhNoPreview.includes('主机断线'))
+
+    i18n.setLang('en')
+    const genericEn = renderToStaticMarkup(
+      React.createElement(InputRejectedNotice, {
+        reason: 'unknown',
+        unsent: 'echo hi',
+        unsentBytes: 7,
+        onDismiss: () => {},
+      }),
+    )
+    assert.ok(genericEn.includes('not sent'), `generic en notice: ${genericEn}`)
+    assert.ok(!genericEn.includes('dropped or switched'), `generic en notice must not claim disconnect: ${genericEn}`)
+
+    // Valid ended state ('exited') still ends the session cleanly.
+    ws.onmessage({ data: JSON.stringify({ t: 'state', state: 'exited', code: 0, reason: 'done' }) })
+    assert.equal(endedCalls.length, 1)
+    assert.equal(endedCalls[0].state, 'exited')
+    assert.equal(conn.status, 'ended')
+
+    conn.dispose()
+  } finally {
+    globalThis.WebSocket = origWS
+    globalThis.window = origWin
+    globalThis.location = origLoc
+    globalThis.document = origDoc
+  }
+}
+
 console.log('reconnectBanner: all tests passed')

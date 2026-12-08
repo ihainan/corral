@@ -5,6 +5,7 @@ import { hasKey, t } from './i18n'
 import { navigate } from './router'
 import { Dialog, Field, useToast } from './components/ui'
 import { OpenPicker, rememberChoice } from './pages/OpenPicker'
+import { resolveSessionListChanged } from './connectLogic'
 import { installHintSyncSeq } from './terminal/accessHint'
 
 // Rough terminal size for the first frame, before xterm measures the real one.
@@ -127,22 +128,23 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           return 'done'
         }
         if (e.code === 'session_list_changed') {
-          if (e.extra.choose && typeof e.extra.choose === 'object') {
-            const refreshed: HostChoices = {
-              choose: e.extra.choose as HostChoices['choose'],
-              running: Array.isArray(e.extra.running) ? (e.extra.running as HostChoices['running']) : [],
-              pending: typeof e.extra.pending === 'string' ? e.extra.pending : '',
+          setPending((cur) => {
+            const prevFound = cur?.kind === 'choose' && cur.host.id === h.id ? cur.found : undefined
+            const resolved = resolveSessionListChanged(
+              e.extra,
+              h,
+              prevFound,
+              e.human,
+              t('connect.sessionListChangedRepick'),
+            )
+            return {
+              kind: 'choose',
+              host: h,
+              found: resolved.found,
+              hintSeq,
+              bannerError: resolved.bannerError,
             }
-            setPending({ kind: 'choose', host: h, found: refreshed, hintSeq, bannerError: e.human })
-            return 'done'
-          }
-          toast(e.human, true)
-          if (h.auth === 'ask') {
-            setPending({ kind: 'password', host: h, accept, keepCorrald: keepCorraldOpt })
-          } else {
-            inflight.current = false
-            void open(h, password, accept, undefined, undefined, keepCorraldOpt)
-          }
+          })
           return 'done'
         }
         const key = 'connect.reason.' + String(e.extra.reason ?? '')

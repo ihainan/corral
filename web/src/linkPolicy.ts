@@ -17,6 +17,8 @@ export interface LinkInfo {
   openInNewTab: boolean
   /** True for links safe to open. False for javascript:, data:, vbscript:, file:, or invalid URLs. */
   safe: boolean
+  /** Canonical normalized href to write into `<a href>` when safe === true. */
+  normalizedHref?: string
   /** Path+search+hash for in-app SPA navigation when kind === 'internal-app'. */
   spaPath?: string
 }
@@ -63,18 +65,19 @@ export function isAppRoutePath(pathname: string): boolean {
 }
 
 export function classifyLink(href: string, baseUrl: string): LinkInfo {
+  if (/[\x00-\x1f\x7f]/.test(href)) {
+    return { kind: 'unsafe', external: false, openInNewTab: false, safe: false }
+  }
   const raw = href.trim()
   if (!raw || raw.startsWith('#')) {
-    return { kind: 'hash', external: false, openInNewTab: false, safe: true }
-  }
-  if (/[\x00-\x1f\x7f]/.test(raw)) {
-    return { kind: 'unsafe', external: false, openInNewTab: false, safe: false }
+    return { kind: 'hash', external: false, openInNewTab: false, safe: true, normalizedHref: raw }
   }
   const schemeMatch = SCHEME_RE.exec(raw)
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase() + ':'
     if (EXTERNAL_OS_SCHEMES.has(scheme)) {
-      return { kind: 'external-scheme', external: true, openInNewTab: false, safe: true }
+      const normalizedHref = scheme + raw.slice(schemeMatch[0].length)
+      return { kind: 'external-scheme', external: true, openInNewTab: false, safe: true, normalizedHref }
     }
     if (!HTTP_SCHEMES.has(scheme)) {
       return { kind: 'unsafe', external: false, openInNewTab: false, safe: false }
@@ -92,18 +95,32 @@ export function classifyLink(href: string, baseUrl: string): LinkInfo {
     return { kind: 'unsafe', external: false, openInNewTab: false, safe: false }
   }
   if (parsed.origin !== base.origin) {
-    return { kind: 'external-http', external: true, openInNewTab: true, safe: true }
+    return {
+      kind: 'external-http',
+      external: true,
+      openInNewTab: true,
+      safe: true,
+      normalizedHref: parsed.href,
+    }
   }
+  const sameOriginPath = parsed.pathname + parsed.search + parsed.hash
   if (isAppRoutePath(parsed.pathname)) {
     return {
       kind: 'internal-app',
       external: false,
       openInNewTab: false,
       safe: true,
-      spaPath: parsed.pathname + parsed.search + parsed.hash,
+      normalizedHref: sameOriginPath,
+      spaPath: sameOriginPath,
     }
   }
-  return { kind: 'same-origin-other', external: false, openInNewTab: false, safe: true }
+  return {
+    kind: 'same-origin-other',
+    external: false,
+    openInNewTab: false,
+    safe: true,
+    normalizedHref: sameOriginPath,
+  }
 }
 
 export function isExternalLink(href: string, baseUrl: string): boolean {

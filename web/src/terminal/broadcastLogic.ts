@@ -13,7 +13,25 @@ export type BroadcastIneligibleReason =
   | 'unsupported'
   | 'sending'
 
-export type BroadcastDeliveryStatus = 'pending' | 'sending' | 'sent' | 'queued' | 'rejected'
+export type BroadcastDeliveryStatus = 'pending' | 'sending' | 'sent' | 'queued' | 'skipped' | 'rejected'
+
+export interface BroadcastTargetIdentity {
+  pane?: string
+  terminalId?: string
+  pid?: number
+  start?: number
+  session?: string
+  agent?: string
+}
+
+export interface BroadcastBindLike {
+  pane: string
+  terminal_id?: string
+  pid: number
+  start: number
+  session: string
+  agent?: string
+}
 
 export interface BroadcastTargetInput {
   sessionState?: string
@@ -52,6 +70,7 @@ export interface BroadcastSummary {
   total: number
   sent: number
   queued: number
+  skipped: number
   rejected: number
   pending: number
   done: number
@@ -154,27 +173,90 @@ export function filterEligibleSelectedKeys(
   return next
 }
 
+export function broadcastIdentityFromBind(
+  bind?: Partial<BroadcastBindLike> | null,
+  fallback?: BroadcastTargetIdentity,
+): BroadcastTargetIdentity | undefined {
+  const pane = bind?.pane || fallback?.pane
+  const terminalId = bind?.terminal_id || fallback?.terminalId
+  const pid = typeof bind?.pid === 'number' && bind.pid > 0 ? bind.pid : fallback?.pid
+  const start = typeof bind?.start === 'number' && bind.start > 0 ? bind.start : fallback?.start
+  const session = bind?.session || fallback?.session
+  const agent = bind?.agent || fallback?.agent
+  if (!pane && !terminalId && !pid && !start && !session && !agent) return undefined
+  return { pane, terminalId, pid, start, session, agent }
+}
+
+export function broadcastIdentityHasProcess(id?: BroadcastTargetIdentity | null): boolean {
+  return Boolean(
+    id &&
+      typeof id.pid === 'number' &&
+      id.pid > 0 &&
+      typeof id.start === 'number' &&
+      id.start > 0 &&
+      typeof id.session === 'string' &&
+      id.session.length > 0,
+  )
+}
+
+export function broadcastIdentityMatches(
+  pinned: BroadcastTargetIdentity | undefined,
+  current: BroadcastTargetIdentity | undefined,
+): boolean {
+  if (!pinned) return true
+  if (!current) return false
+  if (pinned.pane && current.pane && pinned.pane !== current.pane) return false
+  if (pinned.terminalId && current.terminalId && pinned.terminalId !== current.terminalId) return false
+  if (pinned.agent && current.agent && pinned.agent !== current.agent) return false
+  if (typeof pinned.pid === 'number' && pinned.pid > 0 && current.pid !== pinned.pid) return false
+  if (typeof pinned.start === 'number' && pinned.start > 0 && current.start !== pinned.start) return false
+  if (pinned.session && current.session !== pinned.session) return false
+  return true
+}
+
+export function pinBroadcastBind<T extends BroadcastBindLike>(
+  pinned: BroadcastTargetIdentity | undefined,
+  live: T | null | undefined,
+  extraCurrent?: { terminalId?: string },
+): T | null {
+  if (!live) return null
+  const current = broadcastIdentityFromBind(live, { terminalId: extraCurrent?.terminalId })
+  if (!broadcastIdentityMatches(pinned, current)) return null
+  if (!pinned) return live
+  return {
+    ...live,
+    pane: pinned.pane || live.pane,
+    pid: typeof pinned.pid === 'number' && pinned.pid > 0 ? pinned.pid : live.pid,
+    start: typeof pinned.start === 'number' && pinned.start > 0 ? pinned.start : live.start,
+    session: pinned.session || live.session,
+    ...(pinned.agent ? { agent: pinned.agent } : {}),
+  }
+}
+
 export function summarizeBroadcastResults(results: readonly BroadcastTargetResult[]): BroadcastSummary {
   let sent = 0
   let queued = 0
+  let skipped = 0
   let rejected = 0
   let pending = 0
   for (const r of results) {
     if (r.status === 'sent') sent++
     else if (r.status === 'queued') queued++
+    else if (r.status === 'skipped') skipped++
     else if (r.status === 'rejected') rejected++
     else pending++
   }
   const total = results.length
-  const done = sent + queued + rejected
+  const done = sent + queued + skipped + rejected
   return {
     total,
     sent,
     queued,
+    skipped,
     rejected,
     pending,
     done,
-    allSucceeded: total > 0 && pending === 0 && rejected === 0,
+    allSucceeded: total > 0 && pending === 0 && rejected === 0 && skipped === 0,
     hasRejected: rejected > 0,
   }
 }

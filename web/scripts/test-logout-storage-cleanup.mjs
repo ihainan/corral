@@ -94,6 +94,7 @@ ls.setItem('corral.bgAck', JSON.stringify({ 'legacy|pane': 123 }))
 ls.setItem('corral.sessOpen.legacySess', JSON.stringify({ kind: 'tmux', name: 'ops' }))
 ls.setItem('corral.lastOpen.9', JSON.stringify({ kind: 'herdr', name: 'work' }))
 ls.setItem('corral.chime.legacy', String(Date.now()))
+ls.setItem('corral.thought_translate_default_notice_dismissed', '1')
 
 // Plant another user's isolated data to confirm targeted cleanup does not wipe other accounts.
 ls.setItem('corral.prefs.202', JSON.stringify({ customKeys: [{ label: 'b', keys: 'ls' }] }))
@@ -109,6 +110,7 @@ storageMod.local.set('corral.agentTabs', JSON.stringify({ v: 2, user: 101, group
 storageMod.local.set('corral.newAgentDirs', JSON.stringify(['/home/alice/secret-repo']))
 storageMod.local.set('corral.sessOpen.s1', JSON.stringify({ kind: 'tmux', name: 'secret-mux' }))
 storageMod.local.set('corral.lastOpen.7', JSON.stringify({ kind: 'herdr', name: 'work' }))
+storageMod.local.set('corral.thought_translate_default_notice_dismissed', '1')
 storageMod.keepNames('corral.convo.sideOpen', ['project:/home/alice/secret-repo'])
 storageMod.session.set('corral.agentFront', 'tab-1')
 storageMod.session.set('corral.agentViewState', JSON.stringify({ focusedGroupId: 'g-1', fronts: {} }))
@@ -123,6 +125,7 @@ assert.ok(ls.getItem('corral.u.101.agentTabs'))
 assert.ok(ls.getItem('corral.u.101.newAgentDirs')?.includes('secret-repo'))
 assert.ok(ls.getItem('corral.u.101.sessOpen.s1')?.includes('secret-mux'))
 assert.ok(ls.getItem('corral.u.101.lastOpen.7')?.includes('work'))
+assert.equal(ls.getItem('corral.u.101.thought_translate_default_notice_dismissed'), '1')
 assert.ok(ls.getItem('corral.u.101.convo.sideOpen')?.includes('secret-repo'))
 assert.equal(ss.getItem('corral.u.101.agentFront'), 'tab-1')
 assert.ok(ss.getItem('corral.u.101.agentViewState'))
@@ -133,6 +136,7 @@ assert.equal(agentsMod.readPersistedAgentTitle('sess-101'), undefined, 'user 202
 assert.equal(agentsMod.readPersistedAgentTitle('s-b'), 'User B title', 'user 202 sees own title')
 assert.deepEqual(paletteMod.readRecentAgents(), {}, 'user 202 must not see user 101 recent agents')
 assert.equal(storageMod.local.get('corral.agentTabs'), null, 'user 202 must not see user 101 tabs')
+assert.equal(storageMod.local.get('corral.thought_translate_default_notice_dismissed'), null, 'user 202 must not see user 101 translate notice dismissal')
 assert.deepEqual(storageMod.keptNames('corral.convo.sideOpen'), [], 'user 202 must not see user 101 sidebar folds')
 
 // 2. Logout cleanup for User 101 removes all User 101 keys + legacy unscoped keys + SW alerts cache,
@@ -164,12 +168,14 @@ for (const k of [
   'corral.u.101.newAgentDirs',
   'corral.u.101.sessOpen.s1',
   'corral.u.101.lastOpen.7',
+  'corral.u.101.thought_translate_default_notice_dismissed',
   'corral.u.101.convo.sideOpen',
   'corral.agentReadTitles.v1',
   'corral.bgAck',
   'corral.sessOpen.legacySess',
   'corral.lastOpen.9',
   'corral.chime.legacy',
+  'corral.thought_translate_default_notice_dismissed',
 ]) {
   assert.equal(ls.getItem(k), null, `localStorage key ${k} must be cleared on logout`)
 }
