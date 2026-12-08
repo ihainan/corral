@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/security.md sha256:941fce662d14 -->
+<!-- i18n-source: docs/security.md sha256:3e11107d94a1 -->
 [English](../security.md) | **简体中文**
 
 # 安全说明
@@ -170,4 +170,4 @@ Corral **不发送**任何遥测、统计分析、用量指标、崩溃报告或
 
 ### 版本固定
 
-在容器配置中请固定具体版本标签而非 `:latest`（例如 `ghcr.io/ihainan/corral:0.3.0`），或固定不可变的 OCI 摘要（`ghcr.io/ihainan/corral@sha256:<digest>`）。独立二进制部署时，请从 [GitHub Releases](https://github.com/ihainan/corral/releases) 下载指定版本归档，对照 `SHA256SUMS` 校验其 SHA-256，并可选使用 `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral` 核验构建来源证明。由于 SQLite 结构迁移为单向操作，升级到新版本前请务必先备份 `corral.db`（详见[运维指南](operations.md#升级)）。
+在容器配置中请固定具体版本标签而非 `:latest`（例如 `ghcr.io/ihainan/corral:0.4.0`），或固定不可变的 OCI 摘要（`ghcr.io/ihainan/corral@sha256:<digest>`）。独立二进制部署时，请从 [GitHub Releases](https://github.com/ihainan/corral/releases) 下载指定版本归档，对照 `SHA256SUMS` 校验其 SHA-256，并可选使用 `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral` 核验构建来源证明。由于 SQLite 结构迁移为单向操作，升级到新版本前请务必先备份 `corral.db`（详见[运维指南](operations.md#升级)）。
