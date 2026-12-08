@@ -5,6 +5,10 @@ import ts from 'typescript-api'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
+if (typeof globalThis.navigator === 'undefined') {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+}
+
 function loadTs(relPath, replacements = {}, jsx = false) {
   let src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
   for (const [from, to] of Object.entries(replacements)) {
