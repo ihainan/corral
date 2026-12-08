@@ -911,3 +911,351 @@ func TestAgyQuotaCacheRateLimitAndSingleflight(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestQuotaScriptsRefuseSymlinksAndUseMktemp(t *testing.T) {
+	shells := []struct {
+		name string
+		bin  string
+		args []string
+	}{
+		{name: "sh", bin: "sh", args: []string{"-c"}},
+	}
+	if p, err := exec.LookPath("dash"); err == nil {
+		shells = append(shells, struct {
+			name string
+			bin  string
+			args []string
+		}{name: "dash", bin: p, args: []string{"-c"}})
+	}
+	if p, err := exec.LookPath("busybox"); err == nil {
+		shells = append(shells, struct {
+			name string
+			bin  string
+			args []string
+		}{name: "busybox-sh", bin: p, args: []string{"sh", "-c"}})
+	}
+
+	// Verify static script safety properties: no PID-predictable output files, uses mktemp and owner/symlink guards.
+	agyCmd := agyQuotaCommand()
+	if strings.Contains(agyCmd, "agy-usage.$$") || strings.Contains(agyCmd, "agy-credits.$$") {
+		t.Fatalf("agyQuotaCommand still uses PID-predictable output files: %s", agyCmd)
+	}
+	if !strings.Contains(agyCmd, "mktemp") {
+		t.Fatalf("agyQuotaCommand must create output files with mktemp: %s", agyCmd)
+	}
+
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-02T17:00:00Z"}]}]}}}`
+	creditsJSON := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":25000,"plan_name":"Google AI Ultra"}}}`
+	oldTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+
+	for _, sh := range shells {
+		t.Run(sh.name, func(t *testing.T) {
+			runShell := func(cmdStr, home, emptyProc string) ([]byte, error) {
+				args := append(append([]string(nil), sh.args...), cmdStr)
+				c := exec.Command(sh.bin, args...)
+				c.Env = []string{
+					"HOME=" + home,
+					"PATH=/usr/bin:/bin",
+					"CLAUDE_CONFIG_DIR=",
+					"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=",
+					"CORRAL_TEST_PROC_ROOT=" + emptyProc,
+				}
+				return c.CombinedOutput()
+			}
+
+			// Syntax check under each shell.
+			for name, script := range map[string]string{
+				"quotaRefreshCommand":        quotaRefreshCommand(0),
+				"agyQuotaCommand":            agyQuotaCommand(),
+				"agyQuotaClearMarkerCommand": agyQuotaClearMarkerCommand(),
+			} {
+				checkArgs := append(append([]string(nil), sh.args[:len(sh.args)-1]...), "-n")
+				chk := exec.Command(sh.bin, checkArgs...)
+				chk.Stdin = strings.NewReader(script)
+				if out, err := chk.CombinedOutput(); err != nil {
+					t.Fatalf("%s syntax check failed under %s: %v\n%s", name, sh.name, err, out)
+				}
+			}
+
+			setupHome := func(t *testing.T) (home, emptyProc, claudeLog, agyLog string) {
+				t.Helper()
+				home = t.TempDir()
+				emptyProc = t.TempDir()
+				bin := filepath.Join(home, ".local", "bin")
+				if err := os.MkdirAll(bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				claudeLog = filepath.Join(home, "claude.log")
+				agyLog = filepath.Join(home, "agy.log")
+				if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf 'ran\\n' >> "+claudeLog+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				agyScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + agyLog + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+				if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(agyScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return home, emptyProc, claudeLog, agyLog
+			}
+
+			// 1. quotaRefreshCommand refuses symlink marker (existing target) without touching target or running claude.
+			t.Run("claude_symlink_marker_existing", func(t *testing.T) {
+				home, emptyProc, claudeLog, _ := setupHome(t)
+				victim := filepath.Join(t.TempDir(), "victim")
+				if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(victim, oldTime, oldTime); err != nil {
+					t.Fatal(err)
+				}
+				cacheDir := filepath.Join(home, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, filepath.Join(cacheDir, "usage-asked")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := runShell(quotaRefreshCommand(0), home, emptyProc); err == nil {
+					t.Fatal("expected quotaRefreshCommand to fail on symlink marker")
+				}
+				fi, err := os.Stat(victim)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !fi.ModTime().Truncate(time.Second).Equal(oldTime) {
+					t.Fatalf("victim mtime modified via symlink: got %v, want %v", fi.ModTime(), oldTime)
+				}
+				if b, _ := os.ReadFile(claudeLog); len(b) != 0 {
+					t.Fatalf("claude ran despite symlink marker: %q", b)
+				}
+			})
+
+			// 2. quotaRefreshCommand refuses dangling symlink marker without creating target.
+			t.Run("claude_symlink_marker_dangling", func(t *testing.T) {
+				home, emptyProc, claudeLog, _ := setupHome(t)
+				victim := filepath.Join(t.TempDir(), "created-via-dangling")
+				cacheDir := filepath.Join(home, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, filepath.Join(cacheDir, "usage-asked")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := runShell(quotaRefreshCommand(0), home, emptyProc); err == nil {
+					t.Fatal("expected quotaRefreshCommand to fail on dangling symlink marker")
+				}
+				if _, err := os.Lstat(victim); !os.IsNotExist(err) {
+					t.Fatalf("dangling symlink target was created: %v", err)
+				}
+				if b, _ := os.ReadFile(claudeLog); len(b) != 0 {
+					t.Fatalf("claude ran despite dangling symlink marker: %q", b)
+				}
+			})
+
+			// 3. quotaRefreshCommand refuses symlinked .cache/corral and .cache directories.
+			t.Run("claude_symlink_cache_dirs", func(t *testing.T) {
+				for _, linkAt := range []string{".cache", filepath.Join(".cache", "corral")} {
+					home, emptyProc, claudeLog, _ := setupHome(t)
+					outside := t.TempDir()
+					if linkAt == filepath.Join(".cache", "corral") {
+						if err := os.MkdirAll(filepath.Join(home, ".cache"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.Symlink(outside, filepath.Join(home, linkAt)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := runShell(quotaRefreshCommand(0), home, emptyProc); err == nil {
+						t.Fatalf("expected quotaRefreshCommand to fail when %s is symlink", linkAt)
+					}
+					entries, _ := os.ReadDir(outside)
+					if len(entries) != 0 {
+						t.Fatalf("outside dir written via symlink %s: %v", linkAt, entries)
+					}
+					if b, _ := os.ReadFile(claudeLog); len(b) != 0 {
+						t.Fatalf("claude ran despite symlink %s: %q", linkAt, b)
+					}
+				}
+			})
+
+			// 4. agyQuotaCommand refuses symlink marker (existing + dangling) and symlinked cache dirs.
+			t.Run("agy_symlink_marker_and_dirs", func(t *testing.T) {
+				// 4a. Existing target symlink marker.
+				home, emptyProc, _, agyLog := setupHome(t)
+				victim := filepath.Join(t.TempDir(), "victim")
+				if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(victim, oldTime, oldTime); err != nil {
+					t.Fatal(err)
+				}
+				cacheDir := filepath.Join(home, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, filepath.Join(cacheDir, "agy-usage-asked")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := runShell(agyQuotaCommand(), home, emptyProc); err == nil {
+					t.Fatal("expected agyQuotaCommand to fail on symlink marker")
+				}
+				fi, err := os.Stat(victim)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !fi.ModTime().Truncate(time.Second).Equal(oldTime) {
+					t.Fatalf("agy victim mtime modified via symlink: got %v, want %v", fi.ModTime(), oldTime)
+				}
+				if b, _ := os.ReadFile(agyLog); len(b) != 0 {
+					t.Fatalf("agy ran despite symlink marker: %q", b)
+				}
+
+				// 4b. Dangling symlink marker.
+				home2, emptyProc2, _, agyLog2 := setupHome(t)
+				victim2 := filepath.Join(t.TempDir(), "dangling-agy")
+				cacheDir2 := filepath.Join(home2, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir2, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim2, filepath.Join(cacheDir2, "agy-usage-asked")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := runShell(agyQuotaCommand(), home2, emptyProc2); err == nil {
+					t.Fatal("expected agyQuotaCommand to fail on dangling symlink marker")
+				}
+				if _, err := os.Lstat(victim2); !os.IsNotExist(err) {
+					t.Fatalf("agy dangling symlink target was created: %v", err)
+				}
+				if b, _ := os.ReadFile(agyLog2); len(b) != 0 {
+					t.Fatalf("agy ran despite dangling symlink marker: %q", b)
+				}
+
+				// 4c. Symlinked .cache/corral directory.
+				home3, emptyProc3, _, agyLog3 := setupHome(t)
+				outside := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(home3, ".cache"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(home3, ".cache", "corral")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := runShell(agyQuotaCommand(), home3, emptyProc3); err == nil {
+					t.Fatal("expected agyQuotaCommand to fail on symlinked .cache/corral")
+				}
+				if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+					t.Fatalf("outside dir written via agy symlink: %v", entries)
+				}
+				if b, _ := os.ReadFile(agyLog3); len(b) != 0 {
+					t.Fatalf("agy ran despite symlinked .cache/corral: %q", b)
+				}
+			})
+
+			// 5. agyQuotaClearMarkerCommand refuses symlinks in marker or parent dirs, removes owned regular marker.
+			t.Run("agy_clear_marker_symlink_guard", func(t *testing.T) {
+				// 5a. Marker itself is a symlink -> must not remove it.
+				home := t.TempDir()
+				victim := filepath.Join(t.TempDir(), "victim")
+				if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cacheDir := filepath.Join(home, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				marker := filepath.Join(cacheDir, "agy-usage-asked")
+				if err := os.Symlink(victim, marker); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = runShell(agyQuotaClearMarkerCommand(), home, t.TempDir())
+				if _, err := os.Lstat(marker); err != nil {
+					t.Fatalf("clear marker must not delete symlink marker: %v", err)
+				}
+
+				// 5b. .cache/corral is a symlink -> must not delete file inside target dir.
+				home2 := t.TempDir()
+				outside := t.TempDir()
+				outsideFile := filepath.Join(outside, "agy-usage-asked")
+				if err := os.WriteFile(outsideFile, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(home2, ".cache"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(home2, ".cache", "corral")); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = runShell(agyQuotaClearMarkerCommand(), home2, t.TempDir())
+				if _, err := os.Stat(outsideFile); err != nil {
+					t.Fatalf("clear marker followed symlinked .cache/corral and deleted outside file: %v", err)
+				}
+
+				// 5c. Owned regular marker in owned non-symlink dirs -> deleted cleanly.
+				home3 := t.TempDir()
+				cacheDir3 := filepath.Join(home3, ".cache", "corral")
+				if err := os.MkdirAll(cacheDir3, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				marker3 := filepath.Join(cacheDir3, "agy-usage-asked")
+				if err := os.WriteFile(marker3, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := runShell(agyQuotaClearMarkerCommand(), home3, t.TempDir()); err != nil {
+					t.Fatalf("clear owned regular marker failed: %v\n%s", err, out)
+				}
+				if _, err := os.Lstat(marker3); !os.IsNotExist(err) {
+					t.Fatalf("owned regular marker was not deleted: %v", err)
+				}
+			})
+
+			// 6. Normal end-to-end execution works under this shell (dash & busybox sh) and leaves no temp files.
+			t.Run("normal_runs_ok", func(t *testing.T) {
+				home, emptyProc, claudeLog, agyLog := setupHome(t)
+				if out, err := runShell(quotaRefreshCommand(0), home, emptyProc); err != nil {
+					t.Fatalf("quotaRefreshCommand failed under %s: %v\n%s", sh.name, err, out)
+				}
+				if b, _ := os.ReadFile(claudeLog); strings.Count(string(b), "\n") != 1 {
+					t.Fatalf("expected 1 claude run under %s, got %q", sh.name, b)
+				}
+				out, err := runShell(agyQuotaCommand(), home, emptyProc)
+				if err != nil {
+					t.Fatalf("agyQuotaCommand failed under %s: %v\n%s", sh.name, err, out)
+				}
+				if q, ok := quotaOfAgyUsage(out, time.Now()); !ok || !q.Known || q.Plan != "Google AI Ultra" {
+					t.Fatalf("agy parse under %s failed: ok=%v q=%+v out=%q", sh.name, ok, q, out)
+				}
+				if b, _ := os.ReadFile(agyLog); strings.Count(string(b), "\n") != 2 {
+					t.Fatalf("expected 2 agy runs under %s, got %q", sh.name, b)
+				}
+				entries, _ := os.ReadDir(filepath.Join(home, ".cache", "corral"))
+				for _, e := range entries {
+					if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") {
+						t.Fatalf("leftover mktemp file under %s: %s", sh.name, e.Name())
+					}
+				}
+			})
+			// 7. Non-owned directory is rejected by ownership checks (-O).
+			t.Run("rejects_non_owned_dir", func(t *testing.T) {
+				nonOwned := "/etc"
+				fi, err := os.Stat(nonOwned)
+				if err != nil {
+					t.Skip("/etc unavailable")
+				}
+				st, ok := fi.Sys().(*syscall.Stat_t)
+				if !ok || int(st.Uid) == os.Getuid() {
+					t.Skip("no non-owned /etc directory available in this environment")
+				}
+				args := append(append([]string(nil), sh.args...), quotaSafeCacheSh+`_qdir_ok "$1"`)
+				args = append(args, "corral", nonOwned)
+				if err := exec.Command(sh.bin, args...).Run(); err == nil {
+					t.Fatalf("_qdir_ok accepted non-owned dir %s under %s", nonOwned, sh.name)
+				}
+				// Passing a non-owned HOME must fail quotaRefreshCommand without running claude.
+				if _, err := runShell(quotaRefreshCommand(0), nonOwned, t.TempDir()); err == nil {
+					t.Fatalf("quotaRefreshCommand accepted non-owned HOME under %s", sh.name)
+				}
+			})
+		})
+	}
+}

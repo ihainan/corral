@@ -68,9 +68,10 @@ const maxInputRejectPreview = 512
 // was not delivered to the remote host (e.g. due to disconnect, generation
 // switch, or stdin.Write failure).
 type InputRejection struct {
-	Reason string
-	Unsent []byte
-	Bytes  int
+	Reason     string
+	Unsent     []byte
+	Bytes      int
+	FGRejected bool
 }
 
 type inputItem struct {
@@ -307,6 +308,20 @@ type Session struct {
 	published    bool                  // true once Manager.Start registered & published the session (under mu)
 	onFallback   func(*Session)        // called asynchronously if plain fallback is detected after publish
 	lastActivity atomic.Int64          // unix seconds of last input, output or owner attach
+	fgInputSeq   atomic.Uint64         // monotonic count of browser inputs that may change the foreground program
+}
+
+// NoteForegroundInput records a browser input frame that may change the
+// foreground program (Enter, Ctrl+C, Ctrl+D, Ctrl+Z) and returns the new
+// monotonic sequence number.
+func (s *Session) NoteForegroundInput() uint64 {
+	return s.fgInputSeq.Add(1)
+}
+
+// ForegroundInputSeq returns the latest foreground-changing input sequence
+// recorded for this session.
+func (s *Session) ForegroundInputSeq() uint64 {
+	return s.fgInputSeq.Load()
 }
 
 // LastActivityAt returns the unix timestamp (seconds) of the last observed
@@ -560,6 +575,16 @@ func (s *Session) PublishMeta(b []byte) {
 		default:
 		}
 	}
+}
+
+// CurrentMeta returns a copy of the session's latest published side metadata.
+func (s *Session) CurrentMeta() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.meta) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.meta...)
 }
 
 // UploadSlot reserves one of the session's transfer slots.

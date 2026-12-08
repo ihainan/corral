@@ -281,6 +281,25 @@ func (q *quotaRuns) due(key string, now time.Time) bool {
 	return true
 }
 
+// quotaSafeCacheSh defines POSIX shell helpers (compatible with dash, busybox
+// sh, bash, and macOS /bin/sh) that verify cache directories and files under
+// $HOME/.cache/corral are real (non-symlink) paths owned by the current user
+// before touching, redirecting, or removing them.
+const quotaSafeCacheSh = `_qdir_ok() { [ ! -L "$1" ] && [ -d "$1" ] && [ -O "$1" ]; }
+_qdir_mk() {
+  [ ! -L "$1" ] || return 1
+  if [ ! -e "$1" ]; then mkdir -m 700 "$1" 2>/dev/null || true; fi
+  _qdir_ok "$1"
+}
+_qfile_ok() {
+  [ ! -L "$1" ] || return 1
+  [ ! -e "$1" ] || { [ -f "$1" ] && [ -O "$1" ]; }
+}
+_qrm_file() {
+  [ -n "$1" ] && [ ! -L "$1" ] && [ -f "$1" ] && [ -O "$1" ] && rm -f "$1" 2>/dev/null || true
+}
+`
+
 // quotaRefreshCommand has Claude Code answer its own /usage, as in its terminal,
 // which keeps what it fetched in its config. Nothing else of it is used: no tools,
 // servers, settings or session; nothing of what it prints is read.
@@ -355,11 +374,13 @@ if isinstance(ev, dict):
   fi
   if _noness_on "$_sv"; then printf 'skipped\n'; exit 0; fi
 done
-cd "$HOME" || exit 1
-mkdir -p .cache/corral 2>/dev/null
+[ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 1
+` + quotaSafeCacheSh + `_qdir_mk .cache && _qdir_mk .cache/corral || exit 1
 s=.cache/corral/usage-asked
-[ -n "$(find "$s" -mmin -` + strconv.Itoa(int(quotaEvery/time.Minute)) + ` 2>/dev/null)" ] && exit 0
-touch "$s" 2>/dev/null
+_qfile_ok "$s" || exit 1
+[ -f "$s" ] && [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(quotaEvery/time.Minute)) + ` 2>/dev/null)" ] && exit 0
+umask 077
+touch "$s" 2>/dev/null || exit 1
 n=; command -v nice >/dev/null 2>&1 && n=nice
 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 exec $n claude -p /usage --output-format json --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence </dev/null >/dev/null 2>&1`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + strconv.FormatInt(pid, 10)
@@ -859,10 +880,12 @@ func (c *agyQuotaCache) getOrFetch(
 // agyQuotaCommand runs the unmodified `agy -p /usage --output-format json` and
 // `agy -p /credits --output-format json` in parallel (both official read-only
 // print-mode slash commands that print quota buckets and plan_name as JSON
-// without starting a turn or spending any tokens), writing each to a PID-scoped
-// temp file under ~/.cache/corral/ and printing /usage, a blank line, and
-// /credits so the parser format is unchanged. A `/credits` failure is ignored
-// while `/usage` exit code decides success.
+// without starting a turn or spending any tokens), writing each to an
+// owner-only mktemp file under ~/.cache/corral/ (after verifying the cache
+// directories and marker are non-symlinks owned by the current user) and
+// printing /usage, a blank line, and /credits so the parser format is
+// unchanged. A `/credits` failure is ignored while `/usage` exit code decides
+// success.
 //
 // Like quotaRefreshCommand, it enforces the 15-minute minimum interval on the
 // host via ~/.cache/corral/agy-usage-asked (touched before running to guard
@@ -876,17 +899,20 @@ func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
-cd "$HOME" || exit 1
-mkdir -p .cache/corral 2>/dev/null
+[ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 1
+` + quotaSafeCacheSh + `_qdir_mk .cache && _qdir_mk .cache/corral || exit 1
 s=.cache/corral/agy-usage-asked
-if [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ]; then
+_qfile_ok "$s" || exit 1
+if [ -f "$s" ] && [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ]; then
   mt=$(stat -c %Y "$s" 2>/dev/null || stat -f %m "$s" 2>/dev/null || true)
   printf 'throttled %s\n' "$mt"
   exit 0
 fi
-u=.cache/corral/agy-usage.$$
-c=.cache/corral/agy-credits.$$
+umask 077
+u=
+c=
 ok=0
+touched=0
 p1=
 p2=
 cleanup() {
@@ -894,12 +920,20 @@ cleanup() {
   [ -n "$p1" ] && kill "$p1" 2>/dev/null || true
   [ -n "$p2" ] && kill "$p2" 2>/dev/null || true
   exec 3>&- 4>&- 2>/dev/null || true
-  rm -f "$u" "$c" 2>/dev/null || true
-  [ "$ok" = 1 ] || rm -f "$s" 2>/dev/null || true
+  if _qdir_ok .cache && _qdir_ok .cache/corral; then
+    _qrm_file "$u"
+    _qrm_file "$c"
+    [ "$ok" = 1 ] || [ "$touched" != 1 ] || _qrm_file "$s"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
-touch "$s" 2>/dev/null
+u=$(mktemp .cache/corral/agy-usage.XXXXXX) || exit 1
+c=$(mktemp .cache/corral/agy-credits.XXXXXX) || exit 1
+_qfile_ok "$u" && [ -f "$u" ] && _qfile_ok "$c" && [ -f "$c" ] || exit 1
+_qfile_ok "$s" || exit 1
+touch "$s" 2>/dev/null || exit 1
+touched=1
 command exec 3>"$u" 4>"$c" || exit 1
 agy -p /usage --output-format json </dev/null >&3 2>/dev/null 3>&- 4>&- &
 p1=$!
@@ -928,7 +962,12 @@ printf '\n'
 // rate-limit marker when a fetch times out or fails to parse on the gateway
 // side so a failed read does not block retries for 15 minutes. Fixed script.
 func agyQuotaClearMarkerCommand() string {
-	return "sh -c " + sshx.QuoteShell(`rm -f "$HOME/.cache/corral/agy-usage-asked" 2>/dev/null || true`)
+	script := `[ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 0
+[ ! -L .cache ] && [ -d .cache ] && [ -O .cache ] || exit 0
+[ ! -L .cache/corral ] && [ -d .cache/corral ] && [ -O .cache/corral ] || exit 0
+s=.cache/corral/agy-usage-asked
+[ ! -L "$s" ] && [ -f "$s" ] && [ -O "$s" ] && rm -f "$s" 2>/dev/null || true`
+	return "sh -c " + sshx.QuoteShell(script)
 }
 
 func parseAgyThrottled(raw []byte, now time.Time) (time.Time, bool) {
