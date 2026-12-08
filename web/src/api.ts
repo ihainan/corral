@@ -499,6 +499,10 @@ export class ApiError extends Error {
   // A sentence for the user, from the error code when we have a translation.
   get human(): string {
     if (this.code === 'locked') return t('error.locked', { s: Number(this.extra.retry_after ?? 60) })
+    if (this.code === 'bad_origin') {
+      const here = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''
+      return t('error.bad_origin', { here })
+    }
     if (this.code === 'in_use') return t('error.in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_in_use') return t('error.jump_in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_failed') {

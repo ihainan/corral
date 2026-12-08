@@ -171,6 +171,7 @@ const zh = {
   'error.not_claude': '只有 Claude Code 的输入框能这样核对。',
   'error.no_dialog': '面板已经关掉了，没有按键。',
   'error.unauthorized': '登录已失效，请重新登录。',
+  'error.bad_origin': '当前页面地址 {here} 与 Corral 配置的访问地址不一致。请改用配置的地址打开，或把 CORRAL_PUBLIC_URL 设为你在浏览器里打开的地址后重启 Corral。',
 
   'login.title': '登录',
   'login.username': '用户名',
@@ -5401,6 +5402,7 @@ const en: Record<Key, string> = {
   'error.not_claude': 'Only Claude Code\'s input box can be checked this way.',
   'error.no_dialog': 'That panel is already closed, so nothing was sent.',
   'error.unauthorized': 'Your sign-in has ended: sign in again.',
+  'error.bad_origin': "This page is open at {here}, which isn't the address Corral is configured for. Open Corral at its configured address, or set CORRAL_PUBLIC_URL to the address you use in the browser and restart Corral.",
 
   'login.title': 'Sign in',
   'login.username': 'Username',

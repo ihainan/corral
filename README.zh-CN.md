@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:af3f5c31d1bc -->
+<!-- i18n-source: README.md sha256:84a704dc4e26 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="88" height="88" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -106,6 +106,8 @@ docker run -d --name corral --stop-timeout 30 \
   ghcr.io/ihainan/corral
 docker logs corral   # 输出首个管理员账户的一次性初始化链接
 ```
+
+`CORRAL_PUBLIC_URL` 必须与浏览器里打开的地址完全一致（协议、主机名和端口）。想先在本机试用，可以设为 `http://127.0.0.1:8080`。
 
 使用 Docker Compose（先执行 `(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)` 生成 `.env`）：
 
