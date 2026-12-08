@@ -69,6 +69,31 @@ func TestReview1Item1_VerifiedStagedExecFailClosedAndFIFOSafe(t *testing.T) {
 				return ParseKeyValues(out), err
 			}
 
+			// Some BusyBox builds run their own sha256sum applet even when PATH
+			// has none, so "no hash tool" cannot be staged there; the check then
+			// computes the real digest and must still fail closed on the mismatch.
+			builtinHash := false
+			{
+				probeDir := filepath.Join(dir, "probe")
+				if err := os.MkdirAll(probeDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				args := append(append([]string(nil), sh[1:]...), "-c", "echo x | sha256sum")
+				probe := exec.Command(sh[0], args...)
+				probe.Env = []string{"PATH=" + probeDir}
+				builtinHash = probe.Run() == nil
+			}
+			wantUnverifiable := func(t *testing.T, what string, kv map[string]string, err error) {
+				t.Helper()
+				if err != nil && kv["error"] == "checksum_unverifiable" {
+					return
+				}
+				if builtinHash && err != nil && kv["error"] == "checksum_mismatch" {
+					return
+				}
+				t.Fatalf("%s: expected error=checksum_unverifiable, got err=%v kv=%v", what, err, kv)
+			}
+
 			// 1. Missing all hash tools (sha256sum, shasum, python3).
 			_ = os.Remove(marker)
 			// Keep chmod/sh reachable via a minimal bin dir without sha256sum/shasum/python3.
@@ -82,9 +107,7 @@ func TestReview1Item1_VerifiedStagedExecFailClosedAndFIFOSafe(t *testing.T) {
 				}
 			}
 			kv, err := runShell(t, SelftestCommandWithSHA256(binPath, wrongSHA), []string{"PATH=" + minBin})
-			if err == nil || kv["error"] != "checksum_unverifiable" {
-				t.Fatalf("missing hash tools: expected error=checksum_unverifiable, got err=%v kv=%v", err, kv)
-			}
+			wantUnverifiable(t, "missing hash tools", kv, err)
 			if _, serr := os.Stat(marker); serr == nil {
 				t.Fatal("missing hash tools: tampered binary was executed!")
 			}
@@ -104,9 +127,7 @@ func TestReview1Item1_VerifiedStagedExecFailClosedAndFIFOSafe(t *testing.T) {
 				}
 			}
 			kv, err = runShell(t, SelftestCommandWithSHA256(binPath, wrongSHA), []string{"PATH=" + emptyBin})
-			if err == nil || kv["error"] != "checksum_unverifiable" {
-				t.Fatalf("empty hash output: expected error=checksum_unverifiable, got err=%v kv=%v", err, kv)
-			}
+			wantUnverifiable(t, "empty hash output", kv, err)
 			if _, serr := os.Stat(marker); serr == nil {
 				t.Fatal("empty hash output: tampered binary was executed!")
 			}

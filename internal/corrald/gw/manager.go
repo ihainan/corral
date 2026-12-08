@@ -6255,7 +6255,7 @@ func (m *Manager) verifyLegacyDaemonTokenChallenge(ctx context.Context, sshClien
 	return err == nil && h != nil && daemon.InstanceTokensEqual(h.InstanceToken, wantToken)
 }
 
-// verifyHostMatchesInstance confirms over sshClient that the remote endpoint
+// verifyHostMatchesInstanceWithSocket confirms over sshClient that the remote endpoint
 // is the exact same OS instance as the target daemon by anchoring on:
 //  1. <stateDir>/instance-token == wantToken
 //  2. /proc/sys/kernel/random/boot_id == wantBootID (when reported by daemon)
@@ -6266,18 +6266,10 @@ func (m *Manager) verifyLegacyDaemonTokenChallenge(ctx context.Context, sshClien
 // in runtimeTokenPath (a different valid token) still rejects.
 //
 // For legacy daemons that report instance_token without boot_id or
-// runtime_token_path (Review #8), verifyHostMatchesInstanceWithSocket also
-// requires a live daemon response to an instance_token challenge over this
-// sshClient's host-local Unix socket so shared-NFS clones without that daemon
-// cannot attach via the home token file alone.
-func (m *Manager) verifyHostMatchesInstance(
-	ctx context.Context,
-	sshClient *ssh.Client,
-	stateDir, wantToken, wantRuntimeTokenPath, wantBootID, wantHostname string,
-) bool {
-	return m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, stateDir, wantToken, wantRuntimeTokenPath, wantBootID, wantHostname, "", true)
-}
-
+// runtime_token_path (Review #8), it also requires a live daemon response to
+// an instance_token challenge over this sshClient's host-local Unix socket, so
+// shared-NFS clones without that daemon cannot attach via the home token file
+// alone.
 func (m *Manager) verifyHostMatchesInstanceWithSocket(
 	ctx context.Context,
 	sshClient *ssh.Client,
