@@ -10,8 +10,19 @@ function toDataUrl(tsSource) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const askScreenUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/askScreen.ts', import.meta.url)), 'utf8'))
-const menuUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8'))
+const screenDecorUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8'))
+const askScreenUrl = toDataUrl(
+  readFileSync(fileURLToPath(new URL('../src/terminal/askScreen.ts', import.meta.url)), 'utf8').replace(
+    "'./screenDecor'",
+    JSON.stringify(screenDecorUrl),
+  ),
+)
+const menuUrl = toDataUrl(
+  readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8').replace(
+    "'./screenDecor'",
+    JSON.stringify(screenDecorUrl),
+  ),
+)
 const askGuardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askGuard.ts', import.meta.url)), 'utf8')
   .replace("'./askScreen'", JSON.stringify(askScreenUrl))
   .replace("'./menu'", JSON.stringify(menuUrl))

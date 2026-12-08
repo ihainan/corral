@@ -1,0 +1,36 @@
+{
+  "name": "ask-titled-review-your-answers",
+  "description": "Normal AskUserQuestion whose question text literally says Review your answers",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "Check",
+      "answered": false
+    },
+    {
+      "label": "Next",
+      "answered": false
+    }
+  ],
+  "question": "Review your answers",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "No",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

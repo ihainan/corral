@@ -9,6 +9,8 @@ import { getReplyDraft, keepReplyDraft } from './drafts'
 import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, question } from './menu'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
+import { readNoticeDialog } from './noticeDialog'
+import { reportScreenFallback } from './screenFallback'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
 import { AmendBox, askOn, AskPanel, askRefusalText, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
@@ -1233,6 +1235,13 @@ export function InlineReply({
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
   const shownLive = needScreen && !!target.live && !failed && !structured && !settlingAsk
+  // Record structural shape telemetry (never raw text) when falling back to the
+  // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
+  useEffect(() => {
+    if (!shownLive || !target.live || !screen || !active) return
+    if (readNoticeDialog(screen.text.split('\n'))) return
+    reportScreenFallback(target.agent, screen.text)
+  }, [shownLive, target.live, target.agent, screen, active])
   useAnswerKeys(
     active && !structured && !shownLive && !settlingAsk,
     ready,

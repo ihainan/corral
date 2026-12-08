@@ -31,12 +31,14 @@ var defaultChangelog = []ChangelogEntry{
 			"从终端回退卡片回答 Claude Code 审批前，会额外核对卡片上的命令或文件路径与日志里实际等待执行的调用一致，不一致时拒绝发送按键。",
 			"子智能体转到终端的审批记录严格绑定到原请求实例，不会被后续出现的同命令请求误用。",
 			"Codex 文件改动过大而省略差异时，会在卡片里明确提醒改动未展示差异，并保留带首尾空格的原始文件路径。",
+			"网页和主机组件识别提问、审批与确认页面时改用同一套规则：窄屏折行、带标题或虚线的边框、末尾的「还有几行」提示都能认出来，显示成卡片；确实认不出的画面仍转到终端。",
 		},
 		En: []string{
 			"Claude Code's Review your answers page no longer falls back to the terminal when the session name is shown in the input box border; you can submit it from the card.",
 			"Before sending keys from a Claude Code screen fallback card, the helper now checks that the command or file path shown matches the actual pending call in the session log, refusing on mismatch.",
 			"Subagent approval records moved to the terminal now stay bound to their original request instance and cannot be reused by a later request with the same command.",
 			"When a Codex file change is too large to include its diff, the helper flags the omitted diff so the card warns clearly, and preserves raw file paths with leading or trailing spaces.",
+			"The web page and the host component now recognise question, approval and review screens with one shared set of rules: wrapped lines on narrow terminals, titled or dashed borders and a trailing \"more lines\" hint no longer push the screen to the terminal; screens that really can't be read still go there.",
 		},
 	},
 	{

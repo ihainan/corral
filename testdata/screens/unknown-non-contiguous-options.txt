@@ -1,0 +1,8 @@
+────────────────────────────────────────────────────────────
+←  ☐ Scope  ☐ Style  ✔ Submit  →
+
+Which style?
+❯ 1. Minimal
+  3. Detailed
+  4. Type something.
+Enter to select · ↑/↓ to navigate · Esc to cancel

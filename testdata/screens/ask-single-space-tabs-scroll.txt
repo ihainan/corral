@@ -1,0 +1,9 @@
+← ☑ Scope ☐ Style ✓ Submit →
+
+Which style?
+↑ 1 more line
+❯ 1. Minimal
+  2. Detailed
+  3. Type something.
+  4. Chat about this
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

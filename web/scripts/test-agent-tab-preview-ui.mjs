@@ -685,7 +685,12 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
 // ============================================================================
 {
   const panelFile = parseTsx('../src/terminal/PanelWindow.tsx')
-  const noticeSrc = readSrc('../src/terminal/noticeDialog.ts')
+  const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(
+    ts.transpileModule(readSrc('../src/terminal/screenDecor.ts'), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+  ).toString('base64')}`
+  const noticeSrc = readSrc('../src/terminal/noticeDialog.ts').replace("'./screenDecor'", `'${screenDecorUrl}'`)
   const noticeMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(noticeSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,

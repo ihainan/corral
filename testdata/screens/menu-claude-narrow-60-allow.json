@@ -1,0 +1,40 @@
+{
+  "name": "menu-claude-narrow-60-allow",
+  "description": "Narrow 60-col Claude Code Bash permission menu with multi-line wrapped allow option",
+  "agent": "claude",
+  "kind": "menu",
+  "question": "Do you want to proceed?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Yes, and always allow access to /home/demo/projects/corral-gateway/internal/web/ handlers/very-long-workspace-subdir/extra-nested- directory-level/target-config-folder/subpath from this project (permanent rule for all future commands in this directory)",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "No",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "approve",
+  "skip": [
+    "ask_screen",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "ask_screen": "askScreen only parses AskUserQuestion, Review, and Plan dialogs",
+    "convo_panel_go": "askDialogBounds intentionally does not narrow permission prompts",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds",
+    "notify_text": "notify_text intentionally requires contiguous menu rows without wrapped multi-line option continuations"
+  }
+}

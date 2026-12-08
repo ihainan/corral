@@ -18,7 +18,16 @@ const apiURL = `data:text/javascript;base64,${Buffer.from(
 const corraldURL = `data:text/javascript;base64,${Buffer.from('export const isCorraldUnknownResult = () => false').toString('base64')}`
 const sendTextURL = `data:text/javascript;base64,${Buffer.from(sendTextJS).toString('base64')}`
 
-const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8')
+const screenDecorSrc = readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8')
+const { outputText: screenDecorJS } = ts.transpileModule(screenDecorSrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+})
+const screenDecorURL = `data:text/javascript;base64,${Buffer.from(screenDecorJS).toString('base64')}`
+
+const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8').replace(
+  "'./screenDecor'",
+  `'${screenDecorURL}'`,
+)
 const { outputText: menuJS } = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })

@@ -1,0 +1,40 @@
+{
+  "name": "review-classic-ready",
+  "description": "Classic review page with Ready to submit your answers? and Esc to cancel",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "Database",
+      "answered": true
+    },
+    {
+      "label": "Features",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "Which database?",
+      "answer": "SQLite"
+    },
+    {
+      "question": "Which features?",
+      "answer": "Search, Export"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

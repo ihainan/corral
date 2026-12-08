@@ -1,0 +1,37 @@
+{
+  "name": "ask-preview-truncated-opt2",
+  "description": "AskUserQuestion with side-by-side preview box containing ✂ 1 lines hidden truncation line",
+  "agent": "claude",
+  "kind": "question",
+  "beside": true,
+  "tabs": [
+    {
+      "label": "Database",
+      "answered": false
+    },
+    {
+      "label": "Features",
+      "answered": false
+    }
+  ],
+  "question": "Which database should the service use?",
+  "options": [
+    {
+      "n": 1,
+      "label": "PostgreSQL",
+      "cursor": false
+    },
+    {
+      "n": 2,
+      "label": "SQLite",
+      "cursor": true
+    },
+    {
+      "n": 3,
+      "label": "Redis",
+      "cursor": false
+    }
+  ],
+  "cursor": 2,
+  "notify_kind": "question"
+}

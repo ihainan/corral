@@ -53,7 +53,7 @@ registerHooks({
 })
 
 const { readAskScreen, reviewAsDrawn } = await import('../src/terminal/askScreen.ts')
-const { choices } = await import('../src/terminal/menu.ts')
+const { choices, promptBlock } = await import('../src/terminal/menu.ts')
 const { readNoticeDialog } = await import('../src/terminal/noticeDialog.ts')
 const { ApiError } = await import('../src/api.ts')
 const { keepShown, steadily, withAlive } = await import('../src/terminal/steadyReply.ts')
@@ -1647,6 +1647,88 @@ await run('review1208TitledBottomBorder', () => {
     null,
     'noticeDialog must still reject arbitrary trailing text',
   )
+})
+
+// Round-2 adversarial review regressions (Items 1-5):
+await run('round2-quotedMenuAndHeredocApproval', () => {
+  // 1a. Quoted menu with cursor + titled rule inside question body must be rejected (never grab first menu).
+  const quotedWithRule = [
+    '────────────────',
+    '☐ Environment',
+    '',
+    'The earlier dialog looked like this:',
+    '❯ 1. Leave unchanged',
+    '  2. Dry run',
+    '  3. Type something.',
+    '──── End of example ────',
+    'Which action should we take?',
+    '',
+    '❯ 1. Dry run',
+    '  2. Apply changes',
+    '  3. Type something.',
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ].join('\n')
+  assert.equal(readAskScreen(quotedWithRule).kind, 'unknown')
+  assert.deepEqual(choices(quotedWithRule, 'claude'), [])
+
+  // 1b. Quoted menu with cursor WITHOUT divider rule must also be rejected.
+  const quotedNoRule = quotedWithRule.replace('──── End of example ────\n', '')
+  assert.equal(readAskScreen(quotedNoRule).kind, 'unknown')
+  assert.deepEqual(choices(quotedNoRule, 'claude'), [])
+
+  // 1c. Plain numbered prose list (NO cursor) in question body must still parse the real bottom menu.
+  const plainListInQuestion = [
+    '────────────────',
+    '☐ Environment',
+    '',
+    'Consider both rules:',
+    '  1. Keep backups',
+    '  2. Verify staging',
+    'Which action should we take?',
+    '',
+    '❯ 1. Dry run',
+    '  2. Apply changes',
+    '  3. Type something.',
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ].join('\n')
+  const rPlain = readAskScreen(plainListInQuestion)
+  assert.equal(rPlain.kind, 'question')
+  assert.deepEqual(
+    rPlain.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor })),
+    [
+      { n: 1, label: 'Dry run', cursor: true },
+      { n: 2, label: 'Apply changes', cursor: false },
+      { n: 3, label: 'Type something.', cursor: false },
+    ],
+  )
+
+  // 2. Bash approval heredoc containing indented titled rule & "Bash command" (and even column-0 pure rule) must preserve full command.
+  const heredocApproval = [
+    '────────────────',
+    'Bash command',
+    '',
+    "  cat <<'EOF' > notes.txt",
+    '  ──── Output summary ────',
+    '  Bash command',
+    '  echo hello',
+    '  EOF',
+    '',
+    'Do you want to proceed?',
+    '',
+    '❯ 1. Yes',
+    '  2. No',
+    'Esc to cancel',
+  ].join('\n')
+  const blk = promptBlock(heredocApproval)
+  assert.ok(blk && blk.head === 'Bash command')
+  assert.ok(blk.lines.some((l) => l.includes("cat <<'EOF' > notes.txt")), `missing heredoc start: ${JSON.stringify(blk.lines)}`)
+  assert.ok(blk.lines.some((l) => l.includes('──── Output summary ────')), `missing inner rule: ${JSON.stringify(blk.lines)}`)
+  assert.ok(blk.lines.some((l) => l.includes('echo hello')))
+
+  const heredocCol0Rule = heredocApproval.replace('  ──── Output summary ────', '────────────────')
+  const blkCol0 = promptBlock(heredocCol0Rule)
+  assert.ok(blkCol0 && blkCol0.head === 'Bash command')
+  assert.ok(blkCol0.lines.some((l) => l.includes("cat <<'EOF' > notes.txt")), `col-0 inner rule truncated command: ${JSON.stringify(blkCol0.lines)}`)
 })
 
 if (failures.length) {

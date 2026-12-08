@@ -1,0 +1,41 @@
+{
+  "name": "review-en-w40-titled-en-multiline-bar-scroll",
+  "description": "Generated review-en variant (width=40, border=titled-en, answer=multiline, bar=true, scroll=true)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "Scope",
+      "answered": true
+    },
+    {
+      "label": "Deploy",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "Which deployment window and backup strategy should we use for tonight's rollout?",
+      "answer": "Use Window 1 with a full database backup and verify rollback on staging before opening production traffic."
+    },
+    {
+      "question": "Should we keep read-only fallback cache enabled while the primary service restarts?",
+      "answer": "Keep the read-only fallback cache enabled with a visible stale-data timestamp during the restart window."
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "generated_from": "review-en"
+}

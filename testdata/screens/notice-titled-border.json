@@ -1,0 +1,21 @@
+{
+  "name": "notice-titled-border",
+  "description": "Claude Code notice dialog followed by a titled bottom border",
+  "agent": "claude",
+  "kind": "notice",
+  "cursor": -1,
+  "notice": {
+    "title": "Important configuration change notice",
+    "actions": [
+      {
+        "key": "enter",
+        "hint": "continue"
+      },
+      {
+        "key": "esc",
+        "hint": "cancel"
+      }
+    ]
+  },
+  "notify_kind": "unknown"
+}

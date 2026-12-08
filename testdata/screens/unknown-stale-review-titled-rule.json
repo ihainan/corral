@@ -1,0 +1,17 @@
+{
+  "name": "unknown-stale-review-titled-rule",
+  "description": "Titled horizontal rule between Review your answers and menu indicates a different dialog — must NOT parse as review",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "menu.ts only reads the bottom numbered menu rows without inspecting Review header boundaries",
+    "menu_enter": "menu_enter.go mirrors menu.ts and only reads bottom numbered menu rows",
+    "notify_text": "notify_text reads any valid numbered menu at the bottom of screen as a generic menu wait"
+  }
+}

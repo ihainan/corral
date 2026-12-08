@@ -1,0 +1,19 @@
+{
+  "name": "unknown-review-bad-nav-hint",
+  "description": "Review page followed by unrecognized prose starting with ↑/↓ to navigate must be rejected",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "prompt_semantic",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "menu.ts uses a looser keyword footer check (navigate) for generic agent menus",
+    "menu_enter": "menu_enter.go mirrors menu.ts looser keyword footer check",
+    "prompt_semantic": "prompt_semantic intentionally anchors on the menu rather than trailing footer lines",
+    "notify_text": "notify_text waitKeyHint matches ↑/↓ to navigate prefix for generic waiting notifications"
+  }
+}

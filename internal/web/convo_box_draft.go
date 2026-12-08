@@ -86,7 +86,10 @@ func codexDraftText(ansiScreen string) (string, bool) {
 	return joined, true
 }
 
-var claudeAskHintRe = regexp.MustCompile(`(?i)\b(?:Esc to cancel|Enter to (?:select|confirm|continue|submit)|Do you want to proceed\?|Review your answers)\b`)
+var (
+	askOptLine      = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
+	claudeAskHintRe = regexp.MustCompile(`(?i)\b(?:Esc to cancel|Enter to (?:select|confirm|continue|submit)|Do you want to proceed\?|Review your answers)\b`)
+)
 
 func claudeScreenAsks(plain string) bool {
 	if lineAsks(plain, "") {

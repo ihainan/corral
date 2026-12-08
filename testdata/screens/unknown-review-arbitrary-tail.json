@@ -1,0 +1,14 @@
+{
+  "name": "unknown-review-arbitrary-tail",
+  "description": "Review page followed by plain non-border text line must be rejected (no horizontal rule chars)",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown",
+  "skip": [
+    "prompt_semantic"
+  ],
+  "skip_reasons": {
+    "prompt_semantic": "prompt_semantic intentionally anchors on the numbered option menu rather than trailing screen lines so unknown widgets/status bars below a prompt never break semantic gating"
+  }
+}
