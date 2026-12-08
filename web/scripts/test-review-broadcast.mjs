@@ -416,18 +416,21 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     { key: 'b', title: 'Agent B', status: 'queued' },
     { key: 'c', title: 'Agent C', status: 'rejected', reason: 'Input not visible' },
     { key: 'd', title: 'Agent D', status: 'pending' },
+    { key: 'e', title: 'Agent E', status: 'skipped', reason: 'Skipped: agent changed' },
   ]
   const sum = broadcast.summarizeBroadcastResults(results)
   assert.deepEqual(sum, {
-    total: 4,
+    total: 5,
     sent: 1,
     queued: 1,
+    skipped: 1,
     rejected: 1,
     pending: 1,
-    done: 3,
+    done: 4,
     allSucceeded: false,
     hasRejected: true,
   })
+  // Skipped targets (replaced agents) must NOT be auto-selected by "Retry failed".
   assert.deepEqual(broadcast.failedBroadcastKeys(results), ['c'])
 
   const allOk = broadcast.summarizeBroadcastResults([
@@ -436,6 +439,83 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
   ])
   assert.equal(allOk.allSucceeded, true)
   assert.equal(allOk.hasRejected, false)
+  assert.equal(allOk.skipped, 0)
+
+  const withOnlySkipped = broadcast.summarizeBroadcastResults([
+    { key: 'a', title: 'Agent A', status: 'sent' },
+    { key: 'e', title: 'Agent E', status: 'skipped', reason: 'Skipped: agent changed' },
+  ])
+  assert.equal(withOnlySkipped.allSucceeded, false)
+  assert.equal(withOnlySkipped.hasRejected, false)
+  assert.equal(withOnlySkipped.skipped, 1)
+}
+
+// ---------------------------------------------------------------------------
+// 6b. F3: Broadcast target identity pinning rejects replaced agents in same pane.
+// ---------------------------------------------------------------------------
+{
+  const originalBind = {
+    pane: 'w1:p2',
+    terminal_id: 'term-old',
+    pid: 12345,
+    start: 987654321,
+    session: 'sess-aaa-111',
+    agent: 'claude',
+  }
+  const pinned = broadcast.broadcastIdentityFromBind(originalBind)
+  assert.equal(broadcast.broadcastIdentityHasProcess(pinned), true)
+
+  // Identical live bind passes and returns bind carrying the pinned identity fields.
+  const matched = broadcast.pinBroadcastBind(pinned, { ...originalBind })
+  assert.ok(matched)
+  assert.equal(matched.pid, 12345)
+  assert.equal(matched.start, 987654321)
+  assert.equal(matched.session, 'sess-aaa-111')
+  assert.equal(matched.pane, 'w1:p2')
+
+  // Replaced by another process (different pid) in the same pane -> rejected (returns null).
+  assert.equal(
+    broadcast.pinBroadcastBind(pinned, { ...originalBind, pid: 22222 }),
+    null,
+    'pid change must skip broadcast send',
+  )
+  // PID reused with different start time -> rejected.
+  assert.equal(
+    broadcast.pinBroadcastBind(pinned, { ...originalBind, start: 999999999 }),
+    null,
+    'process start time change must skip broadcast send',
+  )
+  // Same process/pane but new session ID -> rejected.
+  assert.equal(
+    broadcast.pinBroadcastBind(pinned, { ...originalBind, session: 'sess-bbb-222' }),
+    null,
+    'session ID change must skip broadcast send',
+  )
+  // Different agent program in same pane -> rejected.
+  assert.equal(
+    broadcast.pinBroadcastBind(pinned, { ...originalBind, agent: 'codex' }),
+    null,
+    'agent program change must skip broadcast send',
+  )
+  // Different terminal_id in same pane -> rejected.
+  assert.equal(
+    broadcast.pinBroadcastBind(pinned, { ...originalBind, terminal_id: 'term-new' }),
+    null,
+    'terminal_id change must skip broadcast send',
+  )
+  // Partial identity (unmounted target without pid/start yet) still catches agent/session/terminalId change.
+  const partialPinned = broadcast.broadcastIdentityFromBind(null, {
+    pane: 'w1:p2',
+    terminalId: 'term-old',
+    session: 'sess-aaa-111',
+    agent: 'claude',
+  })
+  assert.equal(broadcast.broadcastIdentityHasProcess(partialPinned), false)
+  assert.equal(
+    broadcast.pinBroadcastBind(partialPinned, { ...originalBind, session: 'sess-bbb-222' }),
+    null,
+  )
+  assert.ok(broadcast.pinBroadcastBind(partialPinned, originalBind))
 }
 
 // ---------------------------------------------------------------------------
@@ -483,11 +563,14 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     'broadcast.sendBtn',
     'broadcast.sendingProgress',
     'broadcast.summary',
+    'broadcast.summaryWithSkipped',
     'broadcast.status.pending',
     'broadcast.status.sending',
     'broadcast.status.sent',
     'broadcast.status.queued',
+    'broadcast.status.skipped',
     'broadcast.status.rejected',
+    'broadcast.skippedAgentChanged',
     'broadcast.retryFailed',
     'broadcast.sendAnother',
     'broadcast.sendFailed',
@@ -536,6 +619,10 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
   assert.ok(!agentsChatSrc.includes('/conversation/send\'') && !agentsChatSrc.includes('/conversation/send`'), 'AgentsChat.tsx must route sends through conversationSend.ts')
   assert.ok(!changesViewSrc.includes('/conversation/send'), 'changesView.tsx must not issue its own send request')
   assert.ok(!broadcastDlgSrc.includes('/conversation/send'), 'BroadcastDialog.tsx must not issue its own send request')
+  assert.ok(broadcastDlgSrc.includes('onPinTarget'), 'BroadcastDialog.tsx must pin target identities at confirmation time')
+  assert.ok(broadcastDlgSrc.includes('broadcast.skippedAgentChanged'), 'BroadcastDialog.tsx must label replaced targets as skipped')
+  assert.ok(agentsChatSrc.includes('pinBroadcastBind'), 'AgentsChat.tsx must verify and pass pinned identity before broadcast send')
+  assert.ok(agentsChatSrc.includes('pinBroadcastTarget'), 'AgentsChat.tsx must wire onPinTarget for unmounted broadcast targets')
 
   // storage.ts registers corral.reviewComments. for per-user isolation and logout cleanup.
   const storageSrc = readSrc('../src/storage.ts')

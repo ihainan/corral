@@ -6,6 +6,12 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 ## [Unreleased]
 
 ### Fixed
+- Organization-default thinking translation (`aux_llm_thought_default_enabled`) now requires informed user confirmation before forwarding any thinking text for users who have never saved personal preferences: the conversation UI shows the active auxiliary model/host with **Start translating**, **No thanks** (saved as personal opt-out), and **Don't ask again**, and `POST /api/translate/thoughts` rejects unconfirmed org-default requests with HTTP `409 translate_consent_required` unless `confirm_default: true` is sent.
+- Scoped the thinking-translation default-notice dismissal key (`corral.thought_translate_default_notice_dismissed`) per signed-in user in browser storage, cleared it on sign-out, and reset its in-memory state on authentication changes.
+- Multi-agent broadcast now pins each selected target's concrete agent identity (`pane`, `pid`, `start`, `session`, `agent`, `terminal_id`) at confirmation time and verifies and sends that pinned identity; targets whose agent changed before delivery are skipped without sending and reported as **Skipped: agent changed** (and excluded from **Retry rejected**).
+- Receiving `409 session_list_changed` without a refreshed `choose` list no longer auto-retries `POST /api/sessions` with an empty selection (which could open an unconfirmed plain shell); it opens the session picker with stale entries cleared so the user confirms what to open next.
+- `AppLink` and Markdown link rendering now render policy-rejected links (such as URLs containing control characters or unsafe schemes) as plain text without `<a href>`, and emit the canonical normalized href for accepted links.
+- Terminal WebSocket message handling now ignores non-JSON frames, unknown message types, and unknown `state` values without throwing or ending the session, and displays a generic unsent-input notice for unknown `input_rejected` reasons without claiming a host disconnect or closing the session.
 - Messages to Devin (and Antigravity, OpenCode) in herdr were refused as "its input is not seen": a full-screen program has no scrollback, and herdr answers a "recent" read of it with nothing. Corral now reads its screen when the tail comes back blank.
 
 ### Upgrade notes

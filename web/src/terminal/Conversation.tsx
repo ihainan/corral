@@ -4,7 +4,7 @@ import { createContext, Fragment, memo, useCallback, useContext, useEffect, useI
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
-import { api } from '../api'
+import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
@@ -64,7 +64,7 @@ import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
 import { resolveWorkRunningState } from './workState'
-import { dismissDefaultTranslateNotice, useThoughtTranslation } from './thoughtTranslate'
+import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
@@ -9728,7 +9728,7 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
         )}
       </button>
       {!open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
-      {!open && previewTr.showDefaultNotice && <DefaultTranslateNotice host={previewTr.disclosureHost} />}
+      {!open && previewTr.needsDefaultConsent && <DefaultTranslateConsent model={previewTr.consentModel} host={previewTr.disclosureHost} />}
       {!open && hasSubBatch && <SubagentBatch workKey={it.key} tools={sent} />}
       {!open && !hasSubBatch && sent.length === 1 && (
         <ul className="convo-work-sent">
@@ -9912,21 +9912,77 @@ function translateErrorLabel(errorCode?: string): string {
   return t('convo.translate.failed')
 }
 
-function DefaultTranslateNotice({ host }: { host?: string }) {
+function DefaultTranslateConsent({ model, host }: { model?: string; host?: string }) {
+  const [remember, setRemember] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const msg = model && host
+    ? t('convo.translate.consentModelHost', { model, host })
+    : model
+      ? t('convo.translate.consentModel', { model })
+      : host
+        ? t('convo.translate.consentHost', { host })
+        : t('convo.translate.consentGeneric')
+
+  const onStart = async () => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await approveDefaultTranslate({ remember })
+    } catch (e) {
+      setErr(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onDecline = async () => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await declineDefaultTranslate()
+    } catch (e) {
+      setErr(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
-    <div className="convo-thinking-notice" role="note" data-translate-default-notice="">
-      <span>
-        {host
-          ? t('convo.translate.defaultNoticeHost', { host })
-          : t('convo.translate.defaultNoticeGeneric')}
-      </span>
-      <button
-        type="button"
-        className="convo-thinking-toggle"
-        onClick={() => dismissDefaultTranslateNotice()}
-      >
-        {t('convo.translate.defaultNoticeDismiss')}
-      </button>
+    <div className="convo-thinking-notice is-consent" role="note" data-translate-default-notice="" data-translate-consent="">
+      <div className="convo-thinking-consent-main">
+        <span>{msg}</span>
+        {err && <span className="convo-thinking-consent-err" role="alert">{err}</span>}
+      </div>
+      <div className="convo-thinking-consent-acts">
+        <label className="convo-thinking-consent-remember">
+          <input
+            type="checkbox"
+            checked={remember}
+            disabled={busy}
+            onChange={(e) => setRemember(e.target.checked)}
+          />
+          <span>{t('convo.translate.consentRemember')}</span>
+        </label>
+        <button
+          type="button"
+          className="convo-thinking-toggle is-primary"
+          disabled={busy}
+          onClick={() => void onStart()}
+        >
+          {t('convo.translate.consentStart')}
+        </button>
+        <button
+          type="button"
+          className="convo-thinking-toggle"
+          disabled={busy}
+          onClick={() => void onDecline()}
+        >
+          {t('convo.translate.consentDecline')}
+        </button>
+      </div>
     </div>
   )
 }
@@ -10017,10 +10073,10 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
           ) : (
             <Markdown text={shown} />
           )}
-          {tr.showDefaultNotice && <DefaultTranslateNotice host={tr.disclosureHost} />}
+          {tr.needsDefaultConsent && <DefaultTranslateConsent model={tr.consentModel} host={tr.disclosureHost} />}
         </div>
       )}
-      {!open && tr.showDefaultNotice && <DefaultTranslateNotice host={tr.disclosureHost} />}
+      {!open && tr.needsDefaultConsent && <DefaultTranslateConsent model={tr.consentModel} host={tr.disclosureHost} />}
     </div>
   )
 }

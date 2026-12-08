@@ -15,10 +15,20 @@ export interface AppLinkProps extends Omit<AnchorHTMLAttributes<HTMLAnchorElemen
 // - Same-origin Corral SPA routes stay in the current window on plain left-click while preserving native
 //   Cmd/Ctrl+click and middle-click to open in a new tab.
 // - External OS schemes (mailto:, tel:) keep default browser handling without spawning a stray blank tab.
-export function AppLink({ href, newTab = false, native = false, target, rel, onClick, ...rest }: AppLinkProps) {
-  const baseUrl = window.location.href
+export function AppLink({ href, newTab = false, native = false, target, rel, onClick, children, ...rest }: AppLinkProps) {
+  const baseUrl = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'http://localhost/'
   const info = classifyLink(href, baseUrl)
-  const policyAttrs = linkTargetProps(href, baseUrl, newTab)
+  if (!info.safe || info.normalizedHref === undefined) {
+    // Rejected by link policy (e.g. unsafe scheme or control characters):
+    // never emit `<a href>`; render the label as plain text.
+    return (
+      <span className={rest.className} title={rest.title} style={rest.style} aria-label={rest['aria-label']}>
+        {children}
+      </span>
+    )
+  }
+  const safeHref = info.normalizedHref
+  const policyAttrs = linkTargetProps(safeHref, baseUrl, newTab)
   const finalTarget = target ?? policyAttrs.target
   const finalRel = rel ?? policyAttrs.rel
 
@@ -32,14 +42,18 @@ export function AppLink({ href, newTab = false, native = false, target, rel, onC
     }
   }
 
-  return <a {...rest} href={href} target={finalTarget} rel={finalRel} onClick={handleClick} />
+  return (
+    <a {...rest} href={safeHref} target={finalTarget} rel={finalRel} onClick={handleClick}>
+      {children}
+    </a>
+  )
 }
 
 // Opens a validated http(s) or same-origin URL in a new tab with noopener,noreferrer.
 export function openInNewTab(href: string): Window | null {
   const info = classifyLink(href, window.location.href)
-  if (!info.safe || info.kind === 'external-scheme') return null
-  return window.open(href, '_blank', 'noopener,noreferrer')
+  if (!info.safe || info.kind === 'external-scheme' || !info.normalizedHref) return null
+  return window.open(info.normalizedHref, '_blank', 'noopener,noreferrer')
 }
 
 // Unified handler for terminal links (WebLinksAddon and OSC 8 linkHandler):
@@ -49,10 +63,10 @@ export function openInNewTab(href: string): Window | null {
 export function openTerminalLink(uri: string, e?: ClickLike): void {
   if (!/^https?:\/\//i.test(uri.trim())) return
   const info = classifyLink(uri, window.location.href)
-  if (!info.safe) return
+  if (!info.safe || !info.normalizedHref) return
   if (info.kind === 'internal-app' && info.spaPath && (!e || isPlainPrimaryClick(e))) {
     navigate(info.spaPath)
     return
   }
-  window.open(uri, '_blank', 'noopener,noreferrer')
+  window.open(info.normalizedHref, '_blank', 'noopener,noreferrer')
 }

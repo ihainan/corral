@@ -135,15 +135,36 @@ for (const url of [
   'vbscript:msgbox(1)',
   'file:///etc/passwd',
   'https://example.com/\nfoo',
+  'https://example.com/\x07bell',
+  'https://example.com/\x00null',
+  'https://example.com/\x7fdel',
+  '\thttps://example.com/leading-tab',
+  'https://example.com/trailing-cr\r',
+  '#sec\x07tion',
   'http://[invalid',
 ]) {
   const info = classifyLink(url, BASE)
   assert.equal(info.kind, 'unsafe', `expected unsafe for ${JSON.stringify(url)}`)
   assert.equal(info.safe, false)
+  assert.equal(info.normalizedHref, undefined)
   assert.equal(info.openInNewTab, false)
   assert.equal(shouldOpenInNewTab(url, BASE, true), false)
   assert.deepEqual(linkTargetProps(url, BASE, true), {})
 }
+
+// 7b. Accepted links return canonical normalizedHref.
+assert.equal(
+  classifyLink('  https://EXAMPLE.COM:443/docs/../guide?a=1  ', BASE).normalizedHref,
+  'https://example.com/guide?a=1',
+)
+assert.equal(
+  classifyLink('https://CORRAL.EXAMPLE.COM:443/agents?s=abc', BASE).normalizedHref,
+  '/agents?s=abc',
+)
+assert.equal(
+  classifyLink('MAILTO:ops@example.com?subject=hi', BASE).normalizedHref,
+  'mailto:ops@example.com?subject=hi',
+)
 
 // 8. Localhost port distinction (e.g. Corral on :8080 vs another local app on :3000).
 assert.equal(isExternalLink('http://localhost:8080/agents', 'http://localhost:8080/'), false)
@@ -178,5 +199,62 @@ assert.equal(isPlainPrimaryClick(click({ altKey: true })), false)
 assert.equal(isPlainPrimaryClick(click({ button: 1 })), false) // middle click
 assert.equal(isPlainPrimaryClick(click({ button: 2 })), false) // right click
 assert.equal(isPlainPrimaryClick(click({ defaultPrevented: true })), false)
+
+// 11. F5: AppLink renders plain text (never `<a href>`) when policy rejects a URL (including
+//     control-character URLs), and writes normalizedHref when accepted.
+{
+  const React = (await import('react')).default
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  globalThis.__TEST_LINK_REACT__ = React
+  globalThis.window = { location: { href: BASE } }
+
+  const linkPolicyUrl = `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+  const routerStubUrl = `data:text/javascript;base64,${Buffer.from('export function navigate() {}').toString('base64')}`
+  const jsxRuntimeStubUrl = `data:text/javascript;base64,${Buffer.from(`
+    const React = globalThis.__TEST_LINK_REACT__
+    export function jsx(type, props, key) { return React.createElement(type, key !== undefined ? { ...props, key } : props) }
+    export const jsxs = jsx
+    export const Fragment = React.Fragment
+  `).toString('base64')}`
+
+  const appLinkSrc = readFileSync(fileURLToPath(new URL('../src/components/AppLink.tsx', import.meta.url)), 'utf8')
+  let appLinkJs = ts.transpileModule(appLinkSrc, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  }).outputText
+  appLinkJs = appLinkJs
+    .replaceAll('"react/jsx-runtime"', `"${jsxRuntimeStubUrl}"`)
+    .replaceAll("'react/jsx-runtime'", `'${jsxRuntimeStubUrl}'`)
+    .replaceAll("'../linkPolicy'", `'${linkPolicyUrl}'`)
+    .replaceAll('"../linkPolicy"', `"${linkPolicyUrl}"`)
+    .replaceAll("'../router'", `'${routerStubUrl}'`)
+    .replaceAll('"../router"', `"${routerStubUrl}"`)
+  const { AppLink } = await import(`data:text/javascript;base64,${Buffer.from(appLinkJs).toString('base64')}`)
+
+  // Rejected control-character link: must NOT emit <a or href=.
+  const badHtml = renderToStaticMarkup(
+    React.createElement(AppLink, { href: 'https://evil.example/\x07path' }, 'Click me'),
+  )
+  assert.ok(!badHtml.includes('<a'), `rejected link must not render <a>: ${badHtml}`)
+  assert.ok(!badHtml.includes('href='), `rejected link must not emit href: ${badHtml}`)
+  assert.ok(badHtml.includes('Click me'), `rejected link must preserve label text: ${badHtml}`)
+
+  // Rejected javascript: link: must NOT emit <a or href=.
+  const jsHtml = renderToStaticMarkup(
+    React.createElement(AppLink, { href: 'javascript:alert(1)' }, 'Run'),
+  )
+  assert.ok(!jsHtml.includes('<a'), `javascript: link must not render <a>: ${jsHtml}`)
+  assert.ok(jsHtml.includes('Run'))
+
+  // Accepted link: emits normalized href (canonical scheme/host/port/path) + noopener noreferrer.
+  const okHtml = renderToStaticMarkup(
+    React.createElement(AppLink, { href: '  https://EXAMPLE.COM:443/a/../b  ' }, 'Docs'),
+  )
+  assert.ok(okHtml.includes('href="https://example.com/b"'), `expected normalized href, got: ${okHtml}`)
+  assert.ok(okHtml.includes('rel="noopener noreferrer"'), `expected external rel, got: ${okHtml}`)
+}
 
 console.log('linkPolicy: all tests passed')

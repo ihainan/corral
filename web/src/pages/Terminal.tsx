@@ -15,7 +15,7 @@ import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePref
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
-import { clampSize, TermConnection, type EndInfo, type HostReconnectState, type Status } from '../terminal/connection'
+import { clampSize, TermConnection, type EndInfo, type HostReconnectState, type InputRejectedReason, type Status } from '../terminal/connection'
 import { appendUnsent, InputRejectedNotice, ReconnectBanner } from '../terminal/ReconnectBanner'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
 import { KeyBar, type ModState } from '../terminal/KeyBar'
@@ -274,7 +274,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
   const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
-  const [inputRejectedNotice, setInputRejectedNotice] = useState<{ unsent: string; unsentBytes: number } | null>(null)
+  const [inputRejectedNotice, setInputRejectedNotice] = useState<{ reason: InputRejectedReason; unsent: string; unsentBytes: number } | null>(null)
   const [ctrl, setCtrl] = useState<ModState>('off')
   const [alt, setAlt] = useState<ModState>('off')
   const [fn, setFn] = useState(false)
@@ -1117,14 +1117,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       onHostReconnect: (hr) => {
         setHostReconnect(hr)
       },
-      onInputRejected: (_reason, detail) => {
+      onInputRejected: (reason, detail) => {
         setInputRejectedNotice((prev) => {
           const nextText = detail?.unsent ?? ''
           const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
           if (!prev) {
-            return { unsent: appendUnsent('', nextText), unsentBytes: nextBytes }
+            return { reason, unsent: appendUnsent('', nextText), unsentBytes: nextBytes }
           }
           return {
+            reason,
             unsent: appendUnsent(prev.unsent, nextText),
             unsentBytes: prev.unsentBytes + nextBytes,
           }
@@ -3605,6 +3606,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       )}
       {inputRejectedNotice && !watch && (
         <InputRejectedNotice
+          reason={inputRejectedNotice.reason}
           unsent={inputRejectedNotice.unsent}
           unsentBytes={inputRejectedNotice.unsentBytes}
           onDismiss={() => setInputRejectedNotice(null)}

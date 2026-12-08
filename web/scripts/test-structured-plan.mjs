@@ -242,11 +242,17 @@ export function Code({ text }) { return React.createElement('code', null, text) 
 `,
 ).toString('base64')}`
 
-const appLinkStubUrl = `data:text/javascript;base64,${Buffer.from(
-  `const React = globalThis.__TEST_REACT__
-export function AppLink({ href, children, ...rest }) { return React.createElement('a', { href, ...rest }, children) }
-`,
-).toString('base64')}`
+const linkPolicyUrl = loadTs('../src/linkPolicy.ts')
+const routerStubUrl = `data:text/javascript;base64,${Buffer.from('export function navigate() {}').toString('base64')}`
+const appLinkUrl = loadTs(
+  '../src/components/AppLink.tsx',
+  {
+    react: reactStubUrl,
+    '../linkPolicy': linkPolicyUrl,
+    '../router': routerStubUrl,
+  },
+  true,
+)
 
 const sendTextUrl = loadTs('../src/terminal/sendText.ts')
 const markdownUrl = loadTs(
@@ -256,7 +262,8 @@ const markdownUrl = loadTs(
     './Code': codeStubUrl,
     '../i18n': i18nUrl,
     'lucide-react': lucideStubUrl,
-    '../components/AppLink': appLinkStubUrl,
+    '../components/AppLink': appLinkUrl,
+    '../linkPolicy': linkPolicyUrl,
   },
   true,
 )
@@ -336,6 +343,40 @@ const htmlBypass = renderToStaticMarkup(
 )
 assert.ok(htmlBypass.includes('批准，并跳过所有确认'), 'bypass card must render bypass option')
 assert.ok(htmlBypass.includes('高风险'), 'bypass card must show high-risk description')
+
+// F5: Plan body links containing control characters (rejected by linkPolicy) must render as
+// plain text without `<a href>`, while valid links write their normalized href.
+{
+  const planWithBadLinks = [
+    '### Security check',
+    '- Bad markdown link: [CtrlLink](https://evil.example/\x07bad)',
+    '- Bad image link: ![CtrlImg](https://evil.example/\x00img.png)',
+    '- Bad bare link: https://evil.example/\x1fraw',
+    '- Good link: [Docs](https://EXAMPLE.COM:443/a/../b)',
+  ].join('\n')
+  const ctrlReq = {
+    ...defaultReq,
+    id: 'plan-render-ctrl-links',
+    tool_input: { plan: planWithBadLinks },
+  }
+  const ctrlParsed = parseStructuredPlanRequest(ctrlReq)
+  const htmlCtrl = renderToStaticMarkup(
+    React.createElement(StructuredPlanCard, {
+      request: ctrlReq,
+      planReq: ctrlParsed,
+      busy: false,
+      error: '',
+      onSubmit: () => {},
+      onRelease: () => {},
+    }),
+  )
+  assert.ok(!htmlCtrl.includes('evil.example/\x07'), 'control-char markdown link href must not be rendered')
+  assert.ok(!htmlCtrl.includes('evil.example/\x00'), 'control-char image link href must not be rendered')
+  assert.ok(!htmlCtrl.includes('href="https://evil.example'), 'rejected links must never render <a href>')
+  assert.ok(htmlCtrl.includes('CtrlLink'), 'rejected markdown link label must remain visible as plain text')
+  assert.ok(htmlCtrl.includes('CtrlImg'), 'rejected image link label must remain visible as plain text')
+  assert.ok(htmlCtrl.includes('href="https://example.com/b"'), `valid link must use normalized href: ${htmlCtrl}`)
+}
 
 // Verify structuredPermCard.tsx wires ExitPlanMode through StructuredPlanCard.
 const permCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermCard.tsx', import.meta.url)), 'utf8')

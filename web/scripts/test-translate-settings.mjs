@@ -242,10 +242,12 @@ const logic = await import(logicUrl)
     export function useEffect(fn) { globalThis.__testEffects.push(fn) }
   `).toString('base64')}`
 
+  const storageUrl = loadTs('../src/storage.ts')
   globalThis.__testEffects = effects
   const ttUrl = loadTs('../src/terminal/thoughtTranslate.ts', {
     react: mockReactUrl,
     '../api': mockApiUrl,
+    '../storage': storageUrl,
   })
   const tt = await import(ttUrl)
 

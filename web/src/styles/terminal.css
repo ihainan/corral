@@ -2114,14 +2114,20 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   border: 1px solid var(--term-line);
   border-radius: var(--r);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   color: var(--term-fg-2);
 }
 .convo-thinking-notice > .convo-thinking-toggle { flex: none; }
+.convo-thinking-consent-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 220px; }
+.convo-thinking-consent-err { color: var(--term-danger-text); }
+.convo-thinking-consent-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
+.convo-thinking-consent-remember { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; color: var(--term-fg-2); }
+.convo-thinking-toggle.is-primary { border-color: var(--term-accent); color: var(--term-accent-text); }
 .convo-work-body > .convo-note { margin: 0; padding-left: 24px; }
 /* What a rewind took back: a quiet line; what it was, faded, behind it. */
 .convo-gone { display: flex; flex-direction: column; min-width: 0; }
@@ -5411,6 +5417,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface);
 }
 .broadcast-result.is-rejected { background: var(--danger-soft); }
+.broadcast-result.is-skipped { background: var(--warn-soft); }
 .broadcast-result-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .broadcast-pill {
   flex: none; display: inline-flex; align-items: center; gap: 4px;
@@ -5419,9 +5426,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .broadcast-pill.is-sent { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
 .broadcast-pill.is-queued { background: var(--accent-soft); color: var(--accent-text); }
+.broadcast-pill.is-skipped { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn-text, var(--warn)); }
 .broadcast-pill.is-rejected { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .broadcast-pill.is-sending, .broadcast-pill.is-pending { background: var(--bg-hover); color: var(--fg-2); }
 .broadcast-result-reason { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--danger); overflow-wrap: anywhere; }
+.broadcast-result.is-skipped .broadcast-result-reason { color: var(--warn-text, var(--warn)); }
 @media (max-width: 520px) {
   .gch-review-bar { flex-direction: column; align-items: stretch; }
   .gch-review-send-btn { justify-content: center; }

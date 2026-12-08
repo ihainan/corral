@@ -603,7 +603,8 @@ func TestAuxLLMCacheIsolation(t *testing.T) {
 
 	// 1. Admin translates via org -> miss (orgCalls=1).
 	r1 := admin.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": thought}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": thought}},
 	})
 	mustStatus(t, r1, http.StatusOK, "admin org 1")
 	if !strings.Contains(string(r1.Body), "org:shared-model#1") || orgCalls.Load() != 1 {
@@ -612,7 +613,8 @@ func TestAuxLLMCacheIsolation(t *testing.T) {
 
 	// 2. Bob translates the exact same text via the exact same org connection -> MUST NOT share Admin's cache!
 	r2 := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": thought}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": thought}},
 	})
 	mustStatus(t, r2, http.StatusOK, "bob org 1")
 	if !strings.Contains(string(r2.Body), "org:shared-model#2") || orgCalls.Load() != 2 {
@@ -912,7 +914,8 @@ func TestAuxLLMErrorSanitizationAndAudienceSeparation(t *testing.T) {
 
 	// 2. Regular user translating thoughts via org -> same sanitization, zero body/URL leak.
 	rBobThoughts := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": "Checking upstream error sanitization for regular users."}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": "Checking upstream error sanitization for regular users."}},
 	})
 	mustStatus(t, rBobThoughts, http.StatusOK, "bob thoughts error result")
 	thStr := string(rBobThoughts.Body)
@@ -1182,7 +1185,8 @@ func TestAuxLLMCacheIsolationOnKeyChangeAndConnVersion(t *testing.T) {
 
 	thought := "Checking server cache invalidation when only the API key changes on the same gateway."
 	r1 := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": thought}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": thought}},
 	})
 	mustStatus(t, r1, http.StatusOK, "translate with key 1")
 	if !strings.Contains(string(r1.Body), "result:tenant-1") || calls.Load() != 1 {
@@ -1203,7 +1207,8 @@ func TestAuxLLMCacheIsolationOnKeyChangeAndConnVersion(t *testing.T) {
 
 	// Same thought must NOT hit tenant-1's cache!
 	r2 := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": thought}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": thought}},
 	})
 	mustStatus(t, r2, http.StatusOK, "translate with key 2")
 	if !strings.Contains(string(r2.Body), "result:tenant-2") || calls.Load() != 2 || strings.Contains(string(r2.Body), `"cached":true`) {
