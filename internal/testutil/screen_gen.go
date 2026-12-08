@@ -155,7 +155,7 @@ func makeBottomBorder(style borderStyle, width int) string {
 	case borderThick:
 		return strings.Repeat("━", width)
 	case borderTitledZh:
-		title := "ZGCAI 两院内部博客系统"
+		title := "Acme 团队内部博客系统"
 		// Keep at least 2 leading dashes + space + title + space + 1 trailing dash.
 		lead := width - stringDisplayWidth(title) - 3
 		if lead < 2 {

@@ -49,7 +49,7 @@ assert.equal(remainingAskCooldownMs(5000, 6500), 0)
 // 2. Classifying freshly re-read terminal screens after `not_waiting` (002).
 assert.equal(classifyNotWaitingScreen(null, 'claude'), 'dismiss')
 assert.equal(classifyNotWaitingScreen({ text: '   \n\n  ' }, 'claude'), 'dismiss')
-assert.equal(classifyNotWaitingScreen({ text: 'ihainan@host:~/acme-api$ ' }, 'claude'), 'dismiss')
+assert.equal(classifyNotWaitingScreen({ text: 'alice@host:~/acme-api$ ' }, 'claude'), 'dismiss')
 assert.equal(
   classifyNotWaitingScreen(
     {

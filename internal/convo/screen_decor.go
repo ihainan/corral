@@ -85,7 +85,7 @@ func IsDashedRule(l string) bool {
 }
 
 // IsTitledRule reports whether l is a horizontal border rule with an embedded
-// title/session name/hint between rule characters (e.g. "──── ZGCAI 博客 ─").
+// title/session name/hint between rule characters (e.g. "──── Acme 博客 ─").
 // Active cursor lines (❯) and preview truncation dividers (✂) are excluded.
 func IsTitledRule(l string) bool {
 	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && decorTitledRuleRe.MatchString(l)

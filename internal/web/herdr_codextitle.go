@@ -52,7 +52,7 @@ func codexTitleParts(agent, title, cwd string) (thread string, bare bool) {
 		if s == project {
 			return true
 		}
-		// (Codex cuts a long one short: "ZGCAI-Agent-Platform-...".)
+		// (Codex cuts a long one short: "Acme-Agent-Platform-...".)
 		for _, cut := range []string{"...", "…"} {
 			if head, ok := strings.CutSuffix(s, cut); ok && head != "" && strings.HasPrefix(project, head) {
 				return true

@@ -1,6 +1,6 @@
 devin
 (uv_env)
-# ihainan @ debian-dev in ~/work/demo .venv [18:57:41]
+# alice @ devbox in ~/work/demo .venv [18:57:41]
 $ devin
 
 ⠀⣴⣾⣶⡄⠀⠀⠀⠀

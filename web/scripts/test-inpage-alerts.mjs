@@ -97,7 +97,7 @@ const appCssSource = readFileSync(
 
   // Host extraction from structured context lines
   assert.equal(
-    extractAlertHost('Claude Code 要运行命令：go test ./...\nClaude Code · prod-gpu-01 · ZGCAI-Blog', '修复登录跳转'),
+    extractAlertHost('Claude Code 要运行命令：go test ./...\nClaude Code · prod-gpu-01 · Acme-Blog', '修复登录跳转'),
     'prod-gpu-01',
   )
   assert.equal(
@@ -134,11 +134,11 @@ const appCssSource = readFileSync(
     },
   )
   assert.deepEqual(
-    formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'zh-CN'),
+    formatCardText('Done: Acme-Common-Skills 公共服务化', 'Claude Code · node-03', 'done', 'zh-CN'),
     {
       status: '已完成',
       time: '',
-      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      task: 'Acme-Common-Skills 公共服务化',
       host: 'node-03',
       agent: 'Claude Code',
       parent: '',
@@ -149,11 +149,11 @@ const appCssSource = readFileSync(
     },
   )
   assert.deepEqual(
-    formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'en'),
+    formatCardText('Done: Acme-Common-Skills 公共服务化', 'Claude Code · node-03', 'done', 'en'),
     {
       status: 'Done',
       time: '',
-      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      task: 'Acme-Common-Skills 公共服务化',
       host: 'node-03',
       agent: 'Claude Code',
       parent: '',
@@ -197,13 +197,13 @@ const appCssSource = readFileSync(
   // Explicit new payload fields (task, host, agent, parent, detail, at) override legacy truncation
   assert.deepEqual(
     formatCardText(
-      '已完成：ZGCAI-Agent-Platform 多开…',
+      '已完成：Acme-Agent-Platform 多开…',
       '已完成\nClaude Code · prod-dev-box',
       'done',
       'zh-CN',
       'prod-dev-box',
       {
-        task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+        task: 'Acme-Agent-Platform 多开发者协作与权限重构',
         agent: 'Claude Code',
         parent: '主架构评审',
         detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
@@ -214,7 +214,7 @@ const appCssSource = readFileSync(
     {
       status: '已完成',
       time: '2 分钟前',
-      task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+      task: 'Acme-Agent-Platform 多开发者协作与权限重构',
       host: 'prod-dev-box',
       agent: 'Claude Code',
       parent: '主架构评审',

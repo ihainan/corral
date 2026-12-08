@@ -146,7 +146,7 @@ const { measurePtyBlankTrim } = termKeepMod
     '',
     '❯ 1. Submit answers',
     '  2. Cancel',
-    '──── ZGCAI 两院内部博客系统 ─',
+    '──── Acme 团队内部博客系统 ─',
     '',
     '',
     '',
@@ -207,8 +207,8 @@ const { measurePtyBlankTrim } = termKeepMod
 // ============================================================================
 const chromiumCandidates = [
   process.env.CHROME_BIN,
-  '/home/ihainan/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell',
-  '/home/ihainan/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome',
+  '/home/alice/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell',
+  '/home/alice/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome',
 ].filter(Boolean)
 
 const chromeBin = chromiumCandidates.find((p) => existsSync(p))
@@ -314,7 +314,7 @@ window.__renderHarness = function(lang) {
     bg + fg + 'Review your answers                                                             ',
     bg + fg + '❯ 1. Submit answers                                                             ',
     bg + fg + '  2. Cancel                                                                     ',
-    bg + fg + '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+    bg + fg + '──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─',
     bg + '                                                                                ',
   ].join('\\n');
   const displayLines = trimAnsiLines(ansiLines(rawSnap));
@@ -403,7 +403,7 @@ window.__renderHarness = function(lang) {
       '',
       '❯ 1. Submit answers',
       '  2. Cancel',
-      '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+      '──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─',
     ];
     // Position cursor at row 8 (❯ 1. Submit answers) using CSI H (1-based row 9, col 1).
     term.write(ptyLines.join('\\r\\n') + '\\x1b[9;1H', () => {
@@ -498,7 +498,7 @@ window.__renderHarness = function(lang) {
 
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
     let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 15000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000) // cold start on a loaded CI runner can take well over 15 s
     proc.stderr.on('data', (chunk) => {
       stderr += chunk.toString()
       const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)

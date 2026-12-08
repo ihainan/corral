@@ -716,10 +716,10 @@ func TestSteadyScreenReview1208TitledBorderParity(t *testing.T) {
 		name  string
 		extra []string
 	}{
-		{"cjk-single-dash", []string{"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"}},
-		{"cjk-blank-before-border", []string{"", "──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"}},
+		{"cjk-single-dash", []string{"──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─"}},
+		{"cjk-blank-before-border", []string{"", "──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─"}},
 		{"english-session", []string{"─────────────────────────────────────────────────────── my-feature-session ─"}},
-		{"thick-border", []string{"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━"}},
+		{"thick-border", []string{"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Acme 团队内部博客系统 ━"}},
 		{"pure-rule", []string{"────────────────────────────────────────────────────────────────────────────────"}},
 	}
 
@@ -767,7 +767,7 @@ func TestSteadyScreenReview1208TitledBorderParity(t *testing.T) {
 		"Review your answers",
 		"  ● Earlier question?",
 		"    → Yes",
-		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─",
 		"❯ 1. Submit answers",
 		"  2. Cancel",
 	}

@@ -57,9 +57,9 @@ assert.deepEqual(highlightMatches('Corral Dev', 'ral'), [
   { text: 'ral', hit: true },
   { text: ' Dev', hit: false },
 ])
-assert.deepEqual(highlightMatches('ZGCAI Blog System', 'blog zgc'), [
-  { text: 'ZGC', hit: true },
-  { text: 'AI ', hit: false },
+assert.deepEqual(highlightMatches('Acme Blog System', 'blog acm'), [
+  { text: 'Acm', hit: true },
+  { text: 'e ', hit: false },
   { text: 'Blog', hit: true },
   { text: ' System', hit: false },
 ])

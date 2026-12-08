@@ -388,7 +388,7 @@ func TestAgyScreenAsksAndWaitCache(t *testing.T) {
 	perm := strings.Join([]string{
 		"\x1b[38:2:200:200:200mReason: The command restarts docker compose in a shared directory.\x1b[0m",
 		"Requesting permission for:",
-		"  mkdir -p /home/ihainan/tmp/backup && sqlite3 corral.db && docker compose up -d",
+		"  mkdir -p /home/alice/tmp/backup && sqlite3 corral.db && docker compose up -d",
 		"Run this command?",
 		"> 1. Yes, run command",
 		"  2. Yes, and always allow",
@@ -430,7 +430,7 @@ func TestAgyScreenAsksAndWaitCache(t *testing.T) {
 	// Running command with agy's non-blocking CLI feedback banner + "esc to cancel"
 	// working footer must NOT trigger a false "waiting for you" popup.
 	runningWithFeedback := strings.Join([]string{
-		"● Running (cd /home/ihainan/tmp/corral-devtools/wtsteps/web && node scrip...) (ctrl+o to expand)",
+		"● Running (cd /home/alice/tmp/corral-devtools/wtsteps/web && node scrip...) (ctrl+o to expand)",
 		"⋮ Running command...",
 		"└ Tip: Press ctrl+g to open an external editor for long prompts.",
 		"How's the CLI experience so far? Help us improve:",

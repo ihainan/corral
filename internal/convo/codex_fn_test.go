@@ -682,7 +682,7 @@ func TestCodexTitle(t *testing.T) {
 		"check ASIA1234567890ABCDEF now":                "check ASIA123… now",
 		"key LTAI5tAbCdEfGhIjKlMnOpQrSt here":           "key LTAI5tA… here",
 		"fix request_user_input_async_handler now":      "fix request_user_input_async_handler now",
-		"open /home/ihainan/shared/Projects/AI":         "open /home/ihainan/shared/Projects/AI",
+		"open /home/alice/shared/Projects/AI":           "open /home/alice/shared/Projects/AI",
 		"token Zx9QwErTyUiOpAsDfGhJkLzXcVbNm1234567 ok": "token Zx9QwEr… ok",
 		// (review455: an AWS secret, slashes in it; a capitalised word after ASIA; a long name with a digit; a path.)
 		"aws wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "aws wJalrXU…",

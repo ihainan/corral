@@ -10,4 +10,4 @@ Which storage backend should this service use for persistent session snapshots?
   Chat about this
  ↑ 1 more line
 Enter to select · ↑/↓ to navigate · Esc to cancel
-─────────────────────────────────────────────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─
+──────────────────────────────────────────────────────────────────────────────────────────────── Acme 团队内部博客系统 ─

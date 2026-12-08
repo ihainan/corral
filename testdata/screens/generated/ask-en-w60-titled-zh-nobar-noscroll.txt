@@ -11,4 +11,4 @@ session snapshots?
   Chat about this
 
 Enter to select · ↑/↓ to navigate · Esc to cancel
-─────────────────────────────────── ZGCAI 两院内部博客系统 ─
+──────────────────────────────────── Acme 团队内部博客系统 ─

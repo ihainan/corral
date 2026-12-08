@@ -210,7 +210,7 @@ func TestPersonalConnectionTestErrorsClassifiedAndLogged(t *testing.T) {
 	admin := h.admin()
 	bob := h.member(admin, "bob")
 
-	resolverLeak := "192.168.100.1:53"
+	resolverLeak := "192.0.2.11:53"
 	internalHost := "secret-db.corp.internal"
 	secretKey := "sk-bob-very-secret-token-987654"
 	upstreamBodyLeak := "internal upstream stacktrace: bearer " + secretKey

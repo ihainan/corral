@@ -27,7 +27,7 @@ func claudeCall(id, cmd string, at int64, result string, resultAt int64, isError
 	return append(append(use, '\n'), append(res, '\n')...)
 }
 
-// The shapes the parents of 11-25 made their panes in (ZGCAI-Blog, ZGCAI
+// The shapes the parents of 11-25 made their panes in (Acme-Blog, Acme
 // Analysis), none of which the strict reading proves: each is a window naming
 // the panes made, and only those.
 func TestLineageWindowsFromRealCommands(t *testing.T) {

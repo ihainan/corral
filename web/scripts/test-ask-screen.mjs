@@ -82,7 +82,7 @@ const i42Screen = [
   '  │ → 可以，按这个范围（推荐）',
   '  │ ● 以下变化写死在这一版代码里，部署后普通用户会看到：金额改美元显示（7.3）；下',
   '  │   线钱包、兑换、订阅、Midjourney、Playground、数据看板页面；模型价格接口要求登',
-  '  │   录；CYY 成员不能再改管理员发的密钥；第三阶段起「改账号分组」停用；协议转换对',
+  '  │   录；Ops 成员不能再改管理员发的密钥；第三阶段起「改账号分组」停用；协议转换对',
   '  │   少数异常请求的报错变化。怎么处理？',
   '  │ → 接受，照常上线',
   '  ↑ 1 more line',
@@ -102,7 +102,7 @@ await run('i42Screen', () => {
   assert.equal(r1.answers[0].answer, '可以，按这个范围（推荐）')
   assert.equal(
     r1.answers[1].question,
-    '以下变化写死在这一版代码里，部署后普通用户会看到：金额改美元显示（7.3）；下线钱包、兑换、订阅、Midjourney、Playground、数据看板页面；模型价格接口要求登录；CYY 成员不能再改管理员发的密钥；第三阶段起「改账号分组」停用；协议转换对少数异常请求的报错变化。怎么处理？',
+    '以下变化写死在这一版代码里，部署后普通用户会看到：金额改美元显示（7.3）；下线钱包、兑换、订阅、Midjourney、Playground、数据看板页面；模型价格接口要求登录；Ops 成员不能再改管理员发的密钥；第三阶段起「改账号分组」停用；协议转换对少数异常请求的报错变化。怎么处理？',
   )
   assert.equal(r1.answers[1].answer, '接受，照常上线')
   assert.deepEqual(
@@ -135,7 +135,7 @@ await run('real21330Review', () => {
     ' │   pool/on；动手前先用真实备份演练一遍，演练不过就顺延。这样可以吗？',
     '   → 可以，按这个范围（推荐）',
     ' │ ● 以下变化写死在这一版代码里，部署后普通用户会看到：金额改美元显示（7.3）；下线钱包、兑换、订阅、Mi',
-    ' │   djourney、Playground、数据看板页面；模型价格接口要求登录；CYY 成员不能再改管理员发的密钥；第三阶',
+    ' │   djourney、Playground、数据看板页面；模型价格接口要求登录；Ops 成员不能再改管理员发的密钥；第三阶',
     ' │   段起「改账号分组」停用；协议转换对少数异常请求的报错变化。怎么处理？',
     '   → 接受，照常上线',
     '',
@@ -1545,7 +1545,7 @@ const review1208Lines = [
   '',
   '❯ 1. Submit answers',
   '  2. Cancel',
-  '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+  '──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─',
 ]
 const review1208 = review1208Lines.join('\n')
 const review1208English = [
@@ -1554,7 +1554,7 @@ const review1208English = [
 ].join('\n')
 const review1208Thick = [
   ...review1208Lines.slice(0, -1),
-  '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━',
+  '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Acme 团队内部博客系统 ━',
 ].join('\n')
 
 await run('review1208TitledBottomBorder', () => {
@@ -1605,7 +1605,7 @@ await run('review1208TitledBottomBorder', () => {
     'Review your answers',
     '  ● Earlier question?',
     '    → Yes',
-    '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+    '──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─',
     '❯ 1. Submit answers',
     '  2. Cancel',
   ].join('\n')
@@ -1618,7 +1618,7 @@ await run('review1208TitledBottomBorder', () => {
   // Guard 2: arbitrary non-border text line after the menu must still be rejected.
   const reviewWithArbitraryTail = [
     ...review1208Lines.slice(0, -1),
-    'ZGCAI 两院内部博客系统',
+    'Acme 团队内部博客系统',
   ].join('\n')
   assert.equal(
     readAskScreen(reviewWithArbitraryTail).kind,
@@ -1634,7 +1634,7 @@ await run('review1208TitledBottomBorder', () => {
     'Important configuration change notice',
     '',
     'Enter to continue · Esc to cancel',
-    '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+    '──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─',
   ]
   const n1 = readNoticeDialog(noticeWithTitledBorder)
   assert.ok(n1, 'noticeDialog should parse when followed by a titled bottom border')

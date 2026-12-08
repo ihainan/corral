@@ -35,7 +35,7 @@ function row(partial) {
 }
 
 // 1. Path normalization & disambiguation
-assert.equal(normalizeProjectPath('/home/ihainan/'), '~')
+assert.equal(normalizeProjectPath('/home/alice/'), '~')
 assert.equal(normalizeProjectPath('/Users/alice'), '~')
 assert.equal(normalizeProjectPath('/work/corral/'), '/work/corral')
 assert.equal(normalizeProjectPath(''), '')
@@ -215,7 +215,7 @@ assert.equal(labels.get('~'), '~')
 // 10. Pinned parent nests ALL unpinned descendants (including live-blocked) directly inside Pinned
 {
   const rows = [
-    row({ key: 'pinA', title: 'Model Hub CYY', pinned: 0, status: 'idle', since: 200, projectKey: '/repo/ai' }),
+    row({ key: 'pinA', title: 'Gateway Ops', pinned: 0, status: 'idle', since: 200, projectKey: '/repo/ai' }),
     row({ key: 'pinB', title: 'Other Pin', pinned: 1, status: 'idle', since: 300, projectKey: '/repo/ai' }),
     row({ key: 'sub1', title: 'antigravity', status: 'idle', since: 250, projectKey: '/repo/ai', parentKey: 'pinA' }),
     row({ key: 'sub2', title: 'grandchild', status: 'working', since: 260, projectKey: '/repo/other', parentKey: 'sub1' }),
