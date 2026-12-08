@@ -1,0 +1,18 @@
+{
+  "name": "unknown-stale-review-dashed-rule",
+  "description": "Dashed horizontal rule (╌) between Review your answers and menu must still reject as stale review",
+  "notes": "prompt_semantic uses solid-only rules for header scanning (to preserve ╌ inside permission prompts) AND explicitly rejects any horizontal rule (including ╌) between Review your answers and the Submit answers/Cancel menu.",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "menu.ts only reads the bottom numbered menu rows without inspecting Review header boundaries",
+    "menu_enter": "menu_enter.go mirrors menu.ts and only reads bottom numbered menu rows",
+    "notify_text": "notify_text reads any valid numbered menu at the bottom of screen as a generic menu wait"
+  }
+}

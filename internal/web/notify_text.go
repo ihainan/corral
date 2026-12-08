@@ -711,7 +711,7 @@ var (
 	waitMenuLine  = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(?:\[[ ✔✓xX]\]\s+)?(\S.*?)\s*[│|]?\s*$`)
 	waitBorder    = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘├┤]*$`)
 	waitRuleLine  = regexp.MustCompile(`^\s*[╭┌]?[─━╌]{3,}[╮┐]?\s*$`)
-	waitChatLine  = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
+	waitChatLine  = regexp.MustCompile(`(?i)^\s*(?:[0-9]{1,2}\.\s+)?Chat about this\s*$`)
 	waitNotesCont = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 
 	// Exact whole-line key-hint patterns matching real Claude Code, Codex, and
@@ -738,7 +738,6 @@ var (
 	statusEmptyPrompt  = regexp.MustCompile(`^[\s│|]*[❯›>]\s*(?:Try\s+"[^"]*"|Ask\s+Codex.*|Type\s+a\s+message.*|Message\s+.*)?$`)
 	statusTokenFooter  = regexp.MustCompile(`(?i)(?:^|\s)[↑↓]\s*[\d.,]+k?\s*tokens\b`)
 	askTabHeaderLine   = regexp.MustCompile(`^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s*)+(?:\s*[✔✓]\s*Submit(?:\s+→)?)?\s*$`)
-	askScrollNoteLine  = regexp.MustCompile(`^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$`)
 	askCommandHeaderRe = regexp.MustCompile(`(?i)^(?:bash command|shell command|run command|command|execute command)$`)
 	askEditHeaderRe    = regexp.MustCompile(`(?i)^(?:edit file|write file|create file|update file|modify file)$`)
 
@@ -760,13 +759,10 @@ var (
 // prompt, or an agent status bar (Antigravity, Claude Code, Codex).
 func isHintOrStatus(agent, l string) bool {
 	trimmed := strings.TrimSpace(l)
-	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || isAskRule(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
+	if trimmed == "" || convo.IsDecorativeLine(l) || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
 		return true
 	}
 	if statusEmptyPrompt.MatchString(l) {
-		return true
-	}
-	if askScrollNoteLine.MatchString(trimmed) {
 		return true
 	}
 	// Never treat a line ending with '?' or '？' as a key hint or status bar.
@@ -848,17 +844,20 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	// Scan from the bottom past trailing blank/border/hint/status-bar lines to
 	// find a numbered selection menu.
 	end := len(lines)
-	maxFoot := 8
+	maxFoot := 12
 	if beside {
 		maxFoot = 48
 	}
-	for end > 0 && !waitMenuLine.MatchString(lines[end-1]) && len(lines)-end < maxFoot {
+	for end > 0 && len(lines)-end < maxFoot {
 		l := lines[end-1]
-		if previewOnly != nil && previewOnly[end-1] {
+		if !strings.Contains(l, "❯") && waitChatLine.MatchString(l) {
 			end--
 			continue
 		}
-		if !strings.Contains(l, "❯") && waitChatLine.MatchString(l) {
+		if waitMenuLine.MatchString(l) {
+			break
+		}
+		if previewOnly != nil && previewOnly[end-1] {
 			end--
 			continue
 		}
@@ -866,7 +865,24 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			end -= 2
 			continue
 		}
-		if isHintOrStatus(agent, l) {
+		if end >= 2 && !strings.Contains(l, "❯") && !waitMenuLine.MatchString(l) &&
+			!strings.Contains(lines[end-2], "❯") && !waitMenuLine.MatchString(lines[end-2]) {
+			a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+			if a != "" && b != "" && (convo.IsAskKeyHintLine(a+" "+b) || convo.IsAskKeyHintLine(a+b)) {
+				end -= 2
+				continue
+			}
+		}
+		if end >= 3 && !strings.Contains(l, "❯") && !waitMenuLine.MatchString(l) &&
+			!strings.Contains(lines[end-2], "❯") && !waitMenuLine.MatchString(lines[end-2]) &&
+			!strings.Contains(lines[end-3], "❯") && !waitMenuLine.MatchString(lines[end-3]) {
+			a, b, c := strings.TrimSpace(lines[end-3]), strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+			if a != "" && b != "" && c != "" && (convo.IsAskKeyHintLine(a+" "+b+" "+c) || convo.IsAskKeyHintLine(a+b+c) || convo.IsAskKeyHintLine(a+" "+b+c) || convo.IsAskKeyHintLine(a+b+" "+c)) {
+				end -= 3
+				continue
+			}
+		}
+		if isHintOrStatus(agent, l) || convo.IsStatusFooterLine(l) {
 			end--
 			continue
 		}
@@ -878,8 +894,29 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	for i := end - 1; i >= 0; i-- {
 		m := waitMenuLine.FindStringSubmatch(lines[i])
 		if m == nil {
-			// Skip indented description lines under a choice only? No, keep the
-			// contiguous menu invariant to avoid false positives on scrollback lists.
+			// Allow deeply-indented AskUserQuestion option descriptions strictly
+			// sandwiched between sequential numbered options (e.g. option 1 desc
+			// above option 2).
+			if len(menu) > 0 {
+				nextNum, _ := strconv.Atoi(menu[0].key)
+				if nextNum > 1 && strings.HasPrefix(lines[i], "    ") && !strings.Contains(lines[i], "❯") &&
+					!convo.IsRuleLine(lines[i]) && !convo.IsBoxLine(lines[i]) && !isHintOrStatus(agent, lines[i]) {
+					hasPrevOpt := false
+					for j := i - 1; j >= 0 && i-j <= 6; j-- {
+						if pm := waitMenuLine.FindStringSubmatch(lines[j]); pm != nil {
+							pn, _ := strconv.Atoi(pm[2])
+							hasPrevOpt = pn == nextNum-1
+							break
+						}
+						if !strings.HasPrefix(lines[j], "    ") || strings.Contains(lines[j], "❯") {
+							break
+						}
+					}
+					if hasPrevOpt {
+						continue
+					}
+				}
+			}
 			break
 		}
 		menu = append([]waitChoice{{key: m[2], label: m[3]}}, menu...)
@@ -893,6 +930,10 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		inOrder = inOrder && c.key == strconv.Itoa(i+1)
 	}
 	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━╌┌┐└┘├┤") }
+
+	if len(menu) >= 2 && inOrder && marked == 1 && convo.HasEarlierCursorMenu(lines, start) {
+		return waitAsk{kind: waitKindUnknown}
+	}
 
 	if len(menu) < 2 || !inOrder || marked != 1 {
 		// Check for unnumbered cursor-selected trust prompts (e.g. Antigravity's
@@ -911,20 +952,37 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 
 	var q []string
 	top := false
-	for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
-		if waitRuleLine.MatchString(lines[i]) || isAskRule(lines[i]) || agyRule.MatchString(lines[i]) {
-			top = true
-			break
+	// Review your answers page can span >waitAboveMax lines on narrow panes or
+	// lack a visible top border rule. Scan up to 48 lines (stopping at any
+	// horizontal rule so a stale review above another dialog is never matched).
+	if len(menu) == 2 && strings.TrimSpace(menu[0].label) == "Submit answers" && strings.TrimSpace(menu[1].label) == "Cancel" {
+		for i := start - 1; i >= 0 && start-i <= 48; i-- {
+			if waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i]) {
+				break
+			}
+			if reReviewLine.MatchString(trimmed(i)) {
+				q = []string{"Review your answers"}
+				break
+			}
 		}
-		l := trimmed(i)
-		if l == "" || askTabHeaderLine.MatchString(l) || askScrollNoteLine.MatchString(l) || isHintOrStatus(agent, l) {
-			continue
-		}
-		q = append([]string{l}, q...)
 	}
-	if !top {
-		if len(q) > 3 {
-			q = q[len(q)-3:]
+	if len(q) == 0 {
+		for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
+			indented := strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")
+			if !indented && (waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i])) {
+				top = true
+				break
+			}
+			l := trimmed(i)
+			if l == "" || askTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
+				continue
+			}
+			q = append([]string{l}, q...)
+		}
+		if !top {
+			if len(q) > 3 {
+				q = q[len(q)-3:]
+			}
 		}
 	}
 
@@ -1137,7 +1195,7 @@ func extractApprovalCommand(qLines []string) string {
 	var parts []string
 	for _, l := range qLines {
 		t := strings.TrimSpace(l)
-		if t == "" || askCommandHeaderRe.MatchString(t) {
+		if t == "" || (len(parts) == 0 && askCommandHeaderRe.MatchString(t)) {
 			continue
 		}
 		if _, isStdQ := applyAskRules(askQuestionRules, t); isStdQ {

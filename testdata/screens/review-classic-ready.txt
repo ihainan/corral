@@ -1,0 +1,13 @@
+←  ☒ Database  ☒ Features  ✔ Submit  →
+
+Review your answers
+
+  ● Which database?
+    → SQLite
+  ● Which features?
+    → Search, Export
+
+Ready to submit your answers?
+❯ 1. Submit answers
+  2. Cancel
+Esc to cancel

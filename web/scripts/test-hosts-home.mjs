@@ -14,8 +14,9 @@ function transpileToDataURL(rel, transforms = []) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts')
-const menuUrl = transpileToDataURL('../src/terminal/menu.ts')
+const screenDecorUrl = transpileToDataURL('../src/terminal/screenDecor.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
+const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
   ["import type { HerdrAgent, SessionInfo } from '../api'", ''],
   ["import { readAskScreen } from './askScreen'", `import { readAskScreen } from '${askScreenUrl}'`],

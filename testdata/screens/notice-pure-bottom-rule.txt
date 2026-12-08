@@ -1,0 +1,8 @@
+────────────────────────────────────────────────────────────────────────────────
+Session classifier billing update
+
+Classifier requests are no longer billed separately.
+
+Enter to continue · Esc to cancel
+ ↑ 1 more line
+────────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,41 @@
+{
+  "name": "review-zh-w120-titled-zh-short-bar-scroll",
+  "description": "Generated review-zh variant (width=120, border=titled-zh, answer=short, bar=true, scroll=true)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "讨论功能",
+      "answered": true
+    },
+    {
+      "label": "段落讨论",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "讨论的类型标签（疑问、纠错、复现结果、合作意向）和作者的标记已处理功能，要不要删？",
+      "answer": "保留标签，删除标记已处理"
+    },
+    {
+      "question": "段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+      "answer": "保留（推荐）"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "generated_from": "review-zh"
+}

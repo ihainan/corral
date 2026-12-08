@@ -1,0 +1,37 @@
+{
+  "name": "ask-zh-w80-none-bar-scroll",
+  "description": "Generated ask-zh variant (width=80, border=none, bar=true, scroll=true)",
+  "agent": "claude",
+  "kind": "question",
+  "question": "这次上线前需要先做整库备份并演练恢复流程，还是直接按灰度批次逐步切换流量？",
+  "tabs": [
+    {
+      "label": "范围",
+      "answered": false
+    },
+    {
+      "label": "策略",
+      "answered": false
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "先备份并演练（推荐）",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "直接灰度切换",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "generated_from": "ask-zh"
+}

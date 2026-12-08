@@ -312,3 +312,32 @@ Plain shell sessions and hosts without saved credentials (`ask` auth) or pinned 
 ### Known Limitations
 
 - If the remote `tmux` server restarts between the identity-check command and the attach-by-ID command and assigns the exact same `$N` session ID on the same socket, Corral may attach to the newly created session.
+
+## Screen Fallback Diagnostic Log (`screen_fallback`)
+
+When a conversation view encounters a waiting agent screen that none of its structured card parsers recognize and falls back to the inline live terminal (`panel.waiting`), the browser sends a lightweight structural report to `POST /api/telemetry/screen-fallback` (requires a signed-in user, rate-limited to 30 requests per user per minute, 8 KiB maximum request body).
+
+The gateway records a structured log line with message `screen_fallback` (at `INFO` level) and increments in-memory counters. Duplicate reports with the same structural `shape_hash` are deduplicated for 10 minutes; when the same shape recurs after the window expires, the `suppressed` field reports how many duplicates occurred in the interim.
+
+**No screen content is transmitted or logged.** Before leaving the browser—and again on the server as defense in depth—every line is reduced to a structural shape signature:
+
+- Every Unicode letter and CJK ideograph is folded to `A`.
+- Every digit is folded to `9`.
+- Only box-drawing/block characters (`U+2500`–`U+259F`) and a fixed UI-symbol whitelist (`❯`, `→`, `←`, `↑`, `↓`, `·`, `•`, `●`, `☐`, `✔`, etc.) are kept; all other punctuation (including ASCII punctuation such as `./_` or `!@#$%^&*`) folds to `#`, and control characters are stripped.
+- Each line shape is truncated to at most 80 characters.
+- Server-side `agent` and `rule` metadata are restricted to fixed known whitelists; any unrecognized value is coerced to `other` before hashing or logging.
+
+Logged fields:
+
+| Field | Meaning |
+| --- | --- |
+| `agent` | Whitelisted agent type (`claude`, `codex`, `opencode`, `gemini`, `agy`, `antigravity`, `devin`, `pi`, `unknown`, or `other`). |
+| `lines` | Total non-trailing-blank line count of the captured screen. |
+| `rule` | Whitelisted parser rule where recognition stopped (for example `review_bad_tail`, `review_rule_before_menu`, `ask_bad_tail`, `ask_multiple_menus`, `no_matching_dialog`, or `other`). |
+| `fail_line` | 0-based index of the offending line in the scanned viewport (`-1` when not tied to a single line). |
+| `fail_shape` | Structural `A`/`9`/`#`/UI-glyph shape of the offending line (≤ 80 characters, no screen text). |
+| `shape_hash` | 16-hex-character SHA-256 prefix over the whitelisted `agent` and `rule` plus folded `fail_shape` and `shapes`, used for 10-minute deduplication (capped at 1,024 entries). |
+| `shapes` | Tail line shapes (up to 30 lines, each ≤ 80 characters, no screen text). |
+| `user_id` | Numeric Corral user ID that reported the fallback. |
+| `count` | Total accepted fallback reports since gateway start. |
+| `suppressed` | Number of duplicate reports for `shape_hash` suppressed during the preceding 10-minute window. |

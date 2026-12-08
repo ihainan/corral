@@ -1,0 +1,17 @@
+────────────────────────────────────────
+←  ☐ Storage  ☐ Cache  ✔ Submit  →
+
+Which storage backend should this
+service use for persistent session
+snapshots?
+
+❯ 1. SQLite (Recommended)
+  2. PostgreSQL
+  3. Type something.
+────────────────────────────────────────
+  Chat about this
+ ↑ 1 more line
+Enter to select · Tab/Arrow keys to
+navigate · Tab to switch
+questions · Esc to cancel
+─────────────────── my-feature-session ─

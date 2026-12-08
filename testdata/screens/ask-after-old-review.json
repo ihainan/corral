@@ -1,0 +1,42 @@
+{
+  "name": "ask-after-old-review",
+  "description": "New multi-tab AskUserQuestion below a stale Review your answers in scrollback",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "今晚范围",
+      "answered": false
+    },
+    {
+      "label": "可见变化",
+      "answered": false
+    }
+  ],
+  "question": "今晚的范围：窗口一前做整库备份？",
+  "options": [
+    {
+      "n": 1,
+      "label": "可以，按这个范围（推荐）",
+      "cursor": true,
+      "desc": "先做备份再执行"
+    },
+    {
+      "n": 2,
+      "label": "改范围",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text intentionally requires contiguous menu lines without interleaved option description lines"
+  }
+}

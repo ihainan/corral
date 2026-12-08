@@ -1,0 +1,4 @@
+────────────────────────────────────────────────────────────────────────────────
+We're changing auto mode to no longer charge for classifier requests in Claude Code.
+
+This update applies automatically to all sessions.

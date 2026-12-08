@@ -1,0 +1,20 @@
+────────────────────────────────────────
+←  ☒ Scope  ☒ Deploy  ✔ Submit  →
+
+Review your answers
+
+  │ ● Which deployment window and backup
+  │   strategy should we use for
+  │   tonight's rollout?
+    → Window 1 with full backup
+  │ ● Should we keep read-only fallback
+  │   cache enabled while the primary
+  │   service restarts?
+  │ → Yes, keep fallback cache
+
+❯ 1. Submit answers
+  2. Cancel
+
+Enter to select · ↑/↓ to navigate ·
+Esc to cancel
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

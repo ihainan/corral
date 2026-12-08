@@ -1,0 +1,34 @@
+{
+  "name": "plan-codex-implement",
+  "description": "Codex plan mode dialog (Implement this plan?)",
+  "agent": "codex",
+  "kind": "plan",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes, implement this plan",
+      "cursor": true,
+      "desc": "Switch to Default and start coding."
+    },
+    {
+      "n": 2,
+      "label": "No, stay in Plan mode",
+      "cursor": false,
+      "desc": "Continue planning with the model."
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "plan",
+  "skip": [
+    "prompt_semantic",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers"
+  ],
+  "skip_reasons": {
+    "prompt_semantic": "prompt_semantic is Claude Code specific (does not parse Codex › cursor prompts)",
+    "convo_panel_go": "askDialogBounds only narrows Claude Code AskUserQuestion and Review dialogs",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds (Claude Code Ask/Review only)",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds (Claude Code Ask/Review only)"
+  }
+}

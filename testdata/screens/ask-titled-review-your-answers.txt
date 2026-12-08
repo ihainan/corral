@@ -1,0 +1,12 @@
+────────────────────────────────────────
+←  ☐ Check  ☐ Next  ✔ Submit  →
+
+Review your answers
+
+❯ 1. Yes
+  2. No
+  3. Type something.
+────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

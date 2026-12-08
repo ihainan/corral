@@ -1,0 +1,11 @@
+┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+←  ☒ Scope  ☒ Risk  ✔ Submit  →
+
+Review your answers
+
+  ● Deploy tonight?
+    → Dry run only
+
+❯ 1. Submit answers
+  2. Cancel
+┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ my-session ┈

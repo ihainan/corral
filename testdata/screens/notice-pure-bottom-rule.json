@@ -1,0 +1,21 @@
+{
+  "name": "notice-pure-bottom-rule",
+  "description": "Claude Code notice dialog with scroll hint and pure horizontal bottom rule after footer",
+  "agent": "claude",
+  "kind": "notice",
+  "cursor": -1,
+  "notice": {
+    "title": "Session classifier billing update",
+    "actions": [
+      {
+        "key": "enter",
+        "hint": "continue"
+      },
+      {
+        "key": "esc",
+        "hint": "cancel"
+      }
+    ]
+  },
+  "notify_kind": "unknown"
+}

@@ -1,0 +1,10 @@
+←  ☒ Plan  ☒ Notes  ✔ Submit  →
+
+Review your answers
+
+  │ ● Which deployment window
+  │   should we use?
+  │ → Window 1 with full backup
+  │   and dry run first
+❯ 1. Submit answers
+  2. Cancel

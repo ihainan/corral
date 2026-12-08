@@ -1,0 +1,40 @@
+{
+  "name": "menu-codex-narrow-60-hyphen",
+  "description": "Narrow 60-col Codex approval menu with hyphen-wrapped option label",
+  "agent": "codex",
+  "kind": "menu",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes, proceed (y)",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Yes, and don't ask again for commands that start with `touch /home/demo/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/made-by-codex-narrow-test.txt` in this workspace permanently (p)",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "No, and tell Codex what to do differently (esc)",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "ask_screen",
+    "prompt_semantic",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "ask_screen": "askScreen only parses AskUserQuestion, Review, and Plan dialogs",
+    "prompt_semantic": "prompt_semantic is Claude Code specific",
+    "convo_panel_go": "askDialogBounds is Claude Code Ask/Review specific",
+    "convo_panel_awk": "steadyAwk is Claude Code Ask/Review specific",
+    "screen_helpers": "corrald screen_helpers is Claude Code Ask/Review specific",
+    "notify_text": "notify_text does not stitch wrapped multi-line Codex option continuations"
+  }
+}

@@ -776,7 +776,11 @@ assert.ok(chatSrc.includes('<StructuredPermissionStack'), 'AgentsChat must rende
 
 // 11. Round 2: screen card subagent attribution heading matches structured card wording.
 {
-  const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8')
+  const screenDecorUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8'))
+  const menuSrc = readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8').replace(
+    "'./screenDecor'",
+    JSON.stringify(screenDecorUrl),
+  )
   const { promptBlock } = await import(toDataUrl(menuSrc))
 
   const subScreen = [

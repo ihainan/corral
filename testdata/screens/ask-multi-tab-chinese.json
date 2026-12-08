@@ -1,0 +1,57 @@
+{
+  "name": "ask-multi-tab-chinese",
+  "description": "Multi-tab Chinese AskUserQuestion with option descriptions, Type something., and Chat about this",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "登录范围",
+      "answered": true
+    },
+    {
+      "label": "密码登录",
+      "answered": false
+    },
+    {
+      "label": "生产应用",
+      "answered": false
+    },
+    {
+      "label": "写入授权",
+      "answered": false
+    }
+  ],
+  "question": "接入统一登录后，博客原来的账号密码登录怎么处理?",
+  "options": [
+    {
+      "n": 1,
+      "label": "只留给机构与导入账号 (Recommended)",
+      "cursor": true,
+      "desc": "个人一律走统一登录；4 个公众号机构账号和定时导入程序仍用密码。"
+    },
+    {
+      "n": 2,
+      "label": "全部关闭",
+      "cursor": false,
+      "desc": "只能统一登录。"
+    },
+    {
+      "n": 3,
+      "label": "全部保留",
+      "cursor": false,
+      "desc": "两种方式并存，登录页同时显示。"
+    },
+    {
+      "n": 4,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text intentionally requires contiguous menu lines without interleaved option description lines to avoid false positives on scrollback lists"
+  }
+}

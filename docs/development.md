@@ -80,6 +80,40 @@ make codex-bench  # synthetic Codex log-parsing benchmarks
 
 The [Codex chat validation plan](internal/codex-chat-validation.md) describes the isolated real-CLI contract tests (`make codex-contract`), browser component regressions (`make codex-browser`), and performance measurements, and distinguishes them from physical-device and real-provider testing.
 
+## Agent screen recognition and shared fixtures
+
+Corral reads terminal snapshots from Claude Code, Codex, Antigravity CLI, and Devin across multiple implementations—frontend (`web/src/terminal/askScreen.ts`, `menu.ts`, `noticeDialog.ts`), Go parsers (`internal/convo/prompt_semantic.go`, `menu_enter.go`, `ask_bounds.go`), gateway steady-screen Go and POSIX `awk` paths (`internal/web/convo_panel.go`), `corrald` (`internal/corrald/agent/screen_helpers.go`), and waiting notifications (`internal/web/notify_text.go`).
+
+### Recognition policy: lenient on decoration, strict on content
+
+All parsers share a single decorative-line definition—[`web/src/terminal/screenDecor.ts`](../web/src/terminal/screenDecor.ts) on the frontend and [`internal/convo/screen_decor.go`](../internal/convo/screen_decor.go) in Go (kept in parity with `steadyAwk` via shared fixtures):
+
+- **Decorative lines** (accepted before a dialog title or after a menu): blank lines; pure horizontal rules (`─━╌┄┈▔`, ≥ 8 characters); titled horizontal borders embedding arbitrary text such as a session name between rule characters (excluding `❯` and `✂`); box-drawing lines (`│╭╮╰╯┌┐└┘├┤` and framed titled borders); scroll indicators (`↑ N more line(s)` / `↓ N more line(s)`, treating `U+00A0` non-breaking space consistently as whitespace across web, Go, and POSIX `awk`); known key-hint lines (including wrapped key hints joined across up to 3 lines across web, Go, and POSIX `awk`); and known Claude Code bottom status/mode footer rows (such as `⏵⏵ auto mode on · …` and `│ Ctx …`).
+- **Intentional solid-only & unindented header boundary**: tool permission header boundary scanning (`web/src/terminal/menu.ts` `promptBlock` and `internal/convo/prompt_semantic.go` `findPromptHeaderStart`) requires unindented pure solid rules (`─━▔`, excluding dashed `╌┄┈`, titled rules, and indented lines) so dashed command/diff separators or heredoc bodies containing horizontal rules and `"Bash command"` lines never truncate the displayed or verified command.
+- **Strict content validation**: question text, review Q&A lines, option numbers, and option labels must parse cleanly; option numbers must be contiguous with exactly one cursor; screens containing two cursor-marked numbered menus (such as an earlier menu quoted inside question text) are rejected back to the live terminal across all parsers; any horizontal rule between `Review your answers` and the menu still rejects a stale review; pre-Enter option-text verification stays unchanged; and any line that is neither decorative nor valid content still causes recognition to fail (no silent ignoring of unknown lines).
+
+### Shared fixture suite and variant generator
+
+Shared fixtures live in [`testdata/screens/`](../testdata/screens/):
+
+- Handcrafted fixtures sit directly in `testdata/screens/<name>.txt` (captured terminal text) and `testdata/screens/<name>.json` (expected `kind`, `answers`, `question`, `prompt_head`, `prompt_body`, `tabs`, `options`, `cursor`, `notice`, `notify_kind`, and optional explicit `skip` + `skip_reasons`—every skipped implementation must state a reason; silent skips fail the tests).
+- Auto-generated variants live in `testdata/screens/generated/` and are produced deterministically by [`internal/testutil/screen_gen.go`](../internal/testutil/screen_gen.go) across widths 40 / 60 / 80 / 120 columns (CJK width = 2), five bottom borders (none, thin pure rule, thick `━` rule, Chinese session title, English session title), short vs. multi-line answers (continuation lines without `→`), with/without `│` gutter, with/without `↑ 1 more line`, and narrow-pane 3-line wrapped key-hint footers.
+
+To add a new fixture:
+
+1. Save the plain terminal text as `testdata/screens/<name>.txt` and the expected outcome as `testdata/screens/<name>.json`.
+2. If an implementation intentionally does not handle that screen class, add it to `"skip"` with a clear explanation in `"skip_reasons"`.
+3. If you update the variant generator in `internal/testutil/screen_gen.go`, regenerate committed variants and verify sync:
+   ```sh
+   go test ./internal/testutil -run TestGeneratedScreenFixturesSync -update-screen-fixtures
+   go test ./internal/testutil -run TestGeneratedScreenFixturesSync
+   ```
+4. Run all shared fixture and cross-implementation consistency tests:
+   ```sh
+   node web/scripts/test-screen-fixtures.mjs
+   go test ./internal/convo ./internal/web ./internal/corrald/agent -run TestScreenFixtures
+   ```
+
 ## Documentation and translations
 
 User-facing documentation is maintained in English (`README.md` and `docs/*.md`, excluding `docs/internal/`) with Simplified Chinese translations (`README.zh-CN.md` and `docs/zh-CN/<name>.md`). Each Chinese document begins with an `i18n-source` comment recording the first 12 hex characters of the SHA-256 digest of its English source file.

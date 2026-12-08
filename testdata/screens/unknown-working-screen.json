@@ -1,0 +1,8 @@
+{
+  "name": "unknown-working-screen",
+  "description": "Active Claude Code working screen with spinner, Heads up banner, and fenced input box must be rejected",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown"
+}

@@ -1,3 +1,5 @@
+import { isBlankLine, isBoxLine, isBoxTopLine, isRuleLine, isScrollHint } from './screenDecor'
+
 // Claude Code's notice/confirmation dialogs (<Dialog> / xe, e.g. the auto-mode
 // classifier billing notice or end-of-check offer): drawn under a horizontal
 // rule with a title, wrapped prose paragraphs, and a key-hint footer ("Enter
@@ -22,11 +24,6 @@ export interface NoticeDialog {
   clipped?: boolean // true when the pane was too short to show the footer (known notice fallback)
 }
 
-const RULE = /^\s*[─━]{8,}\s*$/
-const titledRule = (l: string) =>
-  !l.includes('❯') &&
-  !l.includes('✂') &&
-  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const CURSOR_LINE = /^\s*[❯›]/
 const NUMBERED_LINE = /^\s*\d{1,2}[.)]\s+\S/
 const FOOTER_PART = /^(Enter(?:\/Space)?|Shift\+Tab|Space|Esc)\s+to\s+(.+)$/i
@@ -119,16 +116,20 @@ function parseFooter(lines: string[]): NoticeAction[] | null {
 
 export function readNoticeDialog(rawLines: string[]): NoticeDialog | null {
   const lines = rawLines.map((l) => l.replace(/\r/g, '').trimEnd())
-  while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
-  if (lines.length && titledRule(lines[lines.length - 1]) && !RULE.test(lines[lines.length - 1])) {
+  while (
+    lines.length &&
+    (isBlankLine(lines[lines.length - 1]) ||
+      isRuleLine(lines[lines.length - 1]) ||
+      isBoxLine(lines[lines.length - 1]) ||
+      isScrollHint(lines[lines.length - 1]))
+  ) {
     lines.pop()
-    while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
   }
   if (lines.length < 3) return null
 
   let ruleIdx = -1
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (RULE.test(lines[i]) || titledRule(lines[i])) {
+    if (isRuleLine(lines[i]) || isBoxTopLine(lines[i])) {
       ruleIdx = i
       break
     }

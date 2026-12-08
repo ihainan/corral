@@ -14,8 +14,9 @@ function toDataUrl(tsSource) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const askScreenUrl = toDataUrl(readSrc('../src/terminal/askScreen.ts'))
-const menuUrl = toDataUrl(readSrc('../src/terminal/menu.ts'))
+const screenDecorUrl = toDataUrl(readSrc('../src/terminal/screenDecor.ts'))
+const askScreenUrl = toDataUrl(readSrc('../src/terminal/askScreen.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)))
+const menuUrl = toDataUrl(readSrc('../src/terminal/menu.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)))
 const askGuardSrc = readSrc('../src/terminal/askGuard.ts')
   .replace("'./askScreen'", JSON.stringify(askScreenUrl))
   .replace("'./menu'", JSON.stringify(menuUrl))

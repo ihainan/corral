@@ -1,3 +1,14 @@
+import {
+  hasEarlierCursorMenu,
+  isAskKeyHintLine,
+  isDecorativeLine,
+  isPreviewCutLine,
+  isScrollHint,
+  isSolidRuleLine,
+  isStatusFooterLine,
+  isUnindentedSolidPureRule,
+} from './screenDecor'
+
 // The menu an agent asks with, as its screen shows it.
 
 // choices finds the menu an agent asks with at the end of the screen, as
@@ -9,10 +20,6 @@
 // no menu.
 const menuLine = /^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
 const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
-const titledRule = (l: string) =>
-  !l.includes('❯') &&
-  !l.includes('✂') &&
-  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const maxLabel = 120
 const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the end to be said in Chinese)
 
@@ -22,6 +29,7 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
+const choiceHeadNum = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
 const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
@@ -36,12 +44,10 @@ const stackedTopRe = /^\s*[┌╭][─━]+[┐╮]\s*$/
 const stackedBotRe = /^\s*[└╰][─━]+[┘╯]\s*$/
 const stackedBodyRe = /^\s*[│┃].*[│┃]\s*$/
 const stackedMidRe = /^\s*[├┣][─━]+.*[┤┫]\s*$/
-const bareCutRe = /^\s*[├┣─━][─━\s]*✂\uFE0F?[─━\s]*\d+\s+lines?\s+hidden[─━\s]*[┤┫─━]\s*$/i
 const notesHintRe = /^\s*Notes:\s*press\s+n\b/i
 const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
 const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
-const scrollNoteRe = /^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$/i
 const submitRowRe = /^(?:\s*(❯)\s+|\s+)Submit\s*$/
 const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
 
@@ -53,9 +59,9 @@ function goesOn(lines: string[], i: number, beside = false): boolean {
   if (
     !moreLine.test(lines[i]) ||
     keyHint.test(lines[i]) ||
-    bareCutRe.test(lines[i]) ||
+    isPreviewCutLine(lines[i]) ||
     notesHintRe.test(lines[i]) ||
-    scrollNoteRe.test(lines[i]) ||
+    isScrollHint(lines[i]) ||
     chatRowRe.test(lines[i]) ||
     submitRowRe.test(lines[i])
   ) {
@@ -66,7 +72,8 @@ function goesOn(lines: string[], i: number, beside = false): boolean {
     if (head && menuLine.test(lines[j])) {
       const l = lead(lines[i])
       const h = head[0].length
-      return beside ? l >= h - 1 && l <= h : l === h
+      const hNum = choiceHeadNum.exec(lines[j])?.[0].length ?? h
+      return beside ? l >= hNum - 1 && l <= h : l === h || l === hNum
     }
     if (!moreLine.test(lines[j])) return false
   }
@@ -101,8 +108,8 @@ function stripPreviewLine(
 function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
   const l = lines[i]
   if (!l.trim()) return true
-  if (bareCutRe.test(l) || hintLine.test(l) || keyHint.test(l) || titledRule(l)) return true
-  if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) return true
+  if (isDecorativeLine(l) || isStatusFooterLine(l) || isPreviewCutLine(l) || hintLine.test(l) || keyHint.test(l)) return true
+  if (!l.includes('❯') && (chatFooterRe.test(l) || notesHintRe.test(l))) return true
   if (i > 0 && notesContRe.test(l) && notesHintRe.test(lines[i - 1])) return true
   if (
     i > 0 &&
@@ -110,9 +117,35 @@ function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
     !menuLine.test(l) &&
     !lines[i - 1].includes('❯') &&
     !menuLine.test(lines[i - 1]) &&
-    keyHint.test(lines[i - 1].trim() + ' ' + l.trim())
+    (keyHint.test(lines[i - 1].trim() + ' ' + l.trim()) ||
+      isAskKeyHintLine(lines[i - 1].trim() + ' ' + l.trim()) ||
+      isAskKeyHintLine(lines[i - 1].trim() + l.trim()))
   ) {
     return true
+  }
+  if (
+    i > 1 &&
+    !l.includes('❯') &&
+    !menuLine.test(l) &&
+    !lines[i - 1].includes('❯') &&
+    !menuLine.test(lines[i - 1]) &&
+    !lines[i - 2].includes('❯') &&
+    !menuLine.test(lines[i - 2])
+  ) {
+    const a = lines[i - 2].trim()
+    const b = lines[i - 1].trim()
+    const c = l.trim()
+    if (
+      a &&
+      b &&
+      c &&
+      (isAskKeyHintLine(`${a} ${b} ${c}`) ||
+        isAskKeyHintLine(`${a}${b}${c}`) ||
+        isAskKeyHintLine(`${a} ${b}${c}`) ||
+        isAskKeyHintLine(`${a}${b} ${c}`))
+    ) {
+      return true
+    }
   }
   if (menuLine.test(l) || submitRowRe.test(l)) return true
   if (moreLine.test(l) && i > 0) {
@@ -176,7 +209,7 @@ function matchStackedPreviewTop(lines: string[], bot: number): number {
   const lim = Math.max(0, bot - 40)
   for (let j = bot - 1; j >= lim; j--) {
     if (stackedTopRe.test(lines[j])) return j
-    if (!stackedBodyRe.test(lines[j]) && !stackedMidRe.test(lines[j]) && !bareCutRe.test(lines[j])) return -1
+    if (!stackedBodyRe.test(lines[j]) && !stackedMidRe.test(lines[j]) && !isPreviewCutLine(lines[j])) return -1
   }
   return -1
 }
@@ -212,7 +245,7 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 // end with a choice to type an answer or talk it over; they put a line
 // under each choice that tells of it: there, a choice's further lines are
 // that, not the rest of its words wrapped. A permission prompt has neither.
-const describes = /to navigate/i
+const describes = /to navigate|space to toggle/i
 const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$/
 
 export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
@@ -233,7 +266,7 @@ export function footerSupportsDigitKeys(footer: string): boolean {
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
-  if (lines.slice(-6).some((l) => describes.test(l))) {
+  if (lines.slice(-10).some((l) => describes.test(l))) {
     const q = readMenu(lines, true, false, false, rawFooter)
     if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit')) return { ...q, asks: true }
   }
@@ -257,7 +290,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
       footerIdx = i
       break
     }
-    if (!hintLine.test(lines[i]) && !titledRule(lines[i])) break
+    if (!isDecorativeLine(lines[i]) && !hintLine.test(lines[i])) break
   }
   if (footerIdx <= 0) return none
   let e = footerIdx
@@ -334,13 +367,13 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         footerLimit++
         continue
       }
-      if (bareCutRe.test(l)) {
+      if (isPreviewCutLine(l)) {
         end--
         totalSkipped++
         footerLimit++
         continue
       }
-      if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) {
+      if (!l.includes('❯') && (chatFooterRe.test(l) || isScrollHint(l) || notesHintRe.test(l))) {
         end--
         totalSkipped++
         footerLimit++
@@ -358,15 +391,44 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         !menuLine.test(l) &&
         !lines[end - 2].includes('❯') &&
         !menuLine.test(lines[end - 2]) &&
-        keyHint.test(lines[end - 2].trim() + ' ' + l.trim())
+        (keyHint.test(lines[end - 2].trim() + ' ' + l.trim()) ||
+          isAskKeyHintLine(lines[end - 2].trim() + ' ' + l.trim()) ||
+          isAskKeyHintLine(lines[end - 2].trim() + l.trim()))
       ) {
         end -= 2
         totalSkipped += 2
         footerLimit++
         continue
       }
+      if (
+        end >= 3 &&
+        !l.includes('❯') &&
+        !menuLine.test(l) &&
+        !lines[end - 2].includes('❯') &&
+        !menuLine.test(lines[end - 2]) &&
+        !lines[end - 3].includes('❯') &&
+        !menuLine.test(lines[end - 3])
+      ) {
+        const a = lines[end - 3].trim()
+        const b = lines[end - 2].trim()
+        const c = l.trim()
+        if (
+          a &&
+          b &&
+          c &&
+          (isAskKeyHintLine(`${a} ${b} ${c}`) ||
+            isAskKeyHintLine(`${a}${b}${c}`) ||
+            isAskKeyHintLine(`${a} ${b}${c}`) ||
+            isAskKeyHintLine(`${a}${b} ${c}`))
+        ) {
+          end -= 3
+          totalSkipped += 3
+          footerLimit++
+          continue
+        }
+      }
     }
-    if (!hintLine.test(l) && !keyHint.test(l) && !bareCutRe.test(l) && !titledRule(l)) break
+    if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
     end--
     totalSkipped++
     footerLimit++
@@ -444,6 +506,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   if (submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected) inOrder = false
   if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1 }
+  if (top > 0 && hasEarlierCursorMenu(lines, top)) return { out: [], top: -1 }
   const at = rows.findIndex((r) => r.selected)
   const out: Choice[] = rows.map((r, k) => ({
     key: r.key,
@@ -757,7 +820,6 @@ export function question(text: string): string {
 // the line under it ("This command requires approval", after the last) left
 // out. Null when there is no menu, no rule over its question near enough, or
 // what follows the rule is no head: then the screen itself is to be shown.
-const solidRule = /^[\s─━]*[─━]{8,}[\s─━]*$/
 export const dashedRule = /^[\s╌┄┈]*[╌┄┈]{8,}[\s╌┄┈]*$/
 // The heads Claude Code puts on its permission prompts (any other line after
 // a rule may be a command's own).
@@ -794,7 +856,7 @@ function trustPromptBlock(lines: string[], top: number): { head: string; lines: 
       head = t.replace(/:$/, '')
       break
     }
-    if (solidRule.test(lines[i])) {
+    if (isSolidRuleLine(lines[i])) {
       headIdx = i
       break
     }
@@ -816,13 +878,32 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
   if (q < 1 || !/[?？]\s*$/.test(lines[q])) return trustPromptBlock(lines, top)
+  const isPermHeadLine = (raw: string): boolean => {
+    if (/^(?:  |\t)/.test(raw)) return false
+    const t = raw.trim()
+    if (!t) return false
+    if (agyReasonHead.test(t) || promptHead.test(t)) return true
+    const m = subagentSuffix.exec(t)
+    return !!m && promptHead.test(t.slice(0, m.index))
+  }
   let start = -1
+  let headStart = -1
   for (let i = q - 1; i >= 0 && q - i <= 200; i--) {
-    if (solidRule.test(lines[i])) {
-      start = i + 1
+    const l = lines[i]
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(l) || (headStart >= 0 && menuLine.test(l))) {
       break
     }
+    if (isUnindentedSolidPureRule(l)) {
+      let firstNonBlank = i + 1
+      while (firstNonBlank < q && !lines[firstNonBlank].trim()) firstNonBlank++
+      if (firstNonBlank < q && isPermHeadLine(lines[firstNonBlank])) {
+        headStart = i + 1
+      } else if (start < 0 && firstNonBlank < q && !/^(?:  |\t)/.test(lines[firstNonBlank])) {
+        start = i + 1
+      }
+    }
   }
+  if (headStart >= 0) start = headStart
   // (Antigravity CLI's permission prompt may have its top rule scrolled off the
   // viewport — or escalated by Auto mode with a "Reason: ..." block right above
   // "Requesting permission for:". Anchor on that line when no rule is above q.)

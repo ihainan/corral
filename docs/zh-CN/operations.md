@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:2409cd3a4735 -->
+<!-- i18n-source: docs/operations.md sha256:298f339b3902 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -313,3 +313,32 @@ sudo journalctl -u corral -n 50 --no-pager
 ### 已知限制
 
 - 如果远端 `tmux` 服务恰好在「核对 ID」与「按 ID 接入」两条命令之间重启，并在同一套接字上重新分配到相同的 `$N`，Corral 可能接入到新建的会话。
+
+## 兜底画面诊断日志（`screen_fallback`）
+
+当对话视图遇到无法被结构化卡片识别的等待画面并退回内嵌实时终端（`panel.waiting`）时，前端会向 `POST /api/telemetry/screen-fallback` 上报一条结构化形状记录（需要登录、按用户限速每分钟 30 次、请求体上限 8 KiB）。
+
+网关以 `INFO` 级别写入消息为 `screen_fallback` 的结构化日志并递增内存计数。具有相同 `shape_hash` 的重复形状在 10 分钟内只记一条日志；10 分钟窗口结束后若再次出现，日志中的 `suppressed` 字段会给出该窗口内合并掉的次数。
+
+**本接口和日志绝不包含任何画面文字内容。** 浏览器端发送前——以及服务端入日志前作为纵深防御——都会将每一行折叠为纯结构形状签名：
+
+- 所有汉字与字母折叠为 `A`；
+- 所有数字折叠为 `9`；
+- 仅保留框线/方块字符（`U+2500`–`U+259F`）与固定的界面符号白名单（`❯`、`→`、`←`、`↑`、`↓`、`·`、`•`、`●`、`☐`、`✔` 等）；其余所有标点（包括 `./_`、`!@#$%^&*` 等 ASCII 标点）一律折叠为 `#`，并剔除控制字符；
+- 每行形状截断至最多 80 个字符；
+- 服务端的 `agent` 与 `rule` 字段仅接受已知取值白名单，任何未知值在计算去重键与写日志前都会统一归并为 `other`。
+
+日志字段说明：
+
+| 字段 | 含义 |
+| --- | --- |
+| `agent` | 白名单化后的智能体类型（`claude`、`codex`、`opencode`、`gemini`、`agy`、`antigravity`、`devin`、`pi`、`unknown` 或 `other`）。 |
+| `lines` | 画面去除末尾空行后的总行数。 |
+| `rule` | 白名单化后的识别拒绝规则名（例如 `review_bad_tail`、`review_rule_before_menu`、`ask_bad_tail`、`ask_multiple_menus`、`no_matching_dialog` 或 `other`）。 |
+| `fail_line` | 导致拒绝的对应行在扫描窗口中的 0 起始行号（不对应单行时为 `-1`）。 |
+| `fail_shape` | 该失败行的结构形状签名（仅含 `A`/`9`/`#`/白名单界面符号，≤ 80 字符，不含原文）。 |
+| `shape_hash` | 仅基于白名单化后的 `agent`、`rule` 与折叠后的 `fail_shape`、`shapes` 计算的 16 位十六进制 SHA-256 前缀，用于 10 分钟去重（去重表上限 1,024 项）。 |
+| `shapes` | 画面尾部各行的形状签名数组（最多 30 行、每行 ≤ 80 字符，不含原文）。 |
+| `user_id` | 上报该兜底事件的数字用户 ID。 |
+| `count` | 网关启动以来累计接收的兜底上报总数。 |
+| `suppressed` | 上一个 10 分钟去重窗口内同一 `shape_hash` 被抑制的重复次数。 |

@@ -1,0 +1,14 @@
+────────────────
+☐ Environment
+
+The earlier dialog looked like this:
+❯ 1. Leave unchanged
+  2. Dry run
+  3. Type something.
+──── End of example ────
+Which action should we take?
+
+❯ 1. Dry run
+  2. Apply changes
+  3. Type something.
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

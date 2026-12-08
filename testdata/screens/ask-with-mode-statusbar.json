@@ -1,0 +1,36 @@
+{
+  "name": "ask-with-mode-statusbar",
+  "description": "AskUserQuestion followed by a divider rule and a single Claude Code auto-mode status bar row (derived from ask-with-statusbar)",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "远程控制",
+      "answered": false
+    },
+    {
+      "label": "登录安全",
+      "answered": false
+    }
+  ],
+  "question": "远程控制用哪种方式？",
+  "options": [
+    {
+      "n": 1,
+      "label": "装应用 (Recommended)",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "走调试桥",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}
