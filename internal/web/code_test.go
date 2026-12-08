@@ -34,6 +34,17 @@ func TestMain(m *testing.M) {
 		fakeCodeServer(os.Args[1:])
 		return
 	}
+	// Isolate per-pane flock runtime directories per test process so tests
+	// never touch the host's /run/user/<uid> or contend across parallel test
+	// shards sharing the same uid. Individual tests that test /run/user/<uid>
+	// rules save and restore convoSystemRunBase via t.Cleanup.
+	if runDir, err := sharedTestDir("corral-web-run-*"); err == nil {
+		convoSystemRunBase = filepath.Join(runDir, "run-user")
+		xdgDir := filepath.Join(runDir, "xdg-runtime")
+		if os.MkdirAll(xdgDir, 0o700) == nil {
+			_ = os.Setenv("XDG_RUNTIME_DIR", xdgDir)
+		}
+	}
 	code := m.Run()
 	removeSharedTestDirs()
 	os.Exit(code)
