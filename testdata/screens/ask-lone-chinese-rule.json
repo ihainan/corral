@@ -1,0 +1,26 @@
+{
+  "name": "ask-lone-chinese-rule",
+  "description": "Lone Chinese AskUserQuestion under a solid rule",
+  "agent": "claude",
+  "kind": "question",
+  "question": "今晚要灰度吗?",
+  "options": [
+    {
+      "n": 1,
+      "label": "先灰度 10%",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "全量发布",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

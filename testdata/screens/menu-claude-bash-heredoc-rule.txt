@@ -1,0 +1,14 @@
+────────────────
+Bash command
+
+  cat <<'EOF' > notes.txt
+  ──── Output summary ────
+  Bash command
+  echo hello
+  EOF
+
+Do you want to proceed?
+
+❯ 1. Yes
+  2. No
+Esc to cancel

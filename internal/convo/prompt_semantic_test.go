@@ -986,3 +986,83 @@ func TestPromptSemanticReview1208TitledBorder(t *testing.T) {
 		t.Fatalf("stale review separated by titled border must not parse as review: %+v", sem)
 	}
 }
+
+func TestPromptSemanticRound2QuotedMenuAndHeredocApproval(t *testing.T) {
+	// Item 1: quoted menu with cursor inside question body (with and without titled rule)
+	// must be rejected across prompt_semantic, menu_enter, and ask_bounds.
+	quotedWithRule := strings.Join([]string{
+		"────────────────",
+		"☐ Environment",
+		"",
+		"The earlier dialog looked like this:",
+		"❯ 1. Leave unchanged",
+		"  2. Dry run",
+		"  3. Type something.",
+		"──── End of example ────",
+		"Which action should we take?",
+		"",
+		"❯ 1. Dry run",
+		"  2. Apply changes",
+		"  3. Type something.",
+		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+	}, "\n")
+	quotedNoRule := strings.Replace(quotedWithRule, "──── End of example ────\n", "", 1)
+	for _, tc := range []struct {
+		name   string
+		screen string
+	}{
+		{"with_rule", quotedWithRule},
+		{"no_rule", quotedNoRule},
+	} {
+		if sem, ok := ParseClaudePromptSemantic(tc.screen); ok {
+			t.Fatalf("%s: ParseClaudePromptSemantic must reject two cursor menus, got %+v", tc.name, sem)
+		}
+		if m, ok := ParseChoiceMenuFor("claude", tc.screen); ok {
+			t.Fatalf("%s: ParseChoiceMenuFor must reject two cursor menus, got %+v", tc.name, m)
+		}
+		if _, _, ok := AskDialogBounds(strings.Split(tc.screen, "\n")); ok {
+			t.Fatalf("%s: AskDialogBounds must reject two cursor menus", tc.name)
+		}
+	}
+
+	// Item 2: Bash approval heredoc containing inner rule + "Bash command" must keep full command
+	// in both SubjectBody and RawSubjectBody (and match ClaudeToolInputMatchesPrompt).
+	wantCmd := "cat <<'EOF' > notes.txt\n──── Output summary ────\nBash command\necho hello\nEOF"
+	heredocScreen := strings.Join([]string{
+		"────────────────",
+		"Bash command",
+		"",
+		"  cat <<'EOF' > notes.txt",
+		"  ──── Output summary ────",
+		"  Bash command",
+		"  echo hello",
+		"  EOF",
+		"",
+		"Do you want to proceed?",
+		"",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(heredocScreen)
+	if !ok || sem.Kind != PromptKindClaudePermission {
+		t.Fatalf("heredocScreen: got ok=%v sem=%+v, want claude_permission", ok, sem)
+	}
+	if sem.ToolName != "Bash command" {
+		t.Fatalf("ToolName = %q, want %q", sem.ToolName, "Bash command")
+	}
+	if sem.RawSubjectBody != wantCmd {
+		t.Fatalf("RawSubjectBody = %q, want %q", sem.RawSubjectBody, wantCmd)
+	}
+	bashInput, _ := json.Marshal(map[string]string{"command": wantCmd})
+	if !ClaudeToolInputMatchesPrompt("Bash", bashInput, "", sem) {
+		t.Fatalf("ClaudeToolInputMatchesPrompt must match full heredoc command against RawSubjectBody=%q", sem.RawSubjectBody)
+	}
+
+	// Even a column-0 pure rule inside the heredoc must not truncate the command.
+	heredocCol0 := strings.Replace(heredocScreen, "  ──── Output summary ────", "────────────────", 1)
+	semCol0, ok := ParseClaudePromptSemantic(heredocCol0)
+	if !ok || !strings.Contains(semCol0.RawSubjectBody, "cat <<'EOF' > notes.txt") {
+		t.Fatalf("heredocCol0: expected full command preserved, got ok=%v raw=%q", ok, semCol0.RawSubjectBody)
+	}
+}

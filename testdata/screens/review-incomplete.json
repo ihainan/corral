@@ -1,0 +1,32 @@
+{
+  "name": "review-incomplete",
+  "description": "Incomplete review page with You have not answered all questions",
+  "agent": "claude",
+  "kind": "review",
+  "incomplete": true,
+  "tabs": [
+    {
+      "label": "Scope",
+      "answered": false
+    },
+    {
+      "label": "Style",
+      "answered": false
+    }
+  ],
+  "answers": [],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

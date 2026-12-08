@@ -98,32 +98,26 @@ type PromptSemantic struct {
 }
 
 var (
-	semSolidRuleRe       = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
-	semSolidTitledRuleRe = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
-	semDashRuleRe        = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
-	semAnyRuleRe         = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
-	semBoxTopRe          = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
-	semBoxBotRe          = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
-	semInputCursorRe     = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
-	semReviewHdRe        = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	semMultiTabRe        = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
-	semArrowTabRe        = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
-	semLoneTabRe         = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
-	semTabIconTokenRe    = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
-	semOptLineRe         = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	semSubmitLineRe      = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
-	semChatLineRe        = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
-	semOwnTypeRe         = regexp.MustCompile(`(?i)^Type something\.?$`)
-	semPermToolHeadRe    = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
-	semSubagentSuffixRe  = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
-	semGutterRe          = regexp.MustCompile(`^\s*│ ?`)
-	semPermNoteLineRe    = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
-	semPermOptYesRe      = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
-	semPermOptNoRe       = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
-	semTipLineRe         = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
-	semBoxSideRe         = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
-	semScopeClauseRe     = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
-	semHintLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
+	semInputCursorRe    = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
+	semReviewHdRe       = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
+	semMultiTabRe       = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	semArrowTabRe       = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
+	semLoneTabRe        = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
+	semTabIconTokenRe   = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
+	semOptLineRe        = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	semSubmitLineRe     = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
+	semChatLineRe       = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
+	semOwnTypeRe        = regexp.MustCompile(`(?i)^Type something\.?$`)
+	semPermToolHeadRe   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semSubagentSuffixRe = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
+	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
+	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
+	semPermOptYesRe     = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
+	semPermOptNoRe      = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
+	semTipLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
+	semBoxSideRe        = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
+	semScopeClauseRe    = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
+	semHintLineRe       = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
 )
 
 // ParseClaudePromptSemanticWithJoined parses an active Claude Code prompt from
@@ -191,6 +185,9 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	// active cursor (❯) strictly above/at searchFloor..len(workLines)-1.
 	block, ok := findBottomPromptMenu(workLines, previewOnly, beside, searchFloor)
 	if !ok {
+		return nil, false
+	}
+	if HasEarlierCursorMenu(workLines, block.firstOptLine) {
 		return nil, false
 	}
 
@@ -264,17 +261,14 @@ func (p *PromptSemantic) SummaryJSON() string {
 	return string(b)
 }
 
-func isSemSolidTitledRule(l string) bool {
-	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && semSolidTitledRuleRe.MatchString(l)
-}
-
 // findClaudeInputBox detects a fenced Claude Code input prompt box:
 // solid rule, then a ❯ line (NOT a numbered choice row like "❯ 1. Yes"),
-// followed within a few lines by another solid rule.
+// followed within a few lines by another solid rule (pure or titled).
+// Intentionally solid-only (excludes dashed ╌/┄/┈ dividers).
 func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
 	n := len(lines)
 	for i := n - 1; i >= 2; i-- {
-		if !semSolidRuleRe.MatchString(lines[i]) && !isSemSolidTitledRule(lines[i]) {
+		if !IsSolidRuleLine(lines[i]) {
 			continue
 		}
 		// Look up to 8 lines above for the matching top solid rule containing
@@ -285,7 +279,7 @@ func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
 		}
 		hasCursor := false
 		for j := i - 1; j >= lim; j-- {
-			if semSolidRuleRe.MatchString(lines[j]) {
+			if IsSolidPureRule(lines[j]) {
 				if hasCursor && i-j >= 2 {
 					return j, i, true
 				}
@@ -342,13 +336,13 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if trimmed == "" {
 		return false
 	}
-	if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
+	if IsRuleLine(l) || IsBoxLine(l) {
 		return false
 	}
 	if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
 		return false
 	}
-	if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) || menuScrollNoteRe.MatchString(l) {
+	if semHintLineRe.MatchString(l) || IsAskKeyHintLine(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) || IsScrollHint(l) {
 		return false
 	}
 	if strings.Contains(l, "❯") {
@@ -503,9 +497,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 
 		// Bridge inner divider rule between numbered options and "Chat about this"
 		// (or Submit).
-		if len(rows) > 0 && (rows[0].isChat || rows[0].isSubmit) && len(pendingExtra) == 0 && (semAnyRuleRe.MatchString(l) || strings.TrimSpace(l) == "") {
+		if len(rows) > 0 && (rows[0].isChat || rows[0].isSubmit) && len(pendingExtra) == 0 && (IsRuleLine(l) || IsBlankLine(l)) {
 			j := i - 1
-			for j >= limit && i-j <= 3 && (semAnyRuleRe.MatchString(stripBoxBorders(lines[j])) || strings.TrimSpace(stripBoxBorders(lines[j])) == "") {
+			for j >= limit && i-j <= 3 && (IsRuleLine(stripBoxBorders(lines[j])) || IsBlankLine(stripBoxBorders(lines[j]))) {
 				j--
 			}
 			if j >= limit && (semOptLineRe.MatchString(stripBoxBorders(lines[j])) || semSubmitLineRe.MatchString(stripBoxBorders(lines[j])) || menuMoreLineRe.MatchString(stripBoxBorders(lines[j]))) {
@@ -530,10 +524,10 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			}
 			break
 		}
-		if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
+		if IsRuleLine(l) || IsBoxLine(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
 			break
 		}
-		if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) {
+		if semHintLineRe.MatchString(l) || IsAskKeyHintLine(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) || IsScrollHint(l) {
 			break
 		}
 		// Check if line is a continuation/description of an earlier numbered option.
@@ -624,7 +618,7 @@ func findNearestOptionAbove(lines []string, from, floor int) int {
 		if semOptLineRe.MatchString(l) {
 			return j
 		}
-		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) {
+		if IsBlankLine(l) || IsRuleLine(l) || IsBoxTopLine(l) {
 			return -1
 		}
 	}
@@ -641,6 +635,18 @@ func findNearestOptionAbove(lines []string, from, floor int) int {
 // contains only a permission question/countdown (no tab bar, no Review header,
 // and no tool header), peek one ruled section above for a recognized tool
 // header and include it in the prompt header.
+func isUnindentedPermHead(l string) bool {
+	if boundsIsIndented(l) {
+		return false
+	}
+	s := strings.TrimSpace(stripBoxBorders(l))
+	if s == "" {
+		return false
+	}
+	base, _, _ := splitSubagentHeaderSuffix(s)
+	return semPermToolHeadRe.MatchString(base)
+}
+
 func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	lim := firstOptLine - 80
 	if lim < floor {
@@ -648,52 +654,49 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	}
 	start := lim
 	ruleIdx := -1
+	permHeadStart := -1
+	sawAskOrReview := false
 	for j := firstOptLine - 1; j >= lim; j-- {
 		l := lines[j]
-		if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
-			start = j + 1
-			ruleIdx = j
+		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "⎿ ") {
+			if permHeadStart < 0 && ruleIdx < 0 {
+				start = j + 1
+			}
 			break
 		}
-		// Stop if we bump into an earlier overline notification chrome or
-		// Claude's own assistant/user turn bullet outside a box.
-		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
-			start = j + 1
+		clean := stripBoxBorders(l)
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean)) {
 			break
 		}
+		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
+			if sawAskOrReview {
+				start = j + 1
+				ruleIdx = j
+				break
+			}
+			fb := j + 1
+			for fb < firstOptLine && strings.TrimSpace(stripBoxBorders(lines[fb])) == "" {
+				fb++
+			}
+			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
+				permHeadStart = j + 1
+				ruleIdx = j
+			} else if ruleIdx < 0 {
+				start = j + 1
+				ruleIdx = j
+			}
+			continue
+		}
+		if isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean) {
+			sawAskOrReview = true
+		}
+	}
+	if permHeadStart >= 0 {
+		start = permHeadStart
 	}
 	// Advance past leading blank lines in the header region.
 	for start < firstOptLine && strings.TrimSpace(stripBoxBorders(lines[start])) == "" {
 		start++
-	}
-	// Peek one solid-rule section above if the lower section is just a
-	// permission question/countdown without a tool header or Ask tab bar.
-	if ruleIdx > floor && start < firstOptLine {
-		firstLine := stripBoxBorders(lines[start])
-		if !isAskTabBarLine(firstLine) && !semReviewHdRe.MatchString(firstLine) && !semPermToolHeadRe.MatchString(strings.TrimSpace(firstLine)) {
-			upperLim := ruleIdx - 40
-			if upperLim < floor {
-				upperLim = floor
-			}
-			upperStart := upperLim
-			for j := ruleIdx - 1; j >= upperLim; j-- {
-				l := lines[j]
-				if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
-					upperStart = j + 1
-					break
-				}
-				if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
-					upperStart = j + 1
-					break
-				}
-			}
-			for upperStart < ruleIdx && strings.TrimSpace(stripBoxBorders(lines[upperStart])) == "" {
-				upperStart++
-			}
-			if upperStart < ruleIdx && semPermToolHeadRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[upperStart]))) {
-				start = upperStart
-			}
-		}
 	}
 	return start
 }
@@ -789,48 +792,59 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 			}
 		}
 		if revIdx >= 0 {
-			var tabs []PromptTab
-			var hasSubmit bool
-			regionStart := headerStart + revIdx
-			for i := revIdx - 1; i >= 0; i-- {
-				if strings.TrimSpace(cleanHeader[i]) == "" {
-					continue
+			// A horizontal rule (even dashed) between "Review your answers" and the
+			// options means another dialog started below a stale review summary.
+			ruleAfterRev := false
+			for _, l := range cleanHeader[revIdx+1:] {
+				if IsRuleLine(l) || IsBoxTopLine(l) {
+					ruleAfterRev = true
+					break
 				}
-				if isAskTabBarLine(cleanHeader[i]) {
-					if t, hs, ok := parseAskTabBar(cleanHeader[i]); ok {
-						tabs, hasSubmit = t, hs
-						regionStart = headerStart + i
+			}
+			if !ruleAfterRev {
+				var tabs []PromptTab
+				var hasSubmit bool
+				regionStart := headerStart + revIdx
+				for i := revIdx - 1; i >= 0; i-- {
+					if IsBlankLine(cleanHeader[i]) || IsScrollHint(cleanHeader[i]) || IsBoxLine(cleanHeader[i]) {
+						continue
+					}
+					if isAskTabBarLine(cleanHeader[i]) {
+						if t, hs, ok := parseAskTabBar(cleanHeader[i]); ok {
+							tabs, hasSubmit = t, hs
+							regionStart = headerStart + i
+						}
+					}
+					break
+				}
+				var summary []string
+				var rawSummary []string
+				for _, l := range cleanHeader[revIdx+1:] {
+					if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) {
+						continue
+					}
+					if t := normMenuText(l); t != "" {
+						summary = append(summary, t)
+						rawSummary = append(rawSummary, strings.TrimRight(l, " \t"))
 					}
 				}
-				break
+				opts, checked := buildPromptOptions(blk, true, beside)
+				return &PromptSemantic{
+					Version:          PromptSemanticVersion,
+					Kind:             PromptKindClaudeReview,
+					Tabs:             tabs,
+					HasSubmitTab:     hasSubmit,
+					Question:         "Review your answers",
+					ReviewSummary:    summary,
+					RawReviewSummary: rawSummary,
+					Options:          opts,
+					SelectedIndex:    blk.selectedIdx,
+					CheckedSet:       checked,
+					RegionText:       joinRegionLines(rawLines, regionStart, blk.lastLine),
+					RegionStart:      regionStart,
+					RegionEnd:        blk.lastLine,
+				}, true
 			}
-			var summary []string
-			var rawSummary []string
-			for _, l := range cleanHeader[revIdx+1:] {
-				if semAnyRuleRe.MatchString(l) {
-					continue
-				}
-				if t := normMenuText(l); t != "" {
-					summary = append(summary, t)
-					rawSummary = append(rawSummary, strings.TrimRight(l, " \t"))
-				}
-			}
-			opts, checked := buildPromptOptions(blk, true, beside)
-			return &PromptSemantic{
-				Version:          PromptSemanticVersion,
-				Kind:             PromptKindClaudeReview,
-				Tabs:             tabs,
-				HasSubmitTab:     hasSubmit,
-				Question:         "Review your answers",
-				ReviewSummary:    summary,
-				RawReviewSummary: rawSummary,
-				Options:          opts,
-				SelectedIndex:    blk.selectedIdx,
-				CheckedSet:       checked,
-				RegionText:       joinRegionLines(rawLines, regionStart, blk.lastLine),
-				RegionStart:      regionStart,
-				RegionEnd:        blk.lastLine,
-			}, true
 		}
 	}
 
@@ -839,20 +853,23 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	var tabs []PromptTab
 	var hasSubmit bool
 	askAgentType := ""
-	if len(cleanHeader) > 0 {
-		tabCand := cleanHeader[0]
+	for i, tabCand := range cleanHeader {
+		if IsBlankLine(tabCand) || IsScrollHint(tabCand) || IsBoxLine(tabCand) {
+			continue
+		}
 		if base, ag, ok := splitSubagentHeaderSuffix(tabCand); ok && isAskTabBarLine(base) {
 			if t, hs, parsed := parseAskTabBar(base); parsed {
-				tabIdx = 0
+				tabIdx = i
 				tabs, hasSubmit = t, hs
 				askAgentType = ag
 			}
 		} else if isAskTabBarLine(tabCand) {
 			if t, hs, ok := parseAskTabBar(tabCand); ok {
-				tabIdx = 0
+				tabIdx = i
 				tabs, hasSubmit = t, hs
 			}
 		}
+		break
 	}
 	isAsk := tabIdx >= 0 || blk.hasCheckbox || blk.hasOwnType || blk.hasChat
 	if isAsk {
@@ -862,7 +879,10 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		}
 		var qLines []string
 		for _, l := range cleanHeader[qStart:] {
-			if t := strings.TrimSpace(l); t != "" && !semAnyRuleRe.MatchString(l) {
+			if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) {
+				continue
+			}
+			if t := StripBar(l); t != "" {
 				if askAgentType == "" && len(qLines) == 0 {
 					if base, ag, ok := splitSubagentHeaderSuffix(t); ok && !strings.HasSuffix(base, "?") && !strings.HasSuffix(base, "？") {
 						askAgentType = ag
@@ -912,7 +932,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	qIdx := -1
 	for i := len(cleanHeader) - 1; i >= 0; i-- {
 		t := strings.TrimSpace(cleanHeader[i])
-		if t == "" || semDashRuleRe.MatchString(cleanHeader[i]) {
+		if t == "" || IsDashedRule(cleanHeader[i]) {
 			continue
 		}
 		if strings.HasSuffix(t, "?") || strings.HasSuffix(t, "？") {
@@ -963,7 +983,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		qTop := qIdx
 		for qTop > subjectStart {
 			prev := strings.TrimSpace(cleanHeader[qTop-1])
-			if prev == "" || semDashRuleRe.MatchString(cleanHeader[qTop-1]) || semTipLineRe.MatchString(cleanHeader[qTop-1]) {
+			if prev == "" || IsDashedRule(cleanHeader[qTop-1]) || semTipLineRe.MatchString(cleanHeader[qTop-1]) {
 				break
 			}
 			// Keep single-line "Do you want to proceed?" distinct from command body above it.
@@ -983,12 +1003,15 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	var dashIndices []int
 	for i := subjectStart; i < subjectEnd; i++ {
 		l := cleanHeader[i]
-		if semDashRuleRe.MatchString(l) {
+		if !boundsIsIndented(l) && IsDashedRule(l) {
 			dashIndices = append(dashIndices, len(rawSubj))
 			rawSubj = append(rawSubj, l)
 			continue
 		}
-		if semAnyRuleRe.MatchString(l) || semTipLineRe.MatchString(l) {
+		if semTipLineRe.MatchString(l) {
+			continue
+		}
+		if !boundsIsIndented(l) && IsUnindentedSolidPureRule(l) && hasCountdown {
 			continue
 		}
 		if t := normMenuText(l); t != "" {
@@ -1059,12 +1082,10 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 			}
 		} else {
 			// Permission prompt: continuation lines are wrapped parts of the option
-			// label and scope clause (matches menu_enter.go).
-			joined := r.label
-			for _, ex := range r.extra {
-				joined = menuJoinWrapped(joined, ex)
-			}
-			label = normMenuText(joined)
+			// label and scope clause (matches menu_enter.go and menu.ts for Claude,
+			// which join wrapped lines with a single space rather than Codex hyphen elision).
+			parts := append([]string{r.label}, r.extra...)
+			label = normMenuText(strings.Join(parts, " "))
 			if sm := semScopeClauseRe.FindString(label); sm != "" {
 				scope = normMenuText(sm)
 			}
@@ -1221,7 +1242,7 @@ func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []s
 		last := dashIndices[len(dashIndices)-1]
 		var between []string
 		for i := first + 1; i < last; i++ {
-			if semDashRuleRe.MatchString(rawSubj[i]) {
+			if IsDashedRule(rawSubj[i]) {
 				continue
 			}
 			between = append(between, rawSubj[i])
@@ -1315,7 +1336,7 @@ func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int) (string, b
 		last := dashIndices[len(dashIndices)-1]
 		var between []string
 		for i := first + 1; i < last; i++ {
-			if semDashRuleRe.MatchString(rawSubj[i]) {
+			if IsDashedRule(rawSubj[i]) {
 				continue
 			}
 			between = append(between, rawSubj[i])
@@ -1325,7 +1346,7 @@ func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int) (string, b
 
 	var filtered []string
 	for _, l := range rawSubj {
-		if semDashRuleRe.MatchString(l) || semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
+		if IsDashedRule(l) || semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
 			continue
 		}
 		filtered = append(filtered, l)

@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────
+☐ Features
+
+Which features should be enabled?
+
+❯ 1. [ ] Dark mode
+     Support system dark theme
+  2. [✔] Offline cache
+     Keep read-only copies locally
+  3. [ ] Telemetry
+  Submit
+Enter to select · Space to toggle · Esc to cancel

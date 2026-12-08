@@ -1,0 +1,20 @@
+{
+  "name": "unknown-stale-review-rule",
+  "description": "Stale Review your answers above a solid rule + Bash permission prompt must NOT parse as review",
+  "notes": "This screen actually shows an active Bash permission menu below a stale review; askScreen/convo_panel/screen_helpers reject it as not-a-review, while menu_ts/menu_enter/prompt_semantic/notify_text legitimately see the bottom Bash permission menu.",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "prompt_semantic",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "menu.ts parses the active Bash permission menu (1. Yes / 2. No) at the bottom",
+    "menu_enter": "menu_enter.go parses the active Bash permission menu (1. Yes / 2. No) at the bottom",
+    "prompt_semantic": "prompt_semantic parses the active Bash permission prompt (claude_permission), NOT the stale review",
+    "notify_text": "notify_text parses the active Bash permission prompt (waitKindApprove) at the bottom"
+  }
+}

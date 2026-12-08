@@ -12,7 +12,14 @@ const loadTS = async (rel, patch = (s) => s) => {
 }
 
 const askData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))
-const { choices, codexAsk, footerSupportsDigitKeys, promptBlock, question } = await loadTS('../src/terminal/menu.ts')
+const screenDecorJs = ts.transpileModule(
+  readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+).outputText
+const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(screenDecorJs).toString('base64')}`
+const { choices, codexAsk, footerSupportsDigitKeys, promptBlock, question } = await loadTS('../src/terminal/menu.ts', (s) =>
+  s.replace("'./screenDecor'", `'${screenDecorUrl}'`),
+)
 const { choiceText, lasting, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
   s
     .replace("import { getLang, t } from '../i18n'", "const getLang = () => 'zh-CN'; const t = (k) => k;")

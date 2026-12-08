@@ -1,0 +1,41 @@
+{
+  "name": "ask-titled-bottom-border",
+  "description": "AskUserQuestion with ↑ 1 more line, mid-segment wrapped hint, and CJK titled bottom border",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "范围",
+      "answered": false
+    },
+    {
+      "label": "方案",
+      "answered": false
+    }
+  ],
+  "question": "今晚是否发布？",
+  "options": [
+    {
+      "n": 1,
+      "label": "立即发布",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "延后一天",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "notify_text": "notify_text scans single-line hints from the bottom and does not join arbitrary mid-segment wrapped key hints"
+  }
+}

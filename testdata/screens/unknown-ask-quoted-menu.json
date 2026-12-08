@@ -1,0 +1,8 @@
+{
+  "name": "unknown-ask-quoted-menu",
+  "description": "AskUserQuestion whose body quotes an earlier numbered menu with its own cursor and titled rule before the real menu (must be rejected to live terminal)",
+  "agent": "claude",
+  "kind": "unknown",
+  "cursor": -1,
+  "notify_kind": "unknown"
+}

@@ -90,6 +90,7 @@ type Server struct {
 	ocBridgeNudge            openCodeBridgeNudger
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
 	replyRefusals            replyRefusalStore                                                         // bounded in-memory answer-card refusal evidence (admin only)
+	screenFallbacks          screenFallbackTracker                                                     // rate-limited, shape-deduped screen fallback telemetry logger
 	rewinds                  rewindStore                                                               // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed                sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap            sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
@@ -450,6 +451,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/reply", SignedIn, s.apiHerdrReply)
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/seen", SignedIn, s.apiHerdrSeen)
 	s.handle("POST /api/alerts/answer", SignedIn, s.apiAlertAnswer)
+	s.handle("POST /api/telemetry/screen-fallback", SignedIn, s.apiScreenFallback)
 	s.handle("GET /api/sessions/{id}/complete", SignedIn, s.apiComplete)
 	s.handle("GET /api/sessions/{id}/conversation", SignedIn, s.apiConversation)
 	s.handle("POST /api/sessions/{id}/conversation/interrupt", SignedIn, s.apiConversationInterrupt)

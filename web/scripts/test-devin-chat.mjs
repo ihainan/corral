@@ -12,7 +12,12 @@ function loadTS(relPath, replacements = []) {
   return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 }
 
-const { choices, devinAsk } = await loadTS('../src/terminal/menu.ts')
+const screenDecorJs = ts.transpileModule(
+  readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+).outputText
+const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(screenDecorJs).toString('base64')}`
+const { choices, devinAsk } = await loadTS('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const { lasting, choiceText, questionText } = await loadTS('../src/terminal/askText.ts', [
   [/import \{ getLang, t \} from '\.\.\/i18n'/, `const getLang = () => globalThis.__testLang ?? 'zh-CN'; const t = (k) => k;`],
   ["import askTextData from './askTextData.json'", `const askTextData = ${readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8')};`],

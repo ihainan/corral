@@ -1,0 +1,23 @@
+{
+  "name": "menu-claude-bash-heredoc-rule",
+  "description": "Claude Code Bash approval whose heredoc body contains an indented titled rule and a line reading 'Bash command'",
+  "agent": "claude",
+  "kind": "menu",
+  "question": "Do you want to proceed?",
+  "prompt_head": "Bash command",
+  "prompt_body": "cat <<'EOF' > notes.txt\n──── Output summary ────\nBash command\necho hello\nEOF",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "No",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "approve"
+}

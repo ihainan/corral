@@ -1,0 +1,39 @@
+{
+  "name": "ask-narrow-scrolled-partial",
+  "description": "Narrow 71-col scrolled AskUserQuestion where header, question, and options 3..4 scrolled off",
+  "agent": "claude",
+  "kind": "question",
+  "partial": true,
+  "question": "",
+  "options": [
+    {
+      "n": 1,
+      "label": "接口 + 缓存兜底 (Recommended)",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "只读缓存",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "skip": [
+    "menu_ts",
+    "menu_enter",
+    "prompt_semantic",
+    "convo_panel_go",
+    "convo_panel_awk",
+    "screen_helpers",
+    "notify_text"
+  ],
+  "skip_reasons": {
+    "menu_ts": "partial scrolled menu with gap between option 2 and 5. Chat about this is handled exclusively by askScreen.ts against the session log",
+    "menu_enter": "partial scrolled menu with gap between option 2 and 5. Chat about this is rejected by menu_enter (requires complete 1..N menu)",
+    "prompt_semantic": "partial scrolled question without tab bar/question header and with option gap 2->5 is intentionally rejected by prompt_semantic",
+    "convo_panel_go": "askDialogBounds requires visible tab bar and complete 1..N options without scroll-arrow prefix (↓ 2.); scrolled screens safely hash full viewport",
+    "convo_panel_awk": "steadyAwk mirrors askDialogBounds and hashes full viewport on scrolled partial screens",
+    "screen_helpers": "corrald screen_helpers mirrors askDialogBounds and hashes full viewport on scrolled partial screens",
+    "notify_text": "notify_text requires contiguous options without scroll-arrow prefix or interleaved descriptions"
+  }
+}
