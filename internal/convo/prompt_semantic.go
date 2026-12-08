@@ -94,31 +94,32 @@ type PromptSemantic struct {
 }
 
 var (
-	semSolidRuleRe      = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
-	semDashRuleRe       = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
-	semAnyRuleRe        = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
-	semBoxTopRe         = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
-	semBoxBotRe         = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
-	semInputCursorRe    = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
-	semReviewHdRe       = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	semMultiTabRe       = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
-	semArrowTabRe       = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
-	semLoneTabRe        = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
-	semTabIconTokenRe   = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
-	semOptLineRe        = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	semSubmitLineRe     = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
-	semChatLineRe       = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
-	semOwnTypeRe        = regexp.MustCompile(`(?i)^Type something\.?$`)
-	semPermToolHeadRe   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
-	semSubagentSuffixRe = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
-	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
-	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
-	semPermOptYesRe     = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
-	semPermOptNoRe      = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
-	semTipLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
-	semBoxSideRe        = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
-	semScopeClauseRe    = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
-	semHintLineRe       = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
+	semSolidRuleRe       = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
+	semSolidTitledRuleRe = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
+	semDashRuleRe        = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
+	semAnyRuleRe         = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
+	semBoxTopRe          = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
+	semBoxBotRe          = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
+	semInputCursorRe     = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
+	semReviewHdRe        = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
+	semMultiTabRe        = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	semArrowTabRe        = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
+	semLoneTabRe         = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
+	semTabIconTokenRe    = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
+	semOptLineRe         = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	semSubmitLineRe      = regexp.MustCompile(`^[\s│|]*(❯)?\s*Submit\s*[│|]?\s*$`)
+	semChatLineRe        = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
+	semOwnTypeRe         = regexp.MustCompile(`(?i)^Type something\.?$`)
+	semPermToolHeadRe    = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semSubagentSuffixRe  = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
+	semGutterRe          = regexp.MustCompile(`^\s*│ ?`)
+	semPermNoteLineRe    = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
+	semPermOptYesRe      = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
+	semPermOptNoRe       = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
+	semTipLineRe         = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
+	semBoxSideRe         = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
+	semScopeClauseRe     = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
+	semHintLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
 )
 
 // ParseClaudePromptSemantic parses an active Claude Code prompt
@@ -235,13 +236,17 @@ func (p *PromptSemantic) SummaryJSON() string {
 	return string(b)
 }
 
+func isSemSolidTitledRule(l string) bool {
+	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && semSolidTitledRuleRe.MatchString(l)
+}
+
 // findClaudeInputBox detects a fenced Claude Code input prompt box:
 // solid rule, then a ❯ line (NOT a numbered choice row like "❯ 1. Yes"),
 // followed within a few lines by another solid rule.
 func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
 	n := len(lines)
 	for i := n - 1; i >= 2; i-- {
-		if !semSolidRuleRe.MatchString(lines[i]) {
+		if !semSolidRuleRe.MatchString(lines[i]) && !isSemSolidTitledRule(lines[i]) {
 			continue
 		}
 		// Look up to 8 lines above for the matching top solid rule containing
@@ -309,7 +314,7 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if trimmed == "" {
 		return false
 	}
-	if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
+	if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
 		return false
 	}
 	if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
@@ -497,7 +502,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			}
 			break
 		}
-		if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
+		if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
 			break
 		}
 		if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) {
@@ -591,7 +596,7 @@ func findNearestOptionAbove(lines []string, from, floor int) int {
 		if semOptLineRe.MatchString(l) {
 			return j
 		}
-		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) {
 			return -1
 		}
 	}
@@ -617,7 +622,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	ruleIdx := -1
 	for j := firstOptLine - 1; j >= lim; j-- {
 		l := lines[j]
-		if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+		if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
 			start = j + 1
 			ruleIdx = j
 			break
@@ -645,7 +650,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			upperStart := upperLim
 			for j := ruleIdx - 1; j >= upperLim; j-- {
 				l := lines[j]
-				if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+				if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
 					upperStart = j + 1
 					break
 				}

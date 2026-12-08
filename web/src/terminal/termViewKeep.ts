@@ -38,6 +38,45 @@ export interface TermDims {
   rows: number
 }
 
+export interface PtyBufferView {
+  baseY: number
+  viewportY: number
+  cursorY: number
+  getLine: (y: number) => { translateToString: (trimRight?: boolean) => string } | undefined
+}
+
+export interface PtyBlankTrim {
+  topRows: number
+  bottomRows: number
+}
+
+// Counts continuous visually-blank rows at the top and bottom of an embedded
+// PTY viewport so the container can clip leading/trailing blank rows visually
+// without resizing the PTY or shifting terminal cursor row numbers. Internal
+// blank lines and the cursor's own row are never hidden.
+export function measurePtyBlankTrim(buf: PtyBufferView | null | undefined, rows: number): PtyBlankTrim {
+  if (!buf || rows <= 1) return { topRows: 0, bottomRows: 0 }
+  if (buf.viewportY !== buf.baseY) return { topRows: 0, bottomRows: 0 }
+  const isBlank = (r: number) => {
+    const line = buf.getLine(buf.viewportY + r)
+    return !line || !line.translateToString(true).trim()
+  }
+  let firstContent = -1
+  let lastContent = -1
+  for (let r = 0; r < rows; r++) {
+    if (!isBlank(r)) {
+      if (firstContent < 0) firstContent = r
+      lastContent = r
+    }
+  }
+  if (firstContent < 0) return { topRows: 0, bottomRows: 0 }
+  const cursorRow = Math.max(0, Math.min(rows - 1, buf.cursorY))
+  const topRows = Math.min(firstContent, cursorRow)
+  const keepUntil = Math.max(lastContent, cursorRow)
+  const bottomRows = Math.max(0, rows - 1 - keepUntil)
+  return { topRows, bottomRows }
+}
+
 export function shouldResizePty(lastSent: TermDims | null, next: TermDims | null): boolean {
   if (!next || next.cols <= 0 || next.rows <= 0) return false
   if (!lastSent) return true

@@ -53,6 +53,8 @@ registerHooks({
 })
 
 const { readAskScreen, reviewAsDrawn } = await import('../src/terminal/askScreen.ts')
+const { choices } = await import('../src/terminal/menu.ts')
+const { readNoticeDialog } = await import('../src/terminal/noticeDialog.ts')
 const { ApiError } = await import('../src/api.ts')
 const { keepShown, steadily, withAlive } = await import('../src/terminal/steadyReply.ts')
 const { askOn, askRefusalText, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
@@ -1524,6 +1526,127 @@ await run('multiSelectSubmitWithAndWithoutPreview', () => {
   assert.deepEqual(sb.submit, { cursor: true })
   assert.equal(sb.options[3].under, undefined, 'besideSubmit: Submit must not merge into option 4 under text')
   assert.equal(askOn(featuresCall, sb), 1, 'besideSubmit: askOn must match Features question (index 1)')
+})
+
+// Review your answers with Claude Code's titled bottom border (review1208.txt):
+// single-dash right edge, CJK session name, English session name, and thick ━ border.
+const review1208Lines = [
+  '────────────────────────────────────────────────────────────────────────────────',
+  '←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →',
+  '',
+  'Review your answers',
+  '',
+  '  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理',
+  '  │   并写处理说明」，要不要删？',
+  '    → 标记已处理并写处理说明',
+  '    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。',
+  '  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？',
+  '    → 保留 (Recommended)',
+  '',
+  '❯ 1. Submit answers',
+  '  2. Cancel',
+  '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+]
+const review1208 = review1208Lines.join('\n')
+const review1208English = [
+  ...review1208Lines.slice(0, -1),
+  '─────────────────────────────────────────────────────── my-feature-session ─',
+].join('\n')
+const review1208Thick = [
+  ...review1208Lines.slice(0, -1),
+  '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━',
+].join('\n')
+
+await run('review1208TitledBottomBorder', () => {
+  for (const [label, sample] of [
+    ['review1208', review1208],
+    ['review1208English', review1208English],
+    ['review1208Thick', review1208Thick],
+  ]) {
+    const r = readAskScreen(sample)
+    assert.equal(r.kind, 'review', `${label}: expected review, got ${r.kind}`)
+    assert.equal(r.incomplete, false, `${label}: expected incomplete=false`)
+    assert.deepEqual(
+      r.answers,
+      [
+        {
+          question: '讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理并写处理说明」，要不要删？',
+          answer: '标记已处理并写处理说明的作用是什么，为什么我们要给作者开放这种功能，有需要吗。',
+        },
+        {
+          question: '段落讨论（选中正文某一段后在侧边讨论）要不要保留？',
+          answer: '保留 (Recommended)',
+        },
+      ],
+      `${label}: answers mismatch`,
+    )
+    assert.deepEqual(
+      r.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor })),
+      [
+        { n: 1, label: 'Submit answers', cursor: true },
+        { n: 2, label: 'Cancel', cursor: false },
+      ],
+      `${label}: options mismatch`,
+    )
+    assert.equal(reviewAsDrawn(r), true, `${label}: reviewAsDrawn must be true`)
+
+    // menu.ts choices() must also recognize the numbered menu above a titled bottom border.
+    const opts = choices(sample, 'claude')
+    assert.deepEqual(
+      opts.map((o) => o.label),
+      ['Submit answers', 'Cancel'],
+      `${label}: menu.choices mismatch`,
+    )
+  }
+
+  // Guard 1: titled border BETWEEN "Review your answers" and the menu means another
+  // dialog started below a stale review — must still be rejected as unknown.
+  const staleReviewWithTitledBorder = [
+    'Review your answers',
+    '  ● Earlier question?',
+    '    → Yes',
+    '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+    '❯ 1. Submit answers',
+    '  2. Cancel',
+  ].join('\n')
+  assert.equal(
+    readAskScreen(staleReviewWithTitledBorder).kind,
+    'unknown',
+    'titled border between Review your answers and menu must be rejected',
+  )
+
+  // Guard 2: arbitrary non-border text line after the menu must still be rejected.
+  const reviewWithArbitraryTail = [
+    ...review1208Lines.slice(0, -1),
+    'ZGCAI 两院内部博客系统',
+  ].join('\n')
+  assert.equal(
+    readAskScreen(reviewWithArbitraryTail).kind,
+    'unknown',
+    'plain text line after menu must not be accepted as border',
+  )
+  assert.deepEqual(choices(reviewWithArbitraryTail, 'claude'), [], 'menu.choices must reject arbitrary tail text')
+
+  // noticeDialog.ts must strip a trailing titled bottom border (without merging it
+  // into the last action's hint) and still reject arbitrary trailing text.
+  const noticeWithTitledBorder = [
+    '────────────────────────────────────────────────────────────────────────────────',
+    'Important configuration change notice',
+    '',
+    'Enter to continue · Esc to cancel',
+    '──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─',
+  ]
+  const n1 = readNoticeDialog(noticeWithTitledBorder)
+  assert.ok(n1, 'noticeDialog should parse when followed by a titled bottom border')
+  assert.deepEqual(n1.actions, [
+    { key: 'enter', hint: 'continue' },
+    { key: 'esc', hint: 'cancel' },
+  ])
+  assert.equal(
+    readNoticeDialog([...noticeWithTitledBorder.slice(0, -1), '', 'Unexpected trailing text']),
+    null,
+    'noticeDialog must still reject arbitrary trailing text',
+  )
 })
 
 if (failures.length) {

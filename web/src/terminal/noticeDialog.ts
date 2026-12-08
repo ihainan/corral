@@ -23,6 +23,10 @@ export interface NoticeDialog {
 }
 
 const RULE = /^\s*[─━]{8,}\s*$/
+const titledRule = (l: string) =>
+  !l.includes('❯') &&
+  !l.includes('✂') &&
+  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const CURSOR_LINE = /^\s*[❯›]/
 const NUMBERED_LINE = /^\s*\d{1,2}[.)]\s+\S/
 const FOOTER_PART = /^(Enter(?:\/Space)?|Shift\+Tab|Space|Esc)\s+to\s+(.+)$/i
@@ -116,11 +120,15 @@ function parseFooter(lines: string[]): NoticeAction[] | null {
 export function readNoticeDialog(rawLines: string[]): NoticeDialog | null {
   const lines = rawLines.map((l) => l.replace(/\r/g, '').trimEnd())
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
+  if (lines.length && titledRule(lines[lines.length - 1]) && !RULE.test(lines[lines.length - 1])) {
+    lines.pop()
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
+  }
   if (lines.length < 3) return null
 
   let ruleIdx = -1
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (RULE.test(lines[i])) {
+    if (RULE.test(lines[i]) || titledRule(lines[i])) {
       ruleIdx = i
       break
     }

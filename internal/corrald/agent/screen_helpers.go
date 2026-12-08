@@ -47,7 +47,7 @@ var (
 	blankLineRe    = regexp.MustCompile(`^[ \t]*$`)
 
 	askPureRuleRe  = regexp.MustCompile(`^[ \t]*[─━╌▔]{8,}[ \t]*$`)
-	askHintRuleRe  = regexp.MustCompile(`^[ \t]*[─━╌▔]{2,}.*[─━╌▔]{2,}[ \t]*$`)
+	askHintRuleRe  = regexp.MustCompile(`^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$`)
 	overlinePureRe = regexp.MustCompile(`^ ?▔{8,}[ \t]*$`)
 	overlineBarRe  = regexp.MustCompile(`^ ?▔{2,}.*▔+[ \t]*$`)
 	overlineTailRe = regexp.MustCompile(`^ ?[^ \t].*[ \t]▔+[ \t]*$`)
