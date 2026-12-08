@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:298f339b3902 -->
+<!-- i18n-source: docs/operations.md sha256:7f42f1779295 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -82,7 +82,7 @@ docker start corral
 
 ### 容器升级步骤
 
-建议固定具体版本标签（例如 `ghcr.io/ihainan/corral:0.3.0`）而非使用 `:latest`，以确保升级过程可控、可复现。
+建议固定具体版本标签（例如 `ghcr.io/ihainan/corral:0.4.0`）而非使用 `:latest`，以确保升级过程可控、可复现。
 
 1. 备份 `corral.db`（详见[备份与恢复](#备份与恢复)）。
 2. 拉取目标镜像：
