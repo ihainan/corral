@@ -80,6 +80,8 @@ type cutoverBackup struct {
 	readme           []byte
 	hasInstanceToken bool
 	instanceToken    []byte
+	hasRuntimeToken  bool
+	runtimeToken     []byte
 }
 
 // captureCutoverBackup captures all persistent files touched during handoff
@@ -115,6 +117,15 @@ func captureCutoverBackup(layout *Layout) (cutoverBackup, error) {
 		bk.instanceToken = b
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return bk, fmt.Errorf("read %s: %w", layout.InstanceTokenPath, err)
+	}
+
+	if layout.RuntimeTokenPath != "" {
+		if b, err := os.ReadFile(layout.RuntimeTokenPath); err == nil {
+			bk.hasRuntimeToken = true
+			bk.runtimeToken = b
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return bk, fmt.Errorf("read %s: %w", layout.RuntimeTokenPath, err)
+		}
 	}
 
 	return bk, nil
@@ -171,6 +182,26 @@ func restoreCutoverBackup(layout *Layout, bk cutoverBackup, v1Meta *MetaRecord) 
 	} else {
 		if err := os.Remove(layout.InstanceTokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Sprintf("remove instance-token: %v", err))
+		}
+	}
+
+	if layout.RuntimeTokenPath != "" {
+		if bk.hasRuntimeToken {
+			if layout.RuntimeTokenDir != "" {
+				if err := os.Mkdir(layout.RuntimeTokenDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+					errs = append(errs, fmt.Sprintf("mkdir runtime token dir: %v", err))
+				} else if err := EnsureSecureDir(layout.RuntimeTokenDir, layout.UID); err != nil {
+					errs = append(errs, fmt.Sprintf("verify runtime token dir: %v", err))
+				} else if err := WriteFileAtomic(layout.RuntimeTokenPath, bk.runtimeToken, 0o600); err != nil {
+					errs = append(errs, fmt.Sprintf("restore runtime instance-token: %v", err))
+				}
+			} else if err := WriteFileAtomic(layout.RuntimeTokenPath, bk.runtimeToken, 0o600); err != nil {
+				errs = append(errs, fmt.Sprintf("restore runtime instance-token: %v", err))
+			}
+		} else {
+			if err := os.Remove(layout.RuntimeTokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Sprintf("remove runtime instance-token: %v", err))
+			}
 		}
 	}
 

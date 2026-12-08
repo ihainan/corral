@@ -557,6 +557,10 @@ func (m *Manager) tryImmediateAdminUninstall(
 // (which preserve remove_pending for retry). When disableGen > 0, checks
 // m.isAdminDisableGen(disableGen) under policyMu.RLock before writing DB.
 func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs []int64, wasPending bool, out UninstallOutcome, disableGen uint64, heldOpID string) {
+	m.applySoleGatewayUninstallOutcomeForInstance(fp, sshUser, hostIDs, wasPending, out, disableGen, heldOpID, "")
+}
+
+func (m *Manager) applySoleGatewayUninstallOutcomeForInstance(fp, sshUser string, hostIDs []int64, wasPending bool, out UninstallOutcome, disableGen uint64, heldOpID, instanceID string) {
 	if m.store == nil {
 		return
 	}
@@ -571,7 +575,7 @@ func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs [
 	switch out.Result {
 	case "removed":
 		m.recordAccountRemoval(accountKey{Fingerprint: fp, Username: sshUser})
-		m.resetHostsOff(fp, sshUser, hostIDs, heldOpID)
+		m.resetHostsOffForInstance(fp, sshUser, hostIDs, heldOpID, instanceID)
 	case "other_gateways", "unsupported":
 		_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, fp, sshUser, heldOpID)
 		m.refreshPendingCleanupFlag()
@@ -588,16 +592,32 @@ func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs [
 }
 
 func (m *Manager) resetHostsOff(fp, sshUser string, hostIDs []int64, allowedOpID string) {
+	m.resetHostsOffForInstance(fp, sshUser, hostIDs, allowedOpID, "")
+}
+
+func (m *Manager) resetHostsOffForInstance(fp, sshUser string, hostIDs []int64, allowedOpID, instanceID string) {
 	if m.store == nil {
 		return
 	}
 	ctx := context.Background()
-	if fp != "" && sshUser != "" {
-		_ = m.store.CorraldResetByBindingIfIdle(ctx, fp, sshUser, allowedOpID)
+	// Review #11: Reset ONLY hostIDs verified to belong to this instance (plus
+	// any row explicitly owned by allowedOpID, or any remove_pending/removing
+	// sibling row carrying the exact same verified non-empty instance_id),
+	// never by shared pending_remove_account which collides across clones.
+	_ = fp
+	_ = sshUser
+	if instanceID == "" {
+		for _, hid := range hostIDs {
+			if hid <= 0 {
+				continue
+			}
+			if ch, err := m.store.CorraldHostByID(ctx, hid); err == nil && ch != nil && ch.InstanceID != "" {
+				instanceID = ch.InstanceID
+				break
+			}
+		}
 	}
-	for _, hid := range hostIDs {
-		_ = m.store.ResetCorraldHostOffIfIdle(ctx, hid, allowedOpID)
-	}
+	_ = m.store.CorraldResetHostsIfIdle(ctx, hostIDs, allowedOpID, instanceID)
 	m.refreshPendingCleanupFlag()
 }
 
@@ -1033,7 +1053,9 @@ func (m *Manager) runSafeCleanupLocked(
 
 	// Detach any lingering gateway connection for this host before uninstalling
 	// (only AFTER confirming state is still eligible for cleanup!).
-	if sc := m.sharedConnForHost(hostID, fp, sshUser); sc != nil {
+	sc := m.sharedConnForHost(hostID, fp, sshUser)
+	groupHostIDs := m.sharedGroupHostIDs(sc, hostID)
+	if sc != nil {
 		m.mu.Lock()
 		if m.conns[sc.key] == sc {
 			delete(m.conns, sc.key)
@@ -1050,10 +1072,20 @@ func (m *Manager) runSafeCleanupLocked(
 		// Transient probe failure: keep remove_pending if already pending;
 		// otherwise mark remove_pending so future connections/uses retry safely.
 		if !wasPending {
-			_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), []int64{hostID}, fp, sshUser, heldOpID)
+			_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), groupHostIDs, fp, sshUser, heldOpID)
 		}
 		m.markPendingCleanup()
 		return
+	}
+
+	// Capture the live host's verified instance identity BEFORE uninstall removes
+	// instance-token so sibling remove_pending rows for this exact OS/daemon
+	// instance can be cleared without affecting independent clones (Review #11).
+	liveInstanceID := fresh.InstanceID
+	if liveInstanceID == "" && probe.StateDir != "" {
+		if tok := m.readInstanceToken(ctx, sshClient, probe.StateDir); tok != "" {
+			liveInstanceID = computeInstanceID(tok, m.hostBootID(ctx, sshClient, nil))
+		}
 	}
 
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
@@ -1062,7 +1094,7 @@ func (m *Manager) runSafeCleanupLocked(
 	// of flipping straight to off.
 	hasOnHost := probe.HasAnyOwnedFiles() || files.Install != nil || files.Meta != nil || len(files.Clients) > 0
 	if !hasOnHost {
-		m.resetHostsOff(fp, sshUser, []int64{hostID}, heldOpID)
+		m.resetHostsOffForInstance(fp, sshUser, groupHostIDs, heldOpID, liveInstanceID)
 		return
 	}
 
@@ -1070,7 +1102,7 @@ func (m *Manager) runSafeCleanupLocked(
 	// op.lock -> corrald.lock. Refuses without modifying files if another
 	// gateway is connected/registered or if the host binary/daemon is too old.
 	out := RunUninstallSoleGatewayWithRetry(ctx, sshClient, m.Dist(), probe, opID, m.gatewayID, m.busyRetry, nil)
-	m.applySoleGatewayUninstallOutcome(fp, sshUser, []int64{hostID}, wasPending, out, 0, heldOpID)
+	m.applySoleGatewayUninstallOutcomeForInstance(fp, sshUser, groupHostIDs, wasPending, out, 0, heldOpID, liveInstanceID)
 }
 
 // Changelog returns the filtered release notes for userID, showing the current
@@ -1211,14 +1243,17 @@ func (m *Manager) getColdStartPending(hostID int64) *coldStartPending {
 	return cp
 }
 
-// computeHostScopeConsent computes the single authoritative high-risk scope
-// consent delta and matching target manifest hash for a single host from its
-// own consented manifest record. Never reuses another host's cached delta.
-func (m *Manager) computeHostScopeConsent(
+// computeHostScopeConsentForArch computes the single authoritative high-risk
+// scope consent delta and matching target manifest hash for a single host from
+// its own consented manifest record, checking dist manifest binding against
+// targetArch (or all arches when targetArch is empty). Never reuses another
+// host's cached delta.
+func (m *Manager) computeHostScopeConsentForArch(
 	ch *store.CorraldHost,
 	liveHello *proto.HelloResult,
 	dist *Dist,
 	extraFailed []int64,
+	targetArch string,
 ) *hostScopeConsent {
 	if ch == nil {
 		return nil
@@ -1289,6 +1324,22 @@ func (m *Manager) computeHostScopeConsent(
 		}
 		if curRel > 0 {
 			dec := DecideUpdate(curRel, curProto, consented, dist.Release, dist.Manifest, allFailed, m.protoMin, m.protoMax)
+			if dec.Action == UpdateAuto && !dist.ManifestVerifiedForArch(targetArch) {
+				added := slices.Clone(dec.Added)
+				if !slices.Contains(added, "manifest:unverified") {
+					added = append(added, "manifest:unverified")
+				}
+				return &hostScopeConsent{
+					Source:           scopeSourceDist,
+					TargetVersion:    dist.Version,
+					TargetRelease:    dist.Release,
+					TargetManifest:   dist.Manifest,
+					ManifestHash:     dist.ManifestHash,
+					BaseManifestHash: baseHash,
+					Added:            added,
+					ConsentedJSON:    ch.ManifestJSON,
+				}
+			}
 			if dec.Action == UpdateNeedConsent {
 				return &hostScopeConsent{
 					Source:           scopeSourceDist,
@@ -1397,11 +1448,12 @@ func (m *Manager) readBinaryManifest(ctx context.Context, sshClient *ssh.Client,
 
 var errManifestNotInstalled = errors.New("not_installed")
 
-// checkColdStartCandidateScope inspects a newer installed binary's manifest
-// BEFORE starting it on cold start and compares it against each host's
-// consented record in the sharing group. If any host has a high-risk delta,
-// records pendingColdStart, notifies consent, and returns allowed=false so the
-// caller does NOT start the binary.
+// checkColdStartCandidateScope inspects an installed binary's manifest BEFORE
+// starting it on cold start and compares it against each host's consented
+// permission record in the sharing group (never skipping based on observed
+// release numbers). If any host has a high-risk delta, records
+// pendingColdStart, notifies consent, and returns allowed=false so the caller
+// does NOT start the binary.
 func (m *Manager) checkColdStartCandidateScope(
 	ctx context.Context,
 	sshClient *ssh.Client,
@@ -1413,10 +1465,43 @@ func (m *Manager) checkColdStartCandidateScope(
 	if m == nil || m.store == nil || cand.Path == "" || cand.Release <= 0 {
 		return true, nil
 	}
-	dist := m.Dist()
 	hostIDs := m.sharedGroupHostIDs(sc, hostID)
 	if len(hostIDs) == 0 {
 		return true, nil
+	}
+	// Review #5: On cold start (sc == nil, e.g. after gateway+daemon restart),
+	// no live sharing group is established yet. Check consented scope across
+	// ALL enabled unattached host records matching (fp, sshUser) and machine ID
+	// so an unconsented sibling record on the same host blocks cold start.
+	if sc == nil && fp != "" && sshUser != "" {
+		var primaryMID string
+		if hostID > 0 {
+			if primaryRow, perr := m.store.CorraldHostByID(ctx, hostID); perr == nil && primaryRow != nil {
+				primaryMID = primaryRow.MachineID
+			}
+		}
+		if peers, perr := m.store.CorraldPeersByBinding(ctx, fp, sshUser); perr == nil {
+			for _, p := range peers {
+				if slices.Contains(hostIDs, p.HostID) {
+					continue
+				}
+				switch p.State {
+				case "", StateOff, StateRemoving, StateRemovePending, StateRebind:
+					continue
+				}
+				if m.isHostAttachedLive(p.HostID, fp, sshUser) {
+					continue
+				}
+				ph, herr := m.store.CorraldHostByID(ctx, p.HostID)
+				if herr != nil || ph == nil || !CheckBinding(toSnapshot(ph), fp, sshUser, m.gatewayID) {
+					continue
+				}
+				if primaryMID != "" && ph.MachineID != "" && !strings.EqualFold(primaryMID, ph.MachineID) {
+					continue
+				}
+				hostIDs = append(hostIDs, p.HostID)
+			}
+		}
 	}
 	type hostRow struct {
 		hid       int64
@@ -1424,7 +1509,6 @@ func (m *Manager) checkColdStartCandidateScope(
 		consented proto.Manifest
 	}
 	var rows []hostRow
-	needsCheck := false
 	for _, hid := range hostIDs {
 		hch, herr := m.store.CorraldHostByID(ctx, hid)
 		if herr != nil {
@@ -1442,11 +1526,8 @@ func (m *Manager) checkColdStartCandidateScope(
 			continue
 		}
 		rows = append(rows, hostRow{hid: hid, ch: hch, consented: consented})
-		if hch.Release < cand.Release || (dist != nil && cand.Release > dist.Release) {
-			needsCheck = true
-		}
 	}
-	if !needsCheck || len(rows) == 0 {
+	if len(rows) == 0 {
 		return true, nil
 	}
 
@@ -2020,6 +2101,7 @@ func (m *Manager) PendingScopeChanges(ctx context.Context, userID int64) []Pendi
 
 		var liveHello *proto.HelloResult
 		var scFailed []int64
+		scArch := ""
 		if sc := m.sharedConnForHost(h.ID, fp, sshUser); sc != nil {
 			sc.mu.Lock()
 			if sc.client != nil && !sc.client.Closed() && sc.hello != nil {
@@ -2027,10 +2109,11 @@ func (m *Manager) PendingScopeChanges(ctx context.Context, userID int64) []Pendi
 				liveHello = &cp
 			}
 			scFailed = slices.Clone(sc.failedReleases)
+			scArch = sc.arch
 			sc.mu.Unlock()
 		}
 
-		pending := m.computeHostScopeConsent(ch, liveHello, dist, scFailed)
+		pending := m.computeHostScopeConsentForArch(ch, liveHello, dist, scFailed, scArch)
 		if pending == nil || len(pending.Added) == 0 {
 			continue
 		}

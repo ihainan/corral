@@ -465,31 +465,130 @@ echo "result=ok"
 // emits error=no_verified_binary so the stage is reported and left for the next
 // verified run.
 func CleanStageCommand(primaryBin, fallbackBin, stageDir, opID string) string {
-	return shellScript(`if [ -n "$BIN" ] && [ -x "$BIN" ]; then
-  "$BIN" clean-stage --stage "$STAGE" --op "$OP"
+	return CleanStageCommandWithSHA256(primaryBin, fallbackBin, "", stageDir, opID)
+}
+
+// CleanStageCommandWithSHA256 runs `clean-stage` via primaryBin (when already
+// installed and executable), or via fallbackBin ONLY after enforcing the same
+// fail-closed opened-fd SHA-256 pre-exec check against fallbackSHA256.
+func CleanStageCommandWithSHA256(primaryBin, fallbackBin, fallbackSHA256, stageDir, opID string) string {
+	sha := strings.ToLower(strings.TrimSpace(fallbackSHA256))
+	return shellScript(`if [ -n "$PRIMARY" ] && [ -x "$PRIMARY" ]; then
+  "$PRIMARY" clean-stage --stage "$STAGE" --op "$OP"
   exit $?
 fi
-if [ -n "$ALT" ] && [ -x "$ALT" ]; then
-  "$ALT" clean-stage --stage "$STAGE" --op "$OP"
-  exit $?
+if [ -n "$BIN" ] && [ -x "$BIN" ] && [ -n "${SHA:-}" ]; then
+`+verifiedStagedExecPrelude+`"$_exec_bin" clean-stage --stage "$STAGE" --op "$OP"
+  rc=$?
+  if [ "$_fd3_open" = 1 ]; then exec 3<&-; fi
+  exit $rc
 fi
 echo "error=no_verified_binary"
 exit 1
-`, "BIN", primaryBin, "ALT", fallbackBin, "STAGE", stageDir, "OP", opID)
+`, "PRIMARY", primaryBin, "BIN", fallbackBin, "SHA", sha, "STAGE", stageDir, "OP", opID)
 }
+
+// verifiedStagedExecPrelude verifies $BIN is an owned regular file (never a
+// symlink or FIFO), opens it non-blockingly via O_RDWR on fd 4, validates
+// /proc/self/fd/4, reopens the exact same inode read-only on fd 3 (preventing
+// ETXTBSY on execve), hashes fd 3 with SHA-256 (failing closed with
+// error=checksum_unverifiable if /proc/self/fd/0 is unreadable, no hash tool is
+// available, or hash output is empty), and sets $_exec_bin=/proc/self/fd/3.
+const verifiedStagedExecPrelude = `_exec_bin="$BIN"
+_fd3_open=0
+if [ -n "${SHA:-}" ]; then
+  if [ ! -r /proc/self/fd/0 ]; then
+    echo "error=checksum_unverifiable"
+    echo "detail=/proc/self/fd/0 is not readable for verified execution"
+    exit 1
+  fi
+  if [ -L "$BIN" ] || [ -p "$BIN" ] || [ ! -f "$BIN" ] || [ ! -O "$BIN" ]; then
+    echo "error=checksum_mismatch"
+    echo "detail=staged binary missing or replaced before execution"
+    exit 1
+  fi
+  exec 4<>"$BIN" 2>/dev/null || {
+    if [ -L "$BIN" ] || [ -p "$BIN" ] || [ ! -f "$BIN" ] || [ ! -O "$BIN" ]; then
+      echo "error=checksum_mismatch"
+      echo "detail=staged binary missing or replaced before execution"
+      exit 1
+    fi
+    echo "error=stage_missing"
+    exit 1
+  }
+  if [ ! -f /proc/self/fd/4 ] || [ -p /proc/self/fd/4 ] || [ ! -O /proc/self/fd/4 ]; then
+    exec 4<&-
+    echo "error=checksum_mismatch"
+    echo "detail=staged binary is not an owned regular file"
+    exit 1
+  fi
+  exec 3</proc/self/fd/4 || {
+    exec 4<&-
+    echo "error=checksum_unverifiable"
+    echo "detail=failed to reopen verified file descriptor read-only"
+    exit 1
+  }
+  exec 4<&-
+  _fd3_open=1
+  if [ ! -f /proc/self/fd/3 ] || [ -p /proc/self/fd/3 ] || [ ! -O /proc/self/fd/3 ]; then
+    exec 3<&-
+    echo "error=checksum_mismatch"
+    echo "detail=staged binary is not an owned regular file"
+    exit 1
+  fi
+  _got=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    _got=$(sha256sum <&3 2>/dev/null | { read -r _h _ && printf '%s' "$_h"; })
+  elif command -v shasum >/dev/null 2>&1; then
+    _got=$(shasum -a 256 <&3 2>/dev/null | { read -r _h _ && printf '%s' "$_h"; })
+  elif command -v python3 >/dev/null 2>&1; then
+    _got=$(python3 -I -c 'import hashlib,os; h=hashlib.sha256(); fd=os.dup(0); f=os.fdopen(fd,"rb"); [h.update(c) for c in iter(lambda:f.read(65536),b"")]; print(h.hexdigest())' <&3 2>/dev/null)
+  else
+    exec 3<&-
+    echo "error=checksum_unverifiable"
+    echo "detail=no sha256 utility available (sha256sum, shasum, python3)"
+    exit 1
+  fi
+  if [ -z "$_got" ]; then
+    exec 3<&-
+    echo "error=checksum_unverifiable"
+    echo "detail=sha256 verification produced empty output"
+    exit 1
+  fi
+  if [ "$_got" != "$SHA" ]; then
+    exec 3<&-
+    echo "error=checksum_mismatch"
+    echo "detail=staged binary digest changed before execution (got $_got, want $SHA)"
+    exit 1
+  fi
+  _exec_bin=/proc/self/fd/3
+fi
+`
 
 // SelftestCommand executes `<bin> selftest` and classifies execution failures
 // (e.g. noexec / permission denied returning exit 126).
 func SelftestCommand(binPath string) string {
-	return shellScript(`chmod 700 "$BIN" || { echo "error=chmod_failed"; exit 1; }
-"$BIN" selftest
+	return SelftestCommandWithSHA256(binPath, "")
+}
+
+// SelftestCommandWithSHA256 verifies the staged binary on an opened fd against
+// expectedSHA256 (when non-empty) and executes `selftest` directly from that fd.
+func SelftestCommandWithSHA256(binPath, expectedSHA256 string) string {
+	return shellScript(`if [ -L "$BIN" ] || [ -p "$BIN" ] || [ ! -f "$BIN" ] || [ ! -O "$BIN" ]; then
+  echo "error=checksum_mismatch"
+  echo "detail=staged binary missing or replaced before execution"
+  exit 1
+fi
+chmod 700 "$BIN" || { echo "error=chmod_failed"; exit 1; }
+`+verifiedStagedExecPrelude+`"$_exec_bin" selftest
 rc=$?
+if [ "$_fd3_open" = 1 ]; then exec 3<&-; fi
 if [ $rc -eq 126 ]; then
   echo "error=noexec"
   exit 126
 fi
 exit $rc
-`, "BIN", binPath)
+`, "BIN", binPath, "SHA", strings.ToLower(strings.TrimSpace(expectedSHA256)))
 }
 
 // InstallOptions controls optional mode flags passed to `corrald install`.
@@ -502,6 +601,14 @@ type InstallOptions struct {
 	// README.txt switch to the newly installed version even when its release is
 	// lower than the current symlink target.
 	Replace bool
+	// ExpectedSHA256, when non-empty, verifies the staged binary on an opened fd
+	// before executing `install` and passes `--sha256` so `corrald install`
+	// verifies the exact copied file descriptor before atomic rename.
+	ExpectedSHA256 string
+	// OmitSHA256Flag omits `--sha256` from the `corrald install` argv when
+	// retrying against an older dist binary that does not recognize `--sha256`.
+	// Pre-exec fd SHA-256 verification (via ExpectedSHA256) still runs.
+	OmitSHA256Flag bool
 }
 
 // InstallCommand executes `<bin> install ...` from the staging directory.
@@ -513,8 +620,15 @@ func InstallCommand(binPath, stageDir, opID, gateway, by string, opts InstallOpt
 	if opts.Replace {
 		extra += " --replace"
 	}
-	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+extra+`
-`, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway, "BY", by)
+	sha := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256))
+	if sha != "" && !opts.OmitSHA256Flag {
+		extra += ` --sha256 "$SHA"`
+	}
+	return shellScript(verifiedStagedExecPrelude+`"$_exec_bin" install --stage "$STAGE" --op "$OP" --gateway "$GW" --by "$BY"`+extra+`
+rc=$?
+if [ "$_fd3_open" = 1 ]; then exec 3<&-; fi
+exit $rc
+`, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway, "BY", by, "SHA", sha)
 }
 
 // InstallForRecoveryCommand places the staged binary into LibDir under
@@ -523,12 +637,33 @@ func InstallCommand(binPath, stageDir, opID, gateway, by string, opts InstallOpt
 // When gateway is non-empty (sole-gateway recovery), the binary additionally
 // validates that the removing tombstone belongs to gateway.
 func InstallForRecoveryCommand(binPath, stageDir, opID, gateway string) string {
-	if gateway != "" {
-		return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --gateway "$GW" --for-uninstall-recovery
-`, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway)
+	return InstallForRecoveryCommandWithSHA256(binPath, stageDir, opID, gateway, "")
+}
+
+// InstallForRecoveryCommandWithSHA256 verifies the staged binary on an opened
+// fd and passes `--sha256` to `corrald install --for-uninstall-recovery`.
+func InstallForRecoveryCommandWithSHA256(binPath, stageDir, opID, gateway, expectedSHA256 string) string {
+	return installForRecoveryCommand(binPath, stageDir, opID, gateway, expectedSHA256, false)
+}
+
+func installForRecoveryCommand(binPath, stageDir, opID, gateway, expectedSHA256 string, omitSHA256Flag bool) string {
+	sha := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	extra := ""
+	if sha != "" && !omitSHA256Flag {
+		extra += ` --sha256 "$SHA"`
 	}
-	return shellScript(`"$BIN" install --stage "$STAGE" --op "$OP" --for-uninstall-recovery
-`, "BIN", binPath, "STAGE", stageDir, "OP", opID)
+	if gateway != "" {
+		return shellScript(verifiedStagedExecPrelude+`"$_exec_bin" install --stage "$STAGE" --op "$OP" --gateway "$GW" --for-uninstall-recovery`+extra+`
+rc=$?
+if [ "$_fd3_open" = 1 ]; then exec 3<&-; fi
+exit $rc
+`, "BIN", binPath, "STAGE", stageDir, "OP", opID, "GW", gateway, "SHA", sha)
+	}
+	return shellScript(verifiedStagedExecPrelude+`"$_exec_bin" install --stage "$STAGE" --op "$OP" --for-uninstall-recovery`+extra+`
+rc=$?
+if [ "$_fd3_open" = 1 ]; then exec 3<&-; fi
+exit $rc
+`, "BIN", binPath, "STAGE", stageDir, "OP", opID, "SHA", sha)
 }
 
 // ServeCommand starts corrald detached via `<bin> serve --gateway <gw>`,

@@ -69,6 +69,11 @@ export function corraldFailureText(
         body: t('corrald.err.checksumMismatch'),
         residue: t('corrald.residue.stageRemoved'),
       }
+    case 'checksum_unverifiable':
+      return {
+        body: t('corrald.err.checksumUnverifiable'),
+        residue: t('corrald.residue.stageRemoved'),
+      }
     case 'start_failed':
       return {
         body: t('corrald.err.startFailed', { mid: opts?.machineId || '<machine-id>' }),

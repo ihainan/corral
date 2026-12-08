@@ -24,14 +24,17 @@ type fakeMachineDaemon struct {
 	sockPath string
 	ln       net.Listener
 
-	mu            sync.Mutex
-	label         string
-	machineID     string // returned in HelloResult.MachineID
-	instanceToken string // returned in HelloResult.InstanceToken (empty simulates legacy corrald)
-	release       int64
-	locateCalls   int
-	helloCalls    int
-	conns         []net.Conn
+	mu               sync.Mutex
+	label            string
+	machineID        string // returned in HelloResult.MachineID
+	instanceToken    string // returned in HelloResult.InstanceToken (empty simulates legacy corrald)
+	bootID           string
+	hostname         string
+	runtimeTokenPath string
+	release          int64
+	locateCalls      int
+	helloCalls       int
+	conns            []net.Conn
 }
 
 func startFakeMachineDaemon(t *testing.T, label, machineID, instanceToken string, release int64) *fakeMachineDaemon {
@@ -107,19 +110,25 @@ func (d *fakeMachineDaemon) serve(c net.Conn) {
 			d.helloCalls++
 			mid := d.machineID
 			tok := d.instanceToken
+			bootID := d.bootID
+			hostname := d.hostname
+			rtPath := d.runtimeTokenPath
 			rel := d.release
 			d.mu.Unlock()
 			res, _ := json.Marshal(proto.HelloResult{
-				Version:       "0.3.2",
-				Release:       rel,
-				Protocol:      proto.Protocol,
-				Epoch:         "ep-" + d.label,
-				PID:           os.Getpid(),
-				Manifest:      proto.DefaultManifest(),
-				State:         proto.StateRunning,
-				Features:      proto.DefaultFeatures(),
-				MachineID:     mid,
-				InstanceToken: tok,
+				Version:          "0.3.2",
+				Release:          rel,
+				Protocol:         proto.Protocol,
+				Epoch:            "ep-" + d.label,
+				PID:              os.Getpid(),
+				Manifest:         proto.DefaultManifest(),
+				State:            proto.StateRunning,
+				Features:         proto.DefaultFeatures(),
+				MachineID:        mid,
+				InstanceToken:    tok,
+				BootID:           bootID,
+				Hostname:         hostname,
+				RuntimeTokenPath: rtPath,
 			})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 		case proto.MethodDaemonResume:
@@ -929,7 +938,7 @@ func TestFirstLoginPeerAdoptionTokenVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("mismatched_token_creates_dedicated_conn", func(t *testing.T) {
+	t.Run("mismatched_token_does_not_inherit_peer_consent", func(t *testing.T) {
 		const mid = "34343434343434343434343434343434"
 		tokA := strings.Repeat("7", 64)
 		tokB := strings.Repeat("8", 64)
@@ -939,35 +948,27 @@ func TestFirstLoginPeerAdoptionTokenVerification(t *testing.T) {
 
 		h.mgr.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
 
-		if n := h.mgr.SharedConnCount(); n != 2 {
-			t.Fatalf("SharedConnCount = %d, want 2 (mismatched token must create dedicated conn)", n)
+		// SecAudit Item #7: First-time adoption MUST NOT inherit another host's
+		// authorization when the live instance token does not match.
+		if n := h.mgr.SharedConnCount(); n != 1 {
+			t.Fatalf("SharedConnCount = %d, want 1 (mismatched token must not adopt peer consent)", n)
 		}
-		scA := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUsr)
-		scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr)
-		if scA == nil || scB == nil || scA == scB {
-			t.Fatalf("expected distinct live connections: scA=%p scB=%p", scA, scB)
+		if scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr); scB != nil {
+			t.Fatalf("hostB with mismatched token must not attach without own consent, got %p", scB)
 		}
 		stB, err := h.mgr.Status(ctx, h.userB, h.hostB)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stB.State != StateRunning || stB.Running == nil {
-			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want running with non-nil Running", stB.State, stB.Running)
+		if stB.State != StateOff || stB.Running != nil {
+			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want off without own consent", stB.State, stB.Running)
 		}
-		cB, ok := h.mgr.ClientForCap(h.userB, h.hostB, "locate")
-		if !ok || cB == nil {
-			t.Fatal("expected live client for hostB")
-		}
-		out, err := cB.Locate(ctx, proto.AgentLocateParams{})
-		if err != nil || string(out) != "from-CLONE-B" {
-			t.Fatalf("hostB Locate = (%q, %v), want from-CLONE-B", string(out), err)
-		}
-		if dA.locates() != 0 || dB.locates() != 1 {
-			t.Fatalf("locate counts: dA=%d dB=%d, want 0 and 1", dA.locates(), dB.locates())
+		if _, err := h.store.CorraldHostByID(ctx, h.hostB); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected no corrald_hosts row for unconsented clone hostB, got err=%v", err)
 		}
 	})
 
-	t.Run("unreadable_token_creates_isolated_conn", func(t *testing.T) {
+	t.Run("unreadable_token_does_not_inherit_peer_consent", func(t *testing.T) {
 		const mid = "56565656565656565656565656565656"
 		tok := strings.Repeat("9", 64)
 		dA := startFakeMachineDaemon(t, "UNREAD-A", mid, tok, 2000)
@@ -976,24 +977,22 @@ func TestFirstLoginPeerAdoptionTokenVerification(t *testing.T) {
 
 		h.mgr.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
 
-		if n := h.mgr.SharedConnCount(); n != 2 {
-			t.Fatalf("SharedConnCount = %d, want 2 (unreadable token must isolate)", n)
+		if n := h.mgr.SharedConnCount(); n != 1 {
+			t.Fatalf("SharedConnCount = %d, want 1 (unreadable token must not inherit peer consent)", n)
 		}
-		scA := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUsr)
-		scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr)
-		if scA == nil || scB == nil || scA == scB {
-			t.Fatalf("expected isolated live connection for hostB: scA=%p scB=%p", scA, scB)
+		if scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr); scB != nil {
+			t.Fatalf("hostB with unreadable token must not attach without own consent, got %p", scB)
 		}
 		stB, err := h.mgr.Status(ctx, h.userB, h.hostB)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stB.State != StateRunning || stB.Running == nil {
-			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want running with non-nil Running", stB.State, stB.Running)
+		if stB.State != StateOff || stB.Running != nil {
+			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want off", stB.State, stB.Running)
 		}
 	})
 
-	t.Run("legacy_daemon_creates_isolated_conn", func(t *testing.T) {
+	t.Run("legacy_daemon_does_not_inherit_peer_consent", func(t *testing.T) {
 		const mid = "78787878787878787878787878787878"
 		tok := strings.Repeat("a", 64)
 		dA := startFakeMachineDaemon(t, "LEG-A", mid, "", 2000)
@@ -1002,20 +1001,18 @@ func TestFirstLoginPeerAdoptionTokenVerification(t *testing.T) {
 
 		h.mgr.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
 
-		if n := h.mgr.SharedConnCount(); n != 2 {
-			t.Fatalf("SharedConnCount = %d, want 2 (legacy daemon must isolate)", n)
+		if n := h.mgr.SharedConnCount(); n != 1 {
+			t.Fatalf("SharedConnCount = %d, want 1 (legacy daemon without token must not inherit peer consent)", n)
 		}
-		scA := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUsr)
-		scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr)
-		if scA == nil || scB == nil || scA == scB {
-			t.Fatalf("expected isolated live connection for legacy daemon: scA=%p scB=%p", scA, scB)
+		if scB := h.mgr.sharedConnForHost(h.hostB, h.fp, h.sshUsr); scB != nil {
+			t.Fatalf("hostB on legacy daemon must not attach without own consent, got %p", scB)
 		}
 		stB, err := h.mgr.Status(ctx, h.userB, h.hostB)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stB.State != StateRunning || stB.Running == nil {
-			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want running with non-nil Running", stB.State, stB.Running)
+		if stB.State != StateOff || stB.Running != nil {
+			t.Fatalf("Status(hostB) = {state:%q running:%+v}, want off", stB.State, stB.Running)
 		}
 	})
 
@@ -1276,7 +1273,7 @@ func TestGatewayRestartReconnectInstanceTokenAttachment(t *testing.T) {
 		}
 	})
 
-	t.Run("unadopted_peer_connects_first_after_restart_then_owner_shares", func(t *testing.T) {
+	t.Run("unadopted_peer_connects_first_after_restart_reuses_verified_online_daemon", func(t *testing.T) {
 		const mid = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
 		tok := strings.Repeat("e", 64)
 		d := startFakeMachineDaemon(t, "RESTART-EVE-FIRST", mid, tok, 2000)
@@ -1284,28 +1281,27 @@ func TestGatewayRestartReconnectInstanceTokenAttachment(t *testing.T) {
 		h := setupTwoFakeHostsOpt(t, d, d, mid, mid, tok, tok, nil, nil, false, true)
 		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "alice", h.fp, h.sshUsr, h.sshA)
 
-		// Gateway restarts -> empty m.conns; Eve connects FIRST before Alice!
+		// Gateway restarts -> empty m.conns; Eve connects FIRST before Alice.
+		// Review #10: When no shared connection is in memory yet and an enabled
+		// DB peer exists, Eve probes the remote socket, verifies the live daemon
+		// identity, and reuses the online daemon (never cold-starting).
 		mgr2 := restartManager(t, h)
 		mgr2.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
 		if n := mgr2.SharedConnCount(); n != 1 {
-			t.Fatalf("after Eve connects first post-restart: SharedConnCount = %d, want 1", n)
+			t.Fatalf("after Eve connects first post-restart to live daemon: SharedConnCount = %d, want 1", n)
 		}
-		stB, _ := mgr2.Status(ctx, h.userB, h.hostB)
-		if stB.State != StateRunning || stB.Running == nil {
-			t.Fatalf("Eve after connecting first post-restart: %+v, want running with non-nil Running", stB)
+		stBPre, _ := mgr2.Status(ctx, h.userB, h.hostB)
+		if stBPre.State != StateRunning || stBPre.Running == nil {
+			t.Fatalf("Eve after verified online daemon attach: %+v, want running with non-nil Running", stBPre)
 		}
 
-		// Now Alice reconnects -> matches Eve's live shareable conn by token -> still 1 conn!
+		// Once Alice reconnects, Alice shares the exact same verified connection.
 		mgr2.OnHostConnected(ctx, h.userA, h.hostA, "alice", h.fp, h.sshUsr, h.sshA)
 		if n := mgr2.SharedConnCount(); n != 1 {
 			t.Fatalf("after Alice reconnects post-restart: SharedConnCount = %d, want 1", n)
 		}
 		if mgr2.sharedConnForHost(h.hostA, h.fp, h.sshUsr) != mgr2.sharedConnForHost(h.hostB, h.fp, h.sshUsr) {
-			t.Fatal("Alice should share Eve's post-restart connection when token matches")
-		}
-		stA, _ := mgr2.Status(ctx, h.userA, h.hostA)
-		if stA.State != StateRunning || stA.Running == nil {
-			t.Fatalf("Alice after reconnect: %+v, want running with non-nil Running", stA)
+			t.Fatal("Alice and Eve should share the post-restart connection once token matches live verified instance")
 		}
 	})
 }

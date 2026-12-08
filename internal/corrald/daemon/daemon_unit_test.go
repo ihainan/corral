@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1915,5 +1916,153 @@ func TestResolveLayoutVerifiedMachineIDAndHelloReport(t *testing.T) {
 	}
 	if hr3.MachineID != "" {
 		t.Fatalf("hostname fallback hello MachineID = %q, want empty", hr3.MachineID)
+	}
+}
+
+func TestAcquireLockRejectsWrongOwnerUIDAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "op.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular file owned by a different UID than expected must be rejected.
+	wrongUID := uint32(os.Geteuid()) + 1
+	if lk, err := acquireLockForUID(lockPath, wrongUID); err == nil {
+		lk.Release()
+		t.Fatalf("acquireLockForUID unexpectedly accepted lock owned by different uid")
+	} else if !strings.Contains(err.Error(), "not owned by uid") {
+		t.Fatalf("unexpected error for mismatched uid: %v", err)
+	}
+
+	// Same UID succeeds.
+	lk, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock on own regular file: %v", err)
+	}
+	lk.Release()
+
+	// Readerless FIFO must be rejected immediately without blocking.
+	fifoPath := filepath.Join(dir, "fifo.lock")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		flk, ferr := AcquireLock(fifoPath)
+		if ferr == nil {
+			flk.Release()
+		}
+		done <- ferr
+	}()
+	select {
+	case ferr := <-done:
+		if ferr == nil {
+			t.Fatal("AcquireLock accepted FIFO lock path")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("AcquireLock blocked on FIFO lock path")
+	}
+}
+
+func TestInstallRejectsMismatchedSHA256AndCleansStage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	layout, err := resolveDefaultLayout()
+	if err != nil {
+		t.Fatalf("resolveDefaultLayout: %v", err)
+	}
+	if layout.SocketUsesTmpDir {
+		t.Cleanup(func() { _ = os.RemoveAll(layout.SocketDir) })
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	opID := "0123456789abcdef"
+	stageDir, err := layout.StageDir(opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stageBin := filepath.Join(stageDir, "corrald")
+	if err := os.WriteFile(stageBin, []byte("tampered-binary-bytes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	wantWrongSHA := strings.Repeat("a", 64)
+	rc := cmdInstall(
+		[]string{"--stage", stageDir, "--op", opID, "--gateway", "gw.test", "--by", "alice", "--sha256", wantWrongSHA},
+		proto.BuildInfo{Version: "0.3.9", Release: 9999},
+		&out,
+	)
+	if rc == 0 {
+		t.Fatalf("expected cmdInstall to fail on --sha256 mismatch, got rc=0 out=%s", out.String())
+	}
+	if !strings.Contains(out.String(), "error=checksum_mismatch") {
+		t.Fatalf("expected error=checksum_mismatch, got: %s", out.String())
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stageDir to be cleaned up on checksum_mismatch, stat err=%v", err)
+	}
+	verBin, err := layout.VersionBinary("0.3.9", 9999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(verBin); !os.IsNotExist(err) {
+		t.Fatalf("tampered binary must not be installed at %s", verBin)
+	}
+}
+
+func TestReview1Item4_CmdManifestBindDirRejectsMixedArchManifest(t *testing.T) {
+	dir := t.TempDir()
+	baseM := proto.DefaultManifest()
+	highM := baseM
+	highM.Actions = append(append([]string(nil), baseM.Actions...), "mixed-arch-action")
+	highJSON, err := proto.MarshalManifest(highM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elfPrefix := []byte("\x7fELF\x02\x01\x01\x00padding")
+	goodELF := append(append([]byte(nil), elfPrefix...), []byte(proto.EmbeddedManifestRecord())...)
+	mixedELF := append(append([]byte(nil), elfPrefix...), []byte("CORRALD_EMBEDDED_MANIFEST_V1:"+string(highJSON)+":END_CORRALD_EMBEDDED_MANIFEST_V1")...)
+
+	for arch, data := range map[string][]byte{"amd64": goodELF, "arm64": mixedELF} {
+		p := filepath.Join(dir, "linux-"+arch, "corrald")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var out strings.Builder
+	rc := cmdManifest([]string{"--bind-dir", dir}, proto.BuildInfo{Version: "0.3.9", Release: 2000}, &out)
+	if rc == 0 {
+		t.Fatalf("expected cmdManifest --bind-dir to reject mixed cross-arch manifest, got rc=0 out=%s", out.String())
+	}
+	if !strings.Contains(out.String(), "error=manifest_failed") {
+		t.Fatalf("expected error=manifest_failed, got: %s", out.String())
+	}
+
+	// Replacing arm64 with a matching embedded manifest succeeds and records arch_manifest_sha256.
+	if err := os.WriteFile(filepath.Join(dir, "linux-arm64", "corrald"), goodELF, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	rc = cmdManifest([]string{"--bind-dir", dir}, proto.BuildInfo{Version: "0.3.9", Release: 2000}, &out)
+	if rc != 0 {
+		t.Fatalf("expected cmdManifest --bind-dir to succeed for matching binaries, got rc=%d out=%s", rc, out.String())
+	}
+	var bound boundManifestFile
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &bound); err != nil {
+		t.Fatalf("unmarshal bound manifest: %v", err)
+	}
+	wantMH, _ := proto.ManifestSHA256(baseM)
+	if bound.ArchManifestSHA256["amd64"] != wantMH || bound.ArchManifestSHA256["arm64"] != wantMH {
+		t.Fatalf("expected arch_manifest_sha256 bound for both arches, got %+v", bound.ArchManifestSHA256)
 	}
 }

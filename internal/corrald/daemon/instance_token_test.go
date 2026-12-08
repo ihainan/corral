@@ -297,3 +297,183 @@ func TestCutoverBackupRestoresInstanceTokenOnRollback(t *testing.T) {
 		t.Fatal("rollback did not restore v1 instance-token")
 	}
 }
+
+func TestReview1Item6_CutoverBackupRestoresRuntimeTokenOnRollback(t *testing.T) {
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	layout, err := ResolveLayout(PathOptions{
+		Home:      home,
+		UID:       &uid,
+		MachineID: "112233445566",
+		TmpBase:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("ResolveLayout: %v", err)
+	}
+	if err := layout.EnsureLibDir(); err != nil {
+		t.Fatalf("EnsureLibDir: %v", err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatalf("EnsureStateDir: %v", err)
+	}
+	if layout.RuntimeTokenPath == "" {
+		t.Fatal("expected non-empty RuntimeTokenPath")
+	}
+	if layout.RuntimeTokenDir != "" {
+		if err := os.MkdirAll(layout.RuntimeTokenDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll RuntimeTokenDir: %v", err)
+		}
+	}
+
+	tokV1, err := GenerateInstanceToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokV2, err := GenerateInstanceToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: v1 had a runtime token, v2 overwrote it before failing prior to READY.
+	if err := WriteInstanceToken(layout.InstanceTokenPath, tokV1); err != nil {
+		t.Fatalf("write v1 home token: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV1); err != nil {
+		t.Fatalf("write v1 runtime token: %v", err)
+	}
+
+	bk, err := captureCutoverBackup(layout)
+	if err != nil {
+		t.Fatalf("captureCutoverBackup: %v", err)
+	}
+	if err := WriteInstanceToken(layout.InstanceTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 home token: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 runtime token: %v", err)
+	}
+
+	if err := restoreCutoverBackup(layout, bk, nil); err != nil {
+		t.Fatalf("restoreCutoverBackup: %v", err)
+	}
+	gotRT, err := ReadInstanceToken(layout.RuntimeTokenPath)
+	if err != nil {
+		t.Fatalf("ReadInstanceToken(RuntimeTokenPath) after rollback: %v", err)
+	}
+	if !InstanceTokensEqual(gotRT, tokV1) {
+		t.Fatalf("rollback did not restore v1 runtime token: got %q, want %q", gotRT, tokV1)
+	}
+
+	// Case 2: v1 had no runtime token on disk, v2 wrote one before failing prior to READY.
+	if err := os.Remove(layout.RuntimeTokenPath); err != nil {
+		t.Fatal(err)
+	}
+	bk2, err := captureCutoverBackup(layout)
+	if err != nil {
+		t.Fatalf("captureCutoverBackup #2: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 runtime token #2: %v", err)
+	}
+	if err := restoreCutoverBackup(layout, bk2, nil); err != nil {
+		t.Fatalf("restoreCutoverBackup #2: %v", err)
+	}
+	if _, err := os.Lstat(layout.RuntimeTokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected v2 runtime token removed on rollback when v1 had none, stat err=%v", err)
+	}
+}
+
+func TestServerServeWritesNonSharedRuntimeIdentityAndCleansUp(t *testing.T) {
+	home := t.TempDir()
+	tmpBase, err := os.MkdirTemp("", "rt*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+	uid := uint32(os.Geteuid())
+	layout, err := ResolveLayout(PathOptions{
+		Home:              home,
+		UID:               &uid,
+		MachineID:         "112233445566",
+		VerifiedMachineID: "11223344556600112233445566778899",
+		TmpBase:           tmpBase,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(layout.RuntimeTokenPath, layout.StateDir) {
+		t.Fatalf("RuntimeTokenPath %q must not live inside StateDir %q", layout.RuntimeTokenPath, layout.StateDir)
+	}
+
+	readyCh := make(chan struct{})
+	srv, err := NewServer(ServerConfig{
+		Layout:      layout,
+		Build:       proto.BuildInfo{Version: "0.3.2", Release: 2000},
+		Gateway:     "gw-rt.local",
+		IdleTimeout: time.Minute,
+		OnReady:     func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	select {
+	case <-readyCh:
+	case err := <-done:
+		t.Fatalf("Serve exited early: %v", err)
+	}
+
+	conn, err := net.Dial("unix", layout.SocketPath)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("dial: %v", err)
+	}
+	if err := proto.WriteJSON(conn, proto.Request{
+		ID:     1,
+		Method: proto.MethodDaemonHello,
+		Params: json.RawMessage(`{"gateway":"gw-rt.local","gateway_version":"dev","proto_min":1,"proto_max":1,"client":{"corral_user":"alice","host_id":"1"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var resp proto.Response
+	if err := proto.ReadJSON(conn, &resp); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if resp.Error != nil {
+		t.Fatalf("hello error: %+v", resp.Error)
+	}
+	var hr proto.HelloResult
+	if err := json.Unmarshal(resp.Result, &hr); err != nil {
+		t.Fatal(err)
+	}
+	if hr.RuntimeTokenPath != layout.RuntimeTokenPath {
+		t.Fatalf("HelloResult.RuntimeTokenPath = %q, want %q", hr.RuntimeTokenPath, layout.RuntimeTokenPath)
+	}
+	if hr.BootID == "" {
+		t.Fatal("expected non-empty HelloResult.BootID on Linux")
+	}
+	if hr.Hostname == "" {
+		t.Fatal("expected non-empty HelloResult.Hostname")
+	}
+	rtTok, err := ReadInstanceToken(layout.RuntimeTokenPath)
+	if err != nil {
+		t.Fatalf("ReadInstanceToken(RuntimeTokenPath): %v", err)
+	}
+	if !InstanceTokensEqual(rtTok, hr.InstanceToken) {
+		t.Fatalf("runtime token mismatch: disk=%q hello=%q", rtTok, hr.InstanceToken)
+	}
+
+	cancel()
+	<-done
+	if _, err := os.Stat(layout.RuntimeTokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected RuntimeTokenPath removed on clean shutdown, stat err=%v", err)
+	}
+}

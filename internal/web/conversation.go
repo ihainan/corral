@@ -5731,14 +5731,21 @@ _locked=0 _n=0
 _lock_one() {
   _dir=$1 _fd=$2
   while [ -n "$_dir" ] && [ -d "$_dir" ] && [ ! -L "$_dir" ] && [ -O "$_dir" ]; do
+    [ "$_n" -ge 100 ] && exit 7
     _lf="$_dir/$_lname"
     [ ! -L "$_lf" ] || return 0
-    [ ! -e "$_lf" ] || [ -O "$_lf" ] || return 0
+    if [ -e "$_lf" ]; then
+      [ -f "$_lf" ] && [ -O "$_lf" ] || return 0
+    fi
     exec 7>&2 2>/dev/null
-    if [ "$_fd" = 9 ]; then command exec 9>>"$_lf"; else command exec 8>>"$_lf"; fi
+    if [ "$_fd" = 9 ]; then command exec 9<>"$_lf"; else command exec 8<>"$_lf"; fi
     _rc=$?
     exec 2>&7 7>&-
     if [ "$_rc" -ne 0 ]; then
+      return 0
+    fi
+    if [ ! -f "/proc/self/fd/$_fd" ] || [ ! -O "/proc/self/fd/$_fd" ]; then
+      if [ "$_fd" = 9 ]; then exec 9<&- 2>/dev/null || true; else exec 8<&- 2>/dev/null || true; fi
       return 0
     fi
     while ! flock -n "$_fd"; do
@@ -5750,6 +5757,7 @@ _lock_one() {
       return 0
     fi
     if [ "$_fd" = 9 ]; then exec 9<&- 2>/dev/null || true; else exec 8<&- 2>/dev/null || true; fi
+    _n=$((_n + 1))
   done
   return 0
 }

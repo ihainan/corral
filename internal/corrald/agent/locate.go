@@ -33,32 +33,34 @@ type LocatorOptions struct {
 	// ListPIDs optionally overrides /proc PID enumeration (returning numeric
 	// PID strings). When nil (production default), Locator and Watcher read
 	// numeric entries from ProcRoot (default "/proc").
-	ListPIDs              func() ([]string, error)
-	Tmux                  *TmuxExecutor
-	ClaudeConfigDir       *string // override for /proc/self/environ CLAUDE_CONFIG_DIR
-	XDGDataHome           *string // override for /proc/self/environ XDG_DATA_HOME
-	Now                   func() time.Time
-	OnDiscovered          func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
-	OnHerdrSockets        func(scope string, sockets []string)
-	OnOpenCodeServicePIDs func(pids []int)
+	ListPIDs                 func() ([]string, error)
+	Tmux                     *TmuxExecutor
+	ClaudeConfigDir          *string // override for /proc/self/environ CLAUDE_CONFIG_DIR
+	XDGDataHome              *string // override for /proc/self/environ XDG_DATA_HOME
+	Now                      func() time.Time
+	OnDiscovered             func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
+	OnHerdrSockets           func(scope string, sockets []string)
+	OnOpenCodeServicePIDs    func(pids []int)
+	OnOpenCodeServiceServers func(clientPIDs, serverPIDs []int)
 }
 
 // Locator implements the host-side agent discovery logic matching Corral's
 // convoLocateWith, convoLocateOpenCodeCommand, convoLocateTimesCommand, and
 // convoLocatePidsCommand scripts byte-for-byte.
 type Locator struct {
-	home                    string
-	uid                     uint32
-	procRoot                string
-	listPIDs                func() ([]string, error)
-	rd                      *capReader
-	tmux                    *TmuxExecutor
-	claudeConfigDirOverride *string
-	xdgDataHomeOverride     *string
-	nowFn                   func() time.Time
-	onDiscovered            func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
-	onHerdrSockets          func(scope string, sockets []string)
-	onOpenCodeServicePIDs   func(pids []int)
+	home                     string
+	uid                      uint32
+	procRoot                 string
+	listPIDs                 func() ([]string, error)
+	rd                       *capReader
+	tmux                     *TmuxExecutor
+	claudeConfigDirOverride  *string
+	xdgDataHomeOverride      *string
+	nowFn                    func() time.Time
+	onDiscovered             func(scope string, logs []string, claudeCfgDirs []string, codexHomes []string)
+	onHerdrSockets           func(scope string, sockets []string)
+	onOpenCodeServicePIDs    func(pids []int)
+	onOpenCodeServiceServers func(clientPIDs, serverPIDs []int)
 }
 
 // NewLocator creates a Locator with the supplied options.
@@ -88,18 +90,19 @@ func NewLocator(opts LocatorOptions) (*Locator, error) {
 		nowFn = time.Now
 	}
 	return &Locator{
-		home:                    home,
-		uid:                     uid,
-		procRoot:                procRoot,
-		listPIDs:                opts.ListPIDs,
-		rd:                      newCapReader(procRoot),
-		tmux:                    tmuxExec,
-		claudeConfigDirOverride: opts.ClaudeConfigDir,
-		xdgDataHomeOverride:     opts.XDGDataHome,
-		nowFn:                   nowFn,
-		onDiscovered:            opts.OnDiscovered,
-		onHerdrSockets:          opts.OnHerdrSockets,
-		onOpenCodeServicePIDs:   opts.OnOpenCodeServicePIDs,
+		home:                     home,
+		uid:                      uid,
+		procRoot:                 procRoot,
+		listPIDs:                 opts.ListPIDs,
+		rd:                       newCapReader(procRoot),
+		tmux:                     tmuxExec,
+		claudeConfigDirOverride:  opts.ClaudeConfigDir,
+		xdgDataHomeOverride:      opts.XDGDataHome,
+		nowFn:                    nowFn,
+		onDiscovered:             opts.OnDiscovered,
+		onHerdrSockets:           opts.OnHerdrSockets,
+		onOpenCodeServicePIDs:    opts.OnOpenCodeServicePIDs,
+		onOpenCodeServiceServers: opts.OnOpenCodeServiceServers,
 	}, nil
 }
 
@@ -515,17 +518,35 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 
 	// 6. OpenCode processes (including OpenCode 2 serve + TCP loopback matching).
 	var ocServicePIDs []int
+	var ocServerPIDs []int
 	if len(opencodes) > 0 {
+		opencodePIDSet := make(map[string]struct{}, len(opencodes))
+		for _, pid := range opencodes {
+			opencodePIDSet[pid] = struct{}{}
+		}
 		var svdb []ocServerInfo
+		seenServerPID := make(map[int]struct{})
+		addServerPID := func(s string) {
+			if n, err := strconv.Atoi(s); err == nil && n > 0 {
+				if _, dup := seenServerPID[n]; !dup {
+					seenServerPID[n] = struct{}{}
+					ocServerPIDs = append(ocServerPIDs, n)
+				}
+			}
+		}
 		inodeOwner := map[string]string{}
 		for _, pid := range opencodes {
 			pidDir := filepath.Join(l.procRoot, pid)
 			if l.ocSub(pid) == "serve" {
+				addServerPID(pid)
 				db := l.ocDB(pidDir)
 				if db != "" && !strings.ContainsRune(db, '\t') {
 					pp := l.ppidOf(pid)
 					if isAllDigits(pp) {
 						svdb = append(svdb, ocServerInfo{pid: pid, ppid: pp, db: db})
+						if _, ok := opencodePIDSet[pp]; ok {
+							addServerPID(pp)
+						}
 					}
 				}
 			}
@@ -566,8 +587,13 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 			emitRec(pid, st.start, st.fg, st.start, zeroSessionID, logPath, "opencode", via)
 		}
 	}
-	if l.onOpenCodeServicePIDs != nil && !strings.HasPrefix(only, "tree:") {
-		l.onOpenCodeServicePIDs(ocServicePIDs)
+	if !strings.HasPrefix(only, "tree:") {
+		if l.onOpenCodeServiceServers != nil {
+			l.onOpenCodeServiceServers(ocServicePIDs, ocServerPIDs)
+		}
+		if l.onOpenCodeServicePIDs != nil {
+			l.onOpenCodeServicePIDs(ocServicePIDs)
+		}
 	}
 
 	// 7. Antigravity CLI (agy) processes.

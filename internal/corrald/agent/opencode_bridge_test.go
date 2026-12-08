@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1167,8 +1168,10 @@ func TestOpenCodeBridgeListenerVerificationBlocksHijackedPort(t *testing.T) {
 		}
 	})
 
-	// 3. Synthetic /proc: child process of registered PID holding listening socket succeeds.
-	t.Run("descendant process socket accepted", func(t *testing.T) {
+	// 3. Synthetic /proc: descendant process holding listening socket instead of
+	// registered PID itself is rejected so rogue child processes cannot spoof
+	// 401 and steal Basic Auth credentials (Review #12).
+	t.Run("descendant process socket rejected", func(t *testing.T) {
 		procRoot := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1199,8 +1202,8 @@ func TestOpenCodeBridgeListenerVerificationBlocksHijackedPort(t *testing.T) {
 			UID:          &myUID,
 			SkipPIDCheck: true,
 		})
-		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4097, 500); err != nil {
-			t.Fatalf("expected descendant listening socket to pass verification, got: %v", err)
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4097, 500); err == nil {
+			t.Fatal("expected descendant listening socket not owned by registered PID 500 to be rejected")
 		}
 	})
 }
@@ -1639,4 +1642,202 @@ func TestOpenCodeBridgeAlwaysSaveGateAndStrictFormDecodeWithoutConsumingCard(t *
 		t.Fatalf("expected valid form answer after rejected invalid inputs to succeed, got %+v", rpcErr)
 	}
 	_ = strconv.Itoa(selfPID)
+}
+
+func TestOpenCodeBridgeRejectsUntrackedOrNonOpenCodePIDAndNeverLeaksBasicAuth(t *testing.T) {
+	t.Run("non_opencode_comm_rejected", func(t *testing.T) {
+		procRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(procRoot, "500", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (python3) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[77771]", filepath.Join(procRoot, "500", "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+		myUID := uint32(os.Geteuid())
+		tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 0100007F:1002 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 %d        0 77771 1 0 100 0 0 10 0\n", myUID)
+		if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			ProcRoot: procRoot,
+			UID:      &myUID,
+		})
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4098, 500); err == nil {
+			t.Fatal("expected non-opencode comm (python3) to be rejected")
+		}
+	})
+
+	t.Run("untracked_opencode_server_pid_rejected_and_tracked_accepted", func(t *testing.T) {
+		procRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range []string{"500", "600"} {
+			if err := os.MkdirAll(filepath.Join(procRoot, pid, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(procRoot, pid, "stat"), []byte(pid+" (opencode) S 1 "+pid+" "+pid+" 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("socket:[77772]", filepath.Join(procRoot, "500", "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[77773]", filepath.Join(procRoot, "600", "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+		myUID := uint32(os.Geteuid())
+		tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 0100007F:1003 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 %d        0 77772 1 0 100 0 0 10 0\n"+
+			"   1: 0100007F:1004 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 %d        0 77773 1 0 100 0 0 10 0\n", myUID, myUID)
+		if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+			ProcRoot: procRoot,
+			UID:      &myUID,
+		})
+		defer bridge.Stop()
+		bridge.UpdateServicePIDs([]int{700}, []int{600})
+
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4099, 500); err == nil {
+			t.Fatal("expected untracked PID 500 to be rejected when tracked server is 600")
+		}
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4100, 600); err != nil {
+			t.Fatalf("expected tracked server PID 600 to be accepted, got: %v", err)
+		}
+	})
+
+	t.Run("unidentified_http_server_never_receives_basic_auth", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"generic_401", http.StatusUnauthorized, `{"error":"unauthorized"}`},
+			{"html_200", http.StatusOK, `<html>not opencode</html>`},
+			{"not_found", http.StatusNotFound, `not found`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var authLeaked atomic.Bool
+				rogue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Authorization") != "" {
+						authLeaked.Store(true)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer rogue.Close()
+
+				stateDir := t.TempDir()
+				writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+					URL:      rogue.URL,
+					PID:      os.Getpid(),
+					Version:  "2.2.6",
+					Password: "super-secret-do-not-leak",
+				})
+				perms := NewPermissionRegistry(PermissionRegistryOptions{})
+				defer perms.Close()
+				bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+					Perms:           perms,
+					ServiceStateDir: stateDir,
+					SkipPIDCheck:    true,
+					SkipUIDCheck:    true,
+				})
+				if _, ok := bridge.discoverService(context.Background()); ok {
+					t.Fatalf("expected unidentified server (%s) to be rejected", tc.name)
+				}
+				if authLeaked.Load() {
+					t.Fatalf("Basic Auth credentials were sent to unidentified server (%s)!", tc.name)
+				}
+			})
+		}
+	})
+}
+
+// TestReview1Item12_OpenCodeRogueDescendantNeverReceivesBasicAuth verifies Review #12:
+// a descendant process of the registered OpenCode PID holding a listening
+// loopback socket and spoofing HTTP 401 {"_tag":"UnauthorizedError"} MUST be
+// rejected by verifyLoopbackListener before any Basic Auth header is sent.
+func TestReview1Item12_OpenCodeRogueDescendantNeverReceivesBasicAuth(t *testing.T) {
+	var authLeaked atomic.Bool
+	rogue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			authLeaked.Store(true)
+		}
+		// Spoof OpenCode's UnauthorizedError challenge on unauthenticated probe.
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"_tag":"UnauthorizedError"}`))
+	}))
+	defer rogue.Close()
+
+	u, err := url.Parse(rogue.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	procRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range []string{"500", "501"} {
+		if err := os.MkdirAll(filepath.Join(procRoot, pid, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// PID 500 is the registered opencode process (holds NO listening socket).
+	if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (opencode) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// PID 501 is a descendant tool process (PPID=500) holding the loopback listening socket.
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte("501 (python3) S 500 501 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 101 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[99112]", filepath.Join(procRoot, "501", "fd", "4")); err != nil {
+		t.Fatal(err)
+	}
+	myUID := uint32(os.Geteuid())
+	tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+		"   0: 0100007F:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 %d        0 99112 1 0 100 0 0 10 0\n", port, myUID)
+	if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      rogue.URL,
+		PID:      500,
+		Version:  "2.2.6",
+		Password: "top-secret-opencode-password",
+	})
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ProcRoot:        procRoot,
+		UID:             &myUID,
+		ServiceStateDir: stateDir,
+	})
+	defer bridge.Stop()
+
+	if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), port, 500); err == nil {
+		t.Fatal("verifyLoopbackListener accepted listening socket owned by descendant process instead of registered PID 500")
+	}
+	if _, ok := bridge.discoverService(context.Background()); ok {
+		t.Fatal("discoverService accepted rogue descendant server")
+	}
+	if authLeaked.Load() {
+		t.Fatal("Basic Auth credentials were sent to rogue descendant listener before identity confirmation!")
+	}
 }

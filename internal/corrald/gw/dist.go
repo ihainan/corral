@@ -26,24 +26,26 @@ var ErrDistUnavailable = errors.New("corrald binaries are not available on this 
 
 // ArchBinary describes one architecture's bundled corrald executable.
 type ArchBinary struct {
-	Arch   string
-	Path   string
-	SHA256 string
-	Size   int64
+	Arch             string
+	Path             string
+	SHA256           string
+	Size             int64
+	ManifestVerified bool
 }
 
 // Dist holds the loaded corrald distribution binaries, checksums, version
 // metadata, capability manifest, and release changelog served by the gateway.
 type Dist struct {
-	Dir          string
-	Version      string
-	Release      int64
-	Commit       string
-	Protocol     int
-	Manifest     proto.Manifest
-	ManifestHash string
-	Changelog    []proto.ChangelogEntry
-	Binaries     map[string]*ArchBinary
+	Dir                    string
+	Version                string
+	Release                int64
+	Commit                 string
+	Protocol               int
+	Manifest               proto.Manifest
+	ManifestHash           string
+	ManifestBindingChecked bool
+	Changelog              []proto.ChangelogEntry
+	Binaries               map[string]*ArchBinary
 }
 
 type distMetaFile struct {
@@ -51,6 +53,12 @@ type distMetaFile struct {
 	Release  int64  `json:"release"`
 	Commit   string `json:"commit"`
 	Protocol int    `json:"protocol"`
+}
+
+type distManifestFile struct {
+	proto.Manifest
+	BinarySHA256       map[string]string `json:"binary_sha256,omitempty"`
+	ArchManifestSHA256 map[string]string `json:"arch_manifest_sha256,omitempty"`
 }
 
 // SupportedArches lists the target Linux architectures bundled by the gateway.
@@ -89,10 +97,11 @@ func LoadDist(dir string) (*Dist, error) {
 	}
 
 	d := &Dist{
-		Dir:      dir,
-		Version:  "dev",
-		Protocol: proto.Protocol,
-		Binaries: bins,
+		Dir:                    dir,
+		Version:                "dev",
+		Protocol:               proto.Protocol,
+		ManifestBindingChecked: true,
+		Binaries:               bins,
 	}
 
 	// Read version metadata: prefer version.json if present (e.g. cross-arch builds
@@ -128,13 +137,43 @@ func LoadDist(dir string) (*Dist, error) {
 
 	// Read capability manifest: prefer manifest.json sidecar if present,
 	// otherwise execute the native Linux binary's `manifest` subcommand.
+	// Bind each arch binary's ManifestVerified flag by checking both
+	// manifest.json's binary_sha256 map and (on Linux) cross-checking the
+	// native binary's embedded manifest so a stale/unbound manifest.json can
+	// never authorize an automatic update.
 	manifestPath := filepath.Join(dir, "manifest.json")
+	var (
+		hasSidecar             bool
+		sidecarBinarySHA       map[string]string
+		sidecarArchManifestSHA map[string]string
+		nativeManifest         proto.Manifest
+		nativeManifestOK       bool
+		nativeManifestHash     string
+		sidecarMismatch        bool
+	)
+	if native, ok := nativeBinary(bins); ok {
+		if out, err := runLocalBinaryRaw(native.Path, "manifest"); err == nil {
+			var nm proto.Manifest
+			if json.Unmarshal(bytes.TrimSpace(out), &nm) == nil && nm.Schema > 0 {
+				if nmh, herr := proto.ManifestSHA256(nm); herr == nil {
+					nativeManifest = nm
+					nativeManifestOK = true
+					nativeManifestHash = nmh
+				}
+			}
+		}
+	}
 	if raw, err := os.ReadFile(manifestPath); err == nil {
-		var m proto.Manifest
-		if err := json.Unmarshal(raw, &m); err != nil {
+		var mf distManifestFile
+		if err := json.Unmarshal(raw, &mf); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", manifestPath, err)
 		}
-		d.Manifest = m
+		hasSidecar = true
+		sidecarBinarySHA = mf.BinarySHA256
+		sidecarArchManifestSHA = mf.ArchManifestSHA256
+		d.Manifest = mf.Manifest
+	} else if nativeManifestOK {
+		d.Manifest = nativeManifest
 	} else if native, ok := nativeBinary(bins); ok {
 		out, err := runLocalBinaryRaw(native.Path, "manifest")
 		if err != nil {
@@ -154,6 +193,52 @@ func LoadDist(dir string) (*Dist, error) {
 		return nil, fmt.Errorf("hash manifest: %w", err)
 	}
 	d.ManifestHash = mh
+	if hasSidecar && nativeManifestOK && nativeManifestHash != mh {
+		sidecarMismatch = true
+	}
+
+	for arch, b := range bins {
+		if sidecarMismatch {
+			b.ManifestVerified = false
+			continue
+		}
+		archMF, hasEmbedded, embErr := proto.ExtractEmbeddedManifest(b.Path)
+		if embErr != nil {
+			b.ManifestVerified = false
+			continue
+		}
+		if hasEmbedded {
+			archMH, herr := proto.ManifestSHA256(archMF)
+			if herr != nil || archMH != mh {
+				b.ManifestVerified = false
+				continue
+			}
+			if len(sidecarArchManifestSHA) > 0 {
+				wantAMH := strings.TrimSpace(sidecarArchManifestSHA[arch])
+				if wantAMH == "" || !strings.EqualFold(wantAMH, archMH) {
+					b.ManifestVerified = false
+					continue
+				}
+			}
+		} else if proto.IsELFFile(b.Path) {
+			// Cross-arch ELF binary without an embedded manifest cannot be
+			// trusted via a generator-host sidecar alone (Review #4).
+			if !(nativeManifestOK && runtime.GOOS == "linux" && arch == runtime.GOARCH && nativeManifestHash == mh) {
+				b.ManifestVerified = false
+				continue
+			}
+		}
+		if hasSidecar && len(sidecarBinarySHA) > 0 {
+			wantSHA := strings.TrimSpace(sidecarBinarySHA[arch])
+			b.ManifestVerified = wantSHA != "" && strings.EqualFold(wantSHA, b.SHA256)
+			continue
+		}
+		if nativeManifestOK && runtime.GOOS == "linux" && arch == runtime.GOARCH && nativeManifestHash == mh {
+			b.ManifestVerified = true
+			continue
+		}
+		b.ManifestVerified = false
+	}
 
 	// Read release changelog: prefer changelog.json sidecar if present,
 	// otherwise execute the native Linux binary's `changelog` subcommand,
@@ -187,6 +272,32 @@ func (d *Dist) Binary(arch string) (*ArchBinary, bool) {
 	}
 	b, ok := d.Binaries[arch]
 	return b, ok
+}
+
+// ManifestVerifiedForArch reports whether d.Manifest is cryptographically bound
+// to the target architecture's binary (or verified directly from it). In-memory
+// Dist structs that were not loaded from disk (ManifestBindingChecked == false)
+// return true.
+func (d *Dist) ManifestVerifiedForArch(arch string) bool {
+	if d == nil {
+		return false
+	}
+	if !d.ManifestBindingChecked {
+		return true
+	}
+	if arch != "" {
+		b, ok := d.Binaries[arch]
+		return ok && b != nil && b.ManifestVerified
+	}
+	if len(d.Binaries) == 0 {
+		return false
+	}
+	for _, b := range d.Binaries {
+		if b == nil || !b.ManifestVerified {
+			return false
+		}
+	}
+	return true
 }
 
 // EstimatedSizeMB returns the rounded-up megabyte size of the largest bundled binary.

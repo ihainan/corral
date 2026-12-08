@@ -721,7 +721,7 @@ func (s *Store) ListCorraldHostsByStates(ctx context.Context, states ...string) 
 			&ch.BoundFingerprint, &ch.BoundUsername, &ch.BoundGateway,
 			&ch.ManifestJSON, &ch.Version, &ch.Release,
 			&ch.MachineID, &ch.SocketPath, &filesJSON, &pausedJSON, &failedJSON,
-			&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
+			&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.InstanceID, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
 			&ch.UpdateTargetVer, &ch.UpdateTargetRel, &ch.UpdateReadyAt, &ch.UpdateCrashCount,
 			&ch.LastOKAt, &ch.LastError, &ch.RestartCount, &ch.UpdatedAt,
 		); err != nil {
@@ -794,6 +794,17 @@ func (s *Store) ResetCorraldHostOff(ctx context.Context, hostID int64) error {
 	return s.ResetCorraldHostOffIfIdle(ctx, hostID, "")
 }
 
+// SetCorraldHostInstanceID records the non-secret verified daemon instance
+// fingerprint on hostID so remove_pending cleanup can match sibling records of
+// the exact same instance without colliding across clones (Review #11).
+func (s *Store) SetCorraldHostInstanceID(ctx context.Context, hostID int64, instanceID string) error {
+	if hostID <= 0 || instanceID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE corrald_hosts SET instance_id = ? WHERE host_id = ?`, instanceID, hostID)
+	return err
+}
+
 // ResetCorraldHostOffIfIdle conditionally resets hostID to 'off' ONLY when the
 // row is idle (not actively installing/updating) or owned by allowedOpID.
 func (s *Store) ResetCorraldHostOffIfIdle(ctx context.Context, hostID int64, allowedOpID string) error {
@@ -804,7 +815,7 @@ func (s *Store) ResetCorraldHostOffIfIdle(ctx context.Context, hostID int64, all
 		UPDATE corrald_hosts
 		SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
 		    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
-		    pending_remove_account = '',
+		    pending_remove_account = '', instance_id = '',
 		    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
 		    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
 		    last_error = '', restart_count = 0, updated_at = ?
@@ -835,4 +846,57 @@ func (s *Store) CorraldResetByBindingIfIdle(ctx context.Context, fingerprint, us
 		  AND ((active_op_id = '' AND state NOT IN ('installing', 'updating')) OR (? != '' AND active_op_id = ?))`,
 		s.unix(), fingerprint, username, acctKey, allowedOpID, allowedOpID)
 	return err
+}
+
+// CorraldResetHostsIfIdle conditionally resets ONLY the specified hostIDs (plus
+// any row explicitly holding allowedOpID when non-empty, or any
+// removing/remove_pending row matching the verified instanceID when non-empty)
+// to 'off' when idle or owned by allowedOpID. Independent clones sharing
+// (fingerprint, username) or pending_remove_account are never modified (Review #11).
+func (s *Store) CorraldResetHostsIfIdle(ctx context.Context, hostIDs []int64, allowedOpID, instanceID string) error {
+	now := s.unix()
+	seen := make(map[int64]struct{}, len(hostIDs))
+	for _, hid := range hostIDs {
+		if hid <= 0 {
+			continue
+		}
+		if _, dup := seen[hid]; dup {
+			continue
+		}
+		seen[hid] = struct{}{}
+		if err := s.ResetCorraldHostOffIfIdle(ctx, hid, allowedOpID); err != nil {
+			return err
+		}
+	}
+	if allowedOpID != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '', instance_id = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE active_op_id = ?`,
+			now, allowedOpID); err != nil {
+			return err
+		}
+	}
+	if instanceID != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '', instance_id = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE instance_id = ?
+			  AND state IN ('removing', 'remove_pending')
+			  AND (active_op_id = '' OR (? != '' AND active_op_id = ?))`,
+			now, instanceID, allowedOpID, allowedOpID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
