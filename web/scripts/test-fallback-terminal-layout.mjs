@@ -498,7 +498,7 @@ window.__renderHarness = function(lang) {
 
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
     let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 15000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000) // cold start on a loaded CI runner can take well over 15 s
     proc.stderr.on('data', (chunk) => {
       stderr += chunk.toString()
       const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
