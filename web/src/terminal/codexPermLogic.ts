@@ -38,6 +38,8 @@ export interface CodexFileChangeView {
   files: CodexFileChangeItem[]
   reason: string
   grantRoot: string
+  diffOmitted: boolean
+  originalBytes?: number
   decisions: CodexDecisionOption[]
 }
 
@@ -183,6 +185,24 @@ export function parseCodexCommandRequest(req: ConvoPermissionRequest): CodexComm
   }
 }
 
+export function hasEdgeWhitespace(raw: string): boolean {
+  return raw.length > 0 && raw !== raw.trim()
+}
+
+// formatCodexFilePath preserves raw paths verbatim (never trimming) and makes
+// leading/trailing whitespace or control characters unmistakable by quoting.
+export function formatCodexFilePath(raw: string): string {
+  if (!raw) return raw
+  if (hasEdgeWhitespace(raw) || /[\r\n\t]/.test(raw)) {
+    return JSON.stringify(raw)
+  }
+  return raw
+}
+
+export function codexFileChangeAllowsQuickApprove(view: CodexFileChangeView | undefined | null): boolean {
+  return !!view && !view.diffOmitted
+}
+
 export function parseCodexFileChangeRequest(req: ConvoPermissionRequest): CodexFileChangeView | null {
   if (!isCodexPermissionRequest(req) || req.tool_name !== 'codex.file_change') return null
   const input = asObj(req.tool_input)
@@ -192,26 +212,38 @@ export function parseCodexFileChangeRequest(req: ConvoPermissionRequest): CodexF
     for (const raw of input.files) {
       const f = asObj(raw)
       if (!f) continue
-      const p = asStr(f.path).trim()
-      if (!p) continue
+      // Preserve exact path including leading/trailing whitespace so the card
+      // never displays a different path than what approval will modify.
+      const p = asStr(f.path)
+      if (p.length === 0) continue
       const rawKind = asStr(f.kind).toLowerCase()
       const kind: 'add' | 'delete' | 'update' =
         rawKind === 'add' ? 'add' : rawKind === 'delete' ? 'delete' : 'update'
-      const movePath = asStr(f.move_path).trim()
+      const movePath = asStr(f.move_path)
       const diff = asStr(f.diff)
       files.push({
         path: p,
         kind,
-        ...(movePath ? { movePath } : {}),
+        ...(movePath.length > 0 ? { movePath } : {}),
         ...(diff ? { diff } : {}),
       })
     }
   }
+  const diffOmitted = Boolean(input.diff_omitted)
+  const originalBytes =
+    typeof input.original_bytes === 'number' && Number.isFinite(input.original_bytes) && input.original_bytes > 0
+      ? input.original_bytes
+      : undefined
+  const decisions = diffOmitted
+    ? CODEX_ALL_DECISIONS.filter((d) => d.behavior !== 'allow' && d.behavior !== 'allow_session')
+    : [...CODEX_ALL_DECISIONS]
   return {
     files,
     reason: asStr(input.reason),
     grantRoot: asStr(input.grant_root),
-    decisions: [...CODEX_ALL_DECISIONS],
+    diffOmitted,
+    ...(originalBytes !== undefined ? { originalBytes } : {}),
+    decisions,
   }
 }
 

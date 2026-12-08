@@ -7640,7 +7640,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	switch {
 	case what == "reply":
 		useSem := false
-		if front.agent == "claude" && !b.Fill && text == "" && len(b.Keys) > 0 && s.corraldSupportsSemanticGate(sess) {
+		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
+		_, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
+		if semAvailable {
 			if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 				useSem = true
 				semExpected = semEntry.sem
@@ -7653,6 +7655,10 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				instID := semEntry.instanceID
 				instStatus := semEntry.instanceStatus
+				instToolName := semEntry.toolName
+				instToolInput := semEntry.toolInput
+				instToolCWD := semEntry.toolCWD
+				instMismatch := semEntry.contentMismatch
 				if strings.TrimSpace(semEntry.sem.AgentType) != "" || semEntry.releasedSubagentID != "" {
 					// Always re-verify released subagent records live right
 					// before sending keys so expired, consumed, ended, or newly
@@ -7661,18 +7667,32 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					instID = fresh.ID
 					instStatus = fresh.Status
 					releasedSubagentID = relID
+					instMismatch = false
 				} else if instStatus != convo.InstanceOK || instID == "" {
 					// If screen-time instance resolution was missing/unreadable/ambiguous,
 					// try one fresh log read before deciding to fail closed.
-					fresh := s.resolveClaudePromptInstance(ctx, sess, logPath, semEntry.sem)
+					fresh, freshMismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, semEntry.sem)
 					instID = fresh.ID
 					instStatus = fresh.Status
+					instToolName = fresh.ToolName
+					instToolInput = fresh.ToolInput
+					instToolCWD = fresh.CWD
+					instMismatch = freshMismatch
 				}
 				wantInst := strings.TrimSpace(b.InstanceID)
 				if wantInst != "" && instID != "" && wantInst != instID {
 					ended.Done()
 					reason = "instance_changed"
 					writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+					return
+				}
+				if releasedSubagentID == "" && (instMismatch || (instStatus == convo.InstanceOK && instToolName != "" && !convo.ClaudeToolInputMatchesPrompt(instToolName, instToolInput, instToolCWD, semEntry.sem))) {
+					ended.Done()
+					reason = "prompt_content_mismatch"
+					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+						"detail":     "prompt_content_mismatch",
+						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+					})
 					return
 				}
 				if instStatus != convo.InstanceOK || instID == "" {
@@ -7711,6 +7731,108 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 		}
 		if !useSem {
+			if strings.TrimSpace(b.InstanceID) != "" {
+				ended.Done()
+				detail := "semantic_unavailable"
+				if front.agent == "claude" && !s.corraldSupportsSemanticGate(sess) {
+					detail = "corrald_unavailable"
+				} else if semAvailable && !hadSemCache {
+					detail = "screen_cache_expired"
+				}
+				reason = detail
+				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
+				return
+			}
+			verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) bool {
+				if sem == nil {
+					return true
+				}
+				if strings.TrimSpace(sem.AgentType) != "" {
+					match, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, sem)
+					if match.Status != convo.InstanceOK {
+						if len(liveScreen) > 0 {
+							replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+						} else {
+							replyPromptStruct = sem
+							replyPromptRegion = sem.RegionText
+						}
+						ended.Done()
+						detail := "instance_not_found"
+						if match.Status == convo.InstanceAmbiguous {
+							detail = "multiple_candidates"
+						}
+						reason = detail
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
+						return false
+					}
+					releasedSubagentID = relID
+					return true
+				}
+				if cachedMismatch {
+					if len(liveScreen) > 0 {
+						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+					} else {
+						replyPromptStruct = sem
+						replyPromptRegion = sem.RegionText
+					}
+					ended.Done()
+					reason = "prompt_content_mismatch"
+					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+						"detail":     "prompt_content_mismatch",
+						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+					})
+					return false
+				}
+				logMatch, mismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, sem)
+				if mismatch {
+					if len(liveScreen) > 0 {
+						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+					} else {
+						replyPromptStruct = sem
+						replyPromptRegion = sem.RegionText
+					}
+					ended.Done()
+					reason = "prompt_content_mismatch"
+					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+						"detail":     "prompt_content_mismatch",
+						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+					})
+					return false
+				}
+				if logMatch.Status != convo.InstanceOK {
+					if len(liveScreen) > 0 {
+						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+					} else {
+						replyPromptStruct = sem
+						replyPromptRegion = sem.RegionText
+					}
+					ended.Done()
+					detail := "instance_not_found"
+					switch logMatch.Status {
+					case convo.InstanceAmbiguous:
+						detail = "multiple_candidates"
+					case convo.InstanceLogUnreadable:
+						detail = "log_unreadable"
+					}
+					reason = detail
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
+					return false
+				}
+				return true
+			}
+			var cachedSem *convo.PromptSemantic
+			if front.agent == "claude" && !b.Fill {
+				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
+					cachedSem = semEntry.sem
+					logPath := front.log
+					if logPath == "" {
+						logPath = semEntry.logPath
+					}
+					if !verifyClaudeFallback(semEntry.sem, logPath, semEntry.contentMismatch, nil) {
+						return
+					}
+				}
+			}
 			gate = "reply:" + b.Digest
 			if front.agent == "claude" {
 				if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
@@ -7757,6 +7879,17 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					reason = "no_screen"
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
+				}
+				if front.agent == "claude" && !b.Fill {
+					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+						checkSem := liveSem
+						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
+							checkSem = cachedSem
+						}
+						if !verifyClaudeFallback(checkSem, front.log, false, res.Out) {
+							return
+						}
+					}
 				}
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 				if !ok {
@@ -8176,7 +8309,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		canRetry := err != nil && !errors.Is(err, gw.ErrUnknownResult) &&
 			(refusalMeta == nil || (refusalMeta.KeysSent == 0 && !refusalMeta.Retried)) &&
 			errors.As(err, &firstExit) && (firstExit.Status == 10 || firstExit.Status == 21) &&
-			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
+			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "prompt_content_mismatch" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
 		if canRetry && semExpected != nil && semInstanceID != "" {
 			// Re-verify instance + semantic state before retrying ONCE (strictly 0 keys sent).
 			instMatch, _ := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, semLogPath, semExpected)
@@ -8315,6 +8448,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			case "instance_changed":
 				reason = "instance_changed"
 				writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+				return
+			case "prompt_content_mismatch":
+				reason = "prompt_content_mismatch"
+				writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+					"detail":     "prompt_content_mismatch",
+					"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+				})
 				return
 			case "prompt_changed":
 				reason = "prompt_changed"

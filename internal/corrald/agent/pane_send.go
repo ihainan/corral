@@ -590,6 +590,42 @@ func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
 	return []byte(txt), true
 }
 
+// readJoinedPlainScreen returns raw with only terminal soft-wrapped lines
+// rejoined (preserving real newlines and internal spaces). Falls back to "" if
+// the terminal cannot supply unwrapped lines or they no longer match raw.
+func (r *gatedRun) readJoinedPlainScreen(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var unwrapped string
+	if r.p.Mode == "tmux" {
+		if r.tmux == nil {
+			return ""
+		}
+		if _, ok := r.verifyTmuxOwnership(); !ok {
+			return ""
+		}
+		b, err := r.tmux.CapturePaneJoined(r.ctx, r.p.Pane)
+		if err != nil {
+			return ""
+		}
+		unwrapped = string(b)
+	} else {
+		if r.ps == nil || r.ps.herdr == nil {
+			return ""
+		}
+		txt, err := r.ps.herdr.ReadPane(r.ctx, r.p.Socket, r.p.Pane, "recent-unwrapped", 0, false)
+		if err != nil {
+			return ""
+		}
+		unwrapped = txt
+	}
+	if j, ok := convo.UnwrapScreen(string(raw), unwrapped); ok {
+		return j
+	}
+	return ""
+}
+
 func (r *gatedRun) readANSIScreen(agyRecent bool) ([]byte, bool) {
 	if r.p.Mode == "tmux" {
 		if _, ok := r.verifyTmuxOwnership(); !ok {
@@ -1293,6 +1329,12 @@ func (r *gatedRun) gateEnter() int {
 		if r.st != "waiting" {
 			return 5
 		}
+		if r.pg.sem {
+			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+				r.refusalReason = reason
+				return 5
+			}
+		}
 	}
 	return r.owned(true, true)
 }
@@ -1506,7 +1548,19 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			}
 			return proto.PaneSendResult{Exit: 3}
 		}
+		if r.pg.sem {
+			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+		}
 		r.typing = true
+		if r.pg.sem {
+			defer func() {
+				if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub && r.ps != nil && r.ps.perms != nil {
+					r.ps.perms.ConsumeReleasedSubagent(reqID)
+				}
+			}()
+		}
 		for _, part := range r.partBytes {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
@@ -1537,6 +1591,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			}
 			return proto.PaneSendResult{Exit: 3}
 		}
+		if r.pg.sem {
+			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+		}
 		r.boxBefore()
 		if r.paneMoved {
 			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
@@ -1545,6 +1604,13 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 		}
 		r.typing = true
+		if r.pg.sem {
+			defer func() {
+				if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub && r.ps != nil && r.ps.perms != nil {
+					r.ps.perms.ConsumeReleasedSubagent(reqID)
+				}
+			}()
+		}
 		if err := r.tmux.PasteBuffer(r.ctx, r.actionCap, bufName, r.p.Pane); err != nil {
 			return proto.PaneSendResult{Exit: 6}
 		}
@@ -1657,7 +1723,19 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		if !r.front() {
 			return proto.PaneSendResult{Exit: 3}
 		}
+		if r.pg.sem {
+			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+		}
 		r.typing = true
+		if r.pg.sem {
+			defer func() {
+				if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub && r.ps != nil && r.ps.perms != nil {
+					r.ps.perms.ConsumeReleasedSubagent(reqID)
+				}
+			}()
+		}
 		for _, part := range r.partBytes {
 			payload := "\x1b[200~" + string(part) + "\x1b[201~"
 			if err := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, payload); err != nil {
@@ -1671,8 +1749,20 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		if !r.front() {
 			return proto.PaneSendResult{Exit: 3}
 		}
+		if r.pg.sem {
+			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+		}
 		r.boxBefore()
 		r.typing = true
+		if r.pg.sem {
+			defer func() {
+				if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub && r.ps != nil && r.ps.perms != nil {
+					r.ps.perms.ConsumeReleasedSubagent(reqID)
+				}
+			}()
+		}
 		payload := "\x1b[200~" + string(r.p.Text) + "\x1b[201~"
 		if err := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, payload); err != nil {
 			return proto.PaneSendResult{Exit: 6}

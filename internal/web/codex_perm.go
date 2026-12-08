@@ -542,6 +542,9 @@ func formatCodexPermissionDecision(req proto.PermissionRequestInfo, b permission
 		if !isCodexDecisionBehavior(behavior) {
 			return proto.PermissionDecideParams{}, fmt.Errorf("behavior must be allow, allow_session, deny, or cancel")
 		}
+		if codexFileChangeDiffOmitted(req.ToolInput) && (behavior == proto.PermissionBehaviorAllow || behavior == proto.PermissionBehaviorAllowSession) {
+			return proto.PermissionDecideParams{}, fmt.Errorf("cannot approve file change whose diffs were omitted; review in terminal or deny/cancel")
+		}
 		return proto.PermissionDecideParams{
 			ID:       req.ID,
 			Behavior: behavior,
@@ -612,6 +615,19 @@ func isCodexDecisionBehavior(behavior string) bool {
 	default:
 		return false
 	}
+}
+
+func codexFileChangeDiffOmitted(toolInput json.RawMessage) bool {
+	if len(toolInput) == 0 {
+		return false
+	}
+	var payload struct {
+		DiffOmitted bool `json:"diff_omitted"`
+	}
+	if err := json.Unmarshal(toolInput, &payload); err != nil {
+		return false
+	}
+	return payload.DiffOmitted
 }
 
 func codexBehaviorWireDecision(behavior string) string {

@@ -86,11 +86,15 @@ type PromptSemantic struct {
 	// RegionText holds ONLY the prompt's own lines (never the full screen),
 	// excluded from JSON marshaling of PromptStruct and returned separately as
 	// refusal evidence.
-	RegionText      string `json:"-"`
-	RegionStart     int    `json:"-"`
-	RegionEnd       int    `json:"-"`
-	SubjectBody     string `json:"-"`
-	SubjectHasRules bool   `json:"-"`
+	RegionText       string   `json:"-"`
+	RegionStart      int      `json:"-"`
+	RegionEnd        int      `json:"-"`
+	SubjectBody      string   `json:"-"`
+	SubjectHasRules  bool     `json:"-"`
+	RawSubjectLines  []string `json:"-"` // raw subject lines preserving consecutive spaces
+	RawSubjectBody   string   `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
+	RawQuestion      string   `json:"-"` // raw question text preserving consecutive spaces
+	RawReviewSummary []string `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
 }
 
 var (
@@ -115,6 +119,30 @@ var (
 	semScopeClauseRe    = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
 	semHintLineRe       = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
 )
+
+// ParseClaudePromptSemanticWithJoined parses an active Claude Code prompt from
+// rawScreen (preserving exact ContentHash/StateHash compatibility with visible
+// screen digests) and, when joinedScreen (terminal soft-wrap-restored via
+// UnwrapScreen) is provided, overlays the raw character-preserving subject,
+// body, question, and review-summary fields from joinedScreen so soft-wrapped
+// commands, paths, and questions are compared without losing real newlines or
+// internal whitespace.
+func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*PromptSemantic, bool) {
+	sem, ok := ParseClaudePromptSemantic(rawScreen)
+	if !ok {
+		return nil, false
+	}
+	if joinedScreen != "" && joinedScreen != rawScreen {
+		if jSem, jok := ParseClaudePromptSemantic(joinedScreen); jok && jSem.Kind == sem.Kind {
+			sem.RawSubjectLines = jSem.RawSubjectLines
+			sem.RawSubjectBody = jSem.RawSubjectBody
+			sem.RawQuestion = jSem.RawQuestion
+			sem.RawReviewSummary = jSem.RawReviewSummary
+			sem.SubjectHasRules = jSem.SubjectHasRules
+		}
+	}
+	return sem, true
+}
 
 // ParseClaudePromptSemantic parses an active Claude Code prompt
 // (AskUserQuestion, Review your answers, or tool permission approval menu)
@@ -778,28 +806,31 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 					break
 				}
 				var summary []string
+				var rawSummary []string
 				for _, l := range cleanHeader[revIdx+1:] {
 					if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) {
 						continue
 					}
 					if t := normMenuText(l); t != "" {
 						summary = append(summary, t)
+						rawSummary = append(rawSummary, strings.TrimRight(l, " \t"))
 					}
 				}
 				opts, checked := buildPromptOptions(blk, true, beside)
 				return &PromptSemantic{
-					Version:       PromptSemanticVersion,
-					Kind:          PromptKindClaudeReview,
-					Tabs:          tabs,
-					HasSubmitTab:  hasSubmit,
-					Question:      "Review your answers",
-					ReviewSummary: summary,
-					Options:       opts,
-					SelectedIndex: blk.selectedIdx,
-					CheckedSet:    checked,
-					RegionText:    joinRegionLines(rawLines, regionStart, blk.lastLine),
-					RegionStart:   regionStart,
-					RegionEnd:     blk.lastLine,
+					Version:          PromptSemanticVersion,
+					Kind:             PromptKindClaudeReview,
+					Tabs:             tabs,
+					HasSubmitTab:     hasSubmit,
+					Question:         "Review your answers",
+					ReviewSummary:    summary,
+					RawReviewSummary: rawSummary,
+					Options:          opts,
+					SelectedIndex:    blk.selectedIdx,
+					CheckedSet:       checked,
+					RegionText:       joinRegionLines(rawLines, regionStart, blk.lastLine),
+					RegionStart:      regionStart,
+					RegionEnd:        blk.lastLine,
 				}, true
 			}
 		}
@@ -934,6 +965,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 
 	subjectEnd := len(cleanHeader)
 	question := ""
+	rawQuestion := ""
 	if qIdx >= 0 {
 		// Collect multi-line wrapped question immediately above options if any.
 		qTop := qIdx
@@ -949,10 +981,12 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 			qTop--
 		}
 		question = joinSmartWrapped(cleanHeader[qTop : qIdx+1])
+		rawQuestion = joinRawQuestionLines(cleanHeader[qTop : qIdx+1])
 		subjectEnd = qTop
 	}
 
 	var subjLines []string
+	var rawSubjLines []string
 	var rawSubj []string
 	var dashIndices []int
 	for i := subjectStart; i < subjectEnd; i++ {
@@ -967,11 +1001,14 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		}
 		if t := normMenuText(l); t != "" {
 			subjLines = append(subjLines, t)
-			rawSubj = append(rawSubj, l)
+			rawLine := strings.TrimRight(l, " \t")
+			rawSubjLines = append(rawSubjLines, strings.TrimLeft(rawLine, " \t"))
+			rawSubj = append(rawSubj, rawLine)
 		}
 	}
 	subject := strings.Join(subjLines, "\n")
 	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines)
+	rawSubjectBody, _ := extractRawPromptSubjectBody(rawSubj, dashIndices)
 
 	opts, checked := buildPromptOptions(blk, false, beside)
 	return &PromptSemantic{
@@ -982,7 +1019,10 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		Subject:         subject,
 		SubjectBody:     subjectBody,
 		SubjectHasRules: subjectHasRules,
+		RawSubjectLines: rawSubjLines,
+		RawSubjectBody:  rawSubjectBody,
 		Question:        question,
+		RawQuestion:     rawQuestion,
 		HasCountdown:    hasCountdown,
 		Options:         opts,
 		SelectedIndex:   blk.selectedIdx,
@@ -1203,4 +1243,98 @@ func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []s
 		filtered = append(filtered, l)
 	}
 	return strings.Join(stripGutter(filtered), "\n"), false
+}
+
+func joinRawQuestionLines(lines []string) string {
+	var out string
+	for _, raw := range lines {
+		part := strings.Trim(raw, " \t")
+		if part == "" {
+			continue
+		}
+		if out == "" {
+			out = part
+			continue
+		}
+		lastRune := []rune(out)[len([]rune(out))-1]
+		firstRune := []rune(part)[0]
+		if isCJK(lastRune) || isCJK(firstRune) {
+			out += part
+		} else {
+			out += " " + part
+		}
+	}
+	return out
+}
+
+// extractRawPromptSubjectBody extracts the permission prompt's subject body
+// while preserving internal consecutive spaces, relative indentation, and real
+// newlines byte-for-byte (stripping only uniform prompt box gutter/margin).
+func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int) (string, bool) {
+	dedent := func(lines []string) []string {
+		nonBlank := 0
+		allGutter := true
+		for _, l := range lines {
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			nonBlank++
+			if !semGutterRe.MatchString(l) {
+				allGutter = false
+				break
+			}
+		}
+		stripped := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if allGutter && nonBlank > 0 {
+				l = semGutterRe.ReplaceAllString(l, "")
+			}
+			l = strings.TrimRight(l, " \t")
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			stripped = append(stripped, l)
+		}
+		if len(stripped) == 0 {
+			return nil
+		}
+		minIndent := -1
+		for _, l := range stripped {
+			indent := 0
+			for indent < len(l) && l[indent] == ' ' {
+				indent++
+			}
+			if minIndent < 0 || indent < minIndent {
+				minIndent = indent
+			}
+		}
+		if minIndent > 0 {
+			for i, l := range stripped {
+				stripped[i] = l[minIndent:]
+			}
+		}
+		return stripped
+	}
+
+	if len(dashIndices) >= 2 {
+		first := dashIndices[0]
+		last := dashIndices[len(dashIndices)-1]
+		var between []string
+		for i := first + 1; i < last; i++ {
+			if IsDashedRule(rawSubj[i]) {
+				continue
+			}
+			between = append(between, rawSubj[i])
+		}
+		return strings.Join(dedent(between), "\n"), true
+	}
+
+	var filtered []string
+	for _, l := range rawSubj {
+		if IsDashedRule(l) || semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
+			continue
+		}
+		filtered = append(filtered, l)
+	}
+	return strings.Join(dedent(filtered), "\n"), false
 }

@@ -205,7 +205,6 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 	}
 	busy := c != nil && c.busy
 	if c != nil && !busy {
-		c.tries++
 		c.busy = true
 	}
 	m.mu.Unlock()
@@ -232,10 +231,16 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 	}
 	normUser := normalizeUsername(u.Username)
 	normIP := normalizeSourceIP(ip)
-	if until, locked := s.failures().lockoutUntil(normUser, normIP, now); locked {
+	attempt, until, locked, overloaded := s.failures().beginAttempt(normUser, normIP, now)
+	if overloaded {
+		release(false)
+		return u, "", ErrRateLimited
+	}
+	if locked {
 		release(false)
 		return u, "", lockedError(until, now)
 	}
+	defer attempt.release()
 	if u.Disabled || u.PasswordHash() != c.pwHash {
 		release(true)
 		return nil, "", ErrChallengeGone
@@ -245,6 +250,19 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		release(true)
 		return nil, "", ErrChallengeGone
 	}
+	// Only charge a challenge attempt once code verification is actually about
+	// to run, so pre-check rejections (e.g. lockout/in-flight reservation full)
+	// cannot exhaust the MFA challenge before any code is checked.
+	m.mu.Lock()
+	if cur := m.challenges[hash]; cur != c || s.now().After(c.expires) || c.tries >= challengeTries {
+		if cur == c {
+			delete(m.challenges, hash)
+		}
+		m.mu.Unlock()
+		return nil, "", ErrChallengeGone
+	}
+	c.tries++
+	m.mu.Unlock()
 	if _, err := s.verifyCode(ctx, u, code); err != nil {
 		if errors.Is(err, ErrTOTPOff) {
 			release(true)
@@ -252,12 +270,11 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		}
 		release(false)
 		if errors.Is(err, ErrBadCode) {
-			s.failures().recordFailure(normUser, normIP, s.Now())
+			attempt.fail(s.Now())
 		}
 		return u, "", err
 	}
 	release(true)
-	s.failures().resetPair(normUser, normIP)
 	tok, thash, err := NewToken()
 	if err != nil {
 		return nil, "", err
@@ -271,6 +288,7 @@ func (s *Service) LoginMFA(ctx context.Context, token, code, ip, ua string) (*st
 		}
 		return nil, "", err
 	}
+	attempt.succeed()
 	return u, tok, nil
 }
 

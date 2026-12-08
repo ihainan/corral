@@ -760,3 +760,60 @@ func TestCodexBridgeVersionProbeAndProtocolErrorFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestMarshalFileChangeToolInputSetsDiffOmittedAndPreservesWhitespacePath(t *testing.T) {
+	// 1. Small diff fits under cap -> diff_omitted is NOT set.
+	smallFiles := []codexFileChangeSummary{
+		{Path: "src/app.ts", Kind: "update", Diff: "@@ -1 +1 @@\n-old\n+new\n"},
+	}
+	rawSmall := marshalFileChangeToolInput(smallFiles, "small edit", "/repo", "item-1")
+	if len(rawSmall) == 0 {
+		t.Fatal("expected non-empty small tool_input")
+	}
+	var smallObj map[string]any
+	if err := json.Unmarshal(rawSmall, &smallObj); err != nil {
+		t.Fatalf("unmarshal small: %v", err)
+	}
+	if _, hasOmitted := smallObj["diff_omitted"]; hasOmitted {
+		t.Fatalf("small diff must not set diff_omitted: %s", rawSmall)
+	}
+
+	// 2. Oversized diff exceeds MaxPermissionToolInputBytes -> diffs stripped,
+	//    diff_omitted=true and original_bytes > MaxPermissionToolInputBytes set.
+	hugeDiff := "+" + strings.Repeat("x", proto.MaxPermissionToolInputBytes+4096)
+	bigFiles := []codexFileChangeSummary{
+		{Path: "big.txt ", Kind: "update", MovePath: " moved.txt ", Diff: hugeDiff},
+	}
+	rawBig := marshalFileChangeToolInput(bigFiles, "huge edit", "/repo", "item-2")
+	if len(rawBig) == 0 {
+		t.Fatal("expected stripped tool_input to fit under cap")
+	}
+	var bigObj struct {
+		DiffOmitted   bool                     `json:"diff_omitted"`
+		OriginalBytes int                      `json:"original_bytes"`
+		Files         []codexFileChangeSummary `json:"files"`
+	}
+	if err := json.Unmarshal(rawBig, &bigObj); err != nil {
+		t.Fatalf("unmarshal big: %v", err)
+	}
+	if !bigObj.DiffOmitted {
+		t.Fatalf("expected diff_omitted=true when diffs were stripped, got %s", rawBig)
+	}
+	if bigObj.OriginalBytes <= proto.MaxPermissionToolInputBytes {
+		t.Fatalf("original_bytes = %d, want > %d", bigObj.OriginalBytes, proto.MaxPermissionToolInputBytes)
+	}
+	if len(bigObj.Files) != 1 || bigObj.Files[0].Diff != "" {
+		t.Fatalf("expected stripped diff, got %+v", bigObj.Files)
+	}
+	if bigObj.Files[0].Path != "big.txt " || bigObj.Files[0].MovePath != " moved.txt " {
+		t.Fatalf("whitespace in paths must be preserved verbatim, got %+v", bigObj.Files[0])
+	}
+
+	// 3. parseCodexFileChanges preserves paths with leading/trailing spaces verbatim.
+	parsed := parseCodexFileChanges([]json.RawMessage{
+		json.RawMessage(`{"path":" trailing.txt ","kind":{"type":"update","move_path":" dest.txt "},"diff":"+a"}`),
+	})
+	if len(parsed) != 1 || parsed[0].Path != " trailing.txt " || parsed[0].MovePath != " dest.txt " {
+		t.Fatalf("parseCodexFileChanges altered whitespace paths: %+v", parsed)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
@@ -1816,4 +1817,156 @@ func TestPermissionRegistrySubagentLifecycle(t *testing.T) {
 			t.Fatalf("cap rejection = (%+v, %v), want release/capacity_full", capRes, rpcErr)
 		}
 	})
+}
+
+func TestPermissionReleasedSubagentInvalidatedByCapacityBypassAndNewRequest(t *testing.T) {
+	reg := NewPermissionRegistry(PermissionRegistryOptions{
+		MaxPending:          1,
+		HoldTimeout:         5 * time.Second,
+		SubagentHoldTimeout: 5 * time.Second,
+	})
+	defer reg.Close()
+
+	const (
+		tok    = "tok_sub_reuse_guard_1234567890"
+		sessID = "sess-sub-reuse-1"
+		cmd    = "rm -rf ./tmp-work"
+		agType = "general-purpose"
+	)
+
+	// 1. Subagent A registers and is released to terminal.
+	doneA := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: tok,
+			SessionID:   sessID,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"` + cmd + `"}`),
+			AgentID:     "sub-a",
+			AgentType:   agType,
+			HoldSeconds: 30,
+		})
+		doneA <- res
+	}()
+	var reqAID string
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		if list := reg.List(); len(list) == 1 {
+			reqAID = list[0].ID
+			break
+		}
+	}
+	if reqAID == "" {
+		t.Fatal("expected request A to register")
+	}
+	if _, err := reg.Release(proto.PermissionReleaseParams{ID: reqAID}); err != nil {
+		t.Fatalf("Release(A): %v", err)
+	}
+	<-doneA
+
+	screen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command · from the " + agType + " agent",
+		"   " + cmd,
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	sem, ok := convo.ParseClaudePromptSemantic(screen)
+	if !ok {
+		t.Fatal("expected subagent screen to parse")
+	}
+	if st := reg.VerifyReleasedSubagent(reqAID, sessID, sem); st != convo.InstanceOK {
+		t.Fatalf("before bypass: VerifyReleasedSubagent = %q, want ok", st)
+	}
+
+	// 2. Fill the 1 pending slot with another request, then submit same-type
+	//    subagent request B which hits capacity_full and goes straight to terminal.
+	go func() {
+		_, _ = reg.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: "tok_other_filler_1234567890123",
+			SessionID:   "sess-filler",
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"echo filler"}`),
+			HoldSeconds: 30,
+		})
+	}()
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		if len(reg.List()) == 1 {
+			break
+		}
+	}
+	rawB, _ := json.Marshal(proto.PermissionRegisterParams{
+		LaunchToken: tok,
+		SessionID:   sessID,
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"` + cmd + `"}`),
+		AgentID:     "sub-b",
+		AgentType:   agType,
+		HoldSeconds: 30,
+	})
+	_, resB, rpcErr, done := reg.Admit(context.Background(), nil, rawB)
+	if !done || rpcErr != nil {
+		t.Fatalf("Admit(B) = (res=%+v, err=%v, done=%v), want immediate capacity_full release", resB, rpcErr, done)
+	}
+	// Stale released record A MUST now be invalidated so it cannot match B!
+	if st := reg.VerifyReleasedSubagent(reqAID, sessID, sem); st != convo.InstanceNotFound {
+		t.Fatalf("after capacity bypass B: VerifyReleasedSubagent(A) = %q, want not_found", st)
+	}
+
+	// 3. Also test: same AgentID registering a newer request invalidates its own
+	//    earlier released record immediately.
+	reg2 := NewPermissionRegistry(PermissionRegistryOptions{
+		MaxPending:          4,
+		HoldTimeout:         5 * time.Second,
+		SubagentHoldTimeout: 5 * time.Second,
+	})
+	defer reg2.Close()
+
+	doneC := make(chan struct{}, 1)
+	go func() {
+		_, _ = reg2.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: tok,
+			SessionID:   sessID,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"` + cmd + `"}`),
+			AgentID:     "sub-same",
+			AgentType:   agType,
+			HoldSeconds: 30,
+		})
+		doneC <- struct{}{}
+	}()
+	var reqCID string
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		if list := reg2.List(); len(list) == 1 {
+			reqCID = list[0].ID
+			break
+		}
+	}
+	if _, err := reg2.Release(proto.PermissionReleaseParams{ID: reqCID}); err != nil {
+		t.Fatalf("Release(C): %v", err)
+	}
+	<-doneC
+	if st := reg2.VerifyReleasedSubagent(reqCID, sessID, sem); st != convo.InstanceOK {
+		t.Fatalf("before new request from sub-same: VerifyReleasedSubagent = %q, want ok", st)
+	}
+	go func() {
+		_, _ = reg2.Register(context.Background(), nil, proto.PermissionRegisterParams{
+			LaunchToken: tok,
+			SessionID:   sessID,
+			ToolName:    "Bash",
+			ToolInput:   json.RawMessage(`{"command":"echo next"}`),
+			AgentID:     "sub-same",
+			AgentType:   agType,
+			HoldSeconds: 30,
+		})
+	}()
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		if len(reg2.List()) == 1 {
+			break
+		}
+	}
+	if st := reg2.VerifyReleasedSubagent(reqCID, sessID, sem); st != convo.InstanceNotFound {
+		t.Fatalf("after same AgentID registered newer request: VerifyReleasedSubagent(C) = %q, want not_found", st)
+	}
 }

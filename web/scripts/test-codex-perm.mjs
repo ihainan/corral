@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript-api'
 
-function toDataUrl(tsSource) {
+function toDataUrl(tsSource, isTsx = false) {
   const { outputText } = ts.transpileModule(tsSource, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
   })
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
@@ -15,7 +21,8 @@ Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, c
 globalThis.document = { documentElement: { lang: 'zh-CN' } }
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-const i18n = await import(toDataUrl(i18nSrc))
+const i18nUrl = toDataUrl(i18nSrc)
+const i18n = await import(i18nUrl)
 
 const permLogicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermLogic.ts', import.meta.url)), 'utf8')
 const permLogicUrl = toDataUrl(permLogicSrc)
@@ -26,7 +33,8 @@ const codexLogicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/codexP
   /from '\.\/structuredPermLogic'/g,
   `from '${permLogicUrl}'`,
 )
-const cx = await import(toDataUrl(codexLogicSrc))
+const codexLogicUrl = toDataUrl(codexLogicSrc)
+const cx = await import(codexLogicUrl)
 
 // 1. Chinese labels for Codex options & manifest scope items.
 i18n.setLang('zh-CN')
@@ -319,5 +327,152 @@ const workRunning = itemsRunning.find((x) => x.kind === 'work')
 assert.ok(workRunning && workRunning.busy)
 assert.equal(workRunning.live, true)
 assert.equal(workRunning.moving, true, 'step line must switch to moving=true (正在运行) after approval')
+
+// 12. B3: diff_omitted flag and original_bytes on oversized Codex file change.
+const fcOmitted = cx.parseCodexFileChangeRequest({
+  id: 'cx-omitted',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'huge.bin', kind: 'update' }],
+    reason: 'large change',
+    grant_root: '/home/alice/app',
+    diff_omitted: true,
+    original_bytes: 320000,
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(fcOmitted)
+assert.equal(fcOmitted.diffOmitted, true)
+assert.equal(fcOmitted.originalBytes, 320000)
+assert.equal(cx.codexFileChangeAllowsQuickApprove(fcOmitted), false)
+assert.equal(cx.codexFileChangeAllowsQuickApprove(fcView), true)
+assert.deepEqual(
+  fcOmitted.decisions.map((d) => d.behavior),
+  ['deny', 'cancel'],
+  '#4: diff_omitted view must exclude allow and allow_session decisions',
+)
+assert.ok(cardSrc.includes('改动太大，差异没有显示，已停用网页直接批准'), '#4: card must render Chinese diff-omitted warning')
+assert.ok(cardSrc.includes('在终端查看'), 'B3: card must provide View in terminal button in Chinese')
+assert.ok(cardSrc.includes('View in terminal'), 'B3: card must provide View in terminal button in English')
+
+// 12b. #4: Render CodexPermCard directly via renderToStaticMarkup to verify the
+// actual rendered HTML omits allow / allow_session when diff_omitted=true and
+// keeps them when diff_omitted=false.
+globalThis.__TEST_REACT__ = React
+const reactStubUrl = `data:text/javascript;base64,${Buffer.from(
+  `const React = globalThis.__TEST_REACT__
+export const createContext = React.createContext
+export const Fragment = React.Fragment
+export const useContext = React.useContext
+export const useEffect = React.useEffect
+export const useState = React.useState
+export default React
+`,
+).toString('base64')}`
+const apiStubUrl = `data:text/javascript;base64,${Buffer.from(
+  `export class ApiError extends Error { constructor(code, message) { super(message); this.code = code } }
+export const api = { post: async () => ({}) }
+export function errorText(e) { return String(e) }
+`,
+).toString('base64')}`
+const askCardStubUrl = `data:text/javascript;base64,${Buffer.from(
+  `const React = globalThis.__TEST_REACT__
+export function OwnBox() { return React.createElement('div') }
+`,
+).toString('base64')}`
+const showTerminalStubUrl = `data:text/javascript;base64,${Buffer.from(
+  `const React = globalThis.__TEST_REACT__
+export const ShowTerminal = React.createContext(null)
+`,
+).toString('base64')}`
+const codexCardRewritten =
+  `import React from '${reactStubUrl}'\n` +
+  cardSrc
+    .replace(/from 'react'/g, `from '${reactStubUrl}'`)
+    .replace(/from '\.\.\/api'/g, `from '${apiStubUrl}'`)
+    .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
+    .replace(/from '\.\/askCard'/g, `from '${askCardStubUrl}'`)
+    .replace(/from '\.\/showTerminal'/g, `from '${showTerminalStubUrl}'`)
+    .replace(/from '\.\/codexPermLogic'/g, `from '${codexLogicUrl}'`)
+    .replace(/from '\.\/structuredPermLogic'/g, `from '${permLogicUrl}'`)
+const { CodexPermissionCard } = await import(toDataUrl(codexCardRewritten, true))
+
+const omittedReqObj = {
+  id: 'cx-fc-omitted-render',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'src/huge.ts', kind: 'update' }],
+    reason: 'large change',
+    grant_root: '/home/alice/app',
+    diff_omitted: true,
+    original_bytes: 320000,
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+}
+const normalReqObj = {
+  id: 'cx-fc-normal-render',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'src/small.ts', kind: 'update', diff: '+const x = 1' }],
+    reason: 'small change',
+    grant_root: '/home/alice/app',
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+}
+
+i18n.setLang('zh-CN')
+const htmlOmittedZh = renderToStaticMarkup(
+  React.createElement(CodexPermissionCard, { sessionId: 's1', pane: 'w1:p1', request: omittedReqObj }),
+)
+assert.ok(htmlOmittedZh.includes('在终端查看'), '#4: omitted card must render View in terminal (zh)')
+assert.ok(htmlOmittedZh.includes('拒绝'), '#4: omitted card must still render Deny (zh)')
+assert.ok(htmlOmittedZh.includes('取消本轮'), '#4: omitted card must still render Cancel (zh)')
+assert.ok(!htmlOmittedZh.includes('>允许<'), '#4: omitted card must NOT render Allow button (zh)')
+assert.ok(!htmlOmittedZh.includes('本会话都允许'), '#4: omitted card must NOT render Allow for session button (zh)')
+
+const htmlNormalZh = renderToStaticMarkup(
+  React.createElement(CodexPermissionCard, { sessionId: 's1', pane: 'w1:p1', request: normalReqObj }),
+)
+assert.ok(htmlNormalZh.includes('>允许<'), '#4: normal file_change card must still render Allow button (zh)')
+assert.ok(htmlNormalZh.includes('本会话都允许'), '#4: normal file_change card must still render Allow for session button (zh)')
+
+i18n.setLang('en')
+const htmlOmittedEn = renderToStaticMarkup(
+  React.createElement(CodexPermissionCard, { sessionId: 's1', pane: 'w1:p1', request: omittedReqObj }),
+)
+assert.ok(htmlOmittedEn.includes('View in terminal'), '#4: omitted card must render View in terminal (en)')
+assert.ok(htmlOmittedEn.includes('>Deny<'), '#4: omitted card must still render Deny (en)')
+assert.ok(htmlOmittedEn.includes('>Cancel turn<'), '#4: omitted card must still render Cancel (en)')
+assert.ok(!htmlOmittedEn.includes('>Allow<'), '#4: omitted card must NOT render Allow button (en)')
+assert.ok(!htmlOmittedEn.includes('Allow for session'), '#4: omitted card must NOT render Allow for session button (en)')
+
+// 13. B4: file paths with leading/trailing whitespace must never be trimmed and must render visibly quoted.
+const fcSpace = cx.parseCodexFileChangeRequest({
+  id: 'cx-space',
+  agent_kind: 'codex',
+  tool_name: 'codex.file_change',
+  tool_input: {
+    files: [{ path: 'report.txt ', kind: 'update', move_path: ' final.txt  ' }],
+    reason: 'rename',
+    grant_root: '/home/alice/app',
+  },
+  created_at_ms: 1,
+  expires_at_ms: 0,
+})
+assert.ok(fcSpace)
+assert.equal(fcSpace.files.length, 1)
+assert.equal(fcSpace.files[0].path, 'report.txt ', 'B4: trailing whitespace in path must not be trimmed')
+assert.equal(fcSpace.files[0].movePath, ' final.txt  ', 'B4: leading/trailing whitespace in movePath must not be trimmed')
+assert.equal(cx.formatCodexFilePath('report.txt '), '"report.txt "', 'B4: edge whitespace path must be quoted')
+assert.equal(cx.formatCodexFilePath(' final.txt  '), '" final.txt  "', 'B4: movePath edge whitespace must be quoted')
+assert.equal(cx.formatCodexFilePath('src/normal.ts'), 'src/normal.ts', 'B4: normal path remains unquoted')
+assert.ok(cardSrc.includes('formatCodexFilePath('), 'B4: card must format file paths with formatCodexFilePath')
+assert.ok(cardSrc.includes("whiteSpace: 'pre-wrap'"), 'B4: card must preserve whitespace visually')
 
 console.log('test-codex-perm: ok')

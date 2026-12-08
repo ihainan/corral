@@ -197,14 +197,31 @@ type releasedSubagentEntry struct {
 	prompt      convo.ReleasedSubagentPrompt
 	launchToken string
 	target      permLaunchTarget
+	createdAtMs int64
 	consumed    bool
 	consumedAt  time.Time
 }
 
+type permOverflowReleaseState struct {
+	req      proto.PermissionRequestInfo
+	reason   string
+	started  time.Time
+	inFlight bool
+	done     bool
+	attempts int
+}
+
+const (
+	maxOverflowReleasePerHost  = 128
+	overflowReleaseStateTTL    = 10 * time.Minute
+	maxOverflowReleaseAttempts = 3
+)
+
 type permHostBucket struct {
-	pending          map[string]permPendingEntry
-	resolved         map[string]permResolvedRec
-	releasedSubagent map[string]releasedSubagentEntry
+	pending           map[string]permPendingEntry
+	resolved          map[string]permResolvedRec
+	releasedSubagent  map[string]releasedSubagentEntry
+	overflowReleasing map[string]permOverflowReleaseState
 }
 
 type permHookLookup struct {
@@ -418,28 +435,292 @@ func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
 	}
 }
 
+const (
+	// Gateway-independent pending approval limits (matches host corrald cap of 32).
+	maxGatewayPendingPerHost    = 32
+	maxGatewayPendingPerSession = 32
+
+	// Retention and hard cap for deleted-host tombstones in permHookStore.
+	deletedHostTTL        = time.Hour
+	maxDeletedHostMarkers = 4096
+)
+
 // permHookStore holds pending / recently resolved Claude Code PermissionRequest
 // hook records strictly scoped by each self-verifying launch token's
 // (ownerID, hostID, sessionID/tmux identity, pane). launches is a bounded cache
 // only (including in-process tmux $N/%N upgrades); routing verifies and decodes
 // tokens statelessly via signer so tokens survive gateway restarts.
 type permHookStore struct {
-	mu               sync.Mutex
-	signer           permTokenMAC
-	seq              uint64
-	launches         map[string]permLaunchTarget // bounded cache only; not required for routing
-	buckets          map[permScopeKey]*permHostBucket
-	deletedHosts     map[permScopeKey]struct{} // hosts removed via forgetHost; late syncs/events cannot recreate buckets
-	forgottenUserSeq map[int64]uint64          // seq at last forgetUser(ownerID); older sync snapshots are ignored
-	nowFn            func() time.Time
+	mu                   sync.Mutex
+	signer               permTokenMAC
+	seq                  uint64
+	launches             map[string]permLaunchTarget // bounded cache only; not required for routing
+	buckets              map[permScopeKey]*permHostBucket
+	deletedHosts         map[permScopeKey]time.Time // hosts removed via forgetHost; bounded and expired after deletedHostTTL
+	forgottenUserSeq     map[int64]uint64           // seq at last forgetUser(ownerID); older sync snapshots are ignored
+	maxPendingPerHost    int                        // overrideable in tests; defaults to maxGatewayPendingPerHost
+	maxPendingPerSession int                        // overrideable in tests; defaults to maxGatewayPendingPerSession
+	overflowRetryDelay   time.Duration              // overrideable in tests; defaults to 500ms
+	overflowReleaseFn    func(ctx context.Context, ownerID, hostID int64, reqID string) error
+	nowFn                func() time.Time
+}
+
+func (p *permHookStore) hostPendingCap() int {
+	if p != nil && p.maxPendingPerHost > 0 {
+		return p.maxPendingPerHost
+	}
+	return maxGatewayPendingPerHost
+}
+
+func (p *permHookStore) sessionPendingCap() int {
+	if p != nil && p.maxPendingPerSession > 0 {
+		return p.maxPendingPerSession
+	}
+	return maxGatewayPendingPerSession
+}
+
+func permSessionCapKey(req proto.PermissionRequestInfo) string {
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		return "oc:" + strings.TrimSpace(req.SessionID)
+	}
+	if tok := strings.TrimSpace(req.LaunchToken); tok != "" {
+		return "tok:" + tok
+	}
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		return "sid:" + sid
+	}
+	return "default"
+}
+
+// invalidatePriorReleasedSubagentLocked marks earlier active released subagent
+// records for the same AgentID as consumed when a newer request from that
+// subagent arrives (shared by both live events and permission.list snapshot sync).
+// When both records carry CreatedAtMs, older stale snapshots never invalidate a
+// newer released record.
+func (p *permHookStore) invalidatePriorReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, now time.Time) {
+	if b == nil || req.AgentID == "" || len(b.releasedSubagent) == 0 {
+		return
+	}
+	changed := false
+	for id, rel := range b.releasedSubagent {
+		if id == req.ID || rel.consumed || rel.prompt.AgentID != req.AgentID {
+			continue
+		}
+		if req.CreatedAtMs > 0 && rel.createdAtMs > 0 && req.CreatedAtMs < rel.createdAtMs {
+			continue
+		}
+		rel.consumed = true
+		rel.consumedAt = now
+		b.releasedSubagent[id] = rel
+		changed = true
+	}
+	if changed {
+		p.pruneReleasedSubagentLocked(b, now)
+	}
+}
+
+func (p *permHookStore) pruneOverflowReleaseLocked(b *permHostBucket, now time.Time) {
+	if b == nil || len(b.overflowReleasing) == 0 {
+		return
+	}
+	for id, st := range b.overflowReleasing {
+		if !st.inFlight && now.Sub(st.started) > overflowReleaseStateTTL {
+			delete(b.overflowReleasing, id)
+		}
+	}
+	if len(b.overflowReleasing) <= maxOverflowReleasePerHost {
+		return
+	}
+	type item struct {
+		id      string
+		done    bool
+		started time.Time
+	}
+	cands := make([]item, 0, len(b.overflowReleasing))
+	for id, st := range b.overflowReleasing {
+		if st.inFlight {
+			continue
+		}
+		cands = append(cands, item{id: id, done: st.done, started: st.started})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].done != cands[j].done {
+			return cands[i].done // evict finished markers before pending retries
+		}
+		if !cands[i].started.Equal(cands[j].started) {
+			return cands[i].started.Before(cands[j].started)
+		}
+		return cands[i].id < cands[j].id
+	})
+	excess := len(b.overflowReleasing) - maxOverflowReleasePerHost
+	for i := 0; i < len(cands) && excess > 0; i++ {
+		delete(b.overflowReleasing, cands[i].id)
+		excess--
+	}
+}
+
+// beginOverflowRelease registers or deduplicates a gateway-initiated release
+// for an overflowed permission request. Returns shouldStart=true only when no
+// release is currently in flight and the request has not already been released,
+// and shouldAudit=true only on the first overflow observation for req.ID.
+func (p *permHookStore) beginOverflowRelease(ownerID, hostID int64, req proto.PermissionRequestInfo, reason string) (shouldStart, shouldAudit bool) {
+	if ownerID <= 0 || hostID <= 0 || req.ID == "" {
+		return false, false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return false, false
+	}
+	b := p.bucketLocked(ownerID, hostID, true)
+	if rec, ok := b.resolved[req.ID]; ok && rec.reason != proto.PermissionReasonDisconnected {
+		delete(b.overflowReleasing, req.ID)
+		return false, false
+	}
+	if _, pending := b.pending[req.ID]; pending {
+		delete(b.overflowReleasing, req.ID)
+		return false, false
+	}
+	if b.overflowReleasing == nil {
+		b.overflowReleasing = make(map[string]permOverflowReleaseState)
+	}
+	p.pruneOverflowReleaseLocked(b, now)
+	if st, exists := b.overflowReleasing[req.ID]; exists {
+		if st.inFlight || st.done {
+			return false, false
+		}
+		st.inFlight = true
+		st.attempts++
+		st.started = now
+		b.overflowReleasing[req.ID] = st
+		return true, false
+	}
+	b.overflowReleasing[req.ID] = permOverflowReleaseState{
+		req:      req,
+		reason:   reason,
+		started:  now,
+		inFlight: true,
+		attempts: 1,
+	}
+	p.pruneOverflowReleaseLocked(b, now)
+	return true, true
+}
+
+func (p *permHookStore) finishOverflowRelease(ownerID, hostID int64, reqID string, succeeded bool) {
+	if ownerID <= 0 || hostID <= 0 || reqID == "" {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil || len(b.overflowReleasing) == 0 {
+		return
+	}
+	st, exists := b.overflowReleasing[reqID]
+	if !exists {
+		return
+	}
+	st.inFlight = false
+	if succeeded {
+		st.done = true
+	}
+	b.overflowReleasing[reqID] = st
+	p.pruneOverflowReleaseLocked(b, now)
+}
+
+func (p *permHookStore) isOverflowResolved(ownerID, hostID int64, reqID string) bool {
+	if ownerID <= 0 || hostID <= 0 || reqID == "" {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.isHostDeletedLocked(ownerID, hostID) {
+		return true
+	}
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil {
+		return false
+	}
+	if rec, ok := b.resolved[reqID]; ok && rec.reason != proto.PermissionReasonDisconnected {
+		return true
+	}
+	if _, ok := b.pending[reqID]; ok {
+		return true
+	}
+	return false
+}
+
+func (p *permHookStore) checkPendingCapLocked(b *permHostBucket, req proto.PermissionRequestInfo) string {
+	if b == nil {
+		return ""
+	}
+	if len(b.pending) >= p.hostPendingCap() {
+		return "host_pending_cap"
+	}
+	sessCap := p.sessionPendingCap()
+	key := permSessionCapKey(req)
+	count := 0
+	for _, ent := range b.pending {
+		if permSessionCapKey(ent.req) == key {
+			count++
+			if count >= sessCap {
+				return "session_pending_cap"
+			}
+		}
+	}
+	return ""
+}
+
+func (p *permHookStore) pruneDeletedHostsLocked(now time.Time) {
+	if len(p.deletedHosts) == 0 {
+		return
+	}
+	for k, at := range p.deletedHosts {
+		if now.Sub(at) > deletedHostTTL {
+			delete(p.deletedHosts, k)
+		}
+	}
+	if len(p.deletedHosts) <= maxDeletedHostMarkers {
+		return
+	}
+	type pair struct {
+		k  permScopeKey
+		at time.Time
+	}
+	all := make([]pair, 0, len(p.deletedHosts))
+	for k, at := range p.deletedHosts {
+		all = append(all, pair{k: k, at: at})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].at.Equal(all[j].at) {
+			return all[i].at.Before(all[j].at)
+		}
+		if all[i].k.ownerID != all[j].k.ownerID {
+			return all[i].k.ownerID < all[j].k.ownerID
+		}
+		return all[i].k.hostID < all[j].k.hostID
+	})
+	for i := 0; i < len(all)-maxDeletedHostMarkers; i++ {
+		delete(p.deletedHosts, all[i].k)
+	}
 }
 
 func (p *permHookStore) isHostDeletedLocked(ownerID, hostID int64) bool {
 	if p.deletedHosts == nil {
 		return false
 	}
-	_, deleted := p.deletedHosts[permScopeKey{ownerID: ownerID, hostID: hostID}]
-	return deleted
+	k := permScopeKey{ownerID: ownerID, hostID: hostID}
+	at, deleted := p.deletedHosts[k]
+	if !deleted {
+		return false
+	}
+	if p.now().Sub(at) > deletedHostTTL {
+		delete(p.deletedHosts, k)
+		return false
+	}
+	return true
 }
 
 func (p *permHookStore) now() time.Time {
@@ -881,6 +1162,7 @@ func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req prot
 					prompt:      prompt,
 					launchToken: req.LaunchToken,
 					target:      target,
+					createdAtMs: req.CreatedAtMs,
 				}
 			}
 		}
@@ -949,33 +1231,66 @@ func (p *permHookStore) consumeReleasedSubagent(ownerID, hostID int64, reqID str
 	return true
 }
 
+// invalidateReleasedSubagentForPane marks any unconsumed released subagent
+// records belonging to ctx that were released at or before before as consumed,
+// because the pane left waiting (meaning the terminal prompt was already answered).
+func (p *permHookStore) invalidateReleasedSubagentForPane(ctx permSessionCtx, before time.Time) {
+	if p == nil || ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
+	if b == nil || len(b.releasedSubagent) == 0 {
+		return
+	}
+	changed := false
+	for id, rel := range b.releasedSubagent {
+		if rel.consumed || rel.prompt.ReleasedAt.After(before) {
+			continue
+		}
+		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
+		if !matchesLaunchTarget(ctx, tgt) {
+			continue
+		}
+		rel.consumed = true
+		rel.consumedAt = now
+		b.releasedSubagent[id] = rel
+		changed = true
+	}
+	if changed {
+		p.pruneReleasedSubagentLocked(b, now)
+	}
+}
+
 func (p *permHookStore) upsertRequest(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) bool {
-	ok, _ := p.upsertRequestTracked(ownerID, hostID, req, target)
+	ok, _, _ := p.upsertRequestTracked(ownerID, hostID, req, target)
 	return ok
 }
 
-func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) (ok bool, isNew bool) {
+func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) (ok bool, isNew bool, capReason string) {
 	if ownerID <= 0 || hostID <= 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
-		return false, false
+		return false, false, ""
 	}
 	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
 		if strings.TrimSpace(req.SessionID) == "" {
-			return false, false
+			return false, false, ""
 		}
 		target = permLaunchTarget{OwnerID: ownerID, HostID: hostID}
 	} else if target.OwnerID != ownerID || target.HostID != hostID {
-		return false, false
+		return false, false, ""
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.isHostDeletedLocked(ownerID, hostID) {
-		return false, false
+		return false, false, ""
 	}
 	b := p.bucketLocked(ownerID, hostID, true)
 	if rec, alreadyResolved := b.resolved[req.ID]; alreadyResolved {
 		if rec.reason != proto.PermissionReasonDisconnected {
-			return false, false
+			return false, false, ""
 		}
 		// Transient SSH disconnect did not resolve the hook on the host.
 		delete(b.resolved, req.ID)
@@ -984,7 +1299,10 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 		prev.req = req
 		prev.target = target
 		b.pending[req.ID] = prev
-		return true, false
+		return true, false, ""
+	}
+	if reason := p.checkPendingCapLocked(b, req); reason != "" {
+		return false, false, reason
 	}
 	p.seq++
 	b.pending[req.ID] = permPendingEntry{
@@ -993,7 +1311,9 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 		addedSeq:   p.seq,
 		receivedAt: now,
 	}
-	return true, true
+	delete(b.overflowReleasing, req.ID)
+	p.invalidatePriorReleasedSubagentLocked(b, req, now)
+	return true, true, ""
 }
 
 func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionResolvedEventData, target permLaunchTarget) string {
@@ -1009,6 +1329,7 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	b := p.bucketLocked(ownerID, hostID, true)
 	ent, existed := b.pending[ev.ID]
 	delete(b.pending, ev.ID)
+	delete(b.overflowReleasing, ev.ID)
 	var req proto.PermissionRequestInfo
 	if existed {
 		req = ent.req
@@ -1046,6 +1367,11 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	return req.SessionID
 }
 
+type permSyncOverflow struct {
+	req    proto.PermissionRequestInfo
+	reason string
+}
+
 // syncHost reconciles pending requests for (ownerID, hostID) against a
 // permission.list snapshot whose collection began at syncBeforeSeq.
 //   - Requests previously marked disconnected are restored to pending if
@@ -1053,23 +1379,28 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 //   - Requests added via live events after syncBeforeSeq (addedSeq > syncBeforeSeq)
 //     are never closed by a stale snapshot taken before they arrived.
 func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq, syncBeforeSeq uint64) (changed []permLaunchTarget, changedOCSessions []string) {
+	ch, oc, _ := p.syncHostWithOverflow(ownerID, hostID, reqs, syncBeforeSeq)
+	return ch, oc
+}
+
+func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resolvedLaunchReq, syncBeforeSeq uint64) (changed []permLaunchTarget, changedOCSessions []string, overflow []permSyncOverflow) {
 	if ownerID <= 0 || hostID <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.isHostDeletedLocked(ownerID, hostID) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if p.forgottenUserSeq != nil {
 		if fseq := p.forgottenUserSeq[ownerID]; fseq > 0 && syncBeforeSeq < fseq {
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	b := p.bucketLocked(ownerID, hostID, len(reqs) > 0)
 	if b == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	live := make(map[string]resolvedLaunchReq, len(reqs))
 	for _, item := range reqs {
@@ -1108,7 +1439,11 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 			addChanged(oldEnt.req, oldEnt.target)
 		}
 	}
-	for id, item := range live {
+	for _, item := range reqs {
+		id := item.req.ID
+		if id == "" || !proto.ValidPermissionToolName(item.req.ToolName) {
+			continue
+		}
 		if rec, resolved := b.resolved[id]; resolved {
 			if rec.reason != proto.PermissionReasonDisconnected {
 				continue
@@ -1122,6 +1457,10 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 			b.pending[id] = prev
 			continue
 		}
+		if capReason := p.checkPendingCapLocked(b, item.req); capReason != "" {
+			overflow = append(overflow, permSyncOverflow{req: item.req, reason: capReason})
+			continue
+		}
 		p.seq++
 		b.pending[id] = permPendingEntry{
 			req:        item.req,
@@ -1129,10 +1468,18 @@ func (p *permHookStore) syncHost(ownerID, hostID int64, reqs []resolvedLaunchReq
 			addedSeq:   p.seq,
 			receivedAt: now,
 		}
+		delete(b.overflowReleasing, id)
+		p.invalidatePriorReleasedSubagentLocked(b, item.req, now)
 		addChanged(item.req, item.target)
 	}
+	// Drop finished overflow markers for requests no longer present on the host.
+	for id, st := range b.overflowReleasing {
+		if _, stillLive := live[id]; !stillLive && !st.inFlight {
+			delete(b.overflowReleasing, id)
+		}
+	}
 	p.pruneResolvedLocked(b, now)
-	return changed, changedOCSessions
+	return changed, changedOCSessions, overflow
 }
 
 func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []permLaunchTarget, affectedOCSessions []string) {
@@ -1146,7 +1493,16 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 		return nil, nil
 	}
 	b := p.bucketLocked(ownerID, hostID, false)
-	if b == nil || len(b.pending) == 0 {
+	if b == nil {
+		return nil, nil
+	}
+	for id, st := range b.overflowReleasing {
+		if st.inFlight {
+			st.inFlight = false
+			b.overflowReleasing[id] = st
+		}
+	}
+	if len(b.pending) == 0 {
 		return nil, nil
 	}
 	ocSeen := make(map[string]struct{})
@@ -1177,14 +1533,16 @@ func (p *permHookStore) forgetHost(ownerID, hostID int64) {
 	if p == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
+	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.seq++
 	key := permScopeKey{ownerID: ownerID, hostID: hostID}
 	if p.deletedHosts == nil {
-		p.deletedHosts = make(map[permScopeKey]struct{})
+		p.deletedHosts = make(map[permScopeKey]time.Time)
 	}
-	p.deletedHosts[key] = struct{}{}
+	p.deletedHosts[key] = now
+	p.pruneDeletedHostsLocked(now)
 	delete(p.buckets, key)
 	for tok, tgt := range p.launches {
 		if tgt.OwnerID == ownerID && tgt.HostID == hostID {
@@ -1624,6 +1982,89 @@ func (s *Server) wakeResolvedPermission(ownerID, hostID int64, req proto.Permiss
 	s.wakeMatchingPermissionSessions(tgt)
 }
 
+func isOverflowReleaseDoneErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not_found") || strings.Contains(low, "not found") || strings.Contains(low, "already")
+}
+
+func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.PermissionRequestInfo, capReason string) {
+	if s == nil || req.ID == "" {
+		return
+	}
+	shouldStart, shouldAudit := s.permHooks.beginOverflowRelease(ownerID, hostID, req, capReason)
+	if !shouldStart {
+		return
+	}
+	agentKind := proto.NormalizePermissionAgentKind(req.AgentKind)
+	if shouldAudit {
+		if s.log != nil {
+			s.log.Warn("gateway pending permission cap reached; releasing to terminal",
+				"user_id", ownerID,
+				"host_id", hostID,
+				"request_id", req.ID,
+				"agent", agentKind,
+				"tool", req.ToolName,
+				"reason", capReason,
+			)
+		}
+		if s.store != nil {
+			go func() {
+				actx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+				defer cancel()
+				uid := ownerID
+				target := fmt.Sprintf("host %d", hostID)
+				if h, err := s.store.Host(actx, ownerID, hostID); err == nil && h != nil {
+					target = hostTarget(h)
+				}
+				_ = s.store.Audit(actx, &uid, "", "session.permission_overflow", target, "", map[string]any{
+					"request_id": req.ID,
+					"agent":      agentKind,
+					"tool":       req.ToolName,
+					"reason":     capReason,
+				})
+			}()
+		}
+	}
+	releaseFn := s.permHooks.overflowReleaseFn
+	if releaseFn == nil {
+		if s.corrald == nil {
+			s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, false)
+			return
+		}
+		releaseFn = func(ctx context.Context, uid, hid int64, id string) error {
+			_, err := s.corrald.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
+			return err
+		}
+	}
+	retryDelay := s.permHooks.overflowRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 500 * time.Millisecond
+	}
+	go func() {
+		succeeded := false
+		for attempt := 0; attempt < maxOverflowReleaseAttempts; attempt++ {
+			if s.closed.Load() || s.permHooks.isOverflowResolved(ownerID, hostID, req.ID) {
+				succeeded = true
+				break
+			}
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := releaseFn(rctx, ownerID, hostID, req.ID)
+			cancel()
+			if isOverflowReleaseDoneErr(err) {
+				succeeded = true
+				break
+			}
+			if attempt+1 < maxOverflowReleaseAttempts {
+				time.Sleep(retryDelay * time.Duration(1<<attempt))
+			}
+		}
+		s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, succeeded)
+	}()
+}
+
 func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.PermissionRequestInfo) {
 	if s == nil || len(refs) == 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 		return
@@ -1636,7 +2077,12 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 			if ref.UserID <= 0 || ref.HostID <= 0 || !s.openCodePermissionAllowed(ref.UserID, ref.HostID) {
 				continue
 			}
-			if stored, _ := s.permHooks.upsertRequestTracked(ref.UserID, ref.HostID, req, permLaunchTarget{}); stored {
+			stored, _, capReason := s.permHooks.upsertRequestTracked(ref.UserID, ref.HostID, req, permLaunchTarget{})
+			if capReason != "" {
+				s.handlePermissionOverflow(ref.UserID, ref.HostID, req, capReason)
+				continue
+			}
+			if stored {
 				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, req.SessionID)
 			}
 		}
@@ -1648,7 +2094,11 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 		// terminal dialog handles it and no unrelated user/session ever sees it.
 		return
 	}
-	stored, isNew := s.permHooks.upsertRequestTracked(tgt.OwnerID, tgt.HostID, req, tgt)
+	stored, isNew, capReason := s.permHooks.upsertRequestTracked(tgt.OwnerID, tgt.HostID, req, tgt)
+	if capReason != "" {
+		s.handlePermissionOverflow(tgt.OwnerID, tgt.HostID, req, capReason)
+		return
+	}
 	if !stored {
 		return
 	}
@@ -1718,7 +2168,10 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 				items = append(items, resolvedLaunchReq{req: ocReq})
 			}
 		}
-		changed, changedOCSessions := s.permHooks.syncHost(ref.UserID, ref.HostID, items, syncSeq)
+		changed, changedOCSessions, overflow := s.permHooks.syncHostWithOverflow(ref.UserID, ref.HostID, items, syncSeq)
+		for _, ov := range overflow {
+			s.handlePermissionOverflow(ref.UserID, ref.HostID, ov.req, ov.reason)
+		}
 		for _, tgt := range changed {
 			s.wakeMatchingPermissionSessions(tgt)
 		}
@@ -1739,6 +2192,7 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 		}
 		s.codexPerms.onHostDisconnected(ref.UserID, ref.HostID)
 		s.ocBridgeNudge.forgetHost(ref.UserID, ref.HostID)
+		s.waitAlerts.endPermHost(ref.UserID, ref.HostID)
 		affected, affectedOCSessions := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
@@ -2018,6 +2472,171 @@ func formatPermNotifySummary(toolName string, toolInput json.RawMessage) (en, zh
 	return toolName, toolName
 }
 
+// isFileWritePermTool reports whether toolName modifies file contents.
+func isFileWritePermTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "write", "edit", "multiedit", "notebookedit",
+		"codex.file_change", "apply_patch", "patch",
+		"str_replace", "str_replace_editor",
+		"create_file", "write_file", "edit_file":
+		return true
+	default:
+		return false
+	}
+}
+
+// isFileWriteScreenTool reports whether a screen-parsed permission tool header
+// represents a file-writing or file-editing tool.
+func isFileWriteScreenTool(screenTool string) bool {
+	st := strings.ToLower(strings.TrimSpace(screenTool))
+	if st == "" {
+		return false
+	}
+	if isFileWritePermTool(st) {
+		return true
+	}
+	for _, pfx := range []string{"edit", "write", "update file", "file edit", "create file", "overwrite file", "notebookedit", "edit notebook", "multiedit"} {
+		if strings.HasPrefix(st, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// permNotifyRendered carries the dedicated content/diff actually rendered in a
+// notification body (distinct from tool name / file path summary) along with
+// explicit truncation and secret-masking flags.
+type permNotifyRendered struct {
+	ContentEn string
+	ContentZh string
+	Truncated bool
+	Masked    bool
+}
+
+// permNotifyAllowsQuickApprove checks whether a notification safely renders
+// enough information to attach a quick-approve ("Allow") button:
+//   - If tool_input sets diff_omitted=true (e.g. oversized Codex file change),
+//     quick-approve is always suppressed.
+//   - For file-modifying tools (Write, Edit, MultiEdit, NotebookEdit, etc.),
+//     quick-approve is allowed ONLY when the dedicated rendered content/diff
+//     fields (both EN and ZH) match the complete unclipped, unmasked content
+//     or diff verbatim. Filename-only summaries pass an empty permNotifyRendered
+//     and therefore NEVER qualify, even if the content happens to be a substring
+//     of the file path.
+func permNotifyAllowsQuickApprove(toolName string, toolInput json.RawMessage, rendered permNotifyRendered) bool {
+	var fields map[string]any
+	if len(toolInput) > 0 {
+		_ = json.Unmarshal(toolInput, &fields)
+	}
+	if fields != nil {
+		if omitted, ok := fields["diff_omitted"].(bool); ok && omitted {
+			return false
+		}
+	}
+	if !isFileWritePermTool(toolName) {
+		return true
+	}
+	if len(fields) == 0 || rendered.Truncated || rendered.Masked {
+		return false
+	}
+	normCRLF := func(s string) string {
+		return strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	renEn := normCRLF(rendered.ContentEn)
+	renZh := normCRLF(rendered.ContentZh)
+	if renEn == "" || renZh == "" {
+		return false
+	}
+	exactContent := func(raw string) bool {
+		exp := normCRLF(raw)
+		if strings.TrimSpace(exp) == "" {
+			return false
+		}
+		if maskSecrets(exp) != exp {
+			return false
+		}
+		return renEn == exp && renZh == exp
+	}
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "write", "write_file", "create_file":
+		content, ok := fields["content"].(string)
+		return ok && exactContent(content)
+	case "edit", "edit_file", "str_replace", "str_replace_editor":
+		if diff, ok := fields["diff"].(string); ok && strings.TrimSpace(diff) != "" {
+			return exactContent(diff)
+		}
+		newStr, hasNew := fields["new_string"].(string)
+		if !hasNew {
+			newStr, hasNew = fields["new_str"].(string)
+		}
+		if !hasNew || strings.TrimSpace(newStr) == "" {
+			return false
+		}
+		oldStr, hasOld := fields["old_string"].(string)
+		if !hasOld {
+			oldStr, _ = fields["old_str"].(string)
+		}
+		expected := newStr
+		if strings.TrimSpace(oldStr) != "" {
+			expected = oldStr + "\n---\n" + newStr
+		}
+		return exactContent(expected)
+	case "notebookedit":
+		src, ok := fields["new_source"].(string)
+		return ok && exactContent(src)
+	case "multiedit":
+		edits, ok := fields["edits"].([]any)
+		if !ok || len(edits) == 0 {
+			return false
+		}
+		parts := make([]string, 0, len(edits))
+		for _, item := range edits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			ns, ok := m["new_string"].(string)
+			if !ok || strings.TrimSpace(ns) == "" {
+				return false
+			}
+			os, _ := m["old_string"].(string)
+			if strings.TrimSpace(os) != "" {
+				parts = append(parts, os+"\n---\n"+ns)
+			} else {
+				parts = append(parts, ns)
+			}
+		}
+		return exactContent(strings.Join(parts, "\n===\n"))
+	case "codex.file_change":
+		files, ok := fields["files"].([]any)
+		if !ok || len(files) == 0 {
+			return false
+		}
+		parts := make([]string, 0, len(files))
+		for _, item := range files {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			diff, ok := m["diff"].(string)
+			if !ok || strings.TrimSpace(diff) == "" {
+				return false
+			}
+			parts = append(parts, diff)
+		}
+		return exactContent(strings.Join(parts, "\n===\n"))
+	case "apply_patch", "patch":
+		for _, k := range []string{"patch", "diff", "input"} {
+			if s, ok := fields[k].(string); ok && strings.TrimSpace(s) != "" {
+				return exactContent(s)
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // notifySubagentPermissionRequest dispatches a "waiting for you" Web Push /
 // webhook notification when a subagent PermissionRequest is registered and held
 // (while held, Claude Code shows nothing in the terminal so screen-based
@@ -2163,9 +2782,12 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 
 	// Wire push quick-reply actions (Allow / Deny) for ordinary tool approvals
 	// when the full summary is displayed verbatim without secret masking or
-	// clipping; AskUserQuestion and clipped/masked approvals open the conversation.
+	// clipping AND (for file-modifying tools like Write/Edit/MultiEdit/NotebookEdit)
+	// the notification body includes the complete written content/diff (never
+	// allowing blind approval from a filename-only summary or diff-omitted payload).
 	if req.ToolName != "AskUserQuestion" && !prefs.NotifyTitleOnly &&
-		rawEn != "" && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) {
+		rawEn != "" && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) &&
+		permNotifyAllowsQuickApprove(req.ToolName, req.ToolInput, permNotifyRendered{}) {
 		wait := s.waitAlerts.begin(tag)
 		// Re-check pending right after begin in case resolved concurrently.
 		if lookup, found := s.permHooks.lookup(tgt.OwnerID, tgt.HostID, req.ID); !found || !lookup.pending {

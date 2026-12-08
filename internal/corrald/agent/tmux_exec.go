@@ -282,6 +282,17 @@ func (e *TmuxExecutor) CapturePane(ctx context.Context, paneID string, ansi bool
 	return e.run(ctx, args, nil, maxTmuxCaptureBytes)
 }
 
+// CapturePaneJoined runs `tmux -u capture-pane -p -J -t <paneID>`, joining
+// only terminal soft-wrapped lines while keeping real newlines intact.
+func (e *TmuxExecutor) CapturePaneJoined(ctx context.Context, paneID string) ([]byte, error) {
+	assertDeclaredRead(proto.ReadPaneScreenTmux)
+	if !tmuxPaneIDRe.MatchString(paneID) {
+		return nil, fmt.Errorf("invalid tmux pane id %q", paneID)
+	}
+	args := e.withSocket("-u", "capture-pane", "-p", "-J", "-t", paneID)
+	return e.run(ctx, args, nil, maxTmuxCaptureBytes)
+}
+
 // SendKey runs `tmux send-keys -t <paneID> <key>` under a declared action capability.
 func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key string) error {
 	assertDeclaredAction(actionCap)
