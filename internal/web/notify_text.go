@@ -760,7 +760,7 @@ var (
 // prompt, or an agent status bar (Antigravity, Claude Code, Codex).
 func isHintOrStatus(agent, l string) bool {
 	trimmed := strings.TrimSpace(l)
-	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
+	if trimmed == "" || waitBorder.MatchString(l) || waitRuleLine.MatchString(l) || isAskRule(l) || agyRule.MatchString(l) || convo.IsMenuPreviewTruncationLine(l) {
 		return true
 	}
 	if statusEmptyPrompt.MatchString(l) {
@@ -912,7 +912,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	var q []string
 	top := false
 	for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
-		if waitRuleLine.MatchString(lines[i]) || agyRule.MatchString(lines[i]) {
+		if waitRuleLine.MatchString(lines[i]) || isAskRule(lines[i]) || agyRule.MatchString(lines[i]) {
 			top = true
 			break
 		}

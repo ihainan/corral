@@ -700,3 +700,41 @@ func TestParseChoiceMenuClaudeMultiSelectSubmit(t *testing.T) {
 		}
 	})
 }
+
+func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
+	baseLines := []string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →",
+		"",
+		"Review your answers",
+		"",
+		"  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理",
+		"  │   并写处理说明」，要不要删？",
+		"    → 标记已处理并写处理说明",
+		"    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。",
+		"  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+		"    → 保留 (Recommended)",
+		"",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	for _, border := range []string{
+		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"─────────────────────────────────────────────────────── my-feature-session ─",
+		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━",
+	} {
+		screen := strings.Join(append(append([]string(nil), baseLines...), border), "\n")
+		m, ok := ParseChoiceMenuFor("claude", screen)
+		if !ok {
+			t.Fatalf("ParseChoiceMenuFor failed with border %q", border)
+		}
+		if len(m.Options) != 2 || m.Options[0].Label != "Submit answers" || m.Options[1].Label != "Cancel" || m.Selected != 0 {
+			t.Fatalf("unexpected menu for %q: %+v", border, m)
+		}
+	}
+	// Plain trailing text (no border dashes) must still be rejected.
+	bad := strings.Join(append(append([]string(nil), baseLines...), "ZGCAI 两院内部博客系统"), "\n")
+	if m, ok := ParseChoiceMenuFor("claude", bad); ok {
+		t.Fatalf("arbitrary trailing line must not parse as menu: %+v", m)
+	}
+}

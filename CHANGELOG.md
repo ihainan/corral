@@ -6,6 +6,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 ## [Unreleased]
 
 ### Fixed
+- Claude Code's **Review your answers** page fell back to the terminal view when the session name was shown in the input box's bottom border (a titled rule such as `──── my-session ─`). The screen parsers in the web app, the gateway and `corrald` now treat a titled rule with dashes on both ends as decoration, with tests for Chinese and English titles and thick borders. The inline fallback terminal no longer leaves a dark strip on the right (it reclaims the scrollbar gutter on every device; the main terminal keeps it with a mouse, where the scrollbar would cover the last column) or blank rows at the top.
 - Messages to Devin (and Antigravity, OpenCode) in herdr were refused as "its input is not seen": a full-screen program has no scrollback, and herdr answers a "recent" read of it with nothing. Corral now reads its screen when the tail comes back blank.
 
 ### Upgrade notes

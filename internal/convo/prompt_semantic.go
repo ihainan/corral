@@ -94,8 +94,9 @@ type PromptSemantic struct {
 }
 
 var (
-	semSolidRuleRe      = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
-	semDashRuleRe       = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
+	semSolidRuleRe       = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
+	semSolidTitledRuleRe = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
+	semDashRuleRe        = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
 	semAnyRuleRe        = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
 	semBoxTopRe         = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
 	semBoxBotRe         = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
@@ -235,13 +236,17 @@ func (p *PromptSemantic) SummaryJSON() string {
 	return string(b)
 }
 
+func isSemSolidTitledRule(l string) bool {
+	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && semSolidTitledRuleRe.MatchString(l)
+}
+
 // findClaudeInputBox detects a fenced Claude Code input prompt box:
 // solid rule, then a ❯ line (NOT a numbered choice row like "❯ 1. Yes"),
 // followed within a few lines by another solid rule.
 func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
 	n := len(lines)
 	for i := n - 1; i >= 2; i-- {
-		if !semSolidRuleRe.MatchString(lines[i]) {
+		if !semSolidRuleRe.MatchString(lines[i]) && !isSemSolidTitledRule(lines[i]) {
 			continue
 		}
 		// Look up to 8 lines above for the matching top solid rule containing
@@ -309,7 +314,7 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if trimmed == "" {
 		return false
 	}
-	if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
+	if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) {
 		return false
 	}
 	if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
@@ -497,7 +502,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			}
 			break
 		}
-		if semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
+		if semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) || semBoxBotRe.MatchString(l) || semMultiTabRe.MatchString(l) || semLoneTabRe.MatchString(l) || semReviewHdRe.MatchString(l) {
 			break
 		}
 		if semHintLineRe.MatchString(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) {
@@ -591,7 +596,7 @@ func findNearestOptionAbove(lines []string, from, floor int) int {
 		if semOptLineRe.MatchString(l) {
 			return j
 		}
-		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+		if strings.TrimSpace(l) == "" || semAnyRuleRe.MatchString(l) || isMenuTitledRule(l) || semBoxTopRe.MatchString(l) {
 			return -1
 		}
 	}
@@ -617,7 +622,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	ruleIdx := -1
 	for j := firstOptLine - 1; j >= lim; j-- {
 		l := lines[j]
-		if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+		if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
 			start = j + 1
 			ruleIdx = j
 			break
@@ -645,7 +650,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			upperStart := upperLim
 			for j := ruleIdx - 1; j >= upperLim; j-- {
 				l := lines[j]
-				if semSolidRuleRe.MatchString(l) || semBoxTopRe.MatchString(l) {
+				if semSolidRuleRe.MatchString(l) || isSemSolidTitledRule(l) || semBoxTopRe.MatchString(l) {
 					upperStart = j + 1
 					break
 				}

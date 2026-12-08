@@ -22,6 +22,7 @@ import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
+import { trimPlainLines } from './ansi'
 
 interface Screen {
   text: string
@@ -507,7 +508,10 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
           {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
-                {screen ? shown ? <ScreenText lines={shown.split('\n')} /> : t('reply.blank') : t('common.loading')}
+                {screen ? (() => {
+                  const trimmed = trimPlainLines(shown.split('\n'))
+                  return trimmed.length ? <ScreenText lines={trimmed} /> : t('reply.blank')
+                })() : t('common.loading')}
               </pre>
               <button type="button" className={'icon-btn reply-refresh' + (reading ? ' reading' : '')} onClick={() => void load()} disabled={busy || reading} aria-label={t('reply.refresh')} title={t('reply.refresh')}>
                 <RotateCw size={16} />
@@ -1131,7 +1135,7 @@ export function InlineReply({
   const needScreen = !!screen && !block && !cx && !dv && !folds(screen) && !logged
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   const screenLines = screen ? screen.text.split('\n') : []
-  const linesShown = needScreen ? screenLines : screenLines.slice(-shownLines)
+  const linesShown = trimPlainLines(needScreen ? screenLines : screenLines.slice(-shownLines))
   const screenBox = (
     // (What is asked could not be told apart on the screen: the screen itself;
     // read again from a button over it that says so, not one over its words.)

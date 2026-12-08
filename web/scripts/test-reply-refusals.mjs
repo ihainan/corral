@@ -169,6 +169,7 @@ async function runInlineRefusalScenario(errToThrow) {
     LoadError: () => null,
     Asked: () => null,
     ScreenText: () => null,
+    trimPlainLines: (ls) => ls,
     PanelWindow: () => null,
     AskHookHint: () => null,
     AskPanel: () => null,

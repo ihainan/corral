@@ -61,6 +61,7 @@ var (
 	menuMoreLineRe    = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
 	menuKeyHintRe     = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])`)
 	menuHintOrBlankRe = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
+	menuTitledRuleRe  = regexp.MustCompile(`^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$`)
 	menuBetweenRuleRe = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
 	menuCursorFootRe  = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
 	menuCursorRowRe   = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
@@ -318,12 +319,16 @@ func stripMenuPreviewLine(line string, allowTop, allowBot, allowBody bool) (left
 	return "", "", false
 }
 
+func isMenuTitledRule(l string) bool {
+	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") && menuTitledRuleRe.MatchString(l)
+}
+
 func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
 	l := lines[i]
 	if strings.TrimSpace(l) == "" {
 		return true
 	}
-	if menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) {
+	if menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) || isMenuTitledRule(l) {
 		return true
 	}
 	if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuScrollNoteRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
@@ -577,7 +582,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				continue
 			}
 		}
-		if !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
+		if !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) && !isMenuTitledRule(l) {
 			break
 		}
 		end--
@@ -721,7 +726,7 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 			footerIdx = i
 			break
 		}
-		if !menuHintOrBlankRe.MatchString(lines[i]) {
+		if !menuHintOrBlankRe.MatchString(lines[i]) && !isMenuTitledRule(lines[i]) {
 			break
 		}
 	}

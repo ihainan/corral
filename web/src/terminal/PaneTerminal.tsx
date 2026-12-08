@@ -14,9 +14,10 @@ import type { PanelLive } from './PanelWindow'
 import { PanelTouchKeys } from './panelTouchKeys'
 import { classifyPaneWsMessage } from './paneWsMsg'
 import { handleTerminalCopyShortcut } from './copyShortcut'
+import { fitToEdge } from './fit'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { remeasureTerminalOnFontLoad } from './termFont'
-import { createTerminalKeyGate, isTerminalBeforeInput, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
+import { createTerminalKeyGate, isTerminalBeforeInput, measurePtyBlankTrim, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -62,8 +63,10 @@ export function PaneTerminal({
 }) {
   const prefs = usePrefs()
   const toast = useToast()
-  // (The main view's colours: the person's terminal scheme, which follows the page's light or dark — read anew on each.)
-  const mainScheme = live?.main ? termScheme() : null
+  // (The main view's colours follow the user's terminal scheme; inline panels
+  // also honour dark terminal schemes so padding and viewport match the pane.)
+  const currentScheme = termScheme()
+  const mainScheme = live?.main ? currentScheme : currentScheme.dark ? currentScheme : null
   const schemeId = mainScheme ? mainScheme.id : ''
   const screenId = useId()
   const hostRef = useRef<HTMLDivElement>(null)
@@ -73,6 +76,7 @@ export function PaneTerminal({
   const [status, setStatus] = useState<'connecting' | 'open' | 'closed' | 'channels_busy'>('connecting')
   const [taking, setTaking] = useState(false)
   const [connSeq, setConnSeq] = useState(0)
+  const [blankTrim, setBlankTrim] = useState<{ topPx: number; clipHeight?: number }>({ topPx: 0 })
 
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
@@ -148,6 +152,7 @@ export function PaneTerminal({
     const el = hostRef.current
     if (!el) return
     const main = !!liveRef.current?.main
+    const mountScheme = termScheme()
     const fontSize = main ? prefs.fontSize : Math.max(11, Math.min(16, prefs.fontSize - 1))
     const term = new Terminal({
       fontFamily: FONT_STACK,
@@ -157,7 +162,7 @@ export function PaneTerminal({
       scrollback: 3000,
       allowProposedApi: true,
       macOptionIsMeta: prefs.optionIsMeta,
-      theme: main ? termScheme().theme : PANEL_THEME,
+      theme: main || mountScheme.dark ? mountScheme.theme : PANEL_THEME,
       linkHandler: { activate: (e, uri) => openTerminalLink(uri, e) },
     })
     appliedPrefsRef.current = { fontSize, optionIsMeta: prefs.optionIsMeta, schemeId }
@@ -167,6 +172,7 @@ export function PaneTerminal({
       openTerminalLink(uri, e)
     })
     term.loadAddon(fit)
+    fitToEdge(fit, term, { anyPointer: !main })
     term.loadAddon(uni)
     term.loadAddon(links)
     term.unicode.activeVersion = '11'
@@ -246,13 +252,36 @@ export function PaneTerminal({
 
     termRef.current = term
     fitRef.current = fit
+    setBlankTrim({ topPx: 0 })
+    const updateBlankTrim = () => {
+      if (liveRef.current?.main) return
+      const tRef = termRef.current
+      const host = hostRef.current
+      if (!tRef || !host || host.clientHeight <= 0) return
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const cellH: number | undefined = (tRef as any)._core?._renderService?.dimensions?.css?.cell?.height
+      if (!cellH || cellH <= 0) return
+      const { topRows, bottomRows } = measurePtyBlankTrim(tRef.buffer?.active, tRef.rows)
+      const topPx = Math.floor(topRows * cellH)
+      const botPx = Math.floor(bottomRows * cellH)
+      const minH = Math.min(host.clientHeight, Math.ceil(cellH * 4))
+      const clipHeight = topPx > 0 || botPx > 0 ? Math.max(minH, Math.round(host.clientHeight - topPx - botPx)) : undefined
+      setBlankTrim((prev) => (prev.topPx === topPx && prev.clipHeight === clipHeight ? prev : { topPx, clipHeight }))
+    }
+    const writeParsedSub = !main ? term.onWriteParsed?.(updateBlankTrim) : undefined
+    const scrollSub = !main ? term.onScroll?.(updateBlankTrim) : undefined
+    const cursorSub = !main ? term.onCursorMove?.(updateBlankTrim) : undefined
+    const resizeSub = !main ? term.onResize?.(updateBlankTrim) : undefined
     syncFit(false)
     const stopFontWatch = remeasureTerminalOnFontLoad(
       term,
       FONT_STACK,
       fontSize,
       () => termRef.current === term,
-      () => syncFit(true),
+      () => {
+        syncFit(true)
+        updateBlankTrim()
+      },
     )
 
     const act = paneFocusAction({
@@ -278,6 +307,10 @@ export function PaneTerminal({
       stopFontWatch()
       clearTimeout(fitTimer)
       ro.disconnect()
+      writeParsedSub?.dispose()
+      scrollSub?.dispose()
+      cursorSub?.dispose()
+      resizeSub?.dispose()
       keyGate.reset()
       dataSub.dispose()
       osc52Sub.dispose()
@@ -327,7 +360,8 @@ export function PaneTerminal({
     appliedPrefsRef.current = { fontSize, optionIsMeta: prefs.optionIsMeta, schemeId }
     term.options.fontSize = fontSize
     term.options.macOptionIsMeta = prefs.optionIsMeta
-    if (main) term.options.theme = termScheme().theme
+    const nextScheme = termScheme()
+    term.options.theme = main || nextScheme.dark ? nextScheme.theme : PANEL_THEME
     syncFit(true)
   }, [prefs.fontSize, prefs.optionIsMeta, schemeId, syncFit])
 
@@ -522,16 +556,22 @@ export function PaneTerminal({
           )}
         </div>
       )}
-      {/* (The main view's ground in its scheme's colour, round its rows: no band of the page's round it.) */}
+      {/* (Ground in the terminal's own background so padding and sub-cell margins never show a contrasting strip.) */}
       <div className="convo-pty-wrap" style={mainScheme ? { background: mainScheme.theme.background } : undefined}>
         <div
-          ref={hostRef}
-          className="convo-pty-term"
-          onMouseDown={() => termRef.current?.focus()}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') e.stopPropagation()
-          }}
-        />
+          className="convo-pty-clip"
+          style={!live?.main && blankTrim.clipHeight ? { height: `${blankTrim.clipHeight}px` } : undefined}
+        >
+          <div
+            ref={hostRef}
+            className="convo-pty-term"
+            style={!live?.main && blankTrim.topPx ? { marginTop: `-${blankTrim.topPx}px` } : undefined}
+            onMouseDown={() => termRef.current?.focus()}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') e.stopPropagation()
+            }}
+          />
+        </div>
         {live?.main && status !== 'open' && (
           <div className="convo-pty-bar is-overlay" role="status">
             <span>{t(status === 'connecting' ? 'panel.ptyConnecting' : status === 'channels_busy' ? 'panel.ptyChannelsBusy' : 'panel.ptyClosed')}</span>
