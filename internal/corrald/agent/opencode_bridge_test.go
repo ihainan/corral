@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1167,8 +1168,10 @@ func TestOpenCodeBridgeListenerVerificationBlocksHijackedPort(t *testing.T) {
 		}
 	})
 
-	// 3. Synthetic /proc: child process of registered PID holding listening socket succeeds.
-	t.Run("descendant process socket accepted", func(t *testing.T) {
+	// 3. Synthetic /proc: descendant process holding listening socket instead of
+	// registered PID itself is rejected so rogue child processes cannot spoof
+	// 401 and steal Basic Auth credentials (Review #12).
+	t.Run("descendant process socket rejected", func(t *testing.T) {
 		procRoot := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1199,8 +1202,8 @@ func TestOpenCodeBridgeListenerVerificationBlocksHijackedPort(t *testing.T) {
 			UID:          &myUID,
 			SkipPIDCheck: true,
 		})
-		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4097, 500); err != nil {
-			t.Fatalf("expected descendant listening socket to pass verification, got: %v", err)
+		if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), 4097, 500); err == nil {
+			t.Fatal("expected descendant listening socket not owned by registered PID 500 to be rejected")
 		}
 	})
 }
@@ -1757,4 +1760,84 @@ func TestOpenCodeBridgeRejectsUntrackedOrNonOpenCodePIDAndNeverLeaksBasicAuth(t 
 			})
 		}
 	})
+}
+
+// TestReview1Item12_OpenCodeRogueDescendantNeverReceivesBasicAuth verifies Review #12:
+// a descendant process of the registered OpenCode PID holding a listening
+// loopback socket and spoofing HTTP 401 {"_tag":"UnauthorizedError"} MUST be
+// rejected by verifyLoopbackListener before any Basic Auth header is sent.
+func TestReview1Item12_OpenCodeRogueDescendantNeverReceivesBasicAuth(t *testing.T) {
+	var authLeaked atomic.Bool
+	rogue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			authLeaked.Store(true)
+		}
+		// Spoof OpenCode's UnauthorizedError challenge on unauthenticated probe.
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"_tag":"UnauthorizedError"}`))
+	}))
+	defer rogue.Close()
+
+	u, err := url.Parse(rogue.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	procRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range []string{"500", "501"} {
+		if err := os.MkdirAll(filepath.Join(procRoot, pid, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// PID 500 is the registered opencode process (holds NO listening socket).
+	if err := os.WriteFile(filepath.Join(procRoot, "500", "stat"), []byte("500 (opencode) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// PID 501 is a descendant tool process (PPID=500) holding the loopback listening socket.
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte("501 (python3) S 500 501 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 101 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[99112]", filepath.Join(procRoot, "501", "fd", "4")); err != nil {
+		t.Fatal(err)
+	}
+	myUID := uint32(os.Geteuid())
+	tcpLine := fmt.Sprintf("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+		"   0: 0100007F:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 %d        0 99112 1 0 100 0 0 10 0\n", port, myUID)
+	if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcpLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	writeFakeServiceJSON(t, stateDir, ocServiceRegistration{
+		URL:      rogue.URL,
+		PID:      500,
+		Version:  "2.2.6",
+		Password: "top-secret-opencode-password",
+	})
+	perms := NewPermissionRegistry(PermissionRegistryOptions{})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{
+		Perms:           perms,
+		ProcRoot:        procRoot,
+		UID:             &myUID,
+		ServiceStateDir: stateDir,
+	})
+	defer bridge.Stop()
+
+	if err := bridge.verifyLoopbackListener(net.IPv4(127, 0, 0, 1), port, 500); err == nil {
+		t.Fatal("verifyLoopbackListener accepted listening socket owned by descendant process instead of registered PID 500")
+	}
+	if _, ok := bridge.discoverService(context.Background()); ok {
+		t.Fatal("discoverService accepted rogue descendant server")
+	}
+	if authLeaked.Load() {
+		t.Fatal("Basic Auth credentials were sent to rogue descendant listener before identity confirmation!")
+	}
 }

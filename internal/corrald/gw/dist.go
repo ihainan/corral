@@ -57,7 +57,8 @@ type distMetaFile struct {
 
 type distManifestFile struct {
 	proto.Manifest
-	BinarySHA256 map[string]string `json:"binary_sha256,omitempty"`
+	BinarySHA256       map[string]string `json:"binary_sha256,omitempty"`
+	ArchManifestSHA256 map[string]string `json:"arch_manifest_sha256,omitempty"`
 }
 
 // SupportedArches lists the target Linux architectures bundled by the gateway.
@@ -142,12 +143,13 @@ func LoadDist(dir string) (*Dist, error) {
 	// never authorize an automatic update.
 	manifestPath := filepath.Join(dir, "manifest.json")
 	var (
-		hasSidecar         bool
-		sidecarBinarySHA   map[string]string
-		nativeManifest     proto.Manifest
-		nativeManifestOK   bool
-		nativeManifestHash string
-		sidecarMismatch    bool
+		hasSidecar             bool
+		sidecarBinarySHA       map[string]string
+		sidecarArchManifestSHA map[string]string
+		nativeManifest         proto.Manifest
+		nativeManifestOK       bool
+		nativeManifestHash     string
+		sidecarMismatch        bool
 	)
 	if native, ok := nativeBinary(bins); ok {
 		if out, err := runLocalBinaryRaw(native.Path, "manifest"); err == nil {
@@ -168,6 +170,7 @@ func LoadDist(dir string) (*Dist, error) {
 		}
 		hasSidecar = true
 		sidecarBinarySHA = mf.BinarySHA256
+		sidecarArchManifestSHA = mf.ArchManifestSHA256
 		d.Manifest = mf.Manifest
 	} else if nativeManifestOK {
 		d.Manifest = nativeManifest
@@ -198,6 +201,32 @@ func LoadDist(dir string) (*Dist, error) {
 		if sidecarMismatch {
 			b.ManifestVerified = false
 			continue
+		}
+		archMF, hasEmbedded, embErr := proto.ExtractEmbeddedManifest(b.Path)
+		if embErr != nil {
+			b.ManifestVerified = false
+			continue
+		}
+		if hasEmbedded {
+			archMH, herr := proto.ManifestSHA256(archMF)
+			if herr != nil || archMH != mh {
+				b.ManifestVerified = false
+				continue
+			}
+			if len(sidecarArchManifestSHA) > 0 {
+				wantAMH := strings.TrimSpace(sidecarArchManifestSHA[arch])
+				if wantAMH == "" || !strings.EqualFold(wantAMH, archMH) {
+					b.ManifestVerified = false
+					continue
+				}
+			}
+		} else if proto.IsELFFile(b.Path) {
+			// Cross-arch ELF binary without an embedded manifest cannot be
+			// trusted via a generator-host sidecar alone (Review #4).
+			if !(nativeManifestOK && runtime.GOOS == "linux" && arch == runtime.GOARCH && nativeManifestHash == mh) {
+				b.ManifestVerified = false
+				continue
+			}
 		}
 		if hasSidecar && len(sidecarBinarySHA) > 0 {
 			wantSHA := strings.TrimSpace(sidecarBinarySHA[arch])

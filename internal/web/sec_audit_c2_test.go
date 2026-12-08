@@ -7,11 +7,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/store"
 )
 
 // TestConvoGatedLockRejectsReaderlessFIFO verifies SecAudit Item #11 (shell side):
@@ -134,5 +137,93 @@ func TestPermHookStoreEnforcesPendingByteCapAndStripsOverflowPayloads(t *testing
 	ps.mu.Unlock()
 	if len(st.req.ToolInput) != 0 || len(st.req.PermissionSuggestions) != 0 {
 		t.Fatalf("overflowReleasing retained raw JSON payloads: input=%d sugg=%d", len(st.req.ToolInput), len(st.req.PermissionSuggestions))
+	}
+}
+
+// TestReview1Item13_OpenCodeByteCapOverflowDoesNotReleaseSharedHostRecords verifies Review #13:
+// when host record A reaches its per-host pending byte cap on a shared OpenCode
+// permission request while sibling host record B still has headroom, A's
+// overflow handling MUST ONLY drop/dismiss A's local card and MUST NOT call
+// daemon permission.release (which would wipe out B's card too).
+func TestReview1Item13_OpenCodeByteCapOverflowDoesNotReleaseSharedHostRecords(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	uA, err := h.srv.store.CreateUser(ctx, "oc-a", "OC A", "hash", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uB, err := h.srv.store.CreateUser(ctx, "oc-b", "OC B", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostA, err := h.srv.store.CreateHost(ctx, &store.Host{OwnerID: uA.ID, Name: "oc-host-a", Address: "10.0.2.1", Port: 22, Username: "ubuntu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostB, err := h.srv.store.CreateHost(ctx, &store.Host{OwnerID: uB.ID, Name: "oc-host-b", Address: "10.0.2.1", Port: 22, Username: "ubuntu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.srv.permHooks.maxPendingPerHost = 32
+	h.srv.permHooks.maxPendingPerSession = 32
+	h.srv.permHooks.maxPendingBytesPerHost = 1024
+
+	var releaseCalls atomic.Int32
+	h.srv.permHooks.overflowReleaseFn = func(_ context.Context, _, _ int64, _ string) error {
+		releaseCalls.Add(1)
+		return nil
+	}
+
+	// Pre-fill hostA's pending table with a 700-byte request so hostA will
+	// exceed its 1024-byte cap on the next OpenCode request, while hostB is empty.
+	fillPayload := json.RawMessage(`"` + strings.Repeat("a", 700) + `"`)
+	ok, _, reason := h.srv.permHooks.upsertRequestTracked(uA.ID, hostA.ID, proto.PermissionRequestInfo{
+		ID:        "req-fill-a",
+		AgentKind: proto.PermissionAgentOpenCode,
+		SessionID: "ses-fill-a",
+		ToolName:  "Bash",
+		ToolInput: fillPayload,
+	}, permLaunchTarget{})
+	if !ok || reason != "" {
+		t.Fatalf("seed fill on hostA failed: ok=%v reason=%q", ok, reason)
+	}
+
+	// Now deliver a shared 500-byte OpenCode permission request to both hostA and hostB.
+	sharedPayload := json.RawMessage(`"` + strings.Repeat("b", 500) + `"`)
+	sharedReq := proto.PermissionRequestInfo{
+		ID:        "req-oc-shared",
+		AgentKind: proto.PermissionAgentOpenCode,
+		SessionID: "ses-oc-shared",
+		ToolName:  "Bash",
+		ToolInput: sharedPayload,
+	}
+	refs := []gw.HostUserRef{
+		{UserID: uA.ID, HostID: hostA.ID},
+		{UserID: uB.ID, HostID: hostB.ID},
+	}
+	h.srv.onCorraldPermissionRequest(refs, sharedReq)
+
+	time.Sleep(60 * time.Millisecond)
+
+	if got := releaseCalls.Load(); got != 0 {
+		t.Fatalf("OpenCode single-record byte-cap overflow called daemon permission.release %d time(s); must be 0 so sibling hostB cards are not wiped out!", got)
+	}
+
+	// Host A should not hold req-oc-shared, while Host B MUST still hold req-oc-shared.
+	h.srv.permHooks.mu.Lock()
+	bA := h.srv.permHooks.buckets[permScopeKey{ownerID: uA.ID, hostID: hostA.ID}]
+	bB := h.srv.permHooks.buckets[permScopeKey{ownerID: uB.ID, hostID: hostB.ID}]
+	_, inA := bA.pending["req-oc-shared"]
+	var inB bool
+	if bB != nil {
+		_, inB = bB.pending["req-oc-shared"]
+	}
+	h.srv.permHooks.mu.Unlock()
+	if inA {
+		t.Fatal("overflowed hostA should not retain req-oc-shared")
+	}
+	if !inB {
+		t.Fatal("sibling hostB should still retain req-oc-shared")
 	}
 }

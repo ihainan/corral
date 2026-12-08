@@ -35,6 +35,7 @@ var defaultChangelog = []ChangelogEntry{
 			"共享连接除了核对家目录令牌，还会核对主机本地运行时令牌、系统启动标识和主机名，避免共享主目录的克隆主机串连或互相改写状态。",
 			"打开窗格发送锁与安装锁时不再在异常管道文件上卡住，并校验锁文件属主为当前用户。",
 			"连接 OpenCode 本机服务前，先确认监听端口属于被跟踪的 OpenCode 进程并识别协议，不向未识别服务发送凭据。",
+			"加固安装清理的完整性与跨架构权限清单核验，以主机实时启动标识与在线实例身份稳定识别共享连接与失败记录，并避免单条记录审批超限影响同机其他记录的 OpenCode 卡片。",
 		},
 		En: []string{
 			"Claude Code's Review your answers page no longer falls back to the terminal when the session name is shown in the input box border; you can submit it from the card.",
@@ -45,6 +46,7 @@ var defaultChangelog = []ChangelogEntry{
 			"Shared connections now also verify a non-shared local runtime token, kernel boot ID, and hostname so cloned machines sharing an NFS home directory never share a daemon connection or overwrite each other's state.",
 			"Pane send locks and lifecycle locks open non-blockingly without hanging on FIFOs and verify the lock file is owned by the current user.",
 			"Before sending credentials to a local OpenCode service, the helper verifies the listening port belongs to a tracked OpenCode process and identifies the OpenCode protocol first.",
+			"Hardened staged cleanup integrity and per-architecture manifest verification, anchored shared connections and failed-release records on live host boot and instance identity, and isolated OpenCode approval cap overflow to the affected host record.",
 		},
 	},
 	{

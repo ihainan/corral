@@ -210,6 +210,7 @@ export type CorraldFailureKind =
   | 'home_readonly'
   | 'no_space'
   | 'checksum_mismatch'
+  | 'checksum_unverifiable'
   | 'start_failed'
   | 'disconnected'
   | 'update_failed'
@@ -417,6 +418,8 @@ export function corraldFailureKind(code: string | undefined): CorraldFailureKind
       return 'no_space'
     case 'checksum_mismatch':
       return 'checksum_mismatch'
+    case 'checksum_unverifiable':
+      return 'checksum_unverifiable'
     case 'start_failed':
       return 'start_failed'
     case 'disconnected':

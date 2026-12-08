@@ -557,6 +557,10 @@ func (m *Manager) tryImmediateAdminUninstall(
 // (which preserve remove_pending for retry). When disableGen > 0, checks
 // m.isAdminDisableGen(disableGen) under policyMu.RLock before writing DB.
 func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs []int64, wasPending bool, out UninstallOutcome, disableGen uint64, heldOpID string) {
+	m.applySoleGatewayUninstallOutcomeForInstance(fp, sshUser, hostIDs, wasPending, out, disableGen, heldOpID, "")
+}
+
+func (m *Manager) applySoleGatewayUninstallOutcomeForInstance(fp, sshUser string, hostIDs []int64, wasPending bool, out UninstallOutcome, disableGen uint64, heldOpID, instanceID string) {
 	if m.store == nil {
 		return
 	}
@@ -571,7 +575,7 @@ func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs [
 	switch out.Result {
 	case "removed":
 		m.recordAccountRemoval(accountKey{Fingerprint: fp, Username: sshUser})
-		m.resetHostsOff(fp, sshUser, hostIDs, heldOpID)
+		m.resetHostsOffForInstance(fp, sshUser, hostIDs, heldOpID, instanceID)
 	case "other_gateways", "unsupported":
 		_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, fp, sshUser, heldOpID)
 		m.refreshPendingCleanupFlag()
@@ -588,15 +592,32 @@ func (m *Manager) applySoleGatewayUninstallOutcome(fp, sshUser string, hostIDs [
 }
 
 func (m *Manager) resetHostsOff(fp, sshUser string, hostIDs []int64, allowedOpID string) {
+	m.resetHostsOffForInstance(fp, sshUser, hostIDs, allowedOpID, "")
+}
+
+func (m *Manager) resetHostsOffForInstance(fp, sshUser string, hostIDs []int64, allowedOpID, instanceID string) {
 	if m.store == nil {
 		return
 	}
 	ctx := context.Background()
-	pendingAcct := ""
-	if fp != "" && sshUser != "" {
-		pendingAcct = store.CorraldAccountKey(fp, sshUser)
+	// Review #11: Reset ONLY hostIDs verified to belong to this instance (plus
+	// any row explicitly owned by allowedOpID, or any remove_pending/removing
+	// sibling row carrying the exact same verified non-empty instance_id),
+	// never by shared pending_remove_account which collides across clones.
+	_ = fp
+	_ = sshUser
+	if instanceID == "" {
+		for _, hid := range hostIDs {
+			if hid <= 0 {
+				continue
+			}
+			if ch, err := m.store.CorraldHostByID(ctx, hid); err == nil && ch != nil && ch.InstanceID != "" {
+				instanceID = ch.InstanceID
+				break
+			}
+		}
 	}
-	_ = m.store.CorraldResetHostsIfIdle(ctx, hostIDs, allowedOpID, pendingAcct)
+	_ = m.store.CorraldResetHostsIfIdle(ctx, hostIDs, allowedOpID, instanceID)
 	m.refreshPendingCleanupFlag()
 }
 
@@ -1057,13 +1078,23 @@ func (m *Manager) runSafeCleanupLocked(
 		return
 	}
 
+	// Capture the live host's verified instance identity BEFORE uninstall removes
+	// instance-token so sibling remove_pending rows for this exact OS/daemon
+	// instance can be cleared without affecting independent clones (Review #11).
+	liveInstanceID := fresh.InstanceID
+	if liveInstanceID == "" && probe.StateDir != "" {
+		if tok := m.readInstanceToken(ctx, sshClient, probe.StateDir); tok != "" {
+			liveInstanceID = computeInstanceID(tok, m.hostBootID(ctx, sshClient, nil))
+		}
+	}
+
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
 	// Fix11 Item #6: Count clients.json and any corrald-owned state/lib file so
 	// hosts with leftover clients.json/locks still go through recovery instead
 	// of flipping straight to off.
 	hasOnHost := probe.HasAnyOwnedFiles() || files.Install != nil || files.Meta != nil || len(files.Clients) > 0
 	if !hasOnHost {
-		m.resetHostsOff(fp, sshUser, groupHostIDs, heldOpID)
+		m.resetHostsOffForInstance(fp, sshUser, groupHostIDs, heldOpID, liveInstanceID)
 		return
 	}
 
@@ -1071,7 +1102,7 @@ func (m *Manager) runSafeCleanupLocked(
 	// op.lock -> corrald.lock. Refuses without modifying files if another
 	// gateway is connected/registered or if the host binary/daemon is too old.
 	out := RunUninstallSoleGatewayWithRetry(ctx, sshClient, m.Dist(), probe, opID, m.gatewayID, m.busyRetry, nil)
-	m.applySoleGatewayUninstallOutcome(fp, sshUser, groupHostIDs, wasPending, out, 0, heldOpID)
+	m.applySoleGatewayUninstallOutcomeForInstance(fp, sshUser, groupHostIDs, wasPending, out, 0, heldOpID, liveInstanceID)
 }
 
 // Changelog returns the filtered release notes for userID, showing the current
@@ -1437,6 +1468,40 @@ func (m *Manager) checkColdStartCandidateScope(
 	hostIDs := m.sharedGroupHostIDs(sc, hostID)
 	if len(hostIDs) == 0 {
 		return true, nil
+	}
+	// Review #5: On cold start (sc == nil, e.g. after gateway+daemon restart),
+	// no live sharing group is established yet. Check consented scope across
+	// ALL enabled unattached host records matching (fp, sshUser) and machine ID
+	// so an unconsented sibling record on the same host blocks cold start.
+	if sc == nil && fp != "" && sshUser != "" {
+		var primaryMID string
+		if hostID > 0 {
+			if primaryRow, perr := m.store.CorraldHostByID(ctx, hostID); perr == nil && primaryRow != nil {
+				primaryMID = primaryRow.MachineID
+			}
+		}
+		if peers, perr := m.store.CorraldPeersByBinding(ctx, fp, sshUser); perr == nil {
+			for _, p := range peers {
+				if slices.Contains(hostIDs, p.HostID) {
+					continue
+				}
+				switch p.State {
+				case "", StateOff, StateRemoving, StateRemovePending, StateRebind:
+					continue
+				}
+				if m.isHostAttachedLive(p.HostID, fp, sshUser) {
+					continue
+				}
+				ph, herr := m.store.CorraldHostByID(ctx, p.HostID)
+				if herr != nil || ph == nil || !CheckBinding(toSnapshot(ph), fp, sshUser, m.gatewayID) {
+					continue
+				}
+				if primaryMID != "" && ph.MachineID != "" && !strings.EqualFold(primaryMID, ph.MachineID) {
+					continue
+				}
+				hostIDs = append(hostIDs, p.HostID)
+			}
+		}
 	}
 	type hostRow struct {
 		hid       int64

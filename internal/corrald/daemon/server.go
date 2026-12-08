@@ -1280,6 +1280,11 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 	}
 	s.log.Info("client hello", "gateway", p.Gateway, "user", p.Client.CorralUser, "host_id", p.Client.HostID)
 
+	liveHostname := readHostHostname()
+	if liveHostname == "" {
+		liveHostname = s.hostname
+	}
+
 	return proto.HelloResult{
 		Version:          s.build.Version,
 		Release:          s.build.Release,
@@ -1296,7 +1301,7 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 		MachineID:        s.layout.VerifiedMachineID,
 		InstanceToken:    s.instanceToken,
 		BootID:           s.bootID,
-		Hostname:         s.hostname,
+		Hostname:         liveHostname,
 		RuntimeTokenPath: s.runtimeTokenPath,
 	}, nil
 }

@@ -2015,3 +2015,54 @@ func TestInstallRejectsMismatchedSHA256AndCleansStage(t *testing.T) {
 		t.Fatalf("tampered binary must not be installed at %s", verBin)
 	}
 }
+
+func TestReview1Item4_CmdManifestBindDirRejectsMixedArchManifest(t *testing.T) {
+	dir := t.TempDir()
+	baseM := proto.DefaultManifest()
+	highM := baseM
+	highM.Actions = append(append([]string(nil), baseM.Actions...), "mixed-arch-action")
+	highJSON, err := proto.MarshalManifest(highM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elfPrefix := []byte("\x7fELF\x02\x01\x01\x00padding")
+	goodELF := append(append([]byte(nil), elfPrefix...), []byte(proto.EmbeddedManifestRecord())...)
+	mixedELF := append(append([]byte(nil), elfPrefix...), []byte("CORRALD_EMBEDDED_MANIFEST_V1:"+string(highJSON)+":END_CORRALD_EMBEDDED_MANIFEST_V1")...)
+
+	for arch, data := range map[string][]byte{"amd64": goodELF, "arm64": mixedELF} {
+		p := filepath.Join(dir, "linux-"+arch, "corrald")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var out strings.Builder
+	rc := cmdManifest([]string{"--bind-dir", dir}, proto.BuildInfo{Version: "0.3.9", Release: 2000}, &out)
+	if rc == 0 {
+		t.Fatalf("expected cmdManifest --bind-dir to reject mixed cross-arch manifest, got rc=0 out=%s", out.String())
+	}
+	if !strings.Contains(out.String(), "error=manifest_failed") {
+		t.Fatalf("expected error=manifest_failed, got: %s", out.String())
+	}
+
+	// Replacing arm64 with a matching embedded manifest succeeds and records arch_manifest_sha256.
+	if err := os.WriteFile(filepath.Join(dir, "linux-arm64", "corrald"), goodELF, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	rc = cmdManifest([]string{"--bind-dir", dir}, proto.BuildInfo{Version: "0.3.9", Release: 2000}, &out)
+	if rc != 0 {
+		t.Fatalf("expected cmdManifest --bind-dir to succeed for matching binaries, got rc=%d out=%s", rc, out.String())
+	}
+	var bound boundManifestFile
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &bound); err != nil {
+		t.Fatalf("unmarshal bound manifest: %v", err)
+	}
+	wantMH, _ := proto.ManifestSHA256(baseM)
+	if bound.ArchManifestSHA256["amd64"] != wantMH || bound.ArchManifestSHA256["arm64"] != wantMH {
+		t.Fatalf("expected arch_manifest_sha256 bound for both arches, got %+v", bound.ArchManifestSHA256)
+	}
+}

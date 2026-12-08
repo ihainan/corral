@@ -3,6 +3,7 @@ package gw
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2040,20 +2041,23 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 			Client:         proto.ClientIdentity{CorralUser: corralUser, HostID: strconv.FormatInt(hostID, 10)},
 		})
 		if err == nil && hello != nil &&
-			m.verifyHostMatchesInstance(ctx, sshClient, stateDir, hello.InstanceToken, hello.RuntimeTokenPath, hello.BootID, hello.Hostname) &&
+			m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, stateDir, hello.InstanceToken, hello.RuntimeTokenPath, hello.BootID, hello.Hostname, cand.sockPath, true) &&
 			daemon.InstanceTokensEqual(sshTok, hello.InstanceToken) {
-			// Refresh failed.json on shared-conn fast path too (Item 15).
+			// Refresh failed.json on shared-conn fast path too (Item 15),
+			// scoped to this OS instance's boot_id (Review #8).
 			var failedRec *HostFailedRecord
+			var failedRels []int64
 			if stateDir != "" {
 				if b, rerr := sftpReadFile(ctx, sshClient, stateDir+"/failed.json", 256<<10); rerr == nil {
 					var fr HostFailedRecord
 					if json.Unmarshal(b, &fr) == nil {
 						failedRec = &fr
-						if !adopting {
-							_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(sc, hostID), fr.ReleaseList())
+						failedRels = fr.ReleaseListForBootID(m.hostBootID(ctx, sshClient, sc))
+						if !adopting && len(failedRels) > 0 {
+							_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(sc, hostID), failedRels)
 						}
 						sc.mu.Lock()
-						sc.addFailedReleasesLocked(fr.ReleaseList())
+						sc.addFailedReleasesLocked(failedRels)
 						cachedFailed = slices.Clone(sc.failedReleases)
 						sc.mu.Unlock()
 					}
@@ -2116,7 +2120,7 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 					if cand.machineID != "" {
 						adoptRow.MachineID = cand.machineID
 					}
-					adoptRow.FailedReleases = mergeReleaseLists(adoptRow.FailedReleases, failedRec.ReleaseList(), cachedFailed)
+					adoptRow.FailedReleases = mergeReleaseLists(adoptRow.FailedReleases, failedRels, cachedFailed)
 					adoptRow.LastOKAt = now
 					adoptRow.RestartCount = 0
 					adoptRow.LastError = ""
@@ -2130,32 +2134,42 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 						hello.Version, hello.Release, "", "", nil, now, false, nil,
 					)
 				}
+				if (!adopting || adoptCommitted) && m.store != nil {
+					if instID := computeInstanceID(hello.InstanceToken, hello.BootID); instID != "" {
+						_ = m.store.SetCorraldHostInstanceID(context.Background(), hostID, instID)
+					}
+				}
 				m.policyMu.RUnlock()
 				if adopting && !adoptCommitted {
 					m.detachHostFromKey(hostID, key)
 					return
 				}
-				if adopting && failedRec != nil {
-					_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(sc, hostID), failedRec.ReleaseList())
+				if adopting && failedRec != nil && len(failedRels) > 0 {
+					_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(sc, hostID), failedRels)
 				}
 				if prevSC != nil && prevSC != sc {
 					m.removeHostRefFromConn(hostID, prevSC)
 				}
 				m.scheduleWatchReconcile(sc)
 				m.notifyCoverageChanged([]int64{hostID})
-				m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRec.ReleaseList(), cachedFailed, adoptTemplate.FailedReleases))
+				m.evaluateUpdateAfterConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, nil, mergeReleaseLists(failedRels, cachedFailed, adoptTemplate.FailedReleases))
 				return
 			}
 		}
 	}
 
-	// SecAudit Item #7: First-time adoption (no corrald_hosts row for this host)
-	// MUST NEVER inherit another host's authorization unless this SSH connection
-	// matched a live verified shared instance above. A distinct/stopped host
-	// with the same SSH fingerprint and username must go through its own
-	// explicit user consent.
+	// Review #10: When adopting (no corrald_hosts row yet) and no in-memory
+	// shareable connection matched above:
+	//  - If every adoptable DB peer is already attached to a live connection in
+	//    memory, this SSH endpoint did not match any of them, so stay off.
+	//  - If an adoptable DB peer is NOT yet attached in memory (e.g. after a
+	//    gateway restart before the original owner reconnects), probe the remote
+	//    socket and attach ONLY to an already-running daemon whose runtime
+	//    identity verifies cleanly (never cold-starting).
 	if adopting {
-		return
+		if m.findUnattachedAdoptablePeer(ctx, hostID, fingerprint, sshUser, "") == nil {
+			return
+		}
 	}
 
 	// Probe host to discover socket, check tombstone, and start daemon if stopped.
@@ -2189,13 +2203,21 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		}
 		return
 	}
+	if adopting {
+		peerTemplate := m.findUnattachedAdoptablePeer(ctx, hostID, fingerprint, sshUser, probe.MachineID)
+		if peerTemplate == nil {
+			return
+		}
+		ch = peerTemplate
+	}
 
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
 	if files.Failed != nil {
-		if !adopting {
-			_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(nil, hostID), files.Failed.ReleaseList())
+		hostFailed := files.Failed.ReleaseListForBootID(m.hostBootID(ctx, sshClient, nil))
+		if !adopting && len(hostFailed) > 0 {
+			_ = m.store.RecordCorraldFailedReleasesForHosts(ctx, m.sharedGroupHostIDs(nil, hostID), hostFailed)
 		}
-		ch.FailedReleases = mergeReleaseLists(ch.FailedReleases, files.Failed.ReleaseList())
+		ch.FailedReleases = mergeReleaseLists(ch.FailedReleases, hostFailed)
 	}
 	sock := probe.SocketPath
 	if files.Meta != nil && files.Meta.SocketPath != "" {
@@ -2206,8 +2228,12 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 	}
 	ch.MachineID = probe.MachineID
 
-	// Try connecting directly first; if not listening, start via `corrald serve`.
+	// Try connecting directly first; if not listening, start via `corrald serve`
+	// (never cold-start for an unadopted host record).
 	if err := m.attachAndHelloOpt(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, own, probe, sock, ch, "", adopting); err != nil {
+		if adopting {
+			return
+		}
 		if errors.Is(err, ErrAdminDisabled) {
 			return
 		}
@@ -3426,6 +3452,15 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		if freshProbe != nil {
 			probe = freshProbe
 		}
+		// Review #4: Verify the target-arch binary's live manifest on the host
+		// before cold-starting it for an update.
+		if candManifest, notInst, merr := m.readBinaryManifest(ctx, sshClient, cand.Path); merr == nil && !notInst && candManifest.Schema > 0 {
+			if extra := proto.ScopeGrew(dist.Manifest, candManifest); len(extra) > 0 {
+				m.finishUpdateFailError(op, ch, dist.Version, probe.MachineID,
+					fmt.Sprintf("installed binary manifest exceeds dist manifest: %s", strings.Join(extra, ", ")))
+				return
+			}
+		}
 		if isCancelled() {
 			return
 		}
@@ -3503,6 +3538,15 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		if freshProbe != nil {
 			probe = freshProbe
 		}
+		// Review #4: Verify the target-arch binary's live manifest on the host
+		// before cold-starting it for an update.
+		if candManifest, notInst, merr := m.readBinaryManifest(ctx, sshClient, cand.Path); merr == nil && !notInst && candManifest.Schema > 0 {
+			if extra := proto.ScopeGrew(dist.Manifest, candManifest); len(extra) > 0 {
+				m.finishUpdateFailError(op, ch, dist.Version, probe.MachineID,
+					fmt.Sprintf("installed binary manifest exceeds dist manifest: %s", strings.Join(extra, ", ")))
+				return
+			}
+		}
 		attemptedVer := cand.Version
 		if attemptedVer == "" {
 			attemptedVer = dist.Version
@@ -3514,6 +3558,15 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			})
 			if rberr != nil || rbCand.Path == "" {
 				m.finishUpdateFailError(op, ch, attemptedVer, probe.MachineID, fmt.Sprintf("%s; rollback unavailable: %v", primaryErr, rberr))
+				return
+			}
+			// Review #5: Check rollback candidate's manifest scope BEFORE starting it.
+			if allowed, cerr := m.checkColdStartCandidateScope(ctx, sshClient, sc, hostID, fp, sshUser, rbCand); !allowed {
+				detail := "rollback candidate requires permission consent"
+				if cerr != nil {
+					detail = cerr.Error()
+				}
+				m.finishUpdateFailError(op, ch, attemptedVer, probe.MachineID, fmt.Sprintf("%s; %s", primaryErr, detail))
 				return
 			}
 			// Fix5 #3: When a running incompatible daemon is still holding the
@@ -3577,7 +3630,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			// NEVER dist.Release when another NFS machine held a higher release!
 			if serveFail.Code != proto.ErrBusy && serveFail.Code != "disconnected" && serveFail.Code != proto.ErrRemoving {
 				if cand.Release > 0 {
-					_ = RecordFailedOnHost(ctx, sshClient, probe.Home, probe.UIDInt64(), probe.FailedJSON, cand.Release, serveFail.Error())
+					_ = m.recordFailedOnHost(ctx, sshClient, sc, probe.Home, probe.UIDInt64(), probe.FailedJSON, cand.Release, serveFail.Error())
 					_ = m.store.RecordCorraldFailedReleasesForHosts(context.Background(), m.sharedGroupHostIDs(sc, hostID), []int64{cand.Release})
 					ch.FailedReleases = mergeReleaseLists(ch.FailedReleases, []int64{cand.Release})
 					if sc != nil {
@@ -3703,6 +3756,17 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		return
 	}
 
+	// Review #4: Verify the installed target-arch binary's live manifest on the
+	// remote host before handoff so a mixed cross-arch dist package can never
+	// hand off to a binary exceeding dist.Manifest.
+	if installedManifest, notInst, merr := m.readBinaryManifest(ctx, sshClient, installedBin); merr == nil && !notInst && installedManifest.Schema > 0 {
+		if extra := proto.ScopeGrew(dist.Manifest, installedManifest); len(extra) > 0 {
+			m.finishUpdateFailKeepPrev(op, ch, prevVer, prevRel, dist.Version,
+				fmt.Sprintf("installed binary manifest exceeds dist manifest: %s", strings.Join(extra, ", ")))
+			return
+		}
+	}
+
 	setStep("handoff")
 	if sc != nil {
 		sc.mu.Lock()
@@ -3794,7 +3858,7 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 		var rpcErr *proto.RPCError
 		isExplicitHandoffFail := errors.As(herr, &rpcErr) && (rpcErr.Code == proto.ErrHandoffFailed || rpcErr.Code == proto.ErrRollbackFailed)
 		if isExplicitHandoffFail {
-			_ = RecordFailedOnHost(ctx, sshClient, probe.Home, probe.UIDInt64(), probe.FailedJSON, dist.Release, herr.Error())
+			_ = m.recordFailedOnHost(ctx, sshClient, sc, probe.Home, probe.UIDInt64(), probe.FailedJSON, dist.Release, herr.Error())
 			_ = m.store.RecordCorraldFailedReleasesForHosts(context.Background(), m.sharedGroupHostIDs(sc, hostID), []int64{dist.Release})
 			ch.FailedReleases = mergeReleaseLists(ch.FailedReleases, []int64{dist.Release})
 			sc.mu.Lock()
@@ -4147,9 +4211,14 @@ func (m *Manager) attachAndHelloOpt(
 	helloTok, helloTokOK := daemon.NormalizeInstanceToken(hello.InstanceToken)
 	verifiedToken := ""
 	if helloTokOK && stateDir != "" {
-		if m.verifyHostMatchesInstance(ctx, sshClient, stateDir, helloTok, hello.RuntimeTokenPath, hello.BootID, hello.Hostname) {
+		if m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, stateDir, helloTok, hello.RuntimeTokenPath, hello.BootID, hello.Hostname, socketPath, true) {
 			verifiedToken = helloTok
 		}
+	}
+
+	if verifiedToken == "" && adoptIfAbsent {
+		_ = client.Close()
+		return errors.New("corrald instance identity unverified during peer adoption")
 	}
 
 	var key connKey
@@ -4429,6 +4498,11 @@ func (m *Manager) attachAndHelloOpt(
 			hello.Version, hello.Release, socketPath, mid, ch.Files, now, true, nil,
 		)
 	}
+	if (!adoptIfAbsent || adoptCommitted) && verifiedToken != "" && m.store != nil {
+		if instID := computeInstanceID(verifiedToken, hello.BootID); instID != "" {
+			_ = m.store.SetCorraldHostInstanceID(context.Background(), hostID, instID)
+		}
+	}
 	// Register monitor goroutine in m.wg BEFORE releasing policyMu.RLock so
 	// Close() can never call m.wg.Wait() before this Add(1) completes.
 	m.wg.Add(1)
@@ -4663,7 +4737,7 @@ func (m *Manager) reconnectSharedConnForHost(ctx context.Context, sc *sharedConn
 	var verifiedToken string
 	if sc.key.shareable() {
 		helloTok, helloTokOK := daemon.NormalizeInstanceToken(hello.InstanceToken)
-		if !helloTokOK || stateDir == "" || !m.verifyHostMatchesInstance(ctx, sshClient, stateDir, helloTok, hello.RuntimeTokenPath, hello.BootID, hello.Hostname) {
+		if !helloTokOK || stateDir == "" || !m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, stateDir, helloTok, hello.RuntimeTokenPath, hello.BootID, hello.Hostname, sock, true) {
 			_ = newClient.Close()
 			return errors.New("corrald instance token mismatch on reconnect")
 		}
@@ -4710,7 +4784,7 @@ func (m *Manager) reconnectSharedConnForHost(ctx context.Context, sc *sharedConn
 						m.detachHostFromKey(ref.HostID, sc.key)
 					}
 				} else {
-					okMatch := refSSH == sshClient || m.verifyHostMatchesInstance(ctx, refSSH, stateDir, verifiedToken, hello.RuntimeTokenPath, hello.BootID, hello.Hostname)
+					okMatch := refSSH == sshClient || m.verifyHostMatchesInstanceWithSocket(ctx, refSSH, stateDir, verifiedToken, hello.RuntimeTokenPath, hello.BootID, hello.Hostname, sock, false)
 					if refRel != nil {
 						refRel()
 					}
@@ -5102,7 +5176,20 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 			return
 		}
 
-		if m.tryRestartSharedConn(sc, refs) {
+		// Review #9: Snapshot currently attached refs before each attempt so
+		// hosts detached during an earlier attempt are not retried or written back.
+		sc.mu.Lock()
+		curRefs := make([]*hostRef, 0, len(sc.hostRefs))
+		for _, r := range sc.hostRefs {
+			cp := *r
+			curRefs = append(curRefs, &cp)
+		}
+		sc.mu.Unlock()
+		if len(curRefs) == 0 {
+			return
+		}
+
+		if m.tryRestartSharedConn(sc, curRefs) {
 			if m.AdminDisabled() {
 				return
 			}
@@ -5110,9 +5197,17 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 			sc.mu.Lock()
 			var restartVer string
 			var restartRel int64
+			var restartInstID string
 			if sc.hello != nil {
 				restartVer = sc.hello.Version
 				restartRel = sc.hello.Release
+				restartInstID = computeInstanceID(sc.instanceToken, sc.bootID)
+			}
+			// Review #9: Only mark hosts STILL attached to sc after recovery as running.
+			activeRefs := make([]*hostRef, 0, len(sc.hostRefs))
+			for _, r := range sc.hostRefs {
+				cp := *r
+				activeRefs = append(activeRefs, &cp)
 			}
 			sc.mu.Unlock()
 			m.policyMu.RLock()
@@ -5128,11 +5223,14 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 				return
 			}
 			now := time.Now().Unix()
-			for _, ref := range refs {
+			for _, ref := range activeRefs {
 				_, _ = m.store.UpdateCorraldRunningIfIdle(
 					context.Background(), ref.HostID, sc.key.Fingerprint, sc.key.Username, m.gatewayID,
 					restartVer, restartRel, "", "", nil, now, false, nil,
 				)
+				if restartInstID != "" {
+					_ = m.store.SetCorraldHostInstanceID(context.Background(), ref.HostID, restartInstID)
+				}
 			}
 			m.policyMu.RUnlock()
 			m.scheduleWatchReconcile(sc)
@@ -5142,7 +5240,14 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 		if m.AdminDisabled() {
 			return
 		}
-		for _, ref := range refs {
+		sc.mu.Lock()
+		stillAttached := make([]*hostRef, 0, len(sc.hostRefs))
+		for _, r := range sc.hostRefs {
+			cp := *r
+			stillAttached = append(stillAttached, &cp)
+		}
+		sc.mu.Unlock()
+		for _, ref := range stillAttached {
 			if ch, err := m.store.CorraldHostByID(context.Background(), ref.HostID); err == nil {
 				tr := Transition(toSnapshot(ch), Event{Kind: EvRestartAttempt, ErrorCode: "start_failed"})
 				if tr.Allowed {
@@ -5185,7 +5290,7 @@ func (m *Manager) attemptPostUpdateRollback(
 
 	// Record the broken release in failed.json on the host and in gateway DB/cache.
 	if stateDir != "" && badRel > 0 {
-		_ = RecordFailedOnHost(rctx, sshClient, homeDir, uid, stateDir+"/failed.json", badRel, "crash_loop_after_update")
+		_ = m.recordFailedOnHost(rctx, sshClient, sc, homeDir, uid, stateDir+"/failed.json", badRel, "crash_loop_after_update")
 	}
 	if badRel > 0 && firstHostID > 0 {
 		_ = m.store.RecordCorraldFailedReleasesForHosts(context.Background(), m.sharedGroupHostIDs(sc, firstHostID), []int64{badRel})
@@ -5240,6 +5345,11 @@ func (m *Manager) attemptPostUpdateRollback(
 	if m.AdminDisabled() {
 		return false
 	}
+	// Review #5: Check rollback candidate's manifest scope BEFORE starting it;
+	// if any host in the group has not consented, do not start and notify user.
+	if allowed, _ := m.checkColdStartCandidateScope(rctx, sshClient, sc, firstHostID, sc.key.Fingerprint, sc.key.Username, rbCand); !allowed {
+		return false
+	}
 	_, _ = runSSH(rctx, sshClient, StopCommand(rbCand.Path), 4096, sshx.ExecOptions{})
 	if m.AdminDisabled() {
 		return false
@@ -5272,6 +5382,11 @@ func (m *Manager) attemptPostUpdateRollback(
 			actualRel = sc.hello.Release
 		}
 	}
+	activeRefs := make([]*hostRef, 0, len(sc.hostRefs))
+	for _, r := range sc.hostRefs {
+		cp := *r
+		activeRefs = append(activeRefs, &cp)
+	}
 	sc.mu.Unlock()
 	if actualVer == "" {
 		actualVer = prevVer
@@ -5299,7 +5414,7 @@ func (m *Manager) attemptPostUpdateRollback(
 		return false
 	}
 	now := time.Now().Unix()
-	for _, ref := range refs {
+	for _, ref := range activeRefs {
 		_, _ = m.store.UpdateCorraldRunningIfIdle(
 			context.Background(), ref.HostID, sc.key.Fingerprint, sc.key.Username, m.gatewayID,
 			actualVer, actualRel, "", machineID, nil, now, false, &failBanner,
@@ -5812,7 +5927,7 @@ func (m *Manager) resolveStartBinary(
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
 	var hostFailed []int64
 	if files.Failed != nil {
-		hostFailed = files.Failed.ReleaseList()
+		hostFailed = files.Failed.ReleaseListForBootID(m.hostBootID(ctx, sshClient, sc))
 		if len(hostFailed) > 0 && hostID > 0 {
 			_ = m.store.RecordCorraldFailedReleasesForHosts(context.Background(), m.sharedGroupHostIDs(sc, hostID), hostFailed)
 		}
@@ -5947,12 +6062,12 @@ func (m *Manager) findShareableConnByTokenLocked(fp, sshUser, token, bootID, hos
 		if (exBoot != "" || bootID != "") && exBoot != bootID {
 			continue
 		}
-		if (exHost != "" || hostname != "") && exHost != hostname {
-			continue
-		}
-		if (exRT != "" || runtimeTokenPath != "") && exRT != runtimeTokenPath {
-			continue
-		}
+		// Hostname and runtimeTokenPath are auxiliary signals (Review #7) and
+		// must not split an otherwise matching (instance_token, boot_id) instance.
+		_ = exHost
+		_ = exRT
+		_ = hostname
+		_ = runtimeTokenPath
 		return k, existing
 	}
 	return connKey{}, nil
@@ -6022,7 +6137,7 @@ func (m *Manager) matchShareableCandidate(ctx context.Context, fp, sshUser strin
 	}
 	for i := range cands {
 		cand := &cands[i]
-		if m.verifyHostMatchesInstance(ctx, sshClient, cand.stateDir, cand.token, cand.runtimeTokenPath, cand.bootID, cand.hostname) {
+		if m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, cand.stateDir, cand.token, cand.runtimeTokenPath, cand.bootID, cand.hostname, cand.sockPath, false) {
 			return cand, cand.token
 		}
 	}
@@ -6090,16 +6205,84 @@ func (m *Manager) readHostRuntimeIdentity(ctx context.Context, sshClient *ssh.Cl
 	return bootID, hostname, nil
 }
 
+func computeInstanceID(instanceToken, bootID string) string {
+	tok, ok := daemon.NormalizeInstanceToken(instanceToken)
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("corrald-instance-v1:" + strings.TrimSpace(bootID) + ":" + tok))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (m *Manager) hostBootID(ctx context.Context, sshClient *ssh.Client, sc *sharedConn) string {
+	if sc != nil {
+		sc.mu.Lock()
+		b := sc.bootID
+		sc.mu.Unlock()
+		if b != "" {
+			return b
+		}
+	}
+	if sshClient != nil {
+		if b, _, err := m.readHostRuntimeIdentity(ctx, sshClient); err == nil && b != "" {
+			return b
+		}
+	}
+	return ""
+}
+
+func (m *Manager) recordFailedOnHost(ctx context.Context, sshClient *ssh.Client, sc *sharedConn, home string, uid int64, failedPath string, release int64, reason string) error {
+	return RecordFailedOnHostWithBootID(ctx, sshClient, home, uid, failedPath, release, reason, m.hostBootID(ctx, sshClient, sc))
+}
+
+func (m *Manager) verifyLegacyDaemonTokenChallenge(ctx context.Context, sshClient *ssh.Client, socketPath, wantToken string) bool {
+	if sshClient == nil || socketPath == "" || wantToken == "" {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cl, err := Dial(cctx, sshClient, socketPath, nil)
+	if err != nil {
+		return false
+	}
+	defer cl.Close()
+	h, err := cl.Hello(cctx, proto.HelloParams{
+		Gateway:        m.gatewayID,
+		GatewayVersion: m.gatewayVersion,
+		ProtoMin:       m.protoMin,
+		ProtoMax:       m.protoMax,
+	})
+	return err == nil && h != nil && daemon.InstanceTokensEqual(h.InstanceToken, wantToken)
+}
+
 // verifyHostMatchesInstance confirms over sshClient that the remote endpoint
-// is the exact same OS instance as the target daemon by checking:
+// is the exact same OS instance as the target daemon by anchoring on:
 //  1. <stateDir>/instance-token == wantToken
-//  2. Non-shared local runtimeTokenPath == wantToken (when reported by daemon)
-//  3. /proc/sys/kernel/random/boot_id == wantBootID (when reported by daemon)
-//  4. /proc/sys/kernel/hostname == wantHostname (when reported by daemon)
+//  2. /proc/sys/kernel/random/boot_id == wantBootID (when reported by daemon)
+//
+// Hostname and runtimeTokenPath are auxiliary signals (Review #7): a live
+// hostname change or cleanup of /run/user/<uid> or /tmp must not reject the
+// same instance when boot_id + instance_token match, while an active conflict
+// in runtimeTokenPath (a different valid token) still rejects.
+//
+// For legacy daemons that report instance_token without boot_id or
+// runtime_token_path (Review #8), verifyHostMatchesInstanceWithSocket also
+// requires a live daemon response to an instance_token challenge over this
+// sshClient's host-local Unix socket so shared-NFS clones without that daemon
+// cannot attach via the home token file alone.
 func (m *Manager) verifyHostMatchesInstance(
 	ctx context.Context,
 	sshClient *ssh.Client,
 	stateDir, wantToken, wantRuntimeTokenPath, wantBootID, wantHostname string,
+) bool {
+	return m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, stateDir, wantToken, wantRuntimeTokenPath, wantBootID, wantHostname, "", true)
+}
+
+func (m *Manager) verifyHostMatchesInstanceWithSocket(
+	ctx context.Context,
+	sshClient *ssh.Client,
+	stateDir, wantToken, wantRuntimeTokenPath, wantBootID, wantHostname, socketPath string,
+	liveVerified bool,
 ) bool {
 	if stateDir == "" {
 		return false
@@ -6108,8 +6291,15 @@ func (m *Manager) verifyHostMatchesInstance(
 	if !daemon.InstanceTokensEqual(sshTok, wantToken) {
 		return false
 	}
+	if wantBootID != "" {
+		gotBoot, _, err := m.readHostRuntimeIdentity(ctx, sshClient)
+		if err != nil || gotBoot != wantBootID {
+			return false
+		}
+	}
 	cleanStateDir := path.Clean(stateDir)
-	if rtPath := strings.TrimSpace(wantRuntimeTokenPath); rtPath != "" {
+	rtPath := strings.TrimSpace(wantRuntimeTokenPath)
+	if rtPath != "" {
 		cleanRT := path.Clean(rtPath)
 		// Runtime token path must be clean, absolute, and NOT inside stateDir
 		// (which may live on shared NFS home).
@@ -6118,22 +6308,25 @@ func (m *Manager) verifyHostMatchesInstance(
 			return false
 		}
 		rtTok := m.readInstanceTokenAtPath(ctx, sshClient, cleanRT)
-		if !daemon.InstanceTokensEqual(rtTok, wantToken) {
+		if rtTok != "" {
+			if !daemon.InstanceTokensEqual(rtTok, wantToken) {
+				return false
+			}
+		} else if wantBootID == "" {
+			// Without kernel boot_id, the non-shared runtime token file is the
+			// sole local discriminator against shared-home clones.
 			return false
 		}
 	}
-	if wantBootID != "" || wantHostname != "" {
-		gotBoot, gotHost, err := m.readHostRuntimeIdentity(ctx, sshClient)
-		if err != nil {
-			return false
-		}
-		if wantBootID != "" && gotBoot != wantBootID {
-			return false
-		}
-		if wantHostname != "" && gotHost != wantHostname {
+	if wantBootID == "" && rtPath == "" && !liveVerified {
+		// Review #8: Legacy daemon reports neither boot_id nor runtime_token_path.
+		// Require a live instance_token challenge over this SSH connection's
+		// local Unix socket so shared-NFS clones without the daemon cannot attach.
+		if !m.verifyLegacyDaemonTokenChallenge(ctx, sshClient, socketPath, wantToken) {
 			return false
 		}
 	}
+	_ = wantHostname
 	return true
 }
 
@@ -6163,6 +6356,7 @@ func (m *Manager) tryAdoptPeerVerified(ctx context.Context, userID, hostID int64
 			live := sc.client != nil && !sc.client.Closed()
 			scTok := sc.instanceToken
 			scStateDir := sc.stateDir
+			scSockPath := sc.socketPath
 			scRT := sc.runtimeTokenPath
 			scBoot := sc.bootID
 			scHost := sc.hostname
@@ -6170,7 +6364,7 @@ func (m *Manager) tryAdoptPeerVerified(ctx context.Context, userID, hostID int64
 			if !live || scStateDir == "" {
 				continue
 			}
-			if !m.verifyHostMatchesInstance(ctx, sshClient, scStateDir, scTok, scRT, scBoot, scHost) {
+			if !m.verifyHostMatchesInstanceWithSocket(ctx, sshClient, scStateDir, scTok, scRT, scBoot, scHost, scSockPath, false) {
 				continue
 			}
 			adopted := &store.CorraldHost{
@@ -6265,10 +6459,48 @@ func cloneAdoptedCorraldHost(hostID int64, src *store.CorraldHost) *store.Corral
 }
 
 func (m *Manager) hasAdoptablePeer(ctx context.Context, hostID int64, fp, sshUser string) bool {
-	if len(m.shareableCandidatesForAccount(fp, sshUser)) == 0 {
+	if len(m.shareableCandidatesForAccount(fp, sshUser)) > 0 {
+		return m.buildAdoptablePeerTemplate(ctx, hostID, fp, sshUser) != nil
+	}
+	return m.findUnattachedAdoptablePeer(ctx, hostID, fp, sshUser, "") != nil
+}
+
+func (m *Manager) isHostAttachedLive(hostID int64, fp, sshUser string) bool {
+	sc := m.sharedConnForHost(hostID, fp, sshUser)
+	if sc == nil {
 		return false
 	}
-	return m.buildAdoptablePeerTemplate(ctx, hostID, fp, sshUser) != nil
+	sc.mu.Lock()
+	live := sc.client != nil && !sc.client.Closed()
+	sc.mu.Unlock()
+	return live
+}
+
+func (m *Manager) findUnattachedAdoptablePeer(ctx context.Context, hostID int64, fp, sshUser, probeMachineID string) *store.CorraldHost {
+	peers, err := m.store.CorraldPeersByBinding(ctx, fp, sshUser)
+	if err != nil || len(peers) == 0 {
+		return nil
+	}
+	for _, p := range peers {
+		if p.HostID == hostID {
+			continue
+		}
+		if p.State != StateRunning && p.State != StateStopped && p.State != StateLost && p.State != StateUpdating {
+			continue
+		}
+		if m.isHostAttachedLive(p.HostID, fp, sshUser) {
+			continue
+		}
+		src, err := m.store.CorraldHostByID(ctx, p.HostID)
+		if err != nil || src.BoundGateway != m.gatewayID {
+			continue
+		}
+		if probeMachineID != "" && src.MachineID != "" && !strings.EqualFold(src.MachineID, probeMachineID) {
+			continue
+		}
+		return cloneAdoptedCorraldHost(hostID, src)
+	}
+	return nil
 }
 
 func (m *Manager) buildAdoptablePeerTemplate(ctx context.Context, hostID int64, fp, sshUser string) *store.CorraldHost {

@@ -298,6 +298,91 @@ func TestCutoverBackupRestoresInstanceTokenOnRollback(t *testing.T) {
 	}
 }
 
+func TestReview1Item6_CutoverBackupRestoresRuntimeTokenOnRollback(t *testing.T) {
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	layout, err := ResolveLayout(PathOptions{
+		Home:      home,
+		UID:       &uid,
+		MachineID: "112233445566",
+		TmpBase:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("ResolveLayout: %v", err)
+	}
+	if err := layout.EnsureLibDir(); err != nil {
+		t.Fatalf("EnsureLibDir: %v", err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatalf("EnsureStateDir: %v", err)
+	}
+	if layout.RuntimeTokenPath == "" {
+		t.Fatal("expected non-empty RuntimeTokenPath")
+	}
+	if layout.RuntimeTokenDir != "" {
+		if err := os.MkdirAll(layout.RuntimeTokenDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll RuntimeTokenDir: %v", err)
+		}
+	}
+
+	tokV1, err := GenerateInstanceToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokV2, err := GenerateInstanceToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: v1 had a runtime token, v2 overwrote it before failing prior to READY.
+	if err := WriteInstanceToken(layout.InstanceTokenPath, tokV1); err != nil {
+		t.Fatalf("write v1 home token: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV1); err != nil {
+		t.Fatalf("write v1 runtime token: %v", err)
+	}
+
+	bk, err := captureCutoverBackup(layout)
+	if err != nil {
+		t.Fatalf("captureCutoverBackup: %v", err)
+	}
+	if err := WriteInstanceToken(layout.InstanceTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 home token: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 runtime token: %v", err)
+	}
+
+	if err := restoreCutoverBackup(layout, bk, nil); err != nil {
+		t.Fatalf("restoreCutoverBackup: %v", err)
+	}
+	gotRT, err := ReadInstanceToken(layout.RuntimeTokenPath)
+	if err != nil {
+		t.Fatalf("ReadInstanceToken(RuntimeTokenPath) after rollback: %v", err)
+	}
+	if !InstanceTokensEqual(gotRT, tokV1) {
+		t.Fatalf("rollback did not restore v1 runtime token: got %q, want %q", gotRT, tokV1)
+	}
+
+	// Case 2: v1 had no runtime token on disk, v2 wrote one before failing prior to READY.
+	if err := os.Remove(layout.RuntimeTokenPath); err != nil {
+		t.Fatal(err)
+	}
+	bk2, err := captureCutoverBackup(layout)
+	if err != nil {
+		t.Fatalf("captureCutoverBackup #2: %v", err)
+	}
+	if err := WriteInstanceToken(layout.RuntimeTokenPath, tokV2); err != nil {
+		t.Fatalf("write v2 runtime token #2: %v", err)
+	}
+	if err := restoreCutoverBackup(layout, bk2, nil); err != nil {
+		t.Fatalf("restoreCutoverBackup #2: %v", err)
+	}
+	if _, err := os.Lstat(layout.RuntimeTokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected v2 runtime token removed on rollback when v1 had none, stat err=%v", err)
+	}
+}
+
 func TestServerServeWritesNonSharedRuntimeIdentityAndCleansUp(t *testing.T) {
 	home := t.TempDir()
 	tmpBase, err := os.MkdirTemp("", "rt*")

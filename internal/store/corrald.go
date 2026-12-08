@@ -42,6 +42,7 @@ type CorraldHost struct {
 	FailedReleases       []int64
 	ActiveOpID           string
 	PendingRemoveAccount string
+	InstanceID           string
 	UpdatedFromVer       string
 	UpdatedFromRel       int64
 	UpdatedFromTarget    string
@@ -83,12 +84,12 @@ type CorraldPeerHost struct {
 
 const corraldHostCols = `host_id, state, consent_by, consent_at, bound_fingerprint, bound_username, bound_gateway,
 	manifest_json, version, release, machine_id, socket_path, files_json, paused_users_json, failed_releases_json,
-	active_op_id, pending_remove_account, updated_from_ver, updated_from_rel, updated_from_target, update_target_ver, update_target_rel,
+	active_op_id, pending_remove_account, instance_id, updated_from_ver, updated_from_rel, updated_from_target, update_target_ver, update_target_rel,
 	update_ready_at, update_crash_count, last_ok_at, last_error, restart_count, updated_at`
 
 const corraldHostQualifiedCols = `ch.host_id, ch.state, ch.consent_by, ch.consent_at, ch.bound_fingerprint, ch.bound_username, ch.bound_gateway,
 	ch.manifest_json, ch.version, ch.release, ch.machine_id, ch.socket_path, ch.files_json, ch.paused_users_json, ch.failed_releases_json,
-	ch.active_op_id, ch.pending_remove_account, ch.updated_from_ver, ch.updated_from_rel, ch.updated_from_target, ch.update_target_ver, ch.update_target_rel,
+	ch.active_op_id, ch.pending_remove_account, ch.instance_id, ch.updated_from_ver, ch.updated_from_rel, ch.updated_from_target, ch.update_target_ver, ch.update_target_rel,
 	ch.update_ready_at, ch.update_crash_count, ch.last_ok_at, ch.last_error, ch.restart_count, ch.updated_at`
 
 func scanCorraldHost(row interface{ Scan(...any) error }) (*CorraldHost, error) {
@@ -100,7 +101,7 @@ func scanCorraldHost(row interface{ Scan(...any) error }) (*CorraldHost, error) 
 		&ch.BoundFingerprint, &ch.BoundUsername, &ch.BoundGateway,
 		&ch.ManifestJSON, &ch.Version, &ch.Release,
 		&ch.MachineID, &ch.SocketPath, &filesJSON, &pausedJSON, &failedJSON,
-		&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
+		&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.InstanceID, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
 		&ch.UpdateTargetVer, &ch.UpdateTargetRel, &ch.UpdateReadyAt, &ch.UpdateCrashCount,
 		&ch.LastOKAt, &ch.LastError, &ch.RestartCount, &ch.UpdatedAt,
 	)
@@ -225,9 +226,9 @@ func (s *Store) UpsertCorraldHost(ctx context.Context, ch *CorraldHost) error {
 		INSERT INTO corrald_hosts (
 			host_id, state, consent_by, consent_at, bound_fingerprint, bound_username, bound_gateway,
 			manifest_json, version, release, machine_id, socket_path, files_json, paused_users_json, failed_releases_json,
-			active_op_id, pending_remove_account, updated_from_ver, updated_from_rel, updated_from_target, update_target_ver, update_target_rel,
+			active_op_id, pending_remove_account, instance_id, updated_from_ver, updated_from_rel, updated_from_target, update_target_ver, update_target_rel,
 			update_ready_at, update_crash_count, last_ok_at, last_error, restart_count, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(host_id) DO UPDATE SET
 			state = excluded.state,
 			consent_by = excluded.consent_by,
@@ -245,6 +246,7 @@ func (s *Store) UpsertCorraldHost(ctx context.Context, ch *CorraldHost) error {
 			failed_releases_json = excluded.failed_releases_json,
 			active_op_id = excluded.active_op_id,
 			pending_remove_account = excluded.pending_remove_account,
+			instance_id = CASE WHEN excluded.instance_id != '' THEN excluded.instance_id ELSE corrald_hosts.instance_id END,
 			updated_from_ver = excluded.updated_from_ver,
 			updated_from_rel = excluded.updated_from_rel,
 			updated_from_target = excluded.updated_from_target,
@@ -260,7 +262,7 @@ func (s *Store) UpsertCorraldHost(ctx context.Context, ch *CorraldHost) error {
 		ch.BoundFingerprint, ch.BoundUsername, ch.BoundGateway,
 		ch.ManifestJSON, ch.Version, ch.Release,
 		ch.MachineID, ch.SocketPath, filesJSON, pausedJSON, failedJSON,
-		ch.ActiveOpID, ch.PendingRemoveAccount, ch.UpdatedFromVer, ch.UpdatedFromRel, ch.UpdatedFromTarget,
+		ch.ActiveOpID, ch.PendingRemoveAccount, ch.InstanceID, ch.UpdatedFromVer, ch.UpdatedFromRel, ch.UpdatedFromTarget,
 		ch.UpdateTargetVer, ch.UpdateTargetRel, ch.UpdateReadyAt, ch.UpdateCrashCount,
 		ch.LastOKAt, ch.LastError, ch.RestartCount, now,
 	)
@@ -1800,7 +1802,7 @@ func (s *Store) ListUserCorraldHosts(ctx context.Context, userID int64) ([]*Host
 			&ch.BoundFingerprint, &ch.BoundUsername, &ch.BoundGateway,
 			&ch.ManifestJSON, &ch.Version, &ch.Release,
 			&ch.MachineID, &ch.SocketPath, &filesJSON, &pausedJSON, &failedJSON,
-			&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
+			&ch.ActiveOpID, &ch.PendingRemoveAccount, &ch.InstanceID, &ch.UpdatedFromVer, &ch.UpdatedFromRel, &ch.UpdatedFromTarget,
 			&ch.UpdateTargetVer, &ch.UpdateTargetRel, &ch.UpdateReadyAt, &ch.UpdateCrashCount,
 			&ch.LastOKAt, &ch.LastError, &ch.RestartCount, &ch.UpdatedAt,
 		); err != nil {

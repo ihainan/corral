@@ -282,10 +282,14 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 		curClient, curHello := client, hello
 		for {
 			m.runOnePermissionSync(sc, curClient, curHello, beginFn, fn)
+			m.mu.Lock()
+			closed := m.closed
 			sc.mu.Lock()
-			if !sc.permSyncPending {
+			if closed || !sc.permSyncPending {
 				sc.permSyncRunning = false
+				sc.permSyncPending = false
 				sc.mu.Unlock()
+				m.mu.Unlock()
 				return
 			}
 			nextClient := sc.permSyncClient
@@ -295,16 +299,14 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 				nextHello = sc.hello
 			}
 			sc.permSyncPending = false
-			sc.mu.Unlock()
-			m.mu.Lock()
-			closed := m.closed
-			m.mu.Unlock()
-			if closed || nextClient == nil || nextClient.Closed() || nextHello == nil {
-				sc.mu.Lock()
+			if nextClient == nil || nextClient.Closed() || nextHello == nil {
 				sc.permSyncRunning = false
 				sc.mu.Unlock()
+				m.mu.Unlock()
 				return
 			}
+			sc.mu.Unlock()
+			m.mu.Unlock()
 			curClient, curHello = nextClient, nextHello
 		}
 	}()

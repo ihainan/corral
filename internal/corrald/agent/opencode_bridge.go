@@ -46,7 +46,6 @@ const (
 	ocMaxTrackedStreamKeys = 512
 	ocMaxSettledStreamKeys = 2048
 	ocMaxDeletedSessions   = 512
-	ocMaxDescendantPIDs    = 512
 
 	ocMinSafeInteger int64 = -(1<<53 - 1)
 	ocMaxSafeInteger int64 = 1<<53 - 1
@@ -837,8 +836,8 @@ func isOpenCodeAuthChallenge(status int, body []byte) bool {
 // verifyLoopbackListener confirms via /proc (within declared proto.ReadProc)
 // that wantPID is a tracked OpenCode process (when tracked server PIDs or live
 // /proc comm inspection are enabled) and that the loopback listening socket for
-// (ip, port) belongs to wantPID or one of its same-UID descendant processes
-// before any request is sent.
+// (ip, port) belongs directly to wantPID itself (never an arbitrary descendant
+// process) before any request is sent (Review #12).
 func (b *OpenCodeBridge) verifyLoopbackListener(ip net.IP, port int, wantPID int) error {
 	if b == nil || wantPID <= 0 || port < 1 || port > 65535 || ip == nil || !ip.IsLoopback() {
 		return errors.New("opencode listener verification failed: invalid target")
@@ -863,40 +862,10 @@ func (b *OpenCodeBridge) verifyLoopbackListener(ip net.IP, port int, wantPID int
 	b.mu.Lock()
 	hasTrackedServers := b.hasTrackedServers
 	_, inTrackedServers := b.trackedServerPIDs[wantPID]
-	var trackedSrvCopy map[int]struct{}
-	if hasTrackedServers && !inTrackedServers && len(b.trackedServerPIDs) > 0 {
-		trackedSrvCopy = make(map[int]struct{}, len(b.trackedServerPIDs))
-		for k := range b.trackedServerPIDs {
-			trackedSrvCopy[k] = struct{}{}
-		}
-	}
 	b.mu.Unlock()
 
-	var descPIDs []string
-	descLoaded := false
-	loadDescendants := func() []string {
-		if !descLoaded {
-			descPIDs = b.procDescendantPIDs(pidStr, checkUID)
-			descLoaded = true
-		}
-		return descPIDs
-	}
-
 	if hasTrackedServers && !inTrackedServers {
-		matchedDesc := false
-		if len(trackedSrvCopy) > 0 {
-			for _, d := range loadDescendants() {
-				if dp, err := strconv.Atoi(d); err == nil {
-					if _, ok := trackedSrvCopy[dp]; ok {
-						matchedDesc = true
-						break
-					}
-				}
-			}
-		}
-		if !matchedDesc {
-			return errors.New("opencode listener verification failed: registered pid not bound to tracked opencode service")
-		}
+		return errors.New("opencode listener verification failed: registered pid not bound to tracked opencode service")
 	}
 
 	specific, wildcard := b.findProcListeningSockets(ip, port)
@@ -918,14 +887,6 @@ func (b *OpenCodeBridge) verifyLoopbackListener(ip net.IP, port int, wantPID int
 	owned := b.procSocketInodes(pidStr)
 	if allListenInodesOwned(candidates, owned) {
 		return nil
-	}
-	for _, desc := range loadDescendants() {
-		for ino := range b.procSocketInodes(desc) {
-			owned[ino] = struct{}{}
-		}
-		if allListenInodesOwned(candidates, owned) {
-			return nil
-		}
 	}
 	return errors.New("opencode listener verification failed: port not owned by registered opencode process")
 }
@@ -1054,57 +1015,6 @@ func (b *OpenCodeBridge) procSocketInodes(pidStr string) map[string]struct{} {
 			ino := strings.TrimSuffix(rest, "]")
 			if ino != "" && ino != "0" {
 				out[ino] = struct{}{}
-			}
-		}
-	}
-	return out
-}
-
-func (b *OpenCodeBridge) procDescendantPIDs(rootPID string, checkUID bool) []string {
-	entries, err := b.rd.readDirNames(proto.ReadProc, b.procRoot)
-	if err != nil {
-		return nil
-	}
-	children := make(map[string][]string)
-	for _, name := range entries {
-		if !isAllDigits(name) || name == rootPID {
-			continue
-		}
-		pidDir := filepath.Join(b.procRoot, name)
-		if checkUID && !b.rd.ownedByUID(proto.ReadProc, pidDir, b.uid) {
-			continue
-		}
-		raw, err := b.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "stat"))
-		if err != nil {
-			continue
-		}
-		s := strings.ReplaceAll(string(raw), "\n", " ")
-		idx := strings.LastIndex(s, ") ")
-		if idx < 0 {
-			continue
-		}
-		fields := strings.Fields(s[idx+2:])
-		if len(fields) < 2 || !isAllDigits(fields[1]) {
-			continue
-		}
-		ppid := fields[1]
-		children[ppid] = append(children[ppid], name)
-	}
-	var out []string
-	queue := []string{rootPID}
-	seen := map[string]struct{}{rootPID: {}}
-	for len(queue) > 0 && len(out) < ocMaxDescendantPIDs {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, ch := range children[cur] {
-			if _, dup := seen[ch]; dup {
-				continue
-			}
-			seen[ch] = struct{}{}
-			out = append(out, ch)
-			queue = append(queue, ch)
-			if len(out) >= ocMaxDescendantPIDs {
-				break
 			}
 		}
 	}

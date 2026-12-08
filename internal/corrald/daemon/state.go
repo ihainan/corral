@@ -54,11 +54,14 @@ type OpRecordFile struct {
 }
 
 // FailedEntry records a single release that failed to start or hand off on
-// this host.
+// this host. BootID scopes entries on shared NFS home directories to the
+// originating OS instance (Review #8); legacy entries with empty BootID apply
+// globally for backwards compatibility.
 type FailedEntry struct {
 	Release int64  `json:"release"`
 	Reason  string `json:"reason"`
 	At      string `json:"at"`
+	BootID  string `json:"boot_id,omitempty"`
 }
 
 // FailedRecord is persisted at ~/.local/state/corral/corrald/<mid>/failed.json.
@@ -166,16 +169,19 @@ func ReadFailedRecord(path string) (*FailedRecord, error) {
 	return &rec, nil
 }
 
-// RecordFailedRelease appends or updates release in failed.json.
+// RecordFailedRelease appends or updates release in failed.json, tagged with
+// this OS instance's boot_id so clones sharing an NFS home do not poison each
+// other's candidate selection (Review #8).
 func RecordFailedRelease(path string, release int64, reason string) error {
 	rec, err := ReadFailedRecord(path)
 	if err != nil {
 		rec = &FailedRecord{Releases: []FailedEntry{}}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	bootID := readHostBootID()
 	updated := false
 	for i := range rec.Releases {
-		if rec.Releases[i].Release == release {
+		if rec.Releases[i].Release == release && rec.Releases[i].BootID == bootID {
 			rec.Releases[i].Reason = reason
 			rec.Releases[i].At = now
 			updated = true
@@ -187,6 +193,7 @@ func RecordFailedRelease(path string, release int64, reason string) error {
 			Release: release,
 			Reason:  reason,
 			At:      now,
+			BootID:  bootID,
 		})
 	}
 	b, err := json.MarshalIndent(rec, "", "  ")

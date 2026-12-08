@@ -1273,7 +1273,7 @@ func TestGatewayRestartReconnectInstanceTokenAttachment(t *testing.T) {
 		}
 	})
 
-	t.Run("unadopted_peer_connects_first_after_restart_waits_for_verified_live_owner", func(t *testing.T) {
+	t.Run("unadopted_peer_connects_first_after_restart_reuses_verified_online_daemon", func(t *testing.T) {
 		const mid = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
 		tok := strings.Repeat("e", 64)
 		d := startFakeMachineDaemon(t, "RESTART-EVE-FIRST", mid, tok, 2000)
@@ -1282,31 +1282,26 @@ func TestGatewayRestartReconnectInstanceTokenAttachment(t *testing.T) {
 		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "alice", h.fp, h.sshUsr, h.sshA)
 
 		// Gateway restarts -> empty m.conns; Eve connects FIRST before Alice.
-		// SecAudit Item #7: Without a live verified owner connection, Eve MUST
-		// NOT inherit Alice's authorization record.
+		// Review #10: When no shared connection is in memory yet and an enabled
+		// DB peer exists, Eve probes the remote socket, verifies the live daemon
+		// identity, and reuses the online daemon (never cold-starting).
 		mgr2 := restartManager(t, h)
 		mgr2.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
-		if n := mgr2.SharedConnCount(); n != 0 {
-			t.Fatalf("after Eve connects first post-restart without live owner: SharedConnCount = %d, want 0", n)
+		if n := mgr2.SharedConnCount(); n != 1 {
+			t.Fatalf("after Eve connects first post-restart to live daemon: SharedConnCount = %d, want 1", n)
 		}
 		stBPre, _ := mgr2.Status(ctx, h.userB, h.hostB)
-		if stBPre.State != StateOff || stBPre.Running != nil {
-			t.Fatalf("Eve before live verified owner: %+v, want off", stBPre)
+		if stBPre.State != StateRunning || stBPre.Running == nil {
+			t.Fatalf("Eve after verified online daemon attach: %+v, want running with non-nil Running", stBPre)
 		}
 
-		// Once Alice reconnects and establishes the live verified instance, Eve
-		// connecting to the exact same verified instance shares Alice's conn.
+		// Once Alice reconnects, Alice shares the exact same verified connection.
 		mgr2.OnHostConnected(ctx, h.userA, h.hostA, "alice", h.fp, h.sshUsr, h.sshA)
-		mgr2.OnHostConnected(ctx, h.userB, h.hostB, "bob", h.fp, h.sshUsr, h.sshB)
 		if n := mgr2.SharedConnCount(); n != 1 {
-			t.Fatalf("after Alice and Eve connect post-restart: SharedConnCount = %d, want 1", n)
+			t.Fatalf("after Alice reconnects post-restart: SharedConnCount = %d, want 1", n)
 		}
 		if mgr2.sharedConnForHost(h.hostA, h.fp, h.sshUsr) != mgr2.sharedConnForHost(h.hostB, h.fp, h.sshUsr) {
-			t.Fatal("Eve should share Alice's post-restart connection once token matches live verified instance")
-		}
-		stB, _ := mgr2.Status(ctx, h.userB, h.hostB)
-		if stB.State != StateRunning || stB.Running == nil {
-			t.Fatalf("Eve after verified live match: %+v, want running with non-nil Running", stB)
+			t.Fatal("Alice and Eve should share the post-restart connection once token matches live verified instance")
 		}
 	})
 }

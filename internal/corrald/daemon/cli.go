@@ -187,10 +187,17 @@ func cmdVersion(build proto.BuildInfo, stdout io.Writer) int {
 
 type boundManifestFile struct {
 	proto.Manifest
-	BinarySHA256 map[string]string `json:"binary_sha256,omitempty"`
+	BinarySHA256       map[string]string `json:"binary_sha256,omitempty"`
+	ArchManifestSHA256 map[string]string `json:"arch_manifest_sha256,omitempty"`
 }
 
 func cmdManifest(args []string, build proto.BuildInfo, stdout io.Writer) int {
+	// Ensure proto.EmbeddedManifestRecord() is live-referenced in every corrald
+	// binary (including stripped -ldflags "-s -w" cross-arch builds).
+	if len(proto.EmbeddedManifestRecord()) == 0 {
+		writeErr(stdout, "manifest_failed", "missing embedded manifest record")
+		return 1
+	}
 	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	bindDir := fs.String("bind-dir", "", "optional dist directory containing linux-<arch>/corrald binaries to bind by SHA-256")
@@ -208,7 +215,13 @@ func cmdManifest(args []string, build proto.BuildInfo, stdout io.Writer) int {
 		_, _ = stdout.Write(append(b, '\n'))
 		return 0
 	}
+	wantMH, err := proto.ManifestSHA256(mf)
+	if err != nil {
+		writeErr(stdout, "manifest_failed", err.Error())
+		return 1
+	}
 	hashes := make(map[string]string, 2)
+	archManifestHashes := make(map[string]string, 2)
 	for _, arch := range []string{"amd64", "arm64"} {
 		p := filepath.Join(*bindDir, "linux-"+arch, "corrald")
 		f, err := os.Open(p)
@@ -224,10 +237,37 @@ func cmdManifest(args []string, build proto.BuildInfo, stdout io.Writer) int {
 			return 1
 		}
 		hashes[arch] = hex.EncodeToString(h.Sum(nil))
+
+		// Review #4: Bind each architecture binary strictly to its OWN declared
+		// manifest (never substituting the generator's native manifest for a
+		// different version's cross-arch binary).
+		archMF, found, embErr := proto.ExtractEmbeddedManifest(p)
+		if embErr != nil {
+			writeErr(stdout, "manifest_failed", fmt.Sprintf("extract manifest from %s: %v", p, embErr))
+			return 1
+		}
+		if found {
+			archMH, herr := proto.ManifestSHA256(archMF)
+			if herr != nil {
+				writeErr(stdout, "manifest_failed", fmt.Sprintf("hash manifest from %s: %v", p, herr))
+				return 1
+			}
+			if archMH != wantMH {
+				writeErr(stdout, "manifest_failed", fmt.Sprintf("manifest mismatch for %s (got %s, want %s)", p, archMH, wantMH))
+				return 1
+			}
+			archManifestHashes[arch] = archMH
+		} else if proto.IsELFFile(p) {
+			writeErr(stdout, "manifest_failed", fmt.Sprintf("binary %s does not contain an embedded manifest record", p))
+			return 1
+		} else {
+			archManifestHashes[arch] = wantMH
+		}
 	}
 	b, err := json.Marshal(boundManifestFile{
-		Manifest:     mf,
-		BinarySHA256: hashes,
+		Manifest:           mf,
+		BinarySHA256:       hashes,
+		ArchManifestSHA256: archManifestHashes,
 	})
 	if err != nil {
 		writeErr(stdout, "manifest_failed", err.Error())

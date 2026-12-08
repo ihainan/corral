@@ -2047,6 +2047,24 @@ func isOverflowReleaseDoneErr(err error) bool {
 	return strings.Contains(low, "not_found") || strings.Contains(low, "not found") || strings.Contains(low, "already")
 }
 
+func (p *permHookStore) dismissPendingForHost(ownerID, hostID int64, id string) (bool, string) {
+	if p == nil || ownerID <= 0 || hostID <= 0 || id == "" {
+		return false, ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketLocked(ownerID, hostID, false)
+	if b == nil {
+		return false, ""
+	}
+	ent, ok := b.pending[id]
+	if !ok {
+		return false, ""
+	}
+	delete(b.pending, id)
+	return true, ent.req.SessionID
+}
+
 func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.PermissionRequestInfo, capReason string) {
 	if s == nil || req.ID == "" {
 		return
@@ -2084,6 +2102,22 @@ func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.Permi
 				})
 			}()
 		}
+	}
+	// Review #13: OpenCode requests are shared across all host records bound to
+	// the same host daemon, and daemon permission.release broadcasts resolution
+	// to every sibling record without answering OpenCode. On single-record
+	// overflow, dismiss ONLY this record's local card and do NOT invoke
+	// permission.release.
+	if agentKind == proto.PermissionAgentOpenCode {
+		removed, sid := s.permHooks.dismissPendingForHost(ownerID, hostID, req.ID)
+		if removed {
+			if sid == "" {
+				sid = req.SessionID
+			}
+			s.wakeMatchingOpenCodeSessions(ownerID, hostID, sid)
+		}
+		s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, true)
+		return
 	}
 	releaseFn := s.permHooks.overflowReleaseFn
 	if releaseFn == nil {

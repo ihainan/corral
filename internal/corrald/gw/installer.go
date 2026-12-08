@@ -107,11 +107,32 @@ type HostFailedEntry struct {
 	Release int64  `json:"release"`
 	Reason  string `json:"reason"`
 	At      string `json:"at"`
+	BootID  string `json:"boot_id,omitempty"`
 }
 
 // HostFailedRecord mirrors daemon.FailedRecord.
 type HostFailedRecord struct {
 	Releases []HostFailedEntry `json:"releases"`
+}
+
+// ReleaseListForBootID returns failed release numbers applicable to bootID.
+// Entries tagged with a different non-empty boot_id belong to another OS
+// instance sharing an NFS home directory and are ignored (Review #8).
+func (r *HostFailedRecord) ReleaseListForBootID(bootID string) []int64 {
+	if r == nil || len(r.Releases) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(r.Releases))
+	for _, e := range r.Releases {
+		if e.Release <= 0 {
+			continue
+		}
+		if e.BootID != "" && bootID != "" && e.BootID != bootID {
+			continue
+		}
+		out = append(out, e.Release)
+	}
+	return out
 }
 
 // HostClientsFile parses clients.json written by daemon.ClientRegistry.
@@ -256,6 +277,19 @@ func ReadHostStateFiles(ctx context.Context, c *ssh.Client, probe *HostProbe, op
 // RecordFailedOnHost appends release to ~/.local/state/corral/corrald/<mid>/failed.json
 // via SFTP so neither this gateway nor another retries a broken release.
 func RecordFailedOnHost(ctx context.Context, c *ssh.Client, home string, expectedUID int64, failedPath string, release int64, reason string) error {
+	bootID := ""
+	if c != nil {
+		if b, err := sftpReadFile(ctx, c, "/proc/sys/kernel/random/boot_id", 256); err == nil {
+			bootID = strings.TrimSpace(string(b))
+		}
+	}
+	return RecordFailedOnHostWithBootID(ctx, c, home, expectedUID, failedPath, release, reason, bootID)
+}
+
+// RecordFailedOnHostWithBootID appends release to failed.json tagged with
+// bootID so cloned hosts sharing an NFS home directory do not poison each
+// other's failed release lists (Review #8).
+func RecordFailedOnHostWithBootID(ctx context.Context, c *ssh.Client, home string, expectedUID int64, failedPath string, release int64, reason, bootID string) error {
 	if failedPath == "" || release <= 0 {
 		return nil
 	}
@@ -264,9 +298,10 @@ func RecordFailedOnHost(ctx context.Context, c *ssh.Client, home string, expecte
 		_ = json.Unmarshal(b, rec)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	bootID = strings.TrimSpace(bootID)
 	found := false
 	for i := range rec.Releases {
-		if rec.Releases[i].Release == release {
+		if rec.Releases[i].Release == release && rec.Releases[i].BootID == bootID {
 			rec.Releases[i].Reason = reason
 			rec.Releases[i].At = now
 			found = true
@@ -278,6 +313,7 @@ func RecordFailedOnHost(ctx context.Context, c *ssh.Client, home string, expecte
 			Release: release,
 			Reason:  reason,
 			At:      now,
+			BootID:  bootID,
 		})
 	}
 	b, err := json.MarshalIndent(rec, "", "  ")
@@ -445,17 +481,19 @@ func StageAndInstallWithRetry(
 		// our owned staged binary and empty stage-<op> directory safely via SFTP
 		// (Lstat-verified, non-recursive, never executing stageBin).
 		fallbackBin := ""
+		fallbackSHA := ""
 		if stageVerified {
 			fallbackBin = stageBin
+			fallbackSHA = bin.SHA256
 		}
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		r, err := runSSH(cctx, c, CleanStageCommand(probe.CurrentBin, fallbackBin, stageDir, opID), 4096, sshx.ExecOptions{})
+		r, err := runSSH(cctx, c, CleanStageCommandWithSHA256(probe.CurrentBin, fallbackBin, fallbackSHA, stageDir, opID), 4096, sshx.ExecOptions{})
 		kv := ParseKeyValues(r.Out)
 		if err == nil && kv["result"] == "ok" {
 			return nil
 		}
-		if kv["error"] == "no_verified_binary" {
+		if kv["error"] == "no_verified_binary" || kv["error"] == "checksum_mismatch" || kv["error"] == "checksum_unverifiable" {
 			if serr := sftpCleanStageSecure(cctx, c, probe.Home, probe.UIDInt64(), stageDir, stageBin, opID); serr == nil {
 				return nil
 			} else {
@@ -563,7 +601,7 @@ func StageAndInstallWithRetry(
 	stRes, stErr := runSSH(ctx, c, SelftestCommandWithSHA256(stageBin, bin.SHA256), 16<<10, sshx.ExecOptions{})
 	stFields := ParseKeyValues(stRes.Out)
 	if stErr != nil || stFields["result"] != "ok" {
-		if stFields["error"] == "checksum_mismatch" {
+		if stFields["error"] == "checksum_mismatch" || stFields["error"] == "checksum_unverifiable" {
 			stageVerified = false
 		}
 		if isCancelled != nil && isCancelled() {
@@ -608,6 +646,10 @@ func StageAndInstallWithRetry(
 	for attempt := 0; ; attempt++ {
 		inRes, inErr = runSSH(ctx, c, InstallCommand(stageBin, stageDir, opID, gatewayID, byUser, installOpts), 16<<10, sshx.ExecOptions{})
 		inFields = ParseKeyValues(inRes.Out)
+		if !installOpts.OmitSHA256Flag && installOpts.ExpectedSHA256 != "" && isUnsupportedSHA256FlagErr(inFields["error"], inFields["detail"]) {
+			installOpts.OmitSHA256Flag = true
+			continue
+		}
 		if inFields["error"] == proto.ErrBusy && attempt < maxRetries {
 			if waitBusyRetry(ctx, iv, isCancelled) {
 				continue
@@ -622,7 +664,7 @@ func StageAndInstallWithRetry(
 		return "", &OpFailure{Code: proto.ErrRemoving, MachineID: probe.MachineID, OS: probe.OS, Arch: probe.Arch}
 	}
 	if inErr != nil || inFields["result"] != "ok" {
-		if inFields["error"] == "checksum_mismatch" {
+		if inFields["error"] == "checksum_mismatch" || inFields["error"] == "checksum_unverifiable" {
 			stageVerified = false
 		}
 		if isCancelled != nil && isCancelled() {
@@ -789,17 +831,19 @@ func runLibDirReinstallUninstall(ctx context.Context, c *ssh.Client, dist *Dist,
 	cleanupStage := func() []LeftItem {
 		// Fix12 Item #2: Never execute an unverified staged binary.
 		fallbackBin := ""
+		fallbackSHA := ""
 		if stageVerified {
 			fallbackBin = stageBin
+			fallbackSHA = bin.SHA256
 		}
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		r, err := runSSH(cctx, c, CleanStageCommand(probe.CurrentBin, fallbackBin, stageDir, opID), 4096, sshx.ExecOptions{})
+		r, err := runSSH(cctx, c, CleanStageCommandWithSHA256(probe.CurrentBin, fallbackBin, fallbackSHA, stageDir, opID), 4096, sshx.ExecOptions{})
 		kv := ParseKeyValues(r.Out)
 		if err == nil && kv["result"] == "ok" {
 			return nil
 		}
-		if kv["error"] == "no_verified_binary" {
+		if kv["error"] == "no_verified_binary" || kv["error"] == "checksum_mismatch" || kv["error"] == "checksum_unverifiable" {
 			if serr := sftpCleanStageSecure(cctx, c, probe.Home, probe.UIDInt64(), stageDir, stageBin, opID); serr == nil {
 				return nil
 			} else {
@@ -832,14 +876,19 @@ func runLibDirReinstallUninstall(ctx context.Context, c *ssh.Client, dist *Dist,
 	var instRes sshx.ExecResult
 	var instErr error
 	var instF map[string]string
+	omitSHA256Flag := false
 	for attempt := 0; ; attempt++ {
-		instRes, instErr = runSSH(ctx, c, InstallForRecoveryCommandWithSHA256(stageBin, stageDir, opID, soleGateway, bin.SHA256), 16<<10, sshx.ExecOptions{})
+		instRes, instErr = runSSH(ctx, c, installForRecoveryCommand(stageBin, stageDir, opID, soleGateway, bin.SHA256, omitSHA256Flag), 16<<10, sshx.ExecOptions{})
 		if instErr != nil && !instRes.Ended {
 			cleanupStage()
 			return UninstallOutcome{Result: "pending", Detail: instErr.Error()}
 		}
 		instF = ParseKeyValues(instRes.Out)
-		if instF["error"] == "checksum_mismatch" {
+		if !omitSHA256Flag && bin.SHA256 != "" && isUnsupportedSHA256FlagErr(instF["error"], instF["detail"]) {
+			omitSHA256Flag = true
+			continue
+		}
+		if instF["error"] == "checksum_mismatch" || instF["error"] == "checksum_unverifiable" {
 			stageVerified = false
 		}
 		if instF["error"] == proto.ErrBusy && attempt < maxRetries {
@@ -1007,6 +1056,8 @@ func classifySelftestErr(code, detail string, err error) string {
 	switch {
 	case code == "checksum_mismatch":
 		return "checksum_mismatch"
+	case code == "checksum_unverifiable":
+		return "checksum_unverifiable"
 	case code == "noexec", code == "chmod_failed",
 		strings.Contains(msg, "permission denied"),
 		strings.Contains(msg, "read-only"),
@@ -1032,11 +1083,21 @@ func isUnsupportedReplaceFlagErr(code, detail string) bool {
 	return strings.Contains(strings.ToLower(detail), "replace")
 }
 
+func isUnsupportedSHA256FlagErr(code, detail string) bool {
+	if code != "invalid_args" {
+		return false
+	}
+	d := strings.ToLower(detail)
+	return strings.Contains(d, "sha256") && (strings.Contains(d, "not defined") || strings.Contains(d, "unknown flag"))
+}
+
 func classifyInstallErr(code, detail string) string {
 	msg := strings.ToLower(code + " " + detail)
 	switch {
 	case code == "checksum_mismatch":
 		return "checksum_mismatch"
+	case code == "checksum_unverifiable":
+		return "checksum_unverifiable"
 	case code == proto.ErrRemoving:
 		return proto.ErrRemoving
 	case code == proto.ErrBusy:
