@@ -936,9 +936,9 @@ func TestPromptSemanticReview1208TitledBorder(t *testing.T) {
 		name   string
 		border string
 	}{
-		{"cjk-single-dash", "──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"},
+		{"cjk-single-dash", "──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─"},
 		{"english-session", "─────────────────────────────────────────────────────── my-feature-session ─"},
-		{"thick-border", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━"},
+		{"thick-border", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Acme 团队内部博客系统 ━"},
 	}
 
 	var firstContentHash string
@@ -978,7 +978,7 @@ func TestPromptSemanticReview1208TitledBorder(t *testing.T) {
 		"Review your answers",
 		"  ● Earlier question?",
 		"    → Yes",
-		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─",
 		"❯ 1. Submit answers",
 		"  2. Cancel",
 	}, "\n")

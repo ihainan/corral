@@ -6,7 +6,7 @@
 
 ! echo hello-bang && pwd
   ⎿  hello-bang
-     /home/ihainan/tmp/corral-devtools/research/bang-1202/proj
+     /home/alice/tmp/corral-devtools/research/bang-1202/proj
 
 ● Noted the command output.
 

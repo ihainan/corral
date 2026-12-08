@@ -43,7 +43,7 @@ registerHooks({
 const { buildFallbackReport, lineShape } = await import('../src/terminal/screenFallback.ts')
 
 // 1. lineShape folds CJK + Latin letters to A, digits to 9, strips ANSI, preserves only UI whitelist glyphs (box lines & UI symbols), folds all other punctuation to #, truncates to 80 chars.
-assert.equal(lineShape('──── ZGCAI 两院内部博客系统 ─'), '──── AAAAA AAAAAAAA ─')
+assert.equal(lineShape('──── Acme 团队内部博客系统 ─'), '──── AAAA AAAAAAAA ─')
 assert.equal(lineShape('\x1b[1;32m❯ 1. Submit answers\x1b[0m'), '❯ 9# AAAAAA AAAAAAA')
 assert.equal(lineShape('  │ ● 问题 123：要不要删？'), '  │ ● AA 999#AAAA#')
 assert.equal(lineShape('  ↑ 10 more lines'), '  ↑ 99 AAAA AAAAA')
@@ -66,7 +66,7 @@ const badTailScreen = [
   '',
   '❯ 1. Submit answers',
   '  2. Cancel',
-  'ZGCAI 内部机密 2026',
+  'Acme 内部机密 2026',
 ].join('\n')
 
 const rep = buildFallbackReport('claude', badTailScreen)
@@ -74,9 +74,9 @@ assert.equal(rep.agent, 'claude')
 assert.equal(rep.lines, 10)
 assert.equal(rep.rule, 'review_bad_tail')
 assert.equal(rep.fail_line, 9)
-assert.equal(rep.fail_shape, 'AAAAA AAAA 9999')
+assert.equal(rep.fail_shape, 'AAAA AAAA 9999')
 const serialized = JSON.stringify(rep)
-for (const secret of ['ZGCAI', '内部机密', '2026', '讨论', '保留', 'Submit', 'Cancel']) {
+for (const secret of ['Acme', '内部机密', '2026', '讨论', '保留', 'Submit', 'Cancel']) {
   assert.ok(!serialized.includes(secret), `fallback payload leaked raw screen text "${secret}": ${serialized}`)
 }
 

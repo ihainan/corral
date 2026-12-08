@@ -306,13 +306,13 @@ func TestAlertWordingAndTruncation(t *testing.T) {
 		t.Fatalf("titleZh too long (%d runes): %q", n, titleZh)
 	}
 	// Context line puts agent and host on body line 2.
-	ctxEn, ctxZh := alertContextLine("Claude Code", "Claude Code", "101", "ZGCAI-Blog", "修复登录跳转", "修复登录跳转")
+	ctxEn, ctxZh := alertContextLine("Claude Code", "Claude Code", "101", "Acme-Blog", "修复登录跳转", "修复登录跳转")
 	tEn, tZh, bEn, bZh := alertText(alertApprove, false, "Fix login redirect", "修复登录跳转", "Claude Code wants to run: go test ./...", "Claude Code 要运行命令：go test ./...", ctxEn, ctxZh)
 	if tEn != "Approval needed: Fix login redirect" || tZh != "需要批准：修复登录跳转" {
 		t.Fatalf("titles: en=%q zh=%q", tEn, tZh)
 	}
-	if bEn != "Claude Code wants to run: go test ./...\nClaude Code · 101 · ZGCAI-Blog" ||
-		bZh != "Claude Code 要运行命令：go test ./...\nClaude Code · 101 · ZGCAI-Blog" {
+	if bEn != "Claude Code wants to run: go test ./...\nClaude Code · 101 · Acme-Blog" ||
+		bZh != "Claude Code 要运行命令：go test ./...\nClaude Code · 101 · Acme-Blog" {
 		t.Fatalf("bodies:\nen=%q\nzh=%q", bEn, bZh)
 	}
 	// Subagent attribution on body line 2.

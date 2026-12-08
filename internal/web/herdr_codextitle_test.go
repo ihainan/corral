@@ -18,8 +18,8 @@ func TestCodexTitleParts(t *testing.T) {
 		{"codex", "AI", "/home/u/Projects/AI", "", true},
 		{"codex", "", "/home/u/Projects/AI", "", true},
 		{"codex", "  ⠋ AI", "/home/u/Projects/AI", "", true},
-		{"codex", "ZGCAI-Agent-Platform-...", "/home/u/AI/ZGCAI-Agent-Platform-dev2", "", true},
-		{"codex", "修 bug | ZGCAI-Agent-Platform-…", "/home/u/AI/ZGCAI-Agent-Platform-dev2", "修 bug", false},
+		{"codex", "Acme-Agent-Platform-...", "/home/u/AI/Acme-Agent-Platform-dev2", "", true},
+		{"codex", "修 bug | Acme-Agent-Platform-…", "/home/u/AI/Acme-Agent-Platform-dev2", "修 bug", false},
 		{"codex", "a | b | AI", "/x/AI", "a | b", false},
 		{"codex", "下载全季 | Movie", "/home/u/smb/Movie/", "下载全季", false},
 		{"codex", "something else", "/x/AI", "", false}, // (a title of its own: as it is)

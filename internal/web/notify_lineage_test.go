@@ -100,7 +100,7 @@ func TestSubagentDoneSuppressed(t *testing.T) {
 	notes, mu := withNotifyTestTiming(t, nil)
 	sessID := "0123456789abcdef"
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "博客改版", TerminalID: "t-parent"},
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusDone, Label: "WP2 下载按钮", TerminalID: "t-child"},
@@ -121,7 +121,7 @@ func TestSubagentDoneSuppressed(t *testing.T) {
 
 	tr := herdr.Transition{
 		Pane:      snap.Panes[1],
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusDone,
 	}
@@ -148,7 +148,7 @@ func TestLineageConfirmWaitOnDone(t *testing.T) {
 	notes, mu := withNotifyTestTiming(t, nil)
 	sessID := "0123456789abcdef"
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "主任务", TerminalID: "t-parent"},
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusDone, Label: "子任务", TerminalID: "t-child"},
@@ -175,7 +175,7 @@ func TestLineageConfirmWaitOnDone(t *testing.T) {
 	}()
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      snap.Panes[1],
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusDone,
 	})
@@ -197,7 +197,7 @@ func TestLineageConfirmWaitOnDone(t *testing.T) {
 	s2, sess2, host2 := newTestNotifyServer("fedcba9876543210", snap, lt2)
 	s2.onHerdrTransition(sess2, host2, herdr.Transition{
 		Pane:      herdr.Pane{ID: "w1:p3", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "独立任务", TerminalID: "t-other"},
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusDone,
 	})
@@ -224,7 +224,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 
 	sessID := "0123456789abcdef"
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "博客改版", TerminalID: "t-parent"},
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Label: "WP2 下载按钮", TerminalID: "t-child"},
@@ -244,14 +244,14 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 	// Case A: handled before subagentNotifyDelay (70ms) -> cancelled, no alert.
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      snap.Panes[1],
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusBlocked,
 	})
 	time.Sleep(25 * time.Millisecond)
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      herdr.Pane{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, Label: "WP2 下载按钮"},
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusBlocked,
 		To:        herdr.StatusWorking,
 	})
@@ -265,7 +265,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 	// Case B: still blocked past subagentNotifyDelay -> sent with "子智能体" title and parent task.
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      snap.Panes[1],
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusBlocked,
 	})
@@ -304,15 +304,15 @@ func TestConfirmWaitUnknownScreen(t *testing.T) {
 	sessID := "1111222233334444"
 	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "agy", AgentStatus: herdr.StatusBlocked}
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI - Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme - Blog"}},
 		Panes:      []herdr.Pane{pane},
 	}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
 
 	// Case A: recovers after first read (~25ms, representing 2s) -> no alert sent.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI - Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme - Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	time.Sleep(25 * time.Millisecond)
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI - Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme - Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	time.Sleep(90 * time.Millisecond)
 	mu.Lock()
 	if len(*notes) != 0 {
@@ -321,13 +321,13 @@ func TestConfirmWaitUnknownScreen(t *testing.T) {
 	mu.Unlock()
 
 	// Case B: remains blocked through both confirmation waits (~65ms, representing 6s) -> sent.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI - Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme - Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
 		t.Fatalf("expected 1 confirm-wait alert, got %d", len(got))
 	}
 	n := got[0]
-	if n.TitleZh != "等你处理：ZGCAI - Blog" || n.Title != "Needs you: ZGCAI - Blog" {
+	if n.TitleZh != "等你处理：Acme - Blog" || n.Title != "Needs you: Acme - Blog" {
 		t.Fatalf("confirm-wait titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
 	if strings.Contains(n.BodyZh, "Gemini 4 Neon") || n.BodyZh != "Antigravity CLI 停下来等你输入（没有读到具体问题）\nAntigravity CLI · 101" {
@@ -352,7 +352,7 @@ func TestFailedTurnSendsErrorStop(t *testing.T) {
 		AgentSession: &herdr.AgentSessionInfo{Value: bgSid1},
 	}
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes:      []herdr.Pane{pane},
 	}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
@@ -372,7 +372,7 @@ func TestFailedTurnSendsErrorStop(t *testing.T) {
 
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      pane,
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusDone,
 	})
@@ -384,7 +384,7 @@ func TestFailedTurnSendsErrorStop(t *testing.T) {
 	if n.TitleZh != "出错停止：修复登录跳转" || n.Title != "Stopped with an error: 修复登录跳转" {
 		t.Fatalf("failed titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "API 限流，这一轮没有完成\nClaude Code · 101 · ZGCAI-Blog" {
+	if n.BodyZh != "API 限流，这一轮没有完成\nClaude Code · 101 · Acme-Blog" {
 		t.Fatalf("failed bodyZh = %q", n.BodyZh)
 	}
 	if n.Quiet {
@@ -404,7 +404,7 @@ func TestDoneUsesConvoTitleAndIsQuiet(t *testing.T) {
 		AgentStatus: herdr.StatusDone,
 	}
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes:      []herdr.Pane{pane},
 	}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
@@ -426,7 +426,7 @@ func TestDoneUsesConvoTitleAndIsQuiet(t *testing.T) {
 
 	s.onHerdrTransition(sess, host, herdr.Transition{
 		Pane:      pane,
-		Workspace: "ZGCAI-Blog",
+		Workspace: "Acme-Blog",
 		From:      herdr.StatusWorking,
 		To:        herdr.StatusDone,
 	})
@@ -438,7 +438,7 @@ func TestDoneUsesConvoTitleAndIsQuiet(t *testing.T) {
 	if n.TitleZh != "已完成：修复登录跳转" || n.Title != "Done: 修复登录跳转" {
 		t.Fatalf("done titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "已修复重定向循环，测试全部通过。\nClaude Code · 101 · ZGCAI-Blog" {
+	if n.BodyZh != "已修复重定向循环，测试全部通过。\nClaude Code · 101 · Acme-Blog" {
 		t.Fatalf("done bodyZh = %q", n.BodyZh)
 	}
 	if !n.Quiet {
@@ -454,7 +454,7 @@ func TestClaudePendingLogAsk(t *testing.T) {
 	sessID := "eeee5555ffff6666"
 	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "博客改版"}
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes:      []herdr.Pane{pane},
 	}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
@@ -464,7 +464,7 @@ func TestClaudePendingLogAsk(t *testing.T) {
 		sessID + "\x00w1:p1": {parser: p},
 	}
 
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
 		t.Fatalf("expected 1 question alert, got %d", len(got))
@@ -473,7 +473,7 @@ func TestClaudePendingLogAsk(t *testing.T) {
 	if n.TitleZh != "需要回答：博客改版" || n.Title != "Question: 博客改版" {
 		t.Fatalf("question titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "首页用哪种布局？（3 个选项）\nClaude Code · 101 · ZGCAI-Blog" {
+	if n.BodyZh != "首页用哪种布局？（3 个选项）\nClaude Code · 101 · Acme-Blog" {
 		t.Fatalf("question bodyZh = %q", n.BodyZh)
 	}
 }
@@ -582,7 +582,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	})
 	sessID := "2234abcd5678ef00"
 	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "博客改版"}
-	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}}, Panes: []herdr.Pane{pane}}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}}, Panes: []herdr.Pane{pane}}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
 
 	// Cached log question: "部署到哪个环境" with Staging / Production.
@@ -600,7 +600,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 		"Enter to select · ↑/↓ to navigate · Esc to cancel",
 	}, "\n")
 	setScr(dbDeleteScr, "dig-db", true)
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
 		t.Fatalf("case 1: expected 1 alert, got %d", len(got))
@@ -614,7 +614,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	}
 
 	// Case 2: Live screen shows Bash command approval -> uses screen approval, ignores cached log question.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
 	mu.Unlock()
@@ -629,7 +629,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 		"Esc to cancel",
 	}, "\n")
 	setScr(approveScr, "dig-bash", true)
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
 		t.Fatalf("case 2: expected 1 alert, got %d", len(got))
@@ -643,7 +643,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	}
 
 	// Case 3: Live screen has NO menu (status bar only) -> uses log question as text, NO buttons and NO digest.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
 	mu.Unlock()
@@ -652,7 +652,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if w.kind != waitKindQuestion || dig != "" || w.complete || len(w.menu) != 0 || !strings.Contains(w.questionZh, "部署到哪个环境") {
 		t.Fatalf("no-menu log fallback should carry text only (no menu, no digest): %+v dig=%q", w, dig)
 	}
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
 		t.Fatalf("case 3: expected 1 alert, got %d", len(got))
@@ -832,7 +832,7 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	sessID := "4234abcd5678ef00"
 	snap := &herdr.Snapshot{
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog"}},
 		Panes: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "博客改版", TerminalID: "t-parent"},
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Label: "WP2 下载按钮", TerminalID: "t-child"},
@@ -851,7 +851,7 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	// Case A: Repeated pane_updated metadata events with unchanged screen ->
 	// alert STILL fires right after subagentNotifyDelay (100ms), never starved.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	for i := 0; i < 4; i++ {
 		time.Sleep(25 * time.Millisecond)
 		s.noteHerdrPaneEvent(sessID, "pane_updated", json.RawMessage(`{"pane_id":"w1:p2"}`))
@@ -863,12 +863,12 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	// Case B: One real pane_input at t=55ms -> resets countdown from input time
 	// (no alert at t=115ms, fires after t=155ms).
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
 	mu.Unlock()
 
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	time.Sleep(55 * time.Millisecond)
 	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
 	time.Sleep(60 * time.Millisecond) // t=115ms (past original 100ms, only 60ms after input)
@@ -885,13 +885,13 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	// Case C: Input changes screen and then returns screen to original digest (d1 == d0) ->
 	// MUST STILL re-arm from input timestamp (never drop the input signal).
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
 	mu.Unlock()
 
 	digSeq.Store(1)
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	time.Sleep(55 * time.Millisecond)
 	digSeq.Store(2) // move cursor down
 	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
@@ -912,12 +912,12 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	// Case D: Closing session BEFORE alert fires cancels timer and cleans ALL
 	// waitAlerts maps (waiting, cancels, lastInput, sent).
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
 	mu.Unlock()
 
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	time.Sleep(30 * time.Millisecond)
 	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
 	s.endSessionAlerts(sess)
@@ -937,10 +937,10 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 	}
 
 	// Case E: Pane disappearing (StatusGone) stops timer and removes lastInput.
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	time.Sleep(25 * time.Millisecond)
 	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusGone})
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusGone})
 	time.Sleep(150 * time.Millisecond)
 	s.waitAlerts.mu.Lock()
 	wLen, cLen, iLen = len(s.waitAlerts.waiting), len(s.waitAlerts.cancels), len(s.waitAlerts.lastInput)

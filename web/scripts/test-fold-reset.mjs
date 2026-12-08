@@ -72,7 +72,7 @@ const endedTasks = [
 //    toggling never writes to localStorage.
 {
   const { map, ops, storage } = makeStorage({
-    [LEGACY_SIDE_IDLE_OPEN_KEY]: JSON.stringify(['corral-dev', 'zgcai-analysis']),
+    [LEGACY_SIDE_IDLE_OPEN_KEY]: JSON.stringify(['corral-dev', 'acme-analysis']),
     'corral.convo.parentFold': JSON.stringify(['other-parent']),
     'corral.convo.sideOpen': JSON.stringify(['idle']),
   })
@@ -88,7 +88,7 @@ const endedTasks = [
   store.syncConversation('corral-dev')
   store.toggle('corral-dev')
   store.toggle('nested-sub-1')
-  store.syncConversation('zgcai-analysis')
+  store.syncConversation('acme-analysis')
   assert.deepEqual(ops.set, [], 'idle-fold state must never write to localStorage')
   assert.equal(map.has(LEGACY_SIDE_IDLE_OPEN_KEY), false)
 }
@@ -165,20 +165,20 @@ const endedTasks = [
 
   store.syncConversation('corral-dev')
   store.toggle('corral-dev')
-  store.toggle('zgcai-analysis')
+  store.toggle('acme-analysis')
   store.toggle('nested-subagent-1')
-  assert.deepEqual(store.snapshot(), ['corral-dev', 'zgcai-analysis', 'nested-subagent-1'])
+  assert.deepEqual(store.snapshot(), ['corral-dev', 'acme-analysis', 'nested-subagent-1'])
 
-  // Render-time effectiveFor('zgcai-analysis') already returns [] before layout commit.
-  assert.deepEqual(store.effectiveFor('zgcai-analysis'), [])
-  assert.deepEqual(store.effectiveFor('corral-dev'), ['corral-dev', 'zgcai-analysis', 'nested-subagent-1'])
+  // Render-time effectiveFor('acme-analysis') already returns [] before layout commit.
+  assert.deepEqual(store.effectiveFor('acme-analysis'), [])
+  assert.deepEqual(store.effectiveFor('corral-dev'), ['corral-dev', 'acme-analysis', 'nested-subagent-1'])
 
   const prevNotifications = notifications
-  assert.equal(store.syncConversation('zgcai-analysis'), true)
+  assert.equal(store.syncConversation('acme-analysis'), true)
   assert.equal(notifications, prevNotifications + 1)
   assert.deepEqual(store.snapshot(), [])
-  assert.deepEqual(store.effectiveFor('zgcai-analysis'), [])
-  assert.equal(store.conversationKey(), 'zgcai-analysis')
+  assert.deepEqual(store.effectiveFor('acme-analysis'), [])
+  assert.equal(store.conversationKey(), 'acme-analysis')
 
   assert.equal(store.syncConversation('agent-platform'), false)
   assert.equal(notifications, prevNotifications + 1)

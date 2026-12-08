@@ -52,11 +52,11 @@ func TestOpenCodeSession(t *testing.T) {
 		t.Errorf("the person's message: %+v", es[0])
 	}
 	read := es[1].Parts[1].Tool
-	if read.Detail != "/home/ihainan/tmp/oc-probe/calc.py" || !read.Done || !strings.Contains(read.Result, "return a - b") {
+	if read.Detail != "/home/alice/tmp/oc-probe/calc.py" || !read.Done || !strings.Contains(read.Result, "return a - b") {
 		t.Errorf("read: %+v", read)
 	}
 	edit := es[2].Parts[1].Tool
-	if edit.Detail != "/home/ihainan/tmp/oc-probe/calc.py" || edit.Add != 1 || edit.Del != 1 || len(edit.Patch) != 1 || edit.Patch[0].OldStart != 1 {
+	if edit.Detail != "/home/alice/tmp/oc-probe/calc.py" || edit.Add != 1 || edit.Del != 1 || len(edit.Patch) != 1 || edit.Patch[0].OldStart != 1 {
 		t.Errorf("edit: %+v", edit)
 	}
 	bash := es[3].Parts[1].Tool

@@ -135,7 +135,7 @@ func TestLineageTrackerMetadataMoveAndSessionProtection(t *testing.T) {
 }
 
 // A child in its same terminal beginning a new conversation (Antigravity: a
-// new session id for a new brief) keeps its parent (11-26, ZGCAI Analysis mx-ui).
+// new session id for a new brief) keeps its parent (11-26, Acme Analysis mx-ui).
 func TestLineageChildNewConversationSameTerminal(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -379,7 +379,7 @@ func TestLineageDecorateDropsClosedParent(t *testing.T) {
 	// Snapshot where parent pane w1:p1 has closed and only child w1:p2 remains.
 	snapOrphan := &herdr.Snapshot{
 		Version:    "0.8.0",
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog", Number: 1}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog", Number: 1}},
 		Agents: []herdr.Pane{
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "agy", AgentStatus: "done", TerminalID: "term-2"},
 		},
@@ -405,7 +405,7 @@ func TestLineageRecordEnvLinkAndAmbiguityGuard(t *testing.T) {
 	}
 	snap := &herdr.Snapshot{
 		Version:    "0.8.0",
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog", Number: 1}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog", Number: 1}},
 		Agents: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: "working", TerminalID: "term-1", AgentSession: &herdr.AgentSessionInfo{Value: parentSID}},
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "agy", AgentStatus: "working", TerminalID: "term-2"},
@@ -423,7 +423,7 @@ func TestLineageRecordEnvLinkAndAmbiguityGuard(t *testing.T) {
 	// Ambiguous parent session (two live panes claim same session): must NOT guess.
 	snapAmb := &herdr.Snapshot{
 		Version:    "0.8.0",
-		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog", Number: 1}},
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Acme-Blog", Number: 1}},
 		Agents: []herdr.Pane{
 			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", TerminalID: "term-1", AgentSession: &herdr.AgentSessionInfo{Value: parentSID}},
 			{ID: "w1:p3", WorkspaceID: "w1", Agent: "claude", TerminalID: "term-3", AgentSession: &herdr.AgentSessionInfo{Value: parentSID}},

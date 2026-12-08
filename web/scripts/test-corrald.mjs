@@ -508,9 +508,9 @@ function baseStatus(overrides = {}) {
       version: '0.3.1',
       error: { code: 'start_failed', detail: 'bind failed', os: 'linux', arch: 'arm64' },
     }),
-    'dev2',
+    'devbox',
   )
-  assert.ok(diag.includes('host: dev2'))
+  assert.ok(diag.includes('host: devbox'))
   assert.ok(diag.includes('error: start_failed'))
   assert.ok(diag.includes('system: linux/arm64'))
 }

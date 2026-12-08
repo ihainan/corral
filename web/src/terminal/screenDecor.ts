@@ -58,7 +58,7 @@ export const isUnindentedSolidPureRule = (l: string): boolean => unindentedSolid
 export const isDashedRule = (l: string): boolean => dashedRuleRe.test(l)
 
 // Border rule with an embedded title/session name/hint between horizontal rule
-// characters (e.g. "────… ZGCAI 两院内部博客系统 ─"). Excludes cursor (❯) and
+// characters (e.g. "────… Acme 团队内部博客系统 ─"). Excludes cursor (❯) and
 // preview truncation dividers (✂).
 export const isTitledRule = (l: string): boolean =>
   !l.includes('❯') && !l.includes('✂') && titledRuleRe.test(l)

@@ -130,7 +130,7 @@ function makeRow(partial) {
   // Command finishes: next herdr scan omits it and convo.running omits it.
   const afterExit = mergeRowTasks(rowTasks([], undefined), [])
   assert.equal(afterExit, undefined)
-  const parentAfter = makeRow({ key: 'p1', title: 'Model Hub CYY', status: 'done', since: 1700000000000, tasks: afterExit })
+  const parentAfter = makeRow({ key: 'p1', title: 'Gateway Ops', status: 'done', since: 1700000000000, tasks: afterExit })
   assert.equal(hasBgCli(parentAfter), false)
   const gDone = buildAgentGroups([parentAfter], { group: 'status', sort: 'recent' })
   assert.deepEqual(
@@ -313,7 +313,7 @@ function makeRow(partial) {
     { id: '11111111-2222-4333-8444-555555555501', what: 'Run Neon on WP1', since: 1700000000000, agent: 'agy', task: 'b1', cmd: 'agy -p WP1 --model gemini-4-neon-high' },
     { id: '22222222-3333-4444-8555-666666666602', what: 'Audit auth', since: 1700000010000, agent: 'claude', task: 'b2', cmd: 'claude -p audit' },
   ])
-  const parent = makeRow({ key: 'p1', title: 'Model Hub CYY', where: 'main', program: 'claude', status: 'working', tasks })
+  const parent = makeRow({ key: 'p1', title: 'Gateway Ops', where: 'main', program: 'claude', status: 'working', tasks })
 
   // Query matching only WP1 (absent from parent title/where/program) still matches parent.
   assert.equal(rowMatchesQuery(parent, 'WP1', matchQuery), true)
@@ -326,8 +326,8 @@ function makeRow(partial) {
     visibleCliAgents(parent, 'WP1', false, matchQuery).map((x) => x.id),
     ['11111111-2222-4333-8444-555555555501'],
   )
-  // When parent itself matches ('Model Hub'), all CLI children stay visible:
-  assert.equal(visibleCliAgents(parent, 'Model Hub', false, matchQuery).length, 2)
+  // When parent itself matches ('Gateway'), all CLI children stay visible:
+  assert.equal(visibleCliAgents(parent, 'Gateway', false, matchQuery).length, 2)
   // When collapsed (no query), CLI children are hidden:
   assert.equal(visibleCliAgents(parent, '', true, matchQuery).length, 0)
 }

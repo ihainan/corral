@@ -64,7 +64,7 @@ const herdrWithAgents = {
   title: '',
   persistence: 'herdr',
   mux_session: 'work',
-  display_name: 'ZGCAI Studio',
+  display_name: 'Acme Studio',
   meta: {
     t: 'herdr',
     workspaces: [
@@ -76,7 +76,7 @@ const herdrWithAgents = {
 assert.equal(knownRunningAgents(herdrWithAgents), 3)
 assert.deepEqual(endSessionConfirmInfo(herdrWithAgents, [herdrWithAgents]), {
   host: '101',
-  name: 'ZGCAI Studio (work)',
+  name: 'Acme Studio (work)',
   kind: 'herdr',
   isDefaultHerdr: false,
   agents: 3,

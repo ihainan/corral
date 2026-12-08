@@ -127,8 +127,8 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
 
   // Working agent without title -> status leads before host · relTime
   const working = buildSessionRowModel({
-    session: { ...baseSession, mux_session: 'corral-ihainan-3' },
-    which: 'herdr corral-ihainan-3',
+    session: { ...baseSession, mux_session: 'corral-alice-3' },
+    which: 'herdr corral-alice-3',
     agents: { waiting: 0, working: 1, done: 0, lost: false },
     stale: false,
     relCreated: '16 分钟前',
@@ -137,12 +137,12 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.equal(working.iconKind, 'agent')
   assert.equal(working.needsAttention, false)
   assert.equal(working.subtitle, '1 个智能体在工作 · 101 · 16 分钟前')
-  assert.equal(working.menuLabel, '101 · herdr corral-ihainan-3')
+  assert.equal(working.menuLabel, '101 · herdr corral-alice-3')
 
   // Waiting agent WITH distinct s.title -> status first, title visibly included right after status!
   const waitingWithTitle = buildSessionRowModel({
-    session: { ...baseSession, display_name: 'ZGCAI Services', title: 'fix-auth-flow' },
-    which: 'ZGCAI Services',
+    session: { ...baseSession, display_name: 'Acme Services', title: 'fix-auth-flow' },
+    which: 'Acme Services',
     agents: { waiting: 1, working: 1, done: 0, lost: false },
     stale: false,
     relCreated: '5 分钟前',
@@ -154,8 +154,8 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
 
   // When s.title equals which, do not duplicate it in subtitle.
   const sameTitle = buildSessionRowModel({
-    session: { ...baseSession, display_name: 'ZGCAI Services', title: 'ZGCAI Services' },
-    which: 'ZGCAI Services',
+    session: { ...baseSession, display_name: 'Acme Services', title: 'Acme Services' },
+    which: 'Acme Services',
     agents: { waiting: 0, working: 0, done: 1, lost: false },
     stale: false,
     relCreated: '25 分钟前',
@@ -201,9 +201,9 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   const host = {
     id: 1,
     name: '101',
-    address: '192.168.100.101',
+    address: '192.0.2.10',
     port: 22,
-    username: 'ihainan',
+    username: 'alice',
     auth: 'key',
     credential_id: 1,
     jump_host_id: null,
@@ -232,10 +232,10 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
     { text: '正在连接…', needsAttention: false, isCount: false },
   )
 
-  assert.equal(formatHostSubtitle(host, [host], (n) => `经由 ${n}`), 'ihainan@192.168.100.101')
+  assert.equal(formatHostSubtitle(host, [host], (n) => `经由 ${n}`), 'alice@192.0.2.10')
   assert.equal(
     formatHostSubtitle({ ...host, port: 2222, jump_host_id: 2 }, [host, { ...host, id: 2, name: 'bastion' }], (n) => `经由 ${n}`),
-    'ihainan@192.168.100.101:2222 · 经由 bastion',
+    'alice@192.0.2.10:2222 · 经由 bastion',
   )
 
   assert.deepEqual(newSessionChoiceForHost({ ...host, capabilities: { herdr: 'installed', tmux: 'installed' } }), { kind: 'herdr_new' })
@@ -255,10 +255,10 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.deepEqual(filterHostsList(hosts, '10.0.0.3', 'name').map((h) => h.name), ['beta'])
 
   const sessions = [
-    { id: 's1', host_name: '101', title: 'build', display_name: 'ZGCAI Services', mux_session: '' },
+    { id: 's1', host_name: '101', title: 'build', display_name: 'Acme Services', mux_session: '' },
     { id: 's2', host_name: 'dev-230', title: '', display_name: '', mux_session: 'main' },
   ]
-  assert.deepEqual(filterRunningSessions(sessions, (s) => s.display_name || s.mux_session, 'zgcai').map((s) => s.id), ['s1'])
+  assert.deepEqual(filterRunningSessions(sessions, (s) => s.display_name || s.mux_session, 'acme').map((s) => s.id), ['s1'])
   assert.deepEqual(filterRunningSessions(sessions, (s) => s.display_name || s.mux_session, '230').map((s) => s.id), ['s2'])
 
   const shared = [
@@ -276,11 +276,11 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
 //    while host and started time move to the subtitle.
 {
   const disconnectTitle = buildCloseSessionConfirmTitle({
-    label: 'ZGCAI Services',
+    label: 'Acme Services',
     disconnectOnly: true,
     tr,
   })
-  assert.equal(disconnectTitle, '断开「ZGCAI Services」？')
+  assert.equal(disconnectTitle, '断开「Acme Services」？')
 
   const plainTitle = buildCloseSessionConfirmTitle({
     label: '终端',

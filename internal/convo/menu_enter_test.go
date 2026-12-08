@@ -719,9 +719,9 @@ func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
 		"  2. Cancel",
 	}
 	for _, border := range []string{
-		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"──────────────────────────────────────────────────────── Acme 团队内部博客系统 ─",
 		"─────────────────────────────────────────────────────── my-feature-session ─",
-		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━",
+		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Acme 团队内部博客系统 ━",
 	} {
 		screen := strings.Join(append(append([]string(nil), baseLines...), border), "\n")
 		m, ok := ParseChoiceMenuFor("claude", screen)
@@ -733,7 +733,7 @@ func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
 		}
 	}
 	// Plain trailing text (no border dashes) must still be rejected.
-	bad := strings.Join(append(append([]string(nil), baseLines...), "ZGCAI 两院内部博客系统"), "\n")
+	bad := strings.Join(append(append([]string(nil), baseLines...), "Acme 团队内部博客系统"), "\n")
 	if m, ok := ParseChoiceMenuFor("claude", bad); ok {
 		t.Fatalf("arbitrary trailing line must not parse as menu: %+v", m)
 	}

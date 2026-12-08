@@ -13,4 +13,4 @@
 Enter to select · Tab/Arrow keys to
 navigate · Tab to switch
 questions · Esc to cancel
-─────────────── ZGCAI 两院内部博客系统 ─
+──────────────── Acme 团队内部博客系统 ─

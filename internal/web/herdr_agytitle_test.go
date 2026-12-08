@@ -37,7 +37,7 @@ func TestAgyTitleBare(t *testing.T) {
 }
 
 func TestCleanAndFilterAgyPrompts(t *testing.T) {
-	raw := "<USER_REQUEST>\n/home/ihainan/.cache/corral/uploads/20261121-105200-954941bf.png 下面的描述文字，有两个问题：\n\n1. 每次重启显示目录名\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-21\n</ADDITIONAL_METADATA>"
+	raw := "<USER_REQUEST>\n/home/alice/.cache/corral/uploads/20261121-105200-954941bf.png 下面的描述文字，有两个问题：\n\n1. 每次重启显示目录名\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-21\n</ADDITIONAL_METADATA>"
 	got := cleanAgyPrompt(raw)
 	want := "下面的描述文字，有两个问题： 1. 每次重启显示目录名"
 	if got != want {
@@ -310,7 +310,7 @@ func TestAgyTitlerSeedBySIDOnRestart(t *testing.T) {
 		out := map[string]string{}
 		for _, sid := range sids {
 			if sid == "7741b9ca-3d5d-448a-8418-1a8464f064bf" {
-				out[sid] = "执行任务4 ModelHub 102"
+				out[sid] = "执行任务4 Gateway 102"
 			}
 		}
 		return out
@@ -329,7 +329,7 @@ func TestAgyTitlerSeedBySIDOnRestart(t *testing.T) {
 	}
 	at.track(&sum)
 	at.decorate(&sum)
-	if got := sum.Workspaces[0].Agents[0].ThreadTitle; got != "执行任务4 ModelHub 102" {
+	if got := sum.Workspaces[0].Agents[0].ThreadTitle; got != "执行任务4 Gateway 102" {
 		t.Fatalf("expected immediate 0ms SQLite seed on restart, got %q", got)
 	}
 }

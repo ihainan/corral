@@ -11,7 +11,7 @@
   ⎿  hello-bang
      中文
      <a>&b
-     /home/ihainan/tmp/corral-devtools/research/bang-1202/proj2
+     /home/alice/tmp/corral-devtools/research/bang-1202/proj2
 
 ● Noted the command output.
 
