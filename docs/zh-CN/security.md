@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/security.md sha256:4cd9476e327f -->
+<!-- i18n-source: docs/security.md sha256:769d59534658 -->
 [English](../security.md) | **简体中文**
 
 # 安全说明
