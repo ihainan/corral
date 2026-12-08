@@ -2182,6 +2182,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		if len(rej.Unsent) > 0 {
 			msg["unsent"] = strings.ToValidUTF8(string(rej.Unsent), "")
 		}
+		if rej.FGRejected {
+			msg["fg_rejected"] = true
+		}
 		return writeText(msg)
 	}
 	// drain forwards output already queued for this viewer, keeping order.
@@ -2232,6 +2235,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "conn_gen": ev0.ConnGen, "version": Version, "instance": instance}
 	if watcher == 0 {
 		hello["pane_target"] = paneTargetOfSession(sess)
+		hello["fg_input_seq"] = sess.ForegroundInputSeq()
 	}
 	if ev0.State == term.StateReconnecting {
 		hello["attempt"] = ev0.Attempt
@@ -2287,6 +2291,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 		defer cancel()
 		clientGen := initialGen
 		writeInput := func(payload []byte) bool {
+			hasFG := len(payload) > 0 && !isWheelInput(payload) && hasForegroundChangeInput(payload)
 			sent, werr := sess.WriteFrom(ctx, sub, clientGen, payload)
 			if werr != nil {
 				if errors.Is(werr, term.ErrReconnecting) || errors.Is(werr, term.ErrStaleGeneration) {
@@ -2294,15 +2299,21 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 					if errors.Is(werr, term.ErrStaleGeneration) {
 						reason = "stale_generation"
 					}
+					sentFG := hasFG && sent > 0 && sent <= len(payload) && hasForegroundChangeInput(payload[:sent])
+					if sentFG {
+						sess.NoteForegroundInput()
+						s.nudgeTmuxWatchForInput(sess)
+					}
 					rem := payload
 					if sent > 0 && sent <= len(payload) {
 						rem = payload[sent:]
 					}
 					previewLen := min(len(rem), 512)
 					rej := term.InputRejection{
-						Reason: reason,
-						Unsent: append([]byte(nil), rem[:previewLen]...),
-						Bytes:  len(rem),
+						Reason:     reason,
+						Unsent:     append([]byte(nil), rem[:previewLen]...),
+						Bytes:      len(rem),
+						FGRejected: hasFG && !sentFG,
 					}
 					select {
 					case inputNotSent <- rej:
@@ -2317,6 +2328,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			}
 			if len(payload) > 0 && !isWheelInput(payload) {
 				sess.NoteInput(sub)
+				if hasFG {
+					sess.NoteForegroundInput()
+					s.nudgeTmuxWatchForInput(sess)
+				}
 			}
 			return true
 		}
@@ -2378,9 +2393,10 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				if m.PaneTarget == "" || curTarget == "" || curTarget != m.PaneTarget {
 					previewLen := min(len(raw), 512)
 					rej := term.InputRejection{
-						Reason: "pane_changed",
-						Unsent: append([]byte(nil), raw[:previewLen]...),
-						Bytes:  len(raw),
+						Reason:     "pane_changed",
+						Unsent:     append([]byte(nil), raw[:previewLen]...),
+						Bytes:      len(raw),
+						FGRejected: !isWheelInput(raw) && hasForegroundChangeInput(raw),
 					}
 					select {
 					case inputNotSent <- rej:
@@ -2493,6 +2509,19 @@ func isWheelInput(data []byte) bool {
 	if m := sgrMouseWheelRE.FindSubmatch(data); m != nil {
 		btn, err := strconv.Atoi(string(m[1]))
 		return err == nil && (btn&0xc0) == 0x40
+	}
+	return false
+}
+
+// hasForegroundChangeInput reports whether terminal input bytes contain a key
+// that commonly starts, stops, or suspends a foreground program: Enter (\r or
+// \n / Ctrl+J), Ctrl+C (0x03), Ctrl+D (0x04), or Ctrl+Z (0x1a).
+func hasForegroundChangeInput(data []byte) bool {
+	for _, b := range data {
+		switch b {
+		case '\r', '\n', 0x03, 0x04, 0x1a:
+			return true
+		}
 	}
 	return false
 }

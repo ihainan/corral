@@ -33,6 +33,7 @@ const (
 	tmuxIntervalOffline    = 30 * time.Second
 	tmuxFailBackoffMax     = 60 * time.Second
 	tmuxNudgeDebounce      = 300 * time.Millisecond
+	tmuxInputNudgeThrottle = 500 * time.Millisecond
 	tmuxScanTimeout        = 12 * time.Second
 	tmuxActiveWriteWindow  = 8 * time.Second
 	tmuxConvoStatusFresh   = 10 * time.Second
@@ -68,6 +69,8 @@ type tmuxSummary struct {
 	FocusedPane   string           `json:"focused_pane,omitempty"`
 	FocusedAgent  string           `json:"focused_agent,omitempty"`
 	FocusedCmd    string           `json:"focused_cmd,omitempty"`
+	ScanSeq       uint64           `json:"scan_seq,omitempty"`
+	FGInputSeq    uint64           `json:"fg_input_seq,omitempty"`
 	Lost          bool             `json:"lost,omitempty"`
 	LostAt        int64            `json:"lost_at,omitempty"`
 }
@@ -750,6 +753,8 @@ type tmuxSessionTracker struct {
 	panes         map[string]*tmuxPaneState
 	lastSummary   *tmuxSummary
 	lastJSON      []byte
+	scanSeq       uint64
+	fgInputSeq    uint64
 }
 
 func newTmuxSessionTracker() *tmuxSessionTracker {
@@ -1538,7 +1543,11 @@ func (tr *tmuxSessionTracker) rebuildSummaryLocked() ([]byte, bool) {
 	}
 	tr.lastSummary = &sum
 	tr.lastJSON = b
-	return b, true
+	pubSum := sum
+	pubSum.ScanSeq = tr.scanSeq
+	pubSum.FGInputSeq = tr.fgInputSeq
+	pubBytes, _ := json.Marshal(pubSum)
+	return pubBytes, true
 }
 
 func (tr *tmuxSessionTracker) hasActivePane() bool {
@@ -1566,7 +1575,11 @@ func (tr *tmuxSessionTracker) markLost(lostAt int64) ([]byte, bool) {
 	}
 	tr.lastSummary = &sum
 	tr.lastJSON = b
-	return b, true
+	pubSum := sum
+	pubSum.ScanSeq = tr.scanSeq
+	pubSum.FGInputSeq = tr.fgInputSeq
+	pubBytes, _ := json.Marshal(pubSum)
+	return pubBytes, true
 }
 
 func statusRank(st string) int {
@@ -1600,14 +1613,28 @@ type tmuxHostKey struct {
 }
 
 type tmuxWatchedSession struct {
-	sess         *term.Session
-	host         *store.Host
-	tracker      *tmuxSessionTracker
-	removed      chan struct{} // closed when this registration is removed/replaced
-	removeOnce   sync.Once
-	metaSeq      uint64     // guarded by tmuxHostWatcher.mu
-	pubMu        sync.Mutex // serializes PublishMeta so older seq never overwrites newer
-	publishedSeq uint64     // guarded by pubMu
+	sess              *term.Session
+	host              *store.Host
+	tracker           *tmuxSessionTracker
+	removed           chan struct{} // closed when this registration is removed/replaced
+	removeOnce        sync.Once
+	metaSeq           uint64      // guarded by tmuxHostWatcher.mu
+	lastInputNudge    time.Time   // guarded by tmuxHostWatcher.mu
+	inputNudgePending bool        // guarded by tmuxHostWatcher.mu
+	inputNudgeTimer   *time.Timer // guarded by tmuxHostWatcher.mu
+	pubMu             sync.Mutex  // serializes PublishMeta so older seq never overwrites newer
+	publishedSeq      uint64      // guarded by pubMu
+}
+
+func (ws *tmuxWatchedSession) stopInputNudgeLocked() {
+	if ws == nil {
+		return
+	}
+	if ws.inputNudgeTimer != nil {
+		ws.inputNudgeTimer.Stop()
+		ws.inputNudgeTimer = nil
+	}
+	ws.inputNudgePending = false
 }
 
 func (ws *tmuxWatchedSession) markRemoved() {
@@ -1676,9 +1703,11 @@ type tmuxWatchManager struct {
 	sessToHost map[string]*tmuxHostWatcher
 	notified   map[tmuxNotifyDedupKey]time.Time
 
-	// Test hooks (nil in production).
-	scanFn func(ctx context.Context, client *ssh.Client) ([]byte, error)
-	nowFn  func() time.Time
+	// Test hooks (nil/zero in production).
+	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
+	nowFn              func() time.Time
+	inputNudgeThrottle time.Duration
+	nudgeDebounce      time.Duration
 }
 
 func (m *tmuxWatchManager) now() time.Time {
@@ -1686,6 +1715,20 @@ func (m *tmuxWatchManager) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now()
+}
+
+func (m *tmuxWatchManager) inputThrottle() time.Duration {
+	if m != nil && m.inputNudgeThrottle > 0 {
+		return m.inputNudgeThrottle
+	}
+	return tmuxInputNudgeThrottle
+}
+
+func (m *tmuxWatchManager) debounce() time.Duration {
+	if m != nil && m.nudgeDebounce > 0 {
+		return m.nudgeDebounce
+	}
+	return tmuxNudgeDebounce
 }
 
 // claimNotify deduplicates notifications per physical tmux (server, pane, round, kind)
@@ -1768,6 +1811,7 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 	}
 	w.mu.Lock()
 	if prev := w.sessions[sess.ID]; prev != nil {
+		prev.stopInputNudgeLocked()
 		prev.markRemoved()
 	}
 	ws := &tmuxWatchedSession{
@@ -1812,6 +1856,7 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	w.mu.Lock()
 	removed := w.sessions[sess.ID]
 	delete(w.sessions, sess.ID)
+	removed.stopInputNudgeLocked()
 	removed.markRemoved()
 	stillWatched := false
 	if removed != nil && removed.tracker != nil && removed.tracker.sessionID != "" {
@@ -1849,6 +1894,7 @@ func (m *tmuxWatchManager) shutdown() {
 	for key, w := range m.hosts {
 		w.mu.Lock()
 		for id, ws := range w.sessions {
+			ws.stopInputNudgeLocked()
 			ws.markRemoved()
 			delete(w.sessions, id)
 		}
@@ -1907,6 +1953,63 @@ func (m *tmuxWatchManager) nudge(sessID string) {
 	w := m.sessToHost[sessID]
 	m.mu.Unlock()
 	if w != nil {
+		w.nudge()
+	}
+}
+
+// nudgeForInput triggers a per-session throttled tmux scan nudge after the
+// browser sends foreground-changing input (Enter, Ctrl+C/D/Z). Leading nudges
+// fire immediately; additional inputs within the throttle window coalesce into
+// a single trailing nudge so the final foreground state is always scanned
+// without flooding SSH with commands.
+func (m *tmuxWatchManager) nudgeForInput(sessID string) {
+	if m == nil || sessID == "" {
+		return
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w != nil {
+		w.nudgeForInput(sessID)
+	}
+}
+
+func (w *tmuxHostWatcher) nudgeForInput(sessID string) {
+	now := w.mgr.now()
+	throttle := w.mgr.inputThrottle()
+	fireNow := false
+
+	w.mu.Lock()
+	ws := w.sessions[sessID]
+	if ws != nil && ws.sess != nil && sessRunning(ws.sess) {
+		if ws.lastInputNudge.IsZero() || now.Sub(ws.lastInputNudge) >= throttle {
+			ws.lastInputNudge = now
+			ws.stopInputNudgeLocked()
+			fireNow = true
+		} else if !ws.inputNudgePending {
+			ws.inputNudgePending = true
+			wait := throttle - now.Sub(ws.lastInputNudge)
+			ws.inputNudgeTimer = time.AfterFunc(wait, func() {
+				fireTrailing := false
+				w.mu.Lock()
+				if cur := w.sessions[sessID]; cur == ws && ws.inputNudgePending {
+					ws.inputNudgePending = false
+					ws.inputNudgeTimer = nil
+					if ws.sess != nil && sessRunning(ws.sess) {
+						ws.lastInputNudge = w.mgr.now()
+						fireTrailing = true
+					}
+				}
+				w.mu.Unlock()
+				if fireTrailing {
+					w.nudge()
+				}
+			})
+		}
+	}
+	w.mu.Unlock()
+
+	if fireNow {
 		w.nudge()
 	}
 }
@@ -2538,8 +2641,8 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			w.scanOnce(ctx)
 		case <-w.nudgeCh:
 			timer.Stop()
-			// Coalesce bursts of actions (e.g. send + reply) within 300ms.
-			deb := time.NewTimer(tmuxNudgeDebounce)
+			// Coalesce bursts of actions (e.g. send + reply) within debounce window.
+			deb := time.NewTimer(w.mgr.debounce())
 			select {
 			case <-ctx.Done():
 				deb.Stop()
@@ -2645,6 +2748,14 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		return
 	}
 	began := w.mgr.now()
+	w.mu.Lock()
+	beganInputSeqs := make(map[string]uint64, len(w.sessions))
+	for id, ws := range w.sessions {
+		if ws.sess != nil {
+			beganInputSeqs[id] = ws.sess.ForegroundInputSeq()
+		}
+	}
+	w.mu.Unlock()
 	cmd := convoLocateTmuxAllWithSocket(sock)
 	rctx, cancel := context.WithTimeout(ctx, tmuxScanTimeout)
 	var out []byte
@@ -2761,6 +2872,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		ws              *tmuxWatchedSession
 		seq             uint64
 		bytes           []byte
+		publish         bool
 		changed         bool
 		transitions     []tmuxTransitionEvent
 		relocPanes      []string
@@ -2842,15 +2954,27 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			allocRound,
 			priorForServer,
 		)
+		beganInputSeq := beganInputSeqs[id]
+		needsInputAck := beganInputSeq > ws.tracker.fgInputSeq
 		var seq uint64
-		if res.changed && len(res.summaryBytes) > 0 {
+		var pubBytes []byte
+		if (res.changed || needsInputAck) && len(res.summaryBytes) > 0 {
+			ws.tracker.scanSeq++
+			if beganInputSeq > ws.tracker.fgInputSeq {
+				ws.tracker.fgInputSeq = beganInputSeq
+			}
+			pubSum := res.summary
+			pubSum.ScanSeq = ws.tracker.scanSeq
+			pubSum.FGInputSeq = ws.tracker.fgInputSeq
+			pubBytes, _ = json.Marshal(pubSum)
 			ws.metaSeq++
 			seq = ws.metaSeq
 		}
 		items = append(items, publishItem{
 			ws:              ws,
 			seq:             seq,
-			bytes:           res.summaryBytes,
+			bytes:           pubBytes,
+			publish:         len(pubBytes) > 0,
 			changed:         res.changed,
 			transitions:     res.transitions,
 			relocPanes:      res.relocPanes,
@@ -2893,8 +3017,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 			}
 		}
-		if it.changed && len(it.bytes) > 0 {
-			it.ws.publishMeta(it.seq, it.bytes, events)
+		if it.publish && len(it.bytes) > 0 {
+			var pubEvents *eventHub
+			if it.changed || nameUpdated {
+				pubEvents = events
+			}
+			it.ws.publishMeta(it.seq, it.bytes, pubEvents)
 		} else if nameUpdated && events != nil {
 			events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
@@ -2989,4 +3117,11 @@ func (s *Server) nudgeTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.nudge(sess.ID)
+}
+
+func (s *Server) nudgeTmuxWatchForInput(sess *term.Session) {
+	if s == nil || sess == nil || sess.CurrentPersistence() != store.PersistTmux {
+		return
+	}
+	s.tmuxWatch.nudgeForInput(sess.ID)
 }

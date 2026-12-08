@@ -31,7 +31,125 @@ export interface MuxSummaryLike {
   t: 'herdr' | 'tmux'
   focused_agent?: string
   focused_cmd?: string
+  scan_seq?: number
+  fg_input_seq?: number
   lost?: boolean
+}
+
+// Returns true when terminal input contains a key that commonly starts, stops,
+// or suspends a foreground program: Enter (\r or \n / Ctrl+J), Ctrl+C (0x03),
+// Ctrl+D (0x04), or Ctrl+Z (0x1a).
+export function containsForegroundChangeInput(data: string | Uint8Array): boolean {
+  if (typeof data === 'string') {
+    for (let i = 0; i < data.length; i++) {
+      const c = data.charCodeAt(i)
+      if (c === 0x0d || c === 0x0a || c === 0x03 || c === 0x04 || c === 0x1a) return true
+    }
+    return false
+  }
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i]
+    if (b === 0x0d || b === 0x0a || b === 0x03 || b === 0x04 || b === 0x1a) return true
+  }
+  return false
+}
+
+// Tracks whether multiplexer foreground metadata (tmux/herdr) is fresh relative
+// to foreground-changing inputs sent from the browser. Fails closed after Enter,
+// Ctrl+C, Ctrl+D, or Ctrl+Z until a summary generated AFTER that input arrives.
+export interface MuxForegroundFreshness {
+  hasSummary: boolean
+  maxScanSeq: number
+  maxAckedInputSeq: number
+  stale: boolean
+  staleAfterScanSeq: number
+  requiredInputSeq: number
+  tracksInputSeq: boolean
+}
+
+export function createMuxForegroundFreshness(): MuxForegroundFreshness {
+  return {
+    hasSummary: false,
+    maxScanSeq: 0,
+    maxAckedInputSeq: 0,
+    stale: false,
+    staleAfterScanSeq: 0,
+    requiredInputSeq: 0,
+    tracksInputSeq: false,
+  }
+}
+
+export function isMuxForegroundFresh(state: MuxForegroundFreshness): boolean {
+  return state.hasSummary && !state.stale
+}
+
+export function onMuxHello(helloInputSeq?: number): MuxForegroundFreshness {
+  const hasSeq = typeof helloInputSeq === 'number' && Number.isFinite(helloInputSeq) && helloInputSeq >= 0
+  return {
+    hasSummary: false,
+    maxScanSeq: 0,
+    maxAckedInputSeq: hasSeq ? helloInputSeq : 0,
+    stale: false,
+    staleAfterScanSeq: 0,
+    requiredInputSeq: hasSeq ? helloInputSeq : 0,
+    tracksInputSeq: hasSeq,
+  }
+}
+
+export function onMuxTriggerInput(state: MuxForegroundFreshness): MuxForegroundFreshness {
+  return {
+    ...state,
+    stale: true,
+    staleAfterScanSeq: state.maxScanSeq,
+    requiredInputSeq: Math.max(state.maxAckedInputSeq, state.requiredInputSeq) + 1,
+  }
+}
+
+export function onMuxInputRejected(state: MuxForegroundFreshness, fgRejected?: boolean): MuxForegroundFreshness {
+  if (!fgRejected) return state
+  return {
+    ...state,
+    requiredInputSeq: Math.max(state.maxAckedInputSeq, state.requiredInputSeq - 1),
+  }
+}
+
+export function onMuxSummary(state: MuxForegroundFreshness, sum: MuxSummaryLike): MuxForegroundFreshness {
+  const scanSeq = typeof sum.scan_seq === 'number' && Number.isFinite(sum.scan_seq) && sum.scan_seq > 0 ? sum.scan_seq : undefined
+  const hasFieldInputSeq =
+    typeof sum.fg_input_seq === 'number' && Number.isFinite(sum.fg_input_seq) && sum.fg_input_seq >= 0
+  const tracksInputSeq = state.tracksInputSeq || hasFieldInputSeq
+  const inputSeq = hasFieldInputSeq ? sum.fg_input_seq! : tracksInputSeq ? 0 : undefined
+
+  const maxScanSeq = scanSeq !== undefined ? Math.max(state.maxScanSeq, scanSeq) : state.maxScanSeq
+  const maxAckedInputSeq = inputSeq !== undefined ? Math.max(state.maxAckedInputSeq, inputSeq) : state.maxAckedInputSeq
+
+  if (sum.lost) {
+    return {
+      ...state,
+      hasSummary: false,
+      maxScanSeq,
+      maxAckedInputSeq,
+      tracksInputSeq,
+    }
+  }
+
+  let stale = state.stale
+  if (tracksInputSeq) {
+    const inputCovered = (inputSeq ?? 0) >= state.requiredInputSeq
+    const scanNewer = !state.stale || scanSeq === undefined || scanSeq > state.staleAfterScanSeq
+    stale = !(inputCovered && scanNewer)
+  } else if (state.stale) {
+    stale = !(scanSeq !== undefined && scanSeq > state.staleAfterScanSeq)
+  }
+
+  return {
+    ...state,
+    hasSummary: true,
+    maxScanSeq,
+    maxAckedInputSeq,
+    stale,
+    tracksInputSeq,
+  }
 }
 
 // Builds a ComposerMultilineContext from live Terminal state so both tmux and

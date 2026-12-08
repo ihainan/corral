@@ -61,6 +61,7 @@ export interface InputRejectedDetail {
   reason: InputRejectedReason
   unsent?: string
   unsentBytes?: number
+  fgRejected?: boolean
 }
 
 export interface Handlers {
@@ -80,7 +81,8 @@ export interface Handlers {
   // this window's latest size request are left out (they predate it).
   onSize?(cols: number, rows: number, own: boolean): void
   onLive?(): void // the replayed backlog has been delivered
-  onHello?(version: string, instance: string): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
+  onHello?(version: string, instance: string, fgInputSeq?: number): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
+  onInputSent?(data: Uint8Array): void // terminal input bytes were written to the WebSocket
   onDropped?(): void // input typed while disconnected was discarded (too much, or too old)
   onInputRejected?(reason: InputRejectedReason, detail?: InputRejectedDetail): void // input was not sent because the host transport dropped, switched generations, or failed
 }
@@ -227,7 +229,11 @@ export class TermConnection {
     }
     // Behind input still waiting (the socket is back but not yet confirmed), it waits too.
     if (this.isOpen() && this.queue.length === 0) {
-      for (let i = 0; i < bytes.length; i += FRAME_MAX) this.ws!.send(bytes.subarray(i, i + FRAME_MAX))
+      for (let i = 0; i < bytes.length; i += FRAME_MAX) {
+        const chunk = bytes.subarray(i, i + FRAME_MAX)
+        this.ws!.send(chunk)
+        this.h.onInputSent?.(chunk)
+      }
       return 'sent'
     }
     const now = Date.now()
@@ -255,7 +261,11 @@ export class TermConnection {
     if (this.watch || !this.isOpen() || this.queue.length > 0) return false
     this.noteText(data)
     const bytes = new TextEncoder().encode(data)
-    for (let i = 0; i < bytes.length; i += FRAME_MAX) this.ws!.send(bytes.subarray(i, i + FRAME_MAX))
+    for (let i = 0; i < bytes.length; i += FRAME_MAX) {
+      const chunk = bytes.subarray(i, i + FRAME_MAX)
+      this.ws!.send(chunk)
+      this.h.onInputSent?.(chunk)
+    }
     return true
   }
 
@@ -406,7 +416,8 @@ export class TermConnection {
           this.sizeSeq = 0
           this.takeSeq = 0
           if (this.size) this.sendSize(ws, resend)
-          this.h.onHello?.(typeof m.version === 'string' ? m.version : '', typeof m.instance === 'string' ? m.instance : '')
+          const fgInputSeq = typeof m.fg_input_seq === 'number' && Number.isFinite(m.fg_input_seq) && m.fg_input_seq >= 0 ? m.fg_input_seq : undefined
+          this.h.onHello?.(typeof m.version === 'string' ? m.version : '', typeof m.instance === 'string' ? m.instance : '', fgInputSeq)
           if (!this.watch) ws.send(JSON.stringify({ t: 'visible', v: this.looking() }))
           this.startPing(ws, gen)
         } else if (m.t === 'state') {
@@ -463,6 +474,7 @@ export class TermConnection {
             reason,
             unsent: typeof m.unsent === 'string' ? m.unsent : undefined,
             unsentBytes: typeof m.unsent_bytes === 'number' ? m.unsent_bytes : undefined,
+            fgRejected: m.fg_rejected === true ? true : undefined,
           }
           this.h.onInputRejected?.(reason, detail)
         } else if (m.t === 'live') {
@@ -625,6 +637,7 @@ export class TermConnection {
         } else {
           ws.send(q.data)
         }
+        this.h.onInputSent?.(q.data)
       }
     }
     this.queue = []

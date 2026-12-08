@@ -765,6 +765,8 @@ export interface HerdrSummary {
   waiting: number
   focused_agent?: string // the agent in the focused pane ("claude", "codex"…)
   focused_pane?: string
+  scan_seq?: number
+  fg_input_seq?: number
   lost?: boolean // the gateway lost herdr after this: it is what was so then
   lost_at?: number // (unix ms) when the current disconnect began
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
@@ -784,6 +786,8 @@ export interface TmuxSummary {
   focused_pane?: string
   focused_agent?: string
   focused_cmd?: string
+  scan_seq?: number
+  fg_input_seq?: number
   lost?: boolean
   lost_at?: number
 }

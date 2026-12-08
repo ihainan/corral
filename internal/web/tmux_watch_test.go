@@ -1851,3 +1851,241 @@ func TestTmuxSummaryFocusedCmd(t *testing.T) {
 		t.Fatalf("markSeen rebuild must preserve focused_cmd: ok=%v json=%s", ok, string(rebuilt))
 	}
 }
+
+func TestHasForegroundChangeInput(t *testing.T) {
+	triggers := [][]byte{
+		[]byte("\r"),
+		[]byte("\n"),
+		[]byte{0x03}, // Ctrl+C
+		[]byte{0x04}, // Ctrl+D
+		[]byte{0x1a}, // Ctrl+Z
+		[]byte("cat\r"),
+		[]byte("\x1b[200~line1\rline2\x1b[201~"),
+	}
+	for _, in := range triggers {
+		if !hasForegroundChangeInput(in) {
+			t.Fatalf("expected hasForegroundChangeInput(%q) = true", in)
+		}
+	}
+	nonTriggers := [][]byte{
+		nil,
+		[]byte(""),
+		[]byte("cat"),
+		[]byte("ls -la "),
+		[]byte("\x1b[A"),
+		[]byte("\x1b[<64;10;20M"),
+		[]byte("\x1b[M`!!"),
+	}
+	for _, in := range nonTriggers {
+		if hasForegroundChangeInput(in) {
+			t.Fatalf("expected hasForegroundChangeInput(%q) = false", in)
+		}
+	}
+}
+
+func TestTmuxInputNudgeThrottleAndPerSessionIsolation(t *testing.T) {
+	var scans atomic.Int32
+	scanHit := make(chan int32, 16)
+	nowSec := time.Now().Unix()
+	scanOut := strings.Join([]string{
+		"tmuxpanes=" + strings.Join([]string{
+			tmuxPaneLine("/tmp/tmux/default", "900", "$0", "alpha", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", "bash", "/home/alice/a", 1, 0, 0, "a"),
+			tmuxPaneLine("/tmp/tmux/default", "900", "$1", "beta", 1, "@1", 0, "main", 1, "%1", 0, 200, "/dev/pts/2", "bash", "/home/alice/b", 1, 0, 0, "b"),
+		}, "\n"),
+		fmt.Sprintf("hostnow=%d", nowSec),
+	}, "\x00")
+
+	var m tmuxWatchManager
+	m.inputNudgeThrottle = 120 * time.Millisecond
+	m.nudgeDebounce = 15 * time.Millisecond
+	m.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		n := scans.Add(1)
+		select {
+		case scanHit <- n:
+		default:
+		}
+		return []byte(scanOut), nil
+	}
+	t.Cleanup(m.shutdown)
+
+	host := &store.Host{ID: 1, Name: "box"}
+	// Unbound sessions (no session_id yet) do not run an immediate initial scan on add,
+	// so every scan observed below comes from our nudges.
+	s1 := &term.Session{ID: "tmux-throttle-1", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	s2 := &term.Session{ID: "tmux-throttle-2", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "beta"}
+	m.add(s1, host)
+
+	// Wait briefly to ensure no initial scan runs before nudge.
+	select {
+	case n := <-scanHit:
+		t.Fatalf("unexpected scan #%d before any input nudge", n)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Burst of 20 trigger inputs on s1 within the 120ms throttle window:
+	// - First call triggers an immediate leading nudge (scan #1 after ~15ms debounce).
+	// - Remaining 19 calls coalesce into a single trailing nudge after ~120ms (scan #2).
+	for i := 0; i < 20; i++ {
+		s1.NoteForegroundInput()
+		m.nudgeForInput(s1.ID)
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Leading scan must arrive quickly.
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for leading input-nudged scan")
+	}
+	// Trailing scan must arrive after the throttle window so the final input in the burst is covered.
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for trailing input-nudged scan")
+	}
+	// No additional scans should follow once the burst ended.
+	select {
+	case n := <-scanHit:
+		t.Fatalf("unexpected extra scan #%d after throttled burst (total=%d)", n, scans.Load())
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := scans.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 scans (leading + trailing) for 20 rapid inputs, got %d", got)
+	}
+
+	// Per-session isolation: adding s2 and nudging s1 must not throttle s2's leading nudge.
+	m.add(s2, host)
+	// Drain the add-nudge scan for s2.
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for add-nudge scan")
+	}
+
+	// Set s1's throttle window active, then immediately nudge s2.
+	m.mu.Lock()
+	w := m.sessToHost[s1.ID]
+	m.mu.Unlock()
+	w.mu.Lock()
+	w.sessions[s1.ID].lastInputNudge = time.Now()
+	w.sessions[s2.ID].lastInputNudge = time.Time{}
+	w.mu.Unlock()
+
+	s2.NoteForegroundInput()
+	start := time.Now()
+	m.nudgeForInput(s2.ID)
+	select {
+	case <-scanHit:
+		if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+			t.Fatalf("s2 leading nudge took %v, expected immediate (not blocked by s1's throttle)", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for s2 leading nudge scan")
+	}
+}
+
+func TestTmuxScanSeqAndForegroundInputSeqAck(t *testing.T) {
+	nowSec := time.Now().Unix()
+	makeOut := func(cmd string) []byte {
+		return []byte(strings.Join([]string{
+			"tmuxpanes=" + tmuxPaneLine("/tmp/tmux/default", "900", "$0", "alpha", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", cmd, "/home/alice/a", 1, 0, 0, "a"),
+			fmt.Sprintf("hostnow=%d", nowSec),
+		}, "\x00"))
+	}
+
+	var curCmd atomic.Value
+	curCmd.Store("bash")
+	blockScan := make(chan struct{})
+	scanStarted := make(chan struct{}, 1)
+	var shouldBlock atomic.Bool
+
+	var m tmuxWatchManager
+	m.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		if shouldBlock.Load() {
+			select {
+			case scanStarted <- struct{}{}:
+			default:
+			}
+			<-blockScan
+		}
+		return makeOut(curCmd.Load().(string)), nil
+	}
+	t.Cleanup(m.shutdown)
+
+	host := &store.Host{ID: 1, Name: "box"}
+	sess := &term.Session{ID: "tmux-seq-1", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	m.add(sess, host)
+	m.mu.Lock()
+	w := m.sessToHost[sess.ID]
+	m.mu.Unlock()
+
+	// 1. Initial scan produces scan_seq=1, fg_input_seq=0, focused_cmd="bash".
+	w.scanOnce(context.Background())
+	var sum tmuxSummary
+	if err := json.Unmarshal(sess.CurrentMeta(), &sum); err != nil {
+		t.Fatalf("unmarshal initial meta: %v", err)
+	}
+	if sum.ScanSeq != 1 || sum.FGInputSeq != 0 || sum.FocusedCmd != "bash" {
+		t.Fatalf("initial summary = %+v, want scan_seq=1 fg_input_seq=0 focused_cmd=bash", sum)
+	}
+
+	// 2. Idle rescan with no input and no command change must not republish.
+	w.scanOnce(context.Background())
+	var sumIdle tmuxSummary
+	if err := json.Unmarshal(sess.CurrentMeta(), &sumIdle); err != nil {
+		t.Fatalf("unmarshal idle meta: %v", err)
+	}
+	if sumIdle.ScanSeq != 1 || sumIdle.FGInputSeq != 0 {
+		t.Fatalf("idle rescan unexpectedly bumped seq: %+v", sumIdle)
+	}
+
+	// 3. In-flight scan started BEFORE input #1 must NOT claim fg_input_seq=1.
+	shouldBlock.Store(true)
+	curCmd.Store("vim") // semantic change forces publish so we can inspect stamped fg_input_seq
+	doneInFlight := make(chan struct{})
+	go func() {
+		w.scanOnce(context.Background())
+		close(doneInFlight)
+	}()
+	<-scanStarted
+	// Input #1 arrives while scan is already in flight.
+	if seq := sess.NoteForegroundInput(); seq != 1 {
+		t.Fatalf("NoteForegroundInput() = %d, want 1", seq)
+	}
+	shouldBlock.Store(false)
+	close(blockScan)
+	<-doneInFlight
+
+	var sumInFlight tmuxSummary
+	if err := json.Unmarshal(sess.CurrentMeta(), &sumInFlight); err != nil {
+		t.Fatalf("unmarshal in-flight meta: %v", err)
+	}
+	if sumInFlight.ScanSeq != 2 || sumInFlight.FGInputSeq != 0 {
+		t.Fatalf("in-flight scan must keep pre-input fg_input_seq=0: got scan_seq=%d fg_input_seq=%d", sumInFlight.ScanSeq, sumInFlight.FGInputSeq)
+	}
+
+	// 4. Scan started AFTER input #1 transitions to "cat" and acknowledges fg_input_seq=1.
+	curCmd.Store("cat")
+	w.scanOnce(context.Background())
+	var sumCat tmuxSummary
+	if err := json.Unmarshal(sess.CurrentMeta(), &sumCat); err != nil {
+		t.Fatalf("unmarshal cat meta: %v", err)
+	}
+	if sumCat.ScanSeq != 3 || sumCat.FGInputSeq != 1 || sumCat.FocusedCmd != "cat" {
+		t.Fatalf("post-input scan = %+v, want scan_seq=3 fg_input_seq=1 focused_cmd=cat", sumCat)
+	}
+
+	// 5. Input #2 with UNCHANGED focused_cmd (e.g. fast command back to prompt) must still publish
+	// a fresh summary with bumped scan_seq and fg_input_seq=2 so the browser clears staleness.
+	if seq := sess.NoteForegroundInput(); seq != 2 {
+		t.Fatalf("second NoteForegroundInput() = %d, want 2", seq)
+	}
+	w.scanOnce(context.Background())
+	var sumAck tmuxSummary
+	if err := json.Unmarshal(sess.CurrentMeta(), &sumAck); err != nil {
+		t.Fatalf("unmarshal unchanged-cmd ack meta: %v", err)
+	}
+	if sumAck.ScanSeq != 4 || sumAck.FGInputSeq != 2 || sumAck.FocusedCmd != "cat" {
+		t.Fatalf("unchanged-cmd input ack = %+v, want scan_seq=4 fg_input_seq=2 focused_cmd=cat", sumAck)
+	}
+}

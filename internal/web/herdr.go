@@ -158,6 +158,11 @@ type herdrSummary struct {
 	// The agent in the focused pane ("claude", "codex"…), if any.
 	FocusedAgent string `json:"focused_agent,omitempty"`
 	FocusedPane  string `json:"focused_pane,omitempty"` // (what closing a pane closes)
+	// ScanSeq increments on each fresh snapshot read from herdr (not on
+	// decoration-only re-sends or lost notices). FGInputSeq is the session's
+	// foreground-changing input sequence captured before that snapshot began.
+	ScanSeq    uint64 `json:"scan_seq,omitempty"`
+	FGInputSeq uint64 `json:"fg_input_seq,omitempty"`
 	// Lost: the gateway lost herdr after this summary; it is what was so
 	// then, not now, until the next one. LostAt is when the current disconnect
 	// began (unix ms).
@@ -1210,10 +1215,12 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	// The bindings are read beside the watch, not before it: a slow host
 	// holds up no summary. The last summary sent goes again with them.
 	var (
-		mu       sync.Mutex
-		last     *herdrSummary
-		keys     map[string]string
-		keysRead bool
+		mu         sync.Mutex
+		last       *herdrSummary
+		keys       map[string]string
+		keysRead   bool
+		scanSeq    uint64
+		fgInputSeq uint64
 	)
 	var lastPublished []byte
 	send := func(sum herdrSummary) { // (with mu held: none goes out of order)
@@ -1232,8 +1239,11 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		waitKinds.decorate(&told)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
-			if !bytes.Equal(b, lastPublished) {
-				lastPublished = append(lastPublished[:0], b...)
+			semantic := told
+			semantic.ScanSeq = 0
+			semantic.FGInputSeq = 0
+			if sb, serr := json.Marshal(semantic); serr == nil && !bytes.Equal(sb, lastPublished) {
+				lastPublished = append(lastPublished[:0], sb...)
 				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 			}
 		}
@@ -1241,6 +1251,14 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	publish := func(sum herdrSummary) {
 		mu.Lock()
 		defer mu.Unlock()
+		if !sum.Lost {
+			scanSeq++
+			if sum.FGInputSeq > fgInputSeq {
+				fgInputSeq = sum.FGInputSeq
+			}
+		}
+		sum.ScanSeq = scanSeq
+		sum.FGInputSeq = fgInputSeq
 		send(sum)
 	}
 	go func() {
@@ -1273,6 +1291,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
 			sum := summarize(name, snap, times, false)
+			sum.FGInputSeq = snap.InputSeq
 			rounds.number(&sum, false)
 			titles.track(&sum)
 			agyTitles.track(&sum)
@@ -1469,6 +1488,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	agyTitles.setPoke(again)
 	lineage.setPoke(again)
 	waitKinds.setPoke(again)
+	w.BeforeSnapshot = sess.ForegroundInputSeq
 	w.OnEvent = func(event string, data json.RawMessage) {
 		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 			return

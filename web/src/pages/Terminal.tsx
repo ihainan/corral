@@ -23,7 +23,18 @@ import { macroBytes, parseMacro, type Step } from '../terminal/macro'
 import { chromeVars } from '../terminal/themes'
 import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
 import { composerHistoryKeyDirection, stepComposerHistory, terminalHistoryKey } from '../terminal/composerHistory'
-import { composerMultilineContext, planComposerSend } from '../terminal/composerMultiline'
+import {
+  composerMultilineContext,
+  containsForegroundChangeInput,
+  createMuxForegroundFreshness,
+  isMuxForegroundFresh,
+  onMuxHello,
+  onMuxInputRejected,
+  onMuxSummary,
+  onMuxTriggerInput,
+  planComposerSend,
+  type MuxForegroundFreshness,
+} from '../terminal/composerMultiline'
 import { attach, ATTACH_LABEL, AttachStrip, takeOut } from '../terminal/attach'
 import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
@@ -380,6 +391,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   tmuxMetaRef.current = tmuxMeta
   const tmuxFreshRef = useRef(tmuxFresh)
   tmuxFreshRef.current = tmuxFresh
+  const tmuxFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
+  const herdrFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const claudeFocusedRef = useRef(false)
   claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
   const focusedPane = herdr?.focused_pane ?? (info?.meta?.t === 'herdr' ? info.meta.focused_pane : undefined)
@@ -1128,6 +1141,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         setHostReconnect(hr)
       },
       onInputRejected: (reason, detail) => {
+        if (detail?.fgRejected) {
+          tmuxFgFreshRef.current = onMuxInputRejected(tmuxFgFreshRef.current, true)
+          herdrFgFreshRef.current = onMuxInputRejected(herdrFgFreshRef.current, true)
+        }
         setInputRejectedNotice((prev) => {
           const nextText = detail?.unsent ?? ''
           const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
@@ -1192,6 +1209,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           herdrFreshRef.current = false
           tmuxMetaRef.current = null
           tmuxFreshRef.current = false
+          tmuxFgFreshRef.current = createMuxForegroundFreshness()
+          herdrFgFreshRef.current = createMuxForegroundFreshness()
           setHerdr(null)
           setHerdrFresh(false)
           setTmuxMeta(null)
@@ -1204,9 +1223,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (m.t === 'tmux') {
           const sum = m as TmuxSummary
           tmuxMetaRef.current = sum
-          tmuxFreshRef.current = !sum.lost
+          tmuxFgFreshRef.current = onMuxSummary(tmuxFgFreshRef.current, sum)
+          tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
           setTmuxMeta(sum)
-          setTmuxFresh(!sum.lost)
+          setTmuxFresh(tmuxFreshRef.current)
           setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
           return
         }
@@ -1222,6 +1242,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
         herdrRef.current = sum
         herdrFreshRef.current = !sum.lost
+        herdrFgFreshRef.current = onMuxSummary(herdrFgFreshRef.current, sum)
         setHerdr(sum)
         // (lost: the gateway lost herdr; kept for the pane in front, but what it says was so then)
         setHerdrFresh(!sum.lost)
@@ -1244,17 +1265,25 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       },
       // Every new socket: the herdr summary is old until this one sends its
       // own, and a replay begins.
-      onHello: (version, instance) => {
+      onHello: (version, instance, fgInputSeq) => {
         window.dispatchEvent(new CustomEvent(VERSION_EVENT, { detail: version })) // (a deploy: this page may be old)
         helloInstance.current = instance
         replayRun++
         settling = true
         herdrFreshRef.current = false
         tmuxFreshRef.current = false
+        tmuxFgFreshRef.current = onMuxHello(fgInputSeq)
+        herdrFgFreshRef.current = onMuxHello(fgInputSeq)
         setHerdrFresh(false)
         setTmuxFresh(false)
         lastSize = { cols: 0, rows: 0 }
         setSized(0)
+      },
+      onInputSent: (chunk) => {
+        if (!containsForegroundChangeInput(chunk)) return
+        tmuxFgFreshRef.current = onMuxTriggerInput(tmuxFgFreshRef.current)
+        herdrFgFreshRef.current = onMuxTriggerInput(herdrFgFreshRef.current)
+        tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
       },
       // Input typed while disconnected is sent once the connection is back,
       // unless there was too much of it or it waited too long.
@@ -2397,9 +2426,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       composerMultilineContext({
         persistence: sessionPersistenceRef.current,
         herdr: herdrRef.current,
-        herdrFresh: herdrFreshRef.current,
+        herdrFresh: herdrFreshRef.current && isMuxForegroundFresh(herdrFgFreshRef.current),
         tmux: tmuxMetaRef.current,
-        tmuxFresh: tmuxFreshRef.current,
+        tmuxFresh: tmuxFreshRef.current && isMuxForegroundFresh(tmuxFgFreshRef.current),
       })
     const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode, currentMultilineCtx())
     if (new TextEncoder().encode(plan.payload).length > 4 << 20) {

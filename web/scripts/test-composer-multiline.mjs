@@ -20,10 +20,18 @@ const sendTextJs = ts.transpileModule(sendTextSrc, {
 }).outputText
 const sendTextUrl = `data:text/javascript;base64,${Buffer.from(sendTextJs).toString('base64')}`
 
-const { planComposerSend, composerMultilineContext, muxForegroundSupportsBracketedPaste } = await loadTS(
-  '../src/terminal/composerMultiline.ts',
-  [[/['"]\.\/sendText['"]/, JSON.stringify(sendTextUrl)]],
-)
+const {
+  planComposerSend,
+  composerMultilineContext,
+  muxForegroundSupportsBracketedPaste,
+  containsForegroundChangeInput,
+  createMuxForegroundFreshness,
+  isMuxForegroundFresh,
+  onMuxHello,
+  onMuxTriggerInput,
+  onMuxInputRejected,
+  onMuxSummary,
+} = await loadTS('../src/terminal/composerMultiline.ts', [[/['"]\.\/sendText['"]/, JSON.stringify(sendTextUrl)]])
 
 // 1. Plain (non-persistent) sessions keep bracketedPasteMode-based confirmation.
 {
@@ -239,13 +247,175 @@ const { planComposerSend, composerMultilineContext, muxForegroundSupportsBracket
   assert.equal(muxForegroundSupportsBracketedPaste(undefined), false)
 }
 
-// 4. Terminal.tsx wires composerMultilineContext + planComposerSend into sendComposer with a <Confirm> dialog and bilingual copy.
+// 4. Foreground freshness fail-closed after Enter / Ctrl+C / Ctrl+D / Ctrl+Z:
+//    old/in-flight summaries do NOT clear staleness; only a summary generated AFTER the input does.
+{
+  // Trigger byte detection (string and Uint8Array).
+  for (const trig of ['\r', '\n', '\x03', '\x04', '\x1a', 'cat\r', '\x1b[200~a\rb\x1b[201~']) {
+    assert.equal(containsForegroundChangeInput(trig), true, `expected trigger for string ${JSON.stringify(trig)}`)
+    assert.equal(
+      containsForegroundChangeInput(new TextEncoder().encode(trig)),
+      true,
+      `expected trigger for bytes ${JSON.stringify(trig)}`,
+    )
+  }
+  for (const nonTrig of ['', 'cat', 'ls -la', '\x1b[A', '\x1b[<64;10;20M', '\x1b[M`!!']) {
+    assert.equal(containsForegroundChangeInput(nonTrig), false, `expected non-trigger for string ${JSON.stringify(nonTrig)}`)
+    assert.equal(
+      containsForegroundChangeInput(new TextEncoder().encode(nonTrig)),
+      false,
+      `expected non-trigger for bytes ${JSON.stringify(nonTrig)}`,
+    )
+  }
+
+  // Repro: user is at bash prompt in tmux, types `cat\r`, and pastes multiline before new summary arrives.
+  let fg = createMuxForegroundFreshness()
+  assert.equal(isMuxForegroundFresh(fg), false, 'initial state must be stale before first summary')
+
+  fg = onMuxHello(0)
+  assert.equal(isMuxForegroundFresh(fg), false, 'after hello, stale until first summary arrives')
+
+  const bashSum1 = { t: 'tmux', focused_cmd: 'bash', scan_seq: 1 }
+  fg = onMuxSummary(fg, bashSum1)
+  assert.equal(isMuxForegroundFresh(fg), true, 'initial bash summary makes foreground fresh')
+  assert.equal(
+    planComposerSend('ML-B1\nML-B2', true, true, composerMultilineContext({ persistence: 'tmux', tmux: bashSum1, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    false,
+    'fresh bash prompt allows multiline without confirmation',
+  )
+
+  // User types `cat\r` (or Ctrl+C / Ctrl+D / Ctrl+Z) -> immediately marked stale.
+  fg = onMuxTriggerInput(fg)
+  assert.equal(isMuxForegroundFresh(fg), false, 'Enter must immediately mark tmux foreground info stale')
+  assert.equal(
+    planComposerSend('ML-B1\nML-B2', true, true, composerMultilineContext({ persistence: 'tmux', tmux: bashSum1, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    true,
+    'during stale window right after `cat\\r`, multiline MUST require confirmation',
+  )
+  assert.equal(
+    planComposerSend('ML-B1', true, true, composerMultilineContext({ persistence: 'tmux', tmux: bashSum1, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    false,
+    'single line never requires confirmation even while stale',
+  )
+
+  // Old/in-flight summary generated BEFORE `cat\r` (same or even higher scan_seq, but fg_input_seq=0 < 1) must NOT clear stale!
+  const inFlightOldBash = { t: 'tmux', focused_cmd: 'bash', scan_seq: 2, fg_input_seq: 0 }
+  fg = onMuxSummary(fg, inFlightOldBash)
+  assert.equal(isMuxForegroundFresh(fg), false, 'in-flight summary predating Enter (fg_input_seq=0 < 1) must NOT clear stale')
+  assert.equal(
+    planComposerSend('ML-B1\nML-B2', true, true, composerMultilineContext({ persistence: 'tmux', tmux: inFlightOldBash, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    true,
+    'after in-flight old bash summary, multiline MUST still require confirmation',
+  )
+
+  // Non-scan rebuild (same scan_seq=1, fg_input_seq=0) must NOT clear stale.
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 1, fg_input_seq: 0 })
+  assert.equal(isMuxForegroundFresh(fg), false, 'rebuild summary with old scan_seq/fg_input_seq must NOT clear stale')
+
+  // New summary generated AFTER `cat\r` (scan_seq=3, fg_input_seq=1, focused_cmd='cat') clears stale, and cat confirms!
+  const catSum = { t: 'tmux', focused_cmd: 'cat', scan_seq: 3, fg_input_seq: 1 }
+  fg = onMuxSummary(fg, catSum)
+  assert.equal(isMuxForegroundFresh(fg), true, 'summary generated after Enter (fg_input_seq=1) clears stale')
+  assert.equal(
+    planComposerSend('ML-B1\nML-B2', true, true, composerMultilineContext({ persistence: 'tmux', tmux: catSum, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    true,
+    'cat foreground still requires confirmation once fresh',
+  )
+
+  // User presses Ctrl+C -> stale again; old summary does not clear; new bash summary clears stale.
+  fg = onMuxTriggerInput(fg)
+  assert.equal(isMuxForegroundFresh(fg), false, 'Ctrl+C marks foreground stale')
+  fg = onMuxSummary(fg, catSum)
+  assert.equal(isMuxForegroundFresh(fg), false, 'stale cat summary does not clear Ctrl+C staleness')
+  const bashSumBack = { t: 'tmux', focused_cmd: 'bash', scan_seq: 4, fg_input_seq: 2 }
+  fg = onMuxSummary(fg, bashSumBack)
+  assert.equal(isMuxForegroundFresh(fg), true, 'post-Ctrl+C bash summary clears staleness')
+  assert.equal(
+    planComposerSend('ML-B1\nML-B2', true, true, composerMultilineContext({ persistence: 'tmux', tmux: bashSumBack, tmuxFresh: isMuxForegroundFresh(fg) })).needsConfirm,
+    false,
+    'back at fresh bash prompt, multiline does not confirm',
+  )
+
+  // Two rapid trigger inputs: intermediate summary covering only the first input must NOT clear stale.
+  fg = onMuxTriggerInput(fg) // requires fg_input_seq >= 3
+  fg = onMuxTriggerInput(fg) // requires fg_input_seq >= 4
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 5, fg_input_seq: 3 })
+  assert.equal(isMuxForegroundFresh(fg), false, 'summary covering only first of two rapid triggers must NOT clear stale')
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 6, fg_input_seq: 4 })
+  assert.equal(isMuxForegroundFresh(fg), true, 'summary covering both rapid triggers clears stale')
+
+  // Rejected trigger input adjusts requiredInputSeq without prematurely clearing stale.
+  fg = onMuxTriggerInput(fg) // requires fg_input_seq >= 5
+  fg = onMuxInputRejected(fg, true) // adjusts requiredInputSeq back to 4, stays stale
+  assert.equal(isMuxForegroundFresh(fg), false, 'rejection does not clear stale on its own')
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 7, fg_input_seq: 4 })
+  assert.equal(isMuxForegroundFresh(fg), true, 'subsequent summary with scan_seq=7, fg_input_seq=4 clears stale without drift')
+
+  // Reconnect with hello(fg_input_seq=6): cached replay with fg_input_seq=5 stays stale; fg_input_seq=6 becomes fresh.
+  fg = onMuxHello(6)
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 10, fg_input_seq: 5 })
+  assert.equal(isMuxForegroundFresh(fg), false, 'cached replay behind hello fg_input_seq must stay stale')
+  fg = onMuxSummary(fg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 11, fg_input_seq: 6 })
+  assert.equal(isMuxForegroundFresh(fg), true, 'summary catching up to hello fg_input_seq becomes fresh')
+
+  // Legacy scan_seq-only fallback (without fg_input_seq on hello or summary).
+  let legacyFg = onMuxHello()
+  legacyFg = onMuxSummary(legacyFg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 5 })
+  assert.equal(isMuxForegroundFresh(legacyFg), true)
+  legacyFg = onMuxTriggerInput(legacyFg)
+  assert.equal(isMuxForegroundFresh(legacyFg), false)
+  legacyFg = onMuxSummary(legacyFg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 5 })
+  assert.equal(isMuxForegroundFresh(legacyFg), false, 'legacy mode: same scan_seq must not clear stale')
+  legacyFg = onMuxSummary(legacyFg, { t: 'tmux', focused_cmd: 'bash' })
+  assert.equal(isMuxForegroundFresh(legacyFg), false, 'legacy mode: missing scan_seq must not clear stale')
+  legacyFg = onMuxSummary(legacyFg, { t: 'tmux', focused_cmd: 'bash', scan_seq: 6 })
+  assert.equal(isMuxForegroundFresh(legacyFg), true, 'legacy mode: strictly newer scan_seq clears stale')
+
+  // herdr: fails closed after Enter/Ctrl+D until new snapshot arrives; non-agent pane still confirms (round 2 behavior).
+  let hfg = onMuxHello(0)
+  const hClaude1 = { t: 'herdr', focused_agent: 'claude', scan_seq: 1, fg_input_seq: 0 }
+  hfg = onMuxSummary(hfg, hClaude1)
+  assert.equal(isMuxForegroundFresh(hfg), true)
+  assert.equal(
+    planComposerSend('a\nb', true, true, composerMultilineContext({ persistence: 'herdr', herdr: hClaude1, herdrFresh: isMuxForegroundFresh(hfg) })).needsConfirm,
+    false,
+  )
+  hfg = onMuxTriggerInput(hfg)
+  assert.equal(isMuxForegroundFresh(hfg), false, 'herdr foreground becomes stale on Enter/Ctrl+D')
+  assert.equal(
+    planComposerSend('a\nb', true, true, composerMultilineContext({ persistence: 'herdr', herdr: hClaude1, herdrFresh: isMuxForegroundFresh(hfg) })).needsConfirm,
+    true,
+    'herdr stale window requires confirmation even when last known pane was claude',
+  )
+  // Decoration-only resend with same scan_seq/fg_input_seq must NOT clear stale.
+  hfg = onMuxSummary(hfg, hClaude1)
+  assert.equal(isMuxForegroundFresh(hfg), false, 'herdr decoration resend must not clear stale')
+  // Fresh snapshot after agent exits to plain shell pane: becomes fresh, but non-agent herdr pane still confirms.
+  const hPlain = { t: 'herdr', scan_seq: 2, fg_input_seq: 1 }
+  hfg = onMuxSummary(hfg, hPlain)
+  assert.equal(isMuxForegroundFresh(hfg), true)
+  assert.equal(
+    planComposerSend('a\nb', true, true, composerMultilineContext({ persistence: 'herdr', herdr: hPlain, herdrFresh: isMuxForegroundFresh(hfg) })).needsConfirm,
+    true,
+    'herdr non-agent pane keeps round 2 fail-closed confirmation',
+  )
+}
+
+// 5. Terminal.tsx and connection.ts wire freshness tracking + composerMultilineContext + planComposerSend.
 const termSrc = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
 assert.match(termSrc, /composerMultilineContext\(/, 'Terminal.tsx must derive multiline context via composerMultilineContext')
 assert.match(termSrc, /planComposerSend\(/, 'Terminal.tsx must use planComposerSend in sendComposer')
+assert.match(termSrc, /onInputSent:/, 'Terminal.tsx must hook TermConnection.onInputSent to invalidate stale mux foreground info')
+assert.match(termSrc, /containsForegroundChangeInput\(/, 'Terminal.tsx must detect Enter/Ctrl+C/D/Z via containsForegroundChangeInput')
+assert.match(termSrc, /onMuxTriggerInput\(/, 'Terminal.tsx must mark mux foreground info stale via onMuxTriggerInput')
+assert.match(termSrc, /onMuxSummary\(/, 'Terminal.tsx must update mux foreground freshness via onMuxSummary')
 assert.match(termSrc, /term\.multilineConfirmTitle/, 'Terminal.tsx must render multiline confirmation title')
 assert.match(termSrc, /term\.multilineConfirmBody/, 'Terminal.tsx must render multiline confirmation body')
 assert.match(termSrc, /term\.multilineConfirmSend/, 'Terminal.tsx must render multiline confirmation action')
+
+const connSrc = readFileSync(fileURLToPath(new URL('../src/terminal/connection.ts', import.meta.url)), 'utf8')
+assert.match(connSrc, /onInputSent\?\(data: Uint8Array\): void/, 'TermConnection must expose onInputSent handler')
+assert.match(connSrc, /m\.fg_input_seq/, 'TermConnection must forward hello fg_input_seq')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [
