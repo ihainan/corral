@@ -291,6 +291,9 @@ func (s *Server) serveForward(w http.ResponseWriter, r *http.Request, port int, 
 	if code {
 		s.fwd.setCodeSocket(fc, sock)
 	}
+	// Auth checks passed and the upstream host is reachable: hand off and clear
+	// the outer body read deadline so proxied apps can receive long uploads.
+	releaseBodyReadDeadline(r)
 	// Ending the request (revocation, expiry) must also free a handler stuck
 	// writing to a browser that stopped reading, or it would keep its quotas.
 	cw := &cutoffWriter{ResponseWriter: w}

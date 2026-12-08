@@ -437,12 +437,24 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	// Bound slow request body reads so they cannot pin the concurrency slot indefinitely.
+	// Take ownership from the outer body-deadline wrapper before setting the
+	// speech-specific read deadline.
+	takeBodyReadDeadline(r)
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(speechBodyReadTimeout))
-	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	bodyReadErr := false
+	defer func() {
+		if bodyReadErr {
+			_ = rc.SetReadDeadline(time.Unix(1, 0))
+			_ = r.Body.Close()
+		}
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, speech.MaxRequestBodyBytes+1))
 	if err != nil {
+		bodyReadErr = true
+		w.Header().Set("Connection", "close")
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "audio size exceeds the 4 MB limit")
@@ -457,9 +469,12 @@ func (s *Server) apiSpeechTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > speech.MaxRequestBodyBytes {
+		bodyReadErr = true
+		w.Header().Set("Connection", "close")
 		writeSpeechError(w, http.StatusRequestEntityTooLarge, speech.CodeTooLong, "audio size exceeds the 4 MB limit")
 		return
 	}
+	_ = rc.SetReadDeadline(time.Time{})
 
 	// Strict WAV validation & duration computation.
 	wavInfo, err := speech.ParseWAV(body)

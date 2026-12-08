@@ -358,6 +358,9 @@ func (s *Server) Routes() []Route { return append([]Route(nil), s.routes...) }
 func (s *Server) Handler() http.Handler {
 	main := s.withHeaders(s.mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cleanup func()
+		r, cleanup = armBodyReadDeadline(w, r)
+		defer cleanup()
 		if port, id, ok := s.forwardLabel(r.Host); ok {
 			s.serveForward(w, r, port, id)
 			return
@@ -612,6 +615,7 @@ const (
 	userKey ctxKey = iota
 	loginKey
 	tokenKey
+	bodyDeadlineKey
 )
 
 func currentUser(r *http.Request) *store.User {
@@ -767,6 +771,200 @@ func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash 
 		}
 	}
 	return true
+}
+
+// defaultRequestBodyReadTimeout is the maximum time an HTTP request may take to
+// transmit its request body before a handler explicitly takes ownership of the
+// connection deadline. The gateway's http.Server intentionally omits a global
+// ReadTimeout so WebSockets, accepted file uploads, speech transcription, and
+// proxied forwarded-port requests can manage their own connection lifetimes;
+// arming the deadline at the outermost Handler ensures no early rejection path
+// (missing Origin, 404/405, unauthenticated upload/speech/forward, or GET/HEAD
+// with a body) can leave a connection held open by a stalled body.
+const defaultRequestBodyReadTimeout = 30 * time.Second
+
+// requestBodyReadTimeout is the active body read deadline duration; tests may
+// temporarily shorten it.
+var requestBodyReadTimeout = defaultRequestBodyReadTimeout
+
+// shouldLimitBodyReadTime reports whether Server.Handler should arm
+// requestBodyReadTimeout on r.
+//
+// Only WebSocket/protocol upgrades (non-empty Upgrade header) and bodyless
+// requests (nil/http.NoBody, or ContentLength == 0 with no Transfer-Encoding)
+// are exempt. GET/HEAD requests carrying a body are NOT exempt, and long-body
+// routes (/upload, /api/speech/transcribe, forwarded ports) keep the outer
+// deadline until their auth/validation checks pass and they take ownership.
+func shouldLimitBodyReadTime(r *http.Request) bool {
+	if r.Header.Get("Upgrade") != "" {
+		return false
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return false
+	}
+	return true
+}
+
+// armBodyReadDeadline sets a connection read deadline at the outermost handler
+// layer for any request carrying a body and attaches a deadlineBodyReader to
+// r.Body and r.Context() so downstream handlers can cleanly hand off deadline
+// ownership once they accept a long-running transfer or proxy request.
+// Callers must defer the returned cleanup function.
+func armBodyReadDeadline(w http.ResponseWriter, r *http.Request) (*http.Request, func()) {
+	if deadlineFromContext(r) != nil || !shouldLimitBodyReadTime(r) {
+		return r, func() {}
+	}
+	timeout := requestBodyReadTimeout
+	if timeout <= 0 {
+		return r, func() {}
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		// ResponseWriter does not support deadlines (e.g. httptest.ResponseRecorder).
+		return r, func() {}
+	}
+	br := &deadlineBodyReader{
+		ReadCloser:    r.Body,
+		w:             w,
+		rc:            rc,
+		contentLength: r.ContentLength,
+	}
+	r = r.WithContext(context.WithValue(r.Context(), bodyDeadlineKey, br))
+	r.Body = br
+	return r, br.cleanup
+}
+
+func deadlineFromContext(r *http.Request) *deadlineBodyReader {
+	br, _ := r.Context().Value(bodyDeadlineKey).(*deadlineBodyReader)
+	return br
+}
+
+// takeBodyReadDeadline transfers ownership of the connection read deadline from
+// the outer deadlineBodyReader to the calling handler. Call right before
+// setting a handler-managed read deadline (e.g. beginTransfer or
+// apiSpeechTranscribe) so the outer reader will neither clobber that deadline
+// during Read/Close nor drain/expire the body on handler return.
+func takeBodyReadDeadline(r *http.Request) {
+	if br := deadlineFromContext(r); br != nil {
+		br.takeOwnership(false)
+	}
+}
+
+// releaseBodyReadDeadline transfers ownership of the connection read deadline
+// from the outer deadlineBodyReader and clears any still-armed outer deadline.
+// Used right before proxying an accepted forwarded-port request so proxied apps
+// can legitimately receive long-running request bodies.
+func releaseBodyReadDeadline(r *http.Request) {
+	if br := deadlineFromContext(r); br != nil {
+		br.takeOwnership(true)
+	}
+}
+
+const (
+	deadlineActive int32 = iota
+	deadlineCleared
+	deadlineHandedOff
+)
+
+// deadlineBodyReader clears the connection read deadline as soon as the request
+// body finishes (EOF, full Content-Length read, read/size error, or Close) so
+// Go's background disconnect reader does not cancel long-running handlers after
+// the body has been read. If a downstream handler calls takeOwnership, this
+// reader stops managing the connection deadline altogether.
+type deadlineBodyReader struct {
+	io.ReadCloser
+	w             http.ResponseWriter
+	rc            *http.ResponseController
+	contentLength int64
+	readBytes     int64
+	state         atomic.Int32
+	readErr       atomic.Bool
+}
+
+func (b *deadlineBodyReader) clearDeadline() {
+	if b.state.CompareAndSwap(deadlineActive, deadlineCleared) {
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+}
+
+func (b *deadlineBodyReader) takeOwnership(clear bool) {
+	prev := b.state.Swap(deadlineHandedOff)
+	if clear && prev == deadlineActive {
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+}
+
+func (b *deadlineBodyReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if b.state.Load() == deadlineHandedOff {
+		return n, err
+	}
+	b.readBytes += int64(n)
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			b.readErr.Store(true)
+			// Ask net/http to close the connection after writing the error
+			// response rather than reusing it after an incomplete/timed-out body.
+			b.w.Header().Set("Connection", "close")
+		}
+		b.clearDeadline()
+	} else if b.contentLength > 0 && b.readBytes >= b.contentLength {
+		// All declared body bytes have been read; clear immediately even if the
+		// caller does not perform a trailing read to observe io.EOF.
+		b.clearDeadline()
+	}
+	return n, err
+}
+
+func (b *deadlineBodyReader) Close() error {
+	// Close under the active deadline (if not already cleared or handed off) so
+	// any unread body drain inside net/http remains bounded, then clear for
+	// keep-alive. If handed off, clearDeadline is a no-op so the handler's own
+	// deadline is never disturbed.
+	err := b.ReadCloser.Close()
+	b.clearDeadline()
+	return err
+}
+
+func (b *deadlineBodyReader) cleanup() {
+	if b.state.Load() == deadlineHandedOff {
+		return
+	}
+	if b.readErr.Load() {
+		// A non-EOF body read error (such as i/o timeout) already cleared the
+		// deadline so the handler could finish writing its 4xx response cleanly.
+		// For Content-Length bodies, net/http's finishRequest still calls
+		// reqBody.Close() and attempts to drain remaining bytes even when
+		// Connection: close is set; close the underlying body with an expired
+		// deadline now so finishRequest does not block on a stalled client,
+		// then clear the deadline again.
+		_ = b.rc.SetReadDeadline(time.Unix(1, 0))
+		_ = b.ReadCloser.Close()
+		_ = b.rc.SetReadDeadline(time.Time{})
+		return
+	}
+	if b.state.Load() == deadlineCleared {
+		return
+	}
+	// The handler returned without reading the body to EOF or hitting an error
+	// (e.g. early 401/403/404/405/429 rejection or GET/HEAD with an unread
+	// body). Drain a small unread body while the read deadline is still armed
+	// so net/http's post-handler close cannot block indefinitely on a stalled
+	// client.
+	_, err := io.CopyN(io.Discard, b.ReadCloser, 64<<10)
+	if errors.Is(err, io.EOF) {
+		_ = b.ReadCloser.Close()
+		b.clearDeadline()
+		return
+	}
+	// Body timed out, errored, or exceeded the small drain cap: leave the read
+	// deadline expired and let net/http's finishRequest observe the failed
+	// reqBody.Close() so it closes the stalled/desynced connection instead of
+	// reusing it.
+	_ = b.rc.SetReadDeadline(time.Unix(1, 0))
 }
 
 func (s *Server) bodyLimit(r *http.Request) int64 {
