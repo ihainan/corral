@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { RotateCw } from 'lucide-react'
 import { t } from '../i18n'
+import type { InputRejectedReason } from './connection'
 import { appendUnsent, reconnectBannerModel } from './reconnectBanner'
 
 export { appendUnsent }
@@ -21,18 +22,20 @@ export function formatUnsentPreview(raw?: string): string {
 }
 
 export interface InputRejectedNoticeProps {
+  reason?: InputRejectedReason
   unsent?: string
   unsentBytes?: number
   onDismiss: () => void
 }
 
-export function InputRejectedNotice({ unsent, unsentBytes, onDismiss }: InputRejectedNoticeProps) {
+export function InputRejectedNotice({ reason, unsent, unsentBytes, onDismiss }: InputRejectedNoticeProps) {
   const preview = formatUnsentPreview(unsent)
+  const generic = reason === 'unknown'
   const text = preview
-    ? t('term.inputNotSentPreview', { preview })
+    ? t(generic ? 'term.inputNotSentGenericPreview' : 'term.inputNotSentPreview', { preview })
     : unsentBytes && unsentBytes > 0
-      ? t('term.inputNotSentBytes', { bytes: unsentBytes })
-      : t('term.inputNotSent')
+      ? t(generic ? 'term.inputNotSentGenericBytes' : 'term.inputNotSentBytes', { bytes: unsentBytes })
+      : t(generic ? 'term.inputNotSentGeneric' : 'term.inputNotSent')
   return (
     <div className="host-input-rejected-banner" role="alert">
       <span className="host-input-rejected-msg">{text}</span>

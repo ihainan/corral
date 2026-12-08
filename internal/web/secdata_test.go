@@ -132,16 +132,19 @@ func TestOrgTranslateQuotasAndSizeLimits(t *testing.T) {
 	text1 := "Checking the first cache lookup before returning a reply."
 	text2 := "Checking the second cache lookup before returning reply."
 	mustStatus(t, bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": text1}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": text1}},
 	}), http.StatusOK, "req 1 ok")
 	mustStatus(t, bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": text2}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": text2}},
 	}), http.StatusOK, "req 2 ok")
 
 	// 4. Cached text1 still succeeds without hitting RPM or daily char quota.
 	beforeCalls := calls.Load()
 	mustStatus(t, bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": text1}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": text1}},
 	}), http.StatusOK, "cached req ok")
 	if calls.Load() != beforeCalls {
 		t.Fatalf("cached translation unexpectedly called upstream")
@@ -150,7 +153,8 @@ func TestOrgTranslateQuotasAndSizeLimits(t *testing.T) {
 	// 5. Third uncached request in the same minute triggers RPM limit (429 translate_rate_limited).
 	text3 := "Checking the third cache lookup before returning a reply."
 	rRPM := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": text3}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": text3}},
 	})
 	mustStatus(t, rRPM, http.StatusTooManyRequests, "rpm limit hit")
 	if rRPM.json()["error"] != "translate_rate_limited" {
@@ -160,7 +164,8 @@ func TestOrgTranslateQuotasAndSizeLimits(t *testing.T) {
 	// 6. Advance clock by 65 seconds: RPM resets, now daily char limit (120) triggers 429 translate_quota_exceeded!
 	now.Store(baseTime.Add(65 * time.Second).Unix())
 	rDaily := bob.do("POST", "/api/translate/thoughts", map[string]any{
-		"items": []map[string]string{{"text": text3}},
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": text3}},
 	})
 	mustStatus(t, rDaily, http.StatusTooManyRequests, "daily char quota hit")
 	if rDaily.json()["error"] != "translate_quota_exceeded" {

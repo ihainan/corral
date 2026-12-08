@@ -23,7 +23,17 @@ export interface EndInfo {
   reasonCode?: string
 }
 
-export type InputRejectedReason = 'reconnecting' | 'stale_generation' | 'write_failed'
+export type InputRejectedReason = 'reconnecting' | 'stale_generation' | 'write_failed' | 'unknown'
+
+const ENDED_STATES = new Set(['exited', 'lost', 'closed'])
+const KNOWN_INPUT_REJECTED_REASONS = new Set(['reconnecting', 'stale_generation', 'write_failed'])
+
+function warnMalformedWs(detail: string) {
+  const isDev = typeof import.meta !== 'undefined' && Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV)
+  if (isDev && typeof console !== 'undefined' && typeof console.warn === 'function') {
+    console.warn(`[TermConnection] ignored malformed ws message: ${detail}`)
+  }
+}
 
 export interface InputRejectedDetail {
   reason: InputRejectedReason
@@ -302,7 +312,22 @@ export class TermConnection {
     ws.onmessage = (e) => {
       if (gen !== this.gen) return
       if (typeof e.data === 'string') {
-        const m = JSON.parse(e.data)
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(e.data)
+        } catch {
+          warnMalformedWs('non-JSON text frame')
+          return
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          warnMalformedWs('non-object JSON frame')
+          return
+        }
+        const m = parsed as Record<string, any>
+        if (typeof m.t !== 'string') {
+          warnMalformedWs('missing string type field')
+          return
+        }
         if (m.t === 'hello') {
           this.opens++
           gotHello = true
@@ -372,16 +397,30 @@ export class TermConnection {
             this.h.onHostReconnect?.(null)
             return
           }
+          if (typeof m.state !== 'string' || !ENDED_STATES.has(m.state)) {
+            warnMalformedWs(`unknown state: ${String(m.state)}`)
+            return
+          }
           this.hostReconnecting = false
           this.h.onHostReconnect?.(null)
           this.ended = true
           this.queue = []
           this.drop()
           this.setStatus('ended')
-          this.h.onEnd({ state: m.state, code: m.code, reason: m.reason, reasonCode: typeof m.reason_code === 'string' ? m.reason_code : undefined })
+          this.h.onEnd({
+            state: m.state as EndInfo['state'],
+            code: typeof m.code === 'number' ? m.code : 0,
+            reason: typeof m.reason === 'string' ? m.reason : '',
+            reasonCode: typeof m.reason_code === 'string' ? m.reason_code : undefined,
+          })
         } else if (m.t === 'input_rejected') {
           const reason: InputRejectedReason =
-            m.reason === 'stale_generation' || m.reason === 'write_failed' ? m.reason : 'reconnecting'
+            typeof m.reason === 'string' && KNOWN_INPUT_REJECTED_REASONS.has(m.reason)
+              ? (m.reason as InputRejectedReason)
+              : 'unknown'
+          if (reason === 'unknown') {
+            warnMalformedWs(`unknown input_rejected reason: ${String(m.reason)}`)
+          }
           const detail: InputRejectedDetail = {
             reason,
             unsent: typeof m.unsent === 'string' ? m.unsent : undefined,
@@ -419,6 +458,8 @@ export class TermConnection {
             if (this.takeUnsent && this.size) this.sendSize(ws, true) // asked for while away
           }
           this.h.onLatency(Math.max(0, Date.now() - m.ts))
+        } else {
+          warnMalformedWs(`unknown message type: ${m.t}`)
         }
         return
       }

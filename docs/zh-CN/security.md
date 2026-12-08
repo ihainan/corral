@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/security.md sha256:5ca6bca00237 -->
+<!-- i18n-source: docs/security.md sha256:fcc216ad2578 -->
 [English](../security.md) | **简体中文**
 
 # 安全说明
@@ -159,7 +159,7 @@ Corral **不发送**任何遥测、统计分析、用量指标、崩溃报告或
 - 管理员放行的提醒 Webhook（`CORRAL_WEBHOOK_PREFIXES`）
 - 已配置的 OpenID Connect 身份提供商（`CORRAL_OIDC_ISSUER`）
 - 已配置的辅助模型（`CORRAL_AUX_LLM_*` 或个人设置）与语音识别（`CORRAL_SPEECH_*` 或个人设置）端点：
-  - 启用思考过程翻译或总结后（无论是手动开启还是由 `CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED` 默认开启），智能体的思考块会发送至当前生效的辅助模型端点；设置页会展示目标主机名，且因管理员默认策略开启翻译的用户在首次看到翻译后的思考过程时会收到一条可关闭的一次性提示。
+  - 启用思考过程翻译或总结后（无论是手动开启还是由 `CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED` 默认开启），智能体的思考块会发送至当前生效的辅助模型端点；设置页会展示目标主机名。对于仅因管理员默认开启（`default_enabled: true`）且从未保存个人设置的用户，前端在首次发出任何思考原文之前会先展示目标模型与主机说明，提供「开始翻译」「不用了」及「以后都不再询问」选项；服务端 `POST /api/translate/thoughts` 在用户尚未保存个人偏好前同样要求显式携带 `confirm_default: true`（否则返回 HTTP `409 translate_consent_required`）。翻译提示关闭状态按用户隔离存储并在登出或切换账号时清理。
   - 组织辅助模型调用强制执行每用户每分钟请求上限（`CORRAL_AUX_LLM_RATE_LIMIT_RPM`）、每用户每日字符上限（`CORRAL_AUX_LLM_DAILY_CHARS`）以及严格的单条与单批大小上限。
   - 个人辅助模型与语音识别的连接测试仅返回分类后的错误类别（DNS 解析失败、连接被拒绝、超时、TLS 错误、策略拦截地址或上游 HTTP 状态码），不回显原始底层网络错误或上游响应体；脱敏后的诊断信息写入服务端日志。
 

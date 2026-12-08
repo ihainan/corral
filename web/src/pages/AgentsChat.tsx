@@ -41,7 +41,15 @@ import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
 import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
-import { broadcastIneligibleI18nKey, evaluateBroadcastTarget } from '../terminal/broadcastLogic'
+import {
+  broadcastIdentityFromBind,
+  broadcastIdentityHasProcess,
+  broadcastIdentityMatches,
+  broadcastIneligibleI18nKey,
+  evaluateBroadcastTarget,
+  pinBroadcastBind,
+  type BroadcastTargetIdentity,
+} from '../terminal/broadcastLogic'
 import { classifyConversationSendError, describeConversationRefusal, postConversationSend, prepareConversationSendText, type ConversationSendOutcome } from '../terminal/conversationSend'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
@@ -53,7 +61,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
@@ -318,7 +326,10 @@ function readPick(fallback: Pick | null | 'last' = 'last'): Pick | null {
 // whatever runs in it; only the one shown has a known state).
 type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow }
 interface LiveAgentHandle {
-  sendDirect: (rawText: string, opts?: { queue?: boolean }) => Promise<ConversationSendOutcome>
+  sendDirect: (
+    rawText: string,
+    opts?: { queue?: boolean; expectedIdentity?: BroadcastTargetIdentity },
+  ) => Promise<ConversationSendOutcome>
   getLiveState: () => {
     blockerReason: string | null
     hasHeldPerm: boolean
@@ -328,6 +339,7 @@ interface LiveAgentHandle {
     convoAvailable?: boolean
     convoReason?: string
     hasBind: boolean
+    bind?: ConvoBind
     sending: boolean
   }
 }
@@ -1910,23 +1922,88 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         blockerReason: live?.blockerReason,
         sending: live?.sending ?? !!sendingBy[e.key],
       })
+      const fallbackIdentity: BroadcastTargetIdentity = {
+        pane: e.pane ?? e.row?.a.pane_id,
+        terminalId: e.row?.a.terminal_id,
+        session: e.row?.a.session,
+        agent: row?.program ?? e.row?.a.agent,
+      }
       return {
         key: e.key,
         title: row?.title ?? e.row?.a.agent ?? e.s.host_name,
         where: row?.where ?? '',
         program: row?.program ?? e.row?.a.agent ?? kept?.bind?.agent,
+        identity: broadcastIdentityFromBind(live?.bind ?? kept?.bind, fallbackIdentity),
         eligibility,
       }
     })
   }, [broadcastOpen, entries, sidebarRows, sendingBy, keptConvoVer])
 
-  const sendBroadcastOne = async (key: string, rawText: string): Promise<ConversationSendOutcome> => {
+  const pinBroadcastTarget = async (
+    key: string,
+    initial?: BroadcastTargetIdentity,
+  ): Promise<BroadcastTargetIdentity | null> => {
+    const entry = entries.find((e) => e.key === key)
+    if (!entry) return null
+    const live = liveAgentsRef.current.get(key)?.getLiveState()
+    const kept = keptConvoState(entry.s.id, entry.pane)
+    const rowFallback: BroadcastTargetIdentity = {
+      pane: entry.pane ?? entry.row?.a.pane_id,
+      terminalId: entry.row?.a.terminal_id,
+      session: entry.row?.a.session,
+      agent: entry.row?.a.agent,
+    }
+    const existing = broadcastIdentityFromBind(live?.bind ?? kept?.bind, rowFallback)
+    if (broadcastIdentityHasProcess(existing)) {
+      return broadcastIdentityMatches(initial, existing) ? existing! : null
+    }
+    const account = authGen()
+    try {
+      const fetched = await fetchConversationBind(entry.s.id, entry.pane)
+      if (authGen() !== account) return null
+      if (!fetched.bind) return null
+      const resolved = broadcastIdentityFromBind(fetched.bind, rowFallback)
+      if (!broadcastIdentityMatches(initial, resolved)) return null
+      return resolved ?? null
+    } catch {
+      return initial ?? null
+    }
+  }
+
+  const sendBroadcastOne = async (
+    key: string,
+    rawText: string,
+    pinnedIdentity?: BroadcastTargetIdentity,
+  ): Promise<ConversationSendOutcome> => {
     const entry = entries.find((e) => e.key === key)
     if (!entry) return { ok: false, status: 'rejected', error: t('broadcast.reason.offline') }
     const row = sidebarRows.find((r) => r.key === key)
     const liveHandle = liveAgentsRef.current.get(key)
     const kept = keptConvoState(entry.s.id, entry.pane)
     const live = liveHandle?.getLiveState()
+    const currentRowIdentity: BroadcastTargetIdentity | undefined = entry.row
+      ? {
+          pane: entry.pane ?? entry.row.a.pane_id,
+          terminalId: entry.row.a.terminal_id,
+          session: entry.row.a.session,
+          agent: row?.program ?? entry.row.a.agent,
+        }
+      : undefined
+    if (
+      pinnedIdentity &&
+      currentRowIdentity &&
+      !broadcastIdentityMatches(
+        {
+          pane: pinnedIdentity.pane,
+          terminalId: pinnedIdentity.terminalId,
+          agent: pinnedIdentity.agent,
+          session: currentRowIdentity.session ? pinnedIdentity.session : undefined,
+        },
+        currentRowIdentity,
+      )
+    ) {
+      return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+    }
     const preCheck = evaluateBroadcastTarget({
       sessionState: entry.s.state,
       persistence: entry.s.persistence,
@@ -1950,32 +2027,43 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return { ok: false, status: 'rejected', error: t(broadcastIneligibleI18nKey(preCheck.reason) as I18nKey) }
     }
     if (liveHandle) {
-      return liveHandle.sendDirect(rawText)
+      return liveHandle.sendDirect(rawText, { expectedIdentity: pinnedIdentity })
     }
-    // Unmounted agent: resolve live bind and execute the exact same send path.
+    // Unmounted agent: resolve live bind, verify against pinned confirmation identity, and send with pinned identity.
     const account = authGen()
     setSendingBy((all) => ({ ...all, [key]: true }))
     try {
       const fetched = await fetchConversationBind(entry.s.id, entry.pane)
       if (authGen() !== account) return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
       const b = fetched.bind
+      if (pinnedIdentity && !b && fetched.reason === 'no_agent') {
+        readSessionsNow()
+        return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+      }
+      const pinnedBind = b
+        ? pinBroadcastBind(pinnedIdentity, b, { terminalId: entry.row?.a.terminal_id })
+        : null
+      if (b && !pinnedBind) {
+        readSessionsNow()
+        return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+      }
       const postCheck = evaluateBroadcastTarget({
         sessionState: entry.s.state,
         persistence: entry.s.persistence,
         lost: row?.lost ?? entry.row?.lost,
         reconnecting: row?.reconnecting ?? entry.row?.reconnecting,
-        program: b?.agent ?? row?.program ?? entry.row?.a.agent,
+        program: pinnedBind?.agent ?? row?.program ?? entry.row?.a.agent,
         status: row?.status,
         liveStatus: row?.liveStatus,
         hasRow: !!entry.row,
-        hasBind: !!b,
+        hasBind: !!pinnedBind,
         convoAvailable: fetched.available,
         convoReason: fetched.reason,
         agentStatus: fetched.agentStatus,
         waitingFor: fetched.waitingFor,
         asking: fetched.asking,
       })
-      if (!postCheck.eligible || !b) {
+      if (!postCheck.eligible || !pinnedBind) {
         const reasonKey = !postCheck.eligible
           ? broadcastIneligibleI18nKey(postCheck.reason)
           : fetched.reason === 'no_agent'
@@ -1983,10 +2071,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             : 'broadcast.reason.noInput'
         return { ok: false, status: 'rejected', error: t(reasonKey as I18nKey) }
       }
-      const prepared = prepareConversationSendText({ rawText, hostId: entry.s.host_id, agent: b.agent })
+      const prepared = prepareConversationSendText({ rawText, hostId: entry.s.host_id, agent: pinnedBind.agent })
       if (!prepared.ok) return { ok: false, status: 'rejected', error: prepared.message }
       const isBusy = postCheck.busy
-      const bKey = `${b.pane} ${b.pid} ${b.start} ${b.session}`
+      const bKey = `${pinnedBind.pane} ${pinnedBind.pid} ${pinnedBind.start} ${pinnedBind.session}`
       const id = Date.now() * 100 + (++broadcastSentN.current % 100)
       const at = Date.now()
       const setTargetSent = (f: (ps: Sent[]) => Sent[]) =>
@@ -2015,7 +2103,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       try {
         const r = await postConversationSend({
           sessionId: entry.s.id,
-          bind: b,
+          bind: pinnedBind,
           text: prepared.text,
           timeoutMs: SEND_MS,
         })
@@ -2030,7 +2118,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           drop()
           return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
         }
-        const classified = classifyConversationSendError(e, { agent: b.agent, session: b.session })
+        if (e instanceof ApiError && e.code === 'agent_changed') {
+          drop()
+          readSessionsNow()
+          return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+        }
+        const classified = classifyConversationSendError(e, { agent: pinnedBind.agent, session: pinnedBind.session })
         if (isCorraldUnknownResult(e)) {
           mark({ state: 'waiting', unknownResult: true })
         } else if (classified.uncertain) {
@@ -2038,7 +2131,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         } else {
           drop()
         }
-        if (e instanceof ApiError && (e.code === 'agent_changed' || isPaneOwnershipErrorCode(e.code))) {
+        if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
           readSessionsNow()
         }
         return { ok: false, status: 'rejected', error: classified.message, uncertain: classified.uncertain }
@@ -2573,6 +2666,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {broadcastOpen && sessions !== null && (
         <BroadcastDialog
           targets={broadcastTargets}
+          onPinTarget={pinBroadcastTarget}
           onSendOne={sendBroadcastOne}
           onClose={() => setBroadcastOpen(false)}
         />
@@ -5038,10 +5132,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // classification stay strictly identical.
   const sendMessage = (
     rawText: string,
-    opts?: { queue?: boolean; fromComposer?: boolean; putBackOnFail?: boolean },
+    opts?: { queue?: boolean; fromComposer?: boolean; putBackOnFail?: boolean; expectedIdentity?: BroadcastTargetIdentity },
   ): Promise<ConversationSendOutcome> => {
     const fromComposer = !!opts?.fromComposer
     const queue = opts?.queue
+    const expectedIdentity = opts?.expectedIdentity
     if (fromComposer && dictation.busy) {
       const msg = t('speech.waitFinish')
       toast(msg, true)
@@ -5052,13 +5147,26 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       if (fromComposer) toast(msg, true)
       return Promise.resolve({ ok: false, status: 'rejected', error: msg })
     }
-    const b = convo.bind
+    const rawBind = convo.bind
     if (sending) {
       return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending') })
     }
     if (fromComposer ? !rawText.trim() && !up : !rawText.trim()) {
       return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid') })
     }
+    if (expectedIdentity) {
+      if (!rawBind) {
+        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+      }
+      const checkedBind = pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
+      if (!checkedBind) {
+        convo.refresh()
+        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+      }
+    }
+    const b = expectedIdentity && rawBind
+      ? pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
+      : rawBind
     if (blocked || !b) {
       const msg = blocked ?? t('agents.cannotSend')
       if (fromComposer) toast(msg, true)
@@ -5224,6 +5332,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // gateway looks again for it — to be seen before sending there.)
         if (e instanceof ApiError && e.code === 'agent_changed') {
           convo.refresh()
+          if (expectedIdentity) {
+            return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          }
           const msg = t('agents.changedRefresh')
           reportSendError(sentBind, msg)
           return { ok: false, status: 'rejected', error: msg }
@@ -5243,7 +5354,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     void sendMessage(draft, { queue, fromComposer: true })
   }
   const liveHandleRef = useRef<LiveAgentHandle>({
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, fromComposer: false }),
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
       hasHeldPerm: structuredPerms.length > 0,
@@ -5253,11 +5364,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
       convoReason: convo.reason,
       hasBind: !!convo.bind,
+      bind: convo.bind,
       sending,
     }),
   })
   liveHandleRef.current = {
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, fromComposer: false }),
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
       hasHeldPerm: structuredPerms.length > 0,
@@ -5267,6 +5379,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
       convoReason: convo.reason,
       hasBind: !!convo.bind,
+      bind: convo.bind,
       sending,
     }),
   }

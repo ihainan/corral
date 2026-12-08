@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { ApiError, api, onAuthChange } from '../api'
+import { local, onClearUserStorage, storageUser } from '../storage'
 
 export type TranslateMode = 'translate' | 'summarize'
 export type AuxSource = '' | 'org' | 'user'
@@ -55,11 +56,13 @@ export interface TranslateTestResult {
 export interface ThoughtTranslationState {
   enabled: boolean
   mode: TranslateMode
-  status: 'idle' | 'loading' | 'done' | 'skipped' | 'error'
+  status: 'idle' | 'consent' | 'loading' | 'done' | 'skipped' | 'error'
   text?: string
   error?: string
   errorCode?: string
   showDefaultNotice?: boolean
+  needsDefaultConsent?: boolean
+  consentModel?: string
   disclosureHost?: string
 }
 
@@ -90,18 +93,35 @@ export const MAX_THOUGHT_CHARS = 8000
 const DEFAULT_NOTICE_STORAGE_KEY = 'corral.thought_translate_default_notice_dismissed'
 
 function readDefaultNoticeDismissed(): boolean {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      return localStorage.getItem(DEFAULT_NOTICE_STORAGE_KEY) === '1'
-    }
-  } catch {
-    // Ignore storage access errors.
-  }
-  return false
+  return local.get(DEFAULT_NOTICE_STORAGE_KEY) === '1'
 }
 
-let defaultNoticeDismissed = readDefaultNoticeDismissed()
-let defaultNoticeOwnerKey: string | null = null
+// Per-user notice dismissal cache: invalidated whenever the signed-in user
+// changes or user storage is cleared so one account never inherits another's flag.
+let defaultNoticeDismissed: boolean | null = null
+let defaultNoticeDismissedUid: number | null | undefined = undefined
+// In-memory one-session opt-in for organization-default thinking translation.
+// Always cleared on sign-out / account switch; never set without explicit user action.
+let defaultConsentApproved = false
+const activeConsentCounts = new Map<string, number>()
+
+export function isDefaultTranslateNoticeDismissed(): boolean {
+  const uid = storageUser()
+  if (defaultNoticeDismissed === null || defaultNoticeDismissedUid !== uid) {
+    defaultNoticeDismissed = readDefaultNoticeDismissed()
+    defaultNoticeDismissedUid = uid
+  }
+  return defaultNoticeDismissed
+}
+
+export function needsDefaultTranslateConsent(cfg: TranslateConfig | null): boolean {
+  return !!cfg?.enabled && !!cfg?.default_enabled && !defaultConsentApproved
+}
+
+export function translateConsentModel(cfg: TranslateConfig | null): string {
+  if (!cfg) return ''
+  return cfg.active_model || cfg.org_aux?.model || cfg.model || ''
+}
 
 export function extractHostFromUrl(raw?: string | null): string {
   const s = (raw ?? '').trim()
@@ -127,26 +147,40 @@ export function translateDisclosureHost(cfg: TranslateConfig | null, selectedSou
 
 export function dismissDefaultTranslateNotice() {
   defaultNoticeDismissed = true
-  defaultNoticeOwnerKey = null
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(DEFAULT_NOTICE_STORAGE_KEY, '1')
-    }
-  } catch {
-    // Ignore storage access errors.
-  }
+  defaultNoticeDismissedUid = storageUser()
+  local.set(DEFAULT_NOTICE_STORAGE_KEY, '1')
   notify()
 }
 
 export function resetDefaultTranslateNoticeForTest() {
-  defaultNoticeDismissed = readDefaultNoticeDismissed()
-  defaultNoticeOwnerKey = null
+  defaultNoticeDismissed = null
+  defaultNoticeDismissedUid = undefined
+  defaultConsentApproved = false
+  activeConsentCounts.clear()
 }
 
-function maybeClaimDefaultNotice(key: string) {
-  if (!defaultNoticeDismissed && !defaultNoticeOwnerKey && config?.enabled && config?.default_enabled) {
-    defaultNoticeOwnerKey = key
+export async function approveDefaultTranslate(opts?: { remember?: boolean }): Promise<void> {
+  const g = storeGen
+  if (opts?.remember) {
+    await saveTranslateConfig({ enabled: true })
+    if (g !== storeGen) return
+    defaultConsentApproved = true
+    activeConsentCounts.clear()
+    dismissDefaultTranslateNotice()
+    return
   }
+  defaultConsentApproved = true
+  activeConsentCounts.clear()
+  notify()
+}
+
+export async function declineDefaultTranslate(): Promise<void> {
+  const g = storeGen
+  await saveTranslateConfig({ enabled: false })
+  if (g !== storeGen) return
+  defaultConsentApproved = false
+  activeConsentCounts.clear()
+  dismissDefaultTranslateNotice()
 }
 
 let config: TranslateConfig | null = null
@@ -238,7 +272,10 @@ function resetStore() {
   configLoaded = false
   configStale = false
   configPromise = null
-  defaultNoticeOwnerKey = null
+  defaultNoticeDismissed = null
+  defaultNoticeDismissedUid = undefined
+  defaultConsentApproved = false
+  activeConsentCounts.clear()
   cache.clear()
   queue.length = 0
   queuedKeys.clear()
@@ -250,6 +287,13 @@ function resetStore() {
 }
 
 onAuthChange(resetStore)
+onClearUserStorage(() => {
+  defaultNoticeDismissed = null
+  defaultNoticeDismissedUid = undefined
+  defaultConsentApproved = false
+  activeConsentCounts.clear()
+  notify()
+})
 
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {
   if (!force && configLoaded && !configStale) return Promise.resolve(config)
@@ -482,6 +526,7 @@ async function sendBatch(
 ) {
   const g = storeGen
   const cg = connGen
+  const confirmDefault = !!config?.default_enabled && defaultConsentApproved
   try {
     const res = await api<{
       target_lang: string
@@ -490,6 +535,7 @@ async function sendBatch(
     }>('POST', '/api/translate/thoughts', {
       mode,
       target_lang: lang,
+      ...(confirmDefault ? { confirm_default: true } : {}),
       items: batch.map((b) => ({ text: b.text })),
     })
     // Drop stale responses if user signed out or switched auxiliary model connection while in flight.
@@ -511,7 +557,6 @@ async function sendBatch(
           setCache(newKey, { status: 'error', error: 'missing result' })
         } else if (r.status === 'ok' && r.text) {
           setCache(newKey, { status: 'done', text: r.text })
-          maybeClaimDefaultNotice(newKey)
         } else if (r.status === 'skipped') {
           setCache(newKey, { status: 'skipped' })
         } else {
@@ -530,7 +575,6 @@ async function sendBatch(
         setCache(b.key, { status: 'error', error: 'missing result' })
       } else if (r.status === 'ok' && r.text) {
         setCache(b.key, { status: 'done', text: r.text })
-        maybeClaimDefaultNotice(b.key)
       } else if (r.status === 'skipped') {
         setCache(b.key, { status: 'skipped' })
       } else {
@@ -539,8 +583,17 @@ async function sendBatch(
     }
   } catch (err) {
     if (g !== storeGen || cg !== connGen || batchConn !== activeConnTag()) return
-    if (err instanceof ApiError && (err.code === 'translate_disabled' || err.code === 'aux_llm_not_configured')) {
+    if (
+      err instanceof ApiError &&
+      (err.code === 'translate_disabled' ||
+        err.code === 'aux_llm_not_configured' ||
+        err.code === 'translate_consent_required')
+    ) {
       if (err.code === 'translate_disabled' && config) config = { ...config, enabled: false }
+      if (err.code === 'translate_consent_required') {
+        defaultConsentApproved = false
+        if (config) config = { ...config, default_enabled: true }
+      }
       markTranslateConfigStale()
       for (const b of batch) {
         queuedKeys.delete(b.key)
@@ -589,22 +642,48 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
   }, [opts.active, trimmed])
 
   const needs = enabled && !!trimmed && clientNeedsProcessing(trimmed, lang, mode)
+  const awaitingConsent = needs && needsDefaultTranslateConsent(config)
   const key = needs ? cacheKey(mode, lang, trimmed) : ''
   const entry = key ? cache.get(key) : undefined
 
   useEffect(() => {
-    if (!opts.active || !needs || entry || configStale) return
+    if (!opts.active || !awaitingConsent || !key) return
+    const prev = activeConsentCounts.get(key) ?? 0
+    activeConsentCounts.set(key, prev + 1)
+    if (prev === 0 && activeConsentCounts.size === 1) notify()
+    return () => {
+      const cur = activeConsentCounts.get(key) ?? 0
+      if (cur <= 1) {
+        const wasOwner = activeConsentCounts.keys().next().value === key
+        activeConsentCounts.delete(key)
+        if (wasOwner) notify()
+      } else {
+        activeConsentCounts.set(key, cur - 1)
+      }
+    }
+  }, [opts.active, awaitingConsent, key])
+
+  useEffect(() => {
+    if (!opts.active || !needs || awaitingConsent || entry || configStale) return
     enqueue(mode, lang, trimmed, !!opts.priority)
-  }, [opts.active, needs, entry, mode, lang, trimmed, opts.priority, configStale])
+  }, [opts.active, needs, awaitingConsent, entry, mode, lang, trimmed, opts.priority, configStale])
 
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }
   if (!needs) return { enabled, mode, status: 'skipped' }
+  if (awaitingConsent) {
+    const ownerKey = activeConsentCounts.keys().next().value
+    const showConsent = opts.active && (ownerKey === key || !!opts.priority)
+    return {
+      enabled,
+      mode,
+      status: 'consent',
+      showDefaultNotice: showConsent,
+      needsDefaultConsent: showConsent,
+      consentModel: showConsent ? translateConsentModel(config) : undefined,
+      disclosureHost: showConsent ? translateDisclosureHost(config) : undefined,
+    }
+  }
   if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle' }
-  const showDefaultNotice =
-    entry.status === 'done' &&
-    !defaultNoticeDismissed &&
-    !!config?.default_enabled &&
-    defaultNoticeOwnerKey === key
   return {
     enabled,
     mode,
@@ -612,7 +691,7 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
     text: entry.text,
     error: entry.error,
     errorCode: entry.errorCode,
-    showDefaultNotice,
-    disclosureHost: showDefaultNotice ? translateDisclosureHost(config) : undefined,
+    showDefaultNotice: false,
+    needsDefaultConsent: false,
   }
 }

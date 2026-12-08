@@ -35,6 +35,7 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.admin.dismissCorraldNotice',
   'corral.admin.dismissSecurityNotice',
   'corral.corraldScopeDismissed',
+  'corral.thought_translate_default_notice_dismissed',
 ]
 
 export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
@@ -116,21 +117,22 @@ function resolveSessionKey(key: string): string {
 export const local = {
   get(key: string): string | null {
     try {
-      return window.localStorage.getItem(resolveLocalKey(key))
+      const ls = safeLocalStorage()
+      return ls ? ls.getItem(resolveLocalKey(key)) : null
     } catch {
       return null
     }
   },
   set(key: string, value: string) {
     try {
-      window.localStorage.setItem(resolveLocalKey(key), value)
+      safeLocalStorage()?.setItem(resolveLocalKey(key), value)
     } catch {
       /* unavailable or full */
     }
   },
   remove(key: string) {
     try {
-      window.localStorage.removeItem(resolveLocalKey(key))
+      safeLocalStorage()?.removeItem(resolveLocalKey(key))
     } catch {
       /* unavailable */
     }
@@ -305,7 +307,9 @@ export async function clearUserStorage(
 
 function safeLocalStorage(): Storage | null {
   try {
-    return window.localStorage
+    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage
+    if (typeof localStorage !== 'undefined') return localStorage
+    return null
   } catch {
     return null
   }

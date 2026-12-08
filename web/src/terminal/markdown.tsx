@@ -3,6 +3,7 @@ import { Code } from './Code'
 import { t } from '../i18n'
 import { Check } from 'lucide-react'
 import { AppLink } from '../components/AppLink'
+import { classifyLink } from '../linkPolicy'
 
 // A small Markdown renderer for an agent's answers in the conversation view:
 // headings, paragraphs, lists (nested by indent), fenced code, quotes, GFM
@@ -343,8 +344,13 @@ const spans: { re: RegExp; make: (m: RegExpExecArray, key: number) => ReactNode 
 ]
 
 function link(href: string, children: ReactNode, key: number) {
+  const baseUrl = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'http://localhost/'
+  const info = classifyLink(href, baseUrl)
+  if (!info.safe || !info.normalizedHref) {
+    return <Fragment key={key}>{children}</Fragment>
+  }
   return (
-    <AppLink key={key} href={href}>
+    <AppLink key={key} href={info.normalizedHref}>
       {children}
     </AppLink>
   )
