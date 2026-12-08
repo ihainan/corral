@@ -5,7 +5,7 @@ import { api, ApiError, errorText } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { isCoarse } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { ansiLines, type AnsiRun } from './ansi'
+import { ansiLines, trimAnsiLines, uniformAnsiBg, type AnsiRun } from './ansi'
 import { readNoticeDialog, type NoticeAction } from './noticeDialog'
 import { PaneTerminal } from './PaneTerminal'
 import { PanelTouchKeys, TOUCH_KEYS } from './panelTouchKeys'
@@ -304,6 +304,8 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   )
 
   const lines = useMemo(() => ansiLines(screen.text), [screen.text])
+  const displayLines = useMemo(() => trimAnsiLines(lines), [lines])
+  const screenBg = useMemo(() => uniformAnsiBg(displayLines), [displayLines])
   const notice = useMemo(
     () => (allowNotice && loaded ? readNoticeDialog(lines.map((runs) => runs.map((r) => r.text).join(''))) : null),
     [allowNotice, loaded, lines],
@@ -569,6 +571,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
           ref={box}
           id={screenId}
           className="convo-panelwin-screen"
+          style={screenBg ? { background: screenBg } : undefined}
           tabIndex={0}
           aria-label={t(live ? 'panel.liveScreen' : 'panel.screen')}
           aria-describedby={live && taking ? screenId + '-taking' : undefined}
@@ -608,11 +611,13 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
             send(k)
           }}
         >
-          {lines.map((runs, i) => (
-            <div key={i} className="convo-panelwin-line">
-              {runs.length ? runs.map((r, j) => <span key={j} style={runStyle(r)}>{r.text}</span>) : ' '}
-            </div>
-          ))}
+          <div className="convo-panelwin-lines">
+            {(displayLines.length ? displayLines : [[]]).map((runs, i) => (
+              <div key={i} className="convo-panelwin-line">
+                {runs.length ? runs.map((r, j) => <span key={j} style={runStyle(r)}>{r.text}</span>) : ' '}
+              </div>
+            ))}
+          </div>
         </pre>
       </div>
       {(said || lost || old > 0) && (

@@ -52,7 +52,7 @@ const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
 const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
 const ROW_AGE = /[ \t]+\d+[hms][ \t]*$/
 const PURE_RULE = /^[ \t]*[─━╌▔]{8,}[ \t]*$/
-const HINT_RULE = /^[ \t]*[─━╌▔]{2,}.*[─━╌▔]{2,}[ \t]*$/
+const HINT_RULE = /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/
 const MULTI_TAB = /^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const LONE_TAB = /^[ \t]*(?:☐|☒)[ \t]+[^ \t]/
 const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
@@ -274,7 +274,7 @@ export function wholeRow(text: string, n: number): boolean {
   return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || isLineRule(next) || isFoot(next) || CHAT_LINE.test(next)
 }
 
-const isLineRule = (l: string) => !l.includes('✂') && /^\s*[─━╌▔]{2,}.*[─━╌▔]\s*$/.test(l)
+const isLineRule = (l: string) => !l.includes('❯') && !l.includes('✂') && HINT_RULE.test(l)
 
 const retryableRefusal = (e: unknown) =>
   e instanceof ApiError && !unknownResult(e) && (e.code === 'screen_changed' || e.status === 429)

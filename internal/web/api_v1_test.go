@@ -1381,8 +1381,8 @@ func TestCreateTokenPostBodyRecheckAndAccountGates(t *testing.T) {
 		// insert zero tokens.
 		h.srv.beforeInsertToken = func() {
 			h.srv.beforeInsertToken = nil
-			mustStatus(t, admin.do("PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true}), http.StatusOK, "disable alice after final CheckLogin")
-			mustStatus(t, admin.do("PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false}), http.StatusOK, "re-enable alice before insert")
+			mustStatus(t, admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true}), http.StatusOK, "disable alice after final CheckLogin")
+			mustStatus(t, admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": false}), http.StatusOK, "re-enable alice before insert")
 		}
 		r := alice.do("POST", "/api/me/tokens", map[string]any{"name": "post-check-race", "scope": "read"})
 		mustStatus(t, r, http.StatusUnauthorized, "disable after CheckLogin -> 401")

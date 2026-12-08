@@ -58,7 +58,7 @@ function findTabTop(lines: string[], hint: number): number {
   }
   const latest = (ok: (l: string, i: number) => boolean) => lines.findLastIndex((l, i) => i < hint && ok(l, i))
   const endsBetween = (a: number, b: number, choices: boolean) =>
-    lines.slice(a + 1, b).some((l) => rule.test(l) || /^\s*Review your answers\s*$/.test(l) || hintLine(l) || (choices && optionLine.test(besideAt(l))))
+    lines.slice(a + 1, b).some((l) => rule.test(l) || titledRule(l) || /^\s*Review your answers\s*$/.test(l) || hintLine(l) || (choices && optionLine.test(besideAt(l))))
   const under = latest((l, i) => isTabLine(l) && ruled(i))
   const bar = latest((l) => multiTabLine.test(l))
   if (under >= 0) return bar > under && endsBetween(under, bar, false) ? bar : under
@@ -68,6 +68,13 @@ function findTabTop(lines: string[], hint: number): number {
 }
 const ownLabel = /^Type something\.?$/
 const rule = /^\s*[─━╌]{8,}\s*$/
+// Border rule with an embedded title/session name/hint between horizontal rule
+// characters (e.g. Claude Code's bottom border "────… ZGCAI 两院内部博客系统 ─").
+// Kept in parity with backend askHintRule; excludes cursor (❯) and preview cut (✂).
+const titledRule = (l: string) =>
+  !l.includes('❯') &&
+  !l.includes('✂') &&
+  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const scrollNote = /^[↑↓]\s+\d+\s+more\s+lines?$/
 const cjk = /[\u3000-\u9fff\uff00-\uffef]/
 const joinWrapped = (a: string, b: string) => (!a ? b : cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b)
@@ -234,9 +241,13 @@ const hintLine = (l: string) => {
   const parts = s.split(/\s*·\s*/).filter(Boolean)
   return parts.length > 0 && parts.every((p) => hintSegments.some((h) => h.test(p)))
 }
-const tailOK = (rest: string[]) => rest.length <= 4 && rest.every((l) => !l.trim() || /^[\s\u2500-\u257f]+$/.test(l) || hintLine(l))
-const askHintTailOK = (tail: string[]) =>
-  tail.length > 0 && tail.length <= 3 && (tailOK(tail) || hintLine(tail.map((l) => l.trim()).filter(Boolean).join(' ')))
+const tailOK = (rest: string[]) => rest.length <= 4 && rest.every((l) => !l.trim() || /^[\s\u2500-\u257f]+$/.test(l) || titledRule(l) || hintLine(l))
+const askHintTailOK = (tail: string[]) => {
+  if (tail.length === 0 || tail.length > 3) return false
+  if (tailOK(tail)) return true
+  const nonRule = tail.filter((l) => l.trim() && !/^[\s\u2500-\u257f]+$/.test(l) && !titledRule(l))
+  return nonRule.length > 0 && hintLine(nonRule.join(' '))
+}
 
 // Parse Claude Code's "Review your answers" page, which may appear with or
 // without "Ready to submit your answers?", with a leading "│" gutter and
@@ -254,7 +265,7 @@ function parseReview(lines: string[]): Extract<AskScreen, { kind: 'review' }> | 
   const summaryEnd = ready >= 0 ? ready : firstOpt
   // Any divider rule between "Review your answers" and the menu means another
   // dialog (such as a permission prompt) started below a stale review summary.
-  if (rest.slice(0, firstOpt).some((l) => rule.test(l))) return null
+  if (rest.slice(0, firstOpt).some((l) => rule.test(l) || titledRule(l))) return null
   if (ready >= 0 && rest.slice(ready + 1, firstOpt).some((l) => l.trim() && !scrollNote.test(stripBar(l)))) return null
   const after = rest.slice(firstOpt)
   const opts = options(after)
@@ -393,7 +404,7 @@ export function readAskScreen(text: string): AskScreen {
       // Tab header (and possibly question text) scrolled off the top.
       // Scan backwards from optEnd up to any dialog boundary (rule, review, or earlier hint).
       let start = optEnd
-      while (start >= 0 && !rule.test(lines[start]) && !/^\s*Review your answers\s*$/.test(lines[start]) && !hintLine(lines[start])) start--
+      while (start >= 0 && !rule.test(lines[start]) && !titledRule(lines[start]) && !/^\s*Review your answers\s*$/.test(lines[start]) && !hintLine(lines[start])) start--
       const region = lines.slice(start + 1, optEnd + 1)
       // Walk backwards to locate the contiguous numbered option run at the bottom
       // of the viewport without taking numbered prose above option 1.

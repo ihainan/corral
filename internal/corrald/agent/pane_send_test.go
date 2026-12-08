@@ -1777,3 +1777,52 @@ func TestSendReplyMenuEnterClaudePreviewTruncated(t *testing.T) {
 		t.Fatalf("corrald PressMenuEnterFor opt1 mismatch = (err=%v, sent=%v), want (ErrMenuChanged, false)", err, sent)
 	}
 }
+
+func TestCorraldReview1208TitledBorder(t *testing.T) {
+	baseLines := []string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →",
+		"",
+		"Review your answers",
+		"",
+		"  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理",
+		"  │   并写处理说明」，要不要删？",
+		"    → 标记已处理并写处理说明",
+		"    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。",
+		"  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+		"    → 保留 (Recommended)",
+		"",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	var wantDigest string
+	for _, border := range []string{
+		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"─────────────────────────────────────────────────────── my-feature-session ─",
+		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━",
+		"────────────────────────────────────────────────────────────────────────────────",
+	} {
+		lines := append(append([]string(nil), baseLines...), border)
+		top, end, ok := askDialogBounds(lines)
+		if !ok || top != 1 || end != 13 {
+			t.Fatalf("corrald askDialogBounds(%q) = (%d, %d, %v), want (1, 13, true)", border, top, end, ok)
+		}
+		dig := steadyDigest([]byte(strings.Join(lines, "\n") + "\n"))
+		if wantDigest == "" {
+			wantDigest = dig
+		} else if dig != wantDigest {
+			t.Fatalf("corrald steadyDigest differed for %q: %s != %s", border, dig, wantDigest)
+		}
+	}
+	stale := []string{
+		"Review your answers",
+		"  ● Earlier question?",
+		"    → Yes",
+		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	if top, end, ok := askDialogBounds(stale); ok {
+		t.Fatalf("corrald askDialogBounds must reject titled border between review and menu: (%d, %d)", top, end)
+	}
+}

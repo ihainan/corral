@@ -9,6 +9,10 @@
 // no menu.
 const menuLine = /^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
 const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
+const titledRule = (l: string) =>
+  !l.includes('❯') &&
+  !l.includes('✂') &&
+  /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/.test(l)
 const maxLabel = 120
 const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the end to be said in Chinese)
 
@@ -97,7 +101,7 @@ function stripPreviewLine(
 function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
   const l = lines[i]
   if (!l.trim()) return true
-  if (bareCutRe.test(l) || hintLine.test(l) || keyHint.test(l)) return true
+  if (bareCutRe.test(l) || hintLine.test(l) || keyHint.test(l) || titledRule(l)) return true
   if (!l.includes('❯') && (chatFooterRe.test(l) || scrollNoteRe.test(l) || notesHintRe.test(l))) return true
   if (i > 0 && notesContRe.test(l) && notesHintRe.test(lines[i - 1])) return true
   if (
@@ -253,7 +257,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
       footerIdx = i
       break
     }
-    if (!hintLine.test(lines[i])) break
+    if (!hintLine.test(lines[i]) && !titledRule(lines[i])) break
   }
   if (footerIdx <= 0) return none
   let e = footerIdx
@@ -362,7 +366,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         continue
       }
     }
-    if (!hintLine.test(l) && !keyHint.test(l) && !bareCutRe.test(l)) break
+    if (!hintLine.test(l) && !keyHint.test(l) && !bareCutRe.test(l) && !titledRule(l)) break
     end--
     totalSkipped++
     footerLimit++

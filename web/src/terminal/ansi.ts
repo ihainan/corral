@@ -95,3 +95,50 @@ export function ansiLines(screen: string): AnsiRun[][] {
     return runs
   })
 }
+
+export function isBlankAnsiLine(runs: AnsiRun[]): boolean {
+  return runs.every((r) => !r.inverse && !r.text.trim())
+}
+
+// Trim continuous leading and trailing visually-blank lines while preserving
+// internal blank lines and any line carrying an inverse-video cursor block.
+export function trimAnsiLines(lines: AnsiRun[][]): AnsiRun[][] {
+  let start = 0
+  while (start < lines.length && isBlankAnsiLine(lines[start])) start++
+  let end = lines.length
+  while (end > start && isBlankAnsiLine(lines[end - 1])) end--
+  return lines.slice(start, end)
+}
+
+export function trimPlainLines(lines: string[]): string[] {
+  let start = 0
+  while (start < lines.length && !lines[start].trim()) start++
+  let end = lines.length
+  while (end > start && !lines[end - 1].trim()) end--
+  return lines.slice(start, end)
+}
+
+// Detect a uniform non-inverse pane background color painted onto ANSI lines
+// (e.g. a remote tmux/herdr theme background) so the surrounding snapshot box
+// does not show a contrasting dark strip on the right.
+export function uniformAnsiBg(lines: AnsiRun[][]): string | undefined {
+  const counts = new Map<string, number>()
+  let total = 0
+  for (const runs of lines) {
+    if (!runs.length) continue
+    const last = runs[runs.length - 1]
+    if (last.inverse || !last.background) return undefined
+    total++
+    counts.set(last.background, (counts.get(last.background) ?? 0) + 1)
+  }
+  if (total === 0) return undefined
+  let best: string | undefined
+  let bestCount = 0
+  for (const [bg, n] of counts) {
+    if (n > bestCount) {
+      best = bg
+      bestCount = n
+    }
+  }
+  return best && bestCount >= Math.ceil(total * 0.7) ? best : undefined
+}

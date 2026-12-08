@@ -694,3 +694,84 @@ func TestSteadyScreenClaudePreviewTruncatedParity(t *testing.T) {
 		})
 	}
 }
+
+func TestSteadyScreenReview1208TitledBorderParity(t *testing.T) {
+	baseLines := []string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →",
+		"",
+		"Review your answers",
+		"",
+		"  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理",
+		"  │   并写处理说明」，要不要删？",
+		"    → 标记已处理并写处理说明",
+		"    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。",
+		"  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+		"    → 保留 (Recommended)",
+		"",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	variants := []struct {
+		name  string
+		extra []string
+	}{
+		{"cjk-single-dash", []string{"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"}},
+		{"cjk-blank-before-border", []string{"", "──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"}},
+		{"english-session", []string{"─────────────────────────────────────────────────────── my-feature-session ─"}},
+		{"thick-border", []string{"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━"}},
+		{"pure-rule", []string{"────────────────────────────────────────────────────────────────────────────────"}},
+	}
+
+	var wantDigest string
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := append(append([]string(nil), baseLines...), tc.extra...)
+			top, end, ok := askDialogBounds(lines)
+			if !ok || top != 1 || end != 13 {
+				t.Fatalf("askDialogBounds = (%d, %d, %v), want (1, 13, true)", top, end, ok)
+			}
+			src := strings.Join(lines, "\n") + "\n"
+			_, gwDigest, _ := screenOf([]byte(src))
+			if wantDigest == "" {
+				wantDigest = gwDigest
+			} else if gwDigest != wantDigest {
+				t.Fatalf("digest differed from pure-rule baseline: got %s, want %s", gwDigest, wantDigest)
+			}
+			for _, awk := range []string{"awk", "mawk", "gawk", "busybox awk", "original-awk"} {
+				if _, err := exec.LookPath(strings.Fields(awk)[0]); err != nil {
+					continue
+				}
+				pipe := strings.ReplaceAll(steadyPipe, "LC_ALL=C awk", "LC_ALL=C "+awk) + " | sha256sum"
+				cmd := exec.Command("sh", "-c", pipe)
+				cmd.Stdin = strings.NewReader(src)
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("%s failed: %v", awk, err)
+				}
+				if host, _, _ := strings.Cut(string(out), " "); host != gwDigest {
+					t.Errorf("%s steadyPipe mismatch: host=%s gw=%s", awk, host, gwDigest)
+				}
+			}
+
+			// notify_text waitQuestionFor must also recognize the review page.
+			w := waitQuestionFor("claude", src)
+			if w.kind != waitKindQuestion || w.question != "Review your answers before submitting" || w.questionZh != "请确认并提交你的回答" {
+				t.Fatalf("waitQuestionFor = %+v, want review question", w)
+			}
+		})
+	}
+
+	// Guard: a titled border between "Review your answers" and the menu must be rejected.
+	stale := []string{
+		"Review your answers",
+		"  ● Earlier question?",
+		"    → Yes",
+		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	if top, end, ok := askDialogBounds(stale); ok {
+		t.Fatalf("stale review separated by titled border must not match askDialogBounds: (%d, %d)", top, end)
+	}
+}

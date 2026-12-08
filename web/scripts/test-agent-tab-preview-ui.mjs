@@ -329,6 +329,13 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     CodexNotAsShown: class CodexNotAsShown extends Error {},
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
+    trimPlainLines: (ls) => {
+      let s = 0
+      while (s < ls.length && !ls[s].trim()) s++
+      let e = ls.length
+      while (e > s && !ls[e - 1].trim()) e--
+      return ls.slice(s, e)
+    },
     document: { visibilityState: 'visible', hidden: false },
     window: { setTimeout, clearTimeout },
   }
@@ -758,6 +765,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isCoarse: () => false,
     claimPaneTerminal: () => {},
     ansiLines: (txt) => txt.split('\n').map((line) => [{ text: line }]),
+    trimAnsiLines: (ls) => ls,
+    uniformAnsiBg: () => undefined,
     readNoticeDialog: noticeMod.readNoticeDialog,
     renderLinked: (txt) => txt,
     noticeLabel: (a) => a.hint,
@@ -945,6 +954,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     copyToClipboard: async () => true,
     isMac: false,
     handleTerminalCopyShortcut: copyShortcutMod.handleTerminalCopyShortcut,
+    fitToEdge: () => {},
+    measurePtyBlankTrim: termKeepMod.measurePtyBlankTrim,
     termScheme: () => ({ id: 'dark', dark: true, theme: { background: '#000' } }),
     chromeVars: () => ({}),
     isCoarse: () => true,

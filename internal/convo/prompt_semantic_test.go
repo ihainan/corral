@@ -914,3 +914,75 @@ func TestClaudeToolInputExactWhitespaceSoftWrapAndReview(t *testing.T) {
 		t.Fatalf("#3: VerifyClaudePromptAgainstLog = (%+v, mismatch=%v), want (OK/toolu_bash_1, mismatch=true)", match, mismatch)
 	}
 }
+
+func TestPromptSemanticReview1208TitledBorder(t *testing.T) {
+	baseLines := []string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →",
+		"",
+		"Review your answers",
+		"",
+		"  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理",
+		"  │   并写处理说明」，要不要删？",
+		"    → 标记已处理并写处理说明",
+		"    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。",
+		"  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+		"    → 保留 (Recommended)",
+		"",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}
+	variants := []struct {
+		name   string
+		border string
+	}{
+		{"cjk-single-dash", "──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─"},
+		{"english-session", "─────────────────────────────────────────────────────── my-feature-session ─"},
+		{"thick-border", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZGCAI 两院内部博客系统 ━"},
+	}
+
+	var firstContentHash string
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			screen := strings.Join(append(append([]string(nil), baseLines...), tc.border), "\n")
+			sem, ok := ParseClaudePromptSemantic(screen)
+			if !ok {
+				t.Fatalf("ParseClaudePromptSemantic failed for %s", tc.name)
+			}
+			if sem.Kind != PromptKindClaudeReview {
+				t.Fatalf("Kind = %q, want %q", sem.Kind, PromptKindClaudeReview)
+			}
+			if len(sem.Tabs) != 2 || sem.Tabs[0].Label != "讨论功能" || sem.Tabs[1].Label != "段落讨论" || !sem.HasSubmitTab {
+				t.Fatalf("Tabs = %+v HasSubmitTab=%v", sem.Tabs, sem.HasSubmitTab)
+			}
+			if len(sem.Options) != 2 || sem.Options[0].Label != "Submit answers" || sem.Options[1].Label != "Cancel" || sem.SelectedIndex != 0 {
+				t.Fatalf("Options = %+v SelectedIndex=%d", sem.Options, sem.SelectedIndex)
+			}
+			if firstContentHash == "" {
+				firstContentHash = sem.ContentHash
+			} else if sem.ContentHash != firstContentHash {
+				t.Fatalf("ContentHash differed across bottom-border variants: %s != %s", sem.ContentHash, firstContentHash)
+			}
+
+			cancelScreen := strings.Replace(strings.Replace(screen, "❯ 1. Submit answers", "  1. Submit answers", 1), "  2. Cancel", "❯ 2. Cancel", 1)
+			semCancel, ok := ParseClaudePromptSemantic(cancelScreen)
+			if !ok || ComparePromptSemantic(sem, semCancel) != PromptDiffStateChanged {
+				t.Fatalf("moving cursor to Cancel = %v (%v), want state_changed", ok, ComparePromptSemantic(sem, semCancel))
+			}
+		})
+	}
+
+	// Guard: a titled border between a stale Review your answers and a later menu
+	// must stop header scanning so the new menu is NOT misclassified as a review page.
+	stale := strings.Join([]string{
+		"Review your answers",
+		"  ● Earlier question?",
+		"    → Yes",
+		"──────────────────────────────────────────────────────── ZGCAI 两院内部博客系统 ─",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+	}, "\n")
+	if sem, ok := ParseClaudePromptSemantic(stale); ok && sem.Kind == PromptKindClaudeReview {
+		t.Fatalf("stale review separated by titled border must not parse as review: %+v", sem)
+	}
+}
