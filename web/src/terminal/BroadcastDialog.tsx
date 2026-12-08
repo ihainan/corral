@@ -4,11 +4,13 @@ import { Dialog, DialogHead } from '../components/ui'
 import { t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import {
+  broadcastIdentityHasProcess,
   broadcastIneligibleI18nKey,
   failedBroadcastKeys,
   filterEligibleSelectedKeys,
   summarizeBroadcastResults,
   type BroadcastEligibility,
+  type BroadcastTargetIdentity,
   type BroadcastTargetResult,
 } from './broadcastLogic'
 import type { ConversationSendOutcome } from './conversationSend'
@@ -19,16 +21,19 @@ export interface BroadcastTargetOption {
   title: string
   where: string
   program?: string
+  identity?: BroadcastTargetIdentity
   eligibility: BroadcastEligibility
 }
 
 export function BroadcastDialog({
   targets,
+  onPinTarget,
   onSendOne,
   onClose,
 }: {
   targets: BroadcastTargetOption[]
-  onSendOne: (key: string, text: string) => Promise<ConversationSendOutcome>
+  onPinTarget?: (key: string, initial?: BroadcastTargetIdentity) => Promise<BroadcastTargetIdentity | null>
+  onSendOne: (key: string, text: string, pinnedIdentity?: BroadcastTargetIdentity) => Promise<ConversationSendOutcome>
   onClose: () => void
 }) {
   const [query, setQuery] = useState('')
@@ -115,15 +120,48 @@ export function BroadcastDialog({
     }))
     setResults(initial)
     const textToSend = message
+    // Snapshot and pin every chosen target's concrete agent identity at
+    // confirmation time (pid + start + session) before sending to any target,
+    // so an agent replaced later in the queue is skipped rather than messaged.
+    const pinnedIdentities: Array<
+      | { ok: true; identity?: BroadcastTargetIdentity }
+      | { ok: false; changed: true }
+    > = await Promise.all(
+      chosen.map(async (target) => {
+        if (!onPinTarget || broadcastIdentityHasProcess(target.identity)) {
+          return { ok: true as const, identity: target.identity }
+        }
+        try {
+          const pinned = await onPinTarget(target.key, target.identity)
+          if (pinned === null) return { ok: false as const, changed: true as const }
+          return { ok: true as const, identity: pinned }
+        } catch {
+          return { ok: true as const, identity: target.identity }
+        }
+      }),
+    )
     for (let i = 0; i < chosen.length; i++) {
       const target = chosen[i]
       if (!mountedRef.current) break
+      const pinned = pinnedIdentities[i]
+      if (!pinned.ok) {
+        setResults((prev) =>
+          prev
+            ? prev.map((r, idx) =>
+                idx === i
+                  ? { ...r, status: 'skipped', reason: t('broadcast.skippedAgentChanged') }
+                  : r,
+              )
+            : prev,
+        )
+        continue
+      }
       setResults((prev) =>
         prev ? prev.map((r, idx) => (idx === i ? { ...r, status: 'sending' } : r)) : prev,
       )
       let outcome: ConversationSendOutcome
       try {
-        outcome = await onSendOne(target.key, textToSend)
+        outcome = await onSendOne(target.key, textToSend, pinned.identity)
       } catch {
         outcome = { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
       }
@@ -134,7 +172,7 @@ export function BroadcastDialog({
               idx === i
                 ? outcome.ok
                   ? { ...r, status: outcome.status, reason: undefined }
-                  : { ...r, status: 'rejected', reason: outcome.error }
+                  : { ...r, status: outcome.status, reason: outcome.error }
                 : r,
             )
           : prev,
@@ -189,11 +227,18 @@ export function BroadcastDialog({
               <span>
                 {sending
                   ? t('broadcast.sendingProgress', { done: summary.done, total: summary.total })
-                  : t('broadcast.summary', {
-                      sent: summary.sent,
-                      queued: summary.queued,
-                      rejected: summary.rejected,
-                    })}
+                  : summary.skipped > 0
+                    ? t('broadcast.summaryWithSkipped', {
+                        sent: summary.sent,
+                        queued: summary.queued,
+                        skipped: summary.skipped,
+                        rejected: summary.rejected,
+                      })
+                    : t('broadcast.summary', {
+                        sent: summary.sent,
+                        queued: summary.queued,
+                        rejected: summary.rejected,
+                      })}
               </span>
             </div>
             <div className="broadcast-results" role="list">
@@ -210,7 +255,7 @@ export function BroadcastDialog({
                     <span className={'broadcast-pill is-' + r.status}>
                       {r.status === 'sent' && <Check size={12} aria-hidden="true" />}
                       {r.status === 'queued' && <Clock size={12} aria-hidden="true" />}
-                      {r.status === 'rejected' && <TriangleAlert size={12} aria-hidden="true" />}
+                      {(r.status === 'rejected' || r.status === 'skipped') && <TriangleAlert size={12} aria-hidden="true" />}
                       {r.status === 'sending' && <Loader size={12} className="spin" aria-hidden="true" />}
                       <span>
                         {t(
@@ -218,16 +263,18 @@ export function BroadcastDialog({
                             ? 'broadcast.status.sent'
                             : r.status === 'queued'
                               ? 'broadcast.status.queued'
-                              : r.status === 'rejected'
-                                ? 'broadcast.status.rejected'
-                                : r.status === 'sending'
-                                  ? 'broadcast.status.sending'
-                                  : 'broadcast.status.pending',
+                              : r.status === 'skipped'
+                                ? 'broadcast.status.skipped'
+                                : r.status === 'rejected'
+                                  ? 'broadcast.status.rejected'
+                                  : r.status === 'sending'
+                                    ? 'broadcast.status.sending'
+                                    : 'broadcast.status.pending',
                         )}
                       </span>
                     </span>
                   </div>
-                  {r.status === 'rejected' && r.reason && (
+                  {(r.status === 'rejected' || r.status === 'skipped') && r.reason && (
                     <p className="broadcast-result-reason">{r.reason}</p>
                   )}
                 </div>

@@ -861,9 +861,10 @@ type translateThoughtResult struct {
 func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, translateMaxReqBodyBytes)
 	var b struct {
-		Mode       string `json:"mode"`
-		TargetLang string `json:"target_lang"`
-		Items      []struct {
+		Mode           string `json:"mode"`
+		TargetLang     string `json:"target_lang"`
+		ConfirmDefault bool   `json:"confirm_default"`
+		Items          []struct {
 			Text string `json:"text"`
 		} `json:"items"`
 	}
@@ -905,6 +906,14 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 	}
 	if !cfg.Enabled {
 		writeError(w, http.StatusConflict, "translate_disabled", "thought translation is disabled")
+		return
+	}
+	// When translation is only active via organization defaults (the user has
+	// never saved personal preferences), require an explicit confirmation flag
+	// on the request so raw thinking text is never forwarded silently before
+	// the user is informed and opts in.
+	if !cfg.HasSaved && !b.ConfirmDefault {
+		writeError(w, http.StatusConflict, "translate_consent_required", "confirm organization default thought translation before sending")
 		return
 	}
 	mode := cfg.Mode

@@ -322,3 +322,93 @@ func TestTranslateSummarizeMode(t *testing.T) {
 		t.Fatalf("expected cached:true in summarize response: %s", r3.Body)
 	}
 }
+
+func TestTranslateThoughtsRequiresConsentForOrgDefault(t *testing.T) {
+	h := newHarness(t)
+	var calls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"content": "译文：已确认组织默认翻译"}},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+	h.srv.adminAuxClient = mockLLM.Client()
+	h.srv.translateClient = mockLLM.Client()
+
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL:               mockLLM.URL + "/v1",
+			SettingAuxLLMModel:                 "org-fast",
+			SettingAuxLLMAPIKey:                "sk-org-key-consent",
+			SettingAuxLLMThoughtDefaultEnabled: true,
+			SettingAuxLLMDailyChars:            500,
+		},
+	}), http.StatusOK, "configure org aux default enabled")
+
+	thought := "Inspecting the cache layer before forwarding reasoning text."
+
+	// 1. Unsaved user with org default enabled: missing confirm_default must be rejected
+	//    with 409 translate_consent_required, zero upstream calls, and zero quota consumed.
+	rNoConsent := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"items": []map[string]string{{"text": thought}},
+	})
+	mustStatus(t, rNoConsent, http.StatusConflict, "missing consent rejected")
+	if rNoConsent.json()["error"] != "translate_consent_required" {
+		t.Fatalf("expected translate_consent_required, got %s", rNoConsent.Body)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls without consent, got %d", calls.Load())
+	}
+	rCfgBefore := bob.do("GET", "/api/me/translate", nil)
+	mustStatus(t, rCfgBefore, http.StatusOK, "get cfg before consent")
+	if used, _ := rCfgBefore.json()["used_today_chars"].(float64); used != 0 {
+		t.Fatalf("expected 0 quota consumed without consent, got %v", used)
+	}
+
+	// 2. Explicit confirm_default: true succeeds while keeping default_enabled=true (one-session opt-in).
+	rConfirm := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": thought}},
+	})
+	mustStatus(t, rConfirm, http.StatusOK, "confirmed default succeeds")
+	if calls.Load() != 1 || !strings.Contains(string(rConfirm.Body), "已确认组织默认翻译") {
+		t.Fatalf("unexpected confirmed response: calls=%d body=%s", calls.Load(), rConfirm.Body)
+	}
+
+	// 3. Once the user explicitly saves enabled: true, default_enabled becomes false and
+	//    confirm_default is no longer required.
+	rSaveOn := bob.do("PUT", "/api/me/translate", map[string]any{"enabled": true})
+	mustStatus(t, rSaveOn, http.StatusOK, "save personal enabled=true")
+	if rSaveOn.json()["default_enabled"] != false {
+		t.Fatalf("expected default_enabled=false after saving, got %s", rSaveOn.Body)
+	}
+	rSaved := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"items": []map[string]string{{"text": "Checking second reasoning trace after explicit user opt-in."}},
+	})
+	mustStatus(t, rSaved, http.StatusOK, "saved user translates without confirm_default")
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 upstream calls after personal save, got %d", calls.Load())
+	}
+
+	// 4. Once the user explicitly saves enabled: false, even confirm_default: true is rejected.
+	rSaveOff := bob.do("PUT", "/api/me/translate", map[string]any{"enabled": false})
+	mustStatus(t, rSaveOff, http.StatusOK, "save personal enabled=false")
+	rOff := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"confirm_default": true,
+		"items":           []map[string]string{{"text": "Should never be sent after personal opt-out."}},
+	})
+	mustStatus(t, rOff, http.StatusConflict, "personal disabled rejected even with confirm_default")
+	if rOff.json()["error"] != "translate_disabled" {
+		t.Fatalf("expected translate_disabled, got %s", rOff.Body)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected no upstream call after opt-out, got %d", calls.Load())
+	}
+}

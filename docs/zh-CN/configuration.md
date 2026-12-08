@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:36b88235e573 -->
+<!-- i18n-source: docs/configuration.md sha256:79b0f6580d60 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -82,7 +82,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 | `CORRAL_AUX_LLM_MODEL` | —（禁用） | 发送给组织辅助模型端点的模型标识（最长 128 字符）。 | 是（`aux_llm_model`） |
 | `CORRAL_AUX_LLM_API_KEY` | — | 组织辅助模型端点的可选 API 密钥（最长 4096 字符）。通过环境变量设置时，若未同时设置 `CORRAL_AUX_LLM_BASE_URL`，也会禁止在管理界面修改或重置 `aux_llm_base_url`。 | 是（`aux_llm_api_key`；同时保护 `aux_llm_base_url`） |
 | `CORRAL_AUX_LLM_ALLOW_USER` | `true` | `on`/`true`/`1`/`yes` 或 `off`/`false`/`0`/`no`。控制普通用户是否可配置个人连接（自有辅助模型端点与 API 密钥）。 | 是（`aux_llm_allow_user`） |
-| `CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED` | `false` | `on`/`true`/`1`/`yes` 或 `off`/`false`/`0`/`no`。未显式调整开关的用户默认是否开启思考过程翻译/总结。 | 是（`aux_llm_thought_default_enabled`） |
+| `CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED` | `false` | `on`/`true`/`1`/`yes` 或 `off`/`false`/`0`/`no`。未显式调整开关的用户默认是否开启思考过程翻译/总结；在按默认策略实际发送任何思考原文之前，界面会先提示用户确认或关闭。 | 是（`aux_llm_thought_default_enabled`） |
 | `CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE` | `translate` | 思考过程默认处理模式：`translate` 或 `summarize`。 | 是（`aux_llm_thought_default_mode`） |
 | `CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG` | `zh-CN` | 思考过程翻译/总结的默认目标语言。支持的值：`zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`fr`、`de`、`es`。 | 是（`aux_llm_thought_default_lang`） |
 | `CORRAL_AUX_LLM_RATE_LIMIT_RPM` | `30` | 单用户每分钟调用组织辅助模型的最大请求次数（`0`–`600`；`0` 表示不限制）。仅适用于组织提供的连接。 | 是（`aux_llm_rate_limit_rpm`） |
