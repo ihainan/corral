@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1965,6 +1966,59 @@ func (s *Server) apiWatchSocket(w http.ResponseWriter, r *http.Request) {
 	s.serveTerminal(w, r, sess, u.ID)
 }
 
+// paneTargetOfMeta derives a canonical foreground pane/session identifier from
+// a session's persistence mode and latest published metadata JSON.
+//   - Plain shell ("none"): "none"
+//   - Herdr: "herdr:<session>:<focused_pane>" (empty string when lost or unknown)
+//   - Tmux:  "tmux:<server_pid>:<socket_path>:<session_id|session>:<focused_pane>" (empty string when lost or unknown)
+func paneTargetOfMeta(persistence string, meta []byte) string {
+	if len(meta) > 0 {
+		var m struct {
+			T           string `json:"t"`
+			Persistence string `json:"persistence"`
+			Session     string `json:"session"`
+			SessionID   string `json:"session_id"`
+			ServerPID   string `json:"server_pid"`
+			SocketPath  string `json:"socket_path"`
+			FocusedPane string `json:"focused_pane"`
+			Lost        bool   `json:"lost"`
+		}
+		if json.Unmarshal(meta, &m) == nil {
+			switch m.T {
+			case "meta":
+				if m.Persistence == "none" {
+					return "none"
+				}
+			case "herdr":
+				if m.Lost || m.FocusedPane == "" {
+					return ""
+				}
+				return "herdr:" + m.Session + ":" + m.FocusedPane
+			case "tmux":
+				if m.Lost || m.FocusedPane == "" {
+					return ""
+				}
+				sid := m.SessionID
+				if sid == "" {
+					sid = m.Session
+				}
+				return "tmux:" + m.ServerPID + ":" + m.SocketPath + ":" + sid + ":" + m.FocusedPane
+			}
+		}
+	}
+	if persistence == "none" || persistence == "" {
+		return "none"
+	}
+	return ""
+}
+
+func paneTargetOfSession(sess *term.Session) string {
+	if sess == nil {
+		return ""
+	}
+	return paneTargetOfMeta(sess.CurrentPersistence(), sess.CurrentMeta())
+}
+
 // statusRevoked closes a watcher's socket once the owner took the leave back.
 const statusRevoked websocket.StatusCode = 4403
 
@@ -2143,6 +2197,24 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			}
 		}
 	}
+	drainMeta := func() error {
+		if watcher != 0 {
+			return nil
+		}
+		for {
+			select {
+			case m := <-sub.Meta:
+				wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+				err := c.Write(wctx, websocket.MessageText, m)
+				wcancel()
+				if err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
+	}
 	drainRejected := func() error {
 		for {
 			select {
@@ -2158,6 +2230,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 
 	ev0 := sub.InitEvent
 	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "conn_gen": ev0.ConnGen, "version": Version, "instance": instance}
+	if watcher == 0 {
+		hello["pane_target"] = paneTargetOfSession(sess)
+	}
 	if ev0.State == term.StateReconnecting {
 		hello["attempt"] = ev0.Attempt
 		hello["next_retry_at"] = ev0.NextRetryAt
@@ -2174,9 +2249,26 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	if err := writeData(start, backlog); err != nil {
 		return
 	}
+	// Flush any output chunks or pane-focus metadata queued after AttachAs
+	// before emitting "live", so a reconnecting browser sees both the newest
+	// output offset and the current foreground pane before deciding whether to
+	// release queued offline input.
+	if err := drain(); err != nil {
+		return
+	}
+	if err := drainMeta(); err != nil {
+		return
+	}
+	if err := drain(); err != nil {
+		return
+	}
 	// Replayed output may contain old terminal queries; the browser ignores its
 	// automatic answers until this marker.
-	if err := writeText(map[string]any{"t": "live"}); err != nil {
+	liveMsg := map[string]any{"t": "live"}
+	if watcher == 0 {
+		liveMsg["pane_target"] = paneTargetOfSession(sess)
+	}
+	if err := writeText(liveMsg); err != nil {
 		return
 	}
 	if ev != nil {
@@ -2194,6 +2286,40 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	go func() {
 		defer cancel()
 		clientGen := initialGen
+		writeInput := func(payload []byte) bool {
+			sent, werr := sess.WriteFrom(ctx, sub, clientGen, payload)
+			if werr != nil {
+				if errors.Is(werr, term.ErrReconnecting) || errors.Is(werr, term.ErrStaleGeneration) {
+					reason := "reconnecting"
+					if errors.Is(werr, term.ErrStaleGeneration) {
+						reason = "stale_generation"
+					}
+					rem := payload
+					if sent > 0 && sent <= len(payload) {
+						rem = payload[sent:]
+					}
+					previewLen := min(len(rem), 512)
+					rej := term.InputRejection{
+						Reason: reason,
+						Unsent: append([]byte(nil), rem[:previewLen]...),
+						Bytes:  len(rem),
+					}
+					select {
+					case inputNotSent <- rej:
+					default:
+					}
+					return true
+				}
+				if errors.Is(werr, term.ErrInputBusy) {
+					c.Close(websocket.StatusTryAgainLater, "the host is not reading input")
+				}
+				return false
+			}
+			if len(payload) > 0 && !isWheelInput(payload) {
+				sess.NoteInput(sub)
+			}
+			return true
+		}
 		for {
 			typ, data, err := c.Read(ctx)
 			if err != nil {
@@ -2203,48 +2329,22 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				if watcher != 0 {
 					continue // read-only
 				}
-				sent, werr := sess.WriteFrom(ctx, sub, clientGen, data)
-				if werr != nil {
-					if errors.Is(werr, term.ErrReconnecting) || errors.Is(werr, term.ErrStaleGeneration) {
-						reason := "reconnecting"
-						if errors.Is(werr, term.ErrStaleGeneration) {
-							reason = "stale_generation"
-						}
-						rem := data
-						if sent > 0 && sent <= len(data) {
-							rem = data[sent:]
-						}
-						previewLen := min(len(rem), 512)
-						rej := term.InputRejection{
-							Reason: reason,
-							Unsent: append([]byte(nil), rem[:previewLen]...),
-							Bytes:  len(rem),
-						}
-						select {
-						case inputNotSent <- rej:
-						default:
-						}
-						continue
-					}
-					if errors.Is(werr, term.ErrInputBusy) {
-						c.Close(websocket.StatusTryAgainLater, "the host is not reading input")
-					}
+				if !writeInput(data) {
 					return
-				}
-				if len(data) > 0 && !isWheelInput(data) {
-					sess.NoteInput(sub)
 				}
 				continue
 			}
 			var m struct {
-				T       string `json:"t"`
-				Cols    int    `json:"cols"`
-				Rows    int    `json:"rows"`
-				Seq     int64  `json:"seq"`
-				Take    bool   `json:"take"`
-				TS      int64  `json:"ts"`
-				Visible bool   `json:"v"`
-				Gen     uint64 `json:"gen"`
+				T          string `json:"t"`
+				Cols       int    `json:"cols"`
+				Rows       int    `json:"rows"`
+				Seq        int64  `json:"seq"`
+				Take       bool   `json:"take"`
+				TS         int64  `json:"ts"`
+				Visible    bool   `json:"v"`
+				Gen        uint64 `json:"gen"`
+				PaneTarget string `json:"pane_target"`
+				Data       string `json:"data"`
 			}
 			if json.Unmarshal(data, &m) != nil {
 				continue
@@ -2265,6 +2365,31 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			case "gen":
 				if m.Gen > clientGen {
 					clientGen = m.Gen
+				}
+			case "queued_input":
+				if len(m.Data) > 128<<10 {
+					continue
+				}
+				raw, derr := base64.StdEncoding.DecodeString(m.Data)
+				if derr != nil || len(raw) == 0 || len(raw) > 64<<10 {
+					continue
+				}
+				curTarget := paneTargetOfSession(sess)
+				if m.PaneTarget == "" || curTarget == "" || curTarget != m.PaneTarget {
+					previewLen := min(len(raw), 512)
+					rej := term.InputRejection{
+						Reason: "pane_changed",
+						Unsent: append([]byte(nil), raw[:previewLen]...),
+						Bytes:  len(raw),
+					}
+					select {
+					case inputNotSent <- rej:
+					default:
+					}
+					continue
+				}
+				if !writeInput(raw) {
+					return
 				}
 			}
 		}

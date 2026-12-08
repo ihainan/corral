@@ -562,6 +562,16 @@ func (s *Session) PublishMeta(b []byte) {
 	}
 }
 
+// CurrentMeta returns a copy of the session's latest published side metadata.
+func (s *Session) CurrentMeta() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.meta) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.meta...)
+}
+
 // UploadSlot reserves one of the session's transfer slots.
 func (s *Session) UploadSlot() (release func(), ok bool) {
 	select {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,7 +23,9 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sftplite"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -201,7 +204,7 @@ func TestAgentStartCmdAndTmuxCmdWithModel(t *testing.T) {
 		{"codex", "gpt-5.3-codex", "", []string{"--model", "gpt-5.3-codex"}},
 		{"opencode", "opencode-go/deepseek-v4-pro", "", []string{"--model", "opencode-go/deepseek-v4-pro"}},
 		{"agy", "gemini-4-neon-high", "", []string{"--model", "gemini-4-neon-high"}},
-		{"devin", "swe-2-high", "fix bug", []string{"--model", "swe-2-high", "--", "fix bug"}},
+		{"devin", "swe-2-high", "fix bug", []string{"--model", "swe-2-high"}},
 	}
 	for _, tc := range cases {
 		how := agentStart{model: tc.model, prompt: tc.prompt}
@@ -2097,5 +2100,122 @@ func TestAPIAgentModelsAgyRejectsPlainTextAndPreservesCache(t *testing.T) {
 	_, gotRaw, gotFound, err := h.srv.store.ModelList(context.Background(), agyModelStoreKey(sess.HostID))
 	if err != nil || !gotFound || !bytes.Equal(gotRaw, seedRaw) {
 		t.Fatalf("agy SQLite cache was overwritten: %s", string(gotRaw))
+	}
+}
+
+func TestDevinInitialPromptNotInCmdline(t *testing.T) {
+	const secret = "top-secret-prompt-token-98765"
+	how := agentStart{model: "swe-2-high", prompt: secret}
+	if args := agentArgs("devin", how); strings.Contains(strings.Join(args, " "), secret) {
+		t.Fatalf("agentArgs leaked Devin prompt into CLI args: %q", args)
+	}
+	if cmd := agentStartCmd("/run/herdr.sock", "w1:p1", "devin-a", "devin", how); strings.Contains(cmd, secret) {
+		t.Fatalf("agentStartCmd leaked Devin prompt into command line: %s", cmd)
+	}
+	if cmd := agentTmuxCmd("devin-a", "/w", "devin", "", how); strings.Contains(cmd, secret) {
+		t.Fatalf("agentTmuxCmd leaked Devin prompt into command line: %s", cmd)
+	}
+
+	// Syntax check devinPaneProcCmd under sh, dash, and busybox sh.
+	for _, cmd := range []string{
+		devinPaneProcCmd("herdr", "w1:p1", "/run/herdr.sock", tmuxTargetID{}),
+		devinPaneProcCmd("tmux", "%3", "", tmuxTargetID{SessionID: "$1", SocketPath: "/tmp/tmux-1000/default"}),
+	} {
+		chk := exec.Command("sh", "-n")
+		chk.Stdin = strings.NewReader(cmd)
+		if out, err := chk.CombinedOutput(); err != nil {
+			t.Fatalf("devinPaneProcCmd sh -n failed: %v\n%s", err, out)
+		}
+		if p, err := exec.LookPath("busybox"); err == nil {
+			bchk := exec.Command(p, "sh", "-n")
+			bchk.Stdin = strings.NewReader(cmd)
+			if out, err := bchk.CombinedOutput(); err != nil {
+				t.Fatalf("devinPaneProcCmd busybox sh -n failed: %v\n%s", err, out)
+			}
+		}
+	}
+
+	// parseDevinPaneProc validates pid, start, and sid (convoNoSession or devinSessionID).
+	if pid, st, sid, ok := parseDevinPaneProc([]byte("1234 56789 " + convoNoSession + "\n")); !ok || pid != 1234 || st != 56789 || sid != convoNoSession {
+		t.Fatalf("parseDevinPaneProc fresh = (%d, %d, %q, %v)", pid, st, sid, ok)
+	}
+	if pid, st, sid, ok := parseDevinPaneProc([]byte("1234 56789 cuddly-dime\n")); !ok || pid != 1234 || st != 56789 || sid != "cuddly-dime" {
+		t.Fatalf("parseDevinPaneProc locked = (%d, %d, %q, %v)", pid, st, sid, ok)
+	}
+	if _, _, _, ok := parseDevinPaneProc([]byte("1234 56789 BAD_SID\n")); ok {
+		t.Fatal("parseDevinPaneProc must reject invalid sid")
+	}
+
+	idleScreen := string(readDevinScreenFixture(t, "01-start.txt"))
+	approveScreen := string(readDevinScreenFixture(t, "04-approve-exec.txt"))
+	wantDigest, ok := convo.DevinBoxDigest([]byte(idleScreen))
+	if !ok {
+		t.Fatal("expected box digest for 01-start.txt")
+	}
+
+	// 1. Waits through non-idle startup, retries once on pre-send exit 3, then delivers via gated paste.
+	var procCalls, sendCalls int
+	var gotPrompt, gotDigest, gotSID string
+	okSent := deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+		findProc: func(context.Context) (int64, int64, string, bool) {
+			procCalls++
+			if procCalls == 1 {
+				return 0, 0, "", false
+			}
+			if procCalls == 2 {
+				return 42, 9001, convoNoSession, true
+			}
+			return 42, 9001, "cuddly-dime", true
+		},
+		screen: func(context.Context) (string, error) {
+			return idleScreen, nil
+		},
+		send: func(_ context.Context, pid, start int64, sid, boxDigest, prompt string) error {
+			sendCalls++
+			if sendCalls == 1 {
+				return &sshx.ExitError{Status: 3} // pre-send refusal (e.g. session lock just appeared)
+			}
+			gotPrompt, gotDigest, gotSID = prompt, boxDigest, sid
+			return nil
+		},
+	}, 2*time.Second, 5*time.Millisecond)
+	if !okSent || sendCalls != 2 || gotPrompt != secret || gotDigest != wantDigest || gotSID != "cuddly-dime" {
+		t.Fatalf("deliverDevinInitialPrompt: ok=%v sendCalls=%d prompt=%q digest=%q sid=%q", okSent, sendCalls, gotPrompt, gotDigest, gotSID)
+	}
+
+	// 2. Non-idle (approval/picker) screen never pastes and returns false on timeout.
+	sendCalls = 0
+	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+		findProc: func(context.Context) (int64, int64, string, bool) {
+			return 42, 9001, convoNoSession, true
+		},
+		screen: func(context.Context) (string, error) {
+			return approveScreen, nil
+		},
+		send: func(context.Context, int64, int64, string, string, string) error {
+			sendCalls++
+			return nil
+		},
+	}, 30*time.Millisecond, 5*time.Millisecond)
+	if okSent || sendCalls != 0 {
+		t.Fatalf("non-idle screen must not send: ok=%v sendCalls=%d", okSent, sendCalls)
+	}
+
+	// 3. Uncertain / post-send error stops immediately without retrying.
+	sendCalls = 0
+	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+		findProc: func(context.Context) (int64, int64, string, bool) {
+			return 42, 9001, convoNoSession, true
+		},
+		screen: func(context.Context) (string, error) {
+			return idleScreen, nil
+		},
+		send: func(context.Context, int64, int64, string, string, string) error {
+			sendCalls++
+			return errors.New("connection dropped after paste")
+		},
+	}, 200*time.Millisecond, 5*time.Millisecond)
+	if okSent || sendCalls != 1 {
+		t.Fatalf("uncertain error must not retry: ok=%v sendCalls=%d", okSent, sendCalls)
 	}
 }

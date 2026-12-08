@@ -23,6 +23,7 @@ import { macroBytes, parseMacro, type Step } from '../terminal/macro'
 import { chromeVars } from '../terminal/themes'
 import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
 import { composerHistoryKeyDirection, stepComposerHistory, terminalHistoryKey } from '../terminal/composerHistory'
+import { planComposerSend } from '../terminal/composerMultiline'
 import { attach, ATTACH_LABEL, AttachStrip, takeOut } from '../terminal/attach'
 import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
@@ -69,7 +70,6 @@ import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost,
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
-import { normalizeSendText } from '../terminal/sendText'
 import { useDictation } from '../speech/useDictation'
 import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
@@ -2367,10 +2367,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.tooLong'), true)
       return
     }
-    let payload = normalizeSendText(text).replace(/\r?\n/g, '\r')
-    if (payload && term.modes.bracketedPasteMode) payload = '\x1b[200~' + payload + '\x1b[201~'
-    if (submit) payload += '\r'
-    if (new TextEncoder().encode(payload).length > 4 << 20) {
+    const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode)
+    if (new TextEncoder().encode(plan.payload).length > 4 << 20) {
       toast(t('term.tooLong'), true) // keep the draft; upload it as a file instead
       return
     }
@@ -2379,14 +2377,54 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.waitUpload'), true) // a clipboard image is still being uploaded
       return
     }
-    if (!conn.sendNow(payload)) {
-      toast(t(conn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
+    const deliver = (rawText: string, expectedOpens?: number) => {
+      const curTerm = termRef.current
+      const curConn = connRef.current
+      if (!curTerm || !curConn) return
+      if (!curConn.isOpen() || (expectedOpens !== undefined && curConn.opens !== expectedOpens)) {
+        toast(t('term.notConnected'), true)
+        return
+      }
+      if (heldRef.current()) {
+        toast(t('term.waitUpload'), true)
+        return
+      }
+      const nextPlan = planComposerSend(rawText, submit, !!curTerm.modes.bracketedPasteMode)
+      if (new TextEncoder().encode(nextPlan.payload).length > 4 << 20) {
+        toast(t('term.tooLong'), true)
+        return
+      }
+      if (!curConn.sendNow(nextPlan.payload)) {
+        toast(t(curConn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
+        return
+      }
+      remember(historyKey, draft)
+      histPos.current = null
+      setDraft('')
+      composerRef.current?.focus()
+    }
+    if (plan.needsConfirm) {
+      const snapshotText = text
+      const snapshotOpens = conn.opens
+      setConfirm(
+        <Confirm
+          title={t('term.multilineConfirmTitle')}
+          body={t(submit ? 'term.multilineConfirmBody' : 'term.multilineConfirmInsertBody', { lines: plan.lineCount })}
+          confirm={t(submit ? 'term.multilineConfirmSend' : 'term.multilineConfirmInsert')}
+          danger
+          onClose={() => {
+            setConfirm(null)
+            composerRef.current?.focus()
+          }}
+          onConfirm={() => {
+            setConfirm(null)
+            deliver(snapshotText, snapshotOpens)
+          }}
+        />,
+      )
       return
     }
-    remember(historyKey, draft)
-    histPos.current = null
-    setDraft('')
-    composerRef.current?.focus()
+    deliver(text)
   }
 
   // Up from the start of the box: the entry before the one shown (the draft
