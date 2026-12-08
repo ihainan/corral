@@ -28,14 +28,19 @@ type FileLock struct {
 	file *os.File
 }
 
-// AcquireLock opens path (0600, refusing symlinks), acquires a non-blocking
-// exclusive flock, and verifies that path still refers to the same inode as
-// the locked descriptor. If another process unlinked or replaced the lock file
-// between open and flock, AcquireLock releases the stale descriptor and retries.
+// AcquireLock opens path (0600, refusing symlinks, non-regular files, and files
+// not owned by the current effective UID), acquires a non-blocking exclusive
+// flock, and verifies that path still refers to the same inode as the locked
+// descriptor. If another process unlinked or replaced the lock file between
+// open and flock, AcquireLock releases the stale descriptor and retries.
 func AcquireLock(path string) (*FileLock, error) {
+	return acquireLockForUID(path, uint32(os.Geteuid()))
+}
+
+func acquireLockForUID(path string, expectedUID uint32) (*FileLock, error) {
 	const maxInodeRetries = 64
 	for attempt := 0; attempt < maxInodeRetries; attempt++ {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -47,6 +52,11 @@ func AcquireLock(path string) (*FileLock, error) {
 		if !finfo.Mode().IsRegular() {
 			_ = f.Close()
 			return nil, fmt.Errorf("lock path %s is not a regular file", path)
+		}
+		fst, ok := finfo.Sys().(*syscall.Stat_t)
+		if !ok || fst.Uid != expectedUID {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock path %s is not owned by uid %d", path, expectedUID)
 		}
 		for {
 			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
@@ -64,9 +74,11 @@ func AcquireLock(path string) (*FileLock, error) {
 		}
 		pinfo, err := os.Lstat(path)
 		if err == nil && os.SameFile(finfo, pinfo) {
-			return &FileLock{file: f}, nil
+			if pst, ok := pinfo.Sys().(*syscall.Stat_t); ok && pst.Uid == expectedUID {
+				return &FileLock{file: f}, nil
+			}
 		}
-		// Path was unlinked or replaced while acquiring flock; drop stale inode and retry.
+		// Path was unlinked, replaced, or re-owned while acquiring flock; drop stale inode and retry.
 		_ = f.Close()
 		if attempt >= 4 {
 			time.Sleep(5 * time.Millisecond)

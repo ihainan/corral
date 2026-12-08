@@ -397,3 +397,71 @@ func sftpWriteFile(ctx context.Context, c *ssh.Client, home string, expectedUID 
 	}
 	return nil
 }
+
+// sftpCleanStageSecure removes an unverified stage-<opID> directory and its
+// staged binary via SFTP without ever executing the staged binary or invoking
+// shell rm. Every directory component under home is verified via Lstat (no
+// symlinks, owned by expectedUID), only regular files owned by expectedUID
+// matching "corrald" or ".corrald.upload.*" inside stageDir are unlinked, and
+// stageDir is removed with SFTP RemoveDirectory (non-recursive).
+func sftpCleanStageSecure(ctx context.Context, c *ssh.Client, home string, expectedUID int64, stageDir, stageBin, opID string) error {
+	cleanStage := path.Clean(stageDir)
+	cleanBin := path.Clean(stageBin)
+	if !opIDRE.MatchString(opID) || path.Base(cleanStage) != "stage-"+opID || cleanBin != cleanStage+"/corrald" {
+		return fmt.Errorf("unsafe stage path %s", stageDir)
+	}
+	sc, cleanup, err := openSFTP(ctx, c)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if info, lerr := sc.Lstat(cleanStage); lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return lerr
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("unsafe stage directory %s", cleanStage)
+	}
+	if home != "" {
+		if err := verifySFTPDirChain(sc, home, expectedUID, cleanStage, true); err != nil {
+			return err
+		}
+	}
+	entries, err := sc.ReadDir(cleanStage)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if name != "corrald" && !strings.HasPrefix(name, ".corrald.upload.") {
+			return fmt.Errorf("unexpected file %q in stage directory", name)
+		}
+		p := cleanStage + "/" + name
+		fi, lerr := sc.Lstat(p)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("unsafe staged entry %s", p)
+		}
+		if expectedUID >= 0 {
+			if st, ok := fi.Sys().(*sftp.FileStat); ok && int64(st.UID) != expectedUID {
+				return fmt.Errorf("unsafe owner %d on %s (want %d)", st.UID, p, expectedUID)
+			}
+		}
+		if err := sc.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := sc.RemoveDirectory(cleanStage); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

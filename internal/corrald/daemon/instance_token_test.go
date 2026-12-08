@@ -297,3 +297,98 @@ func TestCutoverBackupRestoresInstanceTokenOnRollback(t *testing.T) {
 		t.Fatal("rollback did not restore v1 instance-token")
 	}
 }
+
+func TestServerServeWritesNonSharedRuntimeIdentityAndCleansUp(t *testing.T) {
+	home := t.TempDir()
+	tmpBase, err := os.MkdirTemp("", "rt*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+	uid := uint32(os.Geteuid())
+	layout, err := ResolveLayout(PathOptions{
+		Home:              home,
+		UID:               &uid,
+		MachineID:         "112233445566",
+		VerifiedMachineID: "11223344556600112233445566778899",
+		TmpBase:           tmpBase,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(layout.RuntimeTokenPath, layout.StateDir) {
+		t.Fatalf("RuntimeTokenPath %q must not live inside StateDir %q", layout.RuntimeTokenPath, layout.StateDir)
+	}
+
+	readyCh := make(chan struct{})
+	srv, err := NewServer(ServerConfig{
+		Layout:      layout,
+		Build:       proto.BuildInfo{Version: "0.3.2", Release: 2000},
+		Gateway:     "gw-rt.local",
+		IdleTimeout: time.Minute,
+		OnReady:     func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	select {
+	case <-readyCh:
+	case err := <-done:
+		t.Fatalf("Serve exited early: %v", err)
+	}
+
+	conn, err := net.Dial("unix", layout.SocketPath)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("dial: %v", err)
+	}
+	if err := proto.WriteJSON(conn, proto.Request{
+		ID:     1,
+		Method: proto.MethodDaemonHello,
+		Params: json.RawMessage(`{"gateway":"gw-rt.local","gateway_version":"dev","proto_min":1,"proto_max":1,"client":{"corral_user":"alice","host_id":"1"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var resp proto.Response
+	if err := proto.ReadJSON(conn, &resp); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if resp.Error != nil {
+		t.Fatalf("hello error: %+v", resp.Error)
+	}
+	var hr proto.HelloResult
+	if err := json.Unmarshal(resp.Result, &hr); err != nil {
+		t.Fatal(err)
+	}
+	if hr.RuntimeTokenPath != layout.RuntimeTokenPath {
+		t.Fatalf("HelloResult.RuntimeTokenPath = %q, want %q", hr.RuntimeTokenPath, layout.RuntimeTokenPath)
+	}
+	if hr.BootID == "" {
+		t.Fatal("expected non-empty HelloResult.BootID on Linux")
+	}
+	if hr.Hostname == "" {
+		t.Fatal("expected non-empty HelloResult.Hostname")
+	}
+	rtTok, err := ReadInstanceToken(layout.RuntimeTokenPath)
+	if err != nil {
+		t.Fatalf("ReadInstanceToken(RuntimeTokenPath): %v", err)
+	}
+	if !InstanceTokensEqual(rtTok, hr.InstanceToken) {
+		t.Fatalf("runtime token mismatch: disk=%q hello=%q", rtTok, hr.InstanceToken)
+	}
+
+	cancel()
+	<-done
+	if _, err := os.Stat(layout.RuntimeTokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected RuntimeTokenPath removed on clean shutdown, stat err=%v", err)
+	}
+}

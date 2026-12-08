@@ -351,16 +351,18 @@ type OpenCodeBridge struct {
 	beforeRegisterFn func() // test-only hook invoked just before RegisterExternal
 	beforeReplyFn    func() // test-only hook invoked after acquireReply, before HTTP POST
 
-	mu            sync.Mutex
-	stopped       bool
-	running       bool
-	cancel        context.CancelFunc
-	done          chan struct{}
-	trackedPIDs   map[int]struct{}
-	knownSessions map[string]struct{}
-	connGen       uint64
-	activeEP      *ocActiveEndpoint
-	activeGen     uint64
+	mu                sync.Mutex
+	stopped           bool
+	running           bool
+	cancel            context.CancelFunc
+	done              chan struct{}
+	trackedPIDs       map[int]struct{}
+	trackedServerPIDs map[int]struct{}
+	hasTrackedServers bool
+	knownSessions     map[string]struct{}
+	connGen           uint64
+	activeEP          *ocActiveEndpoint
+	activeGen         uint64
 }
 
 // NewOpenCodeBridge creates a bridge initially idle until UpdatePIDs reports a
@@ -401,23 +403,24 @@ func NewOpenCodeBridge(opts OpenCodeBridgeOptions) *OpenCodeBridge {
 		hasUID = true
 	}
 	b := &OpenCodeBridge{
-		perms:          opts.Perms,
-		rd:             rd,
-		home:           opts.Home,
-		uid:            uid,
-		hasUID:         hasUID,
-		procRoot:       procRoot,
-		stateDir:       opts.ServiceStateDir,
-		skipPIDCheck:   opts.SkipPIDCheck,
-		skipUIDCheck:   opts.SkipUIDCheck,
-		requestTimeout: reqTimeout,
-		retryBase:      retryBase,
-		retryMax:       retryMax,
-		pidCheckPeriod: pidCheck,
-		log:            opts.Logger,
-		nowFn:          nowFn,
-		trackedPIDs:    make(map[int]struct{}),
-		knownSessions:  make(map[string]struct{}),
+		perms:             opts.Perms,
+		rd:                rd,
+		home:              opts.Home,
+		uid:               uid,
+		hasUID:            hasUID,
+		procRoot:          procRoot,
+		stateDir:          opts.ServiceStateDir,
+		skipPIDCheck:      opts.SkipPIDCheck,
+		skipUIDCheck:      opts.SkipUIDCheck,
+		requestTimeout:    reqTimeout,
+		retryBase:         retryBase,
+		retryMax:          retryMax,
+		pidCheckPeriod:    pidCheck,
+		log:               opts.Logger,
+		nowFn:             nowFn,
+		trackedPIDs:       make(map[int]struct{}),
+		trackedServerPIDs: make(map[int]struct{}),
+		knownSessions:     make(map[string]struct{}),
 	}
 	b.httpClient = newOpenCodeLoopbackClientWithVerifier(reqTimeout, ocDialTimeout, 0, b.verifyLoopbackListener)
 	b.streamClient = newOpenCodeLoopbackClientWithVerifier(0, ocStreamDialTimeout, ocStreamHeaderTimeout, b.verifyLoopbackListener)
@@ -449,6 +452,17 @@ func (b *OpenCodeBridge) isConnActive(ep *ocActiveEndpoint, gen uint64) bool {
 // UpdatePIDs updates the set of running service-backed OpenCode client PIDs
 // observed by Locator. The bridge runs only while this set is non-empty.
 func (b *OpenCodeBridge) UpdatePIDs(pids []int) {
+	b.updatePIDsInternal(pids, nil, false)
+}
+
+// UpdateServicePIDs updates both the running service-backed OpenCode client
+// PIDs and the tracked `opencode serve` process PIDs observed by Locator so
+// service*.json target PIDs are strictly bound to tracked OpenCode services.
+func (b *OpenCodeBridge) UpdateServicePIDs(clientPIDs, serverPIDs []int) {
+	b.updatePIDsInternal(clientPIDs, serverPIDs, true)
+}
+
+func (b *OpenCodeBridge) updatePIDsInternal(pids []int, serverPIDs []int, withServers bool) {
 	if b == nil {
 		return
 	}
@@ -464,6 +478,16 @@ func (b *OpenCodeBridge) UpdatePIDs(pids []int) {
 		}
 	}
 	b.trackedPIDs = next
+	if withServers {
+		nextSrv := make(map[int]struct{}, len(serverPIDs))
+		for _, pid := range serverPIDs {
+			if pid > 0 {
+				nextSrv[pid] = struct{}{}
+			}
+		}
+		b.trackedServerPIDs = nextSrv
+		b.hasTrackedServers = true
+	}
 	if len(next) > 0 {
 		if !b.running {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -785,21 +809,94 @@ type ocProcListenSocket struct {
 	inode string
 }
 
+func parseProcStatComm(statRaw []byte) (string, bool) {
+	s := string(statRaw)
+	open := strings.IndexByte(s, '(')
+	closeIdx := strings.LastIndexByte(s, ')')
+	if open < 0 || closeIdx <= open {
+		return "", false
+	}
+	return s[open+1 : closeIdx], true
+}
+
+func isOpenCodeProcComm(comm string) bool {
+	c := strings.ToLower(strings.TrimSpace(comm))
+	return c == "opencode" || strings.HasPrefix(c, "opencode ") || strings.HasPrefix(c, "opencode-")
+}
+
+func isOpenCodeAuthChallenge(status int, body []byte) bool {
+	if status != 401 {
+		return false
+	}
+	var payload struct {
+		Tag string `json:"_tag"`
+	}
+	return json.Unmarshal(bytes.TrimSpace(body), &payload) == nil && payload.Tag == "UnauthorizedError"
+}
+
 // verifyLoopbackListener confirms via /proc (within declared proto.ReadProc)
-// that the loopback listening socket for (ip, port) belongs to wantPID or one
-// of its same-UID descendant processes before any Basic auth request is sent.
+// that wantPID is a tracked OpenCode process (when tracked server PIDs or live
+// /proc comm inspection are enabled) and that the loopback listening socket for
+// (ip, port) belongs to wantPID or one of its same-UID descendant processes
+// before any request is sent.
 func (b *OpenCodeBridge) verifyLoopbackListener(ip net.IP, port int, wantPID int) error {
 	if b == nil || wantPID <= 0 || port < 1 || port > 65535 || ip == nil || !ip.IsLoopback() {
 		return errors.New("opencode listener verification failed: invalid target")
 	}
 	pidStr := strconv.Itoa(wantPID)
 	pidDir := filepath.Join(b.procRoot, pidStr)
-	if !b.rd.isRegularFile(proto.ReadProc, filepath.Join(pidDir, "stat")) {
+	statRaw, err := b.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "stat"))
+	if err != nil || len(statRaw) == 0 {
 		return errors.New("opencode listener verification failed: registered pid not alive")
 	}
 	checkUID := b.hasUID && !b.skipUIDCheck
 	if checkUID && !b.rd.ownedByUID(proto.ReadProc, pidDir, b.uid) {
 		return errors.New("opencode listener verification failed: registered pid uid mismatch")
+	}
+	if !b.skipPIDCheck {
+		comm, ok := parseProcStatComm(statRaw)
+		if !ok || !isOpenCodeProcComm(comm) {
+			return errors.New("opencode listener verification failed: registered pid is not opencode")
+		}
+	}
+
+	b.mu.Lock()
+	hasTrackedServers := b.hasTrackedServers
+	_, inTrackedServers := b.trackedServerPIDs[wantPID]
+	var trackedSrvCopy map[int]struct{}
+	if hasTrackedServers && !inTrackedServers && len(b.trackedServerPIDs) > 0 {
+		trackedSrvCopy = make(map[int]struct{}, len(b.trackedServerPIDs))
+		for k := range b.trackedServerPIDs {
+			trackedSrvCopy[k] = struct{}{}
+		}
+	}
+	b.mu.Unlock()
+
+	var descPIDs []string
+	descLoaded := false
+	loadDescendants := func() []string {
+		if !descLoaded {
+			descPIDs = b.procDescendantPIDs(pidStr, checkUID)
+			descLoaded = true
+		}
+		return descPIDs
+	}
+
+	if hasTrackedServers && !inTrackedServers {
+		matchedDesc := false
+		if len(trackedSrvCopy) > 0 {
+			for _, d := range loadDescendants() {
+				if dp, err := strconv.Atoi(d); err == nil {
+					if _, ok := trackedSrvCopy[dp]; ok {
+						matchedDesc = true
+						break
+					}
+				}
+			}
+		}
+		if !matchedDesc {
+			return errors.New("opencode listener verification failed: registered pid not bound to tracked opencode service")
+		}
 	}
 
 	specific, wildcard := b.findProcListeningSockets(ip, port)
@@ -822,7 +919,7 @@ func (b *OpenCodeBridge) verifyLoopbackListener(ip net.IP, port int, wantPID int
 	if allListenInodesOwned(candidates, owned) {
 		return nil
 	}
-	for _, desc := range b.procDescendantPIDs(pidStr, checkUID) {
+	for _, desc := range loadDescendants() {
 		for ino := range b.procSocketInodes(desc) {
 			owned[ino] = struct{}{}
 		}
@@ -1023,15 +1120,34 @@ func (b *OpenCodeBridge) probeService(ctx context.Context, baseURL string, reg o
 	probeCtx, cancel := context.WithTimeout(ctx, ocProbeTimeout)
 	defer cancel()
 
+	// SecAudit Item #15: NEVER send Basic Auth credentials before identifying
+	// the target service as OpenCode. First probe /api/info without credentials:
+	// only proceed with Basic Auth if the server either already returned valid
+	// OpenCode 2.x info or answered with OpenCode's UnauthorizedError challenge.
+	unauthEP := &ocActiveEndpoint{
+		baseURL: baseURL,
+		version: reg.Version,
+		pid:     reg.PID,
+	}
+	status, body, err := b.doJSON(probeCtx, unauthEP, "GET", "/api/info", nil, ocMaxResponseBytes)
+	if err != nil {
+		return nil, false
+	}
+
 	ep := &ocActiveEndpoint{
 		baseURL:  baseURL,
 		password: reg.Password,
 		version:  reg.Version,
 		pid:      reg.PID,
 	}
-	status, body, err := b.doJSON(probeCtx, ep, "GET", "/api/info", nil, ocMaxResponseBytes)
-	if err != nil || status < 200 || status >= 300 {
-		return nil, false
+	if status < 200 || status >= 300 {
+		if reg.Password == "" || !isOpenCodeAuthChallenge(status, body) {
+			return nil, false
+		}
+		status, body, err = b.doJSON(probeCtx, ep, "GET", "/api/info", nil, ocMaxResponseBytes)
+		if err != nil || status < 200 || status >= 300 {
+			return nil, false
+		}
 	}
 	var info ocAPIInfo
 	if err := json.Unmarshal(body, &info); err != nil || info.PID <= 0 || strings.TrimSpace(info.Version) == "" {

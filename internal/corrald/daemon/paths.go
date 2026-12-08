@@ -75,6 +75,8 @@ type Layout struct {
 	SocketPath       string // .../<mid>/corrald.sock or /tmp/corrald-<uid>-<hash>/corrald.sock
 	SocketDir        string // parent directory of SocketPath
 	SocketUsesTmpDir bool   // true when SocketPath fell back to /tmp
+	RuntimeTokenPath string // non-shared local runtime instance-token path (/run/user/<uid>/... or /tmp/corrald-.../instance-token)
+	RuntimeTokenDir  string // private dir created for RuntimeTokenPath under tmpBase, if any
 }
 
 // PathOptions configures Layout resolution (primarily for unit tests).
@@ -246,11 +248,28 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 	sockPath := filepath.Join(stateDir, "corrald.sock")
 	sockDir := stateDir
 	usesTmp := false
+	tmpHashSum := sha256.Sum256([]byte(mid + home))
+	tmpPrivateDir := filepath.Join(tmpBase, fmt.Sprintf("corrald-%d-%s", uid, hex.EncodeToString(tmpHashSum[:4])))
 	if len(sockPath) > MaxSocketPath {
-		sum := sha256.Sum256([]byte(mid + home))
-		sockDir = filepath.Join(tmpBase, fmt.Sprintf("corrald-%d-%s", uid, hex.EncodeToString(sum[:4])))
+		sockDir = tmpPrivateDir
 		sockPath = filepath.Join(sockDir, "corrald.sock")
 		usesTmp = true
+	}
+
+	// Non-shared local runtime path for instance-token so cloned hosts sharing
+	// an NFS home directory never read each other's token.
+	var runtimeTokenPath, runtimeTokenDir string
+	if opts.TmpBase == "" {
+		runUserDir := fmt.Sprintf("/run/user/%d", uid)
+		if info, err := os.Lstat(runUserDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == uid {
+				runtimeTokenPath = filepath.Join(runUserDir, fmt.Sprintf("corrald-%s.%s", mid, InstanceTokenFileName))
+			}
+		}
+	}
+	if runtimeTokenPath == "" {
+		runtimeTokenDir = tmpPrivateDir
+		runtimeTokenPath = filepath.Join(tmpPrivateDir, InstanceTokenFileName)
 	}
 
 	return &Layout{
@@ -279,6 +298,8 @@ func ResolveLayout(opts PathOptions) (*Layout, error) {
 		SocketPath:        sockPath,
 		SocketDir:         sockDir,
 		SocketUsesTmpDir:  usesTmp,
+		RuntimeTokenPath:  runtimeTokenPath,
+		RuntimeTokenDir:   runtimeTokenDir,
 	}, nil
 }
 

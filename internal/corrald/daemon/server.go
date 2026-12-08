@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -157,14 +158,17 @@ var errAlreadyReplied = errors.New("response already enqueued")
 
 // Server is the corrald Unix domain socket RPC and event server.
 type Server struct {
-	cfg           ServerConfig
-	layout        *Layout
-	build         proto.BuildInfo
-	expectedUID   uint32
-	log           *slog.Logger
-	startedAt     time.Time
-	procStart     string
-	instanceToken string
+	cfg              ServerConfig
+	layout           *Layout
+	build            proto.BuildInfo
+	expectedUID      uint32
+	log              *slog.Logger
+	startedAt        time.Time
+	procStart        string
+	instanceToken    string
+	runtimeTokenPath string
+	bootID           string
+	hostname         string
 
 	bus     *EventBus
 	ops     *OpTable
@@ -479,6 +483,28 @@ func (s *Server) Serve(parentCtx context.Context) error {
 		return fmt.Errorf("write instance-token: %w", err)
 	}
 	s.instanceToken = instanceToken
+	s.bootID = readHostBootID()
+	s.hostname = readHostHostname()
+	if s.layout.RuntimeTokenPath != "" {
+		dirOK := true
+		if s.layout.RuntimeTokenDir != "" {
+			if err := os.Mkdir(s.layout.RuntimeTokenDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+				dirOK = false
+			}
+			if dirOK {
+				if err := EnsureSecureDir(s.layout.RuntimeTokenDir, s.layout.UID); err != nil {
+					dirOK = false
+				}
+			}
+		}
+		if dirOK {
+			if err := WriteInstanceToken(s.layout.RuntimeTokenPath, instanceToken); err == nil {
+				s.runtimeTokenPath = s.layout.RuntimeTokenPath
+			} else {
+				s.log.Warn("write runtime instance-token failed", "err", err)
+			}
+		}
+	}
 
 	s.log.Info("corrald serving",
 		"pid", meta.PID,
@@ -521,6 +547,12 @@ func (s *Server) Serve(parentCtx context.Context) error {
 		}
 		_ = os.Remove(s.layout.MetaJSON)
 		_ = os.Remove(s.layout.InstanceTokenPath)
+		if s.runtimeTokenPath != "" {
+			_ = os.Remove(s.runtimeTokenPath)
+			if s.layout.RuntimeTokenDir != "" {
+				_ = os.Remove(s.layout.RuntimeTokenDir)
+			}
+		}
 		s.log.Info("corrald stopped", "pid", os.Getpid())
 	} else {
 		// Round-4 #4: Never cancel the post-READY hard-exit timer; it stays
@@ -1249,21 +1281,48 @@ func (s *Server) handleHello(_ context.Context, c *Conn, raw json.RawMessage) (a
 	s.log.Info("client hello", "gateway", p.Gateway, "user", p.Client.CorralUser, "host_id", p.Client.HostID)
 
 	return proto.HelloResult{
-		Version:       s.build.Version,
-		Release:       s.build.Release,
-		Commit:        s.build.Commit,
-		Protocol:      proto.Protocol,
-		Epoch:         s.bus.Epoch(),
-		Seq:           s.bus.CurrentSeq(),
-		PID:           os.Getpid(),
-		StartTime:     s.procStart,
-		Manifest:      daemonManifest(s.cfg.Build),
-		Clients:       clients,
-		State:         s.currentState(),
-		Features:      proto.DefaultFeatures(),
-		MachineID:     s.layout.VerifiedMachineID,
-		InstanceToken: s.instanceToken,
+		Version:          s.build.Version,
+		Release:          s.build.Release,
+		Commit:           s.build.Commit,
+		Protocol:         proto.Protocol,
+		Epoch:            s.bus.Epoch(),
+		Seq:              s.bus.CurrentSeq(),
+		PID:              os.Getpid(),
+		StartTime:        s.procStart,
+		Manifest:         daemonManifest(s.cfg.Build),
+		Clients:          clients,
+		State:            s.currentState(),
+		Features:         proto.DefaultFeatures(),
+		MachineID:        s.layout.VerifiedMachineID,
+		InstanceToken:    s.instanceToken,
+		BootID:           s.bootID,
+		Hostname:         s.hostname,
+		RuntimeTokenPath: s.runtimeTokenPath,
 	}, nil
+}
+
+func readHostBootID() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(b))
+	if len(s) == 0 || len(s) > 128 || strings.ContainsAny(s, "\x00\r\n") {
+		return ""
+	}
+	return s
+}
+
+func readHostHostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	h = strings.TrimSpace(h)
+	if len(h) == 0 || len(h) > 255 || strings.ContainsAny(h, "\x00\r\n") {
+		return ""
+	}
+	return h
 }
 
 func (s *Server) handleResume(_ context.Context, _ *Conn, _ json.RawMessage) (any, *proto.RPCError) {

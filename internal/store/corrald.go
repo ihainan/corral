@@ -1552,6 +1552,128 @@ func (s *Store) CorraldPeersByBinding(ctx context.Context, fingerprint, username
 	return out, rows.Err()
 }
 
+// CorraldResetHosts resets ONLY the specified corrald_hosts rows (verified to
+// belong to the same daemon instance), plus any row explicitly holding opID
+// when opID is non-empty, to 'off'. Independent instances that happen to share
+// (fingerprint, username) are never modified.
+func (s *Store) CorraldResetHosts(ctx context.Context, hostIDs []int64, opID string) error {
+	now := s.unix()
+	seen := make(map[int64]struct{}, len(hostIDs))
+	for _, id := range hostIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE host_id = ?`,
+			now, id); err != nil {
+			return err
+		}
+	}
+	if opID != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE active_op_id = ?`,
+			now, opID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordCorraldFailedReleasesForHosts merges releases into failed_releases_json
+// strictly for the specified host IDs belonging to the same daemon instance.
+func (s *Store) RecordCorraldFailedReleasesForHosts(ctx context.Context, hostIDs []int64, releases []int64) error {
+	if len(releases) == 0 || len(hostIDs) == 0 {
+		return nil
+	}
+	now := s.unix()
+	seen := make(map[int64]struct{}, len(hostIDs))
+	for _, id := range hostIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ch, err := s.CorraldHostByID(ctx, id)
+		if err != nil {
+			continue
+		}
+		changed := false
+		for _, r := range releases {
+			if r > 0 && !slices.Contains(ch.FailedReleases, r) {
+				ch.FailedReleases = append(ch.FailedReleases, r)
+				changed = true
+			}
+		}
+		if changed {
+			b, _ := json.Marshal(ch.FailedReleases)
+			_, _ = s.db.ExecContext(ctx,
+				`UPDATE corrald_hosts SET failed_releases_json = ?, updated_at = ? WHERE host_id = ?`,
+				string(b), now, id)
+		}
+	}
+	return nil
+}
+
+// UpdateCorraldCrashWindowForHosts persists post-update crash-loop rollback
+// tracking fields strictly for the specified host IDs belonging to the same
+// daemon instance.
+func (s *Store) UpdateCorraldCrashWindowForHosts(
+	ctx context.Context,
+	hostIDs []int64,
+	readyAt int64,
+	targetVer string,
+	targetRel int64,
+	fromVer string,
+	fromRel int64,
+	fromTarget string,
+	crashCount int,
+) error {
+	if len(hostIDs) == 0 {
+		return nil
+	}
+	now := s.unix()
+	seen := make(map[int64]struct{}, len(hostIDs))
+	for _, id := range hostIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts SET
+				updated_from_ver = ?, updated_from_rel = ?, updated_from_target = ?,
+				update_target_ver = ?, update_target_rel = ?, update_ready_at = ?,
+				update_crash_count = ?, updated_at = ?
+			WHERE host_id = ?`,
+			fromVer, fromRel, fromTarget, targetVer, targetRel, readyAt, crashCount, now, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CorraldResetByBinding resets all corrald_hosts rows sharing (fingerprint, username)
 // or pending removal for that account to 'off' after an uninstall removes the shared
 // daemon on the host.

@@ -800,3 +800,57 @@ func TestPaneLockMutualExclusionAcrossDirTransitions(t *testing.T) {
 		}
 	})
 }
+
+func TestPaneLockRejectsReaderlessFIFO(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	dir := t.TempDir()
+	lockName := PaneLockFilename("tmux", "%77")
+	fifoPath := filepath.Join(dir, lockName)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	// Opening a readerless FIFO must fail immediately without blocking.
+	openDone := make(chan bool, 1)
+	go func() {
+		fd, ok := openSharedPaneLockFile(dir, lockName, uid)
+		if ok {
+			_ = unix.Close(fd)
+		}
+		openDone <- ok
+	}()
+	select {
+	case ok := <-openDone:
+		if ok {
+			t.Fatal("openSharedPaneLockFile accepted readerless FIFO")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("openSharedPaneLockFile blocked on readerless FIFO")
+	}
+
+	// acquirePaneLock must skip the FIFO directory without blocking and fall
+	// back cleanly to the second valid directory.
+	stateDir := t.TempDir()
+	ps := NewPaneSender(nil, nil, nil, nil)
+	ps.SetLockDirsForTest(dir, stateDir)
+	ps.SetLockTimeoutForTest(300 * time.Millisecond)
+
+	acqDone := make(chan func(), 1)
+	go func() {
+		rel, ok := ps.acquirePaneLock(context.Background(), "tmux", "%77")
+		if ok {
+			acqDone <- rel
+			return
+		}
+		acqDone <- nil
+	}()
+	select {
+	case rel := <-acqDone:
+		if rel == nil {
+			t.Fatal("acquirePaneLock failed instead of skipping FIFO dir and using stateDir")
+		}
+		rel()
+	case <-time.After(1 * time.Second):
+		t.Fatal("acquirePaneLock blocked on readerless FIFO")
+	}
+}

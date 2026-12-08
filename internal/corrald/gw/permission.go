@@ -259,47 +259,104 @@ func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *pr
 		m.mu.Unlock()
 		return
 	}
+	sc.mu.Lock()
+	if sc.permSyncRunning {
+		// Coalesce overlapping overflow/reconnect sync triggers on the same
+		// connection into a single follow-up sync once the current one ends.
+		sc.permSyncPending = true
+		sc.permSyncClient = client
+		sc.permSyncHello = hello
+		sc.mu.Unlock()
+		m.mu.Unlock()
+		return
+	}
+	sc.permSyncRunning = true
+	sc.permSyncPending = false
+	sc.permSyncClient = client
+	sc.permSyncHello = hello
+	sc.mu.Unlock()
 	m.wg.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		var syncSeq uint64
-		if beginFn != nil {
-			syncSeq = beginFn()
-		}
-		ctx, cancel := context.WithTimeout(m.bgCtx, 5*time.Second)
-		defer cancel()
-		reqs, err := client.PermissionList(ctx)
-		if err != nil {
-			return
-		}
-		sc.mu.Lock()
-		stillActive := sc.client == client && !client.Closed()
-		refs := sc.hostRefsSnapshotLocked(false)
-		sc.mu.Unlock()
-		if !stillActive || len(refs) == 0 {
-			return
-		}
-		var ocAllowedRefs, ocDeniedRefs []HostUserRef
-		for _, ref := range refs {
-			if ref.UserID > 0 && ref.HostID > 0 && m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
-				ocAllowedRefs = append(ocAllowedRefs, ref)
-			} else {
-				ocDeniedRefs = append(ocDeniedRefs, ref)
+		curClient, curHello := client, hello
+		for {
+			m.runOnePermissionSync(sc, curClient, curHello, beginFn, fn)
+			sc.mu.Lock()
+			if !sc.permSyncPending {
+				sc.permSyncRunning = false
+				sc.mu.Unlock()
+				return
 			}
-		}
-		if len(ocAllowedRefs) > 0 {
-			fn(ocAllowedRefs, reqs, syncSeq)
-		}
-		if len(ocDeniedRefs) > 0 {
-			nonOC := make([]proto.PermissionRequestInfo, 0, len(reqs))
-			for _, req := range reqs {
-				if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
-					continue
-				}
-				nonOC = append(nonOC, req)
+			nextClient := sc.permSyncClient
+			nextHello := sc.permSyncHello
+			if sc.client != nil && !sc.client.Closed() && nextClient != sc.client {
+				nextClient = sc.client
+				nextHello = sc.hello
 			}
-			fn(ocDeniedRefs, nonOC, syncSeq)
+			sc.permSyncPending = false
+			sc.mu.Unlock()
+			m.mu.Lock()
+			closed := m.closed
+			m.mu.Unlock()
+			if closed || nextClient == nil || nextClient.Closed() || nextHello == nil {
+				sc.mu.Lock()
+				sc.permSyncRunning = false
+				sc.mu.Unlock()
+				return
+			}
+			curClient, curHello = nextClient, nextHello
 		}
 	}()
+}
+
+func (m *Manager) runOnePermissionSync(
+	sc *sharedConn,
+	client *Client,
+	hello *proto.HelloResult,
+	beginFn func() uint64,
+	fn func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64),
+) {
+	if hello == nil ||
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode)) {
+		return
+	}
+	var syncSeq uint64
+	if beginFn != nil {
+		syncSeq = beginFn()
+	}
+	ctx, cancel := context.WithTimeout(m.bgCtx, 5*time.Second)
+	defer cancel()
+	reqs, err := client.PermissionList(ctx)
+	if err != nil {
+		return
+	}
+	sc.mu.Lock()
+	stillActive := sc.client == client && !client.Closed()
+	refs := sc.hostRefsSnapshotLocked(false)
+	sc.mu.Unlock()
+	if !stillActive || len(refs) == 0 {
+		return
+	}
+	var ocAllowedRefs, ocDeniedRefs []HostUserRef
+	for _, ref := range refs {
+		if ref.UserID > 0 && ref.HostID > 0 && m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
+			ocAllowedRefs = append(ocAllowedRefs, ref)
+		} else {
+			ocDeniedRefs = append(ocDeniedRefs, ref)
+		}
+	}
+	if len(ocAllowedRefs) > 0 {
+		fn(ocAllowedRefs, reqs, syncSeq)
+	}
+	if len(ocDeniedRefs) > 0 {
+		nonOC := make([]proto.PermissionRequestInfo, 0, len(reqs))
+		for _, req := range reqs {
+			if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+				continue
+			}
+			nonOC = append(nonOC, req)
+		}
+		fn(ocDeniedRefs, nonOC, syncSeq)
+	}
 }

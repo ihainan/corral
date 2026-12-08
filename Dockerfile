@@ -25,7 +25,7 @@ RUN case "${RELEASE}" in ''|*[!0-9]*) echo "RELEASE build-arg must be a positive
  && mkdir -p /corrald/linux-amd64 /corrald/linux-arm64 \
  && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE} -X main.commit=${COMMIT}" -o /corrald/linux-amd64/corrald ./cmd/corrald \
  && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE} -X main.commit=${COMMIT}" -o /corrald/linux-arm64/corrald ./cmd/corrald \
- && /corrald/linux-${BUILDARCH}/corrald manifest > /corrald/manifest.json
+ && /corrald/linux-${BUILDARCH}/corrald manifest --bind-dir /corrald > /corrald/manifest.json
 
 # Download and SHA-256 verify pinned official herdr binaries for one-click host installation.
 FROM --platform=$BUILDPLATFORM alpine:3.24 AS herdr

@@ -78,7 +78,7 @@ func openValidatedLockDirStat(dir string, uid uint32) (int, unix.Stat_t, bool) {
 	if dir == "" {
 		return -1, zero, false
 	}
-	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, zero, false
 	}
@@ -105,7 +105,7 @@ func openLockFileInDirStat(dirFD int, filename string, uid uint32) (int, unix.St
 	if filename == "" || strings.Contains(filename, "/") {
 		return -1, zero, false
 	}
-	fd, err := unix.Openat(dirFD, filename, unix.O_CREAT|unix.O_WRONLY|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Openat(dirFD, filename, unix.O_CREAT|unix.O_WRONLY|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return -1, zero, false
 	}
@@ -153,6 +153,9 @@ func (ps *PaneSender) acquireOneDirPaneLock(
 	heldDirs map[lockDevIno]struct{},
 ) (fd int, dirID lockDevIno, acquired bool, timedOut bool) {
 	for attempt := 0; attempt < paneFlockMaxInodeRetries; attempt++ {
+		if ctx.Err() != nil || time.Until(deadline) <= 0 {
+			return -1, lockDevIno{}, false, true
+		}
 		dirFD, dirSt, ok := openValidatedLockDirStat(dir, ps.uid)
 		if !ok {
 			return -1, lockDevIno{}, false, false

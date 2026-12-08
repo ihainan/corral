@@ -440,9 +440,10 @@ func StageAndInstallWithRetry(
 
 	cleanupStage := func() []LeftItem {
 		// Fix12 Item #2: NEVER execute stageBin unless its SHA-256 readback has
-		// already been verified against bin.SHA256. Always prefer the already-
-		// installed verified host binary; if none is available, leave the stage
-		// for the next verified run and report it as a leftover.
+		// already been verified against bin.SHA256. Prefer the already-installed
+		// verified host binary; if no verified binary is available, remove only
+		// our owned staged binary and empty stage-<op> directory safely via SFTP
+		// (Lstat-verified, non-recursive, never executing stageBin).
 		fallbackBin := ""
 		if stageVerified {
 			fallbackBin = stageBin
@@ -451,14 +452,21 @@ func StageAndInstallWithRetry(
 		defer cancel()
 		r, err := runSSH(cctx, c, CleanStageCommand(probe.CurrentBin, fallbackBin, stageDir, opID), 4096, sshx.ExecOptions{})
 		kv := ParseKeyValues(r.Out)
-		if err != nil || kv["result"] != "ok" {
-			reason := firstNonEmpty(kv["detail"], kv["error"], "cleanup failed")
-			if err != nil && kv["error"] == "" {
-				reason = err.Error()
-			}
-			return []LeftItem{{Path: stageDir, Reason: reason}}
+		if err == nil && kv["result"] == "ok" {
+			return nil
 		}
-		return nil
+		if kv["error"] == "no_verified_binary" {
+			if serr := sftpCleanStageSecure(cctx, c, probe.Home, probe.UIDInt64(), stageDir, stageBin, opID); serr == nil {
+				return nil
+			} else {
+				return []LeftItem{{Path: stageDir, Reason: serr.Error()}}
+			}
+		}
+		reason := firstNonEmpty(kv["detail"], kv["error"], "cleanup failed")
+		if err != nil && kv["error"] == "" {
+			reason = err.Error()
+		}
+		return []LeftItem{{Path: stageDir, Reason: reason}}
 	}
 
 	checkCancel := func() *OpFailure {
@@ -552,9 +560,12 @@ func StageAndInstallWithRetry(
 		return "", cf
 	}
 
-	stRes, stErr := runSSH(ctx, c, SelftestCommand(stageBin), 16<<10, sshx.ExecOptions{})
+	stRes, stErr := runSSH(ctx, c, SelftestCommandWithSHA256(stageBin, bin.SHA256), 16<<10, sshx.ExecOptions{})
 	stFields := ParseKeyValues(stRes.Out)
 	if stErr != nil || stFields["result"] != "ok" {
+		if stFields["error"] == "checksum_mismatch" {
+			stageVerified = false
+		}
 		if isCancelled != nil && isCancelled() {
 			_ = cleanupStage()
 			return "", &OpFailure{Code: "cancelled"}
@@ -590,8 +601,12 @@ func StageAndInstallWithRetry(
 	var inRes sshx.ExecResult
 	var inErr error
 	var inFields map[string]string
+	installOpts := opts
+	if installOpts.ExpectedSHA256 == "" {
+		installOpts.ExpectedSHA256 = bin.SHA256
+	}
 	for attempt := 0; ; attempt++ {
-		inRes, inErr = runSSH(ctx, c, InstallCommand(stageBin, stageDir, opID, gatewayID, byUser, opts), 16<<10, sshx.ExecOptions{})
+		inRes, inErr = runSSH(ctx, c, InstallCommand(stageBin, stageDir, opID, gatewayID, byUser, installOpts), 16<<10, sshx.ExecOptions{})
 		inFields = ParseKeyValues(inRes.Out)
 		if inFields["error"] == proto.ErrBusy && attempt < maxRetries {
 			if waitBusyRetry(ctx, iv, isCancelled) {
@@ -607,6 +622,9 @@ func StageAndInstallWithRetry(
 		return "", &OpFailure{Code: proto.ErrRemoving, MachineID: probe.MachineID, OS: probe.OS, Arch: probe.Arch}
 	}
 	if inErr != nil || inFields["result"] != "ok" {
+		if inFields["error"] == "checksum_mismatch" {
+			stageVerified = false
+		}
 		if isCancelled != nil && isCancelled() {
 			_ = cleanupStage()
 			return "", &OpFailure{Code: "cancelled"}
@@ -778,14 +796,21 @@ func runLibDirReinstallUninstall(ctx context.Context, c *ssh.Client, dist *Dist,
 		defer cancel()
 		r, err := runSSH(cctx, c, CleanStageCommand(probe.CurrentBin, fallbackBin, stageDir, opID), 4096, sshx.ExecOptions{})
 		kv := ParseKeyValues(r.Out)
-		if err != nil || kv["result"] != "ok" {
-			reason := firstNonEmpty(kv["detail"], kv["error"], "cleanup failed")
-			if err != nil && kv["error"] == "" {
-				reason = err.Error()
-			}
-			return []LeftItem{{Path: stageDir, Reason: reason}}
+		if err == nil && kv["result"] == "ok" {
+			return nil
 		}
-		return nil
+		if kv["error"] == "no_verified_binary" {
+			if serr := sftpCleanStageSecure(cctx, c, probe.Home, probe.UIDInt64(), stageDir, stageBin, opID); serr == nil {
+				return nil
+			} else {
+				return []LeftItem{{Path: stageDir, Reason: serr.Error()}}
+			}
+		}
+		reason := firstNonEmpty(kv["detail"], kv["error"], "cleanup failed")
+		if err != nil && kv["error"] == "" {
+			reason = err.Error()
+		}
+		return []LeftItem{{Path: stageDir, Reason: reason}}
 	}
 
 	if err := sftpUploadBinarySecure(ctx, c, bin.Path, probe.Home, probe.UIDInt64(), probe.LibDir, stageDir, stageBin); err != nil {
@@ -808,12 +833,15 @@ func runLibDirReinstallUninstall(ctx context.Context, c *ssh.Client, dist *Dist,
 	var instErr error
 	var instF map[string]string
 	for attempt := 0; ; attempt++ {
-		instRes, instErr = runSSH(ctx, c, InstallForRecoveryCommand(stageBin, stageDir, opID, soleGateway), 16<<10, sshx.ExecOptions{})
+		instRes, instErr = runSSH(ctx, c, InstallForRecoveryCommandWithSHA256(stageBin, stageDir, opID, soleGateway, bin.SHA256), 16<<10, sshx.ExecOptions{})
 		if instErr != nil && !instRes.Ended {
 			cleanupStage()
 			return UninstallOutcome{Result: "pending", Detail: instErr.Error()}
 		}
 		instF = ParseKeyValues(instRes.Out)
+		if instF["error"] == "checksum_mismatch" {
+			stageVerified = false
+		}
 		if instF["error"] == proto.ErrBusy && attempt < maxRetries {
 			if waitBusyRetry(ctx, iv, nil) {
 				continue
@@ -977,6 +1005,8 @@ func classifyWriteErr(err error, code string) string {
 func classifySelftestErr(code, detail string, err error) string {
 	msg := strings.ToLower(code + " " + detail + " " + errStr(err))
 	switch {
+	case code == "checksum_mismatch":
+		return "checksum_mismatch"
 	case code == "noexec", code == "chmod_failed",
 		strings.Contains(msg, "permission denied"),
 		strings.Contains(msg, "read-only"),
@@ -1005,6 +1035,8 @@ func isUnsupportedReplaceFlagErr(code, detail string) bool {
 func classifyInstallErr(code, detail string) string {
 	msg := strings.ToLower(code + " " + detail)
 	switch {
+	case code == "checksum_mismatch":
+		return "checksum_mismatch"
 	case code == proto.ErrRemoving:
 		return proto.ErrRemoving
 	case code == proto.ErrBusy:

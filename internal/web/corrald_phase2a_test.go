@@ -3733,8 +3733,11 @@ func TestCorraldFix12_ChecksumMismatchNeverExecutesStagedBinary(t *testing.T) {
 		if _, err := os.Stat(marker); err == nil {
 			t.Fatalf("Fix12 Item #2 regression: unverified staged binary was executed after checksum_mismatch!")
 		}
-		if len(fail.Left) == 0 {
-			t.Fatalf("expected uncleaned stage dir reported in fail.Left when no verified host binary exists")
+		if len(fail.Left) != 0 {
+			t.Fatalf("expected stage dir cleaned safely via SFTP when no verified host binary exists, got fail.Left=%+v", fail.Left)
+		}
+		if _, err := os.Stat(filepath.Join(probe.StateDir, "stage-1202000000000001")); !os.IsNotExist(err) {
+			t.Fatalf("expected stage-1202000000000001 to be removed after checksum mismatch, stat err=%v", err)
 		}
 	})
 
@@ -3769,8 +3772,11 @@ func TestCorraldFix12_ChecksumMismatchNeverExecutesStagedBinary(t *testing.T) {
 		if _, err := os.Stat(marker); err == nil {
 			t.Fatalf("Fix12 Item #2 regression: unverified recovery binary was executed after checksum mismatch!")
 		}
-		if len(out.Left) == 0 {
-			t.Fatalf("expected uncleaned recovery stage dir reported in out.Left, got %+v", out)
+		if len(out.Left) != 0 {
+			t.Fatalf("expected recovery stage dir cleaned safely via SFTP on checksum mismatch, got out.Left=%+v", out.Left)
+		}
+		if _, err := os.Stat(filepath.Join(probe.StateDir, "stage-1202000000000002")); !os.IsNotExist(err) {
+			t.Fatalf("expected stage-1202000000000002 to be removed after recovery checksum mismatch, stat err=%v", err)
 		}
 	})
 }

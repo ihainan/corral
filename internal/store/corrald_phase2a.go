@@ -836,3 +836,56 @@ func (s *Store) CorraldResetByBindingIfIdle(ctx context.Context, fingerprint, us
 		s.unix(), fingerprint, username, acctKey, allowedOpID, allowedOpID)
 	return err
 }
+
+// CorraldResetHostsIfIdle conditionally resets ONLY the specified hostIDs (plus
+// any row explicitly holding allowedOpID when non-empty, or already marked
+// removing/remove_pending for pendingRemoveAcct when non-empty) to 'off' when
+// idle or owned by allowedOpID. Independent running/stopped/lost instances
+// sharing (fingerprint, username) are never modified.
+func (s *Store) CorraldResetHostsIfIdle(ctx context.Context, hostIDs []int64, allowedOpID, pendingRemoveAcct string) error {
+	now := s.unix()
+	seen := make(map[int64]struct{}, len(hostIDs))
+	for _, hid := range hostIDs {
+		if hid <= 0 {
+			continue
+		}
+		if _, dup := seen[hid]; dup {
+			continue
+		}
+		seen[hid] = struct{}{}
+		if err := s.ResetCorraldHostOffIfIdle(ctx, hid, allowedOpID); err != nil {
+			return err
+		}
+	}
+	if allowedOpID != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE active_op_id = ?`,
+			now, allowedOpID); err != nil {
+			return err
+		}
+	}
+	if pendingRemoveAcct != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE corrald_hosts
+			SET state = 'off', version = '', release = 0, socket_path = '', files_json = '[]',
+			    paused_users_json = '[]', failed_releases_json = '[]', active_op_id = '',
+			    pending_remove_account = '',
+			    updated_from_ver = '', updated_from_rel = 0, updated_from_target = '',
+			    update_target_ver = '', update_target_rel = 0, update_ready_at = 0, update_crash_count = 0,
+			    last_error = '', restart_count = 0, updated_at = ?
+			WHERE pending_remove_account = ?
+			  AND state IN ('removing', 'remove_pending')
+			  AND (active_op_id = '' OR (? != '' AND active_op_id = ?))`,
+			now, pendingRemoveAcct, allowedOpID, allowedOpID); err != nil {
+			return err
+		}
+	}
+	return nil
+}

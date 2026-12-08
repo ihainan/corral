@@ -436,9 +436,12 @@ func decodePermLaunchPayload(body []byte) (permLaunchTarget, bool) {
 }
 
 const (
-	// Gateway-independent pending approval limits (matches host corrald cap of 32).
-	maxGatewayPendingPerHost    = 32
-	maxGatewayPendingPerSession = 32
+	// Gateway-independent pending approval limits (matches host corrald cap of 32
+	// plus a per-host total byte cap so a single remote host cannot grow gateway
+	// memory unboundedly via maximal RPC frames).
+	maxGatewayPendingPerHost      = 32
+	maxGatewayPendingPerSession   = 32
+	maxGatewayPendingBytesPerHost = 2 << 20 // 2 MiB total pending payload bytes per host
 
 	// Retention and hard cap for deleted-host tombstones in permHookStore.
 	deletedHostTTL        = time.Hour
@@ -451,18 +454,19 @@ const (
 // only (including in-process tmux $N/%N upgrades); routing verifies and decodes
 // tokens statelessly via signer so tokens survive gateway restarts.
 type permHookStore struct {
-	mu                   sync.Mutex
-	signer               permTokenMAC
-	seq                  uint64
-	launches             map[string]permLaunchTarget // bounded cache only; not required for routing
-	buckets              map[permScopeKey]*permHostBucket
-	deletedHosts         map[permScopeKey]time.Time // hosts removed via forgetHost; bounded and expired after deletedHostTTL
-	forgottenUserSeq     map[int64]uint64           // seq at last forgetUser(ownerID); older sync snapshots are ignored
-	maxPendingPerHost    int                        // overrideable in tests; defaults to maxGatewayPendingPerHost
-	maxPendingPerSession int                        // overrideable in tests; defaults to maxGatewayPendingPerSession
-	overflowRetryDelay   time.Duration              // overrideable in tests; defaults to 500ms
-	overflowReleaseFn    func(ctx context.Context, ownerID, hostID int64, reqID string) error
-	nowFn                func() time.Time
+	mu                     sync.Mutex
+	signer                 permTokenMAC
+	seq                    uint64
+	launches               map[string]permLaunchTarget // bounded cache only; not required for routing
+	buckets                map[permScopeKey]*permHostBucket
+	deletedHosts           map[permScopeKey]time.Time // hosts removed via forgetHost; bounded and expired after deletedHostTTL
+	forgottenUserSeq       map[int64]uint64           // seq at last forgetUser(ownerID); older sync snapshots are ignored
+	maxPendingPerHost      int                        // overrideable in tests; defaults to maxGatewayPendingPerHost
+	maxPendingPerSession   int                        // overrideable in tests; defaults to maxGatewayPendingPerSession
+	maxPendingBytesPerHost int                        // overrideable in tests; defaults to maxGatewayPendingBytesPerHost
+	overflowRetryDelay     time.Duration              // overrideable in tests; defaults to 500ms
+	overflowReleaseFn      func(ctx context.Context, ownerID, hostID int64, reqID string) error
+	nowFn                  func() time.Time
 }
 
 func (p *permHookStore) hostPendingCap() int {
@@ -477,6 +481,36 @@ func (p *permHookStore) sessionPendingCap() int {
 		return p.maxPendingPerSession
 	}
 	return maxGatewayPendingPerSession
+}
+
+func (p *permHookStore) hostPendingByteCap() int {
+	if p != nil && p.maxPendingBytesPerHost > 0 {
+		return p.maxPendingBytesPerHost
+	}
+	return maxGatewayPendingBytesPerHost
+}
+
+func estimatePermReqBytes(req proto.PermissionRequestInfo) int {
+	return len(req.ID) +
+		len(req.AgentKind) +
+		len(req.Kind) +
+		len(req.LaunchToken) +
+		len(req.SessionID) +
+		len(req.TranscriptPath) +
+		len(req.CWD) +
+		len(req.PromptID) +
+		len(req.PermissionMode) +
+		len(req.ToolName) +
+		len(req.ToolInput) +
+		len(req.PermissionSuggestions) +
+		len(req.AgentID) +
+		len(req.AgentType)
+}
+
+func stripPermReqPayloads(req proto.PermissionRequestInfo) proto.PermissionRequestInfo {
+	req.ToolInput = nil
+	req.PermissionSuggestions = nil
+	return req
 }
 
 func permSessionCapKey(req proto.PermissionRequestInfo) string {
@@ -597,7 +631,7 @@ func (p *permHookStore) beginOverflowRelease(ownerID, hostID int64, req proto.Pe
 		return true, false
 	}
 	b.overflowReleasing[req.ID] = permOverflowReleaseState{
-		req:      req,
+		req:      stripPermReqPayloads(req),
 		reason:   reason,
 		started:  now,
 		inFlight: true,
@@ -652,23 +686,39 @@ func (p *permHookStore) isOverflowResolved(ownerID, hostID int64, reqID string) 
 	return false
 }
 
-func (p *permHookStore) checkPendingCapLocked(b *permHostBucket, req proto.PermissionRequestInfo) string {
+func (p *permHookStore) checkPendingCapLocked(b *permHostBucket, req proto.PermissionRequestInfo, replacingID string) string {
 	if b == nil {
 		return ""
 	}
-	if len(b.pending) >= p.hostPendingCap() {
-		return "host_pending_cap"
-	}
-	sessCap := p.sessionPendingCap()
-	key := permSessionCapKey(req)
-	count := 0
-	for _, ent := range b.pending {
-		if permSessionCapKey(ent.req) == key {
-			count++
-			if count >= sessCap {
-				return "session_pending_cap"
+	if replacingID == "" {
+		if len(b.pending) >= p.hostPendingCap() {
+			return "host_pending_cap"
+		}
+		sessCap := p.sessionPendingCap()
+		key := permSessionCapKey(req)
+		count := 0
+		for _, ent := range b.pending {
+			if permSessionCapKey(ent.req) == key {
+				count++
+				if count >= sessCap {
+					return "session_pending_cap"
+				}
 			}
 		}
+	}
+	byteCap := p.hostPendingByteCap()
+	totalBytes := estimatePermReqBytes(req)
+	for id, ent := range b.pending {
+		if id == replacingID {
+			continue
+		}
+		totalBytes += estimatePermReqBytes(ent.req)
+		if totalBytes > byteCap {
+			return "host_pending_bytes_cap"
+		}
+	}
+	if totalBytes > byteCap {
+		return "host_pending_bytes_cap"
 	}
 	return ""
 }
@@ -1296,12 +1346,15 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 		delete(b.resolved, req.ID)
 	}
 	if prev, existed := b.pending[req.ID]; existed {
+		if reason := p.checkPendingCapLocked(b, req, req.ID); reason != "" {
+			return false, false, reason
+		}
 		prev.req = req
 		prev.target = target
 		b.pending[req.ID] = prev
 		return true, false, ""
 	}
-	if reason := p.checkPendingCapLocked(b, req); reason != "" {
+	if reason := p.checkPendingCapLocked(b, req, ""); reason != "" {
 		return false, false, reason
 	}
 	p.seq++
@@ -1452,12 +1505,16 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			delete(b.resolved, id)
 		}
 		if prev, existed := b.pending[id]; existed {
+			if capReason := p.checkPendingCapLocked(b, item.req, id); capReason != "" {
+				overflow = append(overflow, permSyncOverflow{req: item.req, reason: capReason})
+				continue
+			}
 			prev.req = item.req
 			prev.target = item.target
 			b.pending[id] = prev
 			continue
 		}
-		if capReason := p.checkPendingCapLocked(b, item.req); capReason != "" {
+		if capReason := p.checkPendingCapLocked(b, item.req, ""); capReason != "" {
 			overflow = append(overflow, permSyncOverflow{req: item.req, reason: capReason})
 			continue
 		}

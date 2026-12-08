@@ -5,6 +5,8 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -47,7 +49,7 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 	case "version":
 		return cmdVersion(build, stdout)
 	case "manifest":
-		return cmdManifest(build, stdout)
+		return cmdManifest(rest, build, stdout)
 	case "changelog":
 		return cmdChangelog(stdout)
 	case "selftest":
@@ -183,8 +185,50 @@ func cmdVersion(build proto.BuildInfo, stdout io.Writer) int {
 	return 0
 }
 
-func cmdManifest(build proto.BuildInfo, stdout io.Writer) int {
-	b, err := proto.MarshalManifest(daemonManifest(build))
+type boundManifestFile struct {
+	proto.Manifest
+	BinarySHA256 map[string]string `json:"binary_sha256,omitempty"`
+}
+
+func cmdManifest(args []string, build proto.BuildInfo, stdout io.Writer) int {
+	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindDir := fs.String("bind-dir", "", "optional dist directory containing linux-<arch>/corrald binaries to bind by SHA-256")
+	if err := fs.Parse(args); err != nil {
+		writeErr(stdout, "invalid_args", err.Error())
+		return 2
+	}
+	mf := daemonManifest(build)
+	if strings.TrimSpace(*bindDir) == "" {
+		b, err := proto.MarshalManifest(mf)
+		if err != nil {
+			writeErr(stdout, "manifest_failed", err.Error())
+			return 1
+		}
+		_, _ = stdout.Write(append(b, '\n'))
+		return 0
+	}
+	hashes := make(map[string]string, 2)
+	for _, arch := range []string{"amd64", "arm64"} {
+		p := filepath.Join(*bindDir, "linux-"+arch, "corrald")
+		f, err := os.Open(p)
+		if err != nil {
+			writeErr(stdout, "manifest_failed", fmt.Sprintf("open %s: %v", p, err))
+			return 1
+		}
+		h := sha256.New()
+		_, cerr := io.Copy(h, f)
+		_ = f.Close()
+		if cerr != nil {
+			writeErr(stdout, "manifest_failed", fmt.Sprintf("hash %s: %v", p, cerr))
+			return 1
+		}
+		hashes[arch] = hex.EncodeToString(h.Sum(nil))
+	}
+	b, err := json.Marshal(boundManifestFile{
+		Manifest:     mf,
+		BinarySHA256: hashes,
+	})
 	if err != nil {
 		writeErr(stdout, "manifest_failed", err.Error())
 		return 1
@@ -273,9 +317,15 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	by := fs.String("by", "", "enabling user")
 	upgrade := fs.Bool("upgrade", false, "stage new version without switching symlink")
 	replace := fs.Bool("replace", false, "switch shared symlink to this version even if its release is lower")
+	expectedSHA := fs.String("sha256", "", "optional expected SHA-256 hex digest of the staged binary")
 	forUninstallRecovery := fs.Bool("for-uninstall-recovery", false, "internal: place binary in lib dir for locked uninstall recovery when removing tombstone exists")
 	if err := fs.Parse(args); err != nil {
 		writeErr(stdout, "invalid_args", err.Error())
+		return 2
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(*expectedSHA))
+	if wantSHA != "" && !isHexSHA256(wantSHA) {
+		writeErr(stdout, "invalid_args", "invalid --sha256 digest")
 		return 2
 	}
 	if *replace && (*upgrade || *forUninstallRecovery) {
@@ -509,7 +559,12 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 			return 1
 		}
 		dstBin := filepath.Join(verDir, "corrald")
-		if err := copyBinaryAtomic(srcPath, dstBin); err != nil {
+		if err := copyBinaryAtomic(srcPath, dstBin, wantSHA, layout.UID); err != nil {
+			if errors.Is(err, errChecksumMismatch) {
+				_ = RemoveOwned(layout, OwnedRemoveStageDir, expectedStage, nil)
+				writeErr(stdout, "checksum_mismatch", err.Error())
+				return 1
+			}
 			writeErr(stdout, "copy_failed", err.Error())
 			return 1
 		}
@@ -573,7 +628,12 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 		return 1
 	}
 	dstBin := filepath.Join(verDir, "corrald")
-	if err := copyBinaryAtomic(srcPath, dstBin); err != nil {
+	if err := copyBinaryAtomic(srcPath, dstBin, wantSHA, layout.UID); err != nil {
+		if errors.Is(err, errChecksumMismatch) {
+			_ = RemoveOwned(layout, OwnedRemoveStageDir, expectedStage, nil)
+			writeErr(stdout, "checksum_mismatch", err.Error())
+			return 1
+		}
 		writeErr(stdout, "copy_failed", err.Error())
 		return 1
 	}
@@ -729,16 +789,36 @@ func cmdInstall(args []string, build proto.BuildInfo, stdout io.Writer) int {
 	return 0
 }
 
-func copyBinaryAtomic(src, dst string) error {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+var errChecksumMismatch = errors.New("staged binary checksum mismatch")
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func copyBinaryAtomic(src, dst, expectedSHA256 string, expectedUID uint32) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if info, err := in.Stat(); err != nil {
+	info, err := in.Stat()
+	if err != nil {
 		return err
-	} else if !info.Mode().IsRegular() {
+	}
+	if !info.Mode().IsRegular() {
 		return fmt.Errorf("source binary %s is not a regular file", src)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != expectedUID {
+		return fmt.Errorf("source binary %s is not owned by uid %d", src, expectedUID)
 	}
 
 	dir := filepath.Dir(dst)
@@ -760,9 +840,17 @@ func copyBinaryAtomic(src, dst string) error {
 		_ = out.Close()
 		_ = os.Remove(tmp)
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
 		cleanup()
 		return err
+	}
+	if expectedSHA256 != "" {
+		got := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(got, expectedSHA256) {
+			cleanup()
+			return fmt.Errorf("%w: got %s, want %s", errChecksumMismatch, got, expectedSHA256)
+		}
 	}
 	if err := out.Sync(); err != nil {
 		cleanup()

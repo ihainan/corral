@@ -257,20 +257,23 @@ type HelloParams struct {
 // missed while frozen. Gateways must treat any unacknowledged write from an
 // earlier epoch as outcome-unknown and never retry it with the same op_id.
 type HelloResult struct {
-	Version       string       `json:"version"`
-	Release       int64        `json:"release"`
-	Commit        string       `json:"commit"`
-	Protocol      int          `json:"protocol"`
-	Epoch         string       `json:"epoch"`
-	Seq           uint64       `json:"seq"`
-	PID           int          `json:"pid"`
-	StartTime     string       `json:"start_time"`
-	Manifest      Manifest     `json:"manifest"`
-	Clients       []ClientInfo `json:"clients"`
-	State         string       `json:"state"`
-	Features      []string     `json:"features,omitempty"`
-	MachineID     string       `json:"machine_id,omitempty"`
-	InstanceToken string       `json:"instance_token,omitempty"`
+	Version          string       `json:"version"`
+	Release          int64        `json:"release"`
+	Commit           string       `json:"commit"`
+	Protocol         int          `json:"protocol"`
+	Epoch            string       `json:"epoch"`
+	Seq              uint64       `json:"seq"`
+	PID              int          `json:"pid"`
+	StartTime        string       `json:"start_time"`
+	Manifest         Manifest     `json:"manifest"`
+	Clients          []ClientInfo `json:"clients"`
+	State            string       `json:"state"`
+	Features         []string     `json:"features,omitempty"`
+	MachineID        string       `json:"machine_id,omitempty"`
+	InstanceToken    string       `json:"instance_token,omitempty"`
+	BootID           string       `json:"boot_id,omitempty"`
+	Hostname         string       `json:"hostname,omitempty"`
+	RuntimeTokenPath string       `json:"runtime_token_path,omitempty"`
 }
 
 // HasFeature reports whether the daemon advertised feature in HelloResult.

@@ -113,10 +113,16 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	}
 
 	userOnOCPIDs := locOpts.OnOpenCodeServicePIDs
-	locOpts.OnOpenCodeServicePIDs = func(pids []int) {
+	userOnOCServers := locOpts.OnOpenCodeServiceServers
+	locOpts.OnOpenCodeServiceServers = func(clientPIDs, serverPIDs []int) {
 		if svc != nil && svc.ocBridge != nil {
-			svc.ocBridge.UpdatePIDs(pids)
+			svc.ocBridge.UpdateServicePIDs(clientPIDs, serverPIDs)
 		}
+		if userOnOCServers != nil {
+			userOnOCServers(clientPIDs, serverPIDs)
+		}
+	}
+	locOpts.OnOpenCodeServicePIDs = func(pids []int) {
 		if userOnOCPIDs != nil {
 			userOnOCPIDs(pids)
 		}
