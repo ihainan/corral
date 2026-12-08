@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-08",
+		Zh: []string{
+			"Claude Code 的「检查你的答案」页面在输入框边框里显示会话名时，不再被当成无法识别的画面而转到终端，可以直接在卡片上提交。",
+		},
+		En: []string{
+			"Claude Code's Review your answers page no longer falls back to the terminal when the session name is shown in the input box border; you can submit it from the card.",
+		},
+	},
+	{
 		Version: "2026-12-07",
 		Zh: []string{
 			"从 Corral 启动的 Claude Code，提问和工具审批直接通过它的审批接口送到网页，卡片显示要批准的全部内容；在终端里先回答，网页上的卡片会自动收起。",
