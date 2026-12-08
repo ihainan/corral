@@ -1212,18 +1212,11 @@ func (m *Manager) getColdStartPending(hostID int64) *coldStartPending {
 	return cp
 }
 
-// computeHostScopeConsent computes the single authoritative high-risk scope
-// consent delta and matching target manifest hash for a single host from its
-// own consented manifest record. Never reuses another host's cached delta.
-func (m *Manager) computeHostScopeConsent(
-	ch *store.CorraldHost,
-	liveHello *proto.HelloResult,
-	dist *Dist,
-	extraFailed []int64,
-) *hostScopeConsent {
-	return m.computeHostScopeConsentForArch(ch, liveHello, dist, extraFailed, "")
-}
-
+// computeHostScopeConsentForArch computes the single authoritative high-risk
+// scope consent delta and matching target manifest hash for a single host from
+// its own consented manifest record, checking dist manifest binding against
+// targetArch (or all arches when targetArch is empty). Never reuses another
+// host's cached delta.
 func (m *Manager) computeHostScopeConsentForArch(
 	ch *store.CorraldHost,
 	liveHello *proto.HelloResult,

@@ -1252,11 +1252,43 @@ func TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach(t *testi
 	}
 
 	// 3. Remove instance-token file before Carol's first login -> Carol cannot verify
-	// token, so Carol MUST get her own dedicated connection and still reach running!=nil.
+	// token, so Carol MUST NOT inherit Alice's peer authorization on first login
+	// (stays off, SharedConnCount remains 1). Once Carol has her own per-host
+	// confirmation record and connects while the token is still unreadable, Carol
+	// MUST NOT share Alice's connection and MUST reach running!=nil on her own
+	// dedicated connection (SharedConnCount == 2).
 	if err := os.Remove(tokPath); err != nil {
 		t.Fatal(err)
 	}
 	carolHost, _ := createAndPinHost(t, carol, srv, "r3-carol")
+	time.Sleep(150 * time.Millisecond)
+	stCarolUnconsented := carol.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", carolHost), nil).json()
+	if stCarolUnconsented["state"] != "off" || stCarolUnconsented["running"] != nil || stCarolUnconsented["users"] != nil || stCarolUnconsented["consent"] != nil {
+		t.Fatalf("unconsented Carol with unreadable token inherited peer consent/metadata: %v", stCarolUnconsented)
+	}
+	if n := h.srv.CorraldManager().SharedConnCount(); n != 1 {
+		t.Fatalf("SharedConnCount after unconsented Carol unreadable-token login = %d, want 1", n)
+	}
+	if _, err := h.store.CorraldHostByID(ctx, carolHost); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no corrald_hosts row for unconsented Carol with unreadable token, got err=%v", err)
+	}
+
+	// Now give Carol her own per-host confirmation record while instance-token is
+	// still removed and open a session -> Carol gets a dedicated isolated connection
+	// and reaches running!=nil without ever showing state=running with running==nil.
+	carolUID := int64(carol.do("GET", "/api/me", nil).json()["id"].(float64))
+	hkC, err := h.store.HostKey(ctx, carolUID, carolHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.UpsertCorraldHost(ctx, &store.CorraldHost{
+		HostID: carolHost, State: gw.StateStopped, ConsentBy: &carolUID, ConsentAt: time.Now().Unix(),
+		BoundFingerprint: hkC.Fingerprint, BoundUsername: "alice", BoundGateway: "gw-r3.local",
+		ManifestJSON: string(mb), Version: "0.3.2", Release: 2000, MachineID: midShort, SocketPath: sockPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, carol.do("POST", "/api/sessions", map[string]any{"host_id": carolHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "carol consented connect")
 	deadline = time.Now().Add(10 * time.Second)
 	var stCarolOK map[string]any
 	for time.Now().Before(deadline) {
@@ -1271,7 +1303,7 @@ func TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach(t *testi
 		time.Sleep(10 * time.Millisecond)
 	}
 	if stCarolOK == nil {
-		t.Fatal("timed out waiting for Carol (unreadable token) to reach running with dedicated conn")
+		t.Fatal("timed out waiting for consented Carol (unreadable token) to reach running with dedicated conn")
 	}
 	if n := h.srv.CorraldManager().SharedConnCount(); n != 2 {
 		t.Fatalf("SharedConnCount after Carol unreadable-token login = %d, want 2 (1 shared + 1 isolated)", n)

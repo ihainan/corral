@@ -24,17 +24,30 @@ func TestLoadDistMissingAndValid(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	hashes := make(map[string]string, len(SupportedArches))
 	for _, arch := range SupportedArches {
 		p := filepath.Join(dir, "linux-"+arch, "corrald")
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte("binary-"+arch), 0o755); err != nil {
+		data := []byte("binary-" + arch)
+		if err := os.WriteFile(p, data, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		sum, err := hashFileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes[arch] = sum
 	}
-	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
-	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), mb, 0o644); err != nil {
+	boundManifest, err := json.Marshal(distManifestFile{
+		Manifest:     proto.DefaultManifest(),
+		BinarySHA256: hashes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), boundManifest, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "version.json"), []byte(`{"version":"0.4.0","release":1700000000,"commit":"abc123","protocol":1}`), 0o644); err != nil {
@@ -50,6 +63,9 @@ func TestLoadDistMissingAndValid(t *testing.T) {
 	}
 	if dist.ManifestHash == "" {
 		t.Fatal("expected non-empty ManifestHash")
+	}
+	if !dist.ManifestVerifiedForArch("amd64") || !dist.ManifestVerifiedForArch("arm64") || !dist.ManifestVerifiedForArch("") {
+		t.Fatalf("expected bound manifest.json to verify both arches: %+v", dist.Binaries)
 	}
 	if b, ok := dist.Binary("amd64"); !ok || len(b.SHA256) != 64 {
 		t.Fatalf("unexpected amd64 binary: %+v %v", b, ok)

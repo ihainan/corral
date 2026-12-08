@@ -84,6 +84,18 @@ func buildTestCorraldDist(t *testing.T) (v1Dir, v2Dir string) {
 				corraldBinErr = err
 				return
 			}
+			// Generate a binary-bound manifest.json matching Makefile/Dockerfile
+			// so LoadDist cryptographically verifies both architectures.
+			mCmd := exec.Command(nativeBin, "manifest", "--bind-dir", dir)
+			mOut, err := mCmd.CombinedOutput()
+			if err != nil {
+				corraldBinErr = fmt.Errorf("generate bound manifest.json for %s: %v\n%s", spec.ver, err, mOut)
+				return
+			}
+			if err := os.WriteFile(filepath.Join(dir, "manifest.json"), mOut, 0o644); err != nil {
+				corraldBinErr = err
+				return
+			}
 		}
 	})
 	if corraldBinErr != nil {
