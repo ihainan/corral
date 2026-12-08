@@ -165,3 +165,80 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 	})
 	mustStatus(t, r, 200, "other user unaffected by admin rate limit")
 }
+
+func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
+	h := newHarness(t)
+	var logBuf bytes.Buffer
+	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	now := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	h.srv.screenFallbacks.nowFn = func() time.Time { return now }
+
+	admin := h.admin()
+
+	// Item 6a: punctuation-only secrets and path punctuation (./_) must be folded to '#'.
+	if got := foldShapeLine("!@#$%^&*./_-+=?"); got != "###############" {
+		t.Fatalf("foldShapeLine punctuation = %q, want %q", got, "###############")
+	}
+	if got := foldShapeLine("❯ 1. ./_secret/path"); got != "❯ 9# ###AAAAAA#AAAA" {
+		t.Fatalf("foldShapeLine path = %q, want %q", got, "❯ 9# ###AAAAAA#AAAA")
+	}
+
+	// Item 6b: unknown agent and rule values must be coerced to "other" and never logged verbatim.
+	r1 := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "secret-agent-x",
+		"lines":      12,
+		"rule":       "prod-api-key-1234",
+		"fail_line":  11,
+		"fail_shape": "!@#$%^&* ./_",
+		"shapes":     []string{"❯ 1. !@#$%^&*"},
+	})
+	mustStatus(t, r1, 200, "first unknown-rule fallback")
+	b1 := r1.json()
+	if b1["deduped"] != false {
+		t.Fatalf("expected deduped=false for first request, got %+v", b1)
+	}
+	log1 := logBuf.String()
+	for _, forbidden := range []string{"prod-api-key-1234", "secret-agent-x", "!@#$%^&*", "./_"} {
+		if strings.Contains(log1, forbidden) {
+			t.Fatalf("forbidden raw value %q leaked into log: %s", forbidden, log1)
+		}
+	}
+	if !strings.Contains(log1, "agent=other") || !strings.Contains(log1, "rule=other") {
+		t.Fatalf("expected agent=other and rule=other in log, got: %s", log1)
+	}
+
+	// Item 7: changing arbitrary rule strings with the same shapes must NOT bypass deduplication.
+	logBuf.Reset()
+	r2 := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "another-arbitrary-agent",
+		"lines":      12,
+		"rule":       "bypass-rule-attempt-999",
+		"fail_line":  11,
+		"fail_shape": "!@#$%^&* ./_",
+		"shapes":     []string{"❯ 1. !@#$%^&*"},
+	})
+	mustStatus(t, r2, 200, "second unknown-rule fallback")
+	b2 := r2.json()
+	if b2["shape_hash"] != b1["shape_hash"] {
+		t.Fatalf("expected identical shape_hash for whitelisted-to-other fields: got %v vs %v", b2["shape_hash"], b1["shape_hash"])
+	}
+	if b2["deduped"] != true {
+		t.Fatalf("expected deduped=true when only arbitrary rule/agent changed, got %+v", b2)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected zero additional log output on deduped request, got: %s", logBuf.String())
+	}
+
+	// Verify 1024-entry dedup table cap is still enforced.
+	var tr screenFallbackTracker
+	for i := 0; i < screenFallbackMaxEntries+50; i++ {
+		tr.record(strings.Repeat("a", 8)+string(rune('0'+i%10))+string(rune('a'+(i/10)%26))+string(rune('A'+(i/260)%26)), now)
+	}
+	tr.mu.Lock()
+	gotLen := len(tr.seen)
+	tr.mu.Unlock()
+	if gotLen > screenFallbackMaxEntries {
+		t.Fatalf("dedup map exceeded cap: %d > %d", gotLen, screenFallbackMaxEntries)
+	}
+}

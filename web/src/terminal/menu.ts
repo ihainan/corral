@@ -1,4 +1,13 @@
-import { isDecorativeLine, isPreviewCutLine, isScrollHint, isSolidRuleLine } from './screenDecor'
+import {
+  hasEarlierCursorMenu,
+  isAskKeyHintLine,
+  isDecorativeLine,
+  isPreviewCutLine,
+  isScrollHint,
+  isSolidRuleLine,
+  isStatusFooterLine,
+  isUnindentedSolidPureRule,
+} from './screenDecor'
 
 // The menu an agent asks with, as its screen shows it.
 
@@ -99,7 +108,7 @@ function stripPreviewLine(
 function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
   const l = lines[i]
   if (!l.trim()) return true
-  if (isDecorativeLine(l) || isPreviewCutLine(l) || hintLine.test(l) || keyHint.test(l)) return true
+  if (isDecorativeLine(l) || isStatusFooterLine(l) || isPreviewCutLine(l) || hintLine.test(l) || keyHint.test(l)) return true
   if (!l.includes('❯') && (chatFooterRe.test(l) || notesHintRe.test(l))) return true
   if (i > 0 && notesContRe.test(l) && notesHintRe.test(lines[i - 1])) return true
   if (
@@ -108,9 +117,35 @@ function isTrailingLineBelowPreview(lines: string[], i: number): boolean {
     !menuLine.test(l) &&
     !lines[i - 1].includes('❯') &&
     !menuLine.test(lines[i - 1]) &&
-    keyHint.test(lines[i - 1].trim() + ' ' + l.trim())
+    (keyHint.test(lines[i - 1].trim() + ' ' + l.trim()) ||
+      isAskKeyHintLine(lines[i - 1].trim() + ' ' + l.trim()) ||
+      isAskKeyHintLine(lines[i - 1].trim() + l.trim()))
   ) {
     return true
+  }
+  if (
+    i > 1 &&
+    !l.includes('❯') &&
+    !menuLine.test(l) &&
+    !lines[i - 1].includes('❯') &&
+    !menuLine.test(lines[i - 1]) &&
+    !lines[i - 2].includes('❯') &&
+    !menuLine.test(lines[i - 2])
+  ) {
+    const a = lines[i - 2].trim()
+    const b = lines[i - 1].trim()
+    const c = l.trim()
+    if (
+      a &&
+      b &&
+      c &&
+      (isAskKeyHintLine(`${a} ${b} ${c}`) ||
+        isAskKeyHintLine(`${a}${b}${c}`) ||
+        isAskKeyHintLine(`${a} ${b}${c}`) ||
+        isAskKeyHintLine(`${a}${b} ${c}`))
+    ) {
+      return true
+    }
   }
   if (menuLine.test(l) || submitRowRe.test(l)) return true
   if (moreLine.test(l) && i > 0) {
@@ -231,7 +266,7 @@ export function footerSupportsDigitKeys(footer: string): boolean {
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
-  if (lines.slice(-6).some((l) => describes.test(l))) {
+  if (lines.slice(-10).some((l) => describes.test(l))) {
     const q = readMenu(lines, true, false, false, rawFooter)
     if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit')) return { ...q, asks: true }
   }
@@ -356,15 +391,44 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         !menuLine.test(l) &&
         !lines[end - 2].includes('❯') &&
         !menuLine.test(lines[end - 2]) &&
-        keyHint.test(lines[end - 2].trim() + ' ' + l.trim())
+        (keyHint.test(lines[end - 2].trim() + ' ' + l.trim()) ||
+          isAskKeyHintLine(lines[end - 2].trim() + ' ' + l.trim()) ||
+          isAskKeyHintLine(lines[end - 2].trim() + l.trim()))
       ) {
         end -= 2
         totalSkipped += 2
         footerLimit++
         continue
       }
+      if (
+        end >= 3 &&
+        !l.includes('❯') &&
+        !menuLine.test(l) &&
+        !lines[end - 2].includes('❯') &&
+        !menuLine.test(lines[end - 2]) &&
+        !lines[end - 3].includes('❯') &&
+        !menuLine.test(lines[end - 3])
+      ) {
+        const a = lines[end - 3].trim()
+        const b = lines[end - 2].trim()
+        const c = l.trim()
+        if (
+          a &&
+          b &&
+          c &&
+          (isAskKeyHintLine(`${a} ${b} ${c}`) ||
+            isAskKeyHintLine(`${a}${b}${c}`) ||
+            isAskKeyHintLine(`${a} ${b}${c}`) ||
+            isAskKeyHintLine(`${a}${b} ${c}`))
+        ) {
+          end -= 3
+          totalSkipped += 3
+          footerLimit++
+          continue
+        }
+      }
     }
-    if (!isDecorativeLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
+    if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
     end--
     totalSkipped++
     footerLimit++
@@ -442,6 +506,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   if (submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected) inOrder = false
   if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1 }
+  if (top > 0 && hasEarlierCursorMenu(lines, top)) return { out: [], top: -1 }
   const at = rows.findIndex((r) => r.selected)
   const out: Choice[] = rows.map((r, k) => ({
     key: r.key,
@@ -813,13 +878,32 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
   if (q < 1 || !/[?？]\s*$/.test(lines[q])) return trustPromptBlock(lines, top)
+  const isPermHeadLine = (raw: string): boolean => {
+    if (/^(?:  |\t)/.test(raw)) return false
+    const t = raw.trim()
+    if (!t) return false
+    if (agyReasonHead.test(t) || promptHead.test(t)) return true
+    const m = subagentSuffix.exec(t)
+    return !!m && promptHead.test(t.slice(0, m.index))
+  }
   let start = -1
+  let headStart = -1
   for (let i = q - 1; i >= 0 && q - i <= 200; i--) {
-    if (isSolidRuleLine(lines[i])) {
-      start = i + 1
+    const l = lines[i]
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(l) || (headStart >= 0 && menuLine.test(l))) {
       break
     }
+    if (isUnindentedSolidPureRule(l)) {
+      let firstNonBlank = i + 1
+      while (firstNonBlank < q && !lines[firstNonBlank].trim()) firstNonBlank++
+      if (firstNonBlank < q && isPermHeadLine(lines[firstNonBlank])) {
+        headStart = i + 1
+      } else if (start < 0 && firstNonBlank < q && !/^(?:  |\t)/.test(lines[firstNonBlank])) {
+        start = i + 1
+      }
+    }
   }
+  if (headStart >= 0) start = headStart
   // (Antigravity CLI's permission prompt may have its top rule scrolled off the
   // viewport — or escalated by Auto mode with a "Reason: ..." block right above
   // "Requesting permission for:". Anchor on that line when no rule is above q.)

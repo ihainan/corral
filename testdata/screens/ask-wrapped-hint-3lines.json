@@ -1,0 +1,26 @@
+{
+  "name": "ask-wrapped-hint-3lines",
+  "description": "AskUserQuestion with key-hint footer wrapped across 3 lines on a narrow terminal",
+  "agent": "claude",
+  "kind": "question",
+  "question": "Which action should we take?",
+  "options": [
+    {
+      "n": 1,
+      "label": "Dry run",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Apply changes",
+      "cursor": false
+    },
+    {
+      "n": 3,
+      "label": "Type something.",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

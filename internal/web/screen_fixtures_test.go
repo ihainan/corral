@@ -201,9 +201,11 @@ type frontendFixtureResult struct {
 		Cursor     int                  `json:"cursor"`
 	} `json:"ask_screen"`
 	MenuTS struct {
-		OK      bool                 `json:"ok"`
-		Options []frontendOptionDump `json:"options"`
-		Cursor  int                  `json:"cursor"`
+		OK         bool                 `json:"ok"`
+		Options    []frontendOptionDump `json:"options"`
+		Cursor     int                  `json:"cursor"`
+		PromptHead string               `json:"prompt_head"`
+		PromptBody string               `json:"prompt_body"`
 	} `json:"menu_ts"`
 	NoticeDialog struct {
 		OK      bool   `json:"ok"`
@@ -358,6 +360,14 @@ func TestScreenFixturesConsistency(t *testing.T) {
 					}
 					if fe.AskScreen.Cursor != semCursor {
 						t.Fatalf("cursor mismatch: ask_screen=%d prompt_semantic=%d", fe.AskScreen.Cursor, semCursor)
+					}
+				}
+				if semOK && (exp.PromptHead != "" || exp.PromptBody != "") && !fx.ShouldSkip("menu_ts") {
+					if fe.MenuTS.PromptHead != sem.ToolName {
+						t.Fatalf("prompt_head mismatch: menu_ts=%q prompt_semantic=%q", fe.MenuTS.PromptHead, sem.ToolName)
+					}
+					if fe.MenuTS.PromptBody != sem.RawSubjectBody {
+						t.Fatalf("prompt_body mismatch: menu_ts=%q prompt_semantic=%q", fe.MenuTS.PromptBody, sem.RawSubjectBody)
 					}
 				}
 			}

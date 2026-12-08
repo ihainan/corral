@@ -327,7 +327,7 @@ func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
 	if strings.TrimSpace(l) == "" {
 		return true
 	}
-	if IsDecorativeLine(l) || menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) {
+	if IsDecorativeLine(l) || IsStatusFooterLine(l) || menuBareCutRe.MatchString(l) || menuHintOrBlankRe.MatchString(l) || menuKeyHintRe.MatchString(l) {
 		return true
 	}
 	if !strings.Contains(l, "❯") && (menuChatFooterRe.MatchString(l) || menuNotesHintRe.MatchString(l)) {
@@ -337,9 +337,19 @@ func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
 		return true
 	}
 	if i > 0 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+		!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) {
+		a, b := strings.TrimSpace(lines[i-1]), strings.TrimSpace(l)
+		if menuKeyHintRe.MatchString(a+" "+b) || IsAskKeyHintLine(a+" "+b) || IsAskKeyHintLine(a+b) {
+			return true
+		}
+	}
+	if i > 1 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 		!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) &&
-		menuKeyHintRe.MatchString(strings.TrimSpace(lines[i-1])+" "+strings.TrimSpace(l)) {
-		return true
+		!strings.Contains(lines[i-2], "❯") && !menuNumberedRowRe.MatchString(lines[i-2]) {
+		a, b, c := strings.TrimSpace(lines[i-2]), strings.TrimSpace(lines[i-1]), strings.TrimSpace(l)
+		if a != "" && b != "" && c != "" && (IsAskKeyHintLine(a+" "+b+" "+c) || IsAskKeyHintLine(a+b+c) || IsAskKeyHintLine(a+" "+b+c) || IsAskKeyHintLine(a+b+" "+c)) {
+			return true
+		}
 	}
 	if menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) {
 		return true
@@ -474,7 +484,7 @@ func menuGoesBetween(lines []string, i int, nextKey int) bool {
 
 func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 	if !codex {
-		start := len(lines) - 6
+		start := len(lines) - 10
 		if start < 0 {
 			start = 0
 		}
@@ -573,15 +583,28 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				continue
 			}
 			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
+				a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+				if menuKeyHintRe.MatchString(a+" "+b) || IsAskKeyHintLine(a+" "+b) || IsAskKeyHintLine(a+b) {
+					end -= 2
+					totalSkipped += 2
+					footerLimit++
+					continue
+				}
+			}
+			if end >= 3 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) &&
-				menuKeyHintRe.MatchString(strings.TrimSpace(lines[end-2])+" "+strings.TrimSpace(l)) {
-				end -= 2
-				totalSkipped += 2
-				footerLimit++
-				continue
+				!strings.Contains(lines[end-3], "❯") && !menuNumberedRowRe.MatchString(lines[end-3]) {
+				a, b, c := strings.TrimSpace(lines[end-3]), strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+				if a != "" && b != "" && c != "" && (IsAskKeyHintLine(a+" "+b+" "+c) || IsAskKeyHintLine(a+b+c) || IsAskKeyHintLine(a+" "+b+c) || IsAskKeyHintLine(a+b+" "+c)) {
+					end -= 3
+					totalSkipped += 3
+					footerLimit++
+					continue
+				}
 			}
 		}
-		if !IsDecorativeLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
+		if !IsDecorativeLine(l) && !IsStatusFooterLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
 			break
 		}
 		end--
@@ -600,6 +623,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 	var rows []row
 	var more []string
 	marked := 0
+	top := -1
 	seenSubmit := false
 	for i := end - 1; i >= 0; i-- {
 		m := menuNumberedRowRe.FindStringSubmatch(lines[i])
@@ -661,8 +685,12 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			marked++
 		}
 		rows = append([]row{{num: n, text: text, selected: sel}}, rows...)
+		top = i
 	}
 	if len(rows) < 2 || marked != 1 {
+		return nil, false
+	}
+	if top > 0 && HasEarlierCursorMenu(lines, top) {
 		return nil, false
 	}
 	numCount := 0

@@ -2,6 +2,7 @@ package convo
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -23,24 +24,31 @@ import (
 // header.
 
 var (
-	decorPureRuleRe       = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
-	decorSolidPureRuleRe  = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
-	decorDashedRuleRe     = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
-	decorTitledRuleRe     = regexp.MustCompile(`^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$`)
-	decorSolidTitledRe    = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
-	decorPureBoxLineRe    = regexp.MustCompile(`^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$`)
-	decorFramedTitledRe   = regexp.MustCompile(`^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$`)
-	decorBoxTopRe         = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
-	decorBoxTopTitledRe   = regexp.MustCompile(`^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$`)
-	decorBoxBotRe         = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
-	decorBoxBotTitledRe   = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
-	decorStripBarRe       = regexp.MustCompile(`^\s*│\s?`)
-	decorScrollHintRe     = regexp.MustCompile(`(?i)^[↑↓]\s+\d+\s+more\s+lines?$`)
-	decorVimPlanHintRe    = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] \S.*)?$`)
-	decorAskHintSegRe     = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to navigate|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel)$`)
-	decorAskNavCueRe      = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|Tab to switch questions`)
-	decorHintSplitRe      = regexp.MustCompile(`\s*[·•]\s*`)
-	decorNumberedOptChkRe = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
+	decorPureRuleRe           = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
+	decorSolidPureRuleRe      = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
+	decorUnindSolidPureRuleRe = regexp.MustCompile(`^ ?[─━▔]{8,}[ \t]*$`)
+	decorDashedRuleRe         = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
+	decorTitledRuleRe         = regexp.MustCompile(`^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$`)
+	decorSolidTitledRe        = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
+	decorPureBoxLineRe        = regexp.MustCompile(`^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$`)
+	decorFramedTitledRe       = regexp.MustCompile(`^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$`)
+	decorBoxTopRe             = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
+	decorBoxTopTitledRe       = regexp.MustCompile(`^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$`)
+	decorBoxBotRe             = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
+	decorBoxBotTitledRe       = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
+	decorStripBarRe           = regexp.MustCompile(`^[ \t\x{00a0}]*│[ \t\x{00a0}]?`)
+	decorScrollHintRe         = regexp.MustCompile(`(?i)^[↑↓][ \t\x{00a0}]+[0-9]+[ \t\x{00a0}]+more[ \t\x{00a0}]+lines?$`)
+	decorVimPlanHintRe        = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] \S.*)?$`)
+	decorAskHintSegRe         = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to navigate|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel)$`)
+	decorAskNavCueRe          = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|Tab to switch questions`)
+	decorHintSplitRe          = regexp.MustCompile(`\s*[·•]\s*`)
+	decorNumberedOptChkRe     = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
+	decorCursorMenuRowRe      = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
+	decorAnyMenuRowRe         = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›])?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
+	decorTurnBoundaryRe       = regexp.MustCompile(`^(?:● |⏺ |[❯›] )`)
+	decorBgFooterRe           = regexp.MustCompile(`[0-9]+ background (?:task|agent|shell)s?|[0-9]+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide`)
+	decorBgStatusRe           = regexp.MustCompile(`│.*(?:Ctx |\$[0-9])|(?:Ctx |\$[0-9]).*│`)
+	decorBgModeRe             = regexp.MustCompile(`^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])`)
 )
 
 // StripBar removes an optional leading box gutter ("│ ") and trims whitespace.
@@ -63,6 +71,12 @@ func IsPureRule(l string) bool {
 // intentionally excluding dashed dividers (╌, ┄, ┈).
 func IsSolidPureRule(l string) bool {
 	return decorSolidPureRuleRe.MatchString(l)
+}
+
+// IsUnindentedSolidPureRule reports whether l is a column-0/1 pure solid
+// horizontal rule (never an indented rule inside a command body).
+func IsUnindentedSolidPureRule(l string) bool {
+	return decorUnindSolidPureRuleRe.MatchString(l)
 }
 
 // IsDashedRule reports whether l is a pure dashed horizontal divider (╌, ┄, ┈).
@@ -149,6 +163,67 @@ func HasAskNavHint(s string) bool {
 	return decorAskNavCueRe.MatchString(s)
 }
 
+// IsStatusFooterLine reports whether l is a known Claude Code bottom status
+// bar, mode bar, or background-task footer row (exact parity with
+// web/src/terminal/screenDecor.ts isStatusFooterLine and steadyAwk isbgfoot).
+func IsStatusFooterLine(l string) bool {
+	if strings.Contains(l, "❯") || decorNumberedOptChkRe.MatchString(l) {
+		return false
+	}
+	return decorBgModeRe.MatchString(l) || decorBgFooterRe.MatchString(l) || decorBgStatusRe.MatchString(l)
+}
+
+// HasEarlierCursorMenu reports whether another cursor-marked numbered option
+// group (e.g. a quoted dialog inside a question body: "❯ 1. ..." adjacent to
+// "  2. ...") appears above beforeIdx without an intervening assistant/user
+// turn boundary.
+func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
+	if beforeIdx <= 0 {
+		return false
+	}
+	if beforeIdx > len(lines) {
+		beforeIdx = len(lines)
+	}
+	lim := beforeIdx - 60
+	if lim < 0 {
+		lim = 0
+	}
+	for i := beforeIdx - 1; i >= lim; i-- {
+		l := lines[i]
+		if decorTurnBoundaryRe.MatchString(l) && !decorCursorMenuRowRe.MatchString(l) {
+			break
+		}
+		cm := decorCursorMenuRowRe.FindStringSubmatch(l)
+		if cm == nil {
+			continue
+		}
+		num, err := strconv.Atoi(cm[1])
+		if err != nil {
+			continue
+		}
+		lo := i - 6
+		if lo < lim {
+			lo = lim
+		}
+		hi := i + 6
+		if hi > beforeIdx-1 {
+			hi = beforeIdx - 1
+		}
+		for j := lo; j <= hi; j++ {
+			if j == i {
+				continue
+			}
+			if om := decorAnyMenuRowRe.FindStringSubmatch(lines[j]); om != nil {
+				n2, err2 := strconv.Atoi(om[1])
+				if err2 == nil && ((j < i && n2 == num-1) || (j > i && n2 == num+1)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IsDecorativeLine reports whether l is pure visual chrome (blank line,
 // horizontal rule, titled border, box-drawing border, scroll indicator, or
 // known key hint).
@@ -156,9 +231,9 @@ func IsDecorativeLine(l string) bool {
 	return IsBlankLine(l) || IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsAskKeyHintLine(l)
 }
 
-// IsDecorativeTail checks whether all lines in rest are decorative, allowing a
-// single wrapped key-hint line split across up to 3 lines while strictly
-// rejecting any non-decorative text.
+// IsDecorativeTail checks whether all lines in rest are decorative or known
+// status-bar rows, allowing a single wrapped key-hint line split across up to
+// 3 lines while strictly rejecting any other non-decorative text.
 func IsDecorativeTail(rest []string, maxLines int) bool {
 	if maxLines <= 0 {
 		maxLines = 12
@@ -168,7 +243,7 @@ func IsDecorativeTail(rest []string, maxLines int) bool {
 	}
 	var rem []string
 	for _, l := range rest {
-		if IsDecorativeLine(l) {
+		if IsDecorativeLine(l) || IsStatusFooterLine(l) {
 			continue
 		}
 		rem = append(rem, l)

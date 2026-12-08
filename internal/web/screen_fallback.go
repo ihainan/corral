@@ -26,8 +26,44 @@ const (
 )
 
 var (
-	screenFallbackSafeTokenRe = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
-	screenFallbackSGRRe       = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+	screenFallbackSGRRe = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+
+	// Strict server-side whitelists for metadata fields written into
+	// screen_fallback logs and hashed into deduplication keys. Any value outside
+	// these fixed sets is coerced to "other" so untrusted clients can neither
+	// smuggle raw text into logs nor vary rule/agent strings to bypass dedup.
+	knownFallbackAgents = map[string]struct{}{
+		"claude":      {},
+		"codex":       {},
+		"opencode":    {},
+		"gemini":      {},
+		"agy":         {},
+		"antigravity": {},
+		"devin":       {},
+		"pi":          {},
+		"unknown":     {},
+	}
+	knownFallbackRules = map[string]struct{}{
+		"empty_screen":                             {},
+		"no_matching_dialog":                       {},
+		"review_no_options":                        {},
+		"review_rule_before_menu":                  {},
+		"review_unexpected_between_ready_and_menu": {},
+		"review_bad_options":                       {},
+		"review_bad_tail":                          {},
+		"review_not_submit_menu":                   {},
+		"review_non_summary_line":                  {},
+		"ask_bad_tail":                             {},
+		"ask_no_options":                           {},
+		"ask_multiple_menus":                       {},
+		"ask_non_contiguous_options":               {},
+		"ask_submit_menu_without_review":           {},
+		"ask_unexpected_after_options":             {},
+		"ask_empty_question":                       {},
+		"codex_plan_bad_tail":                      {},
+		"plan_bad_options":                         {},
+		"plan_bad_tail":                            {},
+	}
 )
 
 type screenFallbackReq struct {
@@ -124,13 +160,14 @@ func isSafeFallbackGlyph(r rune) bool {
 		'·', '…', '⏵', '⏸', '❭':
 		return true
 	}
-	return r >= 0x21 && r <= 0x7e
+	return false
 }
 
 // foldShapeLine enforces the privacy invariant server-side: every Unicode
-// letter/ideograph is folded to 'A', every digit to '9', box-drawing/UI/ASCII
-// punctuation is preserved, control characters are stripped, and output is
-// truncated to at most 80 runes. No raw screen text can ever reach server logs.
+// letter/ideograph is folded to 'A', every digit to '9', only box-drawing/block
+// elements and a fixed UI-symbol whitelist are preserved, all other punctuation
+// folds to '#', control characters are stripped, and output is truncated to at
+// most 80 runes. No raw screen text can ever reach server logs.
 func foldShapeLine(raw string) string {
 	clean := screenFallbackSGRRe.ReplaceAllString(strings.ReplaceAll(raw, "\r", ""), "")
 	var b strings.Builder
@@ -141,7 +178,7 @@ func foldShapeLine(raw string) string {
 			break
 		}
 		switch {
-		case r == ' ' || r == '\t':
+		case r == ' ' || r == '\t' || r == '\u00a0':
 			b.WriteByte(' ')
 		case unicode.IsLetter(r):
 			b.WriteByte('A')
@@ -159,15 +196,12 @@ func foldShapeLine(raw string) string {
 	return strings.TrimRight(b.String(), " ")
 }
 
-func sanitizeFallbackToken(s, fallback string, maxLen int) string {
+func whitelistFallbackToken(s string, allowed map[string]struct{}) string {
 	s = strings.ToLower(strings.TrimSpace(s))
-	if len(s) > maxLen {
-		s = s[:maxLen]
-	}
-	if screenFallbackSafeTokenRe.MatchString(s) {
+	if _, ok := allowed[s]; ok {
 		return s
 	}
-	return fallback
+	return "other"
 }
 
 func (s *Server) apiScreenFallback(w http.ResponseWriter, r *http.Request) {
@@ -203,8 +237,8 @@ func (s *Server) apiScreenFallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	agent := sanitizeFallbackToken(req.Agent, "unknown", 24)
-	rule := sanitizeFallbackToken(req.Rule, "unknown", 64)
+	agent := whitelistFallbackToken(req.Agent, knownFallbackAgents)
+	rule := whitelistFallbackToken(req.Rule, knownFallbackRules)
 	lines := req.Lines
 	if lines < 0 {
 		lines = 0

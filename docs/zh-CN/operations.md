@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:d59d24cbc102 -->
+<!-- i18n-source: docs/operations.md sha256:298f339b3902 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -324,19 +324,20 @@ sudo journalctl -u corral -n 50 --no-pager
 
 - 所有汉字与字母折叠为 `A`；
 - 所有数字折叠为 `9`；
-- 仅保留框线字符、方向/界面符号与 ASCII 标点，剔除控制字符；
-- 每行形状截断至最多 80 个字符。
+- 仅保留框线/方块字符（`U+2500`–`U+259F`）与固定的界面符号白名单（`❯`、`→`、`←`、`↑`、`↓`、`·`、`•`、`●`、`☐`、`✔` 等）；其余所有标点（包括 `./_`、`!@#$%^&*` 等 ASCII 标点）一律折叠为 `#`，并剔除控制字符；
+- 每行形状截断至最多 80 个字符；
+- 服务端的 `agent` 与 `rule` 字段仅接受已知取值白名单，任何未知值在计算去重键与写日志前都会统一归并为 `other`。
 
 日志字段说明：
 
 | 字段 | 含义 |
 | --- | --- |
-| `agent` | 智能体类型（例如 `claude`、`codex`、`agy`、`devin` 或 `unknown`）。 |
+| `agent` | 白名单化后的智能体类型（`claude`、`codex`、`opencode`、`gemini`、`agy`、`antigravity`、`devin`、`pi`、`unknown` 或 `other`）。 |
 | `lines` | 画面去除末尾空行后的总行数。 |
-| `rule` | 识别拒绝时命中的规则名（例如 `review_bad_tail`、`review_rule_before_menu`、`ask_bad_tail`、`no_matching_dialog`）。 |
+| `rule` | 白名单化后的识别拒绝规则名（例如 `review_bad_tail`、`review_rule_before_menu`、`ask_bad_tail`、`ask_multiple_menus`、`no_matching_dialog` 或 `other`）。 |
 | `fail_line` | 导致拒绝的对应行在扫描窗口中的 0 起始行号（不对应单行时为 `-1`）。 |
-| `fail_shape` | 该失败行的结构形状签名（仅含 `A`/`9`/框线符号，≤ 80 字符，不含原文）。 |
-| `shape_hash` | 对 `agent`、`rule`、`fail_shape` 与 `shapes` 计算的 16 位十六进制 SHA-256 前缀，用于 10 分钟去重。 |
+| `fail_shape` | 该失败行的结构形状签名（仅含 `A`/`9`/`#`/白名单界面符号，≤ 80 字符，不含原文）。 |
+| `shape_hash` | 仅基于白名单化后的 `agent`、`rule` 与折叠后的 `fail_shape`、`shapes` 计算的 16 位十六进制 SHA-256 前缀，用于 10 分钟去重（去重表上限 1,024 项）。 |
 | `shapes` | 画面尾部各行的形状签名数组（最多 30 行、每行 ≤ 80 字符，不含原文）。 |
 | `user_id` | 上报该兜底事件的数字用户 ID。 |
 | `count` | 网关启动以来累计接收的兜底上报总数。 |

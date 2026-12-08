@@ -225,6 +225,10 @@ type askBase struct {
 }
 
 func renderReviewVariant(base reviewBase, width int, border borderStyle, multiAns, withBar, withScroll bool) GeneratedFixture {
+	return renderReviewVariantWithHint(base, width, border, multiAns, withBar, withScroll, nil, "")
+}
+
+func renderReviewVariantWithHint(base reviewBase, width int, border borderStyle, multiAns, withBar, withScroll bool, hintOverride []string, suffix string) GeneratedFixture {
 	ansMode := "short"
 	answers := base.shortAns
 	if multiAns {
@@ -239,7 +243,7 @@ func renderReviewVariant(base reviewBase, width int, border borderStyle, multiAn
 	if withScroll {
 		scrollTag = "scroll"
 	}
-	name := fmt.Sprintf("%s-w%d-%s-%s-%s-%s", base.id, width, border, ansMode, barTag, scrollTag)
+	name := fmt.Sprintf("%s-w%d-%s-%s-%s-%s%s", base.id, width, border, ansMode, barTag, scrollTag, suffix)
 
 	var lines []string
 	lines = append(lines, makeTopRule(width))
@@ -282,7 +286,10 @@ func renderReviewVariant(base reviewBase, width int, border borderStyle, multiAn
 	}
 	lines = append(lines, "❯ 1. Submit answers")
 	lines = append(lines, "  2. Cancel")
-	if base.includeHint {
+	if len(hintOverride) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, hintOverride...)
+	} else if base.includeHint {
 		lines = append(lines, "")
 		lines = append(lines, wrapHint("Enter to select · ↑/↓ to navigate · Esc to cancel", width)...)
 	}
@@ -302,12 +309,6 @@ func renderReviewVariant(base reviewBase, width int, border borderStyle, multiAn
 		NotifyKind:    "question",
 		GeneratedFrom: base.id,
 	}
-	if base.includeHint && width <= 40 {
-		exp.Skip = []string{"notify_text"}
-		exp.SkipReasons = map[string]string{
-			"notify_text": "notify_text scans single-line hints and does not join wrapped narrow-width key-hint footers",
-		}
-	}
 	jb, _ := json.MarshalIndent(exp, "", "  ")
 	jb = append(jb, '\n')
 	return GeneratedFixture{
@@ -319,6 +320,10 @@ func renderReviewVariant(base reviewBase, width int, border borderStyle, multiAn
 }
 
 func renderAskVariant(base askBase, width int, border borderStyle, withBar, withScroll bool) GeneratedFixture {
+	return renderAskVariantWithHint(base, width, border, withBar, withScroll, nil, "")
+}
+
+func renderAskVariantWithHint(base askBase, width int, border borderStyle, withBar, withScroll bool, hintOverride []string, suffix string) GeneratedFixture {
 	barTag := "nobar"
 	if withBar {
 		barTag = "bar"
@@ -327,7 +332,7 @@ func renderAskVariant(base askBase, width int, border borderStyle, withBar, with
 	if withScroll {
 		scrollTag = "scroll"
 	}
-	name := fmt.Sprintf("%s-w%d-%s-%s-%s", base.id, width, border, barTag, scrollTag)
+	name := fmt.Sprintf("%s-w%d-%s-%s-%s%s", base.id, width, border, barTag, scrollTag, suffix)
 
 	var lines []string
 	lines = append(lines, makeTopRule(width))
@@ -355,7 +360,10 @@ func renderAskVariant(base askBase, width int, border borderStyle, withBar, with
 	} else {
 		lines = append(lines, "")
 	}
-	hintLines := wrapHint(base.hint, width)
+	hintLines := hintOverride
+	if len(hintLines) == 0 {
+		hintLines = wrapHint(base.hint, width)
+	}
 	lines = append(lines, hintLines...)
 	if b := makeBottomBorder(border, width); b != "" {
 		lines = append(lines, b)
@@ -372,12 +380,6 @@ func renderAskVariant(base askBase, width int, border borderStyle, withBar, with
 		Cursor:        1,
 		NotifyKind:    "question",
 		GeneratedFrom: base.id,
-	}
-	if len(hintLines) > 1 {
-		exp.Skip = []string{"notify_text"}
-		exp.SkipReasons = map[string]string{
-			"notify_text": "notify_text scans single-line hints and does not join wrapped narrow-width key-hint footers",
-		}
 	}
 	jb, _ := json.MarshalIndent(exp, "", "  ")
 	jb = append(jb, '\n')
@@ -510,6 +512,22 @@ func GenerateScreenVariants() []GeneratedFixture {
 				idx++
 			}
 		}
+	}
+
+	// Narrow-pane 3-line wrapped key-hint variants across Review and AskUserQuestion
+	// (covering mid-segment wrapping across 3 lines with and without bottom borders).
+	hint3Lines := []string{
+		"Enter to select · Tab/Arrow keys to",
+		"navigate · Tab to switch",
+		"questions · Esc to cancel",
+	}
+	hint3Borders := []borderStyle{borderNone, borderPure, borderTitledZh, borderTitledEn}
+	for i, b := range hint3Borders {
+		bar := (i % 2) == 0
+		scroll := (i % 2) == 1
+		add(renderAskVariantWithHint(askEn, 40, b, bar, scroll, hint3Lines, "-hint3"))
+		add(renderAskVariantWithHint(askZh, 40, b, !bar, !scroll, hint3Lines, "-hint3"))
+		add(renderReviewVariantWithHint(revEn, 40, b, i%2 == 0, bar, scroll, hint3Lines, "-hint3"))
 	}
 
 	return out

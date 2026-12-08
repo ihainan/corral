@@ -42,11 +42,13 @@ registerHooks({
 
 const { buildFallbackReport, lineShape } = await import('../src/terminal/screenFallback.ts')
 
-// 1. lineShape folds CJK + Latin letters to A, digits to 9, strips ANSI, preserves box lines & symbols, truncates to 80 chars.
+// 1. lineShape folds CJK + Latin letters to A, digits to 9, strips ANSI, preserves only UI whitelist glyphs (box lines & UI symbols), folds all other punctuation to #, truncates to 80 chars.
 assert.equal(lineShape('──── ZGCAI 两院内部博客系统 ─'), '──── AAAAA AAAAAAAA ─')
-assert.equal(lineShape('\x1b[1;32m❯ 1. Submit answers\x1b[0m'), '❯ 9. AAAAAA AAAAAAA')
+assert.equal(lineShape('\x1b[1;32m❯ 1. Submit answers\x1b[0m'), '❯ 9# AAAAAA AAAAAAA')
 assert.equal(lineShape('  │ ● 问题 123：要不要删？'), '  │ ● AA 999#AAAA#')
 assert.equal(lineShape('  ↑ 10 more lines'), '  ↑ 99 AAAA AAAAA')
+assert.equal(lineShape('!@#$%^&*./_-+=?'), '###############')
+assert.equal(lineShape('./_secret/path?k=v&x=1'), '###AAAAAA#AAAA#A#A#A#9')
 
 const over80 = '─'.repeat(10) + ' SecretToken9999 ' + '机密内容'.repeat(30)
 const folded = lineShape(over80)

@@ -35,7 +35,7 @@ registerHooks({
 })
 
 const { readAskScreen } = await import('../src/terminal/askScreen.ts')
-const { choices } = await import('../src/terminal/menu.ts')
+const { choices, promptBlock } = await import('../src/terminal/menu.ts')
 const { readNoticeDialog } = await import('../src/terminal/noticeDialog.ts')
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -126,6 +126,7 @@ for (const jp of jsonFiles) {
 
   const askRes = readAskScreen(text)
   const menuRes = choices(text, exp.agent || undefined)
+  const blockRes = exp.prompt_head || exp.prompt_body ? promptBlock(text) : null
   const noticeRes = readNoticeDialog(text.split('\n'))
 
   // Record normalized summary for cross-implementation Go consistency test.
@@ -145,6 +146,20 @@ for (const jp of jsonFiles) {
 
   const normMenu = normalizeMenuOptions(menuRes, exp.options ?? [])
   const menuCursor = menuRes.length ? cursorFromScreenText(text, menuRes) : -1
+  const normBlockBody = blockRes
+    ? blockRes.lines
+        .map((l) => l.trimEnd())
+        .filter((l, i, a) => (i > 0 && i < a.length - 1) || l.trim().length > 0)
+        .join('\n')
+        .replace(/^\n+|\n+$/g, '')
+    : ''
+  const dedentedBlockBody = (() => {
+    if (!normBlockBody) return ''
+    const ls = normBlockBody.split('\n')
+    const nonBlank = ls.filter((l) => l.trim().length > 0)
+    const minLead = nonBlank.length ? Math.min(...nonBlank.map((l) => /^ */.exec(l)[0].length)) : 0
+    return ls.map((l) => (l.trim() ? l.slice(minLead) : '')).join('\n')
+  })()
 
   dump[id] = {
     ask_screen: {
@@ -159,6 +174,8 @@ for (const jp of jsonFiles) {
       ok: normMenu.length > 0,
       options: normMenu.map((o) => ({ n: o.n, label: o.label, is_submit: o.isSubmit })),
       cursor: menuCursor,
+      prompt_head: blockRes?.head ?? '',
+      prompt_body: dedentedBlockBody,
     },
     notice_dialog: {
       ok: noticeRes !== null,
@@ -217,6 +234,14 @@ for (const jp of jsonFiles) {
           assert.equal(normMenu[i].label, wantLabel, `menu_ts option[${i}].label mismatch`)
         }
         assert.equal(menuCursor, exp.cursor, 'menu_ts cursor mismatch')
+        if (exp.prompt_head) {
+          assert.ok(blockRes, 'menu_ts promptBlock expected non-null')
+          assert.equal(blockRes.head, exp.prompt_head, 'menu_ts promptBlock head mismatch')
+        }
+        if (exp.prompt_body) {
+          assert.ok(blockRes, 'menu_ts promptBlock expected non-null')
+          assert.equal(dedentedBlockBody, exp.prompt_body, 'menu_ts promptBlock body mismatch')
+        }
       }
     } catch (e) {
       failures.push(`[menu_ts] ${id}: ${e.message}`)

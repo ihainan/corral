@@ -187,6 +187,9 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	if !ok {
 		return nil, false
 	}
+	if HasEarlierCursorMenu(workLines, block.firstOptLine) {
+		return nil, false
+	}
 
 	// Find the header block immediately above block.firstOptLine up to the top
 	// solid horizontal rule (not stopping at dashed ╌ command dividers).
@@ -632,6 +635,18 @@ func findNearestOptionAbove(lines []string, from, floor int) int {
 // contains only a permission question/countdown (no tab bar, no Review header,
 // and no tool header), peek one ruled section above for a recognized tool
 // header and include it in the prompt header.
+func isUnindentedPermHead(l string) bool {
+	if boundsIsIndented(l) {
+		return false
+	}
+	s := strings.TrimSpace(stripBoxBorders(l))
+	if s == "" {
+		return false
+	}
+	base, _, _ := splitSubagentHeaderSuffix(s)
+	return semPermToolHeadRe.MatchString(base)
+}
+
 func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	lim := firstOptLine - 80
 	if lim < floor {
@@ -639,52 +654,49 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	}
 	start := lim
 	ruleIdx := -1
+	permHeadStart := -1
+	sawAskOrReview := false
 	for j := firstOptLine - 1; j >= lim; j-- {
 		l := lines[j]
-		if IsSolidRuleLine(l) || IsBoxTopLine(l) {
-			start = j + 1
-			ruleIdx = j
+		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "⎿ ") {
+			if permHeadStart < 0 && ruleIdx < 0 {
+				start = j + 1
+			}
 			break
 		}
-		// Stop if we bump into an earlier overline notification chrome or
-		// Claude's own assistant/user turn bullet outside a box.
-		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
-			start = j + 1
+		clean := stripBoxBorders(l)
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean)) {
 			break
 		}
+		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
+			if sawAskOrReview {
+				start = j + 1
+				ruleIdx = j
+				break
+			}
+			fb := j + 1
+			for fb < firstOptLine && strings.TrimSpace(stripBoxBorders(lines[fb])) == "" {
+				fb++
+			}
+			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
+				permHeadStart = j + 1
+				ruleIdx = j
+			} else if ruleIdx < 0 {
+				start = j + 1
+				ruleIdx = j
+			}
+			continue
+		}
+		if isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean) {
+			sawAskOrReview = true
+		}
+	}
+	if permHeadStart >= 0 {
+		start = permHeadStart
 	}
 	// Advance past leading blank lines in the header region.
 	for start < firstOptLine && strings.TrimSpace(stripBoxBorders(lines[start])) == "" {
 		start++
-	}
-	// Peek one solid-rule section above if the lower section is just a
-	// permission question/countdown without a tool header or Ask tab bar.
-	if ruleIdx > floor && start < firstOptLine {
-		firstLine := stripBoxBorders(lines[start])
-		if !isAskTabBarLine(firstLine) && !semReviewHdRe.MatchString(firstLine) && !semPermToolHeadRe.MatchString(strings.TrimSpace(firstLine)) {
-			upperLim := ruleIdx - 40
-			if upperLim < floor {
-				upperLim = floor
-			}
-			upperStart := upperLim
-			for j := ruleIdx - 1; j >= upperLim; j-- {
-				l := lines[j]
-				if IsSolidRuleLine(l) || IsBoxTopLine(l) {
-					upperStart = j + 1
-					break
-				}
-				if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "❯ ") {
-					upperStart = j + 1
-					break
-				}
-			}
-			for upperStart < ruleIdx && strings.TrimSpace(stripBoxBorders(lines[upperStart])) == "" {
-				upperStart++
-			}
-			if upperStart < ruleIdx && semPermToolHeadRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[upperStart]))) {
-				start = upperStart
-			}
-		}
 	}
 	return start
 }
@@ -991,12 +1003,15 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 	var dashIndices []int
 	for i := subjectStart; i < subjectEnd; i++ {
 		l := cleanHeader[i]
-		if IsDashedRule(l) {
+		if !boundsIsIndented(l) && IsDashedRule(l) {
 			dashIndices = append(dashIndices, len(rawSubj))
 			rawSubj = append(rawSubj, l)
 			continue
 		}
-		if IsRuleLine(l) || semTipLineRe.MatchString(l) {
+		if semTipLineRe.MatchString(l) {
+			continue
+		}
+		if !boundsIsIndented(l) && IsUnindentedSolidPureRule(l) && hasCountdown {
 			continue
 		}
 		if t := normMenuText(l); t != "" {

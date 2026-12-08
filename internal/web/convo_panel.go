@@ -319,6 +319,7 @@ function isboxtop(s,  sr) {
 }
 function isscroll(s,  t) {
   t = s
+  gsub(/\302\240/, " ", t)
   sub(/^[ \t]*\342\224\202[ \t]?/, "", t)
   t = tolower(trimws(t))
   return t ~ /^(\342\206\221|\342\206\223)[ \t]+[0-9]+[ \t]+more[ \t]+lines?$/
@@ -412,6 +413,17 @@ END {
         jt = trimws(L[k-1]) trimws(l)
         if (ishint(jt)) { if (isnavhint(jt)) sawAsk = 1; k -= 2; continue }
       }
+      if (k >= 3 && index(l, "\342\235\257") == 0 && !isopt(l) && !isblank(L[k-1]) && index(L[k-1], "\342\235\257") == 0 && !isopt(L[k-1]) && !isblank(L[k-2]) && index(L[k-2], "\342\235\257") == 0 && !isopt(L[k-2])) {
+        p2 = trimws(L[k-2]); p1 = trimws(L[k-1]); p0 = trimws(l)
+        j3 = p2 " " p1 " " p0
+        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
+        j3 = p2 p1 p0
+        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
+        j3 = p2 " " p1 p0
+        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
+        j3 = p2 p1 " " p0
+        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
+      }
       if (isrule(l) || isboxline(l) || isscroll(l)) { k--; continue }
       if (ischat(l)) { sawChat = 1; k--; continue }
       if (isspinner(l) || isbgfoot(l)) { k--; continue }
@@ -448,11 +460,13 @@ END {
       if (!bad && oc >= 2 && lnum == 1 && ccnt + subcur == 1 && fopt > 1) {
         if (oc == 2 && o1 == "Submit answers" && o2 == "Cancel") {
           rlim = fopt - 60; if (rlim < 1) rlim = 1
-          ridx = 0
+          ridx = 0; rcur = 0
           for (j = fopt - 1; j >= rlim; j--) {
+            if (index(L[j], "\342\235\257") > 0) { rcur = 1; break }
             if (isrule(L[j]) || isboxtop(L[j]) || ismultitab(L[j])) break
             if (isrevhead(L[j])) ridx = j
           }
+          if (rcur) ridx = 0
           if (ridx > 0) {
             top = ridx
             for (u = ridx - 1; u >= 1; u--) {
@@ -464,13 +478,14 @@ END {
         }
         if (!top && (sawAsk || sawChat)) {
           tlim = fopt - 60; if (tlim < 1) tlim = 1
-          fnb = 0; nbc = 0; hitrule = 0
+          fnb = 0; nbc = 0; hitrule = 0; acur = 0
           for (j = fopt - 1; j >= tlim; j--) {
             l = L[j]
             if (isrule(l) || isboxtop(l) || isoverlinechrome(j, NR)) { hitrule = 1; break }
+            if (index(l, "\342\235\257") > 0) { acur = 1; break }
             if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
-          if ((hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]))) top = fnb
+          if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]))) top = fnb
         }
       }
     }

@@ -19,9 +19,6 @@ var (
 	boundsSubmitLn     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?Submit[ \t]*$`)
 	boundsChatLine     = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd     = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	boundsBgFooterRe   = regexp.MustCompile(`[0-9]+ background (?:task|agent|shell)s?|[0-9]+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide`)
-	boundsBgStatusRe   = regexp.MustCompile(`│.*(?:Ctx |\$[0-9])|(?:Ctx |\$[0-9]).*│`)
-	boundsBgModeRe     = regexp.MustCompile(`^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])`)
 	boundsSpinnerLine  = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	boundsAgentRow     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
 	boundsAgentMain    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
@@ -66,10 +63,7 @@ func IsOverlineChrome(plain []string, i int) bool {
 }
 
 func boundsIsBgFooterLine(s string) bool {
-	if strings.Contains(s, "❯") || boundsOptLine.MatchString(s) {
-		return false
-	}
-	return boundsBgModeRe.MatchString(s) || boundsBgFooterRe.MatchString(s) || boundsBgStatusRe.MatchString(s)
+	return IsStatusFooterLine(s)
 }
 
 // AskDialogBounds returns the [top, end] (0-indexed inclusive) line range of an
@@ -131,6 +125,27 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 					sawAskHint = true
 				}
 				k -= 2
+				continue
+			}
+		}
+		if k >= 2 && !strings.Contains(l, "❯") && !boundsOptLine.MatchString(l) &&
+			!boundsBlankLine.MatchString(lines[k-1]) && !strings.Contains(lines[k-1], "❯") && !boundsOptLine.MatchString(lines[k-1]) &&
+			!boundsBlankLine.MatchString(lines[k-2]) && !strings.Contains(lines[k-2], "❯") && !boundsOptLine.MatchString(lines[k-2]) {
+			p2 := strings.Trim(lines[k-2], " \t")
+			p1 := strings.Trim(lines[k-1], " \t")
+			cur := strings.Trim(l, " \t")
+			matched3 := false
+			for _, joined := range []string{p2 + " " + p1 + " " + cur, p2 + p1 + cur, p2 + " " + p1 + cur, p2 + p1 + " " + cur} {
+				if IsAskKeyHintLine(joined) {
+					if HasAskNavHint(joined) {
+						sawAskHint = true
+					}
+					k -= 3
+					matched3 = true
+					break
+				}
+			}
+			if matched3 {
 				continue
 			}
 		}
@@ -228,6 +243,9 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		revIdx := -1
 		for j := firstOpt - 1; j >= revLimit; j-- {
 			l := lines[j]
+			if strings.Contains(l, "❯") {
+				return 0, 0, false
+			}
 			if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) {
 				break
 			}
@@ -268,6 +286,9 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		if IsRuleLine(l) || IsBoxTopLine(l) || IsOverlineChrome(lines, j) {
 			hitRule = true
 			break
+		}
+		if strings.Contains(l, "❯") {
+			return 0, 0, false
 		}
 		if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) {
 			firstNonBlank = j

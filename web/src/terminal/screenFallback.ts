@@ -3,8 +3,9 @@ import { diagnoseAskScreen } from './askScreen'
 
 // Privacy-preserving structural signature for terminal fallback diagnostics.
 // NEVER transmits raw screen text: every letter/ideograph folds to 'A', every
-// digit folds to '9', box-drawing lines and UI symbols are preserved, and each
-// line is truncated to at most 80 characters.
+// digit folds to '9', only box-drawing/block characters and a fixed UI-symbol
+// whitelist are preserved, all other punctuation folds to '#', control chars
+// are stripped, and each line is truncated to at most 80 characters.
 
 const ANSI_SGR_RE = /\x1b\[[0-9;:]*m/g
 const LETTER_RE = /\p{L}/u
@@ -27,13 +28,13 @@ export function lineShape(raw: string): string {
   for (const ch of clean) {
     if (count >= MAX_SHAPE_CHARS) break
     const cp = ch.codePointAt(0)!
-    if (ch === ' ' || ch === '\t') {
+    if (ch === ' ' || ch === '\t' || ch === '\u00a0') {
       out += ' '
     } else if (LETTER_RE.test(ch)) {
       out += 'A'
     } else if (NUMBER_RE.test(ch)) {
       out += '9'
-    } else if ((cp >= 0x2500 && cp <= 0x259f) || SAFE_UI_GLYPHS.has(ch) || (cp >= 0x21 && cp <= 0x7e)) {
+    } else if ((cp >= 0x2500 && cp <= 0x259f) || SAFE_UI_GLYPHS.has(ch)) {
       out += ch
     } else if (cp < 0x20 || cp === 0x7f) {
       continue

@@ -323,19 +323,20 @@ The gateway records a structured log line with message `screen_fallback` (at `IN
 
 - Every Unicode letter and CJK ideograph is folded to `A`.
 - Every digit is folded to `9`.
-- Box-drawing characters, arrows/UI glyphs, and ASCII punctuation are kept; control characters are stripped.
+- Only box-drawing/block characters (`U+2500`–`U+259F`) and a fixed UI-symbol whitelist (`❯`, `→`, `←`, `↑`, `↓`, `·`, `•`, `●`, `☐`, `✔`, etc.) are kept; all other punctuation (including ASCII punctuation such as `./_` or `!@#$%^&*`) folds to `#`, and control characters are stripped.
 - Each line shape is truncated to at most 80 characters.
+- Server-side `agent` and `rule` metadata are restricted to fixed known whitelists; any unrecognized value is coerced to `other` before hashing or logging.
 
 Logged fields:
 
 | Field | Meaning |
 | --- | --- |
-| `agent` | Agent type (for example `claude`, `codex`, `agy`, `devin`, or `unknown`). |
+| `agent` | Whitelisted agent type (`claude`, `codex`, `opencode`, `gemini`, `agy`, `antigravity`, `devin`, `pi`, `unknown`, or `other`). |
 | `lines` | Total non-trailing-blank line count of the captured screen. |
-| `rule` | Parser rule where recognition stopped (for example `review_bad_tail`, `review_rule_before_menu`, `ask_bad_tail`, `no_matching_dialog`). |
+| `rule` | Whitelisted parser rule where recognition stopped (for example `review_bad_tail`, `review_rule_before_menu`, `ask_bad_tail`, `ask_multiple_menus`, `no_matching_dialog`, or `other`). |
 | `fail_line` | 0-based index of the offending line in the scanned viewport (`-1` when not tied to a single line). |
-| `fail_shape` | Structural `A`/`9`/symbol shape of the offending line (≤ 80 characters, no screen text). |
-| `shape_hash` | 16-hex-character SHA-256 prefix over `agent`, `rule`, `fail_shape`, and `shapes` used for 10-minute deduplication. |
+| `fail_shape` | Structural `A`/`9`/`#`/UI-glyph shape of the offending line (≤ 80 characters, no screen text). |
+| `shape_hash` | 16-hex-character SHA-256 prefix over the whitelisted `agent` and `rule` plus folded `fail_shape` and `shapes`, used for 10-minute deduplication (capped at 1,024 entries). |
 | `shapes` | Tail line shapes (up to 30 lines, each ≤ 80 characters, no screen text). |
 | `user_id` | Numeric Corral user ID that reported the fallback. |
 | `count` | Total accepted fallback reports since gateway start. |

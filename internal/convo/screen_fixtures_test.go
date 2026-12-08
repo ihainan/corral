@@ -49,6 +49,12 @@ func TestScreenFixturesPromptSemanticAndMenuEnter(t *testing.T) {
 					if !ok || sem.Kind != PromptKindClaudePermission {
 						t.Fatalf("prompt_semantic: got ok=%v sem=%+v, want claude_permission for kind=%s", ok, sem, exp.Kind)
 					}
+					if exp.PromptHead != "" && sem.ToolName != exp.PromptHead {
+						t.Fatalf("prompt_semantic tool_name = %q, want %q", sem.ToolName, exp.PromptHead)
+					}
+					if exp.PromptBody != "" && sem.RawSubjectBody != exp.PromptBody {
+						t.Fatalf("prompt_semantic raw_subject_body = %q, want %q", sem.RawSubjectBody, exp.PromptBody)
+					}
 					verifyPromptSemanticOptions(t, sem, exp)
 				case "notice", "unknown":
 					if ok {

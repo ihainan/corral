@@ -1,0 +1,41 @@
+{
+  "name": "review-en-w40-pure-short-nobar-scroll-hint3",
+  "description": "Generated review-en variant (width=40, border=pure, answer=short, bar=false, scroll=true)",
+  "agent": "claude",
+  "kind": "review",
+  "tabs": [
+    {
+      "label": "Scope",
+      "answered": true
+    },
+    {
+      "label": "Deploy",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "Which deployment window and backup strategy should we use for tonight's rollout?",
+      "answer": "Window 1 with full backup"
+    },
+    {
+      "question": "Should we keep read-only fallback cache enabled while the primary service restarts?",
+      "answer": "Yes, keep fallback cache"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question",
+  "generated_from": "review-en"
+}

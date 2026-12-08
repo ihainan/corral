@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:a9f16f0aea3b -->
+<!-- i18n-source: docs/development.md sha256:305e007e78ef -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -89,16 +89,16 @@ Corral 在多个模块中解析 Claude Code、Codex、Antigravity CLI 与 Devin 
 
 前后端共用同一套装饰行判定——前端位于 [`web/src/terminal/screenDecor.ts`](../../web/src/terminal/screenDecor.ts)，Go 位于 [`internal/convo/screen_decor.go`](../../internal/convo/screen_decor.go)（`steadyAwk` 通过共享样例集保持一致）：
 
-- **装饰行**（出现在标题之前或菜单之后不再导致整页拒绝）：空行；纯横线（`─━╌┄┈▔` 等，≥ 8 个字符）；两端是横线、中间嵌任意文字（如会话名或标题）的边框（排除含 `❯` 或 `✂` 的行）；盒线（`│╭╮╰╯┌┐└┘├┤` 与带角落的标题边框）；滚动提示（`↑ N more line(s)` / `↓ N more line(s)`）；以及已知按键提示行（含折行后的按键提示）。
-- **有意的实线差异**：`internal/convo/prompt_semantic.go` 在查找对话框标题边界和输入框围栏时有意仅接受实线（`─━▔`，不含虚线 `╌┄┈`），以免权限提示内部用于分隔命令/diff 的虚线把标题截断。
-- **内容判定不放松**：问题行、确认页问答对、选项编号与文字必须完整解析；选项编号必须连续且有且仅有一个光标；`Review your answers` 与菜单之间出现横线仍判定为旧确认页残留并拒绝；发送按键前核对选项文字的保护保持不变；既不是装饰行也不能解析为有效内容的行仍判定为认不出，绝不静默忽略未知行。
+- **装饰行**（出现在标题之前或菜单之后不再导致整页拒绝）：空行；纯横线（`─━╌┄┈▔` 等，≥ 8 个字符）；两端是横线、中间嵌任意文字（如会话名或标题）的边框（排除含 `❯` 或 `✂` 的行）；盒线（`│╭╮╰╯┌┐└┘├┤` 与带角落的标题边框）；滚动提示（`↑ N more line(s)` / `↓ N more line(s)`，前端、Go 与 POSIX `awk` 统一将不换行空格 `U+00A0` 视作空白）；已知按键提示行（三套实现统一支持最多折成 3 行的按键提示拼接）；以及已知的 Claude Code 底部状态栏/模式栏（如 `⏵⏵ auto mode on · …` 与 `│ Ctx …`）。
+- **审批标题边界仅认未缩进纯实线**：工具权限提示的标题边界扫描（`web/src/terminal/menu.ts` 的 `promptBlock` 与 `internal/convo/prompt_semantic.go` 的 `findPromptHeaderStart`）仅以未缩进的纯实线（`─━▔`，排除虚线 `╌┄┈`、带标题横线与缩进行）作为边界，以免命令/diff 分隔虚线或 heredoc 正文里包含横线与 `Bash command` 字样时截断展示或核对的完整命令。
+- **内容判定不放松**：问题行、确认页问答对、选项编号与文字必须完整解析；选项编号必须连续且有且仅有一个光标；画面中出现两组带光标的编号选项（例如提问正文引用了旧菜单）时，所有解析实现统一拒绝并转回实时终端；`Review your answers` 与菜单之间出现横线仍判定为旧确认页残留并拒绝；发送按键前核对选项文字的保护保持不变；既不是装饰行也不能解析为有效内容的行仍判定为认不出，绝不静默忽略未知行。
 
 ### 共享样例集与变体生成器
 
 共享样例集位于仓库根目录 [`testdata/screens/`](../../testdata/screens/)：
 
-- 手工样例存放在 `testdata/screens/<名字>.txt`（终端文本）与 `testdata/screens/<名字>.json`（预期结论：`kind`、`answers`、`question`、`tabs`、`options`、`cursor`、`notice`、`notify_kind`，以及可选的显式 `skip` 与 `skip_reasons`——每个跳过的实现都必须写明原因，测试禁止静默跳过）。
-- 自动生成的变体存放在 `testdata/screens/generated/`，由 [`internal/testutil/screen_gen.go`](../../internal/testutil/screen_gen.go) 确定性派生，覆盖 40 / 60 / 80 / 120 列折行（中文按 2 列宽计算）、5 种底部边框（无、纯横线、粗线 `━`、嵌中文会话名、嵌英文会话名）、短答案与跨两行答案（续行无 `→`）、有无 `│` 左侧竖线以及有无 `↑ 1 more line`。
+- 手工样例存放在 `testdata/screens/<名字>.txt`（终端文本）与 `testdata/screens/<名字>.json`（预期结论：`kind`、`answers`、`question`、`prompt_head`、`prompt_body`、`tabs`、`options`、`cursor`、`notice`、`notify_kind`，以及可选的显式 `skip` 与 `skip_reasons`——每个跳过的实现都必须写明原因，测试禁止静默跳过）。
+- 自动生成的变体存放在 `testdata/screens/generated/`，由 [`internal/testutil/screen_gen.go`](../../internal/testutil/screen_gen.go) 确定性派生，覆盖 40 / 60 / 80 / 120 列折行（中文按 2 列宽计算）、5 种底部边框（无、纯横线、粗线 `━`、嵌中文会话名、嵌英文会话名）、短答案与跨两行答案（续行无 `→`）、有无 `│` 左侧竖线、有无 `↑ 1 more line` 以及窄屏 3 行折断按键提示变体。
 
 添加新样例的步骤：
 

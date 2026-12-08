@@ -7,6 +7,7 @@
 
 import {
   checkDecorativeTail,
+  hasEarlierCursorMenu,
   isAskKeyHintLine,
   isBlankLine,
   isBoxBotLine,
@@ -230,7 +231,8 @@ export interface AskScreenFailure {
 }
 
 const isQuestionHintAt = (lines: string[], i: number) =>
-  /Enter to (?:select|submit)/i.test(lines[i]) && /(?:navigate|Space to toggle)/i.test(lines[i] + ' ' + (lines[i + 1] ?? ''))
+  /Enter to (?:select|submit)/i.test(lines[i]) &&
+  /(?:navigate|Space to toggle)/i.test(lines[i] + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? ''))
 
 // Parse Claude Code's "Review your answers" page, which may appear with or
 // without "Ready to submit your answers?", with a leading "│" gutter and
@@ -421,20 +423,54 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           } else {
             tabs = parseTabs(lines[top])
             const body = lines.slice(top + 1, optEnd + 1)
-            const first = body.findIndex((l) => optionLine.test(besideAt(l)))
-            if (first <= 0) {
+            // Walk bottom-up from the key hint to locate the real contiguous
+            // option block instead of grabbing an earlier quoted menu in the
+            // question body.
+            let first = -1
+            let wantNum = 0
+            let nonContig = -1
+            for (let i = body.length - 1; i >= 0; i--) {
+              if (isRuleLine(body[i]) || isBoxTopLine(body[i])) {
+                if (wantNum > 0) break
+                continue
+              }
+              const m = optionLine.exec(besideAt(body[i]))
+              if (!m) continue
+              const num = Number(m[2])
+              if (wantNum === 0) {
+                wantNum = num
+                first = i
+              } else if (num === wantNum - 1) {
+                wantNum = num
+                first = i
+              } else {
+                nonContig = top + 1 + i
+                break
+              }
+              if (wantNum === 1) break
+            }
+            if (nonContig >= 0) {
+              bestFail = { rule: 'ask_non_contiguous_options', lineIndex: nonContig, lineText: lines[nonContig] }
+            } else if (first <= 0) {
               bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
             } else {
-              headLines = body.slice(0, first)
-              const afterFirst = body.slice(first)
-              const end = afterFirst.findIndex((l) => isRuleLine(l))
-              optBlock = end >= 0 ? afterFirst.slice(0, end) : afterFirst
-              // (A long question is drawn with a bar at its left, "│", on each line.)
-              question = headLines
-                .filter((l) => !isRuleLine(l) && !isBoxLine(l))
-                .map(stripBar)
-                .filter((l) => !!l && !isScrollHint(l))
-                .reduce(joinWrapped, '')
+              const firstAbs = top + 1 + first
+              const earlierCursorInBody = body.slice(0, first).some((l) => {
+                const m = optionLine.exec(besideAt(l))
+                return !!m && !!m[1]
+              })
+              if (earlierCursorInBody || hasEarlierCursorMenu(lines, firstAbs)) {
+                bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
+              } else {
+                headLines = body.slice(0, first)
+                optBlock = body.slice(first)
+                // (A long question is drawn with a bar at its left, "│", on each line.)
+                question = headLines
+                  .filter((l) => !isRuleLine(l) && !isBoxLine(l))
+                  .map(stripBar)
+                  .filter((l) => !!l && !isScrollHint(l))
+                  .reduce(joinWrapped, '')
+              }
             }
           }
         } else {
@@ -475,6 +511,9 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             bestFail = { rule: 'ask_non_contiguous_options', lineIndex: nonContig, lineText: lines[nonContig] }
           } else if (first < 0) {
             bestFail = { rule: 'ask_no_options', lineIndex: optEnd, lineText: lines[optEnd] }
+          } else if (hasEarlierCursorMenu(lines, start + 1 + first)) {
+            const firstAbs = start + 1 + first
+            bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
           } else {
             optBlock = region.slice(first)
           }

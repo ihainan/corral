@@ -68,6 +68,8 @@ type ScreenExpect struct {
 	Kind          string            `json:"kind"` // review | question | menu | plan | notice | unknown
 	Incomplete    bool              `json:"incomplete,omitempty"`
 	Question      string            `json:"question,omitempty"`
+	PromptHead    string            `json:"prompt_head,omitempty"`
+	PromptBody    string            `json:"prompt_body,omitempty"`
 	Tabs          []ScreenTab       `json:"tabs,omitempty"`
 	Answers       []ScreenQA        `json:"answers,omitempty"`
 	Options       []ScreenOption    `json:"options,omitempty"`
