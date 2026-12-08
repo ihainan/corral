@@ -884,24 +884,28 @@ if [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + `
   printf 'throttled %s\n' "$mt"
   exit 0
 fi
-touch "$s" 2>/dev/null
 u=.cache/corral/agy-usage.$$
 c=.cache/corral/agy-credits.$$
 ok=0
 p1=
 p2=
 cleanup() {
+  trap - EXIT
   [ -n "$p1" ] && kill "$p1" 2>/dev/null || true
   [ -n "$p2" ] && kill "$p2" 2>/dev/null || true
+  exec 3>&- 4>&- 2>/dev/null || true
   rm -f "$u" "$c" 2>/dev/null || true
   [ "$ok" = 1 ] || rm -f "$s" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
-agy -p /usage --output-format json </dev/null >"$u" 2>/dev/null &
+touch "$s" 2>/dev/null
+command exec 3>"$u" 4>"$c" || exit 1
+agy -p /usage --output-format json </dev/null >&3 2>/dev/null 3>&- 4>&- &
 p1=$!
-agy -p /credits --output-format json </dev/null >"$c" 2>/dev/null &
+agy -p /credits --output-format json </dev/null >&4 2>/dev/null 3>&- 4>&- &
 p2=$!
+exec 3>&- 4>&-
 rc=0
 wait "$p1" || rc=$?
 p1=
