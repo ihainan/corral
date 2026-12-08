@@ -167,7 +167,13 @@ func DialWait(ctx context.Context, c *ssh.Client, socketPath string, await time.
 // DialWatch opens the socket using the dedicated watch-channel quota
 // (sshx.MaxWatchPerConn) so status watching does not compete with Aux traffic.
 func DialWatch(ctx context.Context, c *ssh.Client, socketPath string) (*Client, error) {
-	return dial(ctx, c, socketPath, sshx.DialOptions{Watch: true})
+	return DialWatchWait(ctx, c, socketPath, 0)
+}
+
+// DialWatchWait is DialWatch waiting up to await for a watch-channel slot on c
+// where all are taken (sshx.DialOptions.AwaitSlot).
+func DialWatchWait(ctx context.Context, c *ssh.Client, socketPath string, await time.Duration) (*Client, error) {
+	return dial(ctx, c, socketPath, sshx.DialOptions{Watch: true, AwaitSlot: await})
 }
 
 func dial(ctx context.Context, c *ssh.Client, socketPath string, opt sshx.DialOptions) (*Client, error) {

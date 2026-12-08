@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -558,6 +560,649 @@ func TestWatcherPaneSetChangeDoesNotLog(t *testing.T) {
 	}
 	if recs := rec.snapshot(); len(recs) != 0 {
 		t.Fatalf("expected 0 logs on normal pane set change, got %d: %+v", len(recs), recs)
+	}
+}
+
+func TestWatcherPaneSetChangeFastBackoffDoesNotLog(t *testing.T) {
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	const rounds = 5
+	var desiredPanes atomic.Int32
+	desiredPanes.Store(1)
+	var subCalls atomic.Int32
+	doneSubs := make(chan struct{})
+	var doneOnce sync.Once
+
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			switch req.Method {
+			case "session.snapshot":
+				paneCount := int(desiredPanes.Load())
+				var b strings.Builder
+				b.WriteString(`{"id":"`)
+				b.WriteString(req.ID)
+				b.WriteString(`","result":{"snapshot":{"version":"0.8.0","panes":[`)
+				for i := 1; i <= paneCount; i++ {
+					if i > 1 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`{"pane_id":"w1:p`)
+					b.WriteString(strconv.Itoa(i))
+					b.WriteString(`","workspace_id":"w1","tab_id":"t1"}`)
+				}
+				b.WriteString(`]}}}` + "\n")
+				_, _ = ch.Write([]byte(b.String()))
+			case "events.subscribe":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
+				n := int(subCalls.Add(1))
+				if n <= rounds {
+					desiredPanes.Store(int32(n + 1))
+					_, _ = ch.Write([]byte(`{"event":"pane.created","data":{}}` + "\n"))
+				} else {
+					doneOnce.Do(func() { close(doneSubs) })
+				}
+				_, _ = io.Copy(io.Discard, ch)
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rec := newLogRecorder()
+	var lostCalls atomic.Int32
+	var disconnectCalls atomic.Int32
+	w := NewWatcher(c, "/run/herdr/fast.sock", nil, nil)
+	w.SessionID = "sess-fast"
+	w.ServerName = "default"
+	w.Log = slog.New(rec)
+	w.baseBackoff = time.Nanosecond
+	w.maxBackoff = time.Nanosecond
+	w.kickSettle = 50 * time.Millisecond
+	w.OnLost = func() { lostCalls.Add(1) }
+	w.OnDisconnect = func(string, bool) { disconnectCalls.Add(1) }
+
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-doneSubs:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for resubscribes after pane set changes")
+	}
+	cancel()
+	<-done
+
+	if lostCalls.Load() != 0 {
+		t.Fatalf("OnLost called %d times on normal pane set changes, want 0 (logs=%+v)", lostCalls.Load(), rec.snapshot())
+	}
+	if disconnectCalls.Load() != 0 {
+		t.Fatalf("OnDisconnect called %d times on normal pane set changes, want 0 (logs=%+v)", disconnectCalls.Load(), rec.snapshot())
+	}
+	if recs := rec.snapshot(); len(recs) != 0 {
+		t.Fatalf("expected 0 logs on normal pane set changes, got %d: %+v", len(recs), recs)
+	}
+}
+
+func TestWatcherPaneSetChangeLegacyFallbackFastBackoffDoesNotLog(t *testing.T) {
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	const rounds = 3
+	var desiredPanes atomic.Int32
+	desiredPanes.Store(1)
+	var acceptedSubs atomic.Int32
+	var fallbackRejects atomic.Int32
+	doneSubs := make(chan struct{})
+	var doneOnce sync.Once
+
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string          `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			switch req.Method {
+			case "session.snapshot":
+				paneCount := int(desiredPanes.Load())
+				var b strings.Builder
+				b.WriteString(`{"id":"`)
+				b.WriteString(req.ID)
+				b.WriteString(`","result":{"snapshot":{"version":"0.7.0","panes":[`)
+				for i := 1; i <= paneCount; i++ {
+					if i > 1 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`{"pane_id":"w1:p`)
+					b.WriteString(strconv.Itoa(i))
+					b.WriteString(`","workspace_id":"w1","tab_id":"t1"}`)
+				}
+				b.WriteString(`]}}}` + "\n")
+				_, _ = ch.Write([]byte(b.String()))
+			case "events.subscribe":
+				// Reject newer subscription types on every resubscribe round to
+				// exercise the legacy fallback DialWatchWait path.
+				if acceptedSubs.Load() >= 1 && strings.Contains(string(req.Params), "pane.moved") {
+					fallbackRejects.Add(1)
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","error":{"code":"invalid_params","message":"unknown subscription type pane.moved"}}` + "\n"))
+					return
+				}
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
+				n := int(acceptedSubs.Add(1))
+				if n <= rounds {
+					desiredPanes.Store(int32(n + 1))
+					_, _ = ch.Write([]byte(`{"event":"pane.created","data":{}}` + "\n"))
+				} else {
+					doneOnce.Do(func() { close(doneSubs) })
+				}
+				_, _ = io.Copy(io.Discard, ch)
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rec := newLogRecorder()
+	var lostCalls atomic.Int32
+	w := NewWatcher(c, "/run/herdr/legacy-fast.sock", nil, nil)
+	w.SessionID = "sess-legacy-fast"
+	w.ServerName = "default"
+	w.Log = slog.New(rec)
+	w.baseBackoff = time.Nanosecond
+	w.maxBackoff = time.Nanosecond
+	w.kickSettle = 50 * time.Millisecond
+	w.OnLost = func() { lostCalls.Add(1) }
+
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-doneSubs:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for legacy fallback resubscribes after pane set changes")
+	}
+	cancel()
+	<-done
+
+	if fallbackRejects.Load() < rounds {
+		t.Fatalf("legacy fallback rejects = %d, want >= %d", fallbackRejects.Load(), rounds)
+	}
+	if lostCalls.Load() != 0 {
+		t.Fatalf("OnLost called %d times on legacy fallback pane set changes, want 0 (logs=%+v)", lostCalls.Load(), rec.snapshot())
+	}
+	if recs := rec.snapshot(); len(recs) != 0 {
+		t.Fatalf("expected 0 logs on legacy fallback pane set changes, got %d: %+v", len(recs), recs)
+	}
+}
+
+func TestWatcherPaneSetChangeAwaitTimeoutReportsBusy(t *testing.T) {
+	oldMax := sshx.MaxWatchPerConn
+	sshx.MaxWatchPerConn = 2
+	defer func() { sshx.MaxWatchPerConn = oldMax }()
+
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	var desiredPanes atomic.Int32
+	desiredPanes.Store(1)
+	var subCalls atomic.Int32
+
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			switch req.Method {
+			case "session.snapshot":
+				if desiredPanes.Load() == 1 {
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				} else {
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				}
+			case "events.subscribe":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
+				if subCalls.Add(1) == 1 {
+					desiredPanes.Store(2)
+					_, _ = ch.Write([]byte(`{"event":"pane.created","data":{}}` + "\n"))
+				}
+				_, _ = io.Copy(io.Discard, ch)
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rec := newLogRecorder()
+	paneChanged := make(chan struct{})
+	var paneOnce sync.Once
+	var discStep string
+	var discBusy bool
+	var discAt time.Time
+	var discMu sync.Mutex
+	var lostCalls atomic.Int32
+
+	w := NewWatcher(c, "/run/herdr/await-timeout.sock", func(s *Snapshot) {
+		if len(s.Panes) == 2 {
+			paneOnce.Do(func() { close(paneChanged) })
+		}
+	}, nil)
+	w.SessionID = "sess-await-timeout"
+	w.ServerName = "default"
+	w.Log = slog.New(rec)
+	w.baseBackoff = 150 * time.Millisecond
+	w.maxBackoff = 150 * time.Millisecond
+	w.kickSettle = 50 * time.Millisecond
+	w.resubscribeAwait = 150 * time.Millisecond
+	w.OnLost = func() { lostCalls.Add(1) }
+	w.OnDisconnect = func(step string, busy bool) {
+		discMu.Lock()
+		discStep = step
+		discBusy = busy
+		discAt = time.Now()
+		discMu.Unlock()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-paneChanged:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for pane set change")
+	}
+
+	// Occupy all watch slots before the resubscribe backoff elapses so the
+	// resubscribe dial hits the resubscribeAwait cap and reports ErrBusy.
+	hoggedAt := time.Now()
+	var hogs []io.Closer
+	for i := 0; i < sshx.MaxWatchPerConn; i++ {
+		h, err := sshx.DialVia(ctx, c, "unix", "/run/herdr/await-timeout.sock", sshx.DialOptions{
+			Watch:     true,
+			AwaitSlot: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("hog dial %d: %v", i, err)
+		}
+		hogs = append(hogs, h)
+	}
+	defer func() {
+		for _, h := range hogs {
+			_ = h.Close()
+		}
+	}()
+
+	_ = rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
+		for _, r := range list {
+			if r.Level == slog.LevelWarn {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Release the hogged slots so the watcher recovers cleanly.
+	for _, h := range hogs {
+		_ = h.Close()
+	}
+	hogs = nil
+
+	recs := rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
+		return len(list) > 0 && list[len(list)-1].Level == slog.LevelInfo
+	})
+	cancel()
+	<-done
+
+	discMu.Lock()
+	gotStep, gotBusy, gotAt := discStep, discBusy, discAt
+	discMu.Unlock()
+	if gotStep != stepDial || !gotBusy {
+		t.Fatalf("OnDisconnect = (%q, %v), want (%q, true)", gotStep, gotBusy, stepDial)
+	}
+	if waited := gotAt.Sub(hoggedAt); waited < 200*time.Millisecond {
+		t.Fatalf("resubscribe failed after %v, expected backoff + resubscribeAwait wait", waited)
+	}
+	if lostCalls.Load() < 1 {
+		t.Fatalf("OnLost calls = %d, want >= 1", lostCalls.Load())
+	}
+	if recs[0].Level != slog.LevelWarn || recs[0].Attrs["step"].String() != stepDial || !recs[0].Attrs["busy"].Bool() {
+		t.Fatalf("unexpected first warn: %+v", recs[0])
+	}
+}
+
+func TestWatcherPaneSetChangeCancelStopsAwait(t *testing.T) {
+	oldMax := sshx.MaxWatchPerConn
+	sshx.MaxWatchPerConn = 2
+	defer func() { sshx.MaxWatchPerConn = oldMax }()
+
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	var desiredPanes atomic.Int32
+	desiredPanes.Store(1)
+	var subCalls atomic.Int32
+
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			switch req.Method {
+			case "session.snapshot":
+				if desiredPanes.Load() == 1 {
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				} else {
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				}
+			case "events.subscribe":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
+				if subCalls.Add(1) == 1 {
+					desiredPanes.Store(2)
+					_, _ = ch.Write([]byte(`{"event":"pane.created","data":{}}` + "\n"))
+				}
+				_, _ = io.Copy(io.Discard, ch)
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rec := newLogRecorder()
+	paneChanged := make(chan struct{})
+	var paneOnce sync.Once
+	var lostCalls atomic.Int32
+	var discCalls atomic.Int32
+
+	w := NewWatcher(c, "/run/herdr/await-cancel.sock", func(s *Snapshot) {
+		if len(s.Panes) == 2 {
+			paneOnce.Do(func() { close(paneChanged) })
+		}
+	}, nil)
+	w.SessionID = "sess-await-cancel"
+	w.ServerName = "default"
+	w.Log = slog.New(rec)
+	w.baseBackoff = 100 * time.Millisecond
+	w.maxBackoff = 100 * time.Millisecond
+	w.kickSettle = 50 * time.Millisecond
+	w.resubscribeAwait = 5 * time.Second
+	w.OnLost = func() { lostCalls.Add(1) }
+	w.OnDisconnect = func(string, bool) { discCalls.Add(1) }
+
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-paneChanged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pane set change")
+	}
+
+	var hogs []io.Closer
+	hogCtx, hogCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer hogCancel()
+	for i := 0; i < sshx.MaxWatchPerConn; i++ {
+		h, err := sshx.DialVia(hogCtx, c, "unix", "/run/herdr/await-cancel.sock", sshx.DialOptions{
+			Watch:     true,
+			AwaitSlot: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("hog dial %d: %v", i, err)
+		}
+		hogs = append(hogs, h)
+	}
+	defer func() {
+		for _, h := range hogs {
+			_ = h.Close()
+		}
+	}()
+
+	// Wait until Run has entered the resubscribe DialWatchWait slot-wait loop.
+	time.Sleep(200 * time.Millisecond)
+	cancelAt := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Watcher.Run did not stop promptly when ctx was cancelled during resubscribe slot wait")
+	}
+	if elapsed := time.Since(cancelAt); elapsed > 500*time.Millisecond {
+		t.Fatalf("Watcher.Run took %v after ctx cancel, want prompt exit", elapsed)
+	}
+	if lostCalls.Load() != 0 {
+		t.Fatalf("OnLost called %d times on ctx cancel, want 0", lostCalls.Load())
+	}
+	if discCalls.Load() != 0 {
+		t.Fatalf("OnDisconnect called %d times on ctx cancel, want 0", discCalls.Load())
+	}
+	if recs := rec.snapshot(); len(recs) != 0 {
+		t.Fatalf("expected 0 logs on ctx cancel, got %+v", recs)
+	}
+}
+
+func TestWatcherReconnectAfterStreamBreakDoesNotAwaitSlot(t *testing.T) {
+	oldMax := sshx.MaxWatchPerConn
+	sshx.MaxWatchPerConn = 2
+	defer func() { sshx.MaxWatchPerConn = oldMax }()
+
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	var subCalls atomic.Int32
+
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			switch req.Method {
+			case "session.snapshot":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+			case "events.subscribe":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
+				if subCalls.Add(1) == 1 {
+					// Break the first event stream immediately.
+					return
+				}
+				_, _ = io.Copy(io.Discard, ch)
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rec := newLogRecorder()
+	var lostCount atomic.Int32
+	var hogsMu sync.Mutex
+	var hogs []io.Closer
+	var firstLostDoneAt time.Time
+	var secondLostAt time.Time
+	defer func() {
+		hogsMu.Lock()
+		for _, h := range hogs {
+			_ = h.Close()
+		}
+		hogsMu.Unlock()
+	}()
+
+	w := NewWatcher(c, "/run/herdr/break-busy.sock", nil, nil)
+	w.SessionID = "sess-break-busy"
+	w.ServerName = "default"
+	w.Log = slog.New(rec)
+	w.baseBackoff = 10 * time.Millisecond
+	w.maxBackoff = 20 * time.Millisecond
+	w.OnLost = func() {
+		n := lostCount.Add(1)
+		switch n {
+		case 1:
+			// Right after the real stream break, occupy all watch slots before
+			// the reconnect attempt runs. Reconnect must fail immediately with
+			// ErrBusy rather than waiting for resubscribeAwaitSlot.
+			var acquired []io.Closer
+			for i := 0; i < sshx.MaxWatchPerConn; i++ {
+				h, err := sshx.DialVia(ctx, c, "unix", "/run/herdr/break-busy.sock", sshx.DialOptions{
+					Watch:     true,
+					AwaitSlot: time.Second,
+				})
+				if err != nil {
+					t.Errorf("hog dial %d: %v", i, err)
+					return
+				}
+				acquired = append(acquired, h)
+			}
+			hogsMu.Lock()
+			hogs = acquired
+			firstLostDoneAt = time.Now()
+			hogsMu.Unlock()
+		case 2:
+			hogsMu.Lock()
+			secondLostAt = time.Now()
+			for _, h := range hogs {
+				_ = h.Close()
+			}
+			hogs = nil
+			hogsMu.Unlock()
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+
+	recs := rec.waitFor(t, 4*time.Second, func(list []capturedLog) bool {
+		return len(list) >= 3 && list[len(list)-1].Level == slog.LevelInfo
+	})
+	cancel()
+	<-done
+
+	if recs[0].Level != slog.LevelWarn ||
+		recs[0].Attrs["step"].String() != stepStream ||
+		recs[0].Attrs["busy"].Bool() ||
+		recs[0].Attrs["failures"].Int64() != 1 {
+		t.Fatalf("unexpected first warn: %+v", recs[0])
+	}
+	if recs[1].Level != slog.LevelWarn ||
+		recs[1].Attrs["step"].String() != stepDial ||
+		!recs[1].Attrs["busy"].Bool() ||
+		recs[1].Attrs["failures"].Int64() != 2 {
+		t.Fatalf("unexpected second warn (want immediate dial busy): %+v", recs[1])
+	}
+	hogsMu.Lock()
+	elapsed := secondLostAt.Sub(firstLostDoneAt)
+	hogsMu.Unlock()
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("reconnect after stream break took %v, expected immediate ErrBusy without slot wait", elapsed)
 	}
 }
 
