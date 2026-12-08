@@ -23,10 +23,32 @@ export interface EndInfo {
   reasonCode?: string
 }
 
-export type InputRejectedReason = 'reconnecting' | 'stale_generation' | 'write_failed' | 'unknown'
+export type InputRejectedReason = 'reconnecting' | 'stale_generation' | 'pane_changed' | 'write_failed' | 'unknown'
 
 const ENDED_STATES = new Set(['exited', 'lost', 'closed'])
-const KNOWN_INPUT_REJECTED_REASONS = new Set(['reconnecting', 'stale_generation', 'write_failed'])
+const KNOWN_INPUT_REJECTED_REASONS = new Set(['reconnecting', 'stale_generation', 'pane_changed', 'write_failed'])
+
+function paneTargetFromMeta(m: Record<string, any>): string | undefined {
+  if (m.t === 'herdr') {
+    if (m.lost || typeof m.focused_pane !== 'string' || !m.focused_pane) return ''
+    return 'herdr:' + (typeof m.session === 'string' ? m.session : '') + ':' + m.focused_pane
+  }
+  if (m.t === 'tmux') {
+    if (m.lost || typeof m.focused_pane !== 'string' || !m.focused_pane) return ''
+    const sid = typeof m.session_id === 'string' && m.session_id ? m.session_id : typeof m.session === 'string' ? m.session : ''
+    return 'tmux:' + (typeof m.server_pid === 'string' ? m.server_pid : '') + ':' + (typeof m.socket_path === 'string' ? m.socket_path : '') + ':' + sid + ':' + m.focused_pane
+  }
+  if (m.t === 'meta' && m.persistence === 'none') {
+    return 'none'
+  }
+  return undefined
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  return btoa(bin)
+}
 
 function warnMalformedWs(detail: string) {
   const isDev = typeof import.meta !== 'undefined' && Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV)
@@ -39,6 +61,7 @@ export interface InputRejectedDetail {
   reason: InputRejectedReason
   unsent?: string
   unsentBytes?: number
+  fgRejected?: boolean
 }
 
 export interface Handlers {
@@ -58,7 +81,8 @@ export interface Handlers {
   // this window's latest size request are left out (they predate it).
   onSize?(cols: number, rows: number, own: boolean): void
   onLive?(): void // the replayed backlog has been delivered
-  onHello?(version: string, instance: string): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
+  onHello?(version: string, instance: string, fgInputSeq?: number): void // a new socket was accepted (by a gateway of this version and run); state from the old one is stale
+  onInputSent?(data: Uint8Array): void // terminal input bytes were written to the WebSocket
   onDropped?(): void // input typed while disconnected was discarded (too much, or too old)
   onInputRejected?(reason: InputRejectedReason, detail?: InputRejectedDetail): void // input was not sent because the host transport dropped, switched generations, or failed
 }
@@ -88,8 +112,12 @@ export class TermConnection {
   private ended = false
   private hostReconnecting = false
   private connGen: number | null = null // SSH transport generation last seen from the gateway
-  // Input typed while disconnected, with the output position and SSH generation it was typed at.
-  private queue: { at: number; data: Uint8Array<ArrayBuffer>; offset: number | null; connGen: number | null }[] = []
+  // Canonical foreground pane/session target last reported by the gateway:
+  // null = server did not advertise pane tracking; "" = mux pane unknown/lost;
+  // "none" = plain shell; "herdr:..." / "tmux:..." = specific active pane.
+  private paneTarget: string | null = null
+  // Input typed while disconnected, with the output position, SSH generation, and active pane it was typed at.
+  private queue: { at: number; data: Uint8Array<ArrayBuffer>; offset: number | null; connGen: number | null; paneTarget: string | null }[] = []
   private size: { cols: number; rows: number } | null = null
   private backlog = false
   private full = false
@@ -166,6 +194,14 @@ export class TermConnection {
     return { unsent: new TextDecoder().decode(buf), unsentBytes: total }
   }
 
+  private hasPaneMismatch(): boolean {
+    return this.queue.some((q) => {
+      if (q.paneTarget === null && this.paneTarget === null) return false
+      if (!q.paneTarget || !this.paneTarget) return true
+      return q.paneTarget !== this.paneTarget
+    })
+  }
+
   private discardQueueForReconnect(reason: InputRejectedReason) {
     if (this.queue.length === 0) return
     const { unsent, unsentBytes } = this.previewBytes(this.queue.map((q) => q.data))
@@ -193,7 +229,11 @@ export class TermConnection {
     }
     // Behind input still waiting (the socket is back but not yet confirmed), it waits too.
     if (this.isOpen() && this.queue.length === 0) {
-      for (let i = 0; i < bytes.length; i += FRAME_MAX) this.ws!.send(bytes.subarray(i, i + FRAME_MAX))
+      for (let i = 0; i < bytes.length; i += FRAME_MAX) {
+        const chunk = bytes.subarray(i, i + FRAME_MAX)
+        this.ws!.send(chunk)
+        this.h.onInputSent?.(chunk)
+      }
       return 'sent'
     }
     const now = Date.now()
@@ -205,7 +245,7 @@ export class TermConnection {
       this.h.onDropped?.()
       return 'dropped'
     }
-    this.queue.push({ at: now, data: bytes, offset: this.offset, connGen: this.connGen })
+    this.queue.push({ at: now, data: bytes, offset: this.offset, connGen: this.connGen, paneTarget: this.paneTarget })
     return 'queued'
   }
 
@@ -221,7 +261,11 @@ export class TermConnection {
     if (this.watch || !this.isOpen() || this.queue.length > 0) return false
     this.noteText(data)
     const bytes = new TextEncoder().encode(data)
-    for (let i = 0; i < bytes.length; i += FRAME_MAX) this.ws!.send(bytes.subarray(i, i + FRAME_MAX))
+    for (let i = 0; i < bytes.length; i += FRAME_MAX) {
+      const chunk = bytes.subarray(i, i + FRAME_MAX)
+      this.ws!.send(chunk)
+      this.h.onInputSent?.(chunk)
+    }
     return true
   }
 
@@ -339,6 +383,9 @@ export class TermConnection {
             return
           }
           this.offset = m.offset
+          if (typeof m.pane_target === 'string') {
+            this.paneTarget = m.pane_target
+          }
           this.setStatus('open')
           const serverGen = typeof m.conn_gen === 'number' && m.conn_gen > 0 ? m.conn_gen : null
           const genChanged = this.connGen !== null && serverGen !== null && serverGen !== this.connGen
@@ -354,6 +401,7 @@ export class TermConnection {
           } else if (m.state === 'running') {
             this.hostReconnecting = false
             if (genChanged) this.discardQueueForReconnect('stale_generation')
+            else if (this.queue.length > 0 && this.hasPaneMismatch()) this.discardQueueForReconnect('pane_changed')
             if (serverGen !== null) this.connGen = serverGen
             this.h.onHostReconnect?.(null)
           } else if (serverGen !== null) {
@@ -368,7 +416,8 @@ export class TermConnection {
           this.sizeSeq = 0
           this.takeSeq = 0
           if (this.size) this.sendSize(ws, resend)
-          this.h.onHello?.(typeof m.version === 'string' ? m.version : '', typeof m.instance === 'string' ? m.instance : '')
+          const fgInputSeq = typeof m.fg_input_seq === 'number' && Number.isFinite(m.fg_input_seq) && m.fg_input_seq >= 0 ? m.fg_input_seq : undefined
+          this.h.onHello?.(typeof m.version === 'string' ? m.version : '', typeof m.instance === 'string' ? m.instance : '', fgInputSeq)
           if (!this.watch) ws.send(JSON.stringify({ t: 'visible', v: this.looking() }))
           this.startPing(ws, gen)
         } else if (m.t === 'state') {
@@ -425,11 +474,15 @@ export class TermConnection {
             reason,
             unsent: typeof m.unsent === 'string' ? m.unsent : undefined,
             unsentBytes: typeof m.unsent_bytes === 'number' ? m.unsent_bytes : undefined,
+            fgRejected: m.fg_rejected === true ? true : undefined,
           }
           this.h.onInputRejected?.(reason, detail)
         } else if (m.t === 'live') {
+          if (typeof m.pane_target === 'string') {
+            this.paneTarget = m.pane_target
+          }
           this.backlog = false
-          this.flushQueue(ws) // caught up: now it can be told whether the screen changed
+          this.flushQueue(ws) // caught up: now it can be told whether the screen or active pane changed
           if (this.takeUnsent && this.size) this.sendSize(ws, true)
           this.h.onLive?.()
         } else if (m.t === 'error' && m.code === 'too_many_viewers') {
@@ -442,6 +495,13 @@ export class TermConnection {
           this.drop()
           this.setStatus('full')
         } else if (m.t === 'herdr' || m.t === 'tmux' || m.t === 'meta') {
+          const pt = paneTargetFromMeta(m)
+          if (pt !== undefined) {
+            this.paneTarget = pt
+            if (this.queue.length > 0 && this.hasPaneMismatch()) {
+              this.discardQueueForReconnect('pane_changed')
+            }
+          }
           this.h.onMeta?.(m)
         } else if (m.t === 'size') {
           if (this.takeSeq > 0 && (m.ack ?? 0) >= this.takeSeq) this.takeSeq = 0 // the takeover arrived
@@ -563,10 +623,23 @@ export class TermConnection {
       this.discardQueueForReconnect('stale_generation')
       return
     }
+    if (this.hasPaneMismatch()) {
+      this.discardQueueForReconnect('pane_changed')
+      return
+    }
     const unchanged = this.queue[0].offset !== null && this.queue[0].offset === this.offset
     const fresh = this.queue.filter((q) => now - q.at < QUEUE_MAX_AGE)
     if (!unchanged || fresh.length < this.queue.length) this.h.onDropped?.()
-    if (unchanged) for (const q of fresh) ws.send(q.data)
+    if (unchanged) {
+      for (const q of fresh) {
+        if (q.paneTarget !== null) {
+          ws.send(JSON.stringify({ t: 'queued_input', pane_target: q.paneTarget, data: bytesToBase64(q.data) }))
+        } else {
+          ws.send(q.data)
+        }
+        this.h.onInputSent?.(q.data)
+      }
+    }
     this.queue = []
   }
 

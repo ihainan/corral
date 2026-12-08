@@ -614,19 +614,19 @@ func TestAgentArgsDevin(t *testing.T) {
 	if a := agentArgs("devin", agentStart{}); len(a) != 0 {
 		t.Errorf("new: %q", a)
 	}
-	if a := agentArgs("devin", agentStart{prompt: "fix --flag && echo 'hi'"}); !reflect.DeepEqual(a, []string{"--", "fix --flag && echo 'hi'"}) {
-		t.Errorf("new with prompt: %q", a)
+	if a := agentArgs("devin", agentStart{prompt: "fix --flag && echo 'hi'"}); len(a) != 0 {
+		t.Errorf("new with prompt must not pass prompt on CLI argv: %q", a)
 	}
 	if a := agentArgs("devin", agentStart{resume: "cuddly-dime", prompt: "ignored"}); !reflect.DeepEqual(a, []string{"-r", "cuddly-dime"}) {
 		t.Errorf("resume must not pass prompt: %q", a)
 	}
 	startCmd := agentStartCmd("/run/herdr.sock", "w1:p1", "devin-a", "devin", agentStart{prompt: "say 'hi'"})
-	if !strings.Contains(startCmd, `-- '--' 'say '\''hi'\'''`) {
-		t.Errorf("agentStartCmd did not shell-quote prompt after --: %s", startCmd)
+	if strings.Contains(startCmd, "say") {
+		t.Errorf("agentStartCmd must not embed Devin prompt in command line: %s", startCmd)
 	}
-	tmuxCmd := agentTmuxCmd("devin-a", "/w", "devin", "", agentStart{prompt: "hello"})
-	if !strings.Contains(tmuxCmd, `--`) || !strings.Contains(tmuxCmd, `hello`) {
-		t.Errorf("agentTmuxCmd missing -- prompt: %s", tmuxCmd)
+	tmuxCmd := agentTmuxCmd("devin-a", "/w", "devin", "", agentStart{prompt: "hello-secret"})
+	if strings.Contains(tmuxCmd, "hello-secret") {
+		t.Errorf("agentTmuxCmd must not embed Devin prompt in command line: %s", tmuxCmd)
 	}
 }
 

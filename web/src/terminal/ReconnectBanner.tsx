@@ -31,11 +31,32 @@ export interface InputRejectedNoticeProps {
 export function InputRejectedNotice({ reason, unsent, unsentBytes, onDismiss }: InputRejectedNoticeProps) {
   const preview = formatUnsentPreview(unsent)
   const generic = reason === 'unknown'
+  const paneChanged = reason === 'pane_changed'
   const text = preview
-    ? t(generic ? 'term.inputNotSentGenericPreview' : 'term.inputNotSentPreview', { preview })
+    ? t(
+        paneChanged
+          ? 'term.inputNotSentPaneChangedPreview'
+          : generic
+            ? 'term.inputNotSentGenericPreview'
+            : 'term.inputNotSentPreview',
+        { preview },
+      )
     : unsentBytes && unsentBytes > 0
-      ? t(generic ? 'term.inputNotSentGenericBytes' : 'term.inputNotSentBytes', { bytes: unsentBytes })
-      : t(generic ? 'term.inputNotSentGeneric' : 'term.inputNotSent')
+      ? t(
+          paneChanged
+            ? 'term.inputNotSentPaneChangedBytes'
+            : generic
+              ? 'term.inputNotSentGenericBytes'
+              : 'term.inputNotSentBytes',
+          { bytes: unsentBytes },
+        )
+      : t(
+          paneChanged
+            ? 'term.inputNotSentPaneChanged'
+            : generic
+              ? 'term.inputNotSentGeneric'
+              : 'term.inputNotSent',
+        )
   return (
     <div className="host-input-rejected-banner" role="alert">
       <span className="host-input-rejected-msg">{text}</span>

@@ -605,14 +605,15 @@ export function NewAgentDialog({
         ...(useModel ? { model: useModel } : {}),
         ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
       }
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
       keepDir(useDir)
       keepLastSession(sess.id)
       writeLastKindForHost(local, sess.host_id, useKind)
       if (parent) local.set(SUB_PLACEMENT, placement)
-      // (Devin receives its initial prompt via startup args `devin -- <prompt>`,
-      // not via composer draft/keypresses.)
-      const said = useKind === 'devin' ? '' : !useResume || useFork ? first.trim() : ''
+      // (Devin's initial prompt is delivered by the gateway via gated pane paste
+      // after startup, never CLI args; if delivery did not complete, keep it in
+      // the composer draft so nothing is lost.)
+      const said = useKind === 'devin' ? (r.prompt_sent === false ? first.trim() : '') : !useResume || useFork ? first.trim() : ''
       if (r.tmux) {
         let opened: SessionInfo
         try {

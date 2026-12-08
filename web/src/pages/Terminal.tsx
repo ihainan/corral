@@ -23,6 +23,18 @@ import { macroBytes, parseMacro, type Step } from '../terminal/macro'
 import { chromeVars } from '../terminal/themes'
 import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
 import { composerHistoryKeyDirection, stepComposerHistory, terminalHistoryKey } from '../terminal/composerHistory'
+import {
+  composerMultilineContext,
+  containsForegroundChangeInput,
+  createMuxForegroundFreshness,
+  isMuxForegroundFresh,
+  onMuxHello,
+  onMuxInputRejected,
+  onMuxSummary,
+  onMuxTriggerInput,
+  planComposerSend,
+  type MuxForegroundFreshness,
+} from '../terminal/composerMultiline'
 import { attach, ATTACH_LABEL, AttachStrip, takeOut } from '../terminal/attach'
 import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
@@ -69,7 +81,6 @@ import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost,
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
-import { normalizeSendText } from '../terminal/sendText'
 import { useDictation } from '../speech/useDictation'
 import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
@@ -365,11 +376,23 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [dragOver, setDragOver] = useState(false)
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
   const [herdr, setHerdr] = useState<HerdrSummary | null>(null)
+  const [tmuxMeta, setTmuxMeta] = useState<TmuxSummary | null>(null)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [imeLines, setImeLines] = useState<string[]>([])
   const [sessionsFailed, setSessionsFailed] = useState(false)
-  // False from a disconnect until this connection sends a new herdr summary.
+  // False from a disconnect until this connection sends a new herdr/tmux summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
+  const [tmuxFresh, setTmuxFresh] = useState(false)
+  const herdrRef = useRef<HerdrSummary | null>(herdr)
+  herdrRef.current = herdr
+  const herdrFreshRef = useRef(herdrFresh)
+  herdrFreshRef.current = herdrFresh
+  const tmuxMetaRef = useRef<TmuxSummary | null>(tmuxMeta)
+  tmuxMetaRef.current = tmuxMeta
+  const tmuxFreshRef = useRef(tmuxFresh)
+  tmuxFreshRef.current = tmuxFresh
+  const tmuxFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
+  const herdrFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const claudeFocusedRef = useRef(false)
   claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
   const focusedPane = herdr?.focused_pane ?? (info?.meta?.t === 'herdr' ? info.meta.focused_pane : undefined)
@@ -1118,6 +1141,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         setHostReconnect(hr)
       },
       onInputRejected: (reason, detail) => {
+        if (detail?.fgRejected) {
+          tmuxFgFreshRef.current = onMuxInputRejected(tmuxFgFreshRef.current, true)
+          herdrFgFreshRef.current = onMuxInputRejected(herdrFgFreshRef.current, true)
+        }
         setInputRejectedNotice((prev) => {
           const nextText = detail?.unsent ?? ''
           const nextBytes = detail?.unsentBytes ?? (nextText ? nextText.length : 0)
@@ -1178,15 +1205,29 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (watch) return // herdr / session meta belongs to the owner
         if (isSessionFallbackMeta(m)) {
           infoGuardRef.current?.applyFallback()
+          herdrRef.current = null
+          herdrFreshRef.current = false
+          tmuxMetaRef.current = null
+          tmuxFreshRef.current = false
+          tmuxFgFreshRef.current = createMuxForegroundFreshness()
+          herdrFgFreshRef.current = createMuxForegroundFreshness()
           setHerdr(null)
           setHerdrFresh(false)
+          setTmuxMeta(null)
+          setTmuxFresh(false)
           setInfo((cur) => applySessionFallbackMeta(cur, m))
           local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
           loadInfoRef.current()
           return
         }
         if (m.t === 'tmux') {
-          setInfo((cur) => (cur ? { ...cur, meta: m as TmuxSummary } : cur))
+          const sum = m as TmuxSummary
+          tmuxMetaRef.current = sum
+          tmuxFgFreshRef.current = onMuxSummary(tmuxFgFreshRef.current, sum)
+          tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
+          setTmuxMeta(sum)
+          setTmuxFresh(tmuxFreshRef.current)
+          setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
           return
         }
         const sum = m as HerdrSummary
@@ -1199,9 +1240,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             chime(c.kind, infoRef.current ? agentWho(infoRef.current, pane) : c.pane)
           }
         }
-        setHerdr(m as HerdrSummary)
+        herdrRef.current = sum
+        herdrFreshRef.current = !sum.lost
+        herdrFgFreshRef.current = onMuxSummary(herdrFgFreshRef.current, sum)
+        setHerdr(sum)
         // (lost: the gateway lost herdr; kept for the pane in front, but what it says was so then)
-        setHerdrFresh(!(m as HerdrSummary).lost)
+        setHerdrFresh(!sum.lost)
       },
       // Where the replay ends, CAN cancels a sequence it left unfinished
       // (an OSC 52 whose end would arrive live, though the request was
@@ -1221,14 +1265,25 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       },
       // Every new socket: the herdr summary is old until this one sends its
       // own, and a replay begins.
-      onHello: (version, instance) => {
+      onHello: (version, instance, fgInputSeq) => {
         window.dispatchEvent(new CustomEvent(VERSION_EVENT, { detail: version })) // (a deploy: this page may be old)
         helloInstance.current = instance
         replayRun++
         settling = true
+        herdrFreshRef.current = false
+        tmuxFreshRef.current = false
+        tmuxFgFreshRef.current = onMuxHello(fgInputSeq)
+        herdrFgFreshRef.current = onMuxHello(fgInputSeq)
         setHerdrFresh(false)
+        setTmuxFresh(false)
         lastSize = { cols: 0, rows: 0 }
         setSized(0)
+      },
+      onInputSent: (chunk) => {
+        if (!containsForegroundChangeInput(chunk)) return
+        tmuxFgFreshRef.current = onMuxTriggerInput(tmuxFgFreshRef.current)
+        herdrFgFreshRef.current = onMuxTriggerInput(herdrFgFreshRef.current)
+        tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
       },
       // Input typed while disconnected is sent once the connection is back,
       // unless there was too much of it or it waited too long.
@@ -2367,10 +2422,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.tooLong'), true)
       return
     }
-    let payload = normalizeSendText(text).replace(/\r?\n/g, '\r')
-    if (payload && term.modes.bracketedPasteMode) payload = '\x1b[200~' + payload + '\x1b[201~'
-    if (submit) payload += '\r'
-    if (new TextEncoder().encode(payload).length > 4 << 20) {
+    const currentMultilineCtx = () =>
+      composerMultilineContext({
+        persistence: sessionPersistenceRef.current,
+        herdr: herdrRef.current,
+        herdrFresh: herdrFreshRef.current && isMuxForegroundFresh(herdrFgFreshRef.current),
+        tmux: tmuxMetaRef.current,
+        tmuxFresh: tmuxFreshRef.current && isMuxForegroundFresh(tmuxFgFreshRef.current),
+      })
+    const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode, currentMultilineCtx())
+    if (new TextEncoder().encode(plan.payload).length > 4 << 20) {
       toast(t('term.tooLong'), true) // keep the draft; upload it as a file instead
       return
     }
@@ -2379,14 +2440,54 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.waitUpload'), true) // a clipboard image is still being uploaded
       return
     }
-    if (!conn.sendNow(payload)) {
-      toast(t(conn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
+    const deliver = (rawText: string, expectedOpens?: number) => {
+      const curTerm = termRef.current
+      const curConn = connRef.current
+      if (!curTerm || !curConn) return
+      if (!curConn.isOpen() || (expectedOpens !== undefined && curConn.opens !== expectedOpens)) {
+        toast(t('term.notConnected'), true)
+        return
+      }
+      if (heldRef.current()) {
+        toast(t('term.waitUpload'), true)
+        return
+      }
+      const nextPlan = planComposerSend(rawText, submit, !!curTerm.modes.bracketedPasteMode, currentMultilineCtx())
+      if (new TextEncoder().encode(nextPlan.payload).length > 4 << 20) {
+        toast(t('term.tooLong'), true)
+        return
+      }
+      if (!curConn.sendNow(nextPlan.payload)) {
+        toast(t(curConn.isHostReconnecting() ? 'term.hostReconnectInputNotSent' : 'term.notConnected'), true)
+        return
+      }
+      remember(historyKey, draft)
+      histPos.current = null
+      setDraft('')
+      composerRef.current?.focus()
+    }
+    if (plan.needsConfirm) {
+      const snapshotText = text
+      const snapshotOpens = conn.opens
+      setConfirm(
+        <Confirm
+          title={t('term.multilineConfirmTitle')}
+          body={t(submit ? 'term.multilineConfirmBody' : 'term.multilineConfirmInsertBody', { lines: plan.lineCount })}
+          confirm={t(submit ? 'term.multilineConfirmSend' : 'term.multilineConfirmInsert')}
+          danger
+          onClose={() => {
+            setConfirm(null)
+            composerRef.current?.focus()
+          }}
+          onConfirm={() => {
+            setConfirm(null)
+            deliver(snapshotText, snapshotOpens)
+          }}
+        />,
+      )
       return
     }
-    remember(historyKey, draft)
-    histPos.current = null
-    setDraft('')
-    composerRef.current?.focus()
+    deliver(text)
   }
 
   // Up from the start of the box: the entry before the one shown (the draft

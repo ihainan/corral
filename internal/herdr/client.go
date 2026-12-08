@@ -68,6 +68,7 @@ type Snapshot struct {
 	Tabs             []Tab       `json:"tabs"`
 	Panes            []Pane      `json:"panes"`
 	Agents           []Pane      `json:"agents"` // the panes that run a detected agent
+	InputSeq         uint64      `json:"-"`      // gateway foreground input seq captured before Snapshot RPC began
 }
 
 type Workspace struct {

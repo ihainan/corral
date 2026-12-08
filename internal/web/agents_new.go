@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/askhook"
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
@@ -122,7 +123,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		WorktreeBranch string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
 		ParentPane     string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
 		Placement      string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
-		Prompt         string `json:"prompt"`          // (initial prompt for new Devin sessions, passed as startup arg `devin -- <prompt>`)
+		Prompt         string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 		Model          string `json:"model"`           // (optional startup --model value for new sessions)
 		Key            string `json:"key"`
 	}
@@ -242,7 +243,7 @@ type agentStart struct {
 	clear                bool   // (its input emptied once seen holding them)
 	parentPane           string // (optional herdr parent pane for corral_spawn lineage)
 	placement            string // ("workspace" or "split")
-	prompt               string // (optional initial prompt for new Devin sessions, passed after "--")
+	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 	model                string // (optional validated startup model, passed via modelFlag[kind])
 	key                  string // (idempotency key, reused as spawn evidence_key)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
@@ -430,6 +431,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			ok = ok && tmuxCopyCodex(ctx, &tp, how.resume)
 			s.codexForkAfter(ctx, out2, tp, ok, how, label, dir)
 		}
+		if kind == "devin" && how.resume == "" && how.prompt != "" {
+			tp, ok := tmuxMadePane(sess, string(out))
+			out2["prompt_sent"] = ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", name, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
+		}
 		writeJSON(w, http.StatusOK, out2)
 		return
 	}
@@ -580,6 +585,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			hp, found := s.herdrRewindPaneOf(ctx, sess, socket, pane, how.resume)
 			s.codexForkAfter(ctx, out, hp, found, how, label, dir)
 		}
+		if kind == "devin" && how.resume == "" && how.prompt != "" {
+			out["prompt_sent"] = s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
+		}
 		writeJSON(w, http.StatusOK, out)
 	}
 }
@@ -678,10 +686,171 @@ func agentArgs(kind string, how agentStart) []string {
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
 		args = append(args, worktreeFlag[kind])
 	}
-	if kind == "devin" && how.resume == "" && how.prompt != "" {
-		args = append(args, "--", how.prompt)
-	}
 	return args
+}
+
+const (
+	devinInitialPromptWait = 15 * time.Second
+	devinInitialPromptStep = 300 * time.Millisecond
+)
+
+// devinPaneProcCmd locates the foreground interactive Devin process inside the
+// given tmux or herdr pane and prints "<pid> <start> <sid>" (using
+// convoNoSession when no session lock is held yet). Fixed read-only script.
+func devinPaneProcCmd(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+nl='
+'
+` + devinFdsSh + `
+tty=
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
+  tty=$(tcmd display-message -p -t "$pane" '#{pane_tty}' 2>/dev/null)
+  [ -n "$tty" ] || exit 3
+fi
+env_of() {
+  tr '\0\n' '\n\001' <"$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -n 1
+}
+found=
+for d in /proc/[0-9]*; do
+  [ -O "$d" ] && [ "$(head -c 16 "$d/comm" 2>/dev/null)" = devin ] || continue
+  pid=${d#/proc/}
+  [ -n "$(dv_inter "$pid")" ] || continue
+  s=$(tr '\n' ' ' <"$d/stat" 2>/dev/null) || continue
+  r=${s##*) }
+  g=$(printf '%s' "$r" | cut -d' ' -f3)
+  f=$(printf '%s' "$r" | cut -d' ' -f6)
+  st=$(printf '%s' "$r" | cut -d' ' -f20)
+  [ -n "$g" ] && [ "$g" = "$f" ] && [ -n "$st" ] || continue
+  if [ "$mode" = tmux ]; then
+    [ "$(readlink "$d/fd/0" 2>/dev/null)" = "$tty" ] || continue
+  else
+    [ "$(env_of "$d" HERDR_PANE_ID)" = "$pane" ] || continue
+    _hs=$(env_of "$d" HERDR_SOCKET_PATH)
+    if [ -n "$sock" ] && [ -n "$_hs" ] && [ "$_hs" != "$sock" ]; then continue; fi
+  fi
+  [ -z "$found" ] || exit 3
+  found="$pid $st"
+done
+[ -n "$found" ] || exit 3
+pid=${found%% *}
+st=${found#* }
+_dvs= _dvn=0
+for _kd in /proc/[0-9]*; do
+  [ "$_kd" = "/proc/$pid" ] && continue
+  [ -O "$_kd" ] && [ "$(head -c 16 "$_kd/comm" 2>/dev/null)" = devin ] || continue
+  _ks=$(tr '\n' ' ' <"$_kd/stat" 2>/dev/null) || continue
+  _kr=${_ks##*) }
+  [ "$(printf '%s' "$_kr" | cut -d' ' -f2)" = "$pid" ] || continue
+  dv_fds "$_kd"
+  [ -n "$dvsid" ] || continue
+  if [ "$_dvs" != "$dvsid" ]; then _dvs=$dvsid _dvn=$((_dvn + 1)); fi
+done
+if [ "$_dvn" -gt 1 ]; then exit 3; fi
+if [ "$_dvn" = 1 ]; then sid=$_dvs; else sid=` + convoNoSession + `; fi
+printf '%s %s %s\n' "$pid" "$st" "$sid"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
+}
+
+func parseDevinPaneProc(out []byte) (pid, start int64, sid string, ok bool) {
+	f := strings.Fields(string(out))
+	if len(f) != 3 {
+		return 0, 0, "", false
+	}
+	p, err1 := strconv.ParseInt(f[0], 10, 64)
+	st, err2 := strconv.ParseInt(f[1], 10, 64)
+	if err1 != nil || err2 != nil || p <= 0 || st <= 0 {
+		return 0, 0, "", false
+	}
+	if f[2] != convoNoSession && !devinSessionID.MatchString(f[2]) {
+		return 0, 0, "", false
+	}
+	return p, st, f[2], true
+}
+
+type devinInitialPromptIO struct {
+	findProc func(ctx context.Context) (pid, start int64, sid string, ok bool)
+	screen   func(ctx context.Context) (string, error)
+	send     func(ctx context.Context, pid, start int64, sid, boxDigest, prompt string) error
+}
+
+// deliverDevinInitialPrompt waits for a newly started Devin pane to reach an
+// idle input box and delivers prompt via the gated pane-paste path (never on
+// CLI argv). Retries only on pre-send refusals (nothing typed yet).
+func deliverDevinInitialPrompt(ctx context.Context, prompt string, io devinInitialPromptIO, wait, step time.Duration) bool {
+	if prompt == "" {
+		return true
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		pid, start, sid, ok := io.findProc(ctx)
+		if ok {
+			if raw, err := io.screen(ctx); err == nil && devinIdleInput(raw) == nil {
+				plain := panelSGR.ReplaceAllString(raw, "")
+				if boxDigest, boxed := convo.DevinBoxDigest([]byte(plain)); boxed {
+					serr := io.send(ctx, pid, start, sid, boxDigest, prompt)
+					if serr == nil {
+						return true
+					}
+					if !devinPreSendRefused(serr) {
+						return false
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if !sleepWithCtx(ctx, step) {
+			return false
+		}
+	}
+}
+
+// devinSendInitialPrompt delivers the optional initial prompt to a newly
+// started Devin pane via gated bracketed paste over stdin (never via CLI args).
+func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session, mode, tmuxName, tmuxSID, tmuxSock, pane, socket, prompt string) bool {
+	tgt := sanitizeTmuxTarget(tmuxTargetID{SessionID: tmuxSID, SocketPath: tmuxSock})
+	io := devinInitialPromptIO{
+		findProc: func(pctx context.Context) (int64, int64, string, bool) {
+			res, err := sshx.Exec(pctx, sess.Client(), devinPaneProcCmd(mode, pane, socket, tgt), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			if err != nil {
+				return 0, 0, "", false
+			}
+			return parseDevinPaneProc(res.Out)
+		},
+		screen: func(pctx context.Context) (string, error) {
+			res, err := sshx.Exec(pctx, sess.Client(), devinColorScreenCommandWithTmux(mode, pane, socket, tgt), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			if err != nil {
+				return "", err
+			}
+			return string(res.Out), nil
+		},
+		send: func(pctx context.Context, pid, start int64, sid, boxDigest, text string) error {
+			_, err := s.runGated(pctx, sess, gatedReq{
+				Gate:          "dfree:" + boxDigest,
+				Mode:          mode,
+				Session:       tmuxName,
+				TmuxSessionID: tgt.SessionID,
+				TmuxSocket:    tgt.SocketPath,
+				Pane:          pane,
+				Socket:        socket,
+				PID:           pid,
+				Start:         start,
+				SID:           sid,
+				Text:          text,
+				AwaitSlot:     2 * time.Second,
+				What:          "send",
+			})
+			return err
+		},
+	}
+	return deliverDevinInitialPrompt(ctx, prompt, io, devinInitialPromptWait, devinInitialPromptStep)
 }
 
 // agentTmuxCmd: a tmux session of its own (name) on the host, in dir,
