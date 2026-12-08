@@ -181,6 +181,9 @@ func run(log *slog.Logger) error {
 		close(hbDone)
 	}()
 
+	// ReadTimeout is intentionally unset: WebSockets, file uploads, and speech
+	// transcription manage their own connection lifetimes and deadlines, while
+	// ordinary API request bodies are bounded per-request in internal/web.
 	hs := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),
