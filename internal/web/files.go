@@ -906,7 +906,10 @@ func (s *Server) beginTransfer(w http.ResponseWriter, r *http.Request, sess *ter
 	}()
 	t.cleanup = append(t.cleanup, func() { t.cancel(); <-recheckDone })
 	// Reads and writes end with the transfer, also ones blocked on a client
-	// that stopped sending or reading.
+	// that stopped sending or reading. Take ownership of the read deadline from
+	// the outer body-deadline wrapper so its Read/Close/cleanup cannot clobber
+	// the transfer deadline.
+	takeBodyReadDeadline(r)
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(expiry)
 	_ = rc.SetWriteDeadline(expiry)

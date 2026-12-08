@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/speech"
 )
 
@@ -34,6 +35,13 @@ func setTestBodyReadTimeout(t *testing.T, d time.Duration) {
 // closed, and (3) the handler goroutine exits.
 func assertSlowBodyCutoff(t *testing.T, hostPort, rawReq string, handlerDone <-chan struct{}, maxWait time.Duration) {
 	t.Helper()
+	assertSlowBodyCutoffStatus(t, hostPort, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+		return code >= 400 && code < 500
+	})
+}
+
+func assertSlowBodyCutoffStatus(t *testing.T, hostPort, method, rawReq string, handlerDone <-chan struct{}, maxWait time.Duration, okStatus func(int) bool) {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", hostPort, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial %s: %v", hostPort, err)
@@ -46,14 +54,14 @@ func assertSlowBodyCutoff(t *testing.T, hostPort, rawReq string, handlerDone <-c
 
 	_ = conn.SetReadDeadline(time.Now().Add(maxWait))
 	br := bufio.NewReader(conn)
-	res, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	res, err := http.ReadResponse(br, &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("expected 4xx response after slow body timeout, got read error: %v", err)
+		t.Fatalf("expected HTTP response after slow body timeout, got read error: %v", err)
 	}
 	defer res.Body.Close()
 	_, _ = io.ReadAll(res.Body)
-	if res.StatusCode < 400 || res.StatusCode >= 500 {
-		t.Fatalf("expected 4xx status, got %d", res.StatusCode)
+	if !okStatus(res.StatusCode) {
+		t.Fatalf("unexpected status %d", res.StatusCode)
 	}
 
 	// Confirm the server closed the TCP connection.
@@ -525,12 +533,13 @@ func TestBodyReadDeadlineBodylessRequestsExempt(t *testing.T) {
 		want bool
 	}{
 		{"get_no_body", newReq(http.MethodGet, "/api/me", 0, nil, "", http.NoBody), false},
-		{"get_with_len", newReq(http.MethodGet, "/api/me", 10, nil, "", dummyBody), false},
+		{"get_with_len", newReq(http.MethodGet, "/api/me", 10, nil, "", dummyBody), true},
 		{"head_no_body", newReq(http.MethodHead, "/api/me", 0, nil, "", http.NoBody), false},
+		{"head_with_len", newReq(http.MethodHead, "/api/me", 10, nil, "", dummyBody), true},
 		{"ws_upgrade", newReq(http.MethodPost, "/api/sessions/1/ws", 10, nil, "websocket", dummyBody), false},
-		{"session_upload", newReq(http.MethodPost, "/api/sessions/abc/upload", 1024, nil, "", dummyBody), false},
-		{"files_upload", newReq(http.MethodPost, "/api/sessions/abc/files/upload", 1024, nil, "", dummyBody), false},
-		{"speech_transcribe", newReq(http.MethodPost, "/api/speech/transcribe", 1024, nil, "", dummyBody), false},
+		{"session_upload", newReq(http.MethodPost, "/api/sessions/abc/upload", 1024, nil, "", dummyBody), true},
+		{"files_upload", newReq(http.MethodPost, "/api/sessions/abc/files/upload", 1024, nil, "", dummyBody), true},
+		{"speech_transcribe", newReq(http.MethodPost, "/api/speech/transcribe", 1024, nil, "", dummyBody), true},
 		{"post_empty_cl0", newReq(http.MethodPost, "/api/logout", 0, nil, "", dummyBody), false},
 		{"post_nobody", newReq(http.MethodPost, "/api/logout", -1, nil, "", http.NoBody), false},
 		{"post_nil_body", newReq(http.MethodPost, "/api/logout", 10, nil, "", nil), false},
@@ -565,4 +574,297 @@ func TestBodyReadDeadlineBodylessRequestsExempt(t *testing.T) {
 
 	mustStatus(t, admin.do(http.MethodGet, "/api/test/slow-get", nil), http.StatusOK, "slow GET")
 	mustStatus(t, admin.do(http.MethodPost, "/api/test/slow-empty-post", nil), http.StatusOK, "slow empty POST")
+}
+
+func TestBodyReadDeadlineOuterEarlyReject(t *testing.T) {
+	const testDeadline = 300 * time.Millisecond
+	const maxWait = 1500 * time.Millisecond
+
+	wrapDone := func(h *harness) <-chan struct{} {
+		handlerDone := make(chan struct{}, 1)
+		baseHandler := h.srv.Handler()
+		h.handler.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				select {
+				case handlerDone <- struct{}{}:
+				default:
+				}
+			}()
+			baseHandler.ServeHTTP(w, r)
+		}))
+		return handlerDone
+	}
+
+	t.Run("post_setup_no_origin", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /api/setup HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Content-Type: application/json\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				`{"username":"a`,
+			u.Host,
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusForbidden
+		})
+	})
+
+	t.Run("post_unknown_path_404", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /api/does-not-exist-bodydl HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Content-Type: application/json\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				`{"partial":true`,
+			u.Host,
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusNotFound
+		})
+	})
+
+	t.Run("wrong_method_known_path", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"DELETE /api/setup HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				`partial-body14`,
+			u.Host,
+		)
+		// Server registers a method-less "/api/" fallback, so ServeMux routes
+		// wrong-method requests on /api/* there (404) instead of 405 — either
+		// way guardRequest is bypassed and the outer handler deadline must fire.
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodDelete, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusNotFound || code == http.StatusMethodNotAllowed
+		})
+	})
+
+	t.Run("wrong_method_healthz_static_fallback", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /healthz HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				`partial-body14`,
+			u.Host,
+		)
+		// Wrong method on GET /healthz falls through to the method-less "/"
+		// static handler (200) without entering guardRequest.
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusOK || code == http.StatusMethodNotAllowed
+		})
+	})
+
+	t.Run("get_with_body_public_route", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"GET /api/bootstrap HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				`partial-body14`,
+			u.Host,
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodGet, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusOK
+		})
+	})
+
+	t.Run("post_session_upload_unauthenticated", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /api/sessions/nonexistent/upload HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Origin: %s\r\n"+
+				"Content-Type: multipart/form-data; boundary=abc\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				"--abc\r\npartial",
+			u.Host, h.cfg.Origin(),
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusUnauthorized
+		})
+	})
+
+	t.Run("post_files_upload_unauthenticated", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /api/sessions/nonexistent/files/upload?dir=/tmp&name=x.txt HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Origin: %s\r\n"+
+				"Content-Type: multipart/form-data; boundary=abc\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				"--abc\r\npartial",
+			u.Host, h.cfg.Origin(),
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusUnauthorized
+		})
+	})
+
+	t.Run("post_speech_transcribe_unauthenticated", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t)
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := fmt.Sprintf(
+			"POST /api/speech/transcribe HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Origin: %s\r\n"+
+				"Content-Type: audio/wav\r\n"+
+				"Content-Length: 200\r\n"+
+				"\r\n"+
+				"RIFFpartialwav",
+			u.Host, h.cfg.Origin(),
+		)
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusUnauthorized
+		})
+	})
+
+	t.Run("forwarded_port_no_auth", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t, func(c *config.Config) { c.ForwardDomain = "fwd.test" })
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := "POST /upload HTTP/1.1\r\n" +
+			"Host: 8080-abcd.fwd.test\r\n" +
+			"Content-Length: 200\r\n" +
+			"\r\n" +
+			"partial-body14"
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusUnauthorized
+		})
+	})
+
+	t.Run("forwarded_port_bad_origin", func(t *testing.T) {
+		setTestBodyReadTimeout(t, testDeadline)
+		h := newHarness(t, func(c *config.Config) { c.ForwardDomain = "fwd.test" })
+		handlerDone := wrapDone(h)
+
+		u, _ := url.Parse(h.ts.URL)
+		rawReq := "POST /upload HTTP/1.1\r\n" +
+			"Host: 8080-abcd.fwd.test\r\n" +
+			"Origin: http://evil.example\r\n" +
+			"Content-Length: 200\r\n" +
+			"\r\n" +
+			"partial-body14"
+		assertSlowBodyCutoffStatus(t, u.Host, http.MethodPost, rawReq, handlerDone, maxWait, func(code int) bool {
+			return code == http.StatusForbidden
+		})
+	})
+}
+
+func TestBodyReadDeadlineForwardProxyHandOff(t *testing.T) {
+	const testDeadline = 100 * time.Millisecond
+	setTestBodyReadTimeout(t, testDeadline)
+
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+	defer app.Close()
+	appPort := app.Listener.Addr().(*net.TCPAddr).Port
+
+	h := newHarness(t, func(c *config.Config) { c.ForwardDomain = "fwd.test" })
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+	hostID := h.hostFor(admin, srv.Addr.Port)
+	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID}), http.StatusCreated, "open session")
+
+	r := admin.do("POST", "/api/forwards", map[string]any{"host_id": hostID, "port": appPort})
+	mustStatus(t, r, http.StatusOK, "create forward")
+	id := r.json()["id"].(string)
+
+	f, st := h.openForward(admin, id)
+	if st != http.StatusFound {
+		t.Fatalf("open forward: %d", st)
+	}
+
+	payload := []byte("slow-forward-part-1-" + strings.Repeat("z", 1024) + "-slow-forward-part-2")
+	pr, pw := io.Pipe()
+	writeErr := make(chan error, 1)
+	go func() {
+		mid := len(payload) / 2
+		if _, err := pw.Write(payload[:mid]); err != nil {
+			writeErr <- err
+			return
+		}
+		// Pause longer than requestBodyReadTimeout; accepted forwarded proxy
+		// requests hand off and clear the outer body read deadline.
+		time.Sleep(3 * testDeadline)
+		if _, err := pw.Write(payload[mid:]); err != nil {
+			writeErr <- err
+			return
+		}
+		writeErr <- pw.Close()
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, h.ts.URL+"/echo", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = f.host
+	req.Header.Set("Origin", "http://"+f.host)
+	req.AddCookie(&http.Cookie{Name: "corral_fwd", Value: f.cookie})
+
+	res, err := noRedirect.Do(req)
+	if err != nil {
+		t.Fatalf("forwarded slow POST failed: %v", err)
+	}
+	defer res.Body.Close()
+	got, _ := io.ReadAll(res.Body)
+	if err := <-writeErr; err != nil {
+		t.Fatalf("pipe write error: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for slow forwarded POST, got %d: %s", res.StatusCode, string(got))
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("forwarded body mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
 }
