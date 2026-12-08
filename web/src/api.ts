@@ -783,6 +783,7 @@ export interface TmuxSummary {
   focused_window?: string
   focused_pane?: string
   focused_agent?: string
+  focused_cmd?: string
   lost?: boolean
   lost_at?: number
 }

@@ -67,6 +67,7 @@ type tmuxSummary struct {
 	FocusedWindow string           `json:"focused_window,omitempty"`
 	FocusedPane   string           `json:"focused_pane,omitempty"`
 	FocusedAgent  string           `json:"focused_agent,omitempty"`
+	FocusedCmd    string           `json:"focused_cmd,omitempty"`
 	Lost          bool             `json:"lost,omitempty"`
 	LostAt        int64            `json:"lost_at,omitempty"`
 }
@@ -744,6 +745,7 @@ type tmuxSessionTracker struct {
 	serverLost    bool
 	focusedWindow string
 	focusedPane   string
+	focusedCmd    string
 	inView        map[string]bool
 	panes         map[string]*tmuxPaneState
 	lastSummary   *tmuxSummary
@@ -928,6 +930,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 			tr.socketPath = ""
 			tr.focusedWindow = ""
 			tr.focusedPane = ""
+			tr.focusedCmd = ""
 			tr.inView = nil
 			tr.primed = false
 
@@ -1019,6 +1022,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 	hostShort := ""
 	focusedWindow := ""
 	focusedPane := ""
+	focusedCmd := ""
 	inView := map[string]bool{}
 	for _, p := range sessPanes {
 		if p.SessionName != "" {
@@ -1042,6 +1046,9 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 			}
 			if p.PaneActive {
 				focusedPane = p.PaneID
+				if !p.PaneDead {
+					focusedCmd = p.CurrentCmd
+				}
 			}
 		}
 	}
@@ -1067,6 +1074,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 	}
 	tr.focusedWindow = focusedWindow
 	tr.focusedPane = focusedPane
+	tr.focusedCmd = focusedCmd
 	if len(inView) > 0 {
 		tr.inView = inView
 	} else {
@@ -1411,6 +1419,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 		FocusedWindow: focusedWindow,
 		FocusedPane:   focusedPane,
 		FocusedAgent:  focusedAgent,
+		FocusedCmd:    focusedCmd,
 	}
 	b, _ := json.Marshal(sum)
 	changed := !bytes.Equal(b, tr.lastJSON)

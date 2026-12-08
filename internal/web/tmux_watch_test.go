@@ -1769,3 +1769,85 @@ func TestTmuxWatchAddAfterShutdownNoOp(t *testing.T) {
 		t.Fatalf("add after shutdown launched watcher scan: before=%d after=%d", scansAfterShutdown, got)
 	}
 }
+
+func TestTmuxSummaryFocusedCmd(t *testing.T) {
+	tr := newTmuxSessionTracker()
+	basePanes := func(cmd string, dead bool) []tmuxPaneRecord {
+		return []tmuxPaneRecord{
+			{
+				SocketPath:   "/tmp/tmux-1000/default",
+				ServerPID:    "700",
+				SessionID:    "$1",
+				SessionName:  "corral-admin",
+				WindowID:     "@1",
+				WindowIndex:  0,
+				WindowName:   "main",
+				WindowActive: true,
+				PaneID:       "%0",
+				PaneIndex:    0,
+				PanePID:      1001,
+				PaneTTY:      "/dev/pts/1",
+				CurrentCmd:   cmd,
+				PaneActive:   true,
+				PaneDead:     dead,
+			},
+			{
+				SocketPath:   "/tmp/tmux-1000/default",
+				ServerPID:    "700",
+				SessionID:    "$1",
+				SessionName:  "corral-admin",
+				WindowID:     "@1",
+				WindowIndex:  0,
+				WindowName:   "main",
+				WindowActive: true,
+				PaneID:       "%1",
+				PaneIndex:    1,
+				PanePID:      1002,
+				PaneTTY:      "/dev/pts/2",
+				CurrentCmd:   "2.1.76",
+				PaneActive:   false,
+				PaneDead:     false,
+			},
+		}
+	}
+
+	now := time.UnixMilli(20000)
+	res1 := tr.applyScan("corral-admin", "$1", "700", "/tmp/tmux-1000/default", basePanes("bash", false), nil, nil, 20000, now, nil)
+	if !res1.changed || res1.summary.FocusedPane != "%0" || res1.summary.FocusedCmd != "bash" || res1.summary.FocusedAgent != "" {
+		t.Fatalf("bash pane: changed=%v focused_pane=%q focused_cmd=%q focused_agent=%q", res1.changed, res1.summary.FocusedPane, res1.summary.FocusedCmd, res1.summary.FocusedAgent)
+	}
+	if !strings.Contains(string(res1.summaryBytes), `"focused_cmd":"bash"`) {
+		t.Fatalf("expected focused_cmd in JSON, got %s", string(res1.summaryBytes))
+	}
+
+	// Switching foreground command from bash to cat in a non-agent pane must mark changed and emit focused_cmd="cat".
+	res2 := tr.applyScan("corral-admin", "$1", "700", "/tmp/tmux-1000/default", basePanes("cat", false), nil, nil, 21000, now.Add(time.Second), nil)
+	if !res2.changed || res2.summary.FocusedCmd != "cat" {
+		t.Fatalf("cat pane: changed=%v focused_cmd=%q", res2.changed, res2.summary.FocusedCmd)
+	}
+
+	// Dead focused pane must omit focused_cmd so clients fail closed.
+	res3 := tr.applyScan("corral-admin", "$1", "700", "/tmp/tmux-1000/default", basePanes("bash", true), nil, nil, 22000, now.Add(2*time.Second), nil)
+	if !res3.changed || res3.summary.FocusedCmd != "" {
+		t.Fatalf("dead pane: changed=%v focused_cmd=%q, want empty", res3.changed, res3.summary.FocusedCmd)
+	}
+
+	// Focusing an agent pane reports both focused_cmd and focused_agent, and rebuildSummaryLocked preserves focused_cmd.
+	panesAgentFocused := basePanes("cat", false)
+	panesAgentFocused[0].PaneActive = false
+	panesAgentFocused[1].PaneActive = true
+	matched := map[string]*convoProc{
+		tmuxPaneMatchKey("700", "%1"): {agent: "claude", pid: 1002, start: 100, cwd: "/repo", procStatus: "busy"},
+	}
+	res4 := tr.applyScan("corral-admin", "$1", "700", "/tmp/tmux-1000/default", panesAgentFocused, matched, nil, 23000, now.Add(3*time.Second), nil)
+	if res4.summary.FocusedPane != "%1" || res4.summary.FocusedCmd != "2.1.76" || res4.summary.FocusedAgent != "claude" {
+		t.Fatalf("agent pane: focused_pane=%q focused_cmd=%q focused_agent=%q", res4.summary.FocusedPane, res4.summary.FocusedCmd, res4.summary.FocusedAgent)
+	}
+	// Transition to done then markSeen -> rebuildSummaryLocked must retain focused_cmd.
+	matched[tmuxPaneMatchKey("700", "%1")].procStatus = "idle"
+	tr.applyScan("corral-admin", "$1", "700", "/tmp/tmux-1000/default", panesAgentFocused, matched, nil, 24000, now.Add(4*time.Second), nil)
+	rebuilt, ok := tr.markSeen("%1")
+	if !ok || !strings.Contains(string(rebuilt), `"focused_cmd":"2.1.76"`) {
+		t.Fatalf("markSeen rebuild must preserve focused_cmd: ok=%v json=%s", ok, string(rebuilt))
+	}
+}

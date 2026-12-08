@@ -23,7 +23,7 @@ import { macroBytes, parseMacro, type Step } from '../terminal/macro'
 import { chromeVars } from '../terminal/themes'
 import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
 import { composerHistoryKeyDirection, stepComposerHistory, terminalHistoryKey } from '../terminal/composerHistory'
-import { planComposerSend } from '../terminal/composerMultiline'
+import { composerMultilineContext, planComposerSend } from '../terminal/composerMultiline'
 import { attach, ATTACH_LABEL, AttachStrip, takeOut } from '../terminal/attach'
 import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
@@ -365,11 +365,21 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [dragOver, setDragOver] = useState(false)
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
   const [herdr, setHerdr] = useState<HerdrSummary | null>(null)
+  const [tmuxMeta, setTmuxMeta] = useState<TmuxSummary | null>(null)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [imeLines, setImeLines] = useState<string[]>([])
   const [sessionsFailed, setSessionsFailed] = useState(false)
-  // False from a disconnect until this connection sends a new herdr summary.
+  // False from a disconnect until this connection sends a new herdr/tmux summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
+  const [tmuxFresh, setTmuxFresh] = useState(false)
+  const herdrRef = useRef<HerdrSummary | null>(herdr)
+  herdrRef.current = herdr
+  const herdrFreshRef = useRef(herdrFresh)
+  herdrFreshRef.current = herdrFresh
+  const tmuxMetaRef = useRef<TmuxSummary | null>(tmuxMeta)
+  tmuxMetaRef.current = tmuxMeta
+  const tmuxFreshRef = useRef(tmuxFresh)
+  tmuxFreshRef.current = tmuxFresh
   const claudeFocusedRef = useRef(false)
   claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
   const focusedPane = herdr?.focused_pane ?? (info?.meta?.t === 'herdr' ? info.meta.focused_pane : undefined)
@@ -1178,15 +1188,26 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (watch) return // herdr / session meta belongs to the owner
         if (isSessionFallbackMeta(m)) {
           infoGuardRef.current?.applyFallback()
+          herdrRef.current = null
+          herdrFreshRef.current = false
+          tmuxMetaRef.current = null
+          tmuxFreshRef.current = false
           setHerdr(null)
           setHerdrFresh(false)
+          setTmuxMeta(null)
+          setTmuxFresh(false)
           setInfo((cur) => applySessionFallbackMeta(cur, m))
           local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
           loadInfoRef.current()
           return
         }
         if (m.t === 'tmux') {
-          setInfo((cur) => (cur ? { ...cur, meta: m as TmuxSummary } : cur))
+          const sum = m as TmuxSummary
+          tmuxMetaRef.current = sum
+          tmuxFreshRef.current = !sum.lost
+          setTmuxMeta(sum)
+          setTmuxFresh(!sum.lost)
+          setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
           return
         }
         const sum = m as HerdrSummary
@@ -1199,9 +1220,11 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             chime(c.kind, infoRef.current ? agentWho(infoRef.current, pane) : c.pane)
           }
         }
-        setHerdr(m as HerdrSummary)
+        herdrRef.current = sum
+        herdrFreshRef.current = !sum.lost
+        setHerdr(sum)
         // (lost: the gateway lost herdr; kept for the pane in front, but what it says was so then)
-        setHerdrFresh(!(m as HerdrSummary).lost)
+        setHerdrFresh(!sum.lost)
       },
       // Where the replay ends, CAN cancels a sequence it left unfinished
       // (an OSC 52 whose end would arrive live, though the request was
@@ -1226,7 +1249,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         helloInstance.current = instance
         replayRun++
         settling = true
+        herdrFreshRef.current = false
+        tmuxFreshRef.current = false
         setHerdrFresh(false)
+        setTmuxFresh(false)
         lastSize = { cols: 0, rows: 0 }
         setSized(0)
       },
@@ -2367,7 +2393,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.tooLong'), true)
       return
     }
-    const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode)
+    const currentMultilineCtx = () =>
+      composerMultilineContext({
+        persistence: sessionPersistenceRef.current,
+        herdr: herdrRef.current,
+        herdrFresh: herdrFreshRef.current,
+        tmux: tmuxMetaRef.current,
+        tmuxFresh: tmuxFreshRef.current,
+      })
+    const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode, currentMultilineCtx())
     if (new TextEncoder().encode(plan.payload).length > 4 << 20) {
       toast(t('term.tooLong'), true) // keep the draft; upload it as a file instead
       return
@@ -2389,7 +2423,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         toast(t('term.waitUpload'), true)
         return
       }
-      const nextPlan = planComposerSend(rawText, submit, !!curTerm.modes.bracketedPasteMode)
+      const nextPlan = planComposerSend(rawText, submit, !!curTerm.modes.bracketedPasteMode, currentMultilineCtx())
       if (new TextEncoder().encode(nextPlan.payload).length > 4 << 20) {
         toast(t('term.tooLong'), true)
         return
