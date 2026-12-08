@@ -91,6 +91,7 @@ type Server struct {
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
 	replyRefusals            replyRefusalStore                                                         // bounded in-memory answer-card refusal evidence (admin only)
 	screenFallbacks          screenFallbackTracker                                                     // rate-limited, shape-deduped screen fallback telemetry logger
+	badOrigins               badOriginLog                                                              // rate-limited WARN log for mismatched Origin headers
 	rewinds                  rewindStore                                                               // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed                sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap            sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
@@ -664,6 +665,7 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			return
 		}
 		if !s.sameOrigin(r) {
+			s.warnBadOrigin(r.Header.Get("Origin"))
 			writeError(w, http.StatusForbidden, "bad_origin", "request did not come from this site")
 			return
 		}
@@ -989,6 +991,59 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 		return origin == "" || s.cfg.SameSite(origin)
 	}
 	return s.cfg.SameSite(origin)
+}
+
+const (
+	badOriginLogWindow = 10 * time.Minute
+	badOriginLogCap    = 64
+	badOriginMaxBytes  = 200
+)
+
+type badOriginLog struct {
+	mu    sync.Mutex
+	seen  map[string]time.Time
+	nowFn func() time.Time
+}
+
+func (b *badOriginLog) allow(origin string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if b.nowFn != nil {
+		now = b.nowFn()
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]time.Time)
+	}
+	if last, ok := b.seen[origin]; ok {
+		if now.Sub(last) < badOriginLogWindow {
+			return false
+		}
+		b.seen[origin] = now
+		return true
+	}
+	if len(b.seen) >= badOriginLogCap {
+		clear(b.seen)
+	}
+	b.seen[origin] = now
+	return true
+}
+
+func (s *Server) warnBadOrigin(origin string) {
+	if origin == "" || s.log == nil {
+		return
+	}
+	if len(origin) > badOriginMaxBytes {
+		origin = origin[:badOriginMaxBytes]
+	}
+	if !s.badOrigins.allow(origin) {
+		return
+	}
+	s.log.Warn(
+		"request origin does not match CORRAL_PUBLIC_URL; set CORRAL_PUBLIC_URL (or CORRAL_EXTRA_URLS) to the address users open",
+		"origin", origin,
+		"public_url", s.cfg.Origin(),
+	)
 }
 
 // originOf: the main site's origin this request came by (CORRAL_EXTRA_URLS:

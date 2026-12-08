@@ -106,6 +106,8 @@ docker run -d --name corral --stop-timeout 30 \
 docker logs corral   # prints the one-time setup link for the first administrator
 ```
 
+`CORRAL_PUBLIC_URL` must be the exact address you open in the browser (scheme, host and port). To try Corral on the same machine first, use `http://127.0.0.1:8080`.
+
 With Docker Compose (generate `.env` once with `(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)`):
 
 ```yaml

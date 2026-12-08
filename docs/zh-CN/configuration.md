@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:79b0f6580d60 -->
+<!-- i18n-source: docs/configuration.md sha256:2d21f8ed6694 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -28,7 +28,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` URL（例如 `https://ssh.example.com`）。默认端口（`https` 的 `:443`、`http` 的 `:80`）会被去除。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。 | 否 |
+| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` URL（例如 `https://ssh.example.com`）。默认端口（`https` 的 `:443`、`http` 的 `:80`）会被去除。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。必须与浏览器里打开的地址完全一致（协议、主机名和端口）；想先在本机试用，可以设为 `http://127.0.0.1:8080`。 | 否 |
 | `CORRAL_EXTRA_URLS` | — | 以逗号分隔的同站点附加绝对 URL（例如在外网域名之外同时配置内网主机名）。必须与 `CORRAL_PUBLIC_URL` 使用相同协议，不得包含路径、查询参数、片段或凭据，须使用 ASCII（`xn--`）主机名（禁止 IPv4-in-IPv6 字面量与 IPv6 区域 ID），且不得位于 `CORRAL_FORWARD_DOMAIN` 之下；明文 HTTP 下不能与 `CORRAL_FORWARD_DOMAIN` 同时使用。可通过同源校验；各来源各自持有登录 Cookie，而端口转发与 VS Code 仍归属于 `CORRAL_PUBLIC_URL`。 | 否 |
 | `CORRAL_MASTER_KEY` | （必填，除非设置了 `CORRAL_MASTER_KEY_FILE`） | 32 字节随机密钥的标准 Base64 编码（使用 `corral genkey` 生成）。用于信封加密存储的 SSH 凭据、TOTP 密钥、Web Push VAPID 私钥及订阅密钥（`p256dh`/`auth`）、个人辅助模型/语音识别/通知 Webhook 凭据以及组织级系统密文。缺失或解码后非 32 字节时网关拒绝启动。 | 否 |
 | `CORRAL_MASTER_KEY_FILE` | — | 包含 Base64 编码 32 字节主密钥的文件路径（自动去除首尾空白）。与 `CORRAL_MASTER_KEY` 同时设置时优先使用此文件。 | 否 |
