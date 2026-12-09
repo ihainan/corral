@@ -71,6 +71,7 @@ export function summarizeFoldSteps(
   categoryOf: (name: string) => string,
   countText: (cat: string, n: number) => string,
   failedPartText: (cat: string, failed: number) => string,
+  textCount = 0,
 ): FoldStepSummary {
   const counts = new Map<string, number>()
   const errs = new Map<string, number>()
@@ -93,6 +94,13 @@ export function summarizeFoldSteps(
       text: countText(c, n),
       failed: f,
       failedText: f > 0 ? failedPartText(c, f) : undefined,
+    })
+  }
+  if (textCount > 0) {
+    parts.push({
+      cat: 'text',
+      text: countText('text', textCount),
+      failed: 0,
     })
   }
   return { parts, failedTotal }

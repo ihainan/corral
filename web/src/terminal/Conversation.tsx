@@ -57,7 +57,8 @@ import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } 
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
-import { summarizeFoldSteps, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
+import { taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
+import { computeFolds } from './convoFolds'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
@@ -857,43 +858,7 @@ export function ConversationView({
   // line (nothing to gain). 11-13, the person's choice: before, every turn
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
-  const folds = useMemo(() => {
-    const at = new Map<number, { key: string; label: string; summary: FoldStepSummary }>() // (the first of a fold: its line goes over it)
-    const of = new Map<Item, string>()
-    const starts: number[] = []
-    list.forEach((it, i) => {
-      if (it.kind === 'user' && !it.e.mid) starts.push(i)
-    })
-    starts.forEach((a, s) => {
-      const b = starts[s + 1]
-      if (b === undefined) return // (the latest turn: as it is)
-      let ans = -1
-      for (let j = b - 1; j > a; j--) if (list[j].kind === 'answer') { ans = j; break }
-      if (ans < 0) return
-      const way: number[] = []
-      for (let j = a + 1; j < ans; j++) if (list[j].kind === 'work' || list[j].kind === 'text') way.push(j)
-      if (way.length < 2) return
-      const key = 'fold:' + itemKey(list[ans])
-      const tools: { name: string; error?: boolean }[] = []
-      for (const j of way) {
-        const it = list[j]
-        if (it.kind !== 'work') continue
-        for (const st of it.steps) if ('kind' in st && st.kind === 'tool' && st.tool) tools.push(st.tool)
-      }
-      const summary = summarizeFoldSteps(
-        tools,
-        (name) => category(name),
-        (c, cnt) => count(c as Category, cnt),
-        (c, f) => t(c === 'cmd' ? 'convo.fold.errCmdPart' : 'convo.fold.errPart', { n: f }),
-      )
-      const label = summary.parts.length
-        ? summary.parts.map((p) => p.text + (p.failedText ?? '')).join(t('convo.listSep'))
-        : t('convo.fold.way')
-      at.set(way[0], { key, label, summary })
-      for (const j of way) of.set(list[j], key)
-    })
-    return { at, of }
-  }, [list])
+  const folds = useMemo(() => computeFolds(list), [list])
   // (As a run's line: opened or shut by hand, else as all are — Ctrl+O.)
   const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
   const heldNow = useRef({ compactSum, folds })
