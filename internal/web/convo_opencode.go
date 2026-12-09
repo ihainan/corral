@@ -483,7 +483,10 @@ func ocPaneTitleFromHerdrSnap(snap *herdr.Snapshot, pane, cwd string) (string, b
 				continue
 			}
 			seenPanes[hp.ID] = true
-			if hp.Cwd != cwd && hp.Cwd != "" {
+			if merged, ok := herdrPaneSnapshot(snap, hp.ID); ok {
+				hp = merged
+			}
+			if hpCwd := hp.WorkCwd(); hpCwd != cwd && hpCwd != "" {
 				continue
 			}
 			if other, ok := ocTitleFromPane(hp.Title); ok && other == title {

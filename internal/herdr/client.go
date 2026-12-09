@@ -100,16 +100,17 @@ type AgentSessionInfo struct {
 }
 
 type Pane struct {
-	ID          string `json:"pane_id"`
-	TabID       string `json:"tab_id"`
-	WorkspaceID string `json:"workspace_id"`
-	AgentStatus string `json:"agent_status"`
-	Agent       string `json:"agent,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Cwd         string `json:"cwd"`
-	Focused     bool   `json:"focused"`
-	Label       string `json:"label,omitempty"` // (the name given it, if one was: pane.rename)
-	Title       string `json:"terminal_title_stripped,omitempty"`
+	ID            string `json:"pane_id"`
+	TabID         string `json:"tab_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	AgentStatus   string `json:"agent_status"`
+	Agent         string `json:"agent,omitempty"`
+	Name          string `json:"name,omitempty"`
+	Cwd           string `json:"cwd"`
+	ForegroundCwd string `json:"foreground_cwd,omitempty"`
+	Focused       bool   `json:"focused"`
+	Label         string `json:"label,omitempty"` // (the name given it, if one was: pane.rename)
+	Title         string `json:"terminal_title_stripped,omitempty"`
 	// AgentSession is the agent's own id for what runs there, as herdr's
 	// integration reports it (Claude Code's session id, Codex's id/path, etc.).
 	AgentSession *AgentSessionInfo `json:"agent_session,omitempty"`
@@ -122,6 +123,15 @@ type Pane struct {
 	// list only, and not from every herdr: "", 0 where not said.)
 	TerminalID string `json:"terminal_id,omitempty"`
 	StateSeq   int64  `json:"state_change_seq,omitempty"`
+}
+
+// WorkCwd returns the foreground program's working directory when reported by
+// herdr (foreground_cwd), falling back to the shell's cwd when absent.
+func (p Pane) WorkCwd() string {
+	if p.ForegroundCwd != "" {
+		return p.ForegroundCwd
+	}
+	return p.Cwd
 }
 
 // Status values herdr reports for agents.

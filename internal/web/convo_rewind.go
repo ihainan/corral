@@ -107,6 +107,7 @@ func herdrPaneSnapshot(snap *herdr.Snapshot, pane string) (herdr.Pane, bool) {
 		pick(&out.Agent, src.Agent)
 		pick(&out.Name, src.Name)
 		pick(&out.Cwd, src.Cwd)
+		pick(&out.ForegroundCwd, src.ForegroundCwd)
 		pick(&out.Label, src.Label)
 		pick(&out.Title, src.Title)
 		pick(&out.TerminalID, src.TerminalID)

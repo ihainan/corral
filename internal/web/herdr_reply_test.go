@@ -108,7 +108,7 @@ func (f *fakeHerdr) serve(c net.Conn) {
 				"workspace": map[string]any{"workspace_id": "w9"},
 				"root_pane": map[string]any{"pane_id": "w9:p1", "terminal_id": "t9"},
 			}
-		case "pane.zoom", "tab.create", "pane.split", "pane.focus_direction", "tab.focus", "workspace.rename", "tab.rename", "pane.rename":
+		case "pane.zoom", "tab.create", "pane.split", "pane.focus_direction", "tab.focus", "workspace.rename", "tab.rename", "pane.rename", "worktree.remove":
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
 		case "pane.send_keys", "pane.send_input":
@@ -561,6 +561,31 @@ func TestHerdrRename(t *testing.T) {
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests:\n got %q\nwant %q", got, want)
+	}
+}
+
+// remove_worktree is no longer exposed on /api/sessions/{id}/herdr: it must
+// return 400 and never send worktree.remove to herdr.
+func TestHerdrActionRemoveWorktreeRejected(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	_, id := herdrReplyEnv(t, h, admin, hd)
+	path := "/api/sessions/" + id + "/herdr"
+
+	r := admin.do("POST", path, map[string]any{"action": "remove_worktree", "target": "w1"})
+	mustStatus(t, r, 400, "remove_worktree rejected")
+	if msg, _ := r.json()["message"].(string); msg != "unknown action" {
+		t.Fatalf("remove_worktree message = %q, want %q (body=%s)", msg, "unknown action", r.Body)
+	}
+
+	rForce := admin.do("POST", path, map[string]any{"action": "remove_worktree", "target": "w1", "force": true})
+	mustStatus(t, rForce, 400, "remove_worktree with force rejected")
+
+	for _, req := range hd.typed() {
+		if req["method"] == "worktree.remove" {
+			t.Fatalf("fake herdr unexpectedly received worktree.remove: %v", req)
+		}
 	}
 }
 
