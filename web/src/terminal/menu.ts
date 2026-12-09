@@ -842,6 +842,21 @@ const claudeCountdownCueRe = new RegExp(
   `(?:^|\\n)[^\\S\\n]*(?:⚠[^\\S\\n]*)?Claude${cdWS}Code${cdWS}will${cdWS}automatically${cdWS}(?:deny|block)${cdWS}this${cdWS}request${cdWS}in${cdWS}${cdTime},${cdWS}to${cdWS}avoid${cdWS}(?:blocking${cdWS}progress${cdWS}on|holding${cdWS}up)${cdWS}an${cdWS}unattended${cdWS}session\\.?[^\\S\\n]*(?:\\n|$)`,
 )
 const commandGutterRe = /^(\s*)│ ?/
+const permNoteLineRe = /^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)/i
+const isUnindentedDashedRule = (l: string) => !/^(?:  |\t)/.test(l) && dashedRule.test(l)
+
+export interface PromptBlock {
+  head: string
+  lines: string[]
+  promptBody: string
+  promptNote?: string
+  desc?: string[]
+  notes?: string[]
+  reason?: string
+  agent?: string
+  clipped?: boolean
+  commandClipped?: boolean
+}
 
 export interface AskedBlockParts {
   desc: string[]
@@ -850,45 +865,11 @@ export interface AskedBlockParts {
   commandClipped: boolean
 }
 
-// Split a permission prompt's lines (as promptBlock gives them) into its
-// description, command/edit body, and trailing notes (warnings / countdown).
-// Handles both full two-dashed-rule blocks and top-clipped blocks where the
-// top dashed rule (or entire command) scrolled off the viewport.
-export function splitAskedBlock(all: string[], head = '', reason = '', clipped = false): AskedBlockParts {
-  const rules = all.flatMap((l, i) => (dashedRule.test(l) ? [i] : []))
-  const two = rules.length >= 2
-  let desc: string[]
-  let main: string[]
-  let noteLines: string[]
-  let commandClipped = false
-  if (two) {
-    desc = [...(reason ? [reason] : []), ...all.slice(0, rules[0]).map((l) => l.trim()).filter(Boolean)]
-    main = all.slice(rules[0] + 1, rules[rules.length - 1]).filter((l) => !dashedRule.test(l))
-    noteLines = all.slice(rules[rules.length - 1] + 1)
-  } else if (clipped && rules.length === 1) {
-    desc = reason ? [reason] : []
-    main = all.slice(0, rules[0]).filter((l) => !dashedRule.test(l))
-    noteLines = all.slice(rules[0] + 1)
-    commandClipped = true
-  } else if (clipped) {
-    desc = reason ? [reason] : []
-    main = []
-    noteLines = all.filter((l) => !dashedRule.test(l))
-    commandClipped = true
-  } else {
-    desc = reason ? [reason] : []
-    main = all.filter((l) => !dashedRule.test(l))
-    noteLines = []
-  }
-  // (The bar along a command's lines: only a Bash command's, and only where
-  // every line of it has one — anything else as it is — review.)
-  if (/^Bash command$/i.test(head) && main.some((l) => l.trim()) && main.every((l) => !l.trim() || commandGutterRe.test(l))) {
-    main = main.map((l) => l.replace(commandGutterRe, '$1'))
-  }
+function joinNoteParagraphs(rawLines: string[]): string[] {
   const notes: string[] = []
   let gap = true
   let barred = false
-  for (const raw of noteLines) {
+  for (const raw of rawLines) {
     const bar = commandGutterRe.test(raw)
     const l = raw.replace(commandGutterRe, '').trim()
     if (!l) {
@@ -900,7 +881,141 @@ export function splitAskedBlock(all: string[], head = '', reason = '', clipped =
     gap = false
     barred = bar
   }
-  return { desc, main, notes, commandClipped }
+  return notes
+}
+
+function dedentCommandLines(rawLines: string[]): string[] {
+  const nonBlank = rawLines.filter((l) => l.trim().length > 0)
+  const allGutter = nonBlank.length > 0 && nonBlank.every((l) => commandGutterRe.test(l))
+  const stripped = rawLines.map((l) => (allGutter ? l.replace(/^\s*│ ?/, '') : l).replace(/[ \t]+$/, ''))
+  while (stripped.length && !stripped[0].trim()) stripped.shift()
+  while (stripped.length && !stripped[stripped.length - 1].trim()) stripped.pop()
+  const words = stripped.filter((l) => l.trim().length > 0)
+  if (!words.length) return []
+  const indent = Math.min(...words.map((l) => /^ */.exec(l)![0].length))
+  return stripped.map((l) => (l.trim() ? l.slice(indent) : ''))
+}
+
+function extractPromptParts(
+  rawLines: string[],
+  head: string,
+  clipped: boolean,
+): { lines: string[]; promptBody: string; desc: string[]; notes: string[]; promptNote: string; commandClipped: boolean } {
+  const rules = rawLines.flatMap((l, i) => (isUnindentedDashedRule(l) ? [i] : []))
+  let descRaw: string[]
+  let cmdRaw: string[]
+  let noteRaw: string[]
+  let commandClipped = false
+  if (rules.length >= 2) {
+    const first = rules[0]
+    const last = rules[rules.length - 1]
+    descRaw = rawLines.slice(0, first).filter((l) => !/^\s*(?:└\s*)?Tip:\s/i.test(l))
+    cmdRaw = rawLines.slice(first + 1, last).filter((l) => !isUnindentedDashedRule(l))
+    noteRaw = rawLines.slice(last + 1).filter((l) => !/^\s*This command requires approval\s*$/.test(l))
+  } else if (clipped && rules.length === 1) {
+    descRaw = []
+    cmdRaw = rawLines.slice(0, rules[0])
+    noteRaw = rawLines.slice(rules[0] + 1).filter((l) => !/^\s*This command requires approval\s*$/.test(l))
+    commandClipped = true
+  } else if (clipped) {
+    descRaw = []
+    cmdRaw = []
+    noteRaw = rawLines.filter((l) => !isUnindentedDashedRule(l) && !/^\s*This command requires approval\s*$/.test(l))
+    commandClipped = true
+  } else {
+    descRaw = []
+    cmdRaw = []
+    noteRaw = []
+    const isClaudeHead = !agyReqHead.test(head)
+    const hasCountdown = isClaudeHead && claudeCountdownCueRe.test(rawLines.join('\n'))
+    let inWarnBlock = false
+    let inCountdownWrap = false
+    for (const l of rawLines) {
+      if (isUnindentedDashedRule(l)) {
+        inWarnBlock = false
+        inCountdownWrap = false
+        continue
+      }
+      if (isClaudeHead && /^\s*(?:└\s*)?Tip:\s/i.test(l)) {
+        inWarnBlock = false
+        inCountdownWrap = false
+        continue
+      }
+      if (hasCountdown && isUnindentedSolidPureRule(l)) {
+        inWarnBlock = false
+        inCountdownWrap = false
+        continue
+      }
+      if (isClaudeHead) {
+        const trimmed = l.trim()
+        const unbarred = l.replace(commandGutterRe, '').trim()
+        if (!trimmed) {
+          inWarnBlock = false
+          inCountdownWrap = false
+          cmdRaw.push(l)
+          continue
+        }
+        if (inCountdownWrap) {
+          noteRaw.push(l)
+          if (/\bunattended\s+session\.?$/i.test(trimmed)) inCountdownWrap = false
+          continue
+        }
+        if (permNoteLineRe.test(trimmed) || permNoteLineRe.test(unbarred)) {
+          if (/^claude code can['’]t\b/i.test(unbarred)) inWarnBlock = true
+          if (
+            /Claude\s+Code\s+will\s+automatically\s+(?:deny|block)\s+this\s+request\b/i.test(trimmed) &&
+            !/\bunattended\s+session\.?$/i.test(trimmed)
+          ) {
+            inCountdownWrap = true
+          }
+          if (!/^\s*This command requires approval\s*$/.test(trimmed)) noteRaw.push(l)
+          continue
+        }
+        if (inWarnBlock && commandGutterRe.test(l)) {
+          noteRaw.push(l)
+          continue
+        }
+        inWarnBlock = false
+      }
+      cmdRaw.push(l)
+    }
+  }
+  const lines = dedentCommandLines(cmdRaw)
+  const desc = descRaw.map((l) => l.replace(commandGutterRe, '').trim()).filter(Boolean)
+  const notes = joinNoteParagraphs(noteRaw)
+  const noteOrigLines = [
+    ...desc,
+    ...noteRaw.map((l) => l.replace(commandGutterRe, '').trim()).filter(Boolean),
+  ]
+  return {
+    lines,
+    promptBody: lines.join('\n'),
+    desc,
+    notes,
+    promptNote: noteOrigLines.join('\n'),
+    commandClipped,
+  }
+}
+
+// Assemble display sections for Asked (in ReplyDialog) from either a parsed
+// PromptBlock or a plain Codex/Devin block ({ lines, reason }).
+export function splitAskedBlock(input: {
+  lines: string[]
+  reason?: string
+  desc?: string[]
+  notes?: string[]
+  promptNote?: string
+  commandClipped?: boolean
+}): AskedBlockParts {
+  const desc = [...(input.reason ? [input.reason] : []), ...(input.desc ?? [])]
+  const main = input.lines
+  const notes =
+    input.notes !== undefined
+      ? input.notes
+      : input.desc === undefined && input.promptNote
+        ? joinNoteParagraphs(input.promptNote.split('\n'))
+        : []
+  return { desc, main, notes, commandClipped: !!input.commandClipped }
 }
 
 function clippedClaudePermBlock(
@@ -909,7 +1024,7 @@ function clippedClaudePermBlock(
   q: number,
   opts: Choice[],
   asks: boolean,
-): { head: string; lines: string[]; clipped: true } | null {
+): PromptBlock | null {
   if (asks || opts.length < 2) return null
   if (!permOptYesRe.test(opts[0].label) || !permOptNoRe.test(opts[opts.length - 1].label)) return null
   const qText = lines[q].trim()
@@ -931,7 +1046,7 @@ function clippedClaudePermBlock(
   const above = lines.slice(0, q)
   let lastDashed = -1
   for (let i = above.length - 1; i >= 0; i--) {
-    if (!/^(?:  |\t)/.test(above[i]) && dashedRule.test(above[i])) {
+    if (isUnindentedDashedRule(above[i])) {
       lastDashed = i
       break
     }
@@ -952,20 +1067,24 @@ function clippedClaudePermBlock(
   else if (qLow === 'do you want to proceed?' && (hasDashed || hasGutter || hasParseWarn || hasCountdown || hasAmendFooter)) head = 'Bash command'
   if (!head) return null
 
-  let body = above.map((l) => l.replace(/\s+$/, ''))
+  const body = above.map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
   while (body.length && !body[body.length - 1].trim()) body.pop()
   if (!body.length) return null
-  let lastRule = -1
-  body.forEach((l, i) => dashedRule.test(l) && (lastRule = i))
-  body = body.filter((l, i) => !(lastRule >= 0 && i > lastRule && /^\s*This command requires approval\s*$/.test(l)))
-  const words = body.filter((l) => l.trim() && !dashedRule.test(l))
-  const indent = words.length ? Math.min(...words.map((l) => /^ */.exec(l)![0].length)) : 0
-  body = body.map((l) => (dashedRule.test(l) ? l.trim() : l.slice(indent)))
-  return { head, lines: body, clipped: true }
+  const parts = extractPromptParts(body, head, true)
+  return {
+    head,
+    lines: parts.lines,
+    promptBody: parts.promptBody,
+    ...(parts.promptNote ? { promptNote: parts.promptNote } : {}),
+    ...(parts.desc.length ? { desc: parts.desc } : {}),
+    ...(parts.notes.length ? { notes: parts.notes } : {}),
+    clipped: true,
+    ...(parts.commandClipped ? { commandClipped: true } : {}),
+  }
 }
 
-function trustPromptBlock(lines: string[], top: number): { head: string; lines: string[]; reason?: string } | null {
+function trustPromptBlock(lines: string[], top: number): PromptBlock | null {
   let qIdx = -1
   for (let i = top - 1; i >= 0 && top - i <= 8; i--) {
     const t = lines[i].trim()
@@ -1002,10 +1121,10 @@ function trustPromptBlock(lines: string[], top: number): { head: string; lines: 
     .filter(Boolean)
   if (!pathLines.length) return null
   const reason = reasonParts.join(' ')
-  return { head, lines: pathLines, ...(reason ? { reason } : {}) }
+  return { head, lines: pathLines, promptBody: pathLines.join('\n'), ...(reason ? { reason } : {}) }
 }
 
-export function promptBlock(text: string): { head: string; lines: string[]; reason?: string; agent?: string; clipped?: boolean } | null {
+export function promptBlock(text: string): PromptBlock | null {
   const lines = text.split('\n')
   const { out: opts, top, asks } = menuAt(lines)
   if (top < 0) return null
@@ -1084,14 +1203,18 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
     }
   }
   if (body.length < 2 || !promptHead.test(body[0].trim())) return null
-  const firstRule = body.findIndex((l) => dashedRule.test(l))
-  let lastRule = -1
-  body.forEach((l, i) => dashedRule.test(l) && (lastRule = i))
-  body = body.filter((l, i) => !(firstRule > 0 && i < firstRule && /^\s*Tip:/.test(l)) && !(lastRule >= 0 && i > lastRule && /^\s*This command requires approval\s*$/.test(l)))
-  const words = body.filter((l) => l.trim() && !dashedRule.test(l))
-  const indent = Math.min(...words.map((l) => /^ */.exec(l)![0].length))
-  body = body.map((l) => (dashedRule.test(l) ? l.trim() : l.slice(indent)))
-  return { head: body[0].trim(), lines: body.slice(1), ...(reason ? { reason } : {}), ...(agent ? { agent } : {}) }
+  const head = body[0].trim()
+  const parts = extractPromptParts(body.slice(1), head, false)
+  return {
+    head,
+    lines: parts.lines,
+    promptBody: parts.promptBody,
+    ...(parts.promptNote ? { promptNote: parts.promptNote } : {}),
+    ...(parts.desc.length ? { desc: parts.desc } : {}),
+    ...(parts.notes.length ? { notes: parts.notes } : {}),
+    ...(reason ? { reason } : {}),
+    ...(agent ? { agent } : {}),
+  }
 }
 
 // What Codex (0.164) asks over the menu at the end of the screen: a command

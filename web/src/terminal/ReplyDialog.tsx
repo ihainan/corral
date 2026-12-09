@@ -505,8 +505,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
             </p>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
-          {opts.length > 0 && block && <Asked lines={block.lines} head={block.head} reason={block.reason} clipped={block.clipped} onOpenTerminal={() => setScreenOpen(true)} />}
-          {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
+          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={() => setScreenOpen(true)} />}
+          {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
@@ -702,8 +702,31 @@ const secsOf = (t: string) => {
   else for (const [, v, u] of t.matchAll(/(\d+)\s*([hms])/g)) n += Number(v) * (u === 'h' ? 3600 : u === 'm' ? 60 : 1)
   return n
 }
-function Asked({ lines: all, head = '', reason = '', clipped = false, onOpenTerminal }: { lines: string[]; head?: string; reason?: string; clipped?: boolean; onOpenTerminal?: () => void }) {
-  const { desc, main, notes, commandClipped } = splitAskedBlock(all, head, reason, clipped)
+function Asked({
+  lines: all,
+  reason = '',
+  desc: givenDesc,
+  notes: givenNotes,
+  promptNote,
+  commandClipped: givenCommandClipped = false,
+  onOpenTerminal,
+}: {
+  lines: string[]
+  reason?: string
+  desc?: string[]
+  notes?: string[]
+  promptNote?: string
+  commandClipped?: boolean
+  onOpenTerminal?: () => void
+}) {
+  const { desc, main, notes, commandClipped } = splitAskedBlock({
+    lines: all,
+    reason,
+    desc: givenDesc,
+    notes: givenNotes,
+    promptNote,
+    commandClipped: givenCommandClipped,
+  })
   let sign: '' | 'add' | 'del' = ''
   return (
     <>
@@ -1411,7 +1434,7 @@ export function InlineReply({
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
-      {block && <Asked lines={block.lines} head={block.head} reason={block.reason} clipped={block.clipped} onOpenTerminal={showTerminal} />}
+      {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
       {logged && (
         <div className="convo-ask-asked">
           {logged.desc && <p className="convo-ask-desc">{logged.desc}</p>}
@@ -1419,7 +1442,7 @@ export function InlineReply({
         </div>
       )}
       {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
-      {dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
+      {dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
       {!failed && hookHint}

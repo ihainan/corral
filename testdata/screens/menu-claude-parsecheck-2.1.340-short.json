@@ -5,6 +5,7 @@
   "kind": "menu",
   "question": "Do you want to proceed?",
   "prompt_head": "Bash command",
+  "prompt_body": "for x in 1 2; do if grep -qiE \"quota|429\" /dev/null; then [ -z \"${seen[q$x]}\" ] && echo \"p138$x quota\";\nseen[q$x]=1; else seen[q$x]=; fi; done; echo done",
   "options": [
     {
       "n": 1,

@@ -23,21 +23,32 @@ const { ApiError } = await import('../src/api.ts')
 const { choices, promptBlock, splitAskedBlock } = await import('../src/terminal/menu.ts')
 const { plainPanelText, rememberPanelScreen, sendPanelKeySteadily } = await import('../src/terminal/panelSteady.ts')
 const { countsDown, steadySame } = await import('../src/terminal/steadyReply.ts')
+const { tmuxWaitTextFromScreen } = await import('../src/terminal/tmuxRow.ts')
+
+const waitFmt = {
+  waitApprove: (s) => `等你批准：${s}`,
+  waitAnswer: (s) => `等你回答：${s}`,
+  questionText: (q) => q,
+  waitKindLabel: (k) => (k === 'approve' ? '需要批准' : k),
+}
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = resolve(here, '..', '..', 'testdata', 'screens')
 const loadFixture = (name) => readFileSync(join(fixturesDir, `${name}.txt`), 'utf8').replace(/\n$/, '')
 
-// 1. All 4 real Claude Code 2.1.340 parse-check samples recognize as Bash command approval.
+// 1. All 4 real Claude Code 2.1.340 parse-check samples recognize as Bash command approval,
+//    with promptBody equal to the command lines only (matching backend RawSubjectBody)
+//    and promptNote carrying description, parse warning, and countdown.
 const wantCmdLines = [
   'for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";',
   'seen[q$x]=1; else seen[q$x]=; fi; done; echo done',
 ]
+const wantCmdBody = wantCmdLines.join('\n')
 const sampleExpects = [
-  { name: 'menu-claude-parsecheck-2.1.340', clipped: false, commandClipped: false, countdown: false },
-  { name: 'menu-claude-parsecheck-2.1.340-short', clipped: true, commandClipped: false, countdown: false },
-  { name: 'menu-claude-parsecheck-auto-2.1.340', clipped: false, commandClipped: false, countdown: true },
-  { name: 'menu-claude-parsecheck-auto-short-2.1.340', clipped: true, commandClipped: true, countdown: true },
+  { name: 'menu-claude-parsecheck-2.1.340', clipped: false, commandClipped: false, countdown: false, hasDesc: true },
+  { name: 'menu-claude-parsecheck-2.1.340-short', clipped: true, commandClipped: false, countdown: false, hasDesc: false },
+  { name: 'menu-claude-parsecheck-auto-2.1.340', clipped: false, commandClipped: false, countdown: true, hasDesc: true },
+  { name: 'menu-claude-parsecheck-auto-short-2.1.340', clipped: true, commandClipped: true, countdown: true, hasDesc: false },
 ]
 for (const tc of sampleExpects) {
   const txt = loadFixture(tc.name)
@@ -56,20 +67,66 @@ for (const tc of sampleExpects) {
   assert.ok(blk, `${tc.name}: promptBlock expected non-null`)
   assert.equal(blk.head, 'Bash command', `${tc.name}: head mismatch`)
   assert.equal(!!blk.clipped, tc.clipped, `${tc.name}: clipped mismatch`)
+  assert.equal(!!blk.commandClipped, tc.commandClipped, `${tc.name}: commandClipped mismatch`)
+  assert.deepEqual(blk.lines, wantCmdLines, `${tc.name}: promptBlock.lines must equal command lines only`)
+  assert.equal(blk.promptBody, wantCmdBody, `${tc.name}: promptBody must equal command itself`)
+  assert.equal(typeof blk.promptNote, 'string', `${tc.name}: promptNote must be a string`)
+  assert.ok(!/^\s*│/m.test(blk.promptNote), `${tc.name}: promptNote must strip │ prefix`)
+  assert.ok(blk.promptNote.includes("Claude Code can't be sure"), `${tc.name}: promptNote missing parse warning`)
+  assert.equal(
+    blk.promptNote.includes('Check reports for quota errors'),
+    tc.hasDesc,
+    `${tc.name}: promptNote description presence mismatch`,
+  )
+  assert.equal(
+    blk.promptNote.includes('will automatically block this request in'),
+    tc.countdown,
+    `${tc.name}: promptNote countdown presence mismatch`,
+  )
 
-  const parts = splitAskedBlock(blk.lines, blk.head, blk.reason, blk.clipped)
-  assert.equal(parts.commandClipped, tc.commandClipped, `${tc.name}: commandClipped mismatch`)
+  const parts = splitAskedBlock(blk)
+  assert.equal(parts.commandClipped, tc.commandClipped, `${tc.name}: splitAskedBlock commandClipped mismatch`)
+  assert.deepEqual(parts.desc, tc.hasDesc ? ['Check reports for quota errors'] : [], `${tc.name}: desc mismatch`)
   assert.deepEqual(parts.main, wantCmdLines, `${tc.name}: extracted command lines mismatch`)
   assert.ok(
     parts.notes.some((n) => n.includes("Claude Code can't be sure")),
     `${tc.name}: warning note missing`,
+  )
+  assert.ok(
+    !parts.notes.some((n) => n.includes('Check reports for quota errors')),
+    `${tc.name}: description must not duplicate inside trailing notes`,
   )
   assert.equal(
     parts.notes.some((n) => n.includes('will automatically block this request in')),
     tc.countdown,
     `${tc.name}: countdown note presence mismatch`,
   )
+  assert.ok(
+    tmuxWaitTextFromScreen(txt, 'claude', waitFmt).startsWith('等你批准：for x in 1 2;'),
+    `${tc.name}: tmuxWaitTextFromScreen should show command line`,
+  )
   assert.equal(countsDown(txt), tc.countdown, `${tc.name}: countsDown mismatch`)
+}
+
+// 1b. Two-dashed-rule Bash prompt with description only (no warning/countdown) keeps desc in promptNote without duplicating into notes.
+{
+  const permTxt = loadFixture('menu-claude-bash-permission')
+  const blk = promptBlock(permTxt)
+  assert.ok(blk, 'menu-claude-bash-permission: promptBlock expected non-null')
+  assert.equal(blk.promptBody, 'touch approved-2.txt && ls -l approved-2.txt')
+  assert.deepEqual(blk.lines, ['touch approved-2.txt && ls -l approved-2.txt'])
+  assert.equal(blk.promptNote, 'Create empty file approved-2.txt')
+  const parts = splitAskedBlock(blk)
+  assert.deepEqual(parts.desc, ['Create empty file approved-2.txt'])
+  assert.deepEqual(parts.main, ['touch approved-2.txt && ls -l approved-2.txt'])
+  assert.deepEqual(parts.notes, [])
+  assert.equal(parts.commandClipped, false)
+}
+
+// 1c. Non-Claude callers (Codex/Devin) pass plain lines/reason to splitAskedBlock without interference.
+{
+  const parts = splitAskedBlock({ lines: ['$ pytest -q'], reason: 'Run unit tests' })
+  assert.deepEqual(parts, { desc: ['Run unit tests'], main: ['$ pytest -q'], notes: [], commandClipped: false })
 }
 
 // 2. Clipped pane with 0 visible command lines (only warning + countdown + prompt) must NOT fabricate command lines.
@@ -90,10 +147,19 @@ const hiddenCmdScreen = [
   assert.ok(blk, 'hiddenCmdScreen: promptBlock expected non-null')
   assert.equal(blk.head, 'Bash command')
   assert.equal(blk.clipped, true)
-  const parts = splitAskedBlock(blk.lines, blk.head, blk.reason, blk.clipped)
+  assert.equal(blk.commandClipped, true)
+  assert.deepEqual(blk.lines, [], 'hiddenCmdScreen must not fabricate command lines from warning text')
+  assert.equal(blk.promptBody, '')
+  assert.equal(typeof blk.promptNote, 'string')
+  assert.ok(!/^\s*│/m.test(blk.promptNote), 'hiddenCmdScreen promptNote must strip │ prefix')
+  assert.ok(blk.promptNote.includes("Claude Code can't be sure"))
+  assert.ok(blk.promptNote.includes('will automatically block this request in 0:18'))
+  const parts = splitAskedBlock(blk)
   assert.equal(parts.commandClipped, true)
   assert.deepEqual(parts.main, [], 'hiddenCmdScreen must not fabricate command lines from warning text')
   assert.equal(parts.notes.length, 2)
+  assert.ok(parts.notes[1].includes('an unattended session'), 'wrapped countdown should rejoin into one note')
+  assert.equal(tmuxWaitTextFromScreen(hiddenCmdScreen, 'claude', waitFmt), '需要批准')
   assert.ok(countsDown(hiddenCmdScreen), 'wrapped 2-line countdown should be detected')
 }
 

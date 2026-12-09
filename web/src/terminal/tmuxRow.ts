@@ -1,6 +1,6 @@
 import type { HerdrAgent, SessionInfo } from '../api'
 import { readAskScreen } from './askScreen'
-import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question, splitAskedBlock } from './menu'
+import { asksQuestion, choices, codexAsk, devinAsk, promptBlock, question } from './menu'
 
 // Pure formatting helpers for tmux per-pane agent rows (sidebar, PhoneList,
 // conversation header, tabs, command palette) — tested directly in
@@ -346,10 +346,7 @@ function clipDetail(s: string): string {
 }
 
 function firstPromptLine(lines: string[], stripCd: boolean): string {
-  const rules = lines.flatMap((l, i) => (dashedRule.test(l) ? [i] : []))
-  const main = rules.length >= 2 ? lines.slice(rules[0] + 1, rules[rules.length - 1]) : lines
-  for (const raw of main) {
-    if (dashedRule.test(raw)) continue
+  for (const raw of lines) {
     let l = raw.replace(GUTTER_RE, '').trim()
     if (!l) continue
     if (stripCd) l = l.replace(CD_PREFIX_RE, '').trim()
@@ -418,8 +415,7 @@ export function tmuxWaitTextFromScreen(
   const block = promptBlock(text)
   if (block) {
     const isBash = /^Bash command$/i.test(block.head)
-    const parts = splitAskedBlock(block.lines, block.head, block.reason, block.clipped)
-    const line = firstPromptLine(parts.main, isBash)
+    const line = firstPromptLine(block.lines, isBash)
     if (line) return fmt.waitApprove(clipDetail(line))
     if (block.clipped) return fmt.waitKindLabel('approve')
   }
