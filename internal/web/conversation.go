@@ -7767,31 +7767,44 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 		}
 		if !useSem {
-			if strings.TrimSpace(b.InstanceID) != "" {
-				ended.Done()
-				detail := "semantic_unavailable"
-				if front.agent == "claude" && !s.corraldSupportsSemanticGate(sess) {
-					detail = "corrald_unavailable"
-				} else if semAvailable && !hadSemCache {
-					detail = "screen_cache_expired"
+			wantInst := strings.TrimSpace(b.InstanceID)
+			if wantInst != "" {
+				if semAvailable && !hadSemCache {
+					ended.Done()
+					reason = "screen_cache_expired"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
+					return
 				}
-				reason = detail
-				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
-				return
+				if front.agent != "claude" || b.Fill {
+					ended.Done()
+					reason = "semantic_unavailable"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
+					return
+				}
 			}
-			verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) bool {
+			setFallbackPromptRefusal := func(sem *convo.PromptSemantic, liveScreen []byte) {
+				if len(liveScreen) > 0 {
+					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+				} else if sem != nil {
+					replyPromptStruct = sem
+					replyPromptRegion = sem.RegionText
+				}
+			}
+			verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) (string, bool) {
 				if sem == nil {
-					return true
+					if wantInst != "" {
+						setFallbackPromptRefusal(nil, liveScreen)
+						ended.Done()
+						reason = "instance_not_found"
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
+						return "", false
+					}
+					return "", true
 				}
 				if strings.TrimSpace(sem.AgentType) != "" {
 					match, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, sem)
 					if match.Status != convo.InstanceOK {
-						if len(liveScreen) > 0 {
-							replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-						} else {
-							replyPromptStruct = sem
-							replyPromptRegion = sem.RegionText
-						}
+						setFallbackPromptRefusal(sem, liveScreen)
 						ended.Done()
 						detail := "instance_not_found"
 						if match.Status == convo.InstanceAmbiguous {
@@ -7799,49 +7812,48 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						}
 						reason = detail
 						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-						return false
+						return "", false
+					}
+					if wantInst != "" && match.ID != wantInst {
+						setFallbackPromptRefusal(sem, liveScreen)
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return "", false
 					}
 					releasedSubagentID = relID
-					return true
+					return match.ID, true
 				}
 				if cachedMismatch {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					reason = "prompt_content_mismatch"
 					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 						"detail":     "prompt_content_mismatch",
 						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
 					})
-					return false
+					return "", false
 				}
 				logMatch, mismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, sem)
+				if wantInst != "" && logMatch.ID != "" && logMatch.ID != wantInst {
+					setFallbackPromptRefusal(sem, liveScreen)
+					ended.Done()
+					reason = "instance_changed"
+					writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+					return "", false
+				}
 				if mismatch {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					reason = "prompt_content_mismatch"
 					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 						"detail":     "prompt_content_mismatch",
 						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
 					})
-					return false
+					return "", false
 				}
-				if logMatch.Status != convo.InstanceOK {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+				if logMatch.Status != convo.InstanceOK || (wantInst != "" && logMatch.ID == "") {
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					detail := "instance_not_found"
 					switch logMatch.Status {
@@ -7852,20 +7864,26 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 					reason = detail
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-					return false
+					return "", false
 				}
-				return true
+				return logMatch.ID, true
 			}
 			var cachedSem *convo.PromptSemantic
+			fallbackLogPath := front.log
+			verifiedInstance := false
 			if front.agent == "claude" && !b.Fill {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 					cachedSem = semEntry.sem
-					logPath := front.log
-					if logPath == "" {
-						logPath = semEntry.logPath
+					if fallbackLogPath == "" {
+						fallbackLogPath = semEntry.logPath
 					}
-					if !verifyClaudeFallback(semEntry.sem, logPath, semEntry.contentMismatch, nil) {
+					resolvedID, ok := verifyClaudeFallback(semEntry.sem, fallbackLogPath, semEntry.contentMismatch, nil)
+					if !ok {
 						return
+					}
+					if resolvedID != "" {
+						semInstanceID = resolvedID
+						verifiedInstance = true
 					}
 				}
 			}
@@ -7922,9 +7940,20 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
 							checkSem = cachedSem
 						}
-						if !verifyClaudeFallback(checkSem, front.log, false, res.Out) {
+						resolvedID, ok := verifyClaudeFallback(checkSem, fallbackLogPath, false, res.Out)
+						if !ok {
 							return
 						}
+						if resolvedID != "" {
+							semInstanceID = resolvedID
+							verifiedInstance = true
+						}
+					} else if wantInst != "" {
+						setFallbackPromptRefusal(nil, res.Out)
+						ended.Done()
+						reason = "instance_not_found"
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
+						return
 					}
 				}
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
@@ -7939,6 +7968,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}
+			}
+			if wantInst != "" && !verifiedInstance {
+				ended.Done()
+				detail := "instance_not_found"
+				if !hadSemCache {
+					detail = "screen_cache_expired"
+				}
+				reason = detail
+				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
+				return
 			}
 		}
 		replyGateForLog = gate

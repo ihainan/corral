@@ -175,14 +175,17 @@ func TestClaudeFallbackRefusesScreenLogCommandMismatch(t *testing.T) {
 	}
 }
 
-// B2.1: When a Claude screen reply submits instance_id, but semantic
-// verification is unavailable (corrald disconnected OR semScreens cache
-// evicted), the gateway MUST refuse fail-closed (409 cannot_verify) and never
-// silently drop instance_id to fall back to digest-only verification.
+// B2.1: When a Claude screen reply submits instance_id:
+//   - If corrald is connected but semScreens cache was evicted, refuse fail-closed
+//     (409 cannot_verify / screen_cache_expired) instead of downgrading off sem:.
+//   - If corrald is unavailable (SSH fallback), verify instance_id against the
+//     live log (refusing 409 instance_changed on mismatch, never silently
+//     dropping instance_id, and allowing when the pending tool_use matches).
 func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing.T) {
 	sid := "33333333-3333-4333-8333-333333333333"
 	cmd := "echo ok"
 	screen := makeClaudeBashPromptScreen(cmd)
+	var logMu sync.Mutex
 	logJSONL := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b21","name":"Bash","input":{"command":"` + cmd + `"}}]}}` + "\n"
 
 	locateOut := "tmux=%0 99 /dev/pts/1\x00" +
@@ -205,8 +208,13 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 		return func(ch ssh.Channel) {
 			defer ch.Close()
 			switch {
+			case strings.Contains(sshCmd, "corral-send-"):
+				sshSendCalls.Add(1)
 			case strings.Contains(sshCmd, "fake-b21.jsonl"):
-				_, _ = ch.Write([]byte(logJSONL))
+				logMu.Lock()
+				cur := logJSONL
+				logMu.Unlock()
+				_, _ = ch.Write([]byte(cur))
 			case strings.Contains(sshCmd, "capture-pane"):
 				_, _ = ch.Write([]byte(screen))
 			case strings.Contains(sshCmd, "send-keys"):
@@ -268,7 +276,8 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 		t.Fatalf("expected 0 keys sent when semScreens evicted, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
 	}
 
-	// Case B: semScreens populated, but corrald disconnected -> MUST refuse 409 cannot_verify.
+	// Case B: semScreens populated, corrald disconnected -> SSH fallback must
+	// still enforce instance_id (refuse instance_changed on mismatch, allow on match).
 	sem, _ := convo.ParseClaudePromptSemantic(screen)
 	env.srv.semScreens.remember(semScreenKey(sess.ID, "%0", dig), semScreenEntry{
 		sem:            sem,
@@ -282,12 +291,26 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 	env.srv.corrald = nil
 	defer func() { env.srv.corrald = savedCorrald }()
 
+	logMu.Lock()
+	logJSONL = `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b21_newer","name":"Bash","input":{"command":"` + cmd + `"}}]}}` + "\n"
+	logMu.Unlock()
 	code2, resp2 := postReply()
-	if code2 != http.StatusConflict || resp2["error"] != "cannot_verify" {
-		t.Fatalf("disconnected corrald with instance_id = (%d, %+v), want 409/cannot_verify", code2, resp2)
+	if code2 != http.StatusConflict || resp2["error"] != "instance_changed" {
+		t.Fatalf("disconnected corrald with mismatched instance_id = (%d, %+v), want 409/instance_changed", code2, resp2)
 	}
 	if paneSendCalls.Load() != 0 || sshSendCalls.Load() != 0 {
-		t.Fatalf("expected 0 keys sent when corrald disconnected, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
+		t.Fatalf("expected 0 keys sent when corrald disconnected and instance changed, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
+	}
+
+	logMu.Lock()
+	logJSONL = `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b21","name":"Bash","input":{"command":"` + cmd + `"}}]}}` + "\n"
+	logMu.Unlock()
+	code3, resp3 := postReply()
+	if code3 != http.StatusOK {
+		t.Fatalf("disconnected corrald with matching instance_id = (%d, %+v), want 200 OK", code3, resp3)
+	}
+	if paneSendCalls.Load() != 0 || sshSendCalls.Load() != 1 {
+		t.Fatalf("expected 1 SSH key send on matching instance_id, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
 	}
 }
 
