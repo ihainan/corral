@@ -97,8 +97,51 @@ const hiddenCmdScreen = [
   assert.ok(countsDown(hiddenCmdScreen), 'wrapped 2-line countdown should be detected')
 }
 
-// 3. Plain unrelated list without Claude cues must still return promptBlock === null.
+// 3. Plain unrelated output (even with a dashed rule and question + Yes/No, but no Claude cues) must return promptBlock === null.
 assert.equal(promptBlock('rm -rf /important\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No'), null)
+const plainWithDash = [
+  'Some ordinary script output',
+  '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+  'Do you want to proceed?',
+  '❯ 1. Yes',
+  '  2. No',
+].join('\n')
+assert.equal(promptBlock(plainWithDash), null, 'ordinary text + dashed rule + question + Yes/No without Claude cues must NOT match')
+assert.equal(
+  promptBlock(`${plainWithDash}\nEsc to cancel`),
+  null,
+  'ordinary text + dashed rule + Esc to cancel without Claude cues must NOT match',
+)
+// Each of the 4 Claude Code-specific cues enables clipped Bash command recognition.
+for (const [label, screen] of [
+  ['up_scroll_hint', `${plainWithDash}\n↑ 4 more lines`],
+  ['tab_to_amend', `${plainWithDash}\nTab to amend · Esc to cancel`],
+  [
+    'parse_check_warning',
+    [
+      ' │ echo hello',
+      '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+      " │ Claude Code can't be sure it read this command the way the shell will.",
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+    ].join('\n'),
+  ],
+  [
+    'countdown_sentence',
+    [
+      ' │ echo hello',
+      '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+      ' ⚠ Claude Code will automatically block this request in 0:42, to avoid holding up an unattended session',
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+    ].join('\n'),
+  ],
+]) {
+  const blk = promptBlock(screen)
+  assert.ok(blk && blk.head === 'Bash command' && blk.clipped === true, `${label}: expected clipped Bash command, got ${JSON.stringify(blk)}`)
+}
 
 // 4. PanelWindow countdown retry via sendPanelKeySteadily (reusing steadyReply.ts).
 const shortAPlain = loadFixture('menu-claude-parsecheck-auto-short-2.1.340')

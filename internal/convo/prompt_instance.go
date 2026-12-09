@@ -1267,6 +1267,65 @@ func commandLinesEqualExact(bodyLines, wantLines []string) bool {
 	return strings.Join(bodyLines, "\n") == strings.Join(wantDedent, "\n")
 }
 
+// matchClippedTailLines reports whether bodyLines matches a suffix of want
+// where every visible screen line appears verbatim (preserving internal spaces)
+// and adjacent screen lines are separated in want only by:
+//   - empty string (mid-word terminal wrap),
+//   - one or more ASCII spaces (wrap at spaces eaten by the terminal), or
+//   - a single newline '\n' (real line break in the command).
+//
+// The first visible line may start mid-line in want (top lines clipped off).
+//
+// Known limitation: two commands that differ solely in their clipped prefix
+// will both match here. Upper-layer VerifyClaudePromptAgainstLog handles
+// multiple pending tool_use calls by returning InstanceAmbiguous without
+// comparing content, so this tail check only runs against a unique pending call.
+func matchClippedTailLines(bodyLines []string, want string) bool {
+	if len(bodyLines) == 0 {
+		return false
+	}
+	type state struct {
+		idx int
+		pos int
+	}
+	seen := make(map[state]bool)
+	var match func(idx, pos int) bool
+	match = func(idx, pos int) bool {
+		line := bodyLines[idx]
+		if pos < len(line) || !strings.HasSuffix(want[:pos], line) {
+			return false
+		}
+		start := pos - len(line)
+		if idx == 0 {
+			return true
+		}
+		st := state{idx: idx, pos: pos}
+		if seen[st] {
+			return false
+		}
+		seen[st] = true
+
+		// Separator 1: no characters (terminal wrapped mid-word).
+		if line != "" && bodyLines[idx-1] != "" && match(idx-1, start) {
+			return true
+		}
+		// Separator 2: a single newline (real command line break).
+		if start > 0 && want[start-1] == '\n' && match(idx-1, start-1) {
+			return true
+		}
+		// Separator 3: one or more ASCII spaces (wrapped at space(s) eaten by terminal).
+		if line != "" && bodyLines[idx-1] != "" && start > 0 && want[start-1] == ' ' {
+			for sp := start - 1; sp >= 0 && want[sp] == ' '; sp-- {
+				if match(idx-1, sp) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return match(len(bodyLines)-1, len(want))
+}
+
 func commandLinesMatchClippedTail(bodyLines, wantLines []string) bool {
 	if len(bodyLines) == 0 || len(wantLines) == 0 {
 		return false
@@ -1290,16 +1349,13 @@ func commandLinesMatchClippedTail(bodyLines, wantLines []string) bool {
 		}
 	}
 	// Terminal soft-wrap tail match when a long command's top wrapped rows scrolled off.
+	// Only line-to-line wrap boundaries are relaxed; internal whitespace within each
+	// visible screen line must match the logged command verbatim.
 	if nonWS >= 12 {
-		wantFlat := strings.Join(wantLines, "\n")
-		bodyFlat := strings.Join(bodyLines, "\n")
-		if strings.HasSuffix(wantFlat, bodyFlat) {
+		if matchClippedTailLines(bodyLines, strings.Join(wantLines, "\n")) {
 			return true
 		}
-		// Soft-wrapped lines may insert newlines where the command had spaces or line breaks.
-		wantSpace := strings.Join(strings.Fields(wantFlat), " ")
-		bodySpace := strings.Join(strings.Fields(bodyFlat), " ")
-		if len(bodySpace) >= 12 && strings.HasSuffix(wantSpace, bodySpace) {
+		if wantDedent := dedentRawLines(wantLines); matchClippedTailLines(bodyLines, strings.Join(wantDedent, "\n")) {
 			return true
 		}
 	}

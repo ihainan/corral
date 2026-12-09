@@ -114,6 +114,8 @@ var (
 	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
 	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)`)
 	semUpScrollHintRe   = regexp.MustCompile(`(?i)^↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?$`)
+	semAmendHintRe      = regexp.MustCompile(`(?i)\bTab to amend\b`)
+	semParseWarnCueRe   = regexp.MustCompile(`(?i)Claude(?:[ \t]+|[ \t]*\n[ \t]*)Code(?:[ \t]+|[ \t]*\n[ \t]*)can['’]t(?:[ \t]+|[ \t]*\n[ \t]*)be(?:[ \t]+|[ \t]*\n[ \t]*)sure\b`)
 	semPermOptYesRe     = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
 	semPermOptNoRe      = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
 	semTipLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
@@ -790,7 +792,46 @@ func hasUpScrollHintBelow(lines []string, lastOptLine int) bool {
 	return false
 }
 
-func inferClippedPermToolName(question string, rawSubj []string, dashIndices []int) string {
+func hasAmendHintBelow(lines []string, lastOptLine int) bool {
+	lim := lastOptLine + 6
+	if lim > len(lines) {
+		lim = len(lines)
+	}
+	for i := lastOptLine + 1; i < lim; i++ {
+		if semAmendHintRe.MatchString(StripBar(lines[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasClaudeParseWarn(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	unbarred := make([]string, len(lines))
+	for i, l := range lines {
+		unbarred[i] = semGutterRe.ReplaceAllString(l, "")
+	}
+	return semParseWarnCueRe.MatchString(strings.Join(unbarred, "\n"))
+}
+
+func isClaudePlanHeader(lines []string) bool {
+	hasReady := false
+	hasProceed := false
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if strings.Contains(t, "Ready to code?") || strings.Contains(t, "Exit plan mode?") {
+			hasReady = true
+		}
+		if strings.Contains(t, "Would you like to proceed?") || strings.Contains(t, "Claude wants to exit plan mode") {
+			hasProceed = true
+		}
+	}
+	return hasReady && hasProceed
+}
+
+func inferClippedPermToolName(question string, rawSubj []string, dashIndices []int, hasAmendFooter, hasParseWarn, hasCountdown bool) string {
 	qLow := strings.ToLower(strings.TrimSpace(question))
 	switch {
 	case strings.HasPrefix(qLow, "do you want to make this edit"):
@@ -800,15 +841,11 @@ func inferClippedPermToolName(question string, rawSubj []string, dashIndices []i
 	case strings.HasPrefix(qLow, "do you want to overwrite"):
 		return "Overwrite file"
 	case qLow == "do you want to proceed?":
-		if len(dashIndices) > 0 {
+		if len(dashIndices) > 0 || hasAmendFooter || hasParseWarn || hasCountdown {
 			return "Bash command"
 		}
 		for _, l := range rawSubj {
 			if semGutterRe.MatchString(l) {
-				return "Bash command"
-			}
-			low := strings.ToLower(l)
-			if strings.Contains(low, "this command") || strings.Contains(low, "read this command") {
 				return "Bash command"
 			}
 		}
@@ -1010,7 +1047,40 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			break
 		}
 	}
-	topClipped := !hasPermTool && noTopBorder && hasUpScrollHintBelow(workLines, blk.lastLine)
+	// Clipped Claude Code permission prompts (whose top solid rule and tool
+	// header scrolled off) require at least one Claude Code-specific cue:
+	// "↑ N more lines" or "Tab to amend" below the options, the "Claude Code
+	// can't be sure…" parse-check warning, or the auto-deny/block countdown.
+	// A lone dashed rule is not sufficient.
+	noteStart := 0
+	noteEnd := len(cleanHeader)
+	if qIdx >= 0 {
+		noteEnd = qIdx
+	}
+	for i := noteEnd - 1; i >= 0; i-- {
+		if !boundsIsIndented(cleanHeader[i]) && IsDashedRule(cleanHeader[i]) {
+			noteStart = i + 1
+			break
+		}
+	}
+	noteLines := cleanHeader[noteStart:noteEnd]
+	hasUpScroll := hasUpScrollHintBelow(workLines, blk.lastLine)
+	hasAmendFooter := hasAmendHintBelow(workLines, blk.lastLine)
+	hasParseWarn := hasClaudeParseWarn(noteLines)
+	hasNoteCountdown := false
+	if hasCountdown {
+		for _, l := range noteLines {
+			if strings.Contains(l, " this request in <CD>, to avoid ") {
+				hasNoteCountdown = true
+				break
+			}
+		}
+	}
+	hasClaudeClippedCue := hasUpScroll || hasAmendFooter || hasParseWarn || hasNoteCountdown
+	topClipped := !hasPermTool && noTopBorder && hasClaudeClippedCue
+	if !hasPermTool && noTopBorder && !topClipped && !isClaudePlanHeader(cleanHeader) {
+		return nil, false
+	}
 
 	toolName := ""
 	agentType := ""
@@ -1082,7 +1152,10 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		}
 	}
 	if topClipped && toolName == "" {
-		toolName = inferClippedPermToolName(question, rawSubj, dashIndices)
+		toolName = inferClippedPermToolName(question, rawSubj, dashIndices, hasAmendFooter, hasParseWarn, hasNoteCountdown)
+		if toolName == "" {
+			return nil, false
+		}
 	}
 	subject := strings.Join(subjLines, "\n")
 	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines, topClipped)

@@ -1092,9 +1092,9 @@ func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
 	}
 
 	cases := []struct {
-		name        string
-		countdown   bool
-		topClipped  bool
+		name       string
+		countdown  bool
+		topClipped bool
 	}{
 		{"menu-claude-parsecheck-2.1.340", false, false},
 		{"menu-claude-parsecheck-2.1.340-short", false, true},
@@ -1208,5 +1208,158 @@ func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
 	_, spoofMismatch := VerifyClaudePromptAgainstLog([]byte(longLog), semSpoof)
 	if !spoofMismatch {
 		t.Fatal("spoofed clipped tail must be rejected as contentMismatch=true")
+	}
+}
+
+func TestCommandLinesMatchClippedTailStrictBoundaries(t *testing.T) {
+	// 1. Internal whitespace inside a visible screen line MUST match verbatim:
+	// log has `echo "a  b"; done`, screen shows `echo "a b"; done` -> must NOT match.
+	if commandLinesMatchClippedTail([]string{`echo "a b"; done`}, []string{`echo "a  b"; done`}) {
+		t.Fatal(`internal double space collapsed inside quotes must NOT match`)
+	}
+	if commandLinesMatchClippedTail([]string{`echo "a b";`, `sleep 20; done`}, []string{`echo "a  b"; sleep 20; done`}) {
+		t.Fatal(`internal double space collapsed inside a wrapped line must NOT match`)
+	}
+
+	// End-to-end check through ParseClaudePromptSemantic + VerifyClaudePromptAgainstLog.
+	doubleSpaceLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[{"type":"tool_use","id":"toolu_sp_1","name":"Bash","input":{"command":"for i in 1 2; do echo \"a  b\"; done"}}]}}` + "\n"
+	singleSpaceClippedScreen := strings.Join([]string{
+		` │ echo "a b"; done`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 4 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	semSingle, ok := ParseClaudePromptSemantic(singleSpaceClippedScreen)
+	if !ok || !semSingle.TopClipped {
+		t.Fatalf("expected clipped screen to parse, got ok=%v sem=%+v", ok, semSingle)
+	}
+	if _, mismatch := VerifyClaudePromptAgainstLog([]byte(doubleSpaceLog), semSingle); !mismatch {
+		t.Fatal(`clipped screen echo "a b"; done must fail verification against log echo "a  b"; done`)
+	}
+
+	// 2. Allowed wrap boundaries between adjacent visible screen lines:
+	// 2a. Mid-word wrap (0 characters between lines): "slee" / "p 20; done"
+	if !commandLinesMatchClippedTail([]string{`slee`, `p 20; done`}, []string{`while true; do sleep 20; done`}) {
+		t.Fatal(`mid-word wrap (slee / p 20; done) must match`)
+	}
+	// 2b. Space wrap (one or more spaces eaten by terminal at wrap boundary)
+	if !commandLinesMatchClippedTail([]string{`echo "a  b";`, `sleep 20; done`}, []string{`for i in 1 2; do echo "a  b"; sleep 20; done`}) {
+		t.Fatal(`single-space wrap preserving internal double space must match`)
+	}
+	if !commandLinesMatchClippedTail([]string{`echo "a  b";`, `sleep 20; done`}, []string{`for i in 1 2; do echo "a  b";   sleep 20; done`}) {
+		t.Fatal(`multi-space wrap at boundary must match`)
+	}
+	// 2c. Real newline break in the command (with first visible line starting mid-line)
+	if !commandLinesMatchClippedTail(
+		[]string{`echo "first  part"`, `sleep 20; done`},
+		[]string{`while true; do echo "first  part"`, `sleep 20; done`},
+	) {
+		t.Fatal(`real command newline with mid-line clipped start must match`)
+	}
+	// 2d. User-screenshot 3-line wrapped tail against single-line command
+	screenshotCmd := `while true; do done_all=1; for x in 1 2 3; do if grep -qiE "\(code|code 429|Quota exceeded|exhausted your" /tmp/p$x.log; then [ -z "${seen[q$x]}" ] && echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	screenshotTail := []string{
+		`\(code|code 429|Quota exceeded|exhausted your" /tmp/p$x.log; then [ -z "${seen[q$x]}" ] &&`,
+		`echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all`,
+		`= 1 ] && exit 0; sleep 20; done`,
+	}
+	if !commandLinesMatchClippedTail(screenshotTail, []string{screenshotCmd}) {
+		t.Fatal(`user-screenshot 3-line wrapped tail must match single-line command`)
+	}
+
+	// 3. Minimum visible character threshold preserved (< 12 non-WS chars for soft-wrap tail).
+	if commandLinesMatchClippedTail([]string{`slee`, `p 1; do`}, []string{`while true; do sleep 1; do`}) {
+		t.Fatal(`short soft-wrap tail (<12 non-WS chars) must not match`)
+	}
+
+	// 4. Known limitation: tail matching cannot distinguish two commands that
+	// differ only in their clipped prefix. Upper-layer VerifyClaudePromptAgainstLog
+	// prevents mis-matching when multiple pending tool_use calls exist in the log
+	// by returning InstanceAmbiguous without comparing content.
+	tail := []string{`= 1 ] && exit 0; sleep 20; done`}
+	cmdA := `rm -rf /tmp/a; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	cmdB := `echo safe-b; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	if !commandLinesMatchClippedTail(tail, []string{cmdA}) || !commandLinesMatchClippedTail(tail, []string{cmdB}) {
+		t.Fatal(`expected identical visible tail to match both commands differing only in clipped prefix`)
+	}
+	ambigLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[` +
+		`{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":` + strconv.Quote(cmdA) + `}},` +
+		`{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":` + strconv.Quote(cmdB) + `}}]}}` + "\n"
+	ambigScreen := strings.Replace(singleSpaceClippedScreen, `echo "a b"; done`, `= 1 ] && exit 0; sleep 20; done`, 1)
+	semAmbig, ok := ParseClaudePromptSemantic(ambigScreen)
+	if !ok || !semAmbig.TopClipped {
+		t.Fatalf("expected ambigScreen to parse as clipped, got ok=%v sem=%+v", ok, semAmbig)
+	}
+	if m, _ := VerifyClaudePromptAgainstLog([]byte(ambigLog), semAmbig); m.Status != InstanceAmbiguous {
+		t.Fatalf("two pending calls with identical visible tail must return InstanceAmbiguous, got %+v", m)
+	}
+}
+
+func TestPromptSemanticClippedRequiresClaudeCue(t *testing.T) {
+	// Ordinary output + dashed rule + question + Yes/No with NO Claude Code-specific cue
+	// must NOT be recognized as a command approval prompt.
+	plainWithDash := strings.Join([]string{
+		`Some ordinary script output`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		`Do you want to proceed?`,
+		`❯ 1. Yes`,
+		`  2. No`,
+	}, "\n")
+	if sem, ok := ParseClaudePromptSemantic(plainWithDash); ok {
+		t.Fatalf("ordinary text + dashed rule + Yes/No without Claude cues must NOT parse as permission prompt, got %+v", sem)
+	}
+
+	plainWithDashAndEsc := plainWithDash + "\nEsc to cancel"
+	if sem, ok := ParseClaudePromptSemantic(plainWithDashAndEsc); ok {
+		t.Fatalf("ordinary text + dashed rule + Esc to cancel without Claude cues must NOT parse as permission prompt, got %+v", sem)
+	}
+
+	// Each of the 4 Claude Code-specific cues enables clipped Bash approval recognition.
+	cueCases := []struct {
+		name   string
+		screen string
+	}{
+		{
+			name:   "up_scroll_hint",
+			screen: plainWithDash + "\n↑ 4 more lines",
+		},
+		{
+			name:   "tab_to_amend",
+			screen: plainWithDash + "\nTab to amend · Esc to cancel",
+		},
+		{
+			name: "parse_check_warning",
+			screen: strings.Join([]string{
+				` │ echo hello`,
+				`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+				` │ Claude Code can't be sure it read this command the way the shell will.`,
+				`Do you want to proceed?`,
+				`❯ 1. Yes`,
+				`  2. No`,
+			}, "\n"),
+		},
+		{
+			name: "countdown_sentence",
+			screen: strings.Join([]string{
+				` │ echo hello`,
+				`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+				` ⚠ Claude Code will automatically block this request in 0:42, to avoid holding up an unattended session`,
+				`Do you want to proceed?`,
+				`❯ 1. Yes`,
+				`  2. No`,
+			}, "\n"),
+		},
+	}
+	for _, tc := range cueCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sem, ok := ParseClaudePromptSemantic(tc.screen)
+			if !ok || sem.Kind != PromptKindClaudePermission || !sem.TopClipped || sem.ToolName != "Bash command" {
+				t.Fatalf("%s: got ok=%v sem=%+v, want clipped Bash command permission", tc.name, ok, sem)
+			}
+		})
 	}
 }

@@ -834,7 +834,13 @@ const permOptYesRe = /^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Conti
 const permOptNoRe = /^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don['’]t\b|Do not\b)/i
 const permQuestionRe = /^Do you want to (?:proceed|make this edit|create|overwrite|write|read|edit|run|allow|fetch|search)\b.*[?？]\s*$/i
 const upScrollHintRe = /^↑\s+\d+\s+more\s+lines?$/i
-const claudePermCueRe = /Claude Code can['’]t be sure it read this command|Claude Code will automatically (?:deny|block) this request|This command requires approval/i
+const claudeParseWarnRe = /Claude(?:[^\S\n]+|[^\S\n]*\n[^\S\n]*)Code(?:[^\S\n]+|[^\S\n]*\n[^\S\n]*)can['’]t(?:[^\S\n]+|[^\S\n]*\n[^\S\n]*)be(?:[^\S\n]+|[^\S\n]*\n[^\S\n]*)sure\b/i
+const cdWS = '(?:[^\\S\\n]+|[^\\S\\n]*\\n[^\\S\\n]*)'
+const cdWS0 = '(?:[^\\S\\n]*|[^\\S\\n]*\\n[^\\S\\n]*)'
+const cdTime = `(?:\\d+(?::\\d\\d)+|\\d+[^\\S\\n]*[hms](?:${cdWS0}\\d+[^\\S\\n]*[hms])*|about${cdWS}\\d+${cdWS}(?:minute|second)s?)`
+const claudeCountdownCueRe = new RegExp(
+  `(?:^|\\n)[^\\S\\n]*(?:⚠[^\\S\\n]*)?Claude${cdWS}Code${cdWS}will${cdWS}automatically${cdWS}(?:deny|block)${cdWS}this${cdWS}request${cdWS}in${cdWS}${cdTime},${cdWS}to${cdWS}avoid${cdWS}(?:blocking${cdWS}progress${cdWS}on|holding${cdWS}up)${cdWS}an${cdWS}unattended${cdWS}session\\.?[^\\S\\n]*(?:\\n|$)`,
+)
 const commandGutterRe = /^(\s*)│ ?/
 
 export interface AskedBlockParts {
@@ -911,21 +917,39 @@ function clippedClaudePermBlock(
   for (let i = 0; i < q; i++) {
     if (/^(?:● |⏺ |❯ |⎿ )/.test(lines[i]) || isUnindentedSolidPureRule(lines[i])) return null
   }
-  const footerLines = lines.slice(top)
+  let lastOpt = top
+  for (let i = lines.length - 1; i >= top; i--) {
+    if (menuLine.test(lines[i])) {
+      lastOpt = i
+      break
+    }
+  }
+  while (lastOpt + 1 < lines.length && goesOn(lines, lastOpt + 1)) lastOpt++
+  const footerLines = lines.slice(lastOpt + 1, lastOpt + 6)
   const hasUpScroll = footerLines.some((l) => upScrollHintRe.test(l.replace(/^\s*│\s?/, '').trim()))
   const hasAmendFooter = footerLines.some((l) => /\bTab to amend\b/i.test(l))
   const above = lines.slice(0, q)
-  const hasDashed = above.some((l) => dashedRule.test(l))
-  const hasPermCue = above.some((l) => claudePermCueRe.test(l))
+  let lastDashed = -1
+  for (let i = above.length - 1; i >= 0; i--) {
+    if (!/^(?:  |\t)/.test(above[i]) && dashedRule.test(above[i])) {
+      lastDashed = i
+      break
+    }
+  }
+  const hasDashed = lastDashed >= 0
+  const noteLines = hasDashed ? above.slice(lastDashed + 1) : above
+  const noteUnbarred = noteLines.map((l) => l.replace(commandGutterRe, '')).join('\n')
+  const hasParseWarn = claudeParseWarnRe.test(noteUnbarred)
+  const hasCountdown = claudeCountdownCueRe.test(noteLines.join('\n'))
   const hasGutter = above.some((l) => commandGutterRe.test(l))
-  if ((!hasUpScroll && !hasDashed) || (!hasDashed && !hasAmendFooter && !hasPermCue)) return null
+  if (!hasUpScroll && !hasAmendFooter && !hasParseWarn && !hasCountdown) return null
 
   let head = ''
   const qLow = qText.toLowerCase()
   if (qLow.startsWith('do you want to make this edit')) head = 'Edit file'
   else if (qLow.startsWith('do you want to create')) head = 'Create file'
   else if (qLow.startsWith('do you want to overwrite')) head = 'Overwrite file'
-  else if (qLow === 'do you want to proceed?' && (hasDashed || hasGutter || hasPermCue || hasAmendFooter)) head = 'Bash command'
+  else if (qLow === 'do you want to proceed?' && (hasDashed || hasGutter || hasParseWarn || hasCountdown || hasAmendFooter)) head = 'Bash command'
   if (!head) return null
 
   let body = above.map((l) => l.replace(/\s+$/, ''))
