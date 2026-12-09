@@ -2233,7 +2233,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .gch-st.is-D { color: var(--term-danger-text); }
 .gch-st.is-M, .gch-st.is-T { color: var(--term-warn-text); }
 .gch-st.is-R, .gch-st.is-C { color: var(--term-accent-text); }
-.gch-path { flex: 1; min-width: 0; display: flex; align-items: baseline; font-family: var(--font-mono); white-space: nowrap; }
+.gch-path { flex: 1; min-width: 0; display: flex; align-items: baseline; overflow: hidden; font-family: var(--font-mono); white-space: nowrap; }
 /* (A long path: the name it had gives way first, then its folders; its file's name stays.) */
 .gch-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--term-fg-3); }
 .gch-name { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -2817,7 +2817,7 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
    its figures in one column at the end, what it does now under it in mono.
    (Before: a box of its own, a hint line over it in the thread, titles
    underlined as links, rows that broke onto three lines on a phone.) */
-.convo-running { min-width: 0; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-chrome); font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-running { min-width: 0; container: convo-running / inline-size; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-chrome); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* (On the box only where the box is the first thing under it: with Claude Code's card, a
    reason, a panel between — inside the composer, over its box — a card of its own.) */
 .convo-running:has(+ .composer > .composer-box:first-child) { border-bottom: 0; border-radius: var(--r-lg) var(--r-lg) 0 0; margin-bottom: -8px; }
@@ -2829,13 +2829,32 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 @media (prefers-reduced-motion: reduce) { .convo-running-spin { animation: none; } }
 .convo-running-sum { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-running.is-open .convo-running-sum { flex: 1 1 auto; }
-.convo-running-first { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 6px; font-weight: 400; color: var(--term-fg-3); }
+.convo-running-first { flex: 1 1 0; min-width: 0; overflow: hidden; container: running-first / inline-size; display: flex; align-items: center; gap: 6px; font-weight: 400; color: var(--term-fg-3); }
+.convo-running:not(:has(.convo-running-more)) .convo-running-first { flex: 1 1 160px; }
 .convo-running-first-ic { flex: none; display: inline-flex; align-items: center; }
 .convo-running-first::before { content: '·'; flex: none; }
 .convo-running-first .convo-running-what { flex: 0 1 auto; color: var(--term-fg-3); font-weight: 400; }
 .convo-running-first .convo-running-note { flex: 1 1 0; }
 .convo-running-first button.convo-running-what:hover { color: var(--term-fg); }
-.convo-running-since { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; }
+.convo-running-first button.convo-running-what:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; border-radius: var(--r-xs); }
+.convo-running-since { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.convo-running-since:empty { display: none; }
+/* (Hide the first-item preview as a whole once its remaining flex slot cannot fit a readable
+   name and duration — never leave a lone middot or a duration overlapping the toggle button.) */
+@container running-first (max-width: 240px) {
+  .convo-running-first .convo-running-note { display: none; }
+}
+@container running-first (max-width: 160px) {
+  .convo-running:has(.convo-running-more) .convo-running-first::before { content: none; display: none; }
+  .convo-running:has(.convo-running-more) .convo-running-first > * { display: none; }
+}
+@container running-first (max-width: 120px) {
+  .convo-running:not(:has(.convo-running-more)) .convo-running-since { display: none; }
+}
+@container running-first (max-width: 64px) {
+  .convo-running:not(:has(.convo-running-more)) .convo-running-first::before { content: none; display: none; }
+  .convo-running:not(:has(.convo-running-more)) .convo-running-first > * { display: none; }
+}
 .convo-running-more { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 4px 6px; border: 0; border-radius: var(--r-sm); background: none; color: var(--term-fg-3); font: inherit; font-weight: 400; cursor: pointer; white-space: nowrap; }
 @media (hover: hover) { .convo-running-more:hover { background: color-mix(in srgb, var(--term-fg) 6%, transparent); color: var(--term-fg-2); } }
 .convo-running-more:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
@@ -2866,9 +2885,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-running-meta { grid-column: 2; grid-row: 1; justify-self: end; font-size: var(--fs-note); line-height: var(--lh-sub); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .convo-running-note { grid-column: 1 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-running-now { grid-column: 1 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note); }
-/* Narrow: folded, how many and the toggle (the first's name cut to "Ad…" says nothing); 44 to press on touch */
-@media (max-width: 640px) {
+/* Narrow container: folded, reclaim the 8px gap from the hidden first-item slot; rows stack figures below name. */
+@container convo-running (max-width: 440px) {
   .convo-running:has(.convo-running-more) .convo-running-first { display: none; }
+}
+@container convo-running (max-width: 600px) {
   /* (A row's name the width of it, its figures under it: beside it, they cut the name to "Add paid models with doc…") */
   .convo-running-row { grid-template-columns: minmax(0, 1fr); }
   .convo-running-meta { grid-column: 1; grid-row: 2; justify-self: start; }
