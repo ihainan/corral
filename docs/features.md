@@ -24,7 +24,7 @@ Corral holds persistent SSH connections on a gateway you control and serves both
 ## Terminal and Hosts
 
 <p align="center">
-  <img src="screenshots/terminal-desktop.png" width="900" alt="Corral terminal on desktop in dark mode: a herdr session with the lead agent and its two helpers side by side, the herdr workspace and agent list on the left, and session tabs for four hosts with waiting and working counts along the top">
+  <img src="screenshots/terminal-desktop.png" width="900" alt="Corral terminal on desktop in light mode: a herdr session with the lead agent and its two helpers side by side, the herdr workspace and agent list on the left, and session tabs for four hosts with waiting and working counts along the top">
 </p>
 
 <p align="center">

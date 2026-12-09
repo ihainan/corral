@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/features.md sha256:53679d1ab290 -->
+<!-- i18n-source: docs/features.md sha256:1bdf668c35b2 -->
 [English](../features.md) | **简体中文**
 
 # 功能详解
@@ -25,7 +25,7 @@ Corral 在你控制的网关上保持持久化 SSH 连接，同时向浏览器�
 ## 终端与主机
 
 <p align="center">
-  <img src="../screenshots/terminal-desktop.png" width="900" alt="Corral 桌面端暗色模式终端页面：一个 herdr 会话中主智能体与两个子智能体并排显示，左侧为 herdr 工作区与智能体列表，顶部为四台主机的会话标签，带等你处理与工作中计数">
+  <img src="../screenshots/terminal-desktop.png" width="900" alt="Corral 桌面端浅色模式终端页面：一个 herdr 会话中主智能体与两个子智能体并排显示，左侧为 herdr 工作区与智能体列表，顶部为四台主机的会话标签，带等你处理与工作中计数">
 </p>
 
 <p align="center">

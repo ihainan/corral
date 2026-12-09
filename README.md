@@ -33,6 +33,7 @@ Hosts need nothing but SSH. The agent workbench works on Linux hosts, with agent
 
 <p align="center">
   <a href="#overview">Overview</a> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#getting-started">Getting Started</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#documentation">Documentation</a> ·
@@ -51,6 +52,28 @@ Hosts need nothing but SSH. The agent workbench works on Linux hosts, with agent
 - **Scripts** — Scoped personal access tokens, the `/api/v1` REST API, and the `corralctl` CLI.
 
 Every feature in detail, with screenshots: [Features](docs/features.md).
+
+## Screenshots
+
+The agent workbench: every agent in one list, beside the conversation of the one you picked.
+
+<p align="center">
+  <img src="docs/screenshots/agents-desktop.png" width="900" alt="Corral Agents page on desktop in light mode: eleven Claude Code and Codex agents grouped by needs you, working and idle, with helper agents nested under the lead agent; the lead agent's conversation open with collapsed tool calls, a changed-file summary, a running background command, the task list and the composer">
+</p>
+
+The terminal, with the agents' herdr session and a tab for each host.
+
+<p align="center">
+  <img src="docs/screenshots/terminal-desktop.png" width="900" alt="Corral terminal on desktop in light mode: a herdr session with the lead agent and its two helpers side by side, the herdr workspace and agent list on the left, and session tabs for four hosts with waiting and working counts along the top">
+</p>
+
+On a phone: the agent list, an approval waiting for an answer, and a shell.
+
+<p align="center">
+  <img src="docs/screenshots/phone-agents.png" width="260" alt="Corral Agents list on a phone: the agent waiting for approval at the top, then working and idle agents">
+  <img src="docs/screenshots/phone-reply.png" width="260" alt="Answering a permission prompt on a phone: the command to approve, the agent's choices as buttons, and a box for writing a different answer">
+  <img src="docs/screenshots/phone-terminal.png" width="260" alt="Corral terminal on a phone: a shell on a server showing a branch's git log, status and changed files, above the touch key bar with Esc, Tab, Ctrl, Alt and arrow keys">
+</p>
 
 ## Getting Started
 
