@@ -95,6 +95,7 @@ type PromptSemantic struct {
 	RawSubjectBody   string   `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
 	RawQuestion      string   `json:"-"` // raw question text preserving consecutive spaces
 	RawReviewSummary []string `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
+	TopClipped       bool     `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
 }
 
 var (
@@ -111,7 +112,8 @@ var (
 	semPermToolHeadRe   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
 	semSubagentSuffixRe = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
 	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
-	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b)`)
+	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)`)
+	semUpScrollHintRe   = regexp.MustCompile(`(?i)^↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?$`)
 	semPermOptYesRe     = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
 	semPermOptNoRe      = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
 	semTipLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
@@ -197,7 +199,7 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	headerLines := workLines[headerStart:block.firstOptLine]
 
 	// Classify prompt kind and extract structured fields.
-	sem, ok := classifyAndBuildPrompt(rawLines, workLines, headerStart, headerLines, block, beside)
+	sem, ok := classifyAndBuildPrompt(rawLines, workLines, searchFloor, headerStart, headerLines, block, beside)
 	if !ok {
 		return nil, false
 	}
@@ -775,7 +777,46 @@ func isCJK(r rune) bool {
 	return (r >= 0x3000 && r <= 0x9fff) || (r >= 0xff00 && r <= 0xffef)
 }
 
-func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, headerLines []string, blk promptMenuBlock, beside bool) (*PromptSemantic, bool) {
+func hasUpScrollHintBelow(lines []string, lastOptLine int) bool {
+	lim := lastOptLine + 6
+	if lim > len(lines) {
+		lim = len(lines)
+	}
+	for i := lastOptLine + 1; i < lim; i++ {
+		if semUpScrollHintRe.MatchString(StripBar(lines[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferClippedPermToolName(question string, rawSubj []string, dashIndices []int) string {
+	qLow := strings.ToLower(strings.TrimSpace(question))
+	switch {
+	case strings.HasPrefix(qLow, "do you want to make this edit"):
+		return "Edit file"
+	case strings.HasPrefix(qLow, "do you want to create"):
+		return "Create file"
+	case strings.HasPrefix(qLow, "do you want to overwrite"):
+		return "Overwrite file"
+	case qLow == "do you want to proceed?":
+		if len(dashIndices) > 0 {
+			return "Bash command"
+		}
+		for _, l := range rawSubj {
+			if semGutterRe.MatchString(l) {
+				return "Bash command"
+			}
+			low := strings.ToLower(l)
+			if strings.Contains(low, "this command") || strings.Contains(low, "read this command") {
+				return "Bash command"
+			}
+		}
+	}
+	return ""
+}
+
+func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerStart int, headerLines []string, blk promptMenuBlock, beside bool) (*PromptSemantic, bool) {
 	// Clean header lines (strip optional box borders).
 	cleanHeader := make([]string, len(headerLines))
 	for i, l := range headerLines {
@@ -962,10 +1003,29 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		return nil, false
 	}
 
+	noTopBorder := true
+	for i := headerStart - 1; i >= searchFloor; i-- {
+		if strings.TrimSpace(stripBoxBorders(workLines[i])) != "" {
+			noTopBorder = false
+			break
+		}
+	}
+	topClipped := !hasPermTool && noTopBorder && hasUpScrollHintBelow(workLines, blk.lastLine)
+
 	toolName := ""
 	agentType := ""
 	subjectStart := firstNonBlank
-	if hasPermTool || (qIdx > firstNonBlank && len(headBase) <= 64 && !strings.HasSuffix(headBase, "?") && !strings.HasSuffix(headBase, "？")) {
+	firstRaw := cleanHeader[firstNonBlank]
+	firstTrim := strings.TrimSpace(firstRaw)
+	canBeGenericHead := !topClipped &&
+		!IsRuleLine(firstRaw) &&
+		!semGutterRe.MatchString(firstRaw) &&
+		!semPermNoteLineRe.MatchString(firstTrim) &&
+		qIdx > firstNonBlank &&
+		len(headBase) <= 64 &&
+		!strings.HasSuffix(headBase, "?") &&
+		!strings.HasSuffix(headBase, "？")
+	if hasPermTool || canBeGenericHead {
 		if hasSubagentSuffix {
 			toolName = headBase
 			agentType = headAgent
@@ -1021,9 +1081,12 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 			rawSubj = append(rawSubj, rawLine)
 		}
 	}
+	if topClipped && toolName == "" {
+		toolName = inferClippedPermToolName(question, rawSubj, dashIndices)
+	}
 	subject := strings.Join(subjLines, "\n")
-	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines)
-	rawSubjectBody, _ := extractRawPromptSubjectBody(rawSubj, dashIndices)
+	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines, topClipped)
+	rawSubjectBody, _ := extractRawPromptSubjectBody(rawSubj, dashIndices, topClipped)
 
 	opts, checked := buildPromptOptions(blk, false, beside)
 	return &PromptSemantic{
@@ -1039,6 +1102,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, headerStart int, heade
 		Question:        question,
 		RawQuestion:     rawQuestion,
 		HasCountdown:    hasCountdown,
+		TopClipped:      topClipped,
 		Options:         opts,
 		SelectedIndex:   blk.selectedIdx,
 		CheckedSet:      checked,
@@ -1211,7 +1275,36 @@ func splitSubagentHeaderSuffix(line string) (base, agent string, ok bool) {
 	return base, agent, true
 }
 
-func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []string) (string, bool) {
+func filterPermNoteLines(lines []string) []string {
+	var out []string
+	inWarnBlock := false
+	for _, l := range lines {
+		if IsDashedRule(l) {
+			inWarnBlock = false
+			continue
+		}
+		trimmed := strings.TrimSpace(l)
+		unbarred := strings.TrimSpace(semGutterRe.ReplaceAllString(l, ""))
+		if trimmed == "" {
+			inWarnBlock = false
+			continue
+		}
+		if semPermNoteLineRe.MatchString(trimmed) || semPermNoteLineRe.MatchString(unbarred) {
+			if strings.HasPrefix(strings.ToLower(unbarred), "claude code can") {
+				inWarnBlock = true
+			}
+			continue
+		}
+		if inWarnBlock && semGutterRe.MatchString(l) {
+			continue
+		}
+		inWarnBlock = false
+		out = append(out, l)
+	}
+	return out
+}
+
+func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []string, topClipped bool) (string, bool) {
 	stripGutter := func(lines []string) []string {
 		nonBlank := 0
 		allGutter := true
@@ -1249,15 +1342,18 @@ func extractPromptSubjectBody(rawSubj []string, dashIndices []int, subjLines []s
 		}
 		return strings.Join(stripGutter(between), "\n"), true
 	}
-
-	var filtered []string
-	for _, l := range subjLines {
-		if semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
-			continue
+	if topClipped && len(dashIndices) == 1 {
+		var before []string
+		for i := 0; i < dashIndices[0]; i++ {
+			if IsDashedRule(rawSubj[i]) {
+				continue
+			}
+			before = append(before, rawSubj[i])
 		}
-		filtered = append(filtered, l)
+		return strings.Join(stripGutter(before), "\n"), true
 	}
-	return strings.Join(stripGutter(filtered), "\n"), false
+
+	return strings.Join(stripGutter(filterPermNoteLines(subjLines)), "\n"), false
 }
 
 func joinRawQuestionLines(lines []string) string {
@@ -1285,7 +1381,7 @@ func joinRawQuestionLines(lines []string) string {
 // extractRawPromptSubjectBody extracts the permission prompt's subject body
 // while preserving internal consecutive spaces, relative indentation, and real
 // newlines byte-for-byte (stripping only uniform prompt box gutter/margin).
-func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int) (string, bool) {
+func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int, topClipped bool) (string, bool) {
 	dedent := func(lines []string) []string {
 		nonBlank := 0
 		allGutter := true
@@ -1343,13 +1439,16 @@ func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int) (string, b
 		}
 		return strings.Join(dedent(between), "\n"), true
 	}
-
-	var filtered []string
-	for _, l := range rawSubj {
-		if IsDashedRule(l) || semPermNoteLineRe.MatchString(strings.TrimSpace(l)) {
-			continue
+	if topClipped && len(dashIndices) == 1 {
+		var before []string
+		for i := 0; i < dashIndices[0]; i++ {
+			if IsDashedRule(rawSubj[i]) {
+				continue
+			}
+			before = append(before, rawSubj[i])
 		}
-		filtered = append(filtered, l)
+		return strings.Join(dedent(before), "\n"), true
 	}
-	return strings.Join(dedent(filtered), "\n"), false
+
+	return strings.Join(dedent(filterPermNoteLines(rawSubj)), "\n"), false
 }

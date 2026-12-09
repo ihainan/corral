@@ -518,12 +518,17 @@ func panelDigest(raw []byte) string {
 	return sha256Hex(steadyScreen(stripped))
 }
 
-// lookDigest mirrors lookDigestPipe.
-func lookDigest(raw []byte) string {
+// lookNormalized mirrors lookNormPipe.
+func lookNormalized(raw []byte) []byte {
 	b := panelSGRRe.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), nil)
 	b = ocBarRe.ReplaceAll(ocSpinnerRe.ReplaceAll(b, []byte("${1} ")), []byte("${1}■ "))
 	b = blinkingMarkRe.ReplaceAll(spinnerLineRe.ReplaceAll(agentRowsAged(b), nil), []byte("${1} "))
-	return sha256Hex(b)
+	return b
+}
+
+// lookDigest mirrors lookDigestPipe.
+func lookDigest(raw []byte) string {
+	return sha256Hex(lookNormalized(raw))
 }
 
 // rawLookDigest mirrors rawLookDigestPipe: exact ANSI screen bytes with only

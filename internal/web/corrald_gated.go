@@ -349,6 +349,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		}
 	}
 
+	if strings.HasPrefix(req.Gate, "lookcd:") {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureLookCountdownGate) {
+			return sshFallback()
+		}
+	}
+
 	// Protocol compatibility: older corrald daemons that do not advertise
 	// FeatureTmuxPaneOwnership ignore PaneSendParams.SessionID/ServerPID and
 	// would check mutable session_name instead. Fall back to SSH (which

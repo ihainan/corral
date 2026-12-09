@@ -142,10 +142,18 @@ func (c *screenCountdowns) remember(digest string, raw []byte) {
 }
 
 func (c *screenCountdowns) rememberAt(digest string, raw []byte, now time.Time) {
+	c.rememberNormalizedAt(digest, steadyScreen(raw), now)
+}
+
+func (c *screenCountdowns) rememberNormalized(digest string, normalized []byte) {
+	c.rememberNormalizedAt(digest, normalized, time.Now())
+}
+
+func (c *screenCountdowns) rememberNormalizedAt(digest string, normalized []byte, now time.Time) {
 	if c == nil || digest == "" {
 		return
 	}
-	info, ok := convo.SteadyCountdownInfo(steadyScreen(raw))
+	info, ok := convo.SteadyCountdownInfo(normalized)
 	if !ok {
 		return
 	}
@@ -212,28 +220,40 @@ func (c *screenCountdowns) bounds(digest string, now time.Time) (masked string, 
 	return e.info.MaskedDigest, minSecs, maxSecs, true
 }
 
-// gate returns a replycd:<masked>:<min>:<max> gate for digest if it was
-// remembered with a unique countdown sentence and has not expired.
-func (c *screenCountdowns) gate(digest string, now time.Time) (string, bool) {
+// gateWithPrefix returns a <prefix>:<masked>:<min>:<max> gate for digest if it
+// was remembered with a unique countdown sentence and has not expired.
+func (c *screenCountdowns) gateWithPrefix(prefix, digest string, now time.Time) (string, bool) {
 	masked, minSecs, maxSecs, ok := c.bounds(digest, now)
 	if !ok {
 		return "", false
 	}
-	return fmt.Sprintf("replycd:%s:%d:%d", masked, minSecs, maxSecs), true
+	return fmt.Sprintf("%s:%s:%d:%d", prefix, masked, minSecs, maxSecs), true
+}
+
+// gate returns a replycd:<masked>:<min>:<max> gate for digest if it was
+// remembered with a unique countdown sentence and has not expired.
+func (c *screenCountdowns) gate(digest string, now time.Time) (string, bool) {
+	return c.gateWithPrefix("replycd", digest, now)
+}
+
+// matchesNormalized reports whether curNormalized is the same countdown prompt
+// remembered under wantDigest with its countdown still within [minSecs, maxSecs].
+func (c *screenCountdowns) matchesNormalized(wantDigest string, curNormalized []byte, now time.Time) bool {
+	masked, minSecs, maxSecs, ok := c.bounds(wantDigest, now)
+	if !ok {
+		return false
+	}
+	cur, ok := convo.SteadyCountdownInfo(curNormalized)
+	if !ok {
+		return false
+	}
+	return cur.MaskedDigest == masked && cur.Secs >= minSecs && cur.Secs <= maxSecs
 }
 
 // matches reports whether curRaw is the same countdown prompt remembered under
 // wantDigest with its countdown still within [minSecs, maxSecs].
 func (c *screenCountdowns) matches(wantDigest string, curRaw []byte, now time.Time) bool {
-	masked, minSecs, maxSecs, ok := c.bounds(wantDigest, now)
-	if !ok {
-		return false
-	}
-	cur, ok := convo.SteadyCountdownInfo(steadyScreen(curRaw))
-	if !ok {
-		return false
-	}
-	return cur.MaskedDigest == masked && cur.Secs >= minSecs && cur.Secs <= maxSecs
+	return c.matchesNormalized(wantDigest, steadyScreen(curRaw), now)
 }
 
 // countdownGateFromRaw builds a fresh replycd:<masked>:<min>:<max> gate from

@@ -17,7 +17,7 @@ import type { ReplyTarget } from './ReplyDialog'
 // a prompt's Yes refused six times over, the prompt run out. The sentence whole, its lines its
 // own, once on the screen, and the prompt's choices right under it: a
 // command's own words that say so are not taken for it — review581/582.)
-const WARNING = /^([^\S\n]*(?:⚠[^\S\n]*)?Claude\s+Code\s+will\s+automatically\s+(?:deny|block)\s+this\s+request\s+in\s+)(\d+(?::\d\d)+|\d+\s*[hms](?:\s*\d+\s*[hms])*|about\s+\d+\s+(?:minute|second)s?)(,\s+to\s+avoid\s+(?:blocking\s+progress\s+on|holding\s+up)\s+an\s+unattended\s+session[^\S\n]*)$/gm
+const WARNING = /^([^\S\n]*(?:⚠[^\S\n]*)?Claude\s+Code\s+will\s+automatically\s+(?:deny|block)\s+this\s+request\s+in\s+)(\d+(?::\d\d)+|\d+\s*[hms](?:\s*\d+\s*[hms])*|about\s+\d+\s+(?:minute|second)s?)(,\s+to\s+avoid\s+(?:blocking\s+progress\s+on|holding\s+up)\s+an\s+unattended\s+session\.?[^\S\n]*)$/gm
 // (Its choices right under it — or under the prompt's own question between
 // them, as 2.1.31x draws it: "⚠ … unattended session", a blank line, "Do
 // you want to proceed?", the choices. 11-05: not taken for one, its

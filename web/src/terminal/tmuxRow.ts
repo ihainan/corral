@@ -1,6 +1,6 @@
 import type { HerdrAgent, SessionInfo } from '../api'
 import { readAskScreen } from './askScreen'
-import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from './menu'
+import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question, splitAskedBlock } from './menu'
 
 // Pure formatting helpers for tmux per-pane agent rows (sidebar, PhoneList,
 // conversation header, tabs, command palette) — tested directly in
@@ -417,8 +417,11 @@ export function tmuxWaitTextFromScreen(
 
   const block = promptBlock(text)
   if (block) {
-    const line = firstPromptLine(block.lines, /^Bash command$/i.test(block.head))
+    const isBash = /^Bash command$/i.test(block.head)
+    const parts = splitAskedBlock(block.lines, block.head, block.reason, block.clipped)
+    const line = firstPromptLine(parts.main, isBash)
     if (line) return fmt.waitApprove(clipDetail(line))
+    if (block.clipped) return fmt.waitKindLabel('approve')
   }
 
   if (choices(text, agent).length > 0) {

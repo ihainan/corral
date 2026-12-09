@@ -1,0 +1,22 @@
+{
+  "name": "menu-claude-parsecheck-auto-short-2.1.340",
+  "description": "Claude Code 2.1.340 auto mode Bash parse-check warning prompt with countdown clipped in a 14-row pane (top header and top dashed rule scrolled off, ↑ 5 more lines)",
+  "agent": "claude",
+  "kind": "menu",
+  "question": "Do you want to proceed?",
+  "prompt_head": "Bash command",
+  "options": [
+    {
+      "n": 1,
+      "label": "Yes",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "No",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "approve"
+}

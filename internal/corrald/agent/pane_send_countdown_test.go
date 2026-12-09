@@ -209,4 +209,37 @@ func TestPaneSendReplyCDEnterOnlyReverifiesOriginalGate(t *testing.T) {
 			t.Fatalf("sent keys = %v, want [down enter]", sent)
 		}
 	})
+
+	t.Run("lookcd_gate_allows_countdown_tick_and_rejects_substantive_change", func(t *testing.T) {
+		ansi150 := strings.Replace(scr150, "⚠ Claude", "\x1b[38;5;220m⚠ Claude", 1)
+		ansi148 := strings.Replace(ansi150, "1:50", "1:48", 1)
+		ansi155 := strings.Replace(ansi150, "1:50", "1:55", 1)
+		ansiCmdDiff := strings.Replace(ansi148, "stat -c '%a %s' ~/tmp/demo", "rm -rf /tmp/evil", 1)
+		if ansiCmdDiff == ansi148 {
+			t.Fatal("test setup bug: command was not mutated")
+		}
+
+		lInfo, ok := convo.SteadyCountdownInfo(lookNormalized([]byte(ansi150)))
+		if !ok {
+			t.Fatal("SteadyCountdownInfo(lookNormalized(ansi150)) failed")
+		}
+		gate := fmt.Sprintf("lookcd:%s:78:110", lInfo.MaskedDigest)
+
+		// Countdown ticked down -> Enter sent.
+		if rc, sent := runCase(t, gate, []string{"enter"}, []string{ansi148}, ""); rc != 0 || len(sent) != 1 || sent[0] != "enter" {
+			t.Fatalf("lookcd 1:50->1:48 = (rc=%d, sent=%v), want (0, [enter])", rc, sent)
+		}
+		// Countdown rose -> rejected (exit 10, 0 keys).
+		if rc, sent := runCase(t, gate, []string{"enter"}, []string{ansi155}, ""); rc != 10 || len(sent) != 0 {
+			t.Fatalf("lookcd 1:50->1:55 = (rc=%d, sent=%v), want (10, [])", rc, sent)
+		}
+		// Command changed -> rejected (exit 10, 0 keys).
+		if rc, sent := runCase(t, gate, []string{"enter"}, []string{ansiCmdDiff}, ""); rc != 10 || len(sent) != 0 {
+			t.Fatalf("lookcd command changed = (rc=%d, sent=%v), want (10, [])", rc, sent)
+		}
+		// Malformed lookcd gate -> rejected (exit 4, 0 keys).
+		if rc, sent := runCase(t, "lookcd:short:10:20", []string{"enter"}, []string{ansi148}, ""); rc != 4 || len(sent) != 0 {
+			t.Fatalf("bad lookcd gate = (rc=%d, sent=%v), want (4, [])", rc, sent)
+		}
+	})
 }

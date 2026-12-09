@@ -53,10 +53,8 @@ const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
   ["import type { HerdrAgent, SessionInfo } from '../api'", ''],
   ["import { readAskScreen } from './askScreen'", `import { readAskScreen } from '${askScreenUrl}'`],
-  [
-    "import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from './menu'",
-    `import { asksQuestion, choices, codexAsk, dashedRule, devinAsk, promptBlock, question } from '${menuUrl}'`,
-  ],
+  // (Only the module path: the imported names grow, and an exact line silently stopped matching.)
+  ["from './menu'", `from '${menuUrl}'`],
 ])
 const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
   ["import { useEffect, useState } from 'react'", 'const useEffect = () => {}; const useState = (v) => [typeof v === "function" ? v() : v, () => {}]'],

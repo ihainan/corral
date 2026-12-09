@@ -1267,6 +1267,45 @@ func commandLinesEqualExact(bodyLines, wantLines []string) bool {
 	return strings.Join(bodyLines, "\n") == strings.Join(wantDedent, "\n")
 }
 
+func commandLinesMatchClippedTail(bodyLines, wantLines []string) bool {
+	if len(bodyLines) == 0 || len(wantLines) == 0 {
+		return false
+	}
+	nonWS := 0
+	for _, l := range bodyLines {
+		for _, r := range l {
+			if r != ' ' && r != '\t' {
+				nonWS++
+			}
+		}
+	}
+	if nonWS < 4 {
+		return false
+	}
+	// Exact trailing-line suffix match for multi-line commands clipped at a line boundary.
+	if len(bodyLines) < len(wantLines) {
+		tail := wantLines[len(wantLines)-len(bodyLines):]
+		if commandLinesEqualExact(bodyLines, tail) {
+			return true
+		}
+	}
+	// Terminal soft-wrap tail match when a long command's top wrapped rows scrolled off.
+	if nonWS >= 12 {
+		wantFlat := strings.Join(wantLines, "\n")
+		bodyFlat := strings.Join(bodyLines, "\n")
+		if strings.HasSuffix(wantFlat, bodyFlat) {
+			return true
+		}
+		// Soft-wrapped lines may insert newlines where the command had spaces or line breaks.
+		wantSpace := strings.Join(strings.Fields(wantFlat), " ")
+		bodySpace := strings.Join(strings.Fields(bodyFlat), " ")
+		if len(bodySpace) >= 12 && strings.HasSuffix(wantSpace, bodySpace) {
+			return true
+		}
+	}
+	return false
+}
+
 func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) bool {
 	wantLines := rawCommandLines(wantCmd)
 	if len(wantLines) == 0 {
@@ -1278,6 +1317,9 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 	}
 	bodyLines := rawCommandLines(bodySrc)
 	if commandLinesEqualExact(bodyLines, wantLines) {
+		return true
+	}
+	if sem.TopClipped && commandLinesMatchClippedTail(bodyLines, wantLines) {
 		return true
 	}
 	// When no dashed rules frame the command, Claude Code may show the tool's

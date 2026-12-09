@@ -9,6 +9,7 @@ const nodeMajor = Number(process.versions.node.split('.')[0])
 // Scripts requiring a newer Node runtime (e.g. module.registerHooks in Node 22).
 const MIN_NODE = {
   'test-ask-screen.mjs': 22,
+  'test-panel-countdown.mjs': 22,
   'test-screen-fixtures.mjs': 22,
   'test-screen-fallback.mjs': 22,
 }

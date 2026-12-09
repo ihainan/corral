@@ -950,7 +950,16 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		return fallbackQuestionOnly(agent, lines)
 	}
 
+	hasUpScroll := false
+	for i := end; i < len(lines) && i < end+6; i++ {
+		if convo.IsScrollHint(lines[i]) && strings.HasPrefix(convo.StripBar(lines[i]), "↑") {
+			hasUpScroll = true
+			break
+		}
+	}
+
 	var q []string
+	var dashQIdx []int
 	top := false
 	// Review your answers page can span >waitAboveMax lines on narrow panes or
 	// lack a visible top border rule. Scan up to 48 lines (stopping at any
@@ -967,9 +976,24 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		}
 	}
 	if len(q) == 0 {
-		for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
+		sawDashed := false
+		maxAbove := waitAboveMax
+		for i := start - 1; i >= 0 && start-i <= maxAbove; i-- {
 			indented := strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")
-			if !indented && (waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i])) {
+			if strings.HasPrefix(lines[i], "● ") || strings.HasPrefix(lines[i], "⏺ ") || strings.HasPrefix(lines[i], "❯ ") || strings.HasPrefix(lines[i], "⎿ ") {
+				break
+			}
+			if !indented && convo.IsDashedRule(lines[i]) {
+				sawDashed = true
+				maxAbove = 24
+				dashQIdx = append([]int{0}, dashQIdx...)
+				for k := 1; k < len(dashQIdx); k++ {
+					dashQIdx[k]++
+				}
+				q = append([]string{lines[i]}, q...)
+				continue
+			}
+			if !indented && (waitRuleLine.MatchString(lines[i]) || convo.IsSolidRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i])) {
 				top = true
 				break
 			}
@@ -977,21 +1001,47 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			if l == "" || askTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
 				continue
 			}
+			for k := range dashQIdx {
+				dashQIdx[k]++
+			}
 			q = append([]string{l}, q...)
 		}
-		if !top {
+		if hasUpScroll {
+			top = false
+		}
+		if !top && !sawDashed {
 			if len(q) > 3 {
 				q = q[len(q)-3:]
 			}
 		}
 	}
 
-	kind := classifyWait(q, menu)
+	var qPlain []string
+	for _, l := range q {
+		if convo.IsDashedRule(l) {
+			continue
+		}
+		qPlain = append(qPlain, l)
+	}
+	kind := classifyWait(qPlain, menu)
 	cmd := ""
 	if kind == waitKindApprove {
-		cmd = extractApprovalCommand(q)
+		if len(dashQIdx) >= 2 {
+			var cmdParts []string
+			for i := dashQIdx[0] + 1; i < dashQIdx[len(dashQIdx)-1]; i++ {
+				if convo.IsDashedRule(q[i]) {
+					continue
+				}
+				if t := strings.TrimSpace(q[i]); t != "" {
+					cmdParts = append(cmdParts, t)
+				}
+			}
+			cmd = strings.Join(cmdParts, " ")
+		} else {
+			cmd = extractApprovalCommand(qPlain)
+		}
 	}
-	qEn, qZh := formatWaitLines(kind, q, menu)
+	qEn, qZh := formatWaitLines(kind, qPlain, menu)
 	w := waitAsk{
 		kind:       kind,
 		question:   qEn,
@@ -1003,7 +1053,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	// final displayed text (after secret masking and length clipping) matches
 	// the raw prompt verbatim apart from whitespace.
 	rawEn, rawZh := w.reasonFor(agent)
-	w.complete = top && len(q) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
+	w.complete = top && len(qPlain) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
 	return w
 }
 

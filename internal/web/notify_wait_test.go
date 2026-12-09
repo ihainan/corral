@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 // What a waiting agent asks, as alerts show it, and when its buttons may
@@ -512,5 +513,43 @@ func TestPaneClosedKeepsSentAlertForReplacement(t *testing.T) {
 	}
 	if al := s.waitAlerts.end(tag); al == nil {
 		t.Fatal("pane_closed dropped the sent alert before gone could replace it")
+	}
+}
+
+func TestWaitQuestionParsecheck21340Samples(t *testing.T) {
+	root, err := testutil.ScreenFixturesDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, name+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(string(b), "\n")
+	}
+
+	// Full screens: recognized as approve and extract the real command (not stopping at the inner dashed rule).
+	for _, name := range []string{"menu-claude-parsecheck-2.1.340", "menu-claude-parsecheck-auto-2.1.340"} {
+		w := waitQuestionFor("claude", load(name))
+		if w.kind != waitKindApprove {
+			t.Fatalf("%s: kind = %q, want approve", name, w.kind)
+		}
+		if !strings.Contains(w.command, "for x in 1 2") {
+			t.Fatalf("%s: command = %q, want extracted command containing 'for x in 1 2'", name, w.command)
+		}
+	}
+
+	// Clipped screens: recognized as approve, but MUST NOT set complete=true
+	// (no blind push quick-approve buttons when the prompt header/command was clipped).
+	for _, name := range []string{"menu-claude-parsecheck-2.1.340-short", "menu-claude-parsecheck-auto-short-2.1.340"} {
+		w := waitQuestionFor("claude", load(name))
+		if w.kind != waitKindApprove {
+			t.Fatalf("%s: kind = %q, want approve", name, w.kind)
+		}
+		if w.complete {
+			t.Fatalf("%s: clipped screen must have complete=false so push quick-approve buttons are not attached (q=%q)", name, w.question)
+		}
 	}
 }

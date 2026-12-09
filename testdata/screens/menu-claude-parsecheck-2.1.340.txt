@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/ccmock/proj
+
+  Updated: 55 features, 339 fixes, 156 other changes
+  code.claude.com/docs/en/changelog for details
+
+
+∷ Auto now compacts near 400k tokens · /autocompact 1m to opt out
+
+❯ check the reports
+
+● Watching the reports.
+
+● Checking reports for quota errors
+  ⎿  $ for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";
+     seen[q$x]=1; else seen[q$x]=; fi; done; echo done
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Check reports for quota errors
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";
+ │ seen[q$x]=1; else seen[q$x]=; fi; done; echo done
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous
+ │ removal. Read the command, and don't go ahead if you can't tell what it does.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Tab to amend · Esc to cancel

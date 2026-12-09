@@ -84,6 +84,7 @@ type Server struct {
 	herdrTimes               herdrServers     // when each herdr server's agents last changed (shared by its watchers)
 	replies                  paneReplies      // answers to agents in herdr panes
 	countdowns               screenCountdowns // remembered countdown prompt digests for host-side replycd gate
+	lookCountdowns           screenCountdowns // remembered live panel-screen countdown digests for lookcd / herdr panel gate
 	semScreens               semScreenStore   // remembered semantic prompt + tool_use instance per screen digest
 	permHooks                permHookStore    // pending & recently resolved structured permission requests
 	codexPerms               codexPermWatcher // active Corral-known Codex threads synced to corrald

@@ -830,6 +830,116 @@ const subagentSuffix = /\s+·\s+from the (.+?) agent$/i
 const agyReqHead = /^Requesting permission for:?$/i
 const agyReasonHead = /^(?:Reason|Safety check|Warning):/i
 const trustWorkspaceHead = /^(?:Accessing workspace:?|Folder access:?)$/i
+const permOptYesRe = /^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)/i
+const permOptNoRe = /^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don['’]t\b|Do not\b)/i
+const permQuestionRe = /^Do you want to (?:proceed|make this edit|create|overwrite|write|read|edit|run|allow|fetch|search)\b.*[?？]\s*$/i
+const upScrollHintRe = /^↑\s+\d+\s+more\s+lines?$/i
+const claudePermCueRe = /Claude Code can['’]t be sure it read this command|Claude Code will automatically (?:deny|block) this request|This command requires approval/i
+const commandGutterRe = /^(\s*)│ ?/
+
+export interface AskedBlockParts {
+  desc: string[]
+  main: string[]
+  notes: string[]
+  commandClipped: boolean
+}
+
+// Split a permission prompt's lines (as promptBlock gives them) into its
+// description, command/edit body, and trailing notes (warnings / countdown).
+// Handles both full two-dashed-rule blocks and top-clipped blocks where the
+// top dashed rule (or entire command) scrolled off the viewport.
+export function splitAskedBlock(all: string[], head = '', reason = '', clipped = false): AskedBlockParts {
+  const rules = all.flatMap((l, i) => (dashedRule.test(l) ? [i] : []))
+  const two = rules.length >= 2
+  let desc: string[]
+  let main: string[]
+  let noteLines: string[]
+  let commandClipped = false
+  if (two) {
+    desc = [...(reason ? [reason] : []), ...all.slice(0, rules[0]).map((l) => l.trim()).filter(Boolean)]
+    main = all.slice(rules[0] + 1, rules[rules.length - 1]).filter((l) => !dashedRule.test(l))
+    noteLines = all.slice(rules[rules.length - 1] + 1)
+  } else if (clipped && rules.length === 1) {
+    desc = reason ? [reason] : []
+    main = all.slice(0, rules[0]).filter((l) => !dashedRule.test(l))
+    noteLines = all.slice(rules[0] + 1)
+    commandClipped = true
+  } else if (clipped) {
+    desc = reason ? [reason] : []
+    main = []
+    noteLines = all.filter((l) => !dashedRule.test(l))
+    commandClipped = true
+  } else {
+    desc = reason ? [reason] : []
+    main = all.filter((l) => !dashedRule.test(l))
+    noteLines = []
+  }
+  // (The bar along a command's lines: only a Bash command's, and only where
+  // every line of it has one — anything else as it is — review.)
+  if (/^Bash command$/i.test(head) && main.some((l) => l.trim()) && main.every((l) => !l.trim() || commandGutterRe.test(l))) {
+    main = main.map((l) => l.replace(commandGutterRe, '$1'))
+  }
+  const notes: string[] = []
+  let gap = true
+  let barred = false
+  for (const raw of noteLines) {
+    const bar = commandGutterRe.test(raw)
+    const l = raw.replace(commandGutterRe, '').trim()
+    if (!l) {
+      gap = true
+      continue
+    }
+    if (gap || l.startsWith('⚠') || bar !== barred || !notes.length) notes.push(l)
+    else notes[notes.length - 1] += (/[\u3000-\u9fff]$/.test(notes[notes.length - 1]) ? '' : ' ') + l
+    gap = false
+    barred = bar
+  }
+  return { desc, main, notes, commandClipped }
+}
+
+function clippedClaudePermBlock(
+  lines: string[],
+  top: number,
+  q: number,
+  opts: Choice[],
+  asks: boolean,
+): { head: string; lines: string[]; clipped: true } | null {
+  if (asks || opts.length < 2) return null
+  if (!permOptYesRe.test(opts[0].label) || !permOptNoRe.test(opts[opts.length - 1].label)) return null
+  const qText = lines[q].trim()
+  if (!permQuestionRe.test(qText)) return null
+  for (let i = 0; i < q; i++) {
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(lines[i]) || isUnindentedSolidPureRule(lines[i])) return null
+  }
+  const footerLines = lines.slice(top)
+  const hasUpScroll = footerLines.some((l) => upScrollHintRe.test(l.replace(/^\s*│\s?/, '').trim()))
+  const hasAmendFooter = footerLines.some((l) => /\bTab to amend\b/i.test(l))
+  const above = lines.slice(0, q)
+  const hasDashed = above.some((l) => dashedRule.test(l))
+  const hasPermCue = above.some((l) => claudePermCueRe.test(l))
+  const hasGutter = above.some((l) => commandGutterRe.test(l))
+  if ((!hasUpScroll && !hasDashed) || (!hasDashed && !hasAmendFooter && !hasPermCue)) return null
+
+  let head = ''
+  const qLow = qText.toLowerCase()
+  if (qLow.startsWith('do you want to make this edit')) head = 'Edit file'
+  else if (qLow.startsWith('do you want to create')) head = 'Create file'
+  else if (qLow.startsWith('do you want to overwrite')) head = 'Overwrite file'
+  else if (qLow === 'do you want to proceed?' && (hasDashed || hasGutter || hasPermCue || hasAmendFooter)) head = 'Bash command'
+  if (!head) return null
+
+  let body = above.map((l) => l.replace(/\s+$/, ''))
+  while (body.length && !body[0].trim()) body.shift()
+  while (body.length && !body[body.length - 1].trim()) body.pop()
+  if (!body.length) return null
+  let lastRule = -1
+  body.forEach((l, i) => dashedRule.test(l) && (lastRule = i))
+  body = body.filter((l, i) => !(lastRule >= 0 && i > lastRule && /^\s*This command requires approval\s*$/.test(l)))
+  const words = body.filter((l) => l.trim() && !dashedRule.test(l))
+  const indent = words.length ? Math.min(...words.map((l) => /^ */.exec(l)![0].length)) : 0
+  body = body.map((l) => (dashedRule.test(l) ? l.trim() : l.slice(indent)))
+  return { head, lines: body, clipped: true }
+}
 
 function trustPromptBlock(lines: string[], top: number): { head: string; lines: string[]; reason?: string } | null {
   let qIdx = -1
@@ -871,9 +981,9 @@ function trustPromptBlock(lines: string[], top: number): { head: string; lines: 
   return { head, lines: pathLines, ...(reason ? { reason } : {}) }
 }
 
-export function promptBlock(text: string): { head: string; lines: string[]; reason?: string; agent?: string } | null {
+export function promptBlock(text: string): { head: string; lines: string[]; reason?: string; agent?: string; clipped?: boolean } | null {
   const lines = text.split('\n')
-  const { top } = menuAt(lines)
+  const { out: opts, top, asks } = menuAt(lines)
   if (top < 0) return null
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
@@ -923,7 +1033,9 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
       }
     }
   }
-  if (start < 0) return trustPromptBlock(lines, top)
+  if (start < 0) {
+    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top)
+  }
   let body = lines.slice(start, q).map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
   while (body.length && !body[body.length - 1].trim()) body.pop()

@@ -81,6 +81,10 @@ const (
 	// FeatureReplyCountdownGate indicates the daemon supports host-side
 	// replycd:<masked>:<min>:<max>[:<hexTarget>] countdown prompt gates.
 	FeatureReplyCountdownGate = "reply_countdown_gate"
+
+	// FeatureLookCountdownGate indicates the daemon supports host-side
+	// lookcd:<masked>:<min>:<max> countdown gates for live PanelWindow keys.
+	FeatureLookCountdownGate = "look_countdown_gate"
 	// FeatureTmuxCustomSocket indicates the daemon supports per-request
 	// tmux_socket (-L name or -S /abs/path) and arbitrary tmux session names.
 	FeatureTmuxCustomSocket = "tmux_custom_socket"
@@ -111,7 +115,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

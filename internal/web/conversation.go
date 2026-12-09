@@ -6247,6 +6247,32 @@ if [ -n "$gate" ]; then
     [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
+  lookcd:*)
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    _cd=${gate#lookcd:}
+    _cdhash=${_cd%%:*}; _cdr=${_cd#*:}
+    [ "$_cdr" != "$_cd" ] || exit 4
+    _cdmin=${_cdr%%:*}; _cdmax=${_cdr#*:}
+    [ "$_cdmax" != "$_cdr" ] || exit 4
+    case $_cdhash in ''|*[!0-9a-f]*) exit 4;; esac
+    case $_cdmin in ''|*[!0-9]*) exit 4;; esac
+    case $_cdmax in ''|*[!0-9]*) exit 4;; esac
+    [ "${#_cdhash}" -eq 64 ] && [ "$_cdmin" -le "$_cdmax" ] || exit 4
+    if [ "$mode" = tmux ]; then
+      tmux_cap -e
+    else
+      lk=$(mktemp) || exit 10
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; lk=; exit 10; }
+    fi
+    [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | LOOKNORM | countdown_pipe >"$lk2"
+    rm -f "$lk"; lk=
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
   rawlook:*)
     command -v sha256sum >/dev/null 2>&1 || exit 11
     if [ "$mode" = tmux ]; then
@@ -6462,6 +6488,7 @@ fi`
 	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
 	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
+	script = strings.ReplaceAll(script, "LOOKNORM", lookNormPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
@@ -7143,7 +7170,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 			release := turn
 			turn = func() {}
-			if s.convoHerdrPanelKey(w, ctx, sess, b.Pane, socket, agyPane, codexPane, b.Keys[0], b.Digest, &outcome, &reason, release) {
+			claudePane := hasPane && herdrAgentKind(hp.Agent, agyPane) == "claude"
+			if s.convoHerdrPanelKey(w, ctx, sess, b.Pane, socket, claudePane, agyPane, codexPane, b.Keys[0], b.Digest, &outcome, &reason, release) {
 				return
 			}
 			turn = release
@@ -8161,7 +8189,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			return
 		}
 		if panelSettles(b.Keys[0]) || codexLetter {
-			gate += ":" + b.Digest
+			if b.Live && front.agent == "claude" {
+				if cdGate, ok := s.lookCountdowns.gateWithPrefix("lookcd", b.Digest, time.Now()); ok {
+					gate = cdGate
+				} else {
+					gate += ":" + b.Digest
+				}
+			} else {
+				gate += ":" + b.Digest
+			}
 		}
 	}
 	// Claude Code's box holding words already — a message a stop
