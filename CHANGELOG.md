@@ -5,6 +5,16 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+
+- Answers an agent gives after being woken up inside a finished turn (by a background task notification, a subagent or peer hand-back, or a monitor event) are no longer collapsed into the turn's step fold, where they looked as if earlier replies had disappeared. A finished turn now folds each stretch of work separately, and a fold that hides text says so (for example "1 command, 1 note").
+
+### Documentation
+
+- The README opens with a multi-device screenshot (desktop, iPad, phone) and adds a Screenshots section.
+
 ## [0.4.0] - 2026-12-09
 
 ### Highlights
@@ -363,7 +373,8 @@ The first release.
   owner adds.
 - English and Chinese interface.
 
-[Unreleased]: https://github.com/ihainan/corral/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ihainan/corral/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ihainan/corral/releases/tag/v0.4.1
 [0.4.0]: https://github.com/ihainan/corral/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ihainan/corral/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ihainan/corral/releases/tag/v0.2.0
