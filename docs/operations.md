@@ -81,7 +81,7 @@ On startup, Corral automatically runs any pending SQL migrations embedded in the
 
 ### Container Upgrade Steps
 
-Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.4.0`) rather than `:latest` so upgrades are deliberate and reproducible.
+Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.4.1`) rather than `:latest` so upgrades are deliberate and reproducible.
 
 1. Back up `corral.db` (see [Backup and Restore](#backup-and-restore)).
 2. Pull the target image:
