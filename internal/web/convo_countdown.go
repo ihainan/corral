@@ -110,6 +110,25 @@ END {
     i = end
   }
   if (hits != 1) { print -1; exit }
+  k = hitEnd + 1
+  bl = 0
+  while (k <= NR && bl < 2 && L[k] ~ /^[ \t]*\r?$/) { k++; bl++ }
+  if (k <= NR && L[k] ~ /^[ \t]*Do you want to /) {
+    if (L[k] ~ /\?[ \t]*\r?$/) {
+      k++
+      if (k <= NR && L[k] ~ /^[ \t]*\r?$/) k++
+    } else if (k + 1 <= NR && L[k+1] !~ /^[ \t]*\r?$/ && L[k+1] !~ /^[ \t]*(\342\235\257[ \t]*)?1\.[ \t]/ && L[k+1] ~ /\?[ \t]*\r?$/) {
+      k += 2
+      if (k <= NR && L[k] ~ /^[ \t]*\r?$/) k++
+    }
+  }
+  if (k > NR || L[k] !~ /^[ \t]*(\342\235\257[ \t]*)?1\.[ \t]/) { print -1; exit }
+  hasCur = 0
+  for (j = k; j <= NR; j++) {
+    if (j > k && L[j] ~ /^[ \t]*(\342\235\257[ \t]*)?1\.[ \t]/) { print -1; exit }
+    if (L[j] ~ /^[ \t]*\342\235\257[ \t]*[1-9][0-9]?\.[ \t]/) hasCur = 1
+  }
+  if (!hasCur) { print -1; exit }
   print hitSecs
   for (i = 1; i <= NR; i++) {
     if (i == hitStart) {

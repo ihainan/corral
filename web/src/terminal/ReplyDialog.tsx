@@ -389,7 +389,8 @@ export function useReply(
 
 // Answer an agent in a herdr pane: its screen as it is now, the choices on
 // it, Enter, Esc, or a line of text (see useReply).
-export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: { sessionId: string; agent: HerdrAgent; onLoaded?: () => void; onClose: () => void; resizedAt?: number }) {
+export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTerminal, resizedAt }: { sessionId: string; agent: HerdrAgent; onLoaded?: () => void; onClose: () => void; onOpenTerminal?: () => void; resizedAt?: number }) {
+  const openTerminal = onOpenTerminal
   const lastSubmitAt = useRef(0)
   const submitGuard: AskSubmitGuard = {
     canSubmit: () => !isAskCooldownActive(lastSubmitAt.current, Date.now()),
@@ -401,7 +402,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
-  const { screen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const { screen, failed, reading, changed, notWaitingState, refusalCode, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
@@ -505,7 +506,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
             </p>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
-          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={() => setScreenOpen(true)} />}
+          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
@@ -546,11 +547,32 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
             (notWaitingState === 'in_terminal' && !own.error ? (
               <div className="convo-ask-conflict" role="alert">
                 <p className="convo-ask-conflict-text">{error}</p>
-                {!screenOpen && opts.length > 0 && (block || questionOnly) && (
+                {openTerminal ? (
+                  <div className="convo-ask-conflict-actions">
+                    <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                      {t('reply.answerInTerminal')}
+                    </button>
+                  </div>
+                ) : !screenOpen && opts.length > 0 && (block || questionOnly) ? (
                   <button type="button" className="btn btn-sm convo-ask-act" onClick={() => setScreenOpen(true)}>
                     {t('reply.showScreen')}
                   </button>
-                )}
+                ) : null}
+              </div>
+            ) : !own.error &&
+              openTerminal &&
+              (refusalCode === 'cannot_verify' ||
+                refusalCode === 'menu_unreadable' ||
+                refusalCode === 'partial_sent' ||
+                refusalCode === 'typed_not_sent' ||
+                refusalCode === 'corrald_unknown_result') ? (
+              <div className="convo-ask-conflict" role="alert">
+                <p className="convo-ask-conflict-text">{error}</p>
+                <div className="convo-ask-conflict-actions">
+                  <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                    {t('reply.answerInTerminal')}
+                  </button>
+                </div>
               </div>
             ) : (
               <p className="err" role="alert">

@@ -1375,7 +1375,10 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 	if commandLinesEqualExact(bodyLines, wantLines) {
 		return true
 	}
-	if sem.TopClipped && commandLinesMatchClippedTail(bodyLines, wantLines) {
+	// Only allow tail/suffix matching when the command body itself may be
+	// clipped at the top. When both upper and lower dashed rules are visible,
+	// the entire command body is framed on screen and must match verbatim.
+	if sem.TopClipped && !sem.SubjectHasBothRules && commandLinesMatchClippedTail(bodyLines, wantLines) {
 		return true
 	}
 	// When no dashed rules frame the command, Claude Code may show the tool's

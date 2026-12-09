@@ -40,6 +40,11 @@ var (
 	)
 	countdownHMSPartRe = regexp.MustCompile(`[0-9]+[ \t]*[hms]`)
 	countdownWSRunRe   = regexp.MustCompile(`[ \t\r\n]+`)
+	countdownBlankRe   = regexp.MustCompile(`^[ \t]*\r?$`)
+	countdownQLeadRe   = regexp.MustCompile(`^[ \t]*Do you want to `)
+	countdownQEndRe    = regexp.MustCompile(`\?[ \t]*\r?$`)
+	countdownOpt1Re    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]*)?1\.[ \t]`)
+	countdownCursorRe  = regexp.MustCompile(`^[ \t]*❯[ \t]*[1-9][0-9]?\.[ \t]`)
 )
 
 // CountdownInfo holds the parsed countdown metadata and masked screen digest
@@ -64,7 +69,72 @@ type CountdownInfo struct {
 //   - Replaces only the matched sentence with its canonical single-line form
 //     (time string replaced with "<CD>", preserving indent, "⚠", verb, reason,
 //     and trailing "."); all other lines on the screen stay untouched byte-for-byte.
+//
+// MaskSteadyCountdown inspects a steadyScreen-normalized permission-prompt
+// header block for Claude Code's auto-deny / auto-block countdown sentence
+// positioned directly above the prompt's question/menu (never inside command
+// output above a dashed rule or other text).
 func MaskSteadyCountdown(steady []byte) (masked []byte, secs, step int, ok bool) {
+	return maskSteadyCountdown(steady, false)
+}
+
+// MaskSteadyCountdownMenu inspects a full steadyScreen-normalized terminal
+// screen for Claude Code's complete auto-deny / auto-block countdown sentence
+// located directly in the approval menu's prompt area (0..2 blank lines and an
+// optional "Do you want to ...?" question above a cursor-marked "1. ..." menu,
+// with no later "1. ..." menu below it). Kept byte-for-byte identical with
+// host-side countdownAwk and frontend steadyReply.ts.
+func MaskSteadyCountdownMenu(steady []byte) (masked []byte, secs, step int, ok bool) {
+	return maskSteadyCountdown(steady, true)
+}
+
+func skipCountdownQuestionTail(lines [][]byte, start int) int {
+	n := len(lines)
+	k := start
+	for bl := 0; k < n && bl < 2 && countdownBlankRe.Match(lines[k]); bl++ {
+		k++
+	}
+	if k < n && countdownQLeadRe.Match(lines[k]) {
+		if countdownQEndRe.Match(lines[k]) {
+			k++
+			if k < n && countdownBlankRe.Match(lines[k]) {
+				k++
+			}
+		} else if k+1 < n && !countdownBlankRe.Match(lines[k+1]) && !countdownOpt1Re.Match(lines[k+1]) && countdownQEndRe.Match(lines[k+1]) {
+			k += 2
+			if k < n && countdownBlankRe.Match(lines[k]) {
+				k++
+			}
+		}
+	}
+	return k
+}
+
+func countdownInMenuPromptArea(lines [][]byte, hitEnd int, requireMenu bool) bool {
+	n := len(lines)
+	k := skipCountdownQuestionTail(lines, hitEnd+1)
+	if !requireMenu {
+		for k < n && countdownBlankRe.Match(lines[k]) {
+			k++
+		}
+		return k == n
+	}
+	if k >= n || !countdownOpt1Re.Match(lines[k]) {
+		return false
+	}
+	hasCursor := false
+	for j := k; j < n; j++ {
+		if j > k && countdownOpt1Re.Match(lines[j]) {
+			return false
+		}
+		if countdownCursorRe.Match(lines[j]) {
+			hasCursor = true
+		}
+	}
+	return hasCursor
+}
+
+func maskSteadyCountdown(steady []byte, requireMenu bool) (masked []byte, secs, step int, ok bool) {
 	if len(steady) == 0 {
 		return nil, 0, 0, false
 	}
@@ -137,7 +207,7 @@ func MaskSteadyCountdown(steady []byte) (masked []byte, secs, step int, ok bool)
 		i = end
 	}
 
-	if hits != 1 {
+	if hits != 1 || !countdownInMenuPromptArea(lines, hitEnd, requireMenu) {
 		return nil, 0, 0, false
 	}
 
@@ -158,7 +228,7 @@ func MaskSteadyCountdown(steady []byte) (masked []byte, secs, step int, ok bool)
 
 // SteadyCountdownInfo computes CountdownInfo from steadyScreen-normalized bytes.
 func SteadyCountdownInfo(steady []byte) (CountdownInfo, bool) {
-	masked, secs, step, ok := MaskSteadyCountdown(steady)
+	masked, secs, step, ok := MaskSteadyCountdownMenu(steady)
 	if !ok {
 		return CountdownInfo{}, false
 	}

@@ -902,6 +902,7 @@ function extractPromptParts(
   clipped: boolean,
 ): { lines: string[]; promptBody: string; desc: string[]; notes: string[]; promptNote: string; commandClipped: boolean } {
   const rules = rawLines.flatMap((l, i) => (isUnindentedDashedRule(l) ? [i] : []))
+  const isDiffHead = /^(?:Edit|Create|Overwrite) file$/i.test(head)
   let descRaw: string[]
   let cmdRaw: string[]
   let noteRaw: string[]
@@ -917,12 +918,13 @@ function extractPromptParts(
     cmdRaw = rawLines.slice(0, rules[0])
     noteRaw = rawLines.slice(rules[0] + 1).filter((l) => !/^\s*This command requires approval\s*$/.test(l))
     commandClipped = true
-  } else if (clipped) {
+  } else if (clipped && !isDiffHead) {
     descRaw = []
     cmdRaw = []
     noteRaw = rawLines.filter((l) => !isUnindentedDashedRule(l) && !/^\s*This command requires approval\s*$/.test(l))
     commandClipped = true
   } else {
+    commandClipped = clipped
     descRaw = []
     cmdRaw = []
     noteRaw = []

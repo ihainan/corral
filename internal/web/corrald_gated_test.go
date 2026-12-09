@@ -136,6 +136,11 @@ func (p *testGatedSSHProvider) UserLabel(_ context.Context, _ int64) string {
 
 func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request)) *fakeGatedEnv {
 	t.Helper()
+	return newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), onRPC)
+}
+
+func newFakeGatedEnvWithFeatures(t *testing.T, features []string, onRPC func(conn net.Conn, req proto.Request)) *fakeGatedEnv {
+	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +213,7 @@ func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request))
 							Epoch:    "ep-1",
 							PID:      os.Getpid(),
 							Manifest: proto.DefaultManifest(),
-							Features: proto.DefaultFeatures(),
+							Features: features,
 							State:    proto.StateRunning,
 						})
 						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})

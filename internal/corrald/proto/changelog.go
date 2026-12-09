@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-09",
 		Zh: []string{
 			"Claude Code 2.1.340 在自动模式下遇到看不懂的命令时会弹出带倒计时的确认框，窗格较矮时框的顶部会被截掉。现在卡片能认出这种确认框，注明命令被收起，并显示倒计时；在卡片或终端面板里选「是」都能生效，不会因为倒计时在走而被当成画面已变化。",
+			"主机辅助进程新增对截断确认框语义核对的能力声明；网关升级后如果主机还运行旧版辅助进程，会自动回退到带实例核对的安全路径，不再误拒这类截断卡片，升级辅助进程后即切换为本机语义核对。",
 		},
 		En: []string{
 			"Claude Code 2.1.340 asks with a countdown before a command it cannot read in auto mode, and in a short pane the top of that dialog is cut off. The card now recognizes it, says the command is partly hidden and shows the countdown; choosing Yes on the card or in the terminal panel goes through instead of being refused because the countdown moved.",
+			"The helper daemon now advertises support for semantic verification of top-clipped approval prompts; an upgraded gateway falls back safely to instance-checked SSH replies against older helper daemons instead of falsely refusing clipped cards, and uses host-side semantic verification once the helper is updated.",
 		},
 	},
 	{

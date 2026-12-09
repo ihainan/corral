@@ -133,6 +133,10 @@ func (s *Server) resolveAndVerifyClaudeScreenInstance(ctx context.Context, sess 
 }
 
 func (s *Server) verifyClaudePromptAgainstLog(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool) {
+	return s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, sem, "")
+}
+
+func (s *Server) verifyClaudePromptAgainstLogWithWant(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic, wantInst string) (convo.ClaudeInstanceMatch, bool) {
 	if sem == nil {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, false
 	}
@@ -143,7 +147,26 @@ func (s *Server) verifyClaudePromptAgainstLog(ctx context.Context, sess *term.Se
 	if !ok {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
 	}
-	return convo.VerifyClaudePromptAgainstLog(raw, sem)
+	m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, sem)
+	if m.Status == convo.InstanceNotFound && strings.TrimSpace(wantInst) != "" && convo.ContainsToolResult(raw, strings.TrimSpace(wantInst)) {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
+	}
+	return m, mismatch
+}
+
+func (s *Server) claudeInstanceAlreadyAnsweredInLog(ctx context.Context, sess *term.Session, logPath, wantInst string) bool {
+	wantInst = strings.TrimSpace(wantInst)
+	if wantInst == "" || strings.TrimSpace(logPath) == "" || sess == nil {
+		return false
+	}
+	if _, isSub := convo.ParseReleasedSubagentInstanceID(wantInst); isSub {
+		return false
+	}
+	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
+	if !ok {
+		return false
+	}
+	return convo.FindAnyPendingClaudeToolUse(raw).Status == convo.InstanceNotFound && convo.ContainsToolResult(raw, wantInst)
 }
 
 func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, string) {

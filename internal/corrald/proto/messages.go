@@ -93,6 +93,11 @@ const (
 	// instance prompt gates with closed-loop step verification and structured
 	// refusal evidence in PaneSendResult.
 	FeatureReplySemanticGate = "reply_semantic_gate"
+	// FeatureReplySemanticGateClipped indicates the daemon's semantic prompt
+	// parser also recognizes top-clipped Claude Code permission prompts (such
+	// as 2.1.340 auto-mode parse-check / countdown dialogs in short panes) so
+	// gateways route TopClipped prompts over sem: only when supported.
+	FeatureReplySemanticGateClipped = "reply_semantic_gate_clipped"
 	// FeaturePermissionHook indicates the daemon supports structured Claude Code
 	// PermissionRequest hooks (`corrald hook permission-request`,
 	// permission.register / permission.list / permission.decide, and
@@ -115,7 +120,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

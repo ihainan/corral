@@ -1363,3 +1363,54 @@ func TestPromptSemanticClippedRequiresClaudeCue(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptSemanticTopClippedBothDashedRulesRequiresExactMatch(t *testing.T) {
+	// TopClipped (dialog header scrolled off), but BOTH upper and lower dashed
+	// rules framing the command are visible: the command body itself is complete,
+	// so suffix-only matching against a longer logged command MUST be rejected.
+	bothRulesScreen := strings.Join([]string{
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		` │ echo safe-tail`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		``,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 4 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(bothRulesScreen)
+	if !ok || !sem.TopClipped || !sem.SubjectHasBothRules {
+		t.Fatalf("expected TopClipped=true and SubjectHasBothRules=true, got ok=%v sem=%+v", ok, sem)
+	}
+	longerInput := json.RawMessage(`{"command":"rm -rf /important\necho safe-tail"}`)
+	if ClaudeToolInputMatchesPrompt("Bash", longerInput, "/repo", sem) {
+		t.Fatal("TopClipped with both dashed rules visible MUST reject suffix-only match against longer command")
+	}
+	exactInput := json.RawMessage(`{"command":"echo safe-tail"}`)
+	if !ClaudeToolInputMatchesPrompt("Bash", exactInput, "/repo", sem) {
+		t.Fatal("TopClipped with both dashed rules visible MUST accept exact command match")
+	}
+
+	// Contrast: when upper dashed rule scrolled off (only 1 dashed rule visible),
+	// suffix match is still permitted.
+	oneRuleScreen := strings.Join([]string{
+		` │ echo safe-tail`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		``,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 5 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	semOne, ok := ParseClaudePromptSemantic(oneRuleScreen)
+	if !ok || !semOne.TopClipped || semOne.SubjectHasBothRules {
+		t.Fatalf("expected TopClipped=true and SubjectHasBothRules=false, got ok=%v sem=%+v", ok, semOne)
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", longerInput, "/repo", semOne) {
+		t.Fatal("TopClipped with upper dashed rule scrolled off should still match trailing command lines")
+	}
+}

@@ -379,4 +379,85 @@ assert.equal(steadySame(plainPanelText(shortA), 1000, plainPanelText(shortRise),
   assert.equal(looked, false, 'non-Claude agent must not retry on screen_changed')
 }
 
+// 4f. Countdown-like sentence outside the menu prompt area (command body above dashed rule,
+//     plain terminal output, unmarked numbered list, or earlier numbered list before real menu)
+//     MUST NOT be treated as a menu countdown by countsDown / steadySame.
+{
+  const cd126 = ' ⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session'
+  const cd123 = cd126.replace('1:26', '1:23')
+  const nonMenuCases = [
+    [
+      'command_body_above_dashed_rule',
+      [
+        '────────────────────────────────────────',
+        ' Bash command',
+        '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+        cd126,
+        '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+        ' Do you want to proceed?',
+        ' ❯ 1. Yes',
+        '   2. No',
+      ].join('\n'),
+    ],
+    ['plain_output_no_menu', `$ cat log.txt\n${cd126}\n$ echo done`],
+    ['unmarked_numbered_list', `${cd126}\n 1. first\n 2. second`],
+    ['output_list_before_later_menu', `${cd126}\n 1. step one\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No`],
+  ]
+  for (const [name, a] of nonMenuCases) {
+    const b = a.replace(cd126, cd123)
+    assert.equal(countsDown(a), false, `${name}: countsDown must be false`)
+    assert.equal(steadySame(a, 1000, b, 4000), false, `${name}: steadySame must be false`)
+  }
+  // Positive control: cursor on option 2 directly under the countdown sentence IS accepted.
+  const sel2A = `${cd126}\n\n Do you want to proceed?\n   1. Yes\n ❯ 2. No`
+  const sel2B = sel2A.replace('1:26', '1:23')
+  assert.equal(countsDown(sel2A), true, 'cursor on option 2 should be recognized as countdown menu')
+  assert.equal(steadySame(sel2A, 1000, sel2B, 4000), true, 'cursor on option 2 ticking down should pass steadySame')
+}
+
+// 5. Clipped Edit/Create/Overwrite file approval keeps diff lines in promptBody/lines
+//    (NOT merged into promptNote), while still separating any countdown note.
+{
+  const clippedEdit = [
+    ' main.go',
+    ' 1 - before',
+    ' 1 + after',
+    ' Do you want to make this edit to main.go?',
+    ' ❯ 1. Yes',
+    '   2. No',
+    ' ↑ 4 more lines',
+  ].join('\n')
+  const blk = promptBlock(clippedEdit)
+  assert.ok(blk, 'clippedEdit: promptBlock expected non-null')
+  assert.equal(blk.head, 'Edit file')
+  assert.equal(blk.clipped, true)
+  assert.equal(blk.commandClipped, true)
+  assert.deepEqual(blk.lines, ['main.go', '1 - before', '1 + after'])
+  assert.equal(blk.promptBody, 'main.go\n1 - before\n1 + after')
+  assert.equal(blk.promptNote, undefined, 'clippedEdit must not move diff lines into promptNote')
+  const parts = splitAskedBlock(blk)
+  assert.deepEqual(parts.main, ['main.go', '1 - before', '1 + after'])
+  assert.deepEqual(parts.notes, [])
+  assert.equal(parts.commandClipped, true)
+
+  const clippedEditWithCD = [
+    ' main.go',
+    ' 1 - before',
+    ' 1 + after',
+    ' ⚠ Claude Code will automatically block this request in 1:15, to avoid holding up an unattended session',
+    '',
+    ' Do you want to make this edit to main.go?',
+    ' ❯ 1. Yes',
+    '   2. No',
+    ' ↑ 4 more lines',
+  ].join('\n')
+  const blkCD = promptBlock(clippedEditWithCD)
+  assert.ok(blkCD, 'clippedEditWithCD: promptBlock expected non-null')
+  assert.equal(blkCD.head, 'Edit file')
+  assert.deepEqual(blkCD.lines, ['main.go', '1 - before', '1 + after'])
+  assert.equal(blkCD.promptBody, 'main.go\n1 - before\n1 + after')
+  assert.ok(blkCD.promptNote?.includes('will automatically block this request in 1:15'))
+  assert.ok(!blkCD.promptNote?.includes('1 - before'), 'diff lines must stay out of promptNote')
+}
+
 console.log('panel countdown & parsecheck approval tests: all passed')

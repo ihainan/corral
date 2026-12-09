@@ -106,8 +106,22 @@ func normalizeSpace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func normalizeAlertText(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return normalizeSpace(s)
+	}
+	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	var out []string
+	for _, l := range rawLines {
+		if t := normalizeSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func shownAlertLine(raw string) string {
-	s := normalizeSpace(raw)
+	s := normalizeAlertText(raw)
 	if s == "" {
 		return ""
 	}
@@ -115,10 +129,10 @@ func shownAlertLine(raw string) string {
 }
 
 // inPageDetailLine formats a single-paragraph detail summary for the rich
-// in-page alert card: normalizes whitespace, masks secrets BEFORE clipping,
+// in-page alert card: preserves command newlines, masks secrets BEFORE clipping,
 // and clips cleanly at word boundaries to ~160 runes.
 func inPageDetailLine(raw string) string {
-	s := normalizeSpace(raw)
+	s := normalizeAlertText(raw)
 	if s == "" {
 		return ""
 	}
@@ -127,8 +141,12 @@ func inPageDetailLine(raw string) string {
 
 // exactAlertDisplay reports whether the final displayed notification lines
 // (after secret masking and length clipping) match the raw unmasked, unclipped
-// prompt character-for-character apart from whitespace normalization.
+// prompt character-for-character apart from horizontal whitespace normalization.
+// Multiline commands/prompts never allow blind quick-approve buttons.
 func exactAlertDisplay(rawEn, rawZh, shownEn, shownZh string) bool {
+	if strings.ContainsAny(rawEn, "\r\n") || strings.ContainsAny(rawZh, "\r\n") {
+		return false
+	}
 	return normalizeSpace(shownEn) == normalizeSpace(rawEn) &&
 		normalizeSpace(shownZh) == normalizeSpace(rawZh)
 }
@@ -1043,7 +1061,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 					cmdParts = append(cmdParts, t)
 				}
 			}
-			cmd = strings.Join(cmdParts, " ")
+			cmd = strings.Join(cmdParts, "\n")
 		} else {
 			cmd = extractApprovalCommand(qPlain)
 		}
@@ -1056,11 +1074,11 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		command:    cmd,
 		menu:       menu,
 	}
-	// Action buttons are permitted ONLY when the dialog top was seen AND the
-	// final displayed text (after secret masking and length clipping) matches
-	// the raw prompt verbatim apart from whitespace.
+	// Action buttons are permitted ONLY when the dialog top was seen, the
+	// command is single-line, AND the final displayed text (after secret masking
+	// and length clipping) matches the raw prompt verbatim apart from whitespace.
 	rawEn, rawZh := w.reasonFor(agent)
-	w.complete = top && len(qPlain) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
+	w.complete = top && len(qPlain) > 0 && !strings.Contains(w.command, "\n") && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
 	return w
 }
 
@@ -1268,7 +1286,7 @@ func extractApprovalCommand(qLines []string) string {
 			parts = append(parts, t)
 		}
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, "\n")
 }
 
 func formatWaitLines(kind waitKind, qLines []string, menu []waitChoice) (en, zh string) {

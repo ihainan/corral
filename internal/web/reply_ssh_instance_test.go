@@ -41,6 +41,11 @@ type sshFallbackReplyFixture struct {
 
 func newSSHFallbackReplyFixture(t *testing.T, withCorrald bool, initialScreen, initialLog string) *sshFallbackReplyFixture {
 	t.Helper()
+	return newSSHFallbackReplyFixtureWithFeatures(t, withCorrald, proto.DefaultFeatures(), initialScreen, initialLog)
+}
+
+func newSSHFallbackReplyFixtureWithFeatures(t *testing.T, withCorrald bool, features []string, initialScreen, initialLog string) *sshFallbackReplyFixture {
+	t.Helper()
 	sid := "55555555-5555-4555-8555-555555555555"
 	logPath := "/home/u/.claude/projects/-repo/" + sid + ".jsonl"
 	locateOut := "tmux=%0 99 /dev/pts/1\x00" +
@@ -54,7 +59,7 @@ func newSSHFallbackReplyFixture(t *testing.T, withCorrald bool, initialScreen, i
 		screenFn:     func() string { return initialScreen },
 		liveScreenFn: func() string { return initialScreen },
 	}
-	f.env = newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+	f.env = newFakeGatedEnvWithFeatures(t, features, func(conn net.Conn, req proto.Request) {
 		switch req.Method {
 		case proto.MethodAgentLocate:
 			resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(locateOut)})
@@ -425,6 +430,259 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		f.mu.Unlock()
 		if !strings.HasPrefix(gotGate, "sem:") {
 			t.Fatalf("expected sem: gate with corrald, got %q", gotGate)
+		}
+	})
+
+	t.Run("no_corrald_arrow_then_prompt_swapped_to_B_refuses_partial_sent", func(t *testing.T) {
+		// Prompt A currently highlights "2. No"; user clicks "1. Yes" (up, enter).
+		// After "up" is sent, A is answered elsewhere and prompt B (different command,
+		// different tool_use_id, highlighting "1. Yes") replaces it before final read.
+		// Final read MUST detect the instance change and refuse with 409 partial_sent
+		// without sending Enter to B.
+		cmdA := "echo prompt-A-safe"
+		cmdB := "rm -rf /tmp/prompt-B-danger"
+		screenASelNo := strings.Replace(
+			strings.Replace(makeClaudeBashPromptScreen(cmdA), " ❯ 1. Yes", "   1. Yes", 1),
+			"   2. Yes,",
+			" ❯ 2. Yes,",
+			1,
+		)
+		screenBSelYes := makeClaudeBashPromptScreen(cmdB)
+		logA := logEntry("toolu_A_1", cmdA)
+		logB := logA +
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_A_1","content":"denied"}]}}` + "\n" +
+			logEntry("toolu_B_2", cmdB)
+
+		f := newSSHFallbackReplyFixture(t, false, screenASelNo, logA)
+		digest, instID, _ := f.readScreen(t)
+		if instID != "toolu_A_1" {
+			t.Fatalf("screen instance_id = %q, want toolu_A_1", instID)
+		}
+		// Once the nav key ("up") has been sent over SSH (sshSendCalls >= 1),
+		// simulate prompt A answered elsewhere and prompt B taking over the pane.
+		f.mu.Lock()
+		f.liveScreenFn = func() string {
+			if f.sshSendCalls.Load() >= 1 {
+				return screenBSelYes
+			}
+			return screenASelNo
+		}
+		f.logFn = func() string {
+			if f.sshSendCalls.Load() >= 1 {
+				return logB
+			}
+			return logA
+		}
+		f.mu.Unlock()
+
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"up", "enter"}
+		st, resp := f.call("reply", p)
+		extra, _ := resp["extra"].(map[string]any)
+		if st != http.StatusConflict || resp["error"] != "partial_sent" {
+			t.Fatalf("arrow then swap to B = (%d, %+v), want 409/partial_sent", st, resp)
+		}
+		if gotSent, _ := extra["keys_sent"].(float64); int(gotSent) != 1 {
+			t.Fatalf("keys_sent = %v, want 1 (extra=%+v)", extra["keys_sent"], extra)
+		}
+		if extra["detail"] != "instance_changed" {
+			t.Fatalf("detail = %v, want instance_changed (extra=%+v)", extra["detail"], extra)
+		}
+		// Only the nav key ("up") should have been sent; Enter MUST NOT be sent to B.
+		if f.sshSendCalls.Load() != 1 {
+			t.Fatalf("sshSendCalls = %d, want 1 (nav key only, Enter blocked)", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("no_corrald_single_enter_swapped_to_B_before_final_read_refuses_instance_changed", func(t *testing.T) {
+		cmdA := "echo single-enter-A"
+		cmdB := "rm -rf /tmp/single-enter-B"
+		screenA := makeClaudeBashPromptScreen(cmdA)
+		screenB := makeClaudeBashPromptScreen(cmdB)
+		logA := logEntry("toolu_single_A", cmdA)
+		logB := logA +
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_single_A","content":"ok"}]}}` + "\n" +
+			logEntry("toolu_single_B", cmdB)
+
+		f := newSSHFallbackReplyFixture(t, false, screenA, logA)
+		digest, instID, _ := f.readScreen(t)
+		var liveReads atomic.Int32
+		f.mu.Lock()
+		f.liveScreenFn = func() string {
+			// 1st live capture is conversation.go's initial target check;
+			// 2nd live capture is PressMenuEnterFor's final read right before Enter.
+			if liveReads.Add(1) == 1 {
+				return screenA
+			}
+			return screenB
+		}
+		f.logFn = func() string {
+			if liveReads.Load() >= 2 {
+				return logB
+			}
+			return logA
+		}
+		f.mu.Unlock()
+
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusConflict || resp["error"] != "instance_changed" {
+			t.Fatalf("single enter swapped before final read = (%d, %+v), want 409/instance_changed", st, resp)
+		}
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0 (Enter blocked)", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("no_corrald_arrow_then_unreadable_final_screen_refuses_partial_sent", func(t *testing.T) {
+		cmdA := "echo partial-unreadable"
+		screenASelNo := strings.Replace(
+			strings.Replace(makeClaudeBashPromptScreen(cmdA), " ❯ 1. Yes", "   1. Yes", 1),
+			"   2. Yes,",
+			" ❯ 2. Yes,",
+			1,
+		)
+		logA := logEntry("toolu_unread_A", cmdA)
+
+		f := newSSHFallbackReplyFixture(t, false, screenASelNo, logA)
+		digest, instID, _ := f.readScreen(t)
+		f.mu.Lock()
+		f.liveScreenFn = func() string {
+			if f.sshSendCalls.Load() >= 1 {
+				return "ordinary shell output\n$ "
+			}
+			return screenASelNo
+		}
+		f.mu.Unlock()
+
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"up", "enter"}
+		st, resp := f.call("reply", p)
+		extra, _ := resp["extra"].(map[string]any)
+		if st != http.StatusConflict || resp["error"] != "partial_sent" {
+			t.Fatalf("arrow then unreadable = (%d, %+v), want 409/partial_sent", st, resp)
+		}
+		if gotSent, _ := extra["keys_sent"].(float64); int(gotSent) != 1 {
+			t.Fatalf("keys_sent = %v, want 1", extra["keys_sent"])
+		}
+		if f.sshSendCalls.Load() != 1 {
+			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("no_corrald_already_answered_in_log_refuses_already_answered", func(t *testing.T) {
+		answeredLog := logEntry("toolu_done_1", cmd) +
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_done_1","content":"ok"}]}}` + "\n"
+
+		for _, clearedScreen := range []bool{false, true} {
+			name := "screen_still_visible"
+			if clearedScreen {
+				name = "screen_cleared"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newSSHFallbackReplyFixture(t, false, screen, logEntry("toolu_done_1", cmd))
+				digest, instID, _ := f.readScreen(t)
+				f.mu.Lock()
+				f.logFn = func() string { return answeredLog }
+				if clearedScreen {
+					f.liveScreenFn = func() string { return "● Working...\n" }
+				}
+				f.mu.Unlock()
+
+				p := f.basePayload()
+				p["digest"] = digest
+				p["instance_id"] = instID
+				p["keys"] = []string{"enter"}
+				st, resp := f.call("reply", p)
+				if st != http.StatusConflict || resp["error"] != "already_answered" {
+					t.Fatalf("already answered (%s) = (%d, %+v), want 409/already_answered", name, st, resp)
+				}
+				if f.sshSendCalls.Load() != 0 {
+					t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("old_corrald_without_clipped_feature_falls_back_to_ssh_for_clipped_prompt", func(t *testing.T) {
+		clippedCmd := `for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";` + "\n" + `seen[q$x]=1; else seen[q$x]=; fi; done; echo done`
+		clippedScreen := strings.Join([]string{
+			` │ for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";`,
+			` │ seen[q$x]=1; else seen[q$x]=; fi; done; echo done`,
+			`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+			``,
+			` │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous`,
+			` │ removal. Read the command, and don't go ahead if you can't tell what it does.`,
+			` ⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session`,
+			``,
+			` Do you want to proceed?`,
+			` ❯ 1. Yes`,
+			`   2. No`,
+			` ↑ 5 more lines`,
+			` Tab to amend · Esc to cancel`,
+		}, "\n")
+		oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+		for _, feat := range proto.DefaultFeatures() {
+			if feat != proto.FeatureReplySemanticGateClipped {
+				oldFeatures = append(oldFeatures, feat)
+			}
+		}
+
+		// 1. Old corrald (has FeatureReplySemanticGate, lacks FeatureReplySemanticGateClipped):
+		//    clipped prompt MUST route through SSH fallback (not sem: to old corrald).
+		fOld := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, clippedScreen, logEntry("toolu_clip_old", clippedCmd))
+		if fOld.env.srv.corraldSupportsSemanticGateFor(fOld.env.sess, true) {
+			t.Fatal("expected corraldSupportsSemanticGateFor(clipped=true)=false without FeatureReplySemanticGateClipped")
+		}
+		if !fOld.env.srv.corraldSupportsSemanticGate(fOld.env.sess) {
+			t.Fatal("expected corraldSupportsSemanticGate=true when FeatureReplySemanticGate is advertised")
+		}
+		dig, instID, _ := fOld.readScreen(t)
+		if instID != "toolu_clip_old" {
+			t.Fatalf("clipped screen instance_id = %q, want toolu_clip_old", instID)
+		}
+		p := fOld.basePayload()
+		p["digest"] = dig
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := fOld.call("reply", p)
+		if st != http.StatusOK {
+			t.Fatalf("old corrald clipped reply = (%d, %+v), want 200 OK via SSH fallback", st, resp)
+		}
+		if fOld.paneSendCalls.Load() != 0 || fOld.sshSendCalls.Load() != 1 {
+			t.Fatalf("old corrald clipped reply calls: paneSend=%d sshSend=%d, want 0 and 1", fOld.paneSendCalls.Load(), fOld.sshSendCalls.Load())
+		}
+
+		// 2. New corrald (advertises FeatureReplySemanticGateClipped):
+		//    same clipped prompt routes via sem: on corrald.
+		fNew := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), clippedScreen, logEntry("toolu_clip_new", clippedCmd))
+		if !fNew.env.srv.corraldSupportsSemanticGateFor(fNew.env.sess, true) {
+			t.Fatal("expected corraldSupportsSemanticGateFor(clipped=true)=true with DefaultFeatures")
+		}
+		digNew, instNew, _ := fNew.readScreen(t)
+		pNew := fNew.basePayload()
+		pNew["digest"] = digNew
+		pNew["instance_id"] = instNew
+		pNew["keys"] = []string{"enter"}
+		stNew, respNew := fNew.call("reply", pNew)
+		if stNew != http.StatusOK {
+			t.Fatalf("new corrald clipped reply = (%d, %+v), want 200 OK via sem:", stNew, respNew)
+		}
+		if fNew.paneSendCalls.Load() != 1 || fNew.sshSendCalls.Load() != 0 {
+			t.Fatalf("new corrald clipped reply calls: paneSend=%d sshSend=%d, want 1 and 0", fNew.paneSendCalls.Load(), fNew.sshSendCalls.Load())
+		}
+		fNew.mu.Lock()
+		gotGate := fNew.lastPaneSend.Gate
+		fNew.mu.Unlock()
+		if !strings.HasPrefix(gotGate, "sem:") {
+			t.Fatalf("new corrald clipped reply gate = %q, want sem:...", gotGate)
 		}
 	})
 }

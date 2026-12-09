@@ -798,3 +798,62 @@ func TestHerdrDevinReplyDialWaitCursorHijack(t *testing.T) {
 		}
 	}
 }
+
+func TestHerdrUnboundRejectsClippedClaudeApproval(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked"}}
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked"}}
+
+	clippedScreen := strings.Join([]string{
+		" │ seen[q$x]=1; else seen[q$x]=; fi; done; echo done",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		"",
+		" │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous",
+		" │ removal. Read the command, and don't go ahead if you can't tell what it does.",
+		" ⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" ↑ 5 more lines",
+		" Tab to amend · Esc to cancel",
+	}, "\n")
+	hd.setScreen(clippedScreen)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "herdr claude pane discovered", func() bool {
+		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+		return ok && hp.Agent == "claude"
+	})
+
+	rScr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, rScr, 200, "get clipped herdr screen")
+	digClipped, _ := rScr.json()["digest"].(string)
+
+	// 1. Clipped prompt quick-approve via unbound herdr endpoint MUST fail closed.
+	rClip := admin.do("POST", base+"reply", map[string]any{"digest": digClipped, "keys": []string{"enter"}})
+	mustStatus(t, rClip, 409, "clipped prompt on unbound herdr entry")
+	if rClip.code() != "cannot_verify" {
+		t.Fatalf("clipped herdr reply code = %q, want cannot_verify (%s)", rClip.code(), rClip.Body)
+	}
+	extra, _ := rClip.json()["extra"].(map[string]any)
+	if extra["detail"] != "clipped_unverifiable" {
+		t.Fatalf("clipped herdr reply detail = %v, want clipped_unverifiable (%s)", extra["detail"], rClip.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("expected 0 keys typed on clipped refusal, got %v", hd.typed())
+	}
+
+	// 2. Complete (unclipped) prompt on unbound herdr endpoint keeps working.
+	fullScreen := makeClaudeBashPromptScreen("echo full-visible-ok")
+	hd.setScreen(fullScreen)
+	rFullScr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, rFullScr, 200, "get full herdr screen")
+	digFull, _ := rFullScr.json()["digest"].(string)
+	rFull := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "keys": []string{"enter"}})
+	mustStatus(t, rFull, 200, "full visible prompt on unbound herdr entry")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
+		t.Fatalf("expected enter typed for full visible prompt, got %v", got)
+	}
+}

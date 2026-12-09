@@ -248,6 +248,7 @@ export function askRefusalText(e: ApiError): string {
       return t('reply.notWaiting')
     case 'cannot_verify': {
       const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
+      if (detail === 'clipped_unverifiable') return t('reply.cannotVerifyClipped')
       if (detail === 'multiple_candidates') return t('reply.cannotVerifyMultiple')
       if (detail === 'log_unreadable') return t('reply.cannotVerifyLogUnreadable')
       if (detail === 'instance_not_found') return t('reply.cannotVerifyNoInstance')

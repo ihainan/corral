@@ -553,3 +553,56 @@ func TestWaitQuestionParsecheck21340Samples(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitQuestionMultilineCommandPreservesNewlinesAndDisablesQuickApprove(t *testing.T) {
+	multiDashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		" Run two commands",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" │ echo first",
+		" │ echo second",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	w := waitQuestionFor("claude", multiDashScreen)
+	if w.kind != waitKindApprove {
+		t.Fatalf("kind = %q, want approve", w.kind)
+	}
+	if w.command != "echo first\necho second" {
+		t.Fatalf("command = %q, want %q (must preserve original newline)", w.command, "echo first\necho second")
+	}
+	if w.complete {
+		t.Fatalf("multiline command MUST set complete=false so push notifications omit quick-approve buttons")
+	}
+	rawEn, rawZh := w.reasonFor("claude")
+	_, _, bEn, bZh := alertText(alertApprove, false, "Task", "任务", rawEn, rawZh, "Claude Code · host", "Claude Code · host")
+	if !strings.Contains(bEn, "echo first\necho second") || !strings.Contains(bZh, "echo first\necho second") {
+		t.Fatalf("notification body flattened multiline command:\nen=%q\nzh=%q", bEn, bZh)
+	}
+	if exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh)) {
+		t.Fatalf("exactAlertDisplay must return false for multiline command")
+	}
+
+	// Single-line dashed-rule command still allows quick-approve when short & unmasked.
+	singleDashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" │ echo single-only",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	ws := waitQuestionFor("claude", singleDashScreen)
+	if ws.kind != waitKindApprove || ws.command != "echo single-only" || !ws.complete {
+		t.Fatalf("single-line dashed command = (kind=%q cmd=%q complete=%v), want approve/echo single-only/true", ws.kind, ws.command, ws.complete)
+	}
+}

@@ -86,16 +86,17 @@ type PromptSemantic struct {
 	// RegionText holds ONLY the prompt's own lines (never the full screen),
 	// excluded from JSON marshaling of PromptStruct and returned separately as
 	// refusal evidence.
-	RegionText       string   `json:"-"`
-	RegionStart      int      `json:"-"`
-	RegionEnd        int      `json:"-"`
-	SubjectBody      string   `json:"-"`
-	SubjectHasRules  bool     `json:"-"`
-	RawSubjectLines  []string `json:"-"` // raw subject lines preserving consecutive spaces
-	RawSubjectBody   string   `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
-	RawQuestion      string   `json:"-"` // raw question text preserving consecutive spaces
-	RawReviewSummary []string `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
-	TopClipped       bool     `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
+	RegionText          string   `json:"-"`
+	RegionStart         int      `json:"-"`
+	RegionEnd           int      `json:"-"`
+	SubjectBody         string   `json:"-"`
+	SubjectHasRules     bool     `json:"-"`
+	SubjectHasBothRules bool     `json:"-"` // both upper and lower dashed rules framing the body are visible
+	RawSubjectLines     []string `json:"-"` // raw subject lines preserving consecutive spaces
+	RawSubjectBody      string   `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
+	RawQuestion         string   `json:"-"` // raw question text preserving consecutive spaces
+	RawReviewSummary    []string `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
+	TopClipped          bool     `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
 }
 
 var (
@@ -1163,25 +1164,26 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 
 	opts, checked := buildPromptOptions(blk, false, beside)
 	return &PromptSemantic{
-		Version:         PromptSemanticVersion,
-		Kind:            PromptKindClaudePermission,
-		ToolName:        toolName,
-		AgentType:       agentType,
-		Subject:         subject,
-		SubjectBody:     subjectBody,
-		SubjectHasRules: subjectHasRules,
-		RawSubjectLines: rawSubjLines,
-		RawSubjectBody:  rawSubjectBody,
-		Question:        question,
-		RawQuestion:     rawQuestion,
-		HasCountdown:    hasCountdown,
-		TopClipped:      topClipped,
-		Options:         opts,
-		SelectedIndex:   blk.selectedIdx,
-		CheckedSet:      checked,
-		RegionText:      joinRegionLines(rawLines, headerStart, blk.lastLine),
-		RegionStart:     headerStart,
-		RegionEnd:       blk.lastLine,
+		Version:             PromptSemanticVersion,
+		Kind:                PromptKindClaudePermission,
+		ToolName:            toolName,
+		AgentType:           agentType,
+		Subject:             subject,
+		SubjectBody:         subjectBody,
+		SubjectHasRules:     subjectHasRules,
+		SubjectHasBothRules: len(dashIndices) >= 2,
+		RawSubjectLines:     rawSubjLines,
+		RawSubjectBody:      rawSubjectBody,
+		Question:            question,
+		RawQuestion:         rawQuestion,
+		HasCountdown:        hasCountdown,
+		TopClipped:          topClipped,
+		Options:             opts,
+		SelectedIndex:       blk.selectedIdx,
+		CheckedSet:          checked,
+		RegionText:          joinRegionLines(rawLines, headerStart, blk.lastLine),
+		RegionStart:         headerStart,
+		RegionEnd:           blk.lastLine,
 	}, true
 }
 
