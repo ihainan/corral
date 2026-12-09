@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-09",
+		Zh: []string{
+			"Claude Code 2.1.340 在自动模式下遇到看不懂的命令时会弹出带倒计时的确认框，窗格较矮时框的顶部会被截掉。现在卡片能认出这种确认框，注明命令被收起，并显示倒计时；在卡片或终端面板里选「是」都能生效，不会因为倒计时在走而被当成画面已变化。",
+		},
+		En: []string{
+			"Claude Code 2.1.340 asks with a countdown before a command it cannot read in auto mode, and in a short pane the top of that dialog is cut off. The card now recognizes it, says the command is partly hidden and shows the countdown; choosing Yes on the card or in the terminal panel goes through instead of being refused because the countdown moved.",
+		},
+	},
+	{
 		Version: "2026-12-08",
 		Zh: []string{
 			"Claude Code 的「检查你的答案」页面在输入框边框里显示会话名时，不再被当成无法识别的画面而转到终端，可以直接在卡片上提交。",
