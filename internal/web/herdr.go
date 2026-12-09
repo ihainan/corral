@@ -348,10 +348,15 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) h
 		tabs[t.ID] = t.Label
 		tabCount[t.WorkspaceID]++
 	}
-	// (A pane's own name is in the panes' list: the agents' has none.)
+	// (A pane's own name is in the panes' list: the agents' has none;
+	// foreground_cwd may likewise be present only on the panes' entry.)
 	named := map[string]string{}
+	paneFgCwd := map[string]string{}
 	for _, p := range s.Panes {
 		named[p.ID] = p.Label
+		if p.ForegroundCwd != "" {
+			paneFgCwd[p.ID] = p.ForegroundCwd
+		}
 	}
 	agents := s.Agents
 	if len(agents) == 0 {
@@ -366,18 +371,22 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) h
 		if !ok {
 			continue
 		}
-		thread, bare := codexTitleParts(p.Agent, p.Title, p.Cwd)
+		if p.ForegroundCwd == "" {
+			p.ForegroundCwd = paneFgCwd[p.ID]
+		}
+		cwd := p.WorkCwd()
+		thread, bare := codexTitleParts(p.Agent, p.Title, cwd)
 		if isCodexAgent(p.Agent) && codexTitleWaits(p.Title) {
 			// (Waiting for an answer, a Codex titles its terminal so — a
 			// state, not a name: its thread's name is looked for, as for a
 			// bare title, not the state shown as one.)
 			thread, bare = "", true
 		}
-		if !bare && agyTitleBare(p.Agent, p.Title, p.Cwd) {
+		if !bare && agyTitleBare(p.Agent, p.Title, cwd) {
 			bare = true
 		}
 		out.Workspaces[i].Agents = append(out.Workspaces[i].Agents,
-			herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: p.Cwd, Session: agentSession(p), Since: paneSince(p, times, old),
+			herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
 				Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)})
 		if p.AgentStatus == herdr.StatusBlocked {
 			out.Waiting++
@@ -1645,7 +1654,6 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 		Target string `json:"target"`
 		Other  string `json:"other"` // (swap_panes: second pane id)
 		Label  string `json:"label"` // (rename_*: the new name)
-		Force  bool   `json:"force"` // (remove_worktree: force removal)
 	}
 	if err := readJSON(r, &b); err != nil || len(b.Target) > 64 || (b.Target == "") != herdrUntargeted[b.Action] {
 		writeError(w, http.StatusBadRequest, "bad_request", "action and target are required")
@@ -1689,12 +1697,6 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err = c.SwapPanes(ctx, b.Target, b.Other)
-	case "remove_worktree":
-		if !herdrPaneID.MatchString(b.Target) {
-			writeError(w, http.StatusBadRequest, "bad_request", "bad workspace")
-			return
-		}
-		err = c.RemoveWorktree(ctx, b.Target, b.Force)
 	case "interrupt_pane":
 		if !herdrPaneID.MatchString(b.Target) {
 			writeError(w, http.StatusBadRequest, "bad_request", "bad pane")

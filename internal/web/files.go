@@ -763,7 +763,7 @@ func (s *Server) paneCwdInteractive(ctx context.Context, sess *term.Session, pan
 					}
 					for _, p := range snap.Panes {
 						if p.ID == want {
-							cwd = p.Cwd
+							cwd = p.WorkCwd()
 						}
 					}
 				}
