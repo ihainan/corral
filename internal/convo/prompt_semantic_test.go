@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 func mustReadPromptFixture(t *testing.T, name string) string {
@@ -1064,5 +1067,350 @@ func TestPromptSemanticRound2QuotedMenuAndHeredocApproval(t *testing.T) {
 	semCol0, ok := ParseClaudePromptSemantic(heredocCol0)
 	if !ok || !strings.Contains(semCol0.RawSubjectBody, "cat <<'EOF' > notes.txt") {
 		t.Fatalf("heredocCol0: expected full command preserved, got ok=%v raw=%q", ok, semCol0.RawSubjectBody)
+	}
+}
+
+func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
+	wantCmd := strings.Join([]string{
+		`for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";`,
+		`seen[q$x]=1; else seen[q$x]=; fi; done; echo done`,
+	}, "\n")
+	logJSONL := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[{"type":"tool_use","id":"toolu_pc_1","name":"Bash","input":{"command":` +
+		strconv.Quote(wantCmd) + `,"description":"Check reports for quota errors"}}]}}` + "\n"
+
+	root, err := testutil.ScreenFixturesDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, name+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(string(b), "\n")
+	}
+
+	cases := []struct {
+		name       string
+		countdown  bool
+		topClipped bool
+	}{
+		{"menu-claude-parsecheck-2.1.340", false, false},
+		{"menu-claude-parsecheck-2.1.340-short", false, true},
+		{"menu-claude-parsecheck-auto-2.1.340", true, false},
+		{"menu-claude-parsecheck-auto-short-2.1.340", true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := load(tc.name)
+			sem, ok := ParseClaudePromptSemantic(raw)
+			if !ok {
+				t.Fatalf("ParseClaudePromptSemantic returned ok=false")
+			}
+			if sem.Kind != PromptKindClaudePermission {
+				t.Fatalf("Kind = %q, want %q", sem.Kind, PromptKindClaudePermission)
+			}
+			if sem.ToolName != "Bash command" {
+				t.Fatalf("ToolName = %q, want %q", sem.ToolName, "Bash command")
+			}
+			if sem.HasCountdown != tc.countdown {
+				t.Fatalf("HasCountdown = %v, want %v", sem.HasCountdown, tc.countdown)
+			}
+			if sem.TopClipped != tc.topClipped {
+				t.Fatalf("TopClipped = %v, want %v", sem.TopClipped, tc.topClipped)
+			}
+			if sem.RawSubjectBody != wantCmd {
+				t.Fatalf("RawSubjectBody = %q, want %q", sem.RawSubjectBody, wantCmd)
+			}
+			if strings.Contains(sem.RawSubjectBody, "Claude Code can't be sure") {
+				t.Fatalf("warning leaked into RawSubjectBody: %q", sem.RawSubjectBody)
+			}
+			if len(sem.Options) != 2 || sem.Options[0].Label != "Yes" || !sem.Options[0].Selected || sem.Options[1].Label != "No" || sem.Options[1].Selected {
+				t.Fatalf("unexpected options: %+v", sem.Options)
+			}
+			yesTarget, err := ResolveSemanticEnterTarget(sem, []string{"enter"}, "Yes")
+			if err != nil || yesTarget != "1. Yes" {
+				t.Fatalf("ResolveSemanticEnterTarget(Yes) = (%q, %v), want (1. Yes, nil)", yesTarget, err)
+			}
+			noTarget, err := ResolveSemanticEnterTarget(sem, []string{"down", "enter"}, "No")
+			if err != nil || noTarget != "2. No" {
+				t.Fatalf("ResolveSemanticEnterTarget(No) = (%q, %v), want (2. No, nil)", noTarget, err)
+			}
+			match, mismatch := VerifyClaudePromptAgainstLog([]byte(logJSONL), sem)
+			if match.Status != InstanceOK || mismatch {
+				t.Fatalf("VerifyClaudePromptAgainstLog = (status=%q, mismatch=%v), want (ok, false)", match.Status, mismatch)
+			}
+		})
+	}
+
+	// Countdown tick (1:26 -> 1:23) on the clipped auto-mode screen must keep
+	// identical semantic hashes.
+	shortA := load("menu-claude-parsecheck-auto-short-2.1.340")
+	shortB := strings.Replace(shortA, "1:26", "1:23", 1)
+	semA, okA := ParseClaudePromptSemantic(shortA)
+	semB, okB := ParseClaudePromptSemantic(shortB)
+	if !okA || !okB || ComparePromptSemantic(semA, semB) != PromptDiffSame {
+		t.Fatalf("countdown tick on clipped auto prompt changed semantic hash: okA=%v okB=%v diff=%q", okA, okB, ComparePromptSemantic(semA, semB))
+	}
+
+	// User-screenshot shape: long command whose top lines are scrolled off
+	// (only the trailing 3 lines remain above the single bottom dashed rule,
+	// first visible line <= 64 chars, countdown wrapped across 2 lines, and
+	// "↑ 12 more lines" below No).
+	longCmd := strings.Join([]string{
+		`while true; do done_all=1; for x in 1 2 3; do`,
+		`  if grep -qiE "\(code|code 429|Quota exceeded|exhausted your" /tmp/p$x.log; then [ -z "${seen[q$x]}" ] &&`,
+		`  echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all`,
+		`  = 1 ] && exit 0; sleep 20; done`,
+	}, "\n")
+	longLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[{"type":"tool_use","id":"toolu_pc_long","name":"Bash","input":{"command":` +
+		strconv.Quote(longCmd) + `}}]}}` + "\n"
+	clippedTailScreen := strings.Join([]string{
+		` │ = 1 ] && exit 0; sleep 20; done`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		``,
+		` │ Claude Code can't be sure it read this command the way the shell will, so it`,
+		` │ can't rule out a dangerous removal. Read the command, and don't go ahead if you`,
+		` │ can't tell what it does.`,
+		` ⚠ Claude Code will automatically block this request in 0:08, to avoid holding up`,
+		` an unattended session`,
+		``,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 12 more lines`,
+		` Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt`,
+		`────────────────────────────────────────── ZGCAI 两院内部博客系统 ────`,
+	}, "\n")
+	semTail, ok := ParseClaudePromptSemantic(clippedTailScreen)
+	if !ok || semTail.Kind != PromptKindClaudePermission || !semTail.TopClipped || !semTail.HasCountdown {
+		t.Fatalf("clippedTailScreen: got ok=%v sem=%+v, want clipped countdown permission", ok, semTail)
+	}
+	if semTail.ToolName != "Bash command" {
+		t.Fatalf("clippedTailScreen ToolName = %q, want Bash command", semTail.ToolName)
+	}
+	if semTail.RawSubjectBody != "= 1 ] && exit 0; sleep 20; done" {
+		t.Fatalf("clippedTailScreen RawSubjectBody = %q", semTail.RawSubjectBody)
+	}
+	mTail, mismatchTail := VerifyClaudePromptAgainstLog([]byte(longLog), semTail)
+	if mTail.Status != InstanceOK || mismatchTail {
+		t.Fatalf("clippedTailScreen VerifyClaudePromptAgainstLog = (status=%q, mismatch=%v), want (ok, false)", mTail.Status, mismatchTail)
+	}
+
+	// Spoofed clipped tail that does NOT match the real pending command MUST still fail closed!
+	spoofTailScreen := strings.Replace(clippedTailScreen, `= 1 ] && exit 0; sleep 20; done`, `echo totally-different-command`, 1)
+	semSpoof, ok := ParseClaudePromptSemantic(spoofTailScreen)
+	if !ok {
+		t.Fatal("spoofTailScreen should still parse semantically so mismatch is detected")
+	}
+	_, spoofMismatch := VerifyClaudePromptAgainstLog([]byte(longLog), semSpoof)
+	if !spoofMismatch {
+		t.Fatal("spoofed clipped tail must be rejected as contentMismatch=true")
+	}
+}
+
+func TestCommandLinesMatchClippedTailStrictBoundaries(t *testing.T) {
+	// 1. Internal whitespace inside a visible screen line MUST match verbatim:
+	// log has `echo "a  b"; done`, screen shows `echo "a b"; done` -> must NOT match.
+	if commandLinesMatchClippedTail([]string{`echo "a b"; done`}, []string{`echo "a  b"; done`}) {
+		t.Fatal(`internal double space collapsed inside quotes must NOT match`)
+	}
+	if commandLinesMatchClippedTail([]string{`echo "a b";`, `sleep 20; done`}, []string{`echo "a  b"; sleep 20; done`}) {
+		t.Fatal(`internal double space collapsed inside a wrapped line must NOT match`)
+	}
+
+	// End-to-end check through ParseClaudePromptSemantic + VerifyClaudePromptAgainstLog.
+	doubleSpaceLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[{"type":"tool_use","id":"toolu_sp_1","name":"Bash","input":{"command":"for i in 1 2; do echo \"a  b\"; done"}}]}}` + "\n"
+	singleSpaceClippedScreen := strings.Join([]string{
+		` │ echo "a b"; done`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 4 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	semSingle, ok := ParseClaudePromptSemantic(singleSpaceClippedScreen)
+	if !ok || !semSingle.TopClipped {
+		t.Fatalf("expected clipped screen to parse, got ok=%v sem=%+v", ok, semSingle)
+	}
+	if _, mismatch := VerifyClaudePromptAgainstLog([]byte(doubleSpaceLog), semSingle); !mismatch {
+		t.Fatal(`clipped screen echo "a b"; done must fail verification against log echo "a  b"; done`)
+	}
+
+	// 2. Allowed wrap boundaries between adjacent visible screen lines:
+	// 2a. Mid-word wrap (0 characters between lines): "slee" / "p 20; done"
+	if !commandLinesMatchClippedTail([]string{`slee`, `p 20; done`}, []string{`while true; do sleep 20; done`}) {
+		t.Fatal(`mid-word wrap (slee / p 20; done) must match`)
+	}
+	// 2b. Space wrap (one or more spaces eaten by terminal at wrap boundary)
+	if !commandLinesMatchClippedTail([]string{`echo "a  b";`, `sleep 20; done`}, []string{`for i in 1 2; do echo "a  b"; sleep 20; done`}) {
+		t.Fatal(`single-space wrap preserving internal double space must match`)
+	}
+	if !commandLinesMatchClippedTail([]string{`echo "a  b";`, `sleep 20; done`}, []string{`for i in 1 2; do echo "a  b";   sleep 20; done`}) {
+		t.Fatal(`multi-space wrap at boundary must match`)
+	}
+	// 2c. Real newline break in the command (with first visible line starting mid-line)
+	if !commandLinesMatchClippedTail(
+		[]string{`echo "first  part"`, `sleep 20; done`},
+		[]string{`while true; do echo "first  part"`, `sleep 20; done`},
+	) {
+		t.Fatal(`real command newline with mid-line clipped start must match`)
+	}
+	// 2d. User-screenshot 3-line wrapped tail against single-line command
+	screenshotCmd := `while true; do done_all=1; for x in 1 2 3; do if grep -qiE "\(code|code 429|Quota exceeded|exhausted your" /tmp/p$x.log; then [ -z "${seen[q$x]}" ] && echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	screenshotTail := []string{
+		`\(code|code 429|Quota exceeded|exhausted your" /tmp/p$x.log; then [ -z "${seen[q$x]}" ] &&`,
+		`echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all`,
+		`= 1 ] && exit 0; sleep 20; done`,
+	}
+	if !commandLinesMatchClippedTail(screenshotTail, []string{screenshotCmd}) {
+		t.Fatal(`user-screenshot 3-line wrapped tail must match single-line command`)
+	}
+
+	// 3. Minimum visible character threshold preserved (< 12 non-WS chars for soft-wrap tail).
+	if commandLinesMatchClippedTail([]string{`slee`, `p 1; do`}, []string{`while true; do sleep 1; do`}) {
+		t.Fatal(`short soft-wrap tail (<12 non-WS chars) must not match`)
+	}
+
+	// 4. Known limitation: tail matching cannot distinguish two commands that
+	// differ only in their clipped prefix. Upper-layer VerifyClaudePromptAgainstLog
+	// prevents mis-matching when multiple pending tool_use calls exist in the log
+	// by returning InstanceAmbiguous without comparing content.
+	tail := []string{`= 1 ] && exit 0; sleep 20; done`}
+	cmdA := `rm -rf /tmp/a; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	cmdB := `echo safe-b; [ $done_all = 1 ] && exit 0; sleep 20; done`
+	if !commandLinesMatchClippedTail(tail, []string{cmdA}) || !commandLinesMatchClippedTail(tail, []string{cmdB}) {
+		t.Fatal(`expected identical visible tail to match both commands differing only in clipped prefix`)
+	}
+	ambigLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[` +
+		`{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":` + strconv.Quote(cmdA) + `}},` +
+		`{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":` + strconv.Quote(cmdB) + `}}]}}` + "\n"
+	ambigScreen := strings.Replace(singleSpaceClippedScreen, `echo "a b"; done`, `= 1 ] && exit 0; sleep 20; done`, 1)
+	semAmbig, ok := ParseClaudePromptSemantic(ambigScreen)
+	if !ok || !semAmbig.TopClipped {
+		t.Fatalf("expected ambigScreen to parse as clipped, got ok=%v sem=%+v", ok, semAmbig)
+	}
+	if m, _ := VerifyClaudePromptAgainstLog([]byte(ambigLog), semAmbig); m.Status != InstanceAmbiguous {
+		t.Fatalf("two pending calls with identical visible tail must return InstanceAmbiguous, got %+v", m)
+	}
+}
+
+func TestPromptSemanticClippedRequiresClaudeCue(t *testing.T) {
+	// Ordinary output + dashed rule + question + Yes/No with NO Claude Code-specific cue
+	// must NOT be recognized as a command approval prompt.
+	plainWithDash := strings.Join([]string{
+		`Some ordinary script output`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		`Do you want to proceed?`,
+		`❯ 1. Yes`,
+		`  2. No`,
+	}, "\n")
+	if sem, ok := ParseClaudePromptSemantic(plainWithDash); ok {
+		t.Fatalf("ordinary text + dashed rule + Yes/No without Claude cues must NOT parse as permission prompt, got %+v", sem)
+	}
+
+	plainWithDashAndEsc := plainWithDash + "\nEsc to cancel"
+	if sem, ok := ParseClaudePromptSemantic(plainWithDashAndEsc); ok {
+		t.Fatalf("ordinary text + dashed rule + Esc to cancel without Claude cues must NOT parse as permission prompt, got %+v", sem)
+	}
+
+	// Each of the 4 Claude Code-specific cues enables clipped Bash approval recognition.
+	cueCases := []struct {
+		name   string
+		screen string
+	}{
+		{
+			name:   "up_scroll_hint",
+			screen: plainWithDash + "\n↑ 4 more lines",
+		},
+		{
+			name:   "tab_to_amend",
+			screen: plainWithDash + "\nTab to amend · Esc to cancel",
+		},
+		{
+			name: "parse_check_warning",
+			screen: strings.Join([]string{
+				` │ echo hello`,
+				`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+				` │ Claude Code can't be sure it read this command the way the shell will.`,
+				`Do you want to proceed?`,
+				`❯ 1. Yes`,
+				`  2. No`,
+			}, "\n"),
+		},
+		{
+			name: "countdown_sentence",
+			screen: strings.Join([]string{
+				` │ echo hello`,
+				`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+				` ⚠ Claude Code will automatically block this request in 0:42, to avoid holding up an unattended session`,
+				`Do you want to proceed?`,
+				`❯ 1. Yes`,
+				`  2. No`,
+			}, "\n"),
+		},
+	}
+	for _, tc := range cueCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sem, ok := ParseClaudePromptSemantic(tc.screen)
+			if !ok || sem.Kind != PromptKindClaudePermission || !sem.TopClipped || sem.ToolName != "Bash command" {
+				t.Fatalf("%s: got ok=%v sem=%+v, want clipped Bash command permission", tc.name, ok, sem)
+			}
+		})
+	}
+}
+
+func TestPromptSemanticTopClippedBothDashedRulesRequiresExactMatch(t *testing.T) {
+	// TopClipped (dialog header scrolled off), but BOTH upper and lower dashed
+	// rules framing the command are visible: the command body itself is complete,
+	// so suffix-only matching against a longer logged command MUST be rejected.
+	bothRulesScreen := strings.Join([]string{
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		` │ echo safe-tail`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		``,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 4 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(bothRulesScreen)
+	if !ok || !sem.TopClipped || !sem.SubjectHasBothRules {
+		t.Fatalf("expected TopClipped=true and SubjectHasBothRules=true, got ok=%v sem=%+v", ok, sem)
+	}
+	longerInput := json.RawMessage(`{"command":"rm -rf /important\necho safe-tail"}`)
+	if ClaudeToolInputMatchesPrompt("Bash", longerInput, "/repo", sem) {
+		t.Fatal("TopClipped with both dashed rules visible MUST reject suffix-only match against longer command")
+	}
+	exactInput := json.RawMessage(`{"command":"echo safe-tail"}`)
+	if !ClaudeToolInputMatchesPrompt("Bash", exactInput, "/repo", sem) {
+		t.Fatal("TopClipped with both dashed rules visible MUST accept exact command match")
+	}
+
+	// Contrast: when upper dashed rule scrolled off (only 1 dashed rule visible),
+	// suffix match is still permitted.
+	oneRuleScreen := strings.Join([]string{
+		` │ echo safe-tail`,
+		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		``,
+		` │ Claude Code can't be sure it read this command the way the shell will.`,
+		` Do you want to proceed?`,
+		` ❯ 1. Yes`,
+		`   2. No`,
+		` ↑ 5 more lines`,
+		` Tab to amend · Esc to cancel`,
+	}, "\n")
+	semOne, ok := ParseClaudePromptSemantic(oneRuleScreen)
+	if !ok || !semOne.TopClipped || semOne.SubjectHasBothRules {
+		t.Fatalf("expected TopClipped=true and SubjectHasBothRules=false, got ok=%v sem=%+v", ok, semOne)
+	}
+	if !ClaudeToolInputMatchesPrompt("Bash", longerInput, "/repo", semOne) {
+		t.Fatal("TopClipped with upper dashed rule scrolled off should still match trailing command lines")
 	}
 }

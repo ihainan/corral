@@ -2172,7 +2172,18 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 	allowQuickButtons := true
 	if digest != "" && tr.Pane.Agent == "claude" && rawScreen != "" {
 		if match, logPath, relID, sem := s.resolveHerdrAlertInstance(context.Background(), sess, tr.Pane, rawScreen); match.Status == convo.InstanceOK && match.ID != "" {
+			bashMultiline := false
+			if match.ToolName == "Bash" && len(match.ToolInput) > 0 {
+				var bi struct {
+					Command string `json:"command"`
+				}
+				if json.Unmarshal(match.ToolInput, &bi) == nil && strings.ContainsAny(bi.Command, "\r\n") {
+					bashMultiline = true
+				}
+			}
 			if relID == "" && len(match.ToolInput) > 0 && !convo.ClaudeToolInputMatchesPrompt(match.ToolName, match.ToolInput, match.CWD, sem) {
+				allowQuickButtons = false
+			} else if bashMultiline {
 				allowQuickButtons = false
 			} else if isFileWritePermTool(match.ToolName) && !permNotifyAllowsQuickApprove(match.ToolName, match.ToolInput, permNotifyRendered{}) {
 				allowQuickButtons = false

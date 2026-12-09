@@ -90,9 +90,13 @@ func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, se
 	// gate reads it the same way, colours and all.)
 	text, _, _ := screenOf(res.Out)
 	digest := panelDigest(res.Out)
+	look := lookDigest(res.Out)
+	if agent == "claude" {
+		s.lookCountdowns.rememberNormalized(look, lookNormalized(res.Out))
+	}
 	blocker := inspectScreenBlocker(agent, string(res.Out), false)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "look": lookDigest(res.Out), "blocker": blocker})
+	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "look": look, "blocker": blocker})
 }
 
 // herdrReadPanelANSI reads the pane with ANSI colours directly over herdr's
@@ -146,9 +150,13 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 	}
 	*outcome = "looked"
 	text, _, _ := screenOf(raw)
+	look := lookDigest(raw)
+	if agent == "claude" {
+		s.lookCountdowns.rememberNormalized(look, lookNormalized(raw))
+	}
 	blocker := inspectScreenBlocker(agent, string(raw), waiting)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": panelDigest(raw), "look": lookDigest(raw), "blocker": blocker})
+	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": panelDigest(raw), "look": look, "blocker": blocker})
 	return true
 }
 
@@ -157,7 +165,7 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 // immediate ANSI screen read (each RPC on its own short-lived connection
 // because herdr closes a connection after one request).
 // Returns false if the socket cannot be reached so the caller can fall back.
-func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, agy, codex bool, key, digest string, outcome, reason *string, release func()) bool {
+func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, claude, agy, codex bool, key, digest string, outcome, reason *string, release func()) bool {
 	needDigest := panelSettles(key) || (codex && panelLetter.MatchString(key))
 	if needDigest {
 		raw, dialed, err := herdrReadPanelANSI(ctx, sess, socket, pane, agy)
@@ -171,10 +179,12 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 			return true
 		}
 		if lookDigest(raw) != digest {
-			release()
-			*outcome, *reason = "refused", "screen_changed"
-			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
-			return true
+			if !claude || !s.lookCountdowns.matchesNormalized(digest, lookNormalized(raw), time.Now()) {
+				release()
+				*outcome, *reason = "refused", "screen_changed"
+				writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+				return true
+			}
 		}
 	}
 	c, err := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
@@ -210,7 +220,11 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 	out := map[string]any{"ok": true}
 	if raw, _, err := herdrReadPanelANSI(ctx, sess, socket, pane, agy); err == nil {
 		text, _, _ := screenOf(raw)
-		out["text"], out["digest"], out["look"] = text, panelDigest(raw), lookDigest(raw)
+		look := lookDigest(raw)
+		if claude {
+			s.lookCountdowns.rememberNormalized(look, lookNormalized(raw))
+		}
+		out["text"], out["digest"], out["look"] = text, panelDigest(raw), look
 	}
 	writeJSON(w, http.StatusOK, out)
 	return true
@@ -571,11 +585,15 @@ const ocMotionAwk = `{ if (match($0, /^[ 	]*\342\224\203[ 	]+\342[\240-\243][\20
   else if (match($0, /^[ 	]*(\342\254\235|\342\226\240)+ /)) { e = RLENGTH; match($0, /^[ 	]*/); $0 = substr($0, 1, RLENGTH) "\342\226\240 " substr($0, e + 1) }
   print }`
 
-func lookDigest(raw []byte) string {
+func lookNormalized(raw []byte) []byte {
 	b := panelSGR.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), nil)
 	b = ocBar.ReplaceAll(ocSpinner.ReplaceAll(b, []byte("${1} ")), []byte("${1}■ "))
 	b = blinkingMark.ReplaceAll(spinnerLine.ReplaceAll(agentRowsAged(b), nil), []byte("${1} "))
-	sum := sha256.Sum256(b)
+	return b
+}
+
+func lookDigest(raw []byte) string {
+	sum := sha256.Sum256(lookNormalized(raw))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -591,8 +609,8 @@ func rawLookDigest(raw []byte) string {
 
 const rawLookDigestPipe = `tr -d '\000\r' | LC_ALL=C awk '{a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) printf "%s%s", (i>1 ? "\n" : ""), a[i]}' | sha256sum`
 
-// lookDigestPipe: lookDigest as a shell pipeline, of what comes in.
-var lookDigestPipe = func() string {
+// lookNormPipe: lookNormalized as a shell pipeline, of what comes in.
+var lookNormPipe = func() string {
 	sed := ""
 	for _, m := range spinnerMarks {
 		if m == "*" {
@@ -603,8 +621,11 @@ var lookDigestPipe = func() string {
 		sed += ` -e 's/^` + m + ` Waiting for [0-9][0-9]* background agent.*$//'`
 		sed += ` -e 's/^` + m + ` Waiting for [0-9][0-9]* background shell.*$//'`
 	}
-	return `tr -d '\000' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | LC_ALL=C awk '` + ocMotionAwk + `' | LC_ALL=C awk '` + agentRowsAwk + `' | LC_ALL=C sed` + sed + ` | ` + blinkSed + ` | sha256sum`
+	return `tr -d '\000' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | LC_ALL=C awk '` + ocMotionAwk + `' | LC_ALL=C awk '` + agentRowsAwk + `' | LC_ALL=C sed` + sed + ` | ` + blinkSed
 }()
+
+// lookDigestPipe: lookDigest as a shell pipeline, of what comes in.
+var lookDigestPipe = lookNormPipe + ` | sha256sum`
 
 // POST /api/sessions/{id}/conversation/panel-screen → {"text", "digest"}: the
 // screen, with its colours, to show a panel of its own by.

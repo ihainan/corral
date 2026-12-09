@@ -74,6 +74,33 @@ func sendWatchHosts(t *testing.T, ws *websocket.Conn, hosts []int64) {
 	}
 }
 
+// waitUserWatching blocks until one of userID's event connections watches
+// exactly want (after the server's ownership filter), so a test does not race
+// the read loop that applies a {"t":"watch"} message.
+func waitUserWatching(t *testing.T, hub *eventHub, userID int64, want []int64) {
+	t.Helper()
+	wantIDs := append([]int64(nil), want...)
+	sort.Slice(wantIDs, func(i, j int) bool { return wantIDs[i] < wantIDs[j] })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		hub.mu.Lock()
+		subs := make([]*eventSub, 0, len(hub.byUser[userID]))
+		for sub := range hub.byUser[userID] {
+			subs = append(subs, sub)
+		}
+		hub.mu.Unlock()
+		for _, sub := range subs {
+			if slices.Equal(sub.watchedHostList(), wantIDs) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("user %d never watched hosts %v", userID, wantIDs)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 type wsPushReader struct {
 	ws     *websocket.Conn
 	ch     chan wsPushMsg
@@ -231,7 +258,11 @@ func TestEventsHintMappingCoalescingIsolationAndPerf(t *testing.T) {
 	// Alice watches her host; Bob tries to watch BOTH Alice's host (unauthorized!) and his own host.
 	sendWatchHosts(t, wsAlice, []int64{aliceHostID})
 	sendWatchHosts(t, wsBob, []int64{aliceHostID, bobHostID})
-	time.Sleep(40 * time.Millisecond)
+	// The server checks host ownership against the store before taking a
+	// watch; under -race on CI that took longer than a fixed 40 ms sleep,
+	// and the push below went out before Alice watched (PR #72 race job).
+	waitUserWatching(t, h.srv.events, aliceID, []int64{aliceHostID})
+	waitUserWatching(t, h.srv.events, bobID, []int64{bobHostID})
 
 	// 1. Matched log change on Alice's host -> ONLY Alice receives {"t":"convo", session: aliceSessID, pane: "w1:p1"}.
 	// Bob MUST receive NOTHING (even though he tried to watch aliceHostID!).

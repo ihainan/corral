@@ -8,6 +8,7 @@ import { AppLink } from '../components/AppLink'
 import { ansiLines, trimAnsiLines, uniformAnsiBg, type AnsiRun } from './ansi'
 import { readNoticeDialog, type NoticeAction } from './noticeDialog'
 import { PaneTerminal } from './PaneTerminal'
+import { rememberPanelScreen, sendPanelKeySteadily } from './panelSteady'
 import { PanelTouchKeys, TOUCH_KEYS } from './panelTouchKeys'
 import { claimPaneTerminal } from './termViewKeep'
 import type { ScreenBlocker } from './liveTerminalPolicy'
@@ -181,6 +182,8 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   onSettledNow.current = onSettled
   const toastNow = useRef(toast)
   toastNow.current = toast
+  const agentNow = useRef(agent)
+  agentNow.current = agent
 
   const read = useCallback(async () => {
     const a = at.current
@@ -197,7 +200,9 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
       a.readAt = Date.now()
       setLoaded(true)
       setLost(false)
-      setScreen({ text: r.text, digest: (isLive.current ? r.look : r.digest) ?? r.digest })
+      const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+      rememberPanelScreen(r.text, nextDigest)
+      setScreen({ text: r.text, digest: nextDigest })
       if (r.blocker !== undefined) onBlockerNow.current?.(r.blocker)
     } catch (e) {
       // (Given up for a key, or another of its presses / SSH channel cap busy: no failure to read.)
@@ -236,12 +241,45 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
         try {
           // (What the key left comes back with it: another round trip for it would be
           // most of what a key takes on a far-off host.)
-          const r = await api<{ text?: string; digest?: string; look?: string }>('POST', `/api/sessions/${sid}/conversation/panel`, { ...pressNow.current(), keys: [k], ...(settlesHere(k) ? { digest } : {}), ...(isLive.current ? { live: true } : {}) }, { timeoutMs: 15000 })
+          const sendOnce = (dig: string) =>
+            api<{ text?: string; digest?: string; look?: string }>(
+              'POST',
+              `/api/sessions/${sid}/conversation/panel`,
+              { ...pressNow.current(), keys: [k], ...(settlesHere(k) ? { digest: dig } : {}), ...(isLive.current ? { live: true } : {}) },
+              { timeoutMs: 15000 },
+            )
+          const r = settlesHere(k)
+            ? await sendPanelKeySteadily({
+                send: ({ digest: dig }) => sendOnce(dig),
+                look: async () => {
+                  const s = await api<{ text: string; digest: string; look?: string; blocker?: ScreenBlocker }>(
+                    'POST',
+                    `/api/sessions/${sid}/conversation/panel-screen`,
+                    pressNow.current(),
+                    { timeoutMs: 12000 },
+                  )
+                  const nextDigest = (isLive.current ? s.look : s.digest) ?? s.digest
+                  if (a.alive) {
+                    a.readAt = Date.now()
+                    a.shown = nextDigest
+                    setLoaded(true)
+                    setLost(false)
+                    setScreen({ text: s.text, digest: nextDigest })
+                    if (s.blocker !== undefined) onBlockerNow.current?.(s.blocker)
+                  }
+                  return { text: s.text, digest: nextDigest }
+                },
+                digest,
+                retry: (agentNow.current ?? 'claude') === 'claude',
+                alive: () => a.alive,
+              })
+            : await sendOnce(digest)
           a.stale = true
           if (a.alive) setSaid('')
           if (a.alive) sayKey(t('panel.sent', { key: keyWord(k) }), false, true)
           if (a.alive && typeof r?.text === 'string' && typeof r.digest === 'string') {
             const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+            rememberPanelScreen(r.text, nextDigest)
             a.stale = false
             a.readAt = Date.now()
             a.shown = nextDigest

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 // What a waiting agent asks, as alerts show it, and when its buttons may
@@ -512,5 +513,96 @@ func TestPaneClosedKeepsSentAlertForReplacement(t *testing.T) {
 	}
 	if al := s.waitAlerts.end(tag); al == nil {
 		t.Fatal("pane_closed dropped the sent alert before gone could replace it")
+	}
+}
+
+func TestWaitQuestionParsecheck21340Samples(t *testing.T) {
+	root, err := testutil.ScreenFixturesDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, name+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(string(b), "\n")
+	}
+
+	// Full screens: recognized as approve and extract the real command (not stopping at the inner dashed rule).
+	for _, name := range []string{"menu-claude-parsecheck-2.1.340", "menu-claude-parsecheck-auto-2.1.340"} {
+		w := waitQuestionFor("claude", load(name))
+		if w.kind != waitKindApprove {
+			t.Fatalf("%s: kind = %q, want approve", name, w.kind)
+		}
+		if !strings.Contains(w.command, "for x in 1 2") {
+			t.Fatalf("%s: command = %q, want extracted command containing 'for x in 1 2'", name, w.command)
+		}
+	}
+
+	// Clipped screens: recognized as approve, but MUST NOT set complete=true
+	// (no blind push quick-approve buttons when the prompt header/command was clipped).
+	for _, name := range []string{"menu-claude-parsecheck-2.1.340-short", "menu-claude-parsecheck-auto-short-2.1.340"} {
+		w := waitQuestionFor("claude", load(name))
+		if w.kind != waitKindApprove {
+			t.Fatalf("%s: kind = %q, want approve", name, w.kind)
+		}
+		if w.complete {
+			t.Fatalf("%s: clipped screen must have complete=false so push quick-approve buttons are not attached (q=%q)", name, w.question)
+		}
+	}
+}
+
+func TestWaitQuestionMultilineCommandPreservesNewlinesAndDisablesQuickApprove(t *testing.T) {
+	multiDashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		" Run two commands",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" │ echo first",
+		" │ echo second",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	w := waitQuestionFor("claude", multiDashScreen)
+	if w.kind != waitKindApprove {
+		t.Fatalf("kind = %q, want approve", w.kind)
+	}
+	if w.command != "echo first\necho second" {
+		t.Fatalf("command = %q, want %q (must preserve original newline)", w.command, "echo first\necho second")
+	}
+	if w.complete {
+		t.Fatalf("multiline command MUST set complete=false so push notifications omit quick-approve buttons")
+	}
+	rawEn, rawZh := w.reasonFor("claude")
+	_, _, bEn, bZh := alertText(alertApprove, false, "Task", "任务", rawEn, rawZh, "Claude Code · host", "Claude Code · host")
+	if !strings.Contains(bEn, "echo first\necho second") || !strings.Contains(bZh, "echo first\necho second") {
+		t.Fatalf("notification body flattened multiline command:\nen=%q\nzh=%q", bEn, bZh)
+	}
+	if exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh)) {
+		t.Fatalf("exactAlertDisplay must return false for multiline command")
+	}
+
+	// Single-line dashed-rule command still allows quick-approve when short & unmasked.
+	singleDashScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────",
+		" Bash command",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" │ echo single-only",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+	}, "\n")
+	ws := waitQuestionFor("claude", singleDashScreen)
+	if ws.kind != waitKindApprove || ws.command != "echo single-only" || !ws.complete {
+		t.Fatalf("single-line dashed command = (kind=%q cmd=%q complete=%v), want approve/echo single-only/true", ws.kind, ws.command, ws.complete)
 	}
 }

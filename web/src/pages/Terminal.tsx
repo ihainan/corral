@@ -3826,6 +3826,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             agent={replyTo}
             resizedAt={sized}
             onLoaded={() => forgetReply(replyTo.pane_id)}
+            onOpenTerminal={() => {
+              const pane = replyTo.pane_id
+              forgetReply(pane)
+              setWantReply((cur) => (cur === pane ? null : cur))
+              setReplyTo((cur) => (cur?.pane_id === pane ? null : cur))
+              setWantPane(pane)
+              if (!isTouch) termRef.current?.focus()
+            }}
             onClose={() => {
               forgetReply(replyTo.pane_id)
               setWantReply((cur) => (cur === replyTo.pane_id ? null : cur))

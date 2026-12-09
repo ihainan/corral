@@ -347,6 +347,23 @@ func parseGate(raw string) parsedGate {
 			}
 		}
 	}
+	if strings.HasPrefix(g.gate, "lookcd:") {
+		parts := strings.Split(strings.TrimPrefix(g.gate, "lookcd:"), ":")
+		if len(parts) != 3 {
+			g.cdBad = true
+		} else {
+			mn, err1 := strconv.Atoi(parts[1])
+			mx, err2 := strconv.Atoi(parts[2])
+			if len(parts[0]) != 64 || !isLowerHex(parts[0]) || err1 != nil || err2 != nil || mn < 0 || mx < mn {
+				g.cdBad = true
+			} else {
+				g.cdMasked = parts[0]
+				g.cdMin = mn
+				g.cdMax = mx
+				g.gate = fmt.Sprintf("lookcd:%s:%d:%d", parts[0], mn, mx)
+			}
+		}
+	}
 	if strings.HasPrefix(g.gate, "sem:") {
 		parseSemGate(g.gate, &g)
 	}
@@ -1148,6 +1165,16 @@ func (r *gatedRun) checkInitialGate() int {
 		if lookDigest(raw) != strings.TrimPrefix(g, "look:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "lookcd:"):
+		if r.pg.cdBad {
+			r.refusalReason = "bad_gate"
+			return 4
+		}
+		raw, ok := r.readANSIScreen(false)
+		if !ok || len(raw) == 0 || !r.matchesLookCD(raw) {
+			r.refusalReason = "screen_changed"
+			return 10
+		}
 	case strings.HasPrefix(g, "rawlook:"):
 		raw, ok := r.readANSIScreen(false)
 		if !ok || len(raw) == 0 {
@@ -1412,6 +1439,14 @@ func (r *gatedRun) matchesReplyCD(raw []byte) bool {
 		return false
 	}
 	info, found := convo.SteadyCountdownInfo(steadyScreen(raw))
+	return found && info.MaskedDigest == r.pg.cdMasked && info.Secs >= r.pg.cdMin && info.Secs <= r.pg.cdMax
+}
+
+func (r *gatedRun) matchesLookCD(raw []byte) bool {
+	if r.pg.cdBad {
+		return false
+	}
+	info, found := convo.SteadyCountdownInfo(lookNormalized(raw))
 	return found && info.MaskedDigest == r.pg.cdMasked && info.Secs >= r.pg.cdMin && info.Secs <= r.pg.cdMax
 }
 

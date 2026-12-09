@@ -6247,6 +6247,32 @@ if [ -n "$gate" ]; then
     [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
+  lookcd:*)
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    _cd=${gate#lookcd:}
+    _cdhash=${_cd%%:*}; _cdr=${_cd#*:}
+    [ "$_cdr" != "$_cd" ] || exit 4
+    _cdmin=${_cdr%%:*}; _cdmax=${_cdr#*:}
+    [ "$_cdmax" != "$_cdr" ] || exit 4
+    case $_cdhash in ''|*[!0-9a-f]*) exit 4;; esac
+    case $_cdmin in ''|*[!0-9]*) exit 4;; esac
+    case $_cdmax in ''|*[!0-9]*) exit 4;; esac
+    [ "${#_cdhash}" -eq 64 ] && [ "$_cdmin" -le "$_cdmax" ] || exit 4
+    if [ "$mode" = tmux ]; then
+      tmux_cap -e
+    else
+      lk=$(mktemp) || exit 10
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; lk=; exit 10; }
+    fi
+    [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | LOOKNORM | countdown_pipe >"$lk2"
+    rm -f "$lk"; lk=
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
   rawlook:*)
     command -v sha256sum >/dev/null 2>&1 || exit 11
     if [ "$mode" = tmux ]; then
@@ -6462,6 +6488,7 @@ fi`
 	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
 	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
+	script = strings.ReplaceAll(script, "LOOKNORM", lookNormPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
@@ -7143,7 +7170,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 			release := turn
 			turn = func() {}
-			if s.convoHerdrPanelKey(w, ctx, sess, b.Pane, socket, agyPane, codexPane, b.Keys[0], b.Digest, &outcome, &reason, release) {
+			claudePane := hasPane && herdrAgentKind(hp.Agent, agyPane) == "claude"
+			if s.convoHerdrPanelKey(w, ctx, sess, b.Pane, socket, claudePane, agyPane, codexPane, b.Keys[0], b.Digest, &outcome, &reason, release) {
 				return
 			}
 			turn = release
@@ -7645,13 +7673,19 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	semInstanceID := ""
 	releasedSubagentID := ""
 	var semExpected *convo.PromptSemantic
+	var sshForceFallback bool
+	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	switch {
 	case what == "reply":
 		useSem := false
 		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
-		_, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
+		cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
+		if semAvailable && hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.TopClipped && !s.corraldSupportsSemanticGateFor(sess, true) {
+			semAvailable = false
+			sshForceFallback = true
+		}
 		if semAvailable {
-			if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
+			if semEntry, hasSem := cachedSemEntry, hadSemCache; hasSem && semEntry.sem != nil {
 				useSem = true
 				semExpected = semEntry.sem
 				replyGateForLog = "sem"
@@ -7679,7 +7713,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				} else if instStatus != convo.InstanceOK || instID == "" {
 					// If screen-time instance resolution was missing/unreadable/ambiguous,
 					// try one fresh log read before deciding to fail closed.
-					fresh, freshMismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, semEntry.sem)
+					fresh, freshMismatch := s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, semEntry.sem, b.InstanceID)
 					instID = fresh.ID
 					instStatus = fresh.Status
 					instToolName = fresh.ToolName
@@ -7692,6 +7726,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					ended.Done()
 					reason = "instance_changed"
 					writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+					return
+				}
+				if instStatus == convo.InstanceAnswered {
+					ended.Done()
+					reason = "already_answered"
+					writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
 					return
 				}
 				if releasedSubagentID == "" && (instMismatch || (instStatus == convo.InstanceOK && instToolName != "" && !convo.ClaudeToolInputMatchesPrompt(instToolName, instToolInput, instToolCWD, semEntry.sem))) {
@@ -7739,31 +7779,53 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 		}
 		if !useSem {
-			if strings.TrimSpace(b.InstanceID) != "" {
-				ended.Done()
-				detail := "semantic_unavailable"
-				if front.agent == "claude" && !s.corraldSupportsSemanticGate(sess) {
-					detail = "corrald_unavailable"
-				} else if semAvailable && !hadSemCache {
-					detail = "screen_cache_expired"
+			wantInst := strings.TrimSpace(b.InstanceID)
+			if wantInst != "" {
+				if semAvailable && !hadSemCache {
+					ended.Done()
+					reason = "screen_cache_expired"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
+					return
 				}
-				reason = detail
-				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
-				return
+				if front.agent != "claude" || b.Fill {
+					ended.Done()
+					reason = "semantic_unavailable"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
+					return
+				}
 			}
-			verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) bool {
+			setFallbackPromptRefusal := func(sem *convo.PromptSemantic, liveScreen []byte) {
+				if len(liveScreen) > 0 {
+					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
+				} else if sem != nil {
+					replyPromptStruct = sem
+					replyPromptRegion = sem.RegionText
+				}
+			}
+			verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) (string, bool) {
+				targetInst := wantInst
+				if targetInst == "" {
+					targetInst = semInstanceID
+				}
 				if sem == nil {
-					return true
+					if targetInst != "" {
+						setFallbackPromptRefusal(nil, liveScreen)
+						ended.Done()
+						if s.claudeInstanceAlreadyAnsweredInLog(ctx, sess, logPath, targetInst) {
+							reason = "already_answered"
+							writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+							return "", false
+						}
+						reason = "instance_not_found"
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
+						return "", false
+					}
+					return "", true
 				}
 				if strings.TrimSpace(sem.AgentType) != "" {
 					match, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, sem)
 					if match.Status != convo.InstanceOK {
-						if len(liveScreen) > 0 {
-							replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-						} else {
-							replyPromptStruct = sem
-							replyPromptRegion = sem.RegionText
-						}
+						setFallbackPromptRefusal(sem, liveScreen)
 						ended.Done()
 						detail := "instance_not_found"
 						if match.Status == convo.InstanceAmbiguous {
@@ -7771,49 +7833,55 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						}
 						reason = detail
 						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-						return false
+						return "", false
+					}
+					if targetInst != "" && match.ID != targetInst {
+						setFallbackPromptRefusal(sem, liveScreen)
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return "", false
 					}
 					releasedSubagentID = relID
-					return true
+					return match.ID, true
 				}
 				if cachedMismatch {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					reason = "prompt_content_mismatch"
 					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 						"detail":     "prompt_content_mismatch",
 						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
 					})
-					return false
+					return "", false
 				}
-				logMatch, mismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, sem)
+				logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, sem, targetInst)
+				if targetInst != "" && logMatch.ID != "" && logMatch.ID != targetInst {
+					setFallbackPromptRefusal(sem, liveScreen)
+					ended.Done()
+					reason = "instance_changed"
+					writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+					return "", false
+				}
 				if mismatch {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					reason = "prompt_content_mismatch"
 					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 						"detail":     "prompt_content_mismatch",
 						"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
 					})
-					return false
+					return "", false
 				}
-				if logMatch.Status != convo.InstanceOK {
-					if len(liveScreen) > 0 {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
+				if logMatch.Status == convo.InstanceAnswered {
+					setFallbackPromptRefusal(sem, liveScreen)
+					ended.Done()
+					reason = "already_answered"
+					writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+					return "", false
+				}
+				if logMatch.Status != convo.InstanceOK || (targetInst != "" && logMatch.ID == "") {
+					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
 					detail := "instance_not_found"
 					switch logMatch.Status {
@@ -7824,20 +7892,27 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 					reason = detail
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-					return false
+					return "", false
 				}
-				return true
+				return logMatch.ID, true
 			}
 			var cachedSem *convo.PromptSemantic
+			var verifiedLiveContentHash string
+			fallbackLogPath := front.log
+			verifiedInstance := false
 			if front.agent == "claude" && !b.Fill {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 					cachedSem = semEntry.sem
-					logPath := front.log
-					if logPath == "" {
-						logPath = semEntry.logPath
+					if fallbackLogPath == "" {
+						fallbackLogPath = semEntry.logPath
 					}
-					if !verifyClaudeFallback(semEntry.sem, logPath, semEntry.contentMismatch, nil) {
+					resolvedID, ok := verifyClaudeFallback(semEntry.sem, fallbackLogPath, semEntry.contentMismatch, nil)
+					if !ok {
 						return
+					}
+					if resolvedID != "" {
+						semInstanceID = resolvedID
+						verifiedInstance = true
 					}
 				}
 			}
@@ -7894,9 +7969,26 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
 							checkSem = cachedSem
 						}
-						if !verifyClaudeFallback(checkSem, front.log, false, res.Out) {
+						resolvedID, ok := verifyClaudeFallback(checkSem, fallbackLogPath, false, res.Out)
+						if !ok {
 							return
 						}
+						verifiedLiveContentHash = liveSem.ContentHash
+						if resolvedID != "" {
+							semInstanceID = resolvedID
+							verifiedInstance = true
+						}
+					} else if wantInst != "" {
+						setFallbackPromptRefusal(nil, res.Out)
+						ended.Done()
+						if s.claudeInstanceAlreadyAnsweredInLog(ctx, sess, fallbackLogPath, wantInst) {
+							reason = "already_answered"
+							writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+							return
+						}
+						reason = "instance_not_found"
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
+						return
 					}
 				}
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
@@ -7910,6 +8002,73 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				if wantTarget != "" {
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
+				}
+			}
+			if wantInst != "" && !verifiedInstance {
+				ended.Done()
+				detail := "instance_not_found"
+				if !hadSemCache {
+					detail = "screen_cache_expired"
+				}
+				reason = detail
+				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
+				return
+			}
+			if front.agent == "claude" && !b.Fill && keysHasEnter(b.Keys) && verifiedInstance {
+				expectedInstID := semInstanceID
+				expectedContentHash := verifiedLiveContentHash
+				expectedCachedSem := cachedSem
+				expectedLogPath := fallbackLogPath
+				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
+					finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
+					if !parsed {
+						if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
+							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+						}
+						return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
+					}
+					checkSem := finalSem
+					if expectedCachedSem != nil && expectedCachedSem.ContentHash == finalSem.ContentHash {
+						checkSem = expectedCachedSem
+					}
+					if strings.TrimSpace(checkSem.AgentType) != "" {
+						match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, checkSem)
+						if match.Status != convo.InstanceOK {
+							detail := "instance_not_found"
+							if match.Status == convo.InstanceAmbiguous {
+								detail = "multiple_candidates"
+							}
+							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+						}
+						if expectedInstID != "" && match.ID != expectedInstID {
+							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+						}
+					} else {
+						logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, checkSem, expectedInstID)
+						if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
+							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+						}
+						if mismatch {
+							return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
+						}
+						if logMatch.Status == convo.InstanceAnswered {
+							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+						}
+						if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
+							detail := "instance_not_found"
+							switch logMatch.Status {
+							case convo.InstanceAmbiguous:
+								detail = "multiple_candidates"
+							case convo.InstanceLogUnreadable:
+								detail = "log_unreadable"
+							}
+							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+						}
+					}
+					if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
+						return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
+					}
+					return nil
 				}
 			}
 		}
@@ -8161,7 +8320,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			return
 		}
 		if panelSettles(b.Keys[0]) || codexLetter {
-			gate += ":" + b.Digest
+			if b.Live && front.agent == "claude" {
+				if cdGate, ok := s.lookCountdowns.gateWithPrefix("lookcd", b.Digest, time.Now()); ok {
+					gate = cdGate
+				} else {
+					gate += ":" + b.Digest
+				}
+			} else {
+				gate += ":" + b.Digest
+			}
 		}
 	}
 	// Claude Code's box holding words already — a message a stop
@@ -8286,28 +8453,30 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	runOnce := func(rel func()) ([]byte, error) {
 		refusalMeta = nil
 		return s.runGated(ctx, sess, gatedReq{
-			Gate:       gate,
-			Mode:       sess.CurrentPersistence(),
-			Session:    sess.CurrentTmuxSession(),
-			Pane:       b.Pane,
-			Socket:     socket,
-			PID:        b.PID,
-			Start:      b.Start,
-			SID:        b.Session,
-			LenSpec:    lenSpec,
-			Keys:       press,
-			Read:       modeLines(what),
-			Text:       in,
-			MaxOut:     sendOut,
-			Release:    rel,
-			AwaitSlot:  pressSlotWait(what),
-			What:       what,
-			Agent:      front.agent,
-			MenuWant:   menuWant,
-			LogPath:    semLogPath,
-			PromptKind: semPromptKind,
-			PromptTool: semPromptTool,
-			RefusalOut: &refusalMeta,
+			Gate:              gate,
+			Mode:              sess.CurrentPersistence(),
+			Session:           sess.CurrentTmuxSession(),
+			Pane:              b.Pane,
+			Socket:            socket,
+			PID:               b.PID,
+			Start:             b.Start,
+			SID:               b.Session,
+			LenSpec:           lenSpec,
+			Keys:              press,
+			Read:              modeLines(what),
+			Text:              in,
+			MaxOut:            sendOut,
+			Release:           rel,
+			AwaitSlot:         pressSlotWait(what),
+			What:              what,
+			Agent:             front.agent,
+			MenuWant:          menuWant,
+			LogPath:           semLogPath,
+			PromptKind:        semPromptKind,
+			PromptTool:        semPromptTool,
+			RefusalOut:        &refusalMeta,
+			ForceSSH:          sshForceFallback,
+			VerifyFinalScreen: sshVerifyFinal,
 		})
 	}
 	if strings.HasPrefix(gate, "sem:") {
@@ -8542,7 +8711,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		}
 		if r2, err := sshx.Exec(sctx, sess.Client(), pcmd, 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {
 			text, _, _ := screenOf(r2.Out)
-			out["text"], out["digest"], out["look"] = text, panelDigest(r2.Out), lookDigest(r2.Out)
+			look := lookDigest(r2.Out)
+			if front.agent == "claude" {
+				s.lookCountdowns.rememberNormalized(look, lookNormalized(r2.Out))
+			}
+			out["text"], out["digest"], out["look"] = text, panelDigest(r2.Out), look
 		}
 		scancel()
 		writeJSON(w, http.StatusOK, out)

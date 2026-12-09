@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, question } from './menu'
+import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, question, splitAskedBlock } from './menu'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { readNoticeDialog } from './noticeDialog'
@@ -389,7 +389,8 @@ export function useReply(
 
 // Answer an agent in a herdr pane: its screen as it is now, the choices on
 // it, Enter, Esc, or a line of text (see useReply).
-export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: { sessionId: string; agent: HerdrAgent; onLoaded?: () => void; onClose: () => void; resizedAt?: number }) {
+export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTerminal, resizedAt }: { sessionId: string; agent: HerdrAgent; onLoaded?: () => void; onClose: () => void; onOpenTerminal?: () => void; resizedAt?: number }) {
+  const openTerminal = onOpenTerminal
   const lastSubmitAt = useRef(0)
   const submitGuard: AskSubmitGuard = {
     canSubmit: () => !isAskCooldownActive(lastSubmitAt.current, Date.now()),
@@ -401,7 +402,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
-  const { screen, failed, reading, changed, notWaitingState, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const { screen, failed, reading, changed, notWaitingState, refusalCode, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
@@ -505,8 +506,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
             </p>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
-          {opts.length > 0 && block && <Asked lines={block.lines} head={block.head} reason={block.reason} />}
-          {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
+          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
+          {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
@@ -546,11 +547,32 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
             (notWaitingState === 'in_terminal' && !own.error ? (
               <div className="convo-ask-conflict" role="alert">
                 <p className="convo-ask-conflict-text">{error}</p>
-                {!screenOpen && opts.length > 0 && (block || questionOnly) && (
+                {openTerminal ? (
+                  <div className="convo-ask-conflict-actions">
+                    <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                      {t('reply.answerInTerminal')}
+                    </button>
+                  </div>
+                ) : !screenOpen && opts.length > 0 && (block || questionOnly) ? (
                   <button type="button" className="btn btn-sm convo-ask-act" onClick={() => setScreenOpen(true)}>
                     {t('reply.showScreen')}
                   </button>
-                )}
+                ) : null}
+              </div>
+            ) : !own.error &&
+              openTerminal &&
+              (refusalCode === 'cannot_verify' ||
+                refusalCode === 'menu_unreadable' ||
+                refusalCode === 'partial_sent' ||
+                refusalCode === 'typed_not_sent' ||
+                refusalCode === 'corrald_unknown_result') ? (
+              <div className="convo-ask-conflict" role="alert">
+                <p className="convo-ask-conflict-text">{error}</p>
+                <div className="convo-ask-conflict-actions">
+                  <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                    {t('reply.answerInTerminal')}
+                  </button>
+                </div>
               </div>
             ) : (
               <p className="err" role="alert">
@@ -691,58 +713,72 @@ function useConfirm(
 // lines marked added and removed as the screen marks them ("12 +", "12 -",
 // and the lines going on from them). Rules other than two: all of it as
 // the command is (11-04).
-const GUTTER = /^(\s*)│ ?/
 // (Its countdown, the sentence whole: "… will automatically block (deny) this
-// request in 1:09 (45s, 1m 5s), to avoid …" — steadyReply's WARNING.)
-const COUNTDOWN = /^⚠?\s*Claude Code will automatically (?:deny|block) this request in (\d+(?::\d\d)+|\d+\s*[hms](?:\s*\d+\s*[hms])*), to avoid (?:blocking progress on|holding up) an unattended session\.?(.*)$/
+// request in 1:09 (45s, 1m 5s, about 2 minutes), to avoid …" — steadyReply's WARNING.)
+const COUNTDOWN = /^⚠?\s*Claude Code will automatically (?:deny|block) this request in (\d+(?::\d\d)+|\d+\s*[hms](?:\s*\d+\s*[hms])*|about\s+\d+\s+(?:minute|second)s?), to avoid (?:blocking progress on|holding up) an unattended session\.?(.*)$/
 const secsOf = (t: string) => {
+  const about = /^about\s+(\d+)\s+(minute|second)/.exec(t)
+  if (about) return Number(about[1]) * (about[2] === 'minute' ? 60 : 1)
   let n = 0
   if (t.includes(':')) for (const p of t.split(':')) n = n * 60 + Number(p)
   else for (const [, v, u] of t.matchAll(/(\d+)\s*([hms])/g)) n += Number(v) * (u === 'h' ? 3600 : u === 'm' ? 60 : 1)
   return n
 }
-function Asked({ lines: all, head = '', reason = '' }: { lines: string[]; head?: string; reason?: string }) {
-  const rules = all.flatMap((l, i) => (dashedRule.test(l) ? [i] : []))
-  const two = rules.length >= 2
-  const desc = [...(reason ? [reason] : []), ...(two ? all.slice(0, rules[0]).map((l) => l.trim()).filter(Boolean) : [])]
-  let main = (two ? all.slice(rules[0] + 1, rules[rules.length - 1]) : all).filter((l) => !dashedRule.test(l))
-  // (The bar along a command's lines: only a Bash command's, and only where
-  // every line of it has one — anything else as it is — review.)
-  if (/^Bash command$/i.test(head) && main.some((l) => l.trim()) && main.every((l) => !l.trim() || GUTTER.test(l))) main = main.map((l) => l.replace(GUTTER, '$1'))
-  // (Its notes: one begins after a blank line, at a warning sign, or where
-  // the bar along its lines begins or ends; the rest go on from the line
-  // before, as they were wrapped.)
-  const notes: string[] = []
-  let gap = true
-  let barred = false
-  for (const raw of two ? all.slice(rules[rules.length - 1] + 1) : []) {
-    const bar = GUTTER.test(raw)
-    const l = raw.replace(GUTTER, '').trim()
-    if (!l) {
-      gap = true
-      continue
-    }
-    if (gap || l.startsWith('⚠') || bar !== barred || !notes.length) notes.push(l)
-    else notes[notes.length - 1] += (/[\u3000-\u9fff]$/.test(notes[notes.length - 1]) ? '' : ' ') + l
-    gap = false
-    barred = bar
-  }
+function Asked({
+  lines: all,
+  reason = '',
+  desc: givenDesc,
+  notes: givenNotes,
+  promptNote,
+  commandClipped: givenCommandClipped = false,
+  onOpenTerminal,
+}: {
+  lines: string[]
+  reason?: string
+  desc?: string[]
+  notes?: string[]
+  promptNote?: string
+  commandClipped?: boolean
+  onOpenTerminal?: () => void
+}) {
+  const { desc, main, notes, commandClipped } = splitAskedBlock({
+    lines: all,
+    reason,
+    desc: givenDesc,
+    notes: givenNotes,
+    promptNote,
+    commandClipped: givenCommandClipped,
+  })
   let sign: '' | 'add' | 'del' = ''
   return (
     <>
       {desc.length > 0 && <p className="convo-ask-desc">{desc.join(' ')}</p>}
-      <pre className="convo-pre convo-ask-block">
-        {main.map((l, i) => {
-          const m = /^\s*\d+\s?([-+])/.exec(l)
-          if (m) sign = m[1] === '+' ? 'add' : 'del'
-          else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
-          return (
-            <span key={i} className={sign ? 'convo-' + sign : undefined}>
-              {l + '\n'}
-            </span>
-          )
-        })}
-      </pre>
+      {commandClipped && (
+        <div className="convo-ask-conflict" role="note">
+          <p className="convo-ask-conflict-text">{t(main.length > 0 ? 'convo.askCmdClipped' : 'convo.askCmdHidden')}</p>
+          {onOpenTerminal && (
+            <div className="convo-ask-conflict-actions">
+              <button type="button" className="btn btn-sm convo-ask-act" onClick={onOpenTerminal}>
+                {t('panel.full')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {main.length > 0 && (
+        <pre className="convo-pre convo-ask-block">
+          {main.map((l, i) => {
+            const m = /^\s*\d+\s?([-+])/.exec(l)
+            if (m) sign = m[1] === '+' ? 'add' : 'del'
+            else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
+            return (
+              <span key={i} className={sign ? 'convo-' + sign : undefined}>
+                {l + '\n'}
+              </span>
+            )
+          })}
+        </pre>
+      )}
       {notes.map((n, i) => {
         const c = COUNTDOWN.exec(n)
         return c ? (
@@ -1420,7 +1456,7 @@ export function InlineReply({
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
-      {block && <Asked lines={block.lines} head={block.head} reason={block.reason} />}
+      {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
       {logged && (
         <div className="convo-ask-asked">
           {logged.desc && <p className="convo-ask-desc">{logged.desc}</p>}
@@ -1428,7 +1464,7 @@ export function InlineReply({
         </div>
       )}
       {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
-      {dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
+      {dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
       {!failed && hookHint}

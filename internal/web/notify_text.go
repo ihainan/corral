@@ -106,8 +106,22 @@ func normalizeSpace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func normalizeAlertText(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return normalizeSpace(s)
+	}
+	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	var out []string
+	for _, l := range rawLines {
+		if t := normalizeSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func shownAlertLine(raw string) string {
-	s := normalizeSpace(raw)
+	s := normalizeAlertText(raw)
 	if s == "" {
 		return ""
 	}
@@ -115,10 +129,10 @@ func shownAlertLine(raw string) string {
 }
 
 // inPageDetailLine formats a single-paragraph detail summary for the rich
-// in-page alert card: normalizes whitespace, masks secrets BEFORE clipping,
+// in-page alert card: preserves command newlines, masks secrets BEFORE clipping,
 // and clips cleanly at word boundaries to ~160 runes.
 func inPageDetailLine(raw string) string {
-	s := normalizeSpace(raw)
+	s := normalizeAlertText(raw)
 	if s == "" {
 		return ""
 	}
@@ -127,8 +141,12 @@ func inPageDetailLine(raw string) string {
 
 // exactAlertDisplay reports whether the final displayed notification lines
 // (after secret masking and length clipping) match the raw unmasked, unclipped
-// prompt character-for-character apart from whitespace normalization.
+// prompt character-for-character apart from horizontal whitespace normalization.
+// Multiline commands/prompts never allow blind quick-approve buttons.
 func exactAlertDisplay(rawEn, rawZh, shownEn, shownZh string) bool {
+	if strings.ContainsAny(rawEn, "\r\n") || strings.ContainsAny(rawZh, "\r\n") {
+		return false
+	}
 	return normalizeSpace(shownEn) == normalizeSpace(rawEn) &&
 		normalizeSpace(shownZh) == normalizeSpace(rawZh)
 }
@@ -957,7 +975,16 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		return fallbackQuestionOnly(agent, lines)
 	}
 
+	hasUpScroll := false
+	for i := end; i < len(lines) && i < end+6; i++ {
+		if convo.IsScrollHint(lines[i]) && strings.HasPrefix(convo.StripBar(lines[i]), "↑") {
+			hasUpScroll = true
+			break
+		}
+	}
+
 	var q []string
+	var dashQIdx []int
 	top := false
 	// Review your answers page can span >waitAboveMax lines on narrow panes or
 	// lack a visible top border rule. Scan up to 48 lines (stopping at any
@@ -974,9 +1001,24 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		}
 	}
 	if len(q) == 0 {
-		for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
+		sawDashed := false
+		maxAbove := waitAboveMax
+		for i := start - 1; i >= 0 && start-i <= maxAbove; i-- {
 			indented := strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")
-			if !indented && (waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i])) {
+			if strings.HasPrefix(lines[i], "● ") || strings.HasPrefix(lines[i], "⏺ ") || strings.HasPrefix(lines[i], "❯ ") || strings.HasPrefix(lines[i], "⎿ ") {
+				break
+			}
+			if !indented && convo.IsDashedRule(lines[i]) {
+				sawDashed = true
+				maxAbove = 24
+				dashQIdx = append([]int{0}, dashQIdx...)
+				for k := 1; k < len(dashQIdx); k++ {
+					dashQIdx[k]++
+				}
+				q = append([]string{lines[i]}, q...)
+				continue
+			}
+			if !indented && (waitRuleLine.MatchString(lines[i]) || convo.IsSolidRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i])) {
 				top = true
 				break
 			}
@@ -984,21 +1026,47 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			if l == "" || askTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
 				continue
 			}
+			for k := range dashQIdx {
+				dashQIdx[k]++
+			}
 			q = append([]string{l}, q...)
 		}
-		if !top {
+		if hasUpScroll {
+			top = false
+		}
+		if !top && !sawDashed {
 			if len(q) > 3 {
 				q = q[len(q)-3:]
 			}
 		}
 	}
 
-	kind := classifyWait(q, menu)
+	var qPlain []string
+	for _, l := range q {
+		if convo.IsDashedRule(l) {
+			continue
+		}
+		qPlain = append(qPlain, l)
+	}
+	kind := classifyWait(qPlain, menu)
 	cmd := ""
 	if kind == waitKindApprove {
-		cmd = extractApprovalCommand(q)
+		if len(dashQIdx) >= 2 {
+			var cmdParts []string
+			for i := dashQIdx[0] + 1; i < dashQIdx[len(dashQIdx)-1]; i++ {
+				if convo.IsDashedRule(q[i]) {
+					continue
+				}
+				if t := strings.TrimSpace(q[i]); t != "" {
+					cmdParts = append(cmdParts, t)
+				}
+			}
+			cmd = strings.Join(cmdParts, "\n")
+		} else {
+			cmd = extractApprovalCommand(qPlain)
+		}
 	}
-	qEn, qZh := formatWaitLines(kind, q, menu)
+	qEn, qZh := formatWaitLines(kind, qPlain, menu)
 	w := waitAsk{
 		kind:       kind,
 		question:   qEn,
@@ -1006,11 +1074,11 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		command:    cmd,
 		menu:       menu,
 	}
-	// Action buttons are permitted ONLY when the dialog top was seen AND the
-	// final displayed text (after secret masking and length clipping) matches
-	// the raw prompt verbatim apart from whitespace.
+	// Action buttons are permitted ONLY when the dialog top was seen, the
+	// command is single-line, AND the final displayed text (after secret masking
+	// and length clipping) matches the raw prompt verbatim apart from whitespace.
 	rawEn, rawZh := w.reasonFor(agent)
-	w.complete = top && len(q) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
+	w.complete = top && len(qPlain) > 0 && !strings.Contains(w.command, "\n") && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
 	return w
 }
 
@@ -1218,7 +1286,7 @@ func extractApprovalCommand(qLines []string) string {
 			parts = append(parts, t)
 		}
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, "\n")
 }
 
 func formatWaitLines(kind waitKind, qLines []string, menu []waitChoice) (en, zh string) {

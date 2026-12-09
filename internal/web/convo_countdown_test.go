@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -233,6 +234,32 @@ func TestCountdownMaskParityAndWidths(t *testing.T) {
 		{
 			"no_countdown",
 			" Bash command\n   stat foo\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+		},
+		{
+			"countdown_in_command_body_above_dashed_rule",
+			strings.Join([]string{
+				"────────────────────────────────────────────────────────────",
+				" Bash command",
+				"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+				" " + fullSent,
+				"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+				" Do you want to proceed?",
+				" ❯ 1. Yes",
+				"   2. No",
+				"",
+			}, "\n"),
+		},
+		{
+			"countdown_in_plain_output_no_menu",
+			" $ cat log.txt\n " + fullSent + "\n $ echo ok\n",
+		},
+		{
+			"countdown_above_unmarked_numbered_list",
+			" " + fullSent + "\n 1. first item\n 2. second item\n",
+		},
+		{
+			"countdown_in_output_before_later_menu",
+			" " + fullSent + "\n 1. printed list item\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
 		},
 	}
 	for _, r := range rejects {
@@ -899,4 +926,208 @@ printf '%%s\n' "$*" >> %q
 			t.Fatalf("expected enter key sent, typed=%q", string(b))
 		}
 	})
+}
+
+func TestPanelLiveCountdownHerdrFastPath(t *testing.T) {
+	root, err := testutil.ScreenFixturesDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(filepath.Join(root, "menu-claude-parsecheck-auto-short-2.1.340.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scr126 := strings.TrimRight(string(rawBytes), "\n")
+	// Wrap the countdown line in ANSI SGR color sequences like the real 2.1.340 .ansi capture.
+	scr126ANSI := strings.Replace(
+		scr126,
+		"⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session",
+		"\x1b[38;5;220m⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session\x1b[39m",
+		1,
+	)
+	scr123ANSI := strings.Replace(scr126ANSI, "1:26", "1:23", 1)
+	scr129ANSI := strings.Replace(scr126ANSI, "1:26", "1:29", 1)
+	scrDiffCmdANSI := strings.Replace(scr123ANSI, "echo done", "rm -rf /tmp/x", 1)
+	scrDiffCurANSI := strings.Replace(scr123ANSI, "❯ 1. Yes\n   2. No", "  1. Yes\n ❯ 2. No", 1)
+
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked"}}
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked"}}
+	hd.setScreen(scr126ANSI)
+	_, id := herdrReplyEnv(t, h, admin, hd)
+	// Ensure herdrSocks has pane metadata so agentKind resolves to "claude".
+	eventually(t, "herdr pane metadata discovered", func() bool {
+		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+		return ok && hp.Agent == "claude"
+	})
+
+	body := map[string]any{"pane": "w1:p1", "pid": 1, "start": 1, "session": sidA}
+	rScr := admin.do("POST", "/api/sessions/"+id+"/conversation/panel-screen", body)
+	mustStatus(t, rScr, 200, "panel-screen")
+	lookDig, _ := rScr.json()["look"].(string)
+	if lookDig == "" {
+		t.Fatal("expected non-empty look digest from panel-screen")
+	}
+
+	pressEnter := func(dig string) resp {
+		return admin.do("POST", "/api/sessions/"+id+"/conversation/panel", map[string]any{
+			"pane": "w1:p1", "pid": 1, "start": 1, "session": sidA,
+			"keys": []string{"enter"}, "digest": dig, "live": true,
+		})
+	}
+
+	// 1. Only countdown ticked down (1:26 -> 1:23): Enter MUST succeed.
+	hd.setScreen(scr123ANSI)
+	rOK := pressEnter(lookDig)
+	mustStatus(t, rOK, 200, "panel enter after countdown tick 1:26 -> 1:23")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
+		t.Fatalf("expected enter sent once, got %v", got)
+	}
+
+	// 2. Countdown rose (1:26 -> 1:29, redrawn prompt): MUST refuse with 409 screen_changed.
+	hd.setScreen(scr129ANSI)
+	rRise := pressEnter(lookDig)
+	mustStatus(t, rRise, 409, "panel enter on rising countdown")
+	if rRise.json()["error"] != "screen_changed" {
+		t.Fatalf("rising countdown error = %v, want screen_changed", rRise.json())
+	}
+
+	// 3. Substantive change (command changed while countdown ticked): MUST refuse with 409 screen_changed.
+	hd.setScreen(scrDiffCmdANSI)
+	rCmd := pressEnter(lookDig)
+	mustStatus(t, rCmd, 409, "panel enter on changed command")
+	if rCmd.json()["error"] != "screen_changed" {
+		t.Fatalf("changed command error = %v, want screen_changed", rCmd.json())
+	}
+
+	// 4. Cursor moved (1. Yes -> 2. No while countdown ticked): MUST refuse with 409 screen_changed.
+	hd.setScreen(scrDiffCurANSI)
+	rCur := pressEnter(lookDig)
+	mustStatus(t, rCur, 409, "panel enter on moved cursor")
+	if rCur.json()["error"] != "screen_changed" {
+		t.Fatalf("moved cursor error = %v, want screen_changed", rCur.json())
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("refused cases must not send keys, got %d sends", len(hd.typed()))
+	}
+
+	// 5. Verify lookNormPipe | countdownPipe parity with Go SteadyCountdownInfo(lookNormalized(...)).
+	if _, err := exec.LookPath("awk"); err == nil {
+		goInfo, ok := convo.SteadyCountdownInfo(lookNormalized([]byte(scr126ANSI)))
+		if !ok || goInfo.Secs != 86 {
+			t.Fatalf("Go SteadyCountdownInfo(lookNormalized) = (%+v, %v), want secs=86", goInfo, ok)
+		}
+		cmd := exec.Command("sh", "-c", lookNormPipe+" | "+countdownPipe)
+		cmd.Stdin = strings.NewReader(scr126ANSI + "\n")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("lookNormPipe | countdownPipe failed: %v", err)
+		}
+		first, rest, ok := strings.Cut(string(out), "\n")
+		if !ok {
+			t.Fatalf("unexpected awk output: %q", string(out))
+		}
+		gotSecs, err := strconv.Atoi(strings.TrimSpace(first))
+		if err != nil || gotSecs != goInfo.Secs {
+			t.Fatalf("awk secs = %q (%v), want %d", first, err, goInfo.Secs)
+		}
+		sum := sha256.Sum256([]byte(rest))
+		if hex.EncodeToString(sum[:]) != goInfo.MaskedDigest {
+			t.Fatalf("lookNormPipe masked digest %s != Go %s", hex.EncodeToString(sum[:]), goInfo.MaskedDigest)
+		}
+	}
+
+	// 6. Countdown-looking text inside command body (NOT directly above the
+	//    approval menu) MUST NOT be cached by lookcd: ticking 1:26 -> 1:23
+	//    MUST refuse with 409 screen_changed.
+	bodyLine126 := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		" Bash command",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" ⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+	}, "\n")
+	bodyLine123 := strings.Replace(bodyLine126, "1:26", "1:23", 1)
+	hd.setScreen(bodyLine126)
+	rBodyScr := admin.do("POST", "/api/sessions/"+id+"/conversation/panel-screen", body)
+	mustStatus(t, rBodyScr, 200, "panel-screen with countdown in command body")
+	bodyLookDig, _ := rBodyScr.json()["look"].(string)
+	hd.setScreen(bodyLine123)
+	rBodyEnter := pressEnter(bodyLookDig)
+	mustStatus(t, rBodyEnter, 409, "panel enter must refuse when countdown-like line is in command body")
+	if rBodyEnter.json()["error"] != "screen_changed" {
+		t.Fatalf("body countdown error = %v, want screen_changed", rBodyEnter.json())
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("body countdown refusal must not send keys, got %d sends", len(hd.typed()))
+	}
+}
+
+func TestTmuxPanelPostKeyRegistersLookCountdown(t *testing.T) {
+	scrSel1 := strings.Join([]string{
+		" │ echo hello",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" \x1b[38;5;220m⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session\x1b[39m",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" ↑ 4 more lines",
+	}, "\n")
+	scrSel2 := strings.Replace(scrSel1, " ❯ 1. Yes\n   2. No", "   1. Yes\n ❯ 2. No", 1)
+	scrSel2Ticked := strings.Replace(scrSel2, "1:26", "1:25", 1)
+
+	f := newSSHFallbackReplyFixture(t, true, scrSel1, "")
+	f.mu.Lock()
+	// After the first key ("down") is sent, capture-pane returns the moved cursor screen (1:26).
+	f.liveScreenFn = func() string {
+		if f.paneSendCalls.Load() >= 1 {
+			return scrSel2
+		}
+		return scrSel1
+	}
+	f.mu.Unlock()
+
+	// 1. Send non-settling arrow key ("down") via tmux /panel.
+	//    The response carries the post-key screen's `look` digest, which MUST be
+	//    registered in s.lookCountdowns so a subsequent Enter tolerates countdown ticks.
+	pDown := f.basePayload()
+	pDown["keys"] = []string{"down"}
+	pDown["live"] = true
+	st, resp := f.call("panel", pDown)
+	if st != http.StatusOK {
+		t.Fatalf("tmux panel down = (%d, %+v), want 200 OK", st, resp)
+	}
+	postLook, _ := resp["look"].(string)
+	if postLook == "" {
+		t.Fatalf("expected non-empty look digest from tmux panel response, got %+v", resp)
+	}
+	if !f.env.srv.lookCountdowns.matchesNormalized(postLook, lookNormalized([]byte(scrSel2Ticked)), time.Now()) {
+		t.Fatalf("post-key look digest %q was not registered in lookCountdowns for ticked screen", postLook)
+	}
+
+	// 2. Now send Enter with postLook after countdown ticked 1:26 -> 1:25:
+	//    gateway MUST construct a lookcd: gate (not strict look:) and succeed.
+	f.mu.Lock()
+	f.liveScreenFn = func() string { return scrSel2Ticked }
+	f.mu.Unlock()
+	pEnter := f.basePayload()
+	pEnter["keys"] = []string{"enter"}
+	pEnter["digest"] = postLook
+	pEnter["live"] = true
+	stEnter, respEnter := f.call("panel", pEnter)
+	if stEnter != http.StatusOK {
+		t.Fatalf("tmux panel enter with post-arrow look digest = (%d, %+v), want 200 OK", stEnter, respEnter)
+	}
+	f.mu.Lock()
+	gotGate := f.lastPaneSend.Gate
+	f.mu.Unlock()
+	if !strings.HasPrefix(gotGate, "lookcd:") {
+		t.Fatalf("tmux panel enter gate = %q, want lookcd:... (registered from post-arrow response)", gotGate)
+	}
 }

@@ -101,6 +101,7 @@ assert.equal(askRefusalText(new ApiError(409, 'not_waiting')), 'reply.notWaiting
 assert.equal(askRefusalText(new ApiError(429, 'busy')), 'herdr.busy')
 assert.equal(askRefusalText(new ApiError(409, 'typed_not_sent')), 'reply.typedNotSent')
 assert.equal(askRefusalText(new ApiError(409, 'corrald_unknown_result')), 'corrald.unknownResult')
+assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'clipped_unverifiable' })), 'reply.cannotVerifyClipped')
 assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'multiple_candidates' })), 'reply.cannotVerifyMultiple')
 assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'log_unreadable' })), 'reply.cannotVerifyLogUnreadable')
 assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'instance_not_found' })), 'reply.cannotVerifyNoInstance')
@@ -292,6 +293,7 @@ const requiredKeys = [
   'reply.cannotVerifyLogUnreadable',
   'reply.cannotVerifyMultiple',
   'reply.cannotVerifyNoInstance',
+  'reply.cannotVerifyClipped',
   'reply.busy',
   'reply.partialSent',
   'reply.typedNotSent',

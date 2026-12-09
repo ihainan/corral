@@ -2406,17 +2406,29 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 	}
 	// Verify Claude Code fallback screen content matches the actual pending
 	// tool_use in the session log when available (prevents pane output spoofing).
-	if agentKind == "claude" {
-		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed && strings.TrimSpace(liveSem.AgentType) == "" {
-			if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
-				if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-					if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, liveSem)) {
-						recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
-						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-							"detail":     "prompt_content_mismatch",
-							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-						})
-						return
+	// On the unbound herdr entry (no instance_id), clipped approval screens
+	// cannot confirm the full command safely and must be refused fail-closed.
+	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") {
+		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed {
+			isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
+			if liveSem.TopClipped && !isEscOnly {
+				recordRefusal("pre_submit", "clipped_unverifiable", 0, []byte(fullShown))
+				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm the command to approve; check and answer in the terminal", map[string]any{
+					"detail": "clipped_unverifiable",
+				})
+				return
+			}
+			if agentKind == "claude" && strings.TrimSpace(liveSem.AgentType) == "" {
+				if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
+					if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
+						if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPrompt(m.ToolName, m.ToolInput, m.CWD, liveSem)) {
+							recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
+							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+								"detail":     "prompt_content_mismatch",
+								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+							})
+							return
+						}
 					}
 				}
 			}

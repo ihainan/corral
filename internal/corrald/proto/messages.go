@@ -81,6 +81,10 @@ const (
 	// FeatureReplyCountdownGate indicates the daemon supports host-side
 	// replycd:<masked>:<min>:<max>[:<hexTarget>] countdown prompt gates.
 	FeatureReplyCountdownGate = "reply_countdown_gate"
+
+	// FeatureLookCountdownGate indicates the daemon supports host-side
+	// lookcd:<masked>:<min>:<max> countdown gates for live PanelWindow keys.
+	FeatureLookCountdownGate = "look_countdown_gate"
 	// FeatureTmuxCustomSocket indicates the daemon supports per-request
 	// tmux_socket (-L name or -S /abs/path) and arbitrary tmux session names.
 	FeatureTmuxCustomSocket = "tmux_custom_socket"
@@ -89,6 +93,11 @@ const (
 	// instance prompt gates with closed-loop step verification and structured
 	// refusal evidence in PaneSendResult.
 	FeatureReplySemanticGate = "reply_semantic_gate"
+	// FeatureReplySemanticGateClipped indicates the daemon's semantic prompt
+	// parser also recognizes top-clipped Claude Code permission prompts (such
+	// as 2.1.340 auto-mode parse-check / countdown dialogs in short panes) so
+	// gateways route TopClipped prompts over sem: only when supported.
+	FeatureReplySemanticGateClipped = "reply_semantic_gate_clipped"
 	// FeaturePermissionHook indicates the daemon supports structured Claude Code
 	// PermissionRequest hooks (`corrald hook permission-request`,
 	// permission.register / permission.list / permission.decide, and
@@ -111,7 +120,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

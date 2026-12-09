@@ -17,14 +17,20 @@ import type { ReplyTarget } from './ReplyDialog'
 // a prompt's Yes refused six times over, the prompt run out. The sentence whole, its lines its
 // own, once on the screen, and the prompt's choices right under it: a
 // command's own words that say so are not taken for it — review581/582.)
-const WARNING = /^([^\S\n]*(?:⚠[^\S\n]*)?Claude\s+Code\s+will\s+automatically\s+(?:deny|block)\s+this\s+request\s+in\s+)(\d+(?::\d\d)+|\d+\s*[hms](?:\s*\d+\s*[hms])*|about\s+\d+\s+(?:minute|second)s?)(,\s+to\s+avoid\s+(?:blocking\s+progress\s+on|holding\s+up)\s+an\s+unattended\s+session[^\S\n]*)$/gm
+const CD_WS = '(?:[^\\S\\r\\n]+|[^\\S\\r\\n]*\\r?\\n[^\\S\\r\\n]*)'
+const CD_WS0 = '(?:[^\\S\\r\\n]*|[^\\S\\r\\n]*\\r?\\n[^\\S\\r\\n]*)'
+const WARNING = new RegExp(
+  `^([^\\S\\r\\n]*(?:⚠[^\\S\\r\\n]*)?Claude${CD_WS}Code${CD_WS}will${CD_WS}automatically${CD_WS}(?:deny|block)${CD_WS}this${CD_WS}request${CD_WS}in${CD_WS})(\\d+(?::\\d\\d)+|\\d+[^\\S\\r\\n]*[hms](?:${CD_WS0}\\d+[^\\S\\r\\n]*[hms])*|about${CD_WS}\\d+${CD_WS}(?:minute|second)s?)(,${CD_WS}to${CD_WS}avoid${CD_WS}(?:blocking${CD_WS}progress${CD_WS}on|holding${CD_WS}up)${CD_WS}an${CD_WS}unattended${CD_WS}session\\.?[^\\S\\r\\n]*)$`,
+  'gm',
+)
 // (Its choices right under it — or under the prompt's own question between
 // them, as 2.1.31x draws it: "⚠ … unattended session", a blank line, "Do
 // you want to proceed?", the choices. 11-05: not taken for one, its
 // answers were refused every time. Only the prompt's words, "Do you want
 // to …?": any line ending "?" was a command's own too, a heredoc's
 // "END?", a numbered "1. step?" taken in and so not seen — review.)
-const CHOICES_UNDER = /^\n(?:[^\S\n]*\n){0,2}(?:[^\S\n]*Do you want to [^\n]*\?[^\S\n]*\n(?:[^\S\n]*\n)?)?[^\S\n]*(?:❯[^\S\n]*)?1\.[^\S\n]/
+const CHOICES_UNDER =
+  /^\r?\n(?:[^\S\r\n]*\r?\n){0,2}(?:[^\S\r\n]*Do you want to [^\r\n]*(?:\?|\r?\n(?![^\S\r\n]*(?:❯[^\S\r\n]*)?1\.[^\S\r\n])[^\r\n]*\S[^\r\n]*\?)[^\S\r\n]*\r?\n(?:[^\S\r\n]*\r?\n)?)?[^\S\r\n]*(?:❯[^\S\r\n]*)?1\.[^\S\r\n]/
 
 // countdown: the screen with its count taken out, the count (seconds) and
 // how finely it is told (seconds: 60 for "about 2 minutes", rounded to the
@@ -37,9 +43,14 @@ function countdown(text: string): { rest: string; secs: number; step: number } |
   // say so, the next choice under them, are not it: review587 — and the
   // screen's last, no row "1." after their first — a command's numbered
   // words under such a sentence, the prompt's own choices further down, are
-  // not it: review584.)
-  const under = CHOICES_UNDER.exec(text.slice(m.index! + m[0].length))
-  if (!under || /^[^\S\n]*(?:❯[^\S\n]*)?1\.[^\S\n]/m.test(text.slice(m.index! + m[0].length + under[0].length))) return null
+  // not it: review584 — and a live cursor "❯" on one of the menu options.)
+  const after = text.slice(m.index! + m[0].length)
+  const under = CHOICES_UNDER.exec(after)
+  if (!under) return null
+  const restAfterOne = after.slice(under[0].length)
+  if (/^[^\S\r\n]*(?:❯[^\S\r\n]*)?1\.[^\S\r\n]/m.test(restAfterOne)) return null
+  const oneLine = under[0].slice(under[0].lastIndexOf('\n') + 1)
+  if (!/^[^\S\r\n]*❯[^\S\r\n]*[1-9]\d?\.[^\S\r\n]/m.test(oneLine + restAfterOne)) return null
   const t = m[2]
   let secs = 0
   let step = 1
