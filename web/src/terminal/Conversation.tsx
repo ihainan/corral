@@ -3463,9 +3463,10 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
     </button>
   )
   // (Waited on with nothing else going on: said so, here, in place of a line in the thread.)
+  const sumText = formatRunningWorkSummary(items, waiting, nested.length, t)
   const sum = (
-    <span className="convo-running-sum" role="status">
-      {formatRunningWorkSummary(items, waiting, nested.length, t)}
+    <span className="convo-running-sum" role="status" title={sumText}>
+      {sumText}
     </span>
   )
   return (
