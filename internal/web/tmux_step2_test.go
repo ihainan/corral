@@ -918,10 +918,8 @@ func TestTmuxStep2SeenPersistenceAcrossGatewayRestart(t *testing.T) {
 	}
 	sess1 := &term.Session{ID: "tmux-seen-0001", OwnerID: userID, HostID: hostID, HostName: "box", HostConfig: hostConfig(host), Persistence: store.PersistTmux, TmuxSession: "dev"}
 	sess1.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
-	srv1.tmuxWatch.add(sess1, host)
+	w1 := attachTmuxWatcherNoLoop(&srv1.tmuxWatch, sess1, host)
 	defer srv1.tmuxWatch.remove(sess1)
-
-	w1 := srv1.tmuxWatch.sessToHost[sess1.ID]
 	w1.scanOnce(ctx) // scan 1: working
 	scanPayload.Store(makeScanOut(baseSec+10, baseSec, "idle"))
 	w1.scanOnce(ctx) // scan 2: working -> done
@@ -961,10 +959,8 @@ func TestTmuxStep2SeenPersistenceAcrossGatewayRestart(t *testing.T) {
 	}
 	sess2 := &term.Session{ID: "tmux-seen-0002", OwnerID: userID, HostID: hostID, HostName: "box", HostConfig: hostConfig(host), Persistence: store.PersistTmux, TmuxSession: "dev"}
 	sess2.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
-	srv2.tmuxWatch.add(sess2, host)
+	w2 := attachTmuxWatcherNoLoop(&srv2.tmuxWatch, sess2, host)
 	defer srv2.tmuxWatch.remove(sess2)
-
-	w2 := srv2.tmuxWatch.sessToHost[sess2.ID]
 	w2.scanOnce(ctx) // loads agent_seen from SQLite; sees working within 8s window
 	scanPayload2.Store(makeScanOut(baseSec+15, baseSec, "idle"))
 	w2.scanOnce(ctx) // same turn finishes -> MUST stay idle (NOT done!)

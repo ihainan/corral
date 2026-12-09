@@ -2014,10 +2014,7 @@ func TestTmuxScanSeqAndForegroundInputSeqAck(t *testing.T) {
 
 	host := &store.Host{ID: 1, Name: "box"}
 	sess := &term.Session{ID: "tmux-seq-1", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
-	m.add(sess, host)
-	m.mu.Lock()
-	w := m.sessToHost[sess.ID]
-	m.mu.Unlock()
+	w := attachTmuxWatcherNoLoop(&m, sess, host)
 
 	// 1. Initial scan produces scan_seq=1, fg_input_seq=0, focused_cmd="bash".
 	w.scanOnce(context.Background())
@@ -2088,4 +2085,31 @@ func TestTmuxScanSeqAndForegroundInputSeqAck(t *testing.T) {
 	if sumAck.ScanSeq != 4 || sumAck.FGInputSeq != 2 || sumAck.FocusedCmd != "cat" {
 		t.Fatalf("unchanged-cmd input ack = %+v, want scan_seq=4 fg_input_seq=2 focused_cmd=cat", sumAck)
 	}
+}
+
+// attachTmuxWatcherNoLoop registers sess with m the way add does, but without
+// starting the background scan loop. Tests that drive scanOnce by hand and
+// assert on scan counters or round state need this: with add, the loop runs
+// its own scan as soon as the session is bound and races the test's scans
+// (reliably so under GOMAXPROCS=1).
+func attachTmuxWatcherNoLoop(m *tmuxWatchManager, sess *term.Session, host *store.Host) *tmuxHostWatcher {
+	w := &tmuxHostWatcher{
+		mgr: m,
+		key: tmuxHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig},
+		sessions: map[string]*tmuxWatchedSession{
+			sess.ID: {sess: sess, host: host, tracker: newTmuxSessionTracker(), removed: make(chan struct{})},
+		},
+		nudgeCh: make(chan struct{}, 1),
+	}
+	m.mu.Lock()
+	if m.hosts == nil {
+		m.hosts = map[tmuxHostKey]*tmuxHostWatcher{}
+	}
+	if m.sessToHost == nil {
+		m.sessToHost = map[string]*tmuxHostWatcher{}
+	}
+	m.hosts[w.key] = w
+	m.sessToHost[sess.ID] = w
+	m.mu.Unlock()
+	return w
 }
