@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:b573b8dc7149 -->
+<!-- i18n-source: README.md sha256:c75dd2762eb4 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -34,6 +34,7 @@ Corral 是自托管的 Web 网关，面向你通过 SSH 运行的编程智能体
 
 <p align="center">
   <a href="#概述">概述</a> ·
+  <a href="#界面截图">界面截图</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#配置">配置</a> ·
   <a href="#文档">文档</a> ·
@@ -52,6 +53,28 @@ Corral 是自托管的 Web 网关，面向你通过 SSH 运行的编程智能体
 - **脚本接入**——限定权限的个人访问令牌、`/api/v1` REST 接口与 `corralctl` 命令行。
 
 全部功能的详细说明与截图见[功能详解](docs/zh-CN/features.md)。
+
+## 界面截图
+
+智能体工作台：全部智能体集中在一个列表，旁边是所选智能体的对话。
+
+<p align="center">
+  <img src="docs/screenshots/agents-desktop.png" width="900" alt="桌面端浅色模式的智能体页：左侧按需要你、运行中、空闲分组列出 11 个 Claude Code 与 Codex 智能体，主智能体下嵌套子智能体；右侧打开主智能体的对话，含折叠的工具调用、改动文件摘要、后台命令、任务清单与输入框">
+</p>
+
+终端：智能体所在的 herdr 会话，每台主机一个标签页。
+
+<p align="center">
+  <img src="docs/screenshots/terminal-desktop.png" width="900" alt="Corral 桌面端浅色模式终端页面：一个 herdr 会话中主智能体与两个子智能体并排显示，左侧为 herdr 工作区与智能体列表，顶部为四台主机的会话标签，带等你处理与工作中计数">
+</p>
+
+手机端：智能体列表、等待答复的审批请求与命令行。
+
+<p align="center">
+  <img src="docs/screenshots/phone-agents.png" width="260" alt="手机端 Corral 智能体列表：等你批准的智能体置顶显示，其后为工作中与空闲的智能体">
+  <img src="docs/screenshots/phone-reply.png" width="260" alt="手机端审批弹窗：展示待批准的命令、智能体选项按钮以及自定义回复输入框">
+  <img src="docs/screenshots/phone-terminal.png" width="260" alt="手机端 Corral 终端界面：服务器上的命令行显示某分支的 git 提交记录、状态与改动文件，下方为包含 Esc、Tab、Ctrl、Alt 及方向键的触控键栏">
+</p>
 
 ## 快速开始
 
