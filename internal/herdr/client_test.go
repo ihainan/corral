@@ -355,3 +355,53 @@ func TestWatcherLegacySubscribeFallbackAndOnEvent(t *testing.T) {
 		t.Fatalf("expected re-Dial fallback subscribe call, got %d", subCalls.Load())
 	}
 }
+
+func TestPaneWorkCwd(t *testing.T) {
+	raw := `{
+		"version": "0.9.5",
+		"panes": [
+			{
+				"pane_id": "w137:p1",
+				"workspace_id": "w137",
+				"tab_id": "t1",
+				"cwd": "/home/alice/wtprobe",
+				"foreground_cwd": "/home/alice/wtprobe/.claude/worktrees/probe"
+			},
+			{
+				"pane_id": "w137:p2",
+				"workspace_id": "w137",
+				"tab_id": "t1",
+				"cwd": "/home/alice/legacy"
+			},
+			{
+				"pane_id": "w137:p3",
+				"workspace_id": "w137",
+				"tab_id": "t1",
+				"cwd": "/home/alice/empty-fg",
+				"foreground_cwd": ""
+			}
+		]
+	}`
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if len(snap.Panes) != 3 {
+		t.Fatalf("got %d panes, want 3", len(snap.Panes))
+	}
+	if got := snap.Panes[0].ForegroundCwd; got != "/home/alice/wtprobe/.claude/worktrees/probe" {
+		t.Fatalf("panes[0].ForegroundCwd = %q, want worktree path", got)
+	}
+	if got := snap.Panes[0].WorkCwd(); got != "/home/alice/wtprobe/.claude/worktrees/probe" {
+		t.Fatalf("panes[0].WorkCwd() = %q, want foreground_cwd", got)
+	}
+	if got := snap.Panes[1].ForegroundCwd; got != "" {
+		t.Fatalf("panes[1].ForegroundCwd = %q, want empty", got)
+	}
+	if got := snap.Panes[1].WorkCwd(); got != "/home/alice/legacy" {
+		t.Fatalf("panes[1].WorkCwd() = %q, want fallback cwd", got)
+	}
+	if got := snap.Panes[2].WorkCwd(); got != "/home/alice/empty-fg" {
+		t.Fatalf("panes[2].WorkCwd() = %q, want fallback cwd", got)
+	}
+}

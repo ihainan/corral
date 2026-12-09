@@ -367,6 +367,9 @@ func mergeHerdrPane(base, over herdr.Pane) herdr.Pane {
 	if over.Cwd != "" {
 		out.Cwd = over.Cwd
 	}
+	if over.ForegroundCwd != "" {
+		out.ForegroundCwd = over.ForegroundCwd
+	}
 	if over.Focused {
 		out.Focused = true
 	}

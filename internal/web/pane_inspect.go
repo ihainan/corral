@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -309,9 +310,9 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 		}
 		out := paneInspectResponse{Mode: "herdr", Pane: pane}
 		var paneWS, paneCwd string
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+		if hp, ok := s.herdrSocks.paneDetail(sess.ID, pane); ok {
 			paneWS = hp.WorkspaceID
-			paneCwd = hp.Cwd
+			paneCwd = hp.WorkCwd()
 		}
 
 		// Dial helper (herdr closes connections on RPC errors such as not_git_worktree).
@@ -353,13 +354,10 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 					RepoName: truncate(wl.Source.RepoName, 80),
 					Total:    len(wl.Worktrees),
 				}
-				for _, item := range wl.Worktrees {
-					if (paneWS != "" && item.OpenWorkspaceID == paneWS) || (paneCwd != "" && item.Path == paneCwd) {
-						wt.Linked = item.IsLinkedWorktree
-						wt.Branch = truncate(item.Branch, 80)
-						wt.Path = truncate(item.Path, 200)
-						break
-					}
+				if item := matchHerdrWorktree(wl.Worktrees, paneCwd, paneWS); item != nil {
+					wt.Linked = item.IsLinkedWorktree
+					wt.Branch = truncate(item.Branch, 80)
+					wt.Path = truncate(item.Path, 200)
 				}
 				out.Worktree = wt
 				return nil
@@ -402,4 +400,28 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, paneInspectResponse{Mode: sess.CurrentPersistence()})
 	}
+}
+
+// matchHerdrWorktree selects the worktree entry for a Herdr pane: exact
+// path.Clean match on paneCwd first (so a linked worktree opened via `claude -w`
+// inside an ordinary workspace wins over the main repo's open_workspace_id),
+// falling back to open_workspace_id when the pane directory is outside any
+// listed worktree path.
+func matchHerdrWorktree(worktrees []herdr.WorktreeInfo, paneCwd, paneWS string) *herdr.WorktreeInfo {
+	if paneCwd != "" {
+		cleanCwd := path.Clean(paneCwd)
+		for i := range worktrees {
+			if worktrees[i].Path != "" && path.Clean(worktrees[i].Path) == cleanCwd {
+				return &worktrees[i]
+			}
+		}
+	}
+	if paneWS != "" {
+		for i := range worktrees {
+			if worktrees[i].OpenWorkspaceID == paneWS {
+				return &worktrees[i]
+			}
+		}
+	}
+	return nil
 }

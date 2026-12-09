@@ -261,7 +261,7 @@ func (s *Server) paneTaskName(sessionID string, pane herdr.Pane, workspace strin
 		return ws, ws
 	}
 	prog, progZh := agentProgram(pane.Agent)
-	if dir := cwdDirName(pane.Cwd); dir != "" {
+	if dir := cwdDirName(pane.WorkCwd()); dir != "" {
 		return prog + " · " + dir, progZh + " · " + dir
 	}
 	return prog, progZh
@@ -290,7 +290,7 @@ func (s *Server) existingConvoTitle(sessionID string, pane herdr.Pane) string {
 	}
 	if isCodexAgent(pane.Agent) {
 		if !codexTitleWaits(pane.Title) {
-			if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.Cwd); thread != "" {
+			if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
 				return thread
 			}
 		}
@@ -321,9 +321,13 @@ func (s *Server) parentTaskName(sessionID, parentPane string) (string, string) {
 		wsLabel[w.ID] = w.Label
 	}
 	paneLabel := map[string]string{}
+	paneFgCwd := map[string]string{}
 	for _, p := range snap.Panes {
 		if p.Label != "" {
 			paneLabel[p.ID] = p.Label
+		}
+		if p.ForegroundCwd != "" {
+			paneFgCwd[p.ID] = p.ForegroundCwd
 		}
 	}
 	for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
@@ -331,6 +335,9 @@ func (s *Server) parentTaskName(sessionID, parentPane string) (string, string) {
 			if p.ID == parentPane {
 				if p.Label == "" {
 					p.Label = paneLabel[p.ID]
+				}
+				if p.ForegroundCwd == "" {
+					p.ForegroundCwd = paneFgCwd[p.ID]
 				}
 				return s.paneTaskName(sessionID, p, wsLabel[p.WorkspaceID])
 			}
