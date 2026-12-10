@@ -48,7 +48,7 @@ const notesHintRe = /^\s*Notes:\s*press\s+n\b/i
 const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
 const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
-const submitRowRe = /^(?:\s*(❯)\s+|\s+)Submit\s*$/
+const submitRowRe = /^(?:\s*(❯)\s+|\s+)(Submit|Next)\s*$/
 const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
 
 const maxContLines = 12
@@ -246,7 +246,7 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 // under each choice that tells of it: there, a choice's further lines are
 // that, not the rest of its words wrapped. A permission prompt has neither.
 const describes = /to navigate|space to toggle/i
-const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$/
+const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$/i
 
 export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
 
@@ -268,7 +268,7 @@ export function footerSupportsDigitKeys(footer: string): boolean {
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
   if (lines.slice(-10).some((l) => describes.test(l))) {
     const q = readMenu(lines, true, false, false, rawFooter)
-    if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit')) return { ...q, asks: true }
+    if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next')) return { ...q, asks: true }
   }
   const m = readMenu(lines, false, codex, wideLabel, rawFooter)
   return { ...(m.out.length || codex ? m : cursorMenu(lines)), asks: false }
@@ -448,7 +448,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         if (sm && (rows.length === 0 || (rows.length === 1 && !rows[0].submit && chatFooterRe.test(rows[0].rawLabel)))) {
           const selected = !!sm[1]
           if (selected) marked++
-          rows.unshift({ key: '↵', label: 'Submit', rawLabel: 'Submit', selected, submit: true })
+          const lbl = sm[2]
+          rows.unshift({ key: '↵', label: lbl, rawLabel: lbl, selected, submit: true })
           seenSubmit = true
           continue
         }

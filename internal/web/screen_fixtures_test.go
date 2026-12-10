@@ -297,7 +297,7 @@ func TestScreenFixturesConsistency(t *testing.T) {
 							t.Fatalf("option[%d] label mismatch: menu_ts=%q menu_enter=%q", i, fe.MenuTS.Options[i].Label, gotGoLbl)
 						}
 						if goOpts[i].Selected {
-							if goOpts[i].Target == "Submit" {
+							if goOpts[i].Target == "Submit" || goOpts[i].Target == "Next" {
 								goCursor = 0
 							} else {
 								goCursor = i + 1

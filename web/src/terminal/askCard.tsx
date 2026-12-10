@@ -122,7 +122,7 @@ function sameLabel(shown: string, asked: string, all: string[], cut = false): bo
 // its words, not carried over).
 // review528-3/4
 export function screenCall(s: Q): ConvoTool | undefined {
-  if (s.partial || s.own === undefined || s.own !== s.options.length || s.options.filter((o) => /^Type something\.?$/.test(o.label)).length !== 1) return undefined
+  if (s.partial || s.own === undefined || s.own !== s.options.length || s.options.filter((o) => /^Type something(?:\s+else)?\.?$/i.test(o.label)).length !== 1) return undefined
   return {
     // (Not which tabs are answered, nor ticks or the cursor: those change as it is answered. review529-1)
     id: 'screen:' + JSON.stringify([s.question, s.multi, s.tabs.map((x) => x.label), s.options.map((o) => [o.label, o.desc ?? ''])]),
@@ -406,7 +406,8 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
   for (;;) {
     const q = at(s)
     if (!sameQ(q, q0, log)) throw new Unsure()
-    if (directDigit && !q.partial && q.tabs.length === 0 && !q.beside) {
+    const cur = q.options.find((o) => o.cursor)?.n
+    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== q.own) {
       try {
         return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
@@ -414,7 +415,6 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
         throw e
       }
     }
-    const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
       try {
@@ -484,6 +484,26 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     }
     if (wantTicked === undefined) wantTicked = !was.ticked
     if (!!was.ticked === wantTicked) return s
+    // When cursor sits on the free-text "Type something else" row or on the
+    // multi-select "Next"/"Submit" row, move the cursor onto option n first so
+    // sending a digit never types into the text input.
+    const cur = q.options.find((o) => o.cursor)?.n
+    if ((q.own !== undefined && cur === q.own) || q.submit?.cursor) {
+      if (moves >= 4) throw new Unsure()
+      const fromRow = q.submit?.cursor ? q.options.length + 1 : cur!
+      const d = n - fromRow
+      if (d === 0) throw new Unsure()
+      const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
+      const targetN = fromRow + (d > 0 ? keys.length : -keys.length)
+      try {
+        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
+        moves++
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+      continue
+    }
     // (That tick turned, the others as they were.)
     const prevOpts = q.options
     try {
@@ -871,13 +891,16 @@ export function ReviewPanel({ shown, digest, target, drive, busy, alive, onAct }
       <div className="convo-ask-q">{t('ask.review')}</div>
       {shown.incomplete && <p className="convo-ask-hint is-warn">{t('ask.incomplete')}</p>}
       {shown.answers.length > 0 && (
-        <dl className="convo-ask-answers">
-          {shown.answers.map((a, i) => (
-            <div key={i}>
-              <dt>{a.question}</dt>
-              <dd>{a.answer}</dd>
-            </div>
-          ))}
+        <dl className={'convo-ask-answers' + (shown.compact ? ' is-compact' : '')}>
+          {shown.answers.map((a, i) => {
+            const unanswered = /^Not answered$/i.test(a.answer.trim())
+            return (
+              <div key={i}>
+                <dt>{shown.compact ? t('ask.reviewHeader', { header: a.question }) : a.question}</dt>
+                <dd className={unanswered ? 'is-unanswered' : undefined}>{unanswered ? t('ask.reviewNotAnswered') : a.answer}</dd>
+              </div>
+            )
+          })}
         </dl>
       )}
       <Choices digest={digest} options={shown.options} busy={busy} onAct={onAct} onPick={(n) => drive((now) => pickReview(withAlive(target, alive), now, n, shown))} />

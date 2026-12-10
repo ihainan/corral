@@ -601,3 +601,71 @@ func TestPaneSendSemRefusesScreenLogCommandMismatch(t *testing.T) {
 		t.Fatalf("expected 0 keys sent to pane, got %v", gotSent)
 	}
 }
+
+func TestPaneSendSemAsk21341CompactReview(t *testing.T) {
+	validScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"  Ask  平台数据 ✔   收藏   Submit",
+		"",
+		"  平台数据:  用到第 4 级",
+		"  收藏:      Not answered",
+		"",
+		"  ❯ 1. Submit answers",
+		"    2. Cancel",
+		"",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+	}, "\n")
+	logJSONL := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_ask_341","name":"AskUserQuestion","input":{"questions":[{"header":"平台数据","question":"推荐系统用到哪一级？","multiSelect":false,"options":[{"label":"用第 2、3 级","description":"推荐"},{"label":"用到第 4 级","description":"全部"}]},{"header":"收藏","question":"要不要新增收藏？","multiSelect":false,"options":[{"label":"不加，有「有用」就够","description":"保持现状"},{"label":"加收藏","description":"新增按钮"}]}]}}]}}` + "\n"
+
+	semValid, ok := convo.ParseClaudePromptSemantic(validScreen)
+	if !ok || semValid.Kind != convo.PromptKindClaudeReview {
+		t.Fatalf("expected validScreen to parse as claude_review, got ok=%v sem=%+v", ok, semValid)
+	}
+	envValid := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		return validScreen
+	})
+	resValid := envValid.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now()),
+		Mode:       "herdr",
+		Socket:     envValid.sock,
+		Pane:       "w1:p1",
+		PID:        envValid.pid,
+		Start:      envValid.start,
+		SID:        envValid.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(semValid, "toolu_ask_341", "1. Submit answers"),
+		LogPath:    envValid.logPath,
+		PromptKind: string(semValid.Kind),
+	})
+	if resValid.Exit != 0 || resValid.KeysSent != 1 {
+		t.Fatalf("valid 2.1.341 compact review reply = %+v, want exit=0 keysSent=1", resValid)
+	}
+
+	// Tampered compact review answer (not one of the question's option labels) must be refused.
+	tamperedScreen := strings.Replace(validScreen, "平台数据:  用到第 4 级", "伪造标题:  用到第 4 级", 1) // a header not in tool_use
+	semTampered, ok := convo.ParseClaudePromptSemantic(tamperedScreen)
+	if !ok || semTampered.Kind != convo.PromptKindClaudeReview {
+		t.Fatalf("expected tamperedScreen to parse for mismatch test, got ok=%v", ok)
+	}
+	envTampered := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		return tamperedScreen
+	})
+	resTampered := envTampered.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now().Add(time.Second)),
+		Mode:       "herdr",
+		Socket:     envTampered.sock,
+		Pane:       "w1:p1",
+		PID:        envTampered.pid,
+		Start:      envTampered.start,
+		SID:        envTampered.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(semTampered, "toolu_ask_341", "1. Submit answers"),
+		LogPath:    envTampered.logPath,
+		PromptKind: string(semTampered.Kind),
+	})
+	if resTampered.Exit != 10 || resTampered.Reason != "prompt_content_mismatch" || resTampered.KeysSent != 0 {
+		t.Fatalf("tampered 2.1.341 compact review = %+v, want exit=10 prompt_content_mismatch keysSent=0", resTampered)
+	}
+}

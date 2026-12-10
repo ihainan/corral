@@ -356,18 +356,20 @@ function isoverlinechrome(i, nr,  j, blanks, nxt) {
   for (j = i + 1; j <= nr; j++) {
     if (isblank(L[j])) { blanks++; if (blanks > 2) return 0; continue }
     nxt = L[j]
-    if (issolidrule(nxt) || nxt ~ /^[ \t]*\342\235\257([ \t]|$)/ || ismultitab(nxt) || islonetab(nxt) || isrevhead(nxt) || isdialogtitle(nxt)) return 1
+    if (issolidrule(nxt) || nxt ~ /^[ \t]*\342\235\257([ \t]|$)/ || ismultitab(nxt) || islonetab(nxt) || isnewmultitab(nxt) || isnewlonetab(nxt) || isrevhead(nxt) || isdialogtitle(nxt)) return 1
     return 0
   }
   return 0
 }
 function ismultitab(s) { return s ~ /^[ \t]*(\342\206\220[ \t]+)?(\342\230\220|\342\230\222|\342\230\221)[ \t]+[^ \t].*[ \t]+(\342\234\224|\342\234\223)[ \t]+Submit([ \t]+\342\206\222)?[ \t]*$/ }
 function islonetab(s) { return s ~ /^[ \t]*(\342\230\220|\342\230\222)[ \t]+[^ \t]/ }
+function isnewmultitab(s) { return s ~ /^[ \t]*Ask[ \t][ \t]+[^ \t].*[ \t][ \t]+Submit[ \t]*$/ }
+function isnewlonetab(s) { return s ~ /^[ \t]*Ask[ \t]+\302\267[ \t]+[^ \t]/ }
 function isopt(s) { return s ~ /^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/ }
 function optnum(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
 function optrest(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
 function optcur(s) { return s ~ /^[ \t]*\342\235\257[ \t]*[0-9][0-9]?\.[ \t]+/ }
-function issubmit(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?Submit[ \t]*$/ }
+function issubmit(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(Submit|Next)[ \t]*$/ }
 function ischat(s) { return s ~ /^[ \t]*([0-9][0-9]?\.[ \t]+)?Chat about this[ \t]*$/ }
 function isrevhead(s) { return s ~ /^[ \t]*Review your answers[ \t]*$/ }
 function isagentrow(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]/ }
@@ -375,7 +377,7 @@ function isagentmain(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|
 function isspinner(s) { return s ~ /^(\*|\302\267|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\275) ([A-Za-z0-9 -]*\342\200\246.*|Waiting for [0-9]+ background (task|agent|shell)s?.*)$/ }
 function ishintseg(p,  lp) {
   lp = tolower(p)
-  return lp ~ /^(enter to (select|confirm|submit)|((\342\206\221|\342\206\223|\342\206\220|\342\206\222|\/)+|tab\/arrow keys|arrow keys)[ \t]+to navigate|tab to (switch questions|amend)|space to toggle|n to add notes|esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in vim)$/
+  return lp ~ /^(enter to (select|confirm|submit)|((\342\206\221|\342\206\223|\342\206\220|\342\206\222|\/)+|tab\/arrow keys|arrow keys)[ \t]+to (navigate|switch)|tab to (switch questions|amend)|space to toggle|n to add notes|esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in vim)$/
 }
 function ishint(s,  t, lt, parts, np, i, p, c) {
   t = trimws(s)
@@ -393,7 +395,7 @@ function ishint(s,  t, lt, parts, np, i, p, c) {
   }
   return c > 0
 }
-function isnavhint(s) { return tolower(s) ~ /(enter to (select|confirm|submit)|to navigate|tab to switch questions)/ }
+function isnavhint(s) { return tolower(s) ~ /(enter to (select|confirm|submit)|to navigate|to switch|space to toggle|tab to switch questions)/ }
 function isbgfoot(s) {
   if (index(s, "\342\235\257") > 0 || isopt(s)) return 0
   if (s ~ /^[ \t]*(\342\217\265|\342\217\270|\? for shortcuts|Tip:[ \t])/) return 1
@@ -451,7 +453,7 @@ END {
       lim = ss - 80; if (lim < 1) lim = 1
       for (i = ss; i >= lim; i--) {
         l = L[i]
-        if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isrevhead(l)) break
+        if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break
         if (isopt(l)) {
           num = optnum(l)
           if (oc == 0) { lnum = num; maxopt = i }
@@ -488,6 +490,15 @@ END {
               if (ismultitab(L[u])) top = u
               break
             }
+          } else if (!rcur) {
+            ntidx = 0; hascol = 0
+            for (j = fopt - 1; j >= rlim; j--) {
+              if (index(L[j], "\342\235\257") > 0) { rcur = 1; break }
+              if (isrule(L[j]) || isboxtop(L[j])) break
+              if (isnewmultitab(L[j])) { ntidx = j; break }
+              if (!isblank(L[j]) && !isscroll(L[j]) && !isboxline(L[j]) && index(L[j], ": ") > 0) hascol = 1
+            }
+            if (!rcur && ntidx > 0 && hascol) top = ntidx
           }
         }
         if (!top && (sawAsk || sawChat)) {
@@ -499,7 +510,7 @@ END {
             if (index(l, "\342\235\257") > 0) { acur = 1; break }
             if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
-          if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]))) top = fnb
+          if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]) || isnewmultitab(L[fnb]) || isnewlonetab(L[fnb]))) top = fnb
         }
       }
     }

@@ -45,8 +45,8 @@ export function cursorRow(text: string): { n: number; rest: string; line: string
 // status bars, Tips, and changing footer hints never cause false refusals.
 // For other prompts (plan / permission amend), known footers, live spinners,
 // blinking bullets, and bottom agent-list ages are normalized.
-const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to navigate|Tab to (?:switch questions|amend)|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: .*)?)$/
-const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|Tab to switch questions/
+const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: .*)?)$/i
+const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions/i
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
 const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
 const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
@@ -55,8 +55,10 @@ const PURE_RULE = /^[ \t]*[─━╌▔]{8,}[ \t]*$/
 const HINT_RULE = /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/
 const MULTI_TAB = /^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const LONE_TAB = /^[ \t]*(?:☐|☒)[ \t]+[^ \t]/
+const NEW_MULTI_TAB = /^[ \t]*Ask[ \t]{2,}[^ \t].*[ \t]{2,}Submit[ \t]*$/
+const NEW_LONE_TAB = /^[ \t]*Ask[ \t]+·[ \t]+[^ \t]/
 const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
-const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?Submit[ \t]*$/
+const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$/
 const CHAT_LINE = /^[ \t]*(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
 const BG_MODE = /^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])/
 const BG_FOOTER = /\d+ background (?:task|agent|shell)s?|\d+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide/
@@ -66,7 +68,7 @@ const isRule = (l: string) => PURE_RULE.test(l) || (HINT_RULE.test(l) && !l.incl
 const isFoot = (l: string): boolean => {
   const t = l.trim()
   if (!t || t.includes('❯')) return false
-  if (t === 'ctrl+g to edit in Vim' || t.startsWith('ctrl+g to edit in Vim · ')) return true
+  if (/^ctrl\+g to edit in Vim(?: · .*)?$/i.test(t)) return true
   const parts = t.split('·').map((p) => p.trim()).filter(Boolean)
   return parts.length > 0 && parts.every((p) => HINT_SEG.test(p))
 }
@@ -154,7 +156,7 @@ export function extractAskRegion(text: string): string[] | null {
   const limit = Math.max(0, scanStart - 80)
   for (let i = scanStart; i >= limit; i--) {
     const l = lines[i]
-    if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l)) break
+    if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l) || NEW_MULTI_TAB.test(l) || NEW_LONE_TAB.test(l)) break
     const m = OPT_LINE.exec(l)
     if (m) {
       const num = Number(m[2])
@@ -210,7 +212,7 @@ export function extractAskRegion(text: string): string[] | null {
     (hitRule || tabLimit === 0) &&
     firstNonBlank >= 0 &&
     nonBlankCount >= 2 &&
-    (MULTI_TAB.test(lines[firstNonBlank]) || LONE_TAB.test(lines[firstNonBlank]))
+    (MULTI_TAB.test(lines[firstNonBlank]) || LONE_TAB.test(lines[firstNonBlank]) || NEW_MULTI_TAB.test(lines[firstNonBlank]) || NEW_LONE_TAB.test(lines[firstNonBlank]))
   ) {
     return lines.slice(firstNonBlank, end + 1)
   }
@@ -412,7 +414,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
 }
 
 // The rows of Claude Code 2.1.312 (as tried: ccprobe5–8.py).
-export const questionOwn = (n: number): OwnRow => ({ n, ready: (r) => /^Type something\.?$/.test(r), keys: [], filled: (t) => t })
+export const questionOwn = (n: number): OwnRow => ({ n, ready: (r) => /^Type something(?:\s+else)?\.?$/i.test(r), keys: [], filled: (t) => t })
 export const permissionAmend = (n: number, yes: boolean): OwnRow => ({
   n,
   ready: (r) => r === (yes ? 'Yes, and tell Claude what to do next' : 'No, and tell Claude what to do differently'),

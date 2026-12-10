@@ -57,7 +57,7 @@ const { choices, promptBlock } = await import('../src/terminal/menu.ts')
 const { readNoticeDialog } = await import('../src/terminal/noticeDialog.ts')
 const { ApiError } = await import('../src/api.ts')
 const { keepShown, steadily, withAlive } = await import('../src/terminal/steadyReply.ts')
-const { askOn, askRefusalText, pickReview, pickWithEnter, screenCall } = await import('../src/terminal/askCard.tsx')
+const { askOn, askRefusalText, pickReview, pickWithEnter, screenCall, submitMulti, toggleTick } = await import('../src/terminal/askCard.tsx')
 
 const failures = []
 const run = async (name, fn) => {
@@ -1729,6 +1729,222 @@ await run('round2-quotedMenuAndHeredocApproval', () => {
   const blkCol0 = promptBlock(heredocCol0Rule)
   assert.ok(blkCol0 && blkCol0.head === 'Bash command')
   assert.ok(blkCol0.lines.some((l) => l.includes("cat <<'EOF' > notes.txt")), `col-0 inner rule truncated command: ${JSON.stringify(blkCol0.lines)}`)
+})
+
+// Claude Code 2.1.340 / 2.1.341 new AskUserQuestion UI fixtures & interactions:
+await run('claude-2.1.341-real-fixtures-and-interactions', async () => {
+  const fixtureDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'testdata', 'screens')
+  const load = (name) => readFileSync(resolve(fixtureDir, name), 'utf8')
+
+  const ask1Dialog = load('real-2.1.341-ask1-dialog.txt')
+  const ask1TypeElse = load('real-2.1.341-ask1-type-else.txt')
+  const askMultiQ1 = load('real-2.1.341-askmulti-q1.txt')
+  const askMultiQ2Multi = load('real-2.1.341-askmulti-q2-multi.txt')
+  const askMultiQ2Own = load('real-2.1.341-askmulti-q2-own.txt')
+  const askMultiQ2Next = load('real-2.1.341-askmulti-q2-next.txt')
+  const longQ1 = load('real-2.1.341-longask-q1.txt')
+  const longQ2 = load('real-2.1.341-longask-q2.txt')
+  const longRevPartial = load('real-2.1.341-longask-review-partial.txt')
+  const longRevAll = load('real-2.1.341-longaskd-review-all.txt')
+  const long340RevAll = load('real-2.1.340-longask-review-all.txt')
+  const cancelled = load('real-2.1.341-longaskd-cancelled.txt')
+
+  // 1. Single question ("Ask · Port") + askOn + screenCall
+  const s1 = readAskScreen(ask1Dialog)
+  assert.equal(s1.kind, 'question')
+  assert.equal(s1.question, 'Which port?')
+  assert.deepEqual(s1.tabs, [])
+  assert.equal(s1.own, 3)
+  assert.equal(s1.multi, false)
+  assert.ok(screenCall(s1), 'screenCall should accept Type something else')
+  const ask1Call = {
+    id: 'toolu_ask1',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Port',
+        question: 'Which port?',
+        multi: false,
+        options: [
+          { label: '8080', description: 'The usual' },
+          { label: '3000', description: "Node's" },
+        ],
+      },
+    ],
+  }
+  assert.equal(askOn(ask1Call, s1), 0)
+
+  // pickWithEnter when cursor is on Type something else must NOT send direct digit '2'
+  // (would type '2' into the input box); it must navigate with up + enter instead.
+  const s1Own = readAskScreen(ask1TypeElse)
+  assert.equal(s1Own.kind, 'question')
+  assert.equal(s1Own.options.find((o) => o.cursor)?.n, 3)
+  const sent1 = []
+  let cur1 = ask1TypeElse
+  const target1 = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: cur1, digest: 'd-' + sent1.length, instance_id: 'toolu_ask1' }),
+    reply: async (b) => {
+      sent1.push(b.keys)
+      if (b.keys.includes('up')) {
+        cur1 = ask1Dialog.replace('❯ 1. 8080', '  1. 8080').replace('  2. 3000', '❯ 2. 3000')
+      } else if (b.keys.includes('enter')) {
+        cur1 = cancelled
+      }
+    },
+  }
+  await pickWithEnter(target1, { text: ask1TypeElse, digest: 'd0', instance_id: 'toolu_ask1' }, s1Own, 2, { call: ask1Call, index: 0 }, true)
+  assert.deepEqual(sent1, [['up'], ['enter']], 'pickWithEnter on Type something else must move off input row before confirming')
+
+  // 2. Multi-question Q1 & Q2 (multi-select with Next row)
+  const multiCall = {
+    id: 'toolu_multi',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Database',
+        question: 'Which database should the service use?',
+        multi: false,
+        options: [
+          { label: 'PostgreSQL', description: 'Relational, strong consistency' },
+          { label: 'SQLite', description: 'One file, no server' },
+          { label: 'Redis', description: 'In memory' },
+        ],
+      },
+      {
+        header: 'Features',
+        question: 'Which features should be on at launch?',
+        multi: true,
+        options: [
+          { label: 'Search', description: 'Full-text search' },
+          { label: 'Export', description: 'CSV and JSON export' },
+          { label: 'Webhooks', description: 'Call out on changes' },
+        ],
+      },
+    ],
+  }
+  const sm1 = readAskScreen(askMultiQ1)
+  assert.equal(askOn(multiCall, sm1), 0)
+  const sm2 = readAskScreen(askMultiQ2Multi)
+  assert.equal(sm2.kind, 'question')
+  assert.equal(sm2.multi, true)
+  assert.equal(sm2.own, 4)
+  assert.deepEqual(sm2.submit, { cursor: false, label: 'Next' })
+  assert.equal(askOn(multiCall, sm2), 1)
+  assert.deepEqual(
+    sm2.options.map((o) => ({ n: o.n, ticked: o.ticked })),
+    [
+      { n: 1, ticked: true },
+      { n: 2, ticked: false },
+      { n: 3, ticked: true },
+      { n: 4, ticked: false },
+    ],
+  )
+
+  // toggleTick from cursor on "4. [ ] Type something else" must move off input row first, then toggle option 2.
+  const sm2Own = readAskScreen(askMultiQ2Own)
+  assert.equal(sm2Own.kind, 'question')
+  assert.equal(sm2Own.options.find((o) => o.cursor)?.n, 4)
+  const sentToggle = []
+  let curToggle = askMultiQ2Own
+  const targetToggle = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: curToggle, digest: 'dt-' + sentToggle.length, instance_id: 'toolu_multi' }),
+    reply: async (b) => {
+      sentToggle.push(b.keys)
+      if (b.keys.includes('up')) {
+        curToggle = askMultiQ2Multi.replace('❯ 1. [✔] Search', '  1. [✔] Search').replace('  2. [ ] Export', '❯ 2. [ ] Export')
+      } else if (b.keys.includes('2')) {
+        curToggle = curToggle.replace('❯ 2. [ ] Export', '❯ 2. [✔] Export')
+      }
+    },
+  }
+  await toggleTick(targetToggle, { text: askMultiQ2Own, digest: 'dt0', instance_id: 'toolu_multi' }, sm2Own, 2, { call: multiCall, index: 1 })
+  assert.deepEqual(sentToggle, [['up', 'up'], ['2']], 'toggleTick must move off Type something else before sending digit')
+
+  // submitMulti navigates down to "Next" and presses Enter to reach compact review.
+  const sentSub = []
+  let curSub = askMultiQ2Multi
+  const targetSub = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: curSub, digest: 'ds-' + sentSub.length, instance_id: 'toolu_multi' }),
+    reply: async (b) => {
+      sentSub.push(b.keys)
+      if (b.keys.every((k) => k === 'down')) {
+        curSub = askMultiQ2Next
+      } else if (b.keys.includes('enter')) {
+        curSub = longRevAll
+      }
+    },
+  }
+  const afterNext = await submitMulti(targetSub, { text: askMultiQ2Multi, digest: 'ds0', instance_id: 'toolu_multi' }, sm2, { call: multiCall, index: 1 })
+  assert.deepEqual(sentSub, [['down', 'down', 'down', 'down'], ['enter']])
+  assert.equal(readAskScreen(afterNext.text).kind, 'review')
+
+  // 3. Long wrapped Chinese questions + compact review (partial & all, 2.1.340 & 2.1.341)
+  const sq1 = readAskScreen(longQ1)
+  const sq2 = readAskScreen(longQ2)
+  assert.equal(sq1.kind, 'question')
+  assert.equal(sq2.kind, 'question')
+  assert.deepEqual(sq2.tabs, [
+    { label: '平台数据', answered: true },
+    { label: '收藏', answered: false },
+  ])
+
+  const rPart = readAskScreen(longRevPartial)
+  assert.equal(rPart.kind, 'review')
+  assert.equal(rPart.compact, true)
+  assert.equal(rPart.incomplete, true)
+  assert.equal(reviewAsDrawn(rPart), true)
+  assert.deepEqual(rPart.answers, [
+    { question: '平台数据', answer: 'Not answered' },
+    { question: '收藏', answer: '不加，有「有用」就够' },
+  ])
+
+  for (const raw of [longRevAll, long340RevAll]) {
+    const rAll = readAskScreen(raw)
+    assert.equal(rAll.kind, 'review')
+    assert.equal(rAll.compact, true)
+    assert.equal(rAll.incomplete, false)
+    assert.equal(reviewAsDrawn(rAll), true)
+    assert.deepEqual(rAll.answers, [
+      { question: '平台数据', answer: '用到第 4 级' },
+      { question: '收藏', answer: '不加，有「有用」就够' },
+    ])
+  }
+
+  // pickReview selects Cancel (option 2) via down + enter on compact review.
+  const sentRev = []
+  let curRev = longRevPartial
+  const targetRev = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: curRev, digest: 'dr-' + sentRev.length, instance_id: 'toolu_long' }),
+    reply: async (b) => {
+      sentRev.push(b.keys)
+      if (b.keys.includes('down')) {
+        curRev = longRevPartial.replace('❯ 1. Submit answers', '  1. Submit answers').replace('  2. Cancel', '❯ 2. Cancel')
+      } else if (b.keys.includes('enter')) {
+        curRev = cancelled
+      }
+    },
+  }
+  await pickReview(targetRev, { text: longRevPartial, digest: 'dr0', instance_id: 'toolu_long' }, 2, rPart)
+  assert.deepEqual(sentRev, [['down'], ['enter']])
+
+  // Cancelled screen is rejected as unknown.
+  assert.equal(readAskScreen(cancelled).kind, 'unknown')
+  assert.deepEqual(choices(cancelled, 'claude'), [])
+
+  // i18n keys for compact review header & unanswered text exist in both zh and en.
+  const i18nSrc = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'i18n.ts'), 'utf8')
+  assert.match(i18nSrc, /'ask\.reviewHeader':\s*'\{header\}：'/, 'zh ask.reviewHeader missing')
+  assert.match(i18nSrc, /'ask\.reviewHeader':\s*'\{header\}:'/, 'en ask.reviewHeader missing')
+  assert.match(i18nSrc, /'ask\.reviewNotAnswered':\s*'未回答'/, 'zh ask.reviewNotAnswered missing')
+  assert.match(i18nSrc, /'ask\.reviewNotAnswered':\s*'Not answered'/, 'en ask.reviewNotAnswered missing')
 })
 
 if (failures.length) {

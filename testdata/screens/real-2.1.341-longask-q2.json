@@ -1,0 +1,38 @@
+{
+  "name": "real-2.1.341-longask-q2",
+  "description": "Real Claude Code 2.1.341 long wrapped Chinese Q2 after Q1 answered",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "平台数据",
+      "answered": true
+    },
+    {
+      "label": "收藏",
+      "answered": false
+    }
+  ],
+  "question": "繁星没有「收藏」功能。要不要新增一个「收藏」（文章页一个按钮，「我的」里能看到收藏列表），并作为推荐信号？",
+  "options": [
+    {
+      "n": 1,
+      "label": "不加，有「有用」就够",
+      "cursor": true,
+      "desc": "保持现状"
+    },
+    {
+      "n": 2,
+      "label": "加收藏",
+      "cursor": false,
+      "desc": "新增按钮"
+    },
+    {
+      "n": 3,
+      "label": "Type something else",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}
