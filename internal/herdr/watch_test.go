@@ -88,6 +88,7 @@ func (r *logRecorder) waitFor(t *testing.T, timeout time.Duration, pred func([]c
 }
 
 func TestWatcherLogsFailuresAndRecovery(t *testing.T) {
+	roomyWatchSlots(t)
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
 	var attempt atomic.Int32
 	subscribed := make(chan struct{})
@@ -1206,6 +1207,19 @@ func TestWatcherReconnectAfterStreamBreakDoesNotAwaitSlot(t *testing.T) {
 	}
 }
 
+// roomyWatchSlots lifts the per-connection watch-channel limit for a test that
+// is not about slot accounting. A closed channel hands its slot back only once
+// its close has gone out, asynchronously; these tests retry and reconnect within
+// milliseconds (production waits 250ms to 1s), so on a loaded machine the
+// previous subscription and the last refresh can still hold both default slots
+// and the next dial is refused as busy: an extra loss the test did not cause.
+func roomyWatchSlots(t *testing.T) {
+	t.Helper()
+	old := sshx.MaxWatchPerConn
+	sshx.MaxWatchPerConn = 64
+	t.Cleanup(func() { sshx.MaxWatchPerConn = old })
+}
+
 type fakeClock struct {
 	mu     sync.Mutex
 	cur    time.Time
@@ -1258,6 +1272,7 @@ func (f *fakeClock) recordedWaits() []time.Duration {
 // Saturating all Aux slots must not block Watcher subscribe or refresh,
 // because Watcher uses the separate Watch channel quota.
 func TestWatcherNotBlockedWhenAuxQuotaFull(t *testing.T) {
+	roomyWatchSlots(t)
 	oldMax := sshx.MaxAuxPerConn
 	sshx.MaxAuxPerConn = 2
 	defer func() { sshx.MaxAuxPerConn = oldMax }()
@@ -1373,6 +1388,7 @@ func TestWatcherNotBlockedWhenAuxQuotaFull(t *testing.T) {
 // Consecutive refresh failures lasting 5 seconds while the event subscription
 // stays alive must recover without calling OnLost or logging Warn.
 func TestWatcherRefreshTransientFailureRecoversWithoutLost(t *testing.T) {
+	roomyWatchSlots(t)
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
 	fc := newFakeClock()
 	t0 := fc.now()
@@ -1514,6 +1530,7 @@ func TestWatcherRefreshTransientFailureRecoversWithoutLost(t *testing.T) {
 // Consecutive refresh failures exceeding 20 seconds while subscribed must
 // trigger OnLost and log Warn with step=refresh.
 func TestWatcherRefreshFailsPast20sTriggersLost(t *testing.T) {
+	roomyWatchSlots(t)
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
 	fc := newFakeClock()
 	var snapCalls atomic.Int32
@@ -1607,6 +1624,9 @@ func TestWatcherRefreshFailsPast20sTriggersLost(t *testing.T) {
 		t.Fatal("OnLost fired before 20s refresh retry window elapsed")
 	}
 	if lostCalls.Load() != 1 {
+		for _, r := range recs {
+			t.Logf("log: %s %s %v", r.Level, r.Msg, r.Attrs)
+		}
 		t.Fatalf("OnLost calls = %d, want 1", lostCalls.Load())
 	}
 	wantWaits := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 5 * time.Second}
@@ -1652,6 +1672,7 @@ func TestWatcherRefreshFailsPast20sTriggersLost(t *testing.T) {
 // If the event subscription stream breaks while refresh is waiting to retry,
 // the watcher must report stream loss immediately rather than waiting 20s.
 func TestWatcherStreamBreakDuringRefreshRetryTriggersLostImmediately(t *testing.T) {
+	roomyWatchSlots(t)
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
 	fc := newFakeClock()
 	var snapCalls atomic.Int32
