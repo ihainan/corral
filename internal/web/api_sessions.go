@@ -2052,7 +2052,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 	// Until the page says otherwise, an open socket counts as someone watching
 	// (for notifications: the owner's windows only).
 	if watcher == 0 {
-		s.vis.set(sess.ID, me, true)
+		if s.vis.set(sess.ID, me, true) {
+			s.herdrCmds.onViewerActive(sess.OwnerID, sess.HostID)
+		}
 		defer s.vis.drop(sess.ID, me)
 	}
 	// Registered before this check, so a sign-out racing with us is caught either way.
@@ -2376,7 +2378,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				default:
 				}
 			case "visible":
-				s.vis.set(sess.ID, me, m.Visible)
+				if s.vis.set(sess.ID, me, m.Visible) {
+					s.herdrCmds.onViewerActive(sess.OwnerID, sess.HostID)
+				}
 			case "gen":
 				if m.Gen > clientGen {
 					clientGen = m.Gen

@@ -35,13 +35,24 @@ type visibility struct {
 	seen map[string]map[*liveSocket]bool
 }
 
-func (v *visibility) set(sessionID string, ls *liveSocket, visible bool) {
+func (v *visibility) set(sessionID string, ls *liveSocket, visible bool) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.seen == nil {
+		v.seen = map[string]map[*liveSocket]bool{}
+	}
+	wasWatched := false
+	for _, on := range v.seen[sessionID] {
+		if on {
+			wasWatched = true
+			break
+		}
+	}
 	if v.seen[sessionID] == nil {
 		v.seen[sessionID] = map[*liveSocket]bool{}
 	}
 	v.seen[sessionID][ls] = visible
+	return visible && !wasWatched
 }
 
 func (v *visibility) drop(sessionID string, ls *liveSocket) {
