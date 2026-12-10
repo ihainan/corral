@@ -1730,11 +1730,13 @@ type tmuxNotifyDedupKey struct {
 type tmuxWatchManager struct {
 	s *Server
 
-	mu         sync.Mutex
-	closed     bool
-	hosts      map[tmuxHostKey]*tmuxHostWatcher
-	sessToHost map[string]*tmuxHostWatcher
-	notified   map[tmuxNotifyDedupKey]time.Time
+	mu               sync.Mutex
+	closed           bool
+	hosts            map[tmuxHostKey]*tmuxHostWatcher
+	sessToHost       map[string]*tmuxHostWatcher
+	notified         map[tmuxNotifyDedupKey]time.Time
+	takenCompact     map[string]string
+	takenCompactFail map[string]string
 
 	// Test hooks (nil/zero in production).
 	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
@@ -1798,6 +1800,38 @@ func (m *tmuxWatchManager) claimNotify(ownerID, hostID int64, serverPID, paneID 
 		return false
 	}
 	m.notified[k] = now
+	return true
+}
+
+func (m *tmuxWatchManager) claimCompact(ownerID, hostID int64, sid, key string) bool {
+	return m.claimTmuxMarker(&m.takenCompact, ownerID, hostID, sid, key)
+}
+
+func (m *tmuxWatchManager) claimCompactFail(ownerID, hostID int64, sid, key string) bool {
+	return m.claimTmuxMarker(&m.takenCompactFail, ownerID, hostID, sid, key)
+}
+
+func (m *tmuxWatchManager) claimTmuxMarker(storeMap *map[string]string, ownerID, hostID int64, sid, key string) bool {
+	if m == nil || sid == "" || key == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if *storeMap == nil {
+		*storeMap = map[string]string{}
+	}
+	scope := fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, strings.ToLower(sid))
+	if (*storeMap)[scope] == key {
+		return false
+	}
+	if len(*storeMap) > maxBgTaken {
+		for k := range *storeMap {
+			if k != scope && len(*storeMap) > maxBgTaken {
+				delete(*storeMap, k)
+			}
+		}
+	}
+	(*storeMap)[scope] = key
 	return true
 }
 

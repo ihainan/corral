@@ -12,6 +12,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -59,11 +60,13 @@ type turnOutcome struct {
 	said          string
 	failKind      string
 	interrupted   bool
+	compactOnly   bool
 	hasUserTurn   bool
 	checkedNoUser bool
 	round         int64
 	userID        string
 	interruptEv   doneDecisionEvidence
+	compactEv     doneDecisionEvidence
 	noUserEv      doneDecisionEvidence
 }
 
@@ -78,6 +81,15 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 			}
 			if out.interrupted && out.interruptEv == (doneDecisionEvidence{}) {
 				out.interruptEv = doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    out.round,
+					Source:   "turn_outcome_hook",
+				}
+			}
+			if out.compactOnly && out.compactEv == (doneDecisionEvidence{}) {
+				out.compactEv = doneDecisionEvidence{
 					LiveRead: true,
 					Complete: true,
 					Positive: true,
@@ -108,6 +120,13 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
 			return turnOutcome{failKind: fk, round: round}
 		}
+		if ev := p.compactOnlyEvidence(tr.Pane.ID, round); ev.Positive {
+			return turnOutcome{
+				compactOnly: true,
+				round:       round,
+				compactEv:   ev,
+			}
+		}
 		if t := p.said(tr.Pane.ID, round); t != "" {
 			return turnOutcome{said: t, round: round}
 		}
@@ -122,9 +141,56 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 		out = s.codexTurnOutcomeForPane(sess, tr.Pane, round)
 	} else if isDevinAgent(tr.Pane.Agent) {
 		out = s.devinTurnOutcomeForPane(sess, tr.Pane, round)
+	} else if isClaudeAgent(tr.Pane.Agent) && sess.CurrentPersistence() == store.PersistTmux {
+		out = s.claudeTmuxTurnOutcomeForPane(sess, tr.Pane, round)
 	}
 	out.round = round
 	return out
+}
+
+// claudeTmuxTurnOutcomeForPane performs a live host read of a tmux Claude Code
+// pane's JSONL log tail to detect compaction-only turns (suppressing false Done
+// alerts) and compaction failures (sending a failed alert). Because tmux does
+// not run a persistent bgProber, deduplication of compaction markers is
+// enforced via s.tmuxWatch.claimCompact / claimCompactFail.
+func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
+	sid := strings.ToLower(strings.TrimSpace(agentSession(pane)))
+	if !convoUUID.MatchString(sid) {
+		return turnOutcome{round: round}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
+	defer cancel()
+	out, err := sshx.Output(ctx, sess.Client(), bgTailCommand([]string{sid}, bgTail), bgTail+256)
+	if err != nil {
+		return turnOutcome{round: round}
+	}
+	got := parseBgTails(out)
+	r, ok := got[sid]
+	if !ok || r.readErr {
+		return turnOutcome{round: round}
+	}
+	if r.compactFailed != "" {
+		if s.tmuxWatch.claimCompactFail(sess.OwnerID, sess.HostID, sid, bgCompactFailKey(r)) {
+			return turnOutcome{failKind: r.compactFailed, round: round}
+		}
+		return turnOutcome{round: round}
+	}
+	if r.compactOnly {
+		if s.tmuxWatch.claimCompact(sess.OwnerID, sess.HostID, sid, bgCompactKey(r)) {
+			return turnOutcome{
+				compactOnly: true,
+				round:       round,
+				compactEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "claude_tmux_live_tail",
+				},
+			}
+		}
+	}
+	return turnOutcome{round: round}
 }
 
 func (s *Server) devinDBAndSIDOfPane(sess *term.Session, pane herdr.Pane) (db, sid string) {

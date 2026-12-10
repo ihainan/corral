@@ -1478,6 +1478,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 							return
 						}
 					}
+					if outcome.compactOnly {
+						if s.maySuppressDone(sess.ID, tr.Pane.ID, round, outcome.compactEv) {
+							s.replaceAlert(sess.OwnerID, al, note, false)
+							return
+						}
+					}
 					if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
 						s.replaceAlert(sess.OwnerID, al, note, false)
 						return
@@ -1667,6 +1673,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			if outcome.interrupted {
 				if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+					return
+				}
+			}
+			if outcome.compactOnly {
+				if s.maySuppressDone(sess.ID, tr.Pane.ID, round, outcome.compactEv) {
 					return
 				}
 			}

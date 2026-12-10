@@ -75,6 +75,7 @@ type bgPane struct {
 	failed      string        // the API error the turn read ended on (see failedIn)
 	failedFresh bool          // true only when failed is proven to belong to this turn (via prior UUID or turnStart baseline)
 	interrupted bool          // true when the latest turn ended via user interrupt ("[Request interrupted by user...]")
+	compactOnly bool          // true when the latest turn was purely context compaction (suppress Done)
 	liveRead    bool          // true ONLY after probe() performed an actual live host log read for readRound
 	readRound   int64         // the exact round number whose live host log read produced the above fields
 	sawIdle     bool          // true once StatusIdle was observed after this pane's Done round
@@ -91,6 +92,13 @@ type bgProber struct {
 	// not mistake the previous round's interrupt for its own while waiting for
 	// its new turn_duration record to flush.
 	takenInterrupt map[string]string
+	// takenCompact: agent session → key of the last compaction marker already
+	// consumed by a suppressed round, so a single compact_boundary / idle
+	// informational row can suppress at most one round.
+	takenCompact map[string]string
+	// takenCompactFail: agent session → key of the last compaction failure row
+	// already reported for a round.
+	takenCompactFail map[string]string
 	// workSince: pane → when this watcher last saw the pane enter working,
 	// used as a baseline on the very first probe before taken has a prior UUID.
 	workSince map[string]time.Time
@@ -107,6 +115,9 @@ type bgProber struct {
 	// onInterrupt: invoked after a live probe confirms an interrupt for round,
 	// routing through the server's whitelist gate (mayMarkRoundInterrupted).
 	onInterrupt func(pane string, round int64, ev doneDecisionEvidence)
+	// onCompact: invoked after a live probe confirms a compaction-only round,
+	// routing through the server's whitelist gate (maySuppressDone).
+	onCompact func(pane string, round int64, ev doneDecisionEvidence)
 }
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
@@ -121,13 +132,19 @@ type bgRecord struct {
 	interrupted        bool      // (true when the latest turn ended via user interrupt)
 	interruptUUID      string    // (uuid of the interrupt marker row, when present)
 	interruptAfterTurn bool      // (true when the interrupt marker appears after the latest turn_duration record in log order)
+	compactOnly        bool      // (true when the latest activity is context compaction only, with no reply/prompt/error)
+	compactUUID        string    // (uuid of the compact_boundary or idle informational marker row)
+	compactAfterTurn   bool      // (true when the compaction appears after the latest turn_duration record, or none present)
+	compactFailed      string    // (failKind when a compaction ended with stderr or an API error)
+	compactFailUUID    string    // (uuid of the compaction failure row)
+	compactFailAfter   bool      // (true when the compaction failure appears after the latest turn_duration record, or none present)
 	readErr            bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
 
 func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord, error)) *bgProber {
-	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, takenCompact: map[string]string{}, takenCompactFail: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
 }
 
 // consider: pane's agent is in status (in round, of agent session session):
@@ -293,6 +310,28 @@ func (p *bgProber) interruptedEvidence(pane string, round int64) doneDecisionEvi
 	}
 }
 
+// compactOnlyEvidence returns honest whitelist evidence for a Claude Code
+// compaction-only round detected by bgProber. LiveRead is true ONLY when
+// once() actually performed a live host log read for this exact round
+// (b.liveRead && b.readRound == round && b.round == round && round > 0);
+// any in-memory or reused state reports LiveRead=false.
+func (p *bgProber) compactOnlyEvidence(pane string, round int64) doneDecisionEvidence {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || b.state == bgChecking || !b.compactOnly {
+		return doneDecisionEvidence{}
+	}
+	live := b.liveRead && round > 0 && b.readRound == round && b.round == round
+	return doneDecisionEvidence{
+		LiveRead: live,
+		Complete: live,
+		Positive: b.compactOnly,
+		Round:    b.readRound,
+		Source:   "claude_bg_prober_compact",
+	}
+}
+
 func (p *bgProber) setBack(f func(pane string)) {
 	p.mu.Lock()
 	p.back = f
@@ -308,6 +347,12 @@ func (p *bgProber) setPoke(f func()) {
 func (p *bgProber) setOnInterrupt(f func(pane string, round int64, ev doneDecisionEvidence)) {
 	p.mu.Lock()
 	p.onInterrupt = f
+	p.mu.Unlock()
+}
+
+func (p *bgProber) setOnCompact(f func(pane string, round int64, ev doneDecisionEvidence)) {
+	p.mu.Lock()
+	p.onCompact = f
 	p.mu.Unlock()
 }
 
@@ -407,6 +452,7 @@ func (p *bgProber) once(ctx context.Context) {
 	}
 	var backs []string
 	var interrupts []bgIntEv
+	var compacts []bgIntEv
 	p.mu.Lock()
 	now = time.Now()
 	for pane, b := range due {
@@ -434,6 +480,12 @@ func (p *bgProber) once(ctx context.Context) {
 		if p.takenInterrupt == nil {
 			p.takenInterrupt = map[string]string{}
 		}
+		if p.takenCompact == nil {
+			p.takenCompact = map[string]string{}
+		}
+		if p.takenCompactFail == nil {
+			p.takenCompactFail = map[string]string{}
+		}
 		intKey := bgInterruptKey(r)
 		// Determine interrupt freshness strictly by log-internal ordering and
 		// UUIDs (never comparing remote log timestamps against gateway clock):
@@ -444,6 +496,51 @@ func (p *bgProber) once(ctx context.Context) {
 		freshInterrupt := r.interrupted &&
 			(intKey == "" || p.takenInterrupt[b.session] != intKey) &&
 			(r.uuid == "" || r.interruptAfterTurn || !have || r.uuid != was)
+		compactKey := bgCompactKey(r)
+		freshCompact := b.state == bgChecking && r.compactOnly &&
+			(compactKey == "" || p.takenCompact[b.session] != compactKey) &&
+			(r.uuid == "" || r.compactAfterTurn || !have || r.uuid != was)
+		compactFailKey := bgCompactFailKey(r)
+		freshCompactFail := b.state == bgChecking && r.compactFailed != "" &&
+			(compactFailKey == "" || p.takenCompactFail[b.session] != compactFailKey) &&
+			(r.uuid == "" || r.compactFailAfter || !have || r.uuid != was)
+		applyCompactFail := func() {
+			if compactFailKey != "" {
+				p.takenCompactFail[b.session] = compactFailKey
+			}
+			if r.uuid != "" && !have {
+				p.taken[b.session] = r.uuid
+			}
+			changed = changed || b.state != bgNone || b.failed != r.compactFailed || b.compactOnly
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = bgNone, 0, "", r.compactFailed, true, false, false
+			b.liveRead, b.readRound = true, b.round
+			b.due = now.Add(bgRecheck)
+			b.settle()
+		}
+		applyCompactOnly := func() {
+			if compactKey != "" {
+				p.takenCompact[b.session] = compactKey
+			}
+			if r.uuid != "" && !have {
+				p.taken[b.session] = r.uuid
+			}
+			changed = changed || !b.compactOnly || b.state != bgNone || b.failed != ""
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = bgNone, 0, "", "", false, false, true
+			b.liveRead, b.readRound = true, b.round
+			b.due = now.Add(bgRecheck)
+			b.settle()
+			compacts = append(compacts, bgIntEv{
+				pane:  pane,
+				round: b.round,
+				ev: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    b.round,
+					Source:   "claude_bg_prober_compact",
+				},
+			})
+		}
 		switch {
 		case err != nil || !ok || r.readErr || r.uuid == "":
 			if err == nil && ok && !r.readErr && freshInterrupt {
@@ -451,7 +548,7 @@ func (p *bgProber) once(ctx context.Context) {
 					p.takenInterrupt[b.session] = intKey
 				}
 				changed = changed || !b.interrupted || b.state != bgNone
-				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = bgNone, 0, "", "", false, true, false
 				b.liveRead, b.readRound = true, b.round
 				b.due = now.Add(bgRecheck)
 				b.settle()
@@ -466,6 +563,14 @@ func (p *bgProber) once(ctx context.Context) {
 						Source:   "claude_bg_prober",
 					},
 				})
+				continue
+			}
+			if err == nil && ok && !r.readErr && freshCompactFail {
+				applyCompactFail()
+				continue
+			}
+			if err == nil && ok && !r.readErr && freshCompact {
+				applyCompactOnly()
 				continue
 			}
 			if err == nil && ok && !r.readErr {
@@ -489,7 +594,7 @@ func (p *bgProber) once(ctx context.Context) {
 					p.takenInterrupt[b.session] = intKey
 				}
 				changed = changed || !b.interrupted || b.state != bgNone
-				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = bgNone, 0, "", "", false, true, false
 				b.liveRead, b.readRound = true, b.round
 				b.due = now.Add(bgRecheck)
 				b.settle()
@@ -506,6 +611,14 @@ func (p *bgProber) once(ctx context.Context) {
 				})
 				continue
 			}
+			if freshCompactFail {
+				applyCompactFail()
+				continue
+			}
+			if freshCompact {
+				applyCompactOnly()
+				continue
+			}
 			b.tries++ // (the last turn's: this one's not written yet)
 			if b.tries >= bgTries {
 				b.state = bgUnknown
@@ -517,11 +630,25 @@ func (p *bgProber) once(ctx context.Context) {
 		case b.state == bgRunning && have && r.uuid == was:
 			b.due = now.Add(bgRecheck)
 		default:
+			if freshCompactFail && r.compactFailAfter {
+				applyCompactFail()
+				continue
+			}
+			if freshCompact && r.compactAfterTurn {
+				applyCompactOnly()
+				continue
+			}
 			p.taken[b.session] = r.uuid
 			if freshInterrupt && intKey != "" {
 				p.takenInterrupt[b.session] = intKey
 			} else if !r.interrupted {
 				delete(p.takenInterrupt, b.session)
+			}
+			if !r.compactOnly {
+				delete(p.takenCompact, b.session)
+			}
+			if r.compactFailed == "" {
+				delete(p.takenCompactFail, b.session)
 			}
 			state := bgNone
 			if r.n > 0 {
@@ -536,8 +663,8 @@ func (p *bgProber) once(ctx context.Context) {
 			// or we recorded turnStart and the record carries a timestamp at/after it,
 			// AND no newer turn messages appear after the turn_duration record.
 			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
-			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || freshInterrupt != b.interrupted
-			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = state, r.n, r.said, r.failed, fresh, freshInterrupt
+			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || freshInterrupt != b.interrupted || b.compactOnly
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = state, r.n, r.said, r.failed, fresh, freshInterrupt, false
 			b.liveRead, b.readRound = true, b.round
 			b.due = now.Add(bgRecheck)
 			b.settle()
@@ -558,29 +685,36 @@ func (p *bgProber) once(ctx context.Context) {
 	}
 	// (Kept across turns, the pane at work meanwhile: what tells this turn's
 	// record from the last. Bounded: one of those no pane is of goes.)
-	if len(p.taken) > maxBgTaken {
+	if len(p.taken) > maxBgTaken || len(p.takenInterrupt) > maxBgTaken || len(p.takenCompact) > maxBgTaken || len(p.takenCompactFail) > maxBgTaken {
 		live := map[string]bool{}
 		for _, b := range p.panes {
 			live[b.session] = true
 		}
-		for s := range p.taken {
-			if !live[s] && len(p.taken) > maxBgTaken {
-				delete(p.taken, s)
+		pruneTaken := func(m map[string]string) {
+			if len(m) <= maxBgTaken {
+				return
 			}
-		}
-		if len(p.takenInterrupt) > maxBgTaken {
-			for s := range p.takenInterrupt {
-				if !live[s] && len(p.takenInterrupt) > maxBgTaken {
-					delete(p.takenInterrupt, s)
+			for s := range m {
+				if !live[s] && len(m) > maxBgTaken {
+					delete(m, s)
 				}
 			}
 		}
+		pruneTaken(p.taken)
+		pruneTaken(p.takenInterrupt)
+		pruneTaken(p.takenCompact)
+		pruneTaken(p.takenCompactFail)
 	}
-	poke, back, onInt := p.poke, p.back, p.onInterrupt
+	poke, back, onInt, onCmp := p.poke, p.back, p.onInterrupt, p.onCompact
 	p.mu.Unlock()
 	if onInt != nil {
 		for _, it := range interrupts {
 			onInt(it.pane, it.round, it.ev)
+		}
+	}
+	if onCmp != nil {
+		for _, cm := range compacts {
+			onCmp(cm.pane, cm.round, cm.ev)
 		}
 	}
 	if changed && poke != nil {
@@ -774,6 +908,13 @@ func parseBgTails(out []byte) map[string]bgRecord {
 		rec.interrupted = intFound
 		rec.interruptUUID = intUUID
 		rec.interruptAfterTurn = intFound && (at < 0 || intIdx > at)
+		ci := compactStatusIn(lines, at)
+		rec.compactOnly = ci.compactOnly
+		rec.compactUUID = ci.compactUUID
+		rec.compactAfterTurn = ci.afterTurn
+		rec.compactFailed = ci.failKind
+		rec.compactFailUUID = ci.failUUID
+		rec.compactFailAfter = ci.afterTurn
 		rec.model = modelIn(lines)
 		got[sid] = rec
 	}
@@ -928,7 +1069,8 @@ func hasTurnActivityAfter(lines [][]byte) bool {
 // failedIn: the kind of the API error a turn ended on, of lines (a log's
 // end up to the turn's record) — where the last of the agent's messages
 // since the person's last is one Claude Code wrote for an error
-// (isApiErrorMessage: a rate limit, the server's error, a login gone).
+// (isApiErrorMessage: a rate limit, the server's error, a login gone), or a
+// compaction turn ended on <local-command-stderr> or an API error.
 // One it went on past (retried, answered) is not; nor a subagent's. ""
 // where none; "unknown" for a kind not named as one.
 func failedIn(lines [][]byte) string {
@@ -956,6 +1098,9 @@ func failedIn(lines [][]byte) string {
 			if !r.APIErr {
 				return ""
 			}
+			if compactOnlyContextBefore(lines[:i]) {
+				return "compact_failed"
+			}
 			if !errorKind.MatchString(r.Kind) {
 				return "unknown"
 			}
@@ -963,25 +1108,437 @@ func failedIn(lines [][]byte) string {
 		case "user":
 			// (The person's own words: the turn is of after them. A tool's
 			// result, or a line Claude Code wrote itself, is looked past.)
+			text, hasText, _ := claudeUserContent(r.Message.Content)
+			if hasText && hasLocalCommandStderr(text) {
+				if compactOnlyContextBefore(lines[:i]) {
+					return "compact_failed"
+				}
+				return ""
+			}
 			if r.Meta {
 				continue
 			}
-			var words string
-			if json.Unmarshal(r.Message.Content, &words) == nil && words != "" {
+			if hasText {
 				return ""
-			}
-			var blocks []struct {
-				Type string `json:"type"`
-			}
-			_ = json.Unmarshal(r.Message.Content, &blocks)
-			for _, b := range blocks {
-				if b.Type == "text" {
-					return ""
-				}
 			}
 		}
 	}
 	return ""
+}
+
+// compactOnlyContextBefore reports whether the turn immediately preceding
+// lines (back to the previous turn_duration, normal assistant reply, or real
+// user prompt) is a compaction invocation (/compact, compact_boundary, or idle
+// compact informational) with no real user prompt in that turn.
+func compactOnlyContextBefore(lines [][]byte) bool {
+	sawCompact := false
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		if len(bytes.TrimSpace(l)) == 0 {
+			continue
+		}
+		var r struct {
+			Type           string          `json:"type"`
+			Subtype        string          `json:"subtype"`
+			Side           bool            `json:"isSidechain"`
+			Meta           bool            `json:"isMeta"`
+			CompactSummary bool            `json:"isCompactSummary"`
+			APIErr         bool            `json:"isApiErrorMessage"`
+			Content        json.RawMessage `json:"content"`
+			Message        *struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		switch r.Type {
+		case "system":
+			switch r.Subtype {
+			case "turn_duration":
+				return sawCompact
+			case "compact_boundary":
+				sawCompact = true
+			case "informational":
+				var s string
+				if json.Unmarshal(r.Content, &s) == nil && isIdleCompactText(s) {
+					sawCompact = true
+				}
+			}
+		case "assistant":
+			if !r.APIErr {
+				return sawCompact
+			}
+		case "user":
+			if r.CompactSummary || r.Meta {
+				continue
+			}
+			if r.Message == nil {
+				continue
+			}
+			text, hasText, _ := claudeUserContent(r.Message.Content)
+			if !hasText {
+				continue
+			}
+			if isPlainCompactCommand(text) || isCompactCommandEnvelope(text) {
+				sawCompact = true
+				continue
+			}
+			if isLocalCommandCaveat(text) || isLocalCommandStdout(text) || hasLocalCommandStderr(text) {
+				continue
+			}
+			// Real user prompt in this turn: not a compact-only turn.
+			return false
+		}
+	}
+	return sawCompact
+}
+
+// bgCompactKey returns a stable identity for a compaction-only marker in r so
+// the same compaction can suppress at most one round.
+func bgCompactKey(r bgRecord) string {
+	if !r.compactOnly {
+		return ""
+	}
+	if r.compactUUID != "" {
+		return "u:" + r.compactUUID
+	}
+	return "after:" + r.uuid
+}
+
+// bgCompactFailKey returns a stable identity for a compaction failure marker
+// in r so the same failure is reported at most once.
+func bgCompactFailKey(r bgRecord) string {
+	if r.compactFailed == "" {
+		return ""
+	}
+	if r.compactFailUUID != "" {
+		return "u:" + r.compactFailUUID
+	}
+	return "after:" + r.uuid
+}
+
+type bgCompactInfo struct {
+	compactOnly bool
+	compactUUID string
+	failKind    string
+	failUUID    string
+	afterTurn   bool
+}
+
+// compactStatusIn inspects the tail of a Claude Code log after turnIdx (the
+// latest non-sidechain system/turn_duration, or after the last real user input
+// when turnIdx < 0) to determine whether the latest activity is purely context
+// compaction (manual /compact or idle compaction) or a compaction failure
+// (<local-command-stderr> or API error during compaction).
+func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
+	start := 0
+	lastRealUserIdx := -1
+	if turnIdx >= 0 {
+		start = turnIdx + 1
+	} else {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if isRealClaudeUserLine(lines[i]) {
+				lastRealUserIdx = i
+				start = i + 1
+				break
+			}
+		}
+	}
+	if start >= len(lines) {
+		return bgCompactInfo{}
+	}
+	window := lines[start:]
+	var (
+		hasRealUserInWindow bool
+		hasAssistantInTurn  bool
+		hasCompactContext   bool
+		markerActive        bool
+		markerExplicit      bool
+		markerFromBoundary  bool
+		markerUUID          string
+		pendingFail         bool
+		pendingFailUUID     string
+	)
+	for _, l := range window {
+		if len(bytes.TrimSpace(l)) == 0 {
+			continue
+		}
+		var r struct {
+			Type            string          `json:"type"`
+			Subtype         string          `json:"subtype"`
+			UUID            string          `json:"uuid"`
+			Side            bool            `json:"isSidechain"`
+			Meta            bool            `json:"isMeta"`
+			CompactSummary  bool            `json:"isCompactSummary"`
+			APIErr          bool            `json:"isApiErrorMessage"`
+			Content         json.RawMessage `json:"content"`
+			CompactMetadata *struct {
+				Trigger string `json:"trigger"`
+			} `json:"compactMetadata"`
+			Message *struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		switch r.Type {
+		case "system":
+			switch r.Subtype {
+			case "compact_boundary":
+				hasCompactContext = true
+				markerActive = true
+				markerFromBoundary = true
+				markerUUID = clipStr(r.UUID, 128)
+				if r.CompactMetadata != nil && r.CompactMetadata.Trigger == "manual" {
+					markerExplicit = true
+				}
+				pendingFail = false
+				pendingFailUUID = ""
+			case "informational":
+				var s string
+				if json.Unmarshal(r.Content, &s) == nil && isIdleCompactText(s) {
+					hasCompactContext = true
+					markerActive = true
+					markerExplicit = true
+					if !markerFromBoundary || markerUUID == "" {
+						markerUUID = clipStr(r.UUID, 128)
+					}
+					pendingFail = false
+					pendingFailUUID = ""
+				}
+			}
+		case "assistant":
+			if r.APIErr {
+				markerActive = false
+				markerFromBoundary = false
+				if hasCompactContext && !hasRealUserInWindow {
+					pendingFail = true
+					pendingFailUUID = clipStr(r.UUID, 128)
+				}
+			} else {
+				hasAssistantInTurn = true
+				markerActive = false
+				markerFromBoundary = false
+				markerUUID = ""
+				hasCompactContext = false
+				pendingFail = false
+				pendingFailUUID = ""
+			}
+		case "user":
+			var text string
+			var hasText, hasNonText bool
+			if r.Message != nil {
+				text, hasText, hasNonText = claudeUserContent(r.Message.Content)
+			}
+			if hasText && hasLocalCommandStderr(text) {
+				markerActive = false
+				markerFromBoundary = false
+				if hasCompactContext && !hasRealUserInWindow {
+					pendingFail = true
+					pendingFailUUID = clipStr(r.UUID, 128)
+				}
+				continue
+			}
+			if r.CompactSummary || r.Meta {
+				continue
+			}
+			if !hasText {
+				if hasNonText && markerActive {
+					// Tool result after compact_boundary indicates active turn work, not compact-only.
+					markerActive = false
+					markerFromBoundary = false
+				}
+				continue
+			}
+			if isLocalCommandCaveat(text) || isLocalCommandStdout(text) {
+				continue
+			}
+			if isCompactCommandEnvelope(text) {
+				hasCompactContext = true
+				markerExplicit = true
+				continue
+			}
+			if isPlainCompactCommand(text) {
+				if markerActive {
+					// A brand-new /compact command started after an earlier compact_boundary.
+					markerActive = false
+					markerFromBoundary = false
+					markerUUID = ""
+				}
+				hasCompactContext = true
+				markerExplicit = true
+				pendingFail = false
+				pendingFailUUID = ""
+				continue
+			}
+			// Real user input.
+			hasRealUserInWindow = true
+			markerActive = false
+			markerFromBoundary = false
+			markerUUID = ""
+			hasCompactContext = false
+			pendingFail = false
+			pendingFailUUID = ""
+		}
+	}
+	if pendingFail {
+		return bgCompactInfo{
+			failKind:  "compact_failed",
+			failUUID:  pendingFailUUID,
+			afterTurn: true,
+		}
+	}
+	if !markerActive {
+		return bgCompactInfo{}
+	}
+	if turnIdx >= 0 {
+		if hasRealUserInWindow || hasAssistantInTurn {
+			return bgCompactInfo{}
+		}
+		return bgCompactInfo{
+			compactOnly: true,
+			compactUUID: markerUUID,
+			afterTurn:   true,
+		}
+	}
+	// turnIdx < 0: when a real user prompt immediately preceded an auto
+	// compact_boundary with no assistant reply in between and no explicit
+	// manual/idle marker, treat it as mid-turn auto-compact (never suppress).
+	if lastRealUserIdx >= 0 && !hasAssistantInTurn && !markerExplicit {
+		return bgCompactInfo{}
+	}
+	return bgCompactInfo{
+		compactOnly: true,
+		compactUUID: markerUUID,
+		afterTurn:   true,
+	}
+}
+
+func isRealClaudeUserLine(l []byte) bool {
+	if !bytes.Contains(l, []byte(`"type":"user"`)) {
+		return false
+	}
+	var r struct {
+		Type           string `json:"type"`
+		Side           bool   `json:"isSidechain"`
+		Meta           bool   `json:"isMeta"`
+		CompactSummary bool   `json:"isCompactSummary"`
+		Message        *struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(l, &r) != nil || r.Side || r.Type != "user" || r.Meta || r.CompactSummary || r.Message == nil {
+		return false
+	}
+	text, hasText, _ := claudeUserContent(r.Message.Content)
+	if !hasText {
+		return false
+	}
+	if isPlainCompactCommand(text) || isCompactCommandEnvelope(text) || isLocalCommandCaveat(text) || isLocalCommandStdout(text) || hasLocalCommandStderr(text) {
+		return false
+	}
+	return true
+}
+
+func claudeUserContent(raw json.RawMessage) (text string, hasText bool, hasNonText bool) {
+	var words string
+	if json.Unmarshal(raw, &words) == nil {
+		if strings.TrimSpace(words) != "" {
+			return words, true, false
+		}
+		return "", false, false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return "", false, false
+	}
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			if strings.TrimSpace(b.Text) != "" {
+				parts = append(parts, b.Text)
+			}
+		} else if b.Type != "" {
+			hasNonText = true
+		}
+	}
+	if len(parts) == 0 {
+		return "", false, hasNonText
+	}
+	return strings.Join(parts, "\n"), true, hasNonText
+}
+
+func isIdleCompactText(s string) bool {
+	return strings.HasPrefix(s, "Compacted while idle") ||
+		strings.HasPrefix(s, "Compacted using a summary written while you were away")
+}
+
+func isPlainCompactCommand(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "/compact" {
+		return true
+	}
+	if !strings.HasPrefix(t, "/compact") {
+		return false
+	}
+	c := t[len("/compact")]
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+var compactEnvelopeTagRe = regexp.MustCompile(`(?s)<(command-name|command-message|command-args)>(.*?)</(command-name|command-message|command-args)>`)
+
+func isCompactCommandEnvelope(s string) bool {
+	t := strings.TrimSpace(s)
+	if !strings.Contains(t, "<command-name>") {
+		return false
+	}
+	matches := compactEnvelopeTagRe.FindAllStringSubmatch(t, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	foundCompactName := false
+	for _, m := range matches {
+		if m[1] != m[3] {
+			return false
+		}
+		if m[1] == "command-name" {
+			if strings.TrimSpace(m[2]) != "/compact" {
+				return false
+			}
+			foundCompactName = true
+		}
+	}
+	if !foundCompactName {
+		return false
+	}
+	rem := compactEnvelopeTagRe.ReplaceAllString(t, "")
+	return strings.TrimSpace(rem) == ""
+}
+
+func isLocalCommandCaveat(s string) bool {
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "<local-command-caveat>") && strings.HasSuffix(t, "</local-command-caveat>")
+}
+
+func isLocalCommandStdout(s string) bool {
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "<local-command-stdout>") && strings.HasSuffix(t, "</local-command-stdout>")
+}
+
+func hasLocalCommandStderr(s string) bool {
+	const openTag = "<local-command-stderr>"
+	const closeTag = "</local-command-stderr>"
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, openTag) || !strings.HasSuffix(t, closeTag) {
+		return false
+	}
+	inner := t[len(openTag) : len(t)-len(closeTag)]
+	return strings.TrimSpace(inner) != ""
 }
 
 // bgInterruptKey returns a stable identity for an interrupt marker in r so the

@@ -5751,6 +5751,7 @@ const FAILED_KINDS: Record<string, I18nKey> = {
   billing_error: 'convo.failed.billing_error',
   server_error: 'convo.failed.server_error',
   invalid_request: 'convo.failed.invalid_request',
+  compact_failed: 'convo.failed.compact_failed',
 }
 export const failedWhy = (kind: string) => t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
 
