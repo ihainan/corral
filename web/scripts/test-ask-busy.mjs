@@ -21,10 +21,12 @@ const askGuardSrc = readSrc('../src/terminal/askGuard.ts')
   .replace("'./askScreen'", JSON.stringify(askScreenUrl))
   .replace("'./menu'", JSON.stringify(menuUrl))
 const busyCodeUrl = toDataUrl(readSrc('../src/terminal/busyCode.ts'))
+const askHoldUrl = toDataUrl(readSrc('../src/terminal/askHold.ts'))
 
 const { readAskScreen, sameLoose, sameWords } = await import(askScreenUrl)
 const { isAskCooldownActive, classifyNotWaitingScreen, resolveAskAnswerKey } = await import(toDataUrl(askGuardSrc))
 const { isPaneOwnershipErrorCode } = await import(busyCodeUrl)
+const { ASK_HOLD_MS, ASK_HOLD_POLL_DELAYS, initialAskHold, resolveAskHold } = await import(askHoldUrl)
 
 class ApiError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -227,6 +229,10 @@ function loadInlineReplyRuntime(replyHooks, askHooks, { opts = [], onPaneRefresh
     isAskCooldownActive,
     classifyNotWaitingScreen,
     resolveAskAnswerKey,
+    ASK_HOLD_MS,
+    ASK_HOLD_POLL_DELAYS,
+    initialAskHold,
+    resolveAskHold,
     ApiError,
     errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : e?.message || 'error.internal'),
     NotAsShown: class NotAsShown extends Error {},

@@ -12,6 +12,12 @@ const policyCode = ts.transpileModule(policySrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
 const policy = await import(`data:text/javascript;base64,${Buffer.from(policyCode).toString('base64')}`)
+const askHoldCode = ts.transpileModule(readSrc('../src/terminal/askHold.ts'), {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const { ASK_HOLD_MS, ASK_HOLD_POLL_DELAYS, initialAskHold, resolveAskHold } = await import(
+  `data:text/javascript;base64,${Buffer.from(askHoldCode).toString('base64')}`
+)
 
 const transpileFn = (srcFile, fnName, extra = '') => {
   const node = srcFile.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === fnName)
@@ -321,6 +327,10 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isAskCooldownActive: () => false,
     classifyNotWaitingScreen: () => 'dismiss',
     resolveAskAnswerKey: (k, ks) => (k === 'Escape' ? { action: 'blur' } : ks.includes(k) ? { action: 'choose', key: k } : { action: 'ignore' }),
+    ASK_HOLD_MS,
+    ASK_HOLD_POLL_DELAYS,
+    initialAskHold,
+    resolveAskHold,
     ApiError: class ApiError extends Error {},
     errorText: (e) => e?.message || '',
     NotAsShown: class NotAsShown extends Error {},

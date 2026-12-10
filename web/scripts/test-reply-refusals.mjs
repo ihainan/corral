@@ -6,6 +6,12 @@ import ts from 'typescript-api'
 
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const parseTsx = (rel) => ts.createSourceFile(rel, readSrc(rel), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const askHoldCode = ts.transpileModule(readSrc('../src/terminal/askHold.ts'), {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const { ASK_HOLD_MS, ASK_HOLD_POLL_DELAYS, initialAskHold, resolveAskHold } = await import(
+  `data:text/javascript;base64,${Buffer.from(askHoldCode).toString('base64')}`
+)
 
 class ApiError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -211,6 +217,10 @@ async function runInlineRefusalScenario(errToThrow) {
     isPaneOwnershipErrorCode: () => false,
     isAskCooldownActive: () => false,
     classifyNotWaitingScreen: () => 'in_terminal',
+    ASK_HOLD_MS,
+    ASK_HOLD_POLL_DELAYS,
+    initialAskHold,
+    resolveAskHold,
     ApiError,
     errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : 'error.internal'),
     Filled: class extends Error {},

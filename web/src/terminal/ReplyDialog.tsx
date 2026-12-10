@@ -15,6 +15,7 @@ import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
 import { AmendBox, askOn, AskPanel, askRefusalText, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
+import { ASK_HOLD_MS, ASK_HOLD_POLL_DELAYS, initialAskHold, resolveAskHold } from './askHold'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
 import { readSessionsNow } from './agents'
@@ -288,8 +289,9 @@ export function useReply(
     }
   }
 
-  const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
-    if (!screen || inFlightRef.current || busy || isBusyRef.current?.()) return
+  const send = async (body: ({ keys: string[]; choice?: string } | { text: string }), onScreen?: Screen | null) => {
+    const cur = onScreen ?? screen
+    if (!cur || inFlightRef.current || busy || isBusyRef.current?.()) return
     if (guardRef.current && !guardRef.current.canSubmit()) return
     guardRef.current?.markSubmit()
     inFlightRef.current = true
@@ -302,8 +304,8 @@ export function useReply(
     setReading(false)
     try {
       await targetRef.current.reply({
-        digest: screen.digest,
-        ...(screen.instance_id ? { instance_id: screen.instance_id } : {}),
+        digest: cur.digest,
+        ...(cur.instance_id ? { instance_id: cur.instance_id } : {}),
         alive: () => live.current,
         ...body,
       })
@@ -969,7 +971,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen: rawScreen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts: rawOpts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1083,25 +1085,79 @@ export function InlineReply({
   // as such: where Claude Code waits, drawn as its question is, with the
   // line for one's own words last. A question the log has, other than the
   // screen's: neither. See askCard's screenCall.)
-  const read = screen ? readAskScreen(screen.text) : ({ kind: 'unknown' } as const)
+  const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   const logAsks = !!call && !call.done && call.name === 'AskUserQuestion'
-  const fromScreen = !logAsks && target.agent === 'claude' && read.kind === 'question' ? screenCall(read) : undefined
+  const rawRead = rawScreen ? readAskScreen(rawScreen.text) : ({ kind: 'unknown' } as const)
+  const rawFromScreen = !logAsks && target.agent === 'claude' && rawRead.kind === 'question' ? screenCall(rawRead) : undefined
+  const rawAskAt = rawFromScreen ? 0 : askOn(call, rawRead)
+  const rawIsAsk =
+    !!rawScreen &&
+    ((rawRead.kind === 'question' && (!!rawFromScreen || (typeof rawAskAt === 'number' && rawAskAt >= 0 && !!call))) ||
+      (rawRead.kind === 'review' && target.agent === 'claude' && (logAsks || ((!call || call.done) && reviewAsDrawn(rawRead)))))
+  const rawIsOther =
+    !!rawScreen &&
+    !rawIsAsk &&
+    (planOn(call, rawRead, rawScreen.text) ||
+      !!promptBlock(rawScreen.text) ||
+      (target.agent === 'codex' && !!codexAsk(rawScreen.text)) ||
+      (target.agent === 'devin' && !!devinAsk(rawScreen.text)) ||
+      folds(rawScreen))
+  // While showing a recognized AskUserQuestion dialog (question or review) for
+  // this wait, hold the last recognized frame briefly across mid-redraw /
+  // half-drawn reads so the card does not flash into loading or raw fallback.
+  const holdRef = useRef(initialAskHold<Screen>(paintKey))
+  const holdResult = resolveAskHold(holdRef.current, {
+    paintKey,
+    screen: rawScreen,
+    frameKind: rawIsAsk ? 'ask' : rawIsOther ? 'other' : 'unrecognized',
+    activeCallId: logAsks ? (call!.id ?? '__log_ask__') : null,
+    doneCallKey: call && call.done && call.name === 'AskUserQuestion' ? (call.id ?? '__done_ask__') : null,
+    invalidate: sent !== null || notWaitingState !== '' || changed !== '' || failed,
+    now: Date.now(),
+  })
+  const candidateScreen = holdResult.screen
+  const candidateRead = candidateScreen === rawScreen ? rawRead : candidateScreen ? readAskScreen(candidateScreen.text) : ({ kind: 'unknown' } as const)
+  const candidateFromScreen = !logAsks && target.agent === 'claude' && candidateRead.kind === 'question' ? screenCall(candidateRead) : undefined
   // (A review page so drawn: its own id, never empty — an empty one never matches what a key not known to have done set. review529-2)
-  const reviewId = !logAsks && target.agent === 'claude' && reviewAsDrawn(read) && read.kind === 'review' ? 'screen-review:' + JSON.stringify(read.answers) : undefined
+  const candidateReviewId =
+    !logAsks && target.agent === 'claude' && reviewAsDrawn(candidateRead) && candidateRead.kind === 'review'
+      ? 'screen-review:' + JSON.stringify(candidateRead.answers)
+      : undefined
   // (What a key not known to have done stops: this question, as the log or
   // else the screen tells it — another one, the card again. review528-5)
   // (Told first by when it began to wait — one wait, one question, known as the card comes,
   // gone back to or not; else by its call, from the log or read off the screen — review2.)
-  const fresh = useFreshAsk(target.key + '|' + (waitSince ? '@' + waitSince : (call?.id ?? pending?.id ?? fromScreen?.id ?? '')))
+  const fresh = useFreshAsk(target.key + '|' + (waitSince ? '@' + waitSince : (call?.id ?? pending?.id ?? candidateFromScreen?.id ?? '')))
   const driven = useDrive(
-    screen,
+    candidateScreen,
     setScreen,
-    load,
+    () => {
+      holdRef.current = initialAskHold(holdRef.current.paintKey)
+      return load()
+    },
     () => setSent(answered.current),
-    logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
+    logAsks ? (call!.id ?? '') : (candidateFromScreen?.id ?? candidateReviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
     { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard, isBusy: () => isCardBusyRef.current() },
   )
+  let screen = candidateScreen
+  let holding = holdResult.holding
+  if (driven.unsure) {
+    holdRef.current = initialAskHold(paintKey)
+    screen = rawScreen
+    holding = false
+  } else {
+    holdRef.current = holdResult.state
+  }
+  const opts = screen === rawScreen ? rawOpts : screen ? choices(screen.text, target.agent) : []
+  const read = screen === candidateScreen ? candidateRead : rawRead
+  const fromScreen = screen === candidateScreen ? candidateFromScreen : rawFromScreen
+  const reviewId =
+    screen === candidateScreen
+      ? candidateReviewId
+      : !logAsks && target.agent === 'claude' && reviewAsDrawn(read) && read.kind === 'review'
+        ? 'screen-review:' + JSON.stringify(read.answers)
+        : undefined
   const busy = sending || driven.busy || amending
   isCardBusyRef.current = () => replyInFlight() || driven.inFlight() || amendingRef.current || busy
   const error = sendError || driven.error || amendError
@@ -1210,13 +1266,39 @@ export function InlineReply({
     opts.length === 0 &&
     !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate/i.test(screen.text)
   const [paintGaveUp, setPaintGaveUp] = useState(false)
-  const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
   const settlingAsk = waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
+  const [, setHoldTick] = useState(0)
+  const holdSince = holding ? holdResult.state.unrecognizedSince : null
+  const holdRemainingMs = holding ? holdResult.remainingMs : 0
+  useEffect(() => {
+    if (!holding || !active) return
+    let stopped = false
+    const reread = () => {
+      if (!stopped && !document.hidden && !isCardBusyRef.current()) void loadNow.current()
+    }
+    const timers = ASK_HOLD_POLL_DELAYS.map((ms) => setTimeout(reread, ms))
+    let expire: ReturnType<typeof setTimeout> | undefined
+    const armExpire = () => {
+      const left = holdSince !== null ? ASK_HOLD_MS - (Date.now() - holdSince) : holdRemainingMs
+      if (left <= 0) {
+        if (!stopped) setHoldTick((n) => n + 1)
+      } else {
+        expire = setTimeout(armExpire, left + 10)
+      }
+    }
+    expire = setTimeout(armExpire, Math.max(1, holdRemainingMs) + 10)
+    return () => {
+      stopped = true
+      for (const tm of timers) clearTimeout(tm)
+      clearTimeout(expire)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [holding, active, holdSince])
   useEffect(() => {
     if (!settlingAsk || !active) return
     let stopped = false
@@ -1264,7 +1346,7 @@ export function InlineReply({
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }, screen), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1414,7 +1496,7 @@ export function InlineReply({
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
           </button>
-          <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
+          <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={busy} onClick={() => !busy && void send({ keys: ['esc'] }, screen)}>
             {t('convo.pressEscCancel')}
           </button>
         </div>
@@ -1597,7 +1679,7 @@ export function InlineReply({
               )}
               {opts.length === 0 && (
                 // (With choices, the last one says no, and Esc does too.)
-                <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
+                <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] }, screen)}>
                   {t('convo.pressEsc')}
                 </button>
               )}
