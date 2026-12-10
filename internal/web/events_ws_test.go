@@ -569,7 +569,7 @@ func TestHerdrNotifyAgentsOnlyWhenHostCovered(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover=[]
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, uid, []int64{hostID})
 
 	// Corrald is OFF (host not in cover): NotifyAgentsChanged must NOT push anything.
 	h.srv.events.NotifyAgentsChanged(uid, hostID)
@@ -633,7 +633,7 @@ func TestEventsUnmatchedLogWakesNoLogAndQuietBindingsNotActive(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 	// Emit an unmatched log change (a brand new log path appearing on the host).
 	h.srv.events.HandleAgentChanged([]int64{hostID}, proto.AgentChangedEventData{
@@ -717,7 +717,7 @@ func TestEventsAddedPIDsTriggersRelocateAndReadsNewLog(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, uid, []int64{hostID})
 
 	// 1. Initial GET locates the Claude PID with no log yet -> returns reason="no_log"
 	//    and caches st.located=now (well within 10s convoLocateTTL).
@@ -887,7 +887,7 @@ func TestEventsUnmatchedLogAndPIDNoWakeStorm(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 	// 1. Another agent writes 100 times to its own unmatched log file.
 	//    The 1st write wakes w1:p_quiet once and marks relocAfter; after the
@@ -1021,7 +1021,7 @@ func TestEventsRelocAfterSetBeforeConvoHintDelivered(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 	cases := []struct {
 		name string
@@ -1095,7 +1095,7 @@ func TestEventsUnmatchedLogSeenWhileBusyStillWakesOnceQuiet(t *testing.T) {
 	rd := startPushReader(ws)
 	_ = rd.next(t, 2*time.Second) // initial cover
 	sendWatchHosts(t, ws, []int64{hostID})
-	time.Sleep(40 * time.Millisecond)
+	waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 	convos := func(wait time.Duration) int {
 		n := 0
@@ -1174,7 +1174,7 @@ func TestEventsDeferredUnmatchedWakeWhenBusy(t *testing.T) {
 		rd := startPushReader(ws)
 		_ = rd.next(t, 2*time.Second) // initial cover
 		sendWatchHosts(t, ws, []int64{hostID})
-		time.Sleep(40 * time.Millisecond)
+		waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 		relocAtDelivery := int64(0)
 		h.srv.events.SetOnDeliverHintForTest(func(key coalesceKey) {
@@ -1268,7 +1268,7 @@ func TestEventsDeferredUnmatchedWakeWhenBusy(t *testing.T) {
 		rd := startPushReader(ws)
 		_ = rd.next(t, 2*time.Second)
 		sendWatchHosts(t, ws, []int64{hostID})
-		time.Sleep(40 * time.Millisecond)
+		waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 		// Multiple unmatched logs + PIDs arrive while busy -> MUST stay capped at 1 timer for this pane!
 		h.srv.events.HandleAgentChanged([]int64{hostID}, proto.AgentChangedEventData{
@@ -1348,7 +1348,7 @@ func TestEventsDeferredUnmatchedWakeWhenBusy(t *testing.T) {
 		rd := startPushReader(ws)
 		_ = rd.next(t, 2*time.Second)
 		sendWatchHosts(t, ws, []int64{hostID})
-		time.Sleep(40 * time.Millisecond)
+		waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 
 		// Schedule deferred wakes for both panes.
 		h.srv.events.HandleAgentChanged([]int64{hostID}, proto.AgentChangedEventData{
@@ -1389,7 +1389,7 @@ func TestEventsDeferredUnmatchedWakeWhenBusy(t *testing.T) {
 		rd2 := startPushReader(ws2)
 		_ = rd2.next(t, 2*time.Second)
 		sendWatchHosts(t, ws2, []int64{hostID})
-		time.Sleep(40 * time.Millisecond)
+		waitUserWatching(t, h.srv.events, aliceID, []int64{hostID})
 		h.srv.events.RecordBindingWithActivity(aliceID, hostID, sessID, "w1:p_c2", "w1:p_c2", 72012, "/tmp/c2.jsonl", time.Now())
 		h.srv.events.HandleAgentChanged([]int64{hostID}, proto.AgentChangedEventData{
 			ChangedLogs: []string{"/tmp/cancel-new-2.jsonl"},
