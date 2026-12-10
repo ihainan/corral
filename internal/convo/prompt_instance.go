@@ -1511,6 +1511,24 @@ func stripReviewBulletPrefix(s string) string {
 	return s
 }
 
+// stripReviewGutter drops the vertical rule Claude Code (2.1.340 and later)
+// draws down the left of each question in "Review your answers" ("│ ● Q…",
+// "│   continued…"), so a wrapped question reassembles to its own text instead
+// of "…name│ continued…". Only a rule at the start of the row, as the screen
+// draws it, is dropped; the question's own text is left as it is.
+func stripReviewGutter(s string) string {
+	t := strings.TrimSpace(s)
+	for _, g := range []string{"│", "┃"} {
+		if t == g {
+			return ""
+		}
+		if strings.HasPrefix(t, g+" ") {
+			return strings.TrimSpace(strings.TrimPrefix(t, g))
+		}
+	}
+	return t
+}
+
 func isReviewAnswerLine(s string) bool {
 	t := strings.TrimSpace(s)
 	return strings.HasPrefix(t, "→") || strings.HasPrefix(t, "->") || strings.HasPrefix(t, "↳")
@@ -1543,7 +1561,7 @@ func reassembleReviewEntries(lines []string) []string {
 		cur = nil
 	}
 	for _, raw := range lines {
-		t := strings.TrimSpace(raw)
+		t := stripReviewGutter(raw)
 		if t == "" || isReviewAnswerLine(t) {
 			flush()
 			continue
@@ -1614,7 +1632,7 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 			}
 			found := false
 			for _, line := range srcLines {
-				ln := normMenuText(line)
+				ln := normMenuText(stripReviewGutter(line))
 				if strings.Contains(ln, qn) || truncatedQuestionMatches(ln, qn) {
 					found = true
 					break
