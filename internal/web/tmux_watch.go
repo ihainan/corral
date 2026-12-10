@@ -1727,6 +1727,12 @@ type tmuxNotifyDedupKey struct {
 	kind      string
 }
 
+type tmuxTurnBaseline struct {
+	sid      string
+	turnUUID string
+	round    int64
+}
+
 type tmuxWatchManager struct {
 	s *Server
 
@@ -1737,10 +1743,12 @@ type tmuxWatchManager struct {
 	notified   map[tmuxNotifyDedupKey]time.Time
 
 	// compactMu is a leaf mutex (never acquires mu or hostWatcher.mu) guarding
-	// per-session consumed compaction and compaction-failure marker sets.
+	// per-session consumed compaction/failure marker sets and per-(session, pane)
+	// last-seen turn_duration baselines.
 	compactMu        sync.Mutex
 	takenCompact     seenMarkerSet
 	takenCompactFail seenMarkerSet
+	turnBaselines    map[string]tmuxTurnBaseline
 
 	// Test hooks (nil/zero in production).
 	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
@@ -1807,55 +1815,118 @@ func (m *tmuxWatchManager) claimNotify(ownerID, hostID int64, serverPID, paneID 
 	return true
 }
 
-// claimCompactForRound atomically verifies that (sessID, paneID) is still in
-// StatusDone at round (matching notify.go's still()) BEFORE checking and
-// recording all compaction marker keys for (ownerID, hostID, sid). If the
-// round has already advanced or left StatusDone, no marker is consumed.
-func (m *tmuxWatchManager) claimCompactForRound(sessID, paneID string, round int64, ownerID, hostID int64, sid string, keys []string) bool {
-	return m.claimTmuxMarkersForRound(&m.takenCompact, sessID, paneID, round, ownerID, hostID, sid, keys)
-}
-
-// claimCompactFailForRound atomically verifies that (sessID, paneID) is still
-// in StatusDone at round BEFORE checking and recording a compaction failure
-// row key for (ownerID, hostID, sid).
-func (m *tmuxWatchManager) claimCompactFailForRound(sessID, paneID string, round int64, ownerID, hostID int64, sid string, key string) bool {
-	if key == "" {
-		return false
-	}
-	return m.claimTmuxMarkersForRound(&m.takenCompactFail, sessID, paneID, round, ownerID, hostID, sid, []string{key})
-}
-
-func (m *tmuxWatchManager) claimTmuxMarkersForRound(set *seenMarkerSet, sessID, paneID string, round int64, ownerID, hostID int64, sid string, keys []string) bool {
-	if m == nil || sessID == "" || paneID == "" || round <= 0 || sid == "" || len(keys) == 0 {
-		return false
+// evalClaudeCompactForRound atomically verifies (under hostWatcher.mu + leaf
+// compactMu) that (sessID, paneID) is still in StatusDone at round, updates
+// the per-(session, pane) turn_duration baseline for this session and any peer
+// sessions attached to the same tmux target, and decides whether round should
+// be reported as a compaction failure or suppressed as compaction-only.
+//
+// Compaction-only suppression requires an existing baseline for the same
+// Claude session whose turnUUID equals r.uuid AND whose recorded round is
+// strictly less than round. Without a baseline (first probe / restart /
+// reconnect), suppression is refused and r.uuid is recorded as the baseline
+// for subsequent rounds.
+func (m *tmuxWatchManager) evalClaudeCompactForRound(
+	sessID, paneID string, round int64, ownerID, hostID int64, sid string, r bgRecord, checkFail bool,
+) (compactOnly bool, failKind string) {
+	if m == nil || sessID == "" || paneID == "" || round <= 0 || sid == "" || r.uuid == "" {
+		return false, ""
 	}
 	m.mu.Lock()
 	w := m.sessToHost[sessID]
 	m.mu.Unlock()
 	if w == nil {
-		return false
+		return false, ""
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ws := w.sessions[sessID]
 	if ws == nil || ws.tracker == nil {
-		return false
+		return false, ""
 	}
 	st := ws.tracker.panes[paneID]
 	if st == nil || st.round != round || st.status != herdr.StatusDone {
-		return false
+		return false, ""
 	}
-	scope := fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, strings.ToLower(sid))
+
+	sid = strings.ToLower(sid)
+	scope := fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, sid)
+	paneKey := sessID + "\x00" + paneID
+
 	m.compactMu.Lock()
 	defer m.compactMu.Unlock()
-	if set.hasAny(scope, keys) {
-		return false
+	if m.turnBaselines == nil {
+		m.turnBaselines = map[string]tmuxTurnBaseline{}
 	}
-	set.addAll(scope, keys)
-	if set.len() > maxBgTaken {
-		set.prune(map[string]bool{scope: true}, maxBgTaken)
+	base, hasBase := m.turnBaselines[paneKey]
+	sameBase := hasBase && base.sid == sid && base.turnUUID == r.uuid && base.round < round
+
+	recordBaseline := func() {
+		if !hasBase || base.sid != sid || base.turnUUID != r.uuid {
+			nb := tmuxTurnBaseline{sid: sid, turnUUID: r.uuid, round: round}
+			m.turnBaselines[paneKey] = nb
+			for peerID, peer := range w.sessions {
+				if peerID == sessID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+					continue
+				}
+				pk := peerID + "\x00" + paneID
+				if pb, ok := m.turnBaselines[pk]; !ok || pb.sid != sid || pb.turnUUID != r.uuid {
+					m.turnBaselines[pk] = nb
+				}
+			}
+			if len(m.turnBaselines) > maxBgTaken {
+				for k := range m.turnBaselines {
+					if k != paneKey && len(m.turnBaselines) > maxBgTaken {
+						delete(m.turnBaselines, k)
+					}
+				}
+			}
+		}
 	}
-	return true
+
+	if checkFail {
+		if r.compactFailed != "" && r.compactFailAfter {
+			fk := bgCompactFailKey(r.compactFailed, r.compactFailUUID, r.uuid)
+			if fk != "" && !m.takenCompactFail.hasAny(scope, []string{fk}) {
+				m.takenCompactFail.addAll(scope, []string{fk})
+				if m.takenCompactFail.len() > maxBgTaken {
+					m.takenCompactFail.prune(map[string]bool{scope: true}, maxBgTaken)
+				}
+				recordBaseline()
+				return false, r.compactFailed
+			}
+			recordBaseline()
+			return false, ""
+		}
+		if r.failed == "compact_failed" && !r.afterTurn {
+			fk := bgCompactFailKey(r.failed, r.failedUUID, r.uuid)
+			if fk != "" && !m.takenCompactFail.hasAny(scope, []string{fk}) {
+				m.takenCompactFail.addAll(scope, []string{fk})
+				if m.takenCompactFail.len() > maxBgTaken {
+					m.takenCompactFail.prune(map[string]bool{scope: true}, maxBgTaken)
+				}
+				recordBaseline()
+				return false, r.failed
+			}
+			recordBaseline()
+			return false, ""
+		}
+	}
+
+	if r.compactOnly && r.compactAfterTurn && sameBase {
+		keys := bgCompactKeys(r)
+		if len(keys) > 0 && !m.takenCompact.hasAny(scope, keys) {
+			m.takenCompact.addAll(scope, keys)
+			if m.takenCompact.len() > maxBgTaken {
+				m.takenCompact.prune(map[string]bool{scope: true}, maxBgTaken)
+			}
+			recordBaseline()
+			return true, ""
+		}
+	}
+
+	recordBaseline()
+	return false, ""
 }
 
 func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
@@ -1943,6 +2014,16 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 		return
 	}
 	delete(m.sessToHost, sess.ID)
+	m.compactMu.Lock()
+	if len(m.turnBaselines) > 0 {
+		prefix := sess.ID + "\x00"
+		for k := range m.turnBaselines {
+			if strings.HasPrefix(k, prefix) {
+				delete(m.turnBaselines, k)
+			}
+		}
+	}
+	m.compactMu.Unlock()
 	w.mu.Lock()
 	removed := w.sessions[sess.ID]
 	delete(w.sessions, sess.ID)

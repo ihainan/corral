@@ -1468,6 +1468,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				prefs := s.notifyPrefs(sess.OwnerID)
 				if isSub && prefs.NotifySubagents != "all" {
 					s.replaceAlert(sess.OwnerID, al, note, false)
+					if isTmux && tr.To == herdr.StatusDone {
+						s.probeTmuxClaudeCompactAsync(sess, tr, round)
+					}
 					return
 				}
 				// (Not known in time: finished, as before there was any reading.
@@ -1648,9 +1651,18 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			prefs := s.notifyPrefs(sess.OwnerID)
 			if isSub && prefs.NotifySubagents != "all" {
+				if isTmux {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
+				}
 				return
 			}
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
+			if !still() {
+				return
+			}
+			if s.paneWatched(sess.ID, tr.Pane.ID) {
+				if isTmux {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
+				}
 				return
 			}
 			// Devin CLI 3000.16+: herdr may report "done" while Devin sits on a

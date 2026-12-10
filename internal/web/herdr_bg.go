@@ -569,14 +569,14 @@ func (p *bgProber) once(ctx context.Context) {
 		freshInterrupt := r.interrupted &&
 			(intKey == "" || p.takenInterrupt[b.session] != intKey) &&
 			(r.uuid == "" || r.interruptAfterTurn || !have || r.uuid != was)
-		// Compaction-only suppression and post-turn compaction failure both
-		// require a non-empty turn_duration anchor in the read tail (r.uuid != "");
-		// when p.taken already records a prior turn_duration, the anchor MUST
-		// equal that exact UUID (!have || r.uuid == was) so a brand-new turn
-		// followed by an idle compaction is never swallowed.
+		// Compaction-only suppression requires a non-empty turn_duration anchor
+		// that was ALREADY taken by a prior round (have && r.uuid == was).
+		// Without an established baseline (first probe / gateway restart /
+		// reconnect), never suppress — a real turn followed immediately by idle
+		// compaction must still notify.
 		compactKeys := bgCompactKeys(r)
 		freshCompact := b.state == bgChecking && r.compactOnly && r.compactAfterTurn &&
-			r.uuid != "" && (!have || r.uuid == was) &&
+			r.uuid != "" && have && r.uuid == was &&
 			!p.takenCompact.hasAny(b.session, compactKeys)
 		compactFailKey := bgCompactFailKey(r.compactFailed, r.compactFailUUID, r.uuid)
 		freshCompactFail := b.state == bgChecking && r.compactFailed != "" && r.compactFailAfter &&
@@ -1402,6 +1402,13 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 		markerUUIDSeen[u] = true
 		markerUUIDs = append(markerUUIDs, u)
 	}
+	markRealActivity := func() {
+		whitelistOK = false
+		hasRealActivity = true
+		hasCompactContext = false
+		pendingFail = false
+		pendingFailUUID = ""
+	}
 	for _, l := range window {
 		if len(bytes.TrimSpace(l)) == 0 {
 			continue
@@ -1423,8 +1430,7 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			} `json:"message"`
 		}
 		if json.Unmarshal(l, &r) != nil {
-			whitelistOK = false
-			hasRealActivity = true
+			markRealActivity()
 			continue
 		}
 		if r.Side {
@@ -1457,8 +1463,7 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			}
 		case r.Type == "attachment":
 			if r.Attachment == nil || !isCompactWhitelistAttachment(r.Attachment.Type) {
-				whitelistOK = false
-				hasRealActivity = true
+				markRealActivity()
 			}
 		case r.Type == "assistant":
 			whitelistOK = false
@@ -1468,25 +1473,17 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 					pendingFailUUID = clipStr(r.UUID, 128)
 				}
 			} else {
-				hasRealActivity = true
-				hasCompactContext = false
-				pendingFail = false
-				pendingFailUUID = ""
+				markRealActivity()
 			}
 		case r.Type == "user":
 			if r.Message == nil {
-				whitelistOK = false
-				hasRealActivity = true
+				markRealActivity()
 				continue
 			}
 			var s string
 			if json.Unmarshal(r.Message.Content, &s) != nil {
 				// Any array/non-string content (image, tool_result, etc.) is real activity, never compact-only.
-				whitelistOK = false
-				hasRealActivity = true
-				hasCompactContext = false
-				pendingFail = false
-				pendingFailUUID = ""
+				markRealActivity()
 				continue
 			}
 			if hasLocalCommandStderr(s) {
@@ -1508,16 +1505,21 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 				hasCompactContext = true
 			case isLocalCommandStdout(s):
 				// Allowed local-command-stdout row.
-			case !sawMarker && isPlainCompactCommand(s):
+			case isPlainCompactCommand(s):
+				// A plain "/compact" (or "/compact <args>") user line at ANY
+				// position in the window begins a fresh compaction segment:
+				// clear the prior segment's markers and failure state so a
+				// second consecutive /compact succeeds with its own new marker,
+				// fails on its own stderr/API error, or stays neutral while in
+				// progress (no marker and no error yet).
+				sawMarker = false
+				markerUUIDs = nil
+				markerUUIDSeen = map[string]bool{}
 				hasCompactContext = true
 				pendingFail = false
 				pendingFailUUID = ""
 			default:
-				whitelistOK = false
-				hasRealActivity = true
-				hasCompactContext = false
-				pendingFail = false
-				pendingFailUUID = ""
+				markRealActivity()
 			}
 		default:
 			// Any other row type (e.g. api-request*, progress, unknown) is
@@ -1526,6 +1528,9 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			// when /compact calls the API.
 			whitelistOK = false
 		}
+	}
+	if hasRealActivity {
+		return bgCompactInfo{}
 	}
 	if pendingFail {
 		return bgCompactInfo{

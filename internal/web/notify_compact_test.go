@@ -612,7 +612,19 @@ func TestNotifyCompactTmuxLiveRead(t *testing.T) {
 		w.mu.Unlock()
 	}
 
+	// 0. Round 9: normal turn establishes tmux baseline ("16b5d2ad-...", round 9).
+	tailPayload.Store(string(bgTailPayload(compactManualSID, compactManualRound1Lines...)))
+	setTmuxDoneRound(9)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux round 9 baseline turn: got %+v, want 1 done note", got)
+	}
+
 	// 1. Round 10: manual /compact on tmux -> live tail read suppresses Done and flips pane to idle.
+	tailPayload.Store(string(bgTailPayload(compactManualSID, manualLines...)))
 	setTmuxDoneRound(10)
 	resetNotes()
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
@@ -633,7 +645,7 @@ func TestNotifyCompactTmuxLiveRead(t *testing.T) {
 	setTmuxDoneRound(11)
 	resetNotes()
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
-	got := waitForNotes(t, notes, mu, 1, 2*time.Second)
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
 	h.srv.notifyWg.Wait()
 	if len(got) != 1 || got[0].Kind != "done" {
 		t.Fatalf("tmux round 11 reusing same compact UUID: got %+v, want 1 done note", got)
@@ -718,10 +730,23 @@ func TestNotifyCompactNotifyPathsWithoutOnCompactCallback(t *testing.T) {
 		h.srv.notifyWg.Wait()
 	})
 
+	// 0. Baseline normal turn establishes p.taken["16b5d2ad-..."].
+	setTail(compactManualRound1Lines...)
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+	r0, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r0.n)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	_ = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+
 	// 1. working -> done suppressed directly in notify.go.
 	manual1 := append(append([]string{}, compactManualRound1Lines...), compactManualTailLines("cb-nocb-1", "")...)
 	setTail(manual1...)
 	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	curW1, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusWorking, compactManualSID, curW1.n)
 	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
 	r1, _ := rs.current(pane.ID)
 	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r1.n)
@@ -1166,16 +1191,31 @@ func TestCompactCodex4_SameIdleCompactionCannotSuppressTwoRounds(t *testing.T) {
 		h.srv.notifyWg.Wait()
 	})
 
+	// Round 0: normal turn establishes baseline p.taken["16b5d2ad-..."].
+	tailMu.Lock()
+	currentTail = bgTailPayload(compactManualSID, compactManualRound1Lines...)
+	tailMu.Unlock()
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+	r0, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r0.n)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	_ = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+
 	// Round 1: idle compaction with BOTH compact_boundary ("cb-same-4") and informational ("info-same-4").
 	idleBoth := append(append([]string{}, compactManualRound1Lines...),
 		`{"type":"system","subtype":"compact_boundary","uuid":"cb-same-4","isSidechain":false,"content":"Conversation compacted","compactMetadata":{"trigger":"auto"}}`,
 		`{"type":"user","uuid":"u-sum-4","isSidechain":false,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued..."}}`,
 		`{"type":"system","subtype":"informational","uuid":"info-same-4","isSidechain":false,"content":"Compacted while idle, before the prompt cache expired","level":"notice"}`,
 	)
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	curW0, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusWorking, compactManualSID, curW0.n)
 	tailMu.Lock()
 	currentTail = bgTailPayload(compactManualSID, idleBoth...)
 	tailMu.Unlock()
-	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
 	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
 	r1, _ := rs.current(pane.ID)
 	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r1.n)
@@ -1463,6 +1503,17 @@ func TestCompactCodex6_TmuxNoNotifierAndPrefsDisabledStillSuppressToIdle(t *test
 		return tracker.panes[pane.ID].status
 	}
 
+	// 0. Normal turn with nil notifier STILL reads log and establishes tmux baseline (round 29).
+	tailPayload.Store(string(bgTailPayload(compactManualSID, compactManualRound1Lines...)))
+	w.mu.Lock()
+	tracker.panes[pane.ID] = &tmuxPaneState{occupantID: "srv3:%0:100:1", serverPID: "3333", agent: "claude", sid: compactManualSID, status: herdr.StatusDone, round: 29}
+	w.mu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	if st := statusOf(); st != herdr.StatusDone {
+		t.Fatalf("tmux normal baseline turn: status = %q, want done", st)
+	}
+
 	// 1. notifier == nil && sendAlertHook == nil (push completely off): /compact still flips to idle.
 	setRound(30, "cb-tmux-nonotifier")
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
@@ -1498,8 +1549,9 @@ func TestCompactCodex6_TmuxNoNotifierAndPrefsDisabledStillSuppressToIdle(t *test
 func TestCompactCodex7_TmuxStaleRoundDoesNotConsumeDedupMarker(t *testing.T) {
 	notes, mu := withNotifyTestTiming(t, nil)
 
+	baselinePayload := string(bgTailPayload(compactManualSID, compactManualRound1Lines...))
 	lines := append(append([]string{}, compactManualRound1Lines...), compactManualTailLines("cb-race-7", "")...)
-	payload := string(bgTailPayload(compactManualSID, lines...))
+	compactPayload := string(bgTailPayload(compactManualSID, lines...))
 
 	var reqCount atomic.Int32
 	roundAInFlight := make(chan struct{})
@@ -1511,11 +1563,18 @@ func TestCompactCodex7_TmuxStaleRoundDoesNotConsumeDedupMarker(t *testing.T) {
 			defer ch.Close()
 			_, _ = io.Copy(io.Discard, ch)
 			if strings.Contains(cmd, "@@corral-bg") {
-				if reqCount.Add(1) == 1 {
+				switch reqCount.Add(1) {
+				case 1:
+					// Round 39 baseline normal turn.
+					_, _ = ch.Write([]byte(baselinePayload))
+				case 2:
+					// Round A (40): block until Round B (41) takes over.
 					close(roundAInFlight)
 					<-releaseRoundA
+					_, _ = ch.Write([]byte(compactPayload))
+				default:
+					_, _ = ch.Write([]byte(compactPayload))
 				}
-				_, _ = ch.Write([]byte(payload))
 			}
 			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
 		}
@@ -1567,6 +1626,15 @@ func TestCompactCodex7_TmuxStaleRoundDoesNotConsumeDedupMarker(t *testing.T) {
 		w.mu.Unlock()
 	}
 
+	// Establish baseline in Round 39 before testing the Round A/B race.
+	setRound(39)
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	_ = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
 	// Start Round A (round 40) -> blocks inside SSH exec.
 	setRound(40)
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
@@ -1600,4 +1668,707 @@ func TestCompactCodex7_TmuxStaleRoundDoesNotConsumeDedupMarker(t *testing.T) {
 	if stB != herdr.StatusIdle {
 		t.Fatalf("Round B status = %q, want idle (stale Round A must not have stolen cb-race-7)", stB)
 	}
+}
+
+// Codex R2 #1 (P1): Without an established baseline turn_duration from a prior
+// round (first probe / reconnect / gateway restart), NEITHER herdr NOR tmux
+// may suppress a Done round — even when the tail after turn_duration contains
+// only compaction lines. Once that round establishes the baseline, a subsequent
+// compaction on the same anchor turn_duration suppresses cleanly.
+func TestCompactR2Item1_NoBaselineNeverSuppressesHerdrAndTmux(t *testing.T) {
+	oldRetry := bgRetry
+	bgRetry = 15 * time.Millisecond
+	defer func() { bgRetry = oldRetry }()
+
+	notes, mu := withNotifyTestTiming(t, nil)
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// --- Part A: herdr without p.taken baseline ---
+	sessID := "compact-r2-nobase-herdr"
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		WorkspaceID:  "w1",
+		Agent:        "claude",
+		AgentStatus:  herdr.StatusDone,
+		AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID},
+		Label:        "NoBaseHerdr",
+		TerminalID:   "t-nb-h",
+	}
+	snap := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}},
+		Panes:      []herdr.Pane{pane},
+	}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-r2-nb.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-r2-nb", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+
+	firstTurnPlusIdle := append(append([]string{}, compactManualRound1Lines...),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-r2-nb-1","isSidechain":false,"content":"Conversation compacted","compactMetadata":{"trigger":"auto"}}`,
+		`{"type":"user","uuid":"u-r2-sum-1","isSidechain":false,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued..."}}`,
+		`{"type":"system","subtype":"informational","uuid":"info-r2-nb-1","isSidechain":false,"content":"Compacted while idle, before the prompt cache expired","level":"notice"}`,
+	)
+	var tailMu sync.Mutex
+	currentTail := bgTailPayload(compactManualSID, firstTurnPlusIdle...)
+	bg := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		tailMu.Lock()
+		raw := append([]byte(nil), currentTail...)
+		tailMu.Unlock()
+		return parseBgTails(raw), nil
+	})
+	bg.setOnCompact(func(p string, round int64, ev doneDecisionEvidence) {
+		h.srv.maySuppressDone(sessID, p, round, ev)
+	})
+	h.srv.herdrSocks.setBg(sessID, bg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go bg.run(bgCtx)
+
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistHerdr}
+	host := &store.Host{ID: 1, Name: "box1"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// Round 1 (no p.taken): MUST NOT suppress! Sends Done with "Reply ONE." and establishes baseline.
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+	r1, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r1.n)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" || !strings.Contains(got[0].Body, "Reply ONE.") {
+		t.Fatalf("herdr without baseline MUST notify done: got %+v", got)
+	}
+	if rs.isSuppressed(pane.ID, r1.n) {
+		t.Fatalf("herdr round 1 without baseline must NOT be suppressed")
+	}
+
+	// Round 2 (baseline now established for "16b5d2ad-..."): manual /compact suppresses cleanly!
+	nextManual := append(append([]string{}, compactManualRound1Lines...), compactManualTailLines("cb-r2-nb-2", "")...)
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	curW, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusWorking, compactManualSID, curW.n)
+	tailMu.Lock()
+	currentTail = bgTailPayload(compactManualSID, nextManual...)
+	tailMu.Unlock()
+	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+	r2, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r2.n)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("herdr round 2 after baseline established sent %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+	if !rs.isSuppressed(pane.ID, r2.n) {
+		t.Fatalf("herdr round 2 after baseline established must be suppressed")
+	}
+
+	// --- Part B: tmux without baseline record ---
+	var tmuxTail atomic.Value
+	tmuxTail.Store(string(bgTailPayload(compactManualSID, firstTurnPlusIdle...)))
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "@@corral-bg") {
+				_, _ = ch.Write([]byte(tmuxTail.Load().(string)))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	client, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatalf("ssh dial: %v", err)
+	}
+	defer client.Close()
+
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	tmuxSess, err := h.terms.Start(context.Background(), resv, uid, 11, "box11", client, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	tmuxSess.Persistence = store.PersistTmux
+	tmuxHost := &store.Host{ID: 11, Name: "box11"}
+	tracker := newTmuxSessionTracker()
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 11, hostConfig: ""},
+		sessions: map[string]*tmuxWatchedSession{tmuxSess.ID: {sess: tmuxSess, host: tmuxHost, tracker: tracker}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{tmuxSess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(tmuxSess)
+		h.srv.tmuxWatch.remove(tmuxSess)
+		h.srv.notifyWg.Wait()
+	})
+
+	tmuxPane := herdr.Pane{ID: "%0", WorkspaceID: "main", Agent: "claude", AgentStatus: herdr.StatusDone, AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID}, Label: "NoBaseTmux"}
+	setTmuxRound := func(rn int64) {
+		w.mu.Lock()
+		tracker.panes[tmuxPane.ID] = &tmuxPaneState{occupantID: "srv11:%0:100:1", serverPID: "1111", agent: "claude", sid: compactManualSID, status: herdr.StatusDone, round: rn}
+		w.mu.Unlock()
+	}
+
+	// Round 50 (no tmux baseline): MUST NOT suppress! Sends Done and records baseline ("16b5d2ad-...", round 50).
+	setTmuxRound(50)
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, tmuxHost, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux without baseline MUST notify done: got %+v", got)
+	}
+	w.mu.Lock()
+	st50 := tracker.panes[tmuxPane.ID].status
+	w.mu.Unlock()
+	if st50 != herdr.StatusDone {
+		t.Fatalf("tmux round 50 without baseline status = %q, want done", st50)
+	}
+
+	// Round 51 (baseline now recorded at round 50 for "16b5d2ad-..."): /compact suppresses to idle!
+	tmuxTail.Store(string(bgTailPayload(compactManualSID, nextManual...)))
+	setTmuxRound(51)
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, tmuxHost, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("tmux round 51 after baseline sent %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+	w.mu.Lock()
+	st51 := tracker.panes[tmuxPane.ID].status
+	w.mu.Unlock()
+	if st51 != herdr.StatusIdle {
+		t.Fatalf("tmux round 51 after baseline status = %q, want idle", st51)
+	}
+
+	// Round 52: brand-new turn_duration "td-new-52" + idle compact -> baseline mismatch, MUST NOT suppress!
+	newTurnIdle := []string{
+		`{"type":"user","uuid":"u52","isSidechain":false,"message":{"role":"user","content":"another task"}}`,
+		`{"type":"assistant","uuid":"a52","isSidechain":false,"message":{"content":[{"type":"text","text":"All done."}]}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"td-new-52","isSidechain":false}`,
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-52","isSidechain":false,"compactMetadata":{"trigger":"auto"}}`,
+		`{"type":"system","subtype":"informational","uuid":"info-52","isSidechain":false,"content":"Compacted while idle, before the prompt cache expired"}`,
+	}
+	tmuxTail.Store(string(bgTailPayload(compactManualSID, newTurnIdle...)))
+	setTmuxRound(52)
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, tmuxHost, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux round 52 new turn_duration + idle compact MUST notify done: got %+v", got)
+	}
+}
+
+// Codex R2 #2 (P1): Real activity appearing after a compact failure row
+// (such as non-meta attachment.queued_command, image input, real user text, or
+// assistant reply) MUST clear pendingFail so the round is treated as normal
+// completion (neither compactOnly nor compactFailed) on both herdr and tmux.
+func TestCompactR2Item2_RealActivityAfterCompactFailClearsPendingFail(t *testing.T) {
+	failThenQueued := append(append([]string{}, compactManualRound1Lines...),
+		`{"type":"user","uuid":"u-cmd-f2","isSidechain":false,"message":{"role":"user","content":"/compact"}}`,
+		`{"type":"user","uuid":"u-err-f2","isSidechain":false,"message":{"role":"user","content":"<local-command-stderr>Error: compaction failed</local-command-stderr>"}}`,
+		`{"type":"attachment","uuid":"att-q-f2","isSidechain":false,"attachment":{"type":"queued_command","prompt":"continue fixing tests"}}`,
+	)
+	if r := parseBgTails(bgTailPayload(compactManualSID, failThenQueued...))[compactManualSID]; r.compactOnly || r.compactFailed != "" {
+		t.Fatalf("compact fail -> queued_command must return empty compact info: got %+v", r)
+	}
+
+	apiFailThenImg := append(append([]string{}, compactManualRound1Lines...),
+		`{"type":"user","uuid":"u-cmd-f2b","isSidechain":false,"message":{"role":"user","content":"/compact"}}`,
+		`{"type":"assistant","uuid":"a-err-f2b","isSidechain":false,"isApiErrorMessage":true,"error":"server_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 500"}]}}`,
+		`{"type":"user","uuid":"u-img-f2b","isSidechain":false,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}}`,
+	)
+	if r := parseBgTails(bgTailPayload(compactManualSID, apiFailThenImg...))[compactManualSID]; r.compactOnly || r.compactFailed != "" {
+		t.Fatalf("compact API error -> image input must return empty compact info: got %+v", r)
+	}
+
+	// End-to-end check on both herdr and tmux: sends "done", NOT "failed".
+	oldRetry := bgRetry
+	bgRetry = 15 * time.Millisecond
+	defer func() { bgRetry = oldRetry }()
+
+	notes, mu := withNotifyTestTiming(t, nil)
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// A. herdr
+	sessID := "compact-r2-item2-herdr"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID}, Label: "Item2H", TerminalID: "t-i2h"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-r2-i2.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-r2-i2", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+	bg := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		return parseBgTails(bgTailPayload(compactManualSID, failThenQueued...)), nil
+	})
+	bg.mu.Lock()
+	bg.taken[compactManualSID] = "16b5d2ad-c48d-424f-991b-9e18c2ddaef5"
+	bg.mu.Unlock()
+	h.srv.herdrSocks.setBg(sessID, bg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go bg.run(bgCtx)
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistHerdr}
+	host := &store.Host{ID: 1, Name: "box1"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+	rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+	rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+	r1, _ := rs.current(pane.ID)
+	bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, r1.n)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("herdr fail->queued_command: got %+v, want 1 done note (not failed)", got)
+	}
+
+	// B. tmux
+	payload := string(bgTailPayload(compactManualSID, failThenQueued...))
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "@@corral-bg") {
+				_, _ = ch.Write([]byte(payload))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	client, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatalf("ssh dial: %v", err)
+	}
+	defer client.Close()
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	tmuxSess, err := h.terms.Start(context.Background(), resv, uid, 12, "box12", client, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	tmuxSess.Persistence = store.PersistTmux
+	tmuxHost := &store.Host{ID: 12, Name: "box12"}
+	tracker := newTmuxSessionTracker()
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 12, hostConfig: ""},
+		sessions: map[string]*tmuxWatchedSession{tmuxSess.ID: {sess: tmuxSess, host: tmuxHost, tracker: tracker}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{tmuxSess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(tmuxSess)
+		h.srv.tmuxWatch.remove(tmuxSess)
+		h.srv.notifyWg.Wait()
+	})
+	tmuxPane := herdr.Pane{ID: "%0", WorkspaceID: "main", Agent: "claude", AgentStatus: herdr.StatusDone, AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID}, Label: "Item2T"}
+	w.mu.Lock()
+	tracker.panes[tmuxPane.ID] = &tmuxPaneState{occupantID: "srv12:%0:100:1", serverPID: "1212", agent: "claude", sid: compactManualSID, status: herdr.StatusDone, round: 60}
+	w.mu.Unlock()
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, tmuxHost, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux fail->queued_command: got %+v, want 1 done note (not failed)", got)
+	}
+}
+
+// Codex R2 #3 (P2): Two consecutive /compact runs without an intervening
+// turn_duration (using real lines from .brief/compact-manual.jsonl):
+//   - both succeed -> both suppressed (herdr & tmux), and re-reading 2nd is not suppressed again
+//   - second fails -> reports "compact_failed" (herdr & tmux)
+//   - second in progress (only "/compact", no marker/error yet) -> neither suppressed nor failed
+func TestCompactR2Item3_ConsecutiveManualCompacts(t *testing.T) {
+	seg1 := append(append([]string{}, compactManualRound1Lines...), compactManualTailLines("cb-consec-1", "")...)
+	seg2BothOK := append(append([]string{}, seg1...), compactManualTailLines("cb-consec-2", "shorter")...)
+	seg2Fail := append(append([]string{}, seg1...),
+		`{"parentUuid":"3581cdc3-1111-4111-8111-111111111111","isSidechain":false,"type":"user","message":{"role":"user","content":"/compact"},"uuid":"u-consec-cmd2","sessionId":"`+compactManualSID+`"}`,
+		`{"parentUuid":"u-consec-cmd2","isSidechain":false,"type":"user","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"},"uuid":"u-consec-env2","sessionId":"`+compactManualSID+`"}`,
+		`{"parentUuid":"u-consec-env2","isSidechain":false,"type":"user","message":{"role":"user","content":"<local-command-stderr>Error: nothing left to compact</local-command-stderr>"},"uuid":"u-consec-err2","sessionId":"`+compactManualSID+`"}`,
+	)
+	seg2InProgress := append(append([]string{}, seg1...),
+		`{"parentUuid":"3581cdc3-1111-4111-8111-111111111111","isSidechain":false,"type":"user","message":{"role":"user","content":"/compact"},"uuid":"u-consec-wip2","sessionId":"`+compactManualSID+`"}`,
+	)
+
+	// Parser checks
+	if r := parseBgTails(bgTailPayload(compactManualSID, seg2BothOK...))[compactManualSID]; !r.compactOnly || !reflect.DeepEqual(r.compactUUIDs, []string{"cb-consec-2"}) || r.compactFailed != "" {
+		t.Fatalf("two consecutive /compact (both OK): got %+v, want compactOnly=true compactUUIDs=[cb-consec-2]", r)
+	}
+	if r := parseBgTails(bgTailPayload(compactManualSID, seg2Fail...))[compactManualSID]; r.compactOnly || r.compactFailed != "compact_failed" || r.compactFailUUID != "u-consec-err2" {
+		t.Fatalf("two consecutive /compact (2nd failed): got %+v, want compactFailed=compact_failed u-consec-err2", r)
+	}
+	if r := parseBgTails(bgTailPayload(compactManualSID, seg2InProgress...))[compactManualSID]; r.compactOnly || r.compactFailed != "" {
+		t.Fatalf("two consecutive /compact (2nd in progress): got %+v, want neither compactOnly nor compactFailed", r)
+	}
+
+	// End-to-end herdr + tmux checks
+	oldRetry := bgRetry
+	bgRetry = 15 * time.Millisecond
+	defer func() { bgRetry = oldRetry }()
+
+	notes, mu := withNotifyTestTiming(t, nil)
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// A. herdr
+	sessID := "compact-r2-item3-herdr"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID}, Label: "ConsecH", TerminalID: "t-i3h"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-r2-i3.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-r2-i3", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+
+	var tailMu sync.Mutex
+	var currentTail []byte
+	bg := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		tailMu.Lock()
+		raw := append([]byte(nil), currentTail...)
+		tailMu.Unlock()
+		return parseBgTails(raw), nil
+	})
+	bg.setOnCompact(func(p string, round int64, ev doneDecisionEvidence) {
+		h.srv.maySuppressDone(sessID, p, round, ev)
+	})
+	h.srv.herdrSocks.setBg(sessID, bg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go bg.run(bgCtx)
+
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistHerdr}
+	host := &store.Host{ID: 1, Name: "box1"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+	runHerdr := func(lines []string) int64 {
+		rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+		curW, _ := rs.current(pane.ID)
+		bg.consider(pane.ID, "claude", herdr.StatusWorking, compactManualSID, curW.n)
+		tailMu.Lock()
+		currentTail = bgTailPayload(compactManualSID, lines...)
+		tailMu.Unlock()
+		rs.changed(pane.ID, herdr.StatusDone, compactManualSID)
+		curD, _ := rs.current(pane.ID)
+		bg.consider(pane.ID, "claude", herdr.StatusDone, compactManualSID, curD.n)
+		h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+		return curD.n
+	}
+
+	// Baseline normal turn
+	resetNotes()
+	runHerdr(compactManualRound1Lines)
+	_ = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+
+	// 1st /compact -> suppressed
+	resetNotes()
+	r1 := runHerdr(seg1)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 || !rs.isSuppressed(pane.ID, r1) {
+		mu.Unlock()
+		t.Fatalf("herdr 1st /compact must be suppressed")
+	}
+	mu.Unlock()
+
+	// 2nd /compact (OK) -> also suppressed via fresh cb-consec-2
+	resetNotes()
+	r2 := runHerdr(seg2BothOK)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 || !rs.isSuppressed(pane.ID, r2) {
+		mu.Unlock()
+		t.Fatalf("herdr 2nd consecutive /compact must be suppressed (notes=%d suppressed=%v)", len(*notes), rs.isSuppressed(pane.ID, r2))
+	}
+	mu.Unlock()
+
+	// Re-reading seg2BothOK again -> cb-consec-2 already consumed, MUST NOT suppress
+	resetNotes()
+	runHerdr(seg2BothOK)
+	got := waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("herdr re-reading consumed cb-consec-2 must NOT suppress: got %+v", got)
+	}
+
+	// 2nd /compact (failed) -> sends failed note with 压缩上下文失败
+	resetNotes()
+	runHerdr(seg2Fail)
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "failed" || !strings.Contains(got[0].BodyZh, "压缩上下文失败") {
+		t.Fatalf("herdr 2nd consecutive /compact failed: got %+v, want failed note", got)
+	}
+
+	// B. tmux consecutive /compact (both OK, then 2nd failed)
+	var tmuxTail atomic.Value
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "@@corral-bg") {
+				_, _ = ch.Write([]byte(tmuxTail.Load().(string)))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	client, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatalf("ssh dial: %v", err)
+	}
+	defer client.Close()
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	tmuxSess, err := h.terms.Start(context.Background(), resv, uid, 13, "box13", client, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	tmuxSess.Persistence = store.PersistTmux
+	tmuxHost := &store.Host{ID: 13, Name: "box13"}
+	tracker := newTmuxSessionTracker()
+	w := &tmuxHostWatcher{
+		mgr:      &h.srv.tmuxWatch,
+		key:      tmuxHostKey{ownerID: uid, hostID: 13, hostConfig: ""},
+		sessions: map[string]*tmuxWatchedSession{tmuxSess.ID: {sess: tmuxSess, host: tmuxHost, tracker: tracker}},
+		nudgeCh:  make(chan struct{}, 1),
+	}
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
+	h.srv.tmuxWatch.sessToHost = map[string]*tmuxHostWatcher{tmuxSess.ID: w}
+	h.srv.tmuxWatch.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(tmuxSess)
+		h.srv.tmuxWatch.remove(tmuxSess)
+		h.srv.notifyWg.Wait()
+	})
+	tmuxPane := herdr.Pane{ID: "%0", WorkspaceID: "main", Agent: "claude", AgentStatus: herdr.StatusDone, AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID}, Label: "ConsecT"}
+	runTmux := func(rn int64, lines []string) {
+		tmuxTail.Store(string(bgTailPayload(compactManualSID, lines...)))
+		w.mu.Lock()
+		tracker.panes[tmuxPane.ID] = &tmuxPaneState{occupantID: "srv13:%0:100:1", serverPID: "1313", agent: "claude", sid: compactManualSID, status: herdr.StatusDone, round: rn}
+		w.mu.Unlock()
+		h.srv.onHerdrTransition(tmuxSess, tmuxHost, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	}
+	tmuxStatus := func() string {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return tracker.panes[tmuxPane.ID].status
+	}
+
+	resetNotes()
+	runTmux(70, compactManualRound1Lines)
+	_ = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+
+	resetNotes()
+	runTmux(71, seg1)
+	h.srv.notifyWg.Wait()
+	if tmuxStatus() != herdr.StatusIdle {
+		t.Fatalf("tmux 1st /compact status = %q, want idle", tmuxStatus())
+	}
+
+	resetNotes()
+	runTmux(72, seg2BothOK)
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		mu.Unlock()
+		t.Fatalf("tmux 2nd consecutive /compact sent %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+	if tmuxStatus() != herdr.StatusIdle {
+		t.Fatalf("tmux 2nd consecutive /compact status = %q, want idle", tmuxStatus())
+	}
+
+	resetNotes()
+	runTmux(73, seg2Fail)
+	got = waitForNotes(t, notes, mu, 1, 2*time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "failed" || !strings.Contains(got[0].BodyZh, "压缩上下文失败") {
+		t.Fatalf("tmux 2nd consecutive /compact failed: got %+v, want failed note", got)
+	}
+}
+
+// Codex R2 #4 (P2): herdr web completion chime (chimeOn / chime_done) MUST NOT
+// increment for compaction-only rounds (even when bg.onCompact has not run yet
+// or when the pane finished directly in StatusIdle), while normal completions
+// and compaction failures still chime normally.
+func TestCompactR2Item4_HerdrChimeSuppressedOnCompactOnly(t *testing.T) {
+	oldRetry := bgRetry
+	bgRetry = 15 * time.Millisecond
+	defer func() { bgRetry = oldRetry }()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sessID := "compact-r2-chime-1"
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		WorkspaceID:  "w1",
+		Agent:        "claude",
+		AgentStatus:  herdr.StatusDone,
+		AgentSession: &herdr.AgentSessionInfo{Value: compactManualSID},
+		Label:        "ChimeTask",
+		TerminalID:   "t-chime",
+	}
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+	chimes := newChimeCounts()
+	h.srv.herdrSocks.setChimes(sessID, chimes)
+
+	var tailMu sync.Mutex
+	var currentTail []byte
+	var failReads bool
+	// Intentionally leave bg.setOnCompact UNSET to verify chimeOn does not race
+	// ahead of onCompact and still suppresses the chime via compactOnlyEvidence + maySuppressDone.
+	bg := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		tailMu.Lock()
+		defer tailMu.Unlock()
+		if failReads {
+			return nil, context.DeadlineExceeded
+		}
+		return parseBgTails(currentTail), nil
+	})
+	h.srv.herdrSocks.setBg(sessID, bg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go bg.run(bgCtx)
+
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistHerdr}
+	chimeDone := func() int64 {
+		chimes.mu.Lock()
+		defer chimes.mu.Unlock()
+		return chimes.n[pane.ID].done
+	}
+	waitChime := func(want int64) {
+		t.Helper()
+		eventually(t, "chime_done reaches expected count", func() bool {
+			return chimeDone() == want
+		})
+	}
+	runChimeTurn := func(toStatus string, lines []string, fail bool) int64 {
+		rs.changed(pane.ID, herdr.StatusWorking, compactManualSID)
+		curW, _ := rs.current(pane.ID)
+		bg.consider(pane.ID, "claude", herdr.StatusWorking, compactManualSID, curW.n)
+		h.srv.chimeOn(sess, herdr.Transition{Pane: pane, From: herdr.StatusIdle, To: herdr.StatusWorking})
+
+		tailMu.Lock()
+		currentTail = bgTailPayload(compactManualSID, lines...)
+		failReads = fail
+		tailMu.Unlock()
+
+		rs.changed(pane.ID, toStatus, compactManualSID)
+		curEnd, _ := rs.current(pane.ID)
+		bg.consider(pane.ID, "claude", toStatus, compactManualSID, curEnd.n)
+		pEnd := pane
+		pEnd.AgentStatus = toStatus
+		h.srv.chimeOn(sess, herdr.Transition{Pane: pEnd, From: herdr.StatusWorking, To: toStatus})
+		return curEnd.n
+	}
+
+	// 1. Normal completion (Working -> Done) -> chimes once (establishes baseline).
+	runChimeTurn(herdr.StatusDone, compactManualRound1Lines, false)
+	waitChime(1)
+
+	// 2. Manual /compact (Working -> Done) -> MUST NOT chime, and marks round suppressed.
+	manual1 := append(append([]string{}, compactManualRound1Lines...), compactManualTailLines("cb-chime-1", "")...)
+	r2 := runChimeTurn(herdr.StatusDone, manual1, false)
+	_ = bg.await(bgCtx, pane.ID, r2)
+	time.Sleep(60 * time.Millisecond)
+	if got := chimeDone(); got != 1 {
+		t.Fatalf("manual /compact (Working->Done) must NOT chime: chime_done=%d, want 1", got)
+	}
+	if !rs.isSuppressed(pane.ID, r2) {
+		t.Fatalf("manual /compact round %d must be suppressed via maySuppressDone", r2)
+	}
+
+	// 3. Idle compaction while focused in herdr (Working -> Idle) -> MUST NOT chime.
+	idle2 := append(append([]string{}, compactManualRound1Lines...),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-chime-2","isSidechain":false,"content":"Conversation compacted","compactMetadata":{"trigger":"auto"}}`,
+		`{"type":"system","subtype":"informational","uuid":"info-chime-2","isSidechain":false,"content":"Compacted while idle, before the prompt cache expired","level":"notice"}`,
+	)
+	r3 := runChimeTurn(herdr.StatusIdle, idle2, false)
+	_ = bg.await(bgCtx, pane.ID, r3)
+	time.Sleep(60 * time.Millisecond)
+	if got := chimeDone(); got != 1 {
+		t.Fatalf("idle compaction (Working->Idle) must NOT chime: chime_done=%d, want 1", got)
+	}
+
+	// 4. Compact failure (<local-command-stderr>) -> MUST still chime!
+	failLines := append(append([]string{}, compactManualRound1Lines...),
+		`{"type":"user","uuid":"u-chime-cmd","isSidechain":false,"message":{"role":"user","content":"/compact"}}`,
+		`{"type":"user","uuid":"u-chime-err","isSidechain":false,"message":{"role":"user","content":"<local-command-stderr>Error: failed</local-command-stderr>"}}`,
+	)
+	runChimeTurn(herdr.StatusDone, failLines, false)
+	waitChime(2)
+
+	// 5. Log read error -> fail open, MUST still chime!
+	runChimeTurn(herdr.StatusDone, manual1, true)
+	waitChime(3)
 }

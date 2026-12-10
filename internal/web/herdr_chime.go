@@ -168,7 +168,9 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 			// one. At work again: not a finish to tell (the next one tells of
 			// itself). Subagents out: their coming back tells it (bg.setBack).
 			// A round counted once, whichever looks at it — review585-5.)
+			var probedRound int64
 			for try := 0; ; try++ {
+				probedRound = round
 				st := s.bgAwait(sess.ID, tr.Pane.ID, round)
 				if st == bgRunning {
 					return
@@ -187,6 +189,34 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 				}
 				round = x.n
 			}
+			// Do not chime when this round was suppressed as compaction-only
+			// (or already suppressed in seenRounds via maySuppressDone).
+			// Checking bgProber.compactOnlyEvidence directly after bgAwait
+			// closes the race where bgProber.once() settles b.settled before
+			// its onCompact callback finishes calling maySuppressDone.
+			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) || (probedRound > 0 && probedRound != round && s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, probedRound)) {
+				return
+			}
+			if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+				checkRound := round
+				if probedRound > 0 && p.compactOnlyEvidence(tr.Pane.ID, probedRound).allowedFor(probedRound) {
+					checkRound = probedRound
+				}
+				if ev := p.compactOnlyEvidence(tr.Pane.ID, checkRound); ev.allowedFor(checkRound) {
+					if s.maySuppressDone(sess.ID, tr.Pane.ID, checkRound, ev) {
+						return
+					}
+					// If the pane already transitioned Done -> Idle (or finished
+					// directly in Idle while focused in herdr), maySuppressDone
+					// cannot downgrade Idle, but live-read positive compact-only
+					// evidence for this exact round still suppresses the chime.
+					if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+						if x, ok := rs.current(tr.Pane.ID); ok && x.status == herdr.StatusIdle {
+							return
+						}
+					}
+				}
+			}
 			// Subagent completion does not chime unless notifySubagents == "all".
 			// If lineage is not yet confirmed, wait up to lineageConfirmWait
 			// (bound to the session's lifetime so closing it aborts cleanly).
@@ -194,6 +224,9 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 			_, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
 			scancel()
 			if !sessRunning(sess) {
+				return
+			}
+			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
 				return
 			}
 			if isSub && s.notifyPrefs(sess.OwnerID).NotifySubagents != "all" {
