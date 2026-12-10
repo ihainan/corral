@@ -505,6 +505,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/git", SignedIn, s.apiGitInfo)
 	s.handle("GET /api/sessions/{id}/git/pr", SignedIn, s.apiGitPR)
 	s.handle("GET /api/sessions/{id}/git/changes", SignedIn, s.apiGitChanges)
+	s.handle("GET /api/sessions/{id}/git/worktrees", SignedIn, s.apiGitWorktrees)
 	s.handle("GET /api/sessions/{id}/pane-inspect", SignedIn, s.apiPaneInspect)
 	s.handle("GET /api/sessions/{id}/pane-env", SignedIn, s.apiPaneEnv)
 	s.handle("POST /api/sessions/{id}/pane-env/reveal", SignedIn, s.apiPaneEnvReveal)

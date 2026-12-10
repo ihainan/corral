@@ -43,15 +43,29 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
 		return
 	}
-	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
-	if dir != "" {
+	rawDirs := r.URL.Query()["dir"]
+	var cleanDirs []string
+	seenDirs := make(map[string]struct{}, len(rawDirs))
+	for _, raw := range rawDirs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
 		var dirOK bool
-		dir, dirOK = agentDir(dir)
+		d, dirOK = agentDir(d)
 		if !dirOK {
 			writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
 			return
 		}
+		if _, dup := seenDirs[d]; !dup {
+			seenDirs[d] = struct{}{}
+			cleanDirs = append(cleanDirs, d)
+			if len(cleanDirs) >= 64 {
+				break
+			}
+		}
 	}
+	dir := strings.Join(cleanDirs, "\n")
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	res, err := sshx.Exec(ctx, sess.Client(), agentSessionsSearchCommand(q, kind, dir), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -77,11 +91,13 @@ const agentSessionsSearchScript = `import datetime, glob, json, os, re, sqlite3,
 query = (sys.argv[1] or '').strip().lower()
 tokens = [t for t in query.split() if t]
 want_kind = (sys.argv[2] or '').strip()
-want_dir = (sys.argv[3] or '').strip()
-if want_dir == '~' or want_dir.startswith('~/'):
-    want_dir = os.path.expanduser(want_dir)
-if want_dir:
-    want_dir = want_dir.rstrip('/') or '/'
+raw_dirs = [x.strip() for x in (sys.argv[3] or '').split('\n') if x.strip()]
+want_dirs = set()
+for wd in raw_dirs:
+    if wd == '~' or wd.startswith('~/'):
+        wd = os.path.expanduser(wd)
+    if wd:
+        want_dirs.add(wd.rstrip('/') or '/')
 
 def norm_dir(p):
     if not p or not isinstance(p, str):
@@ -92,9 +108,9 @@ def norm_dir(p):
     return p.rstrip('/') or '/'
 
 def dir_ok(d):
-    if not want_dir:
+    if not want_dirs:
         return True
-    return norm_dir(d) == want_dir
+    return norm_dir(d) in want_dirs
 
 def match_query(kind, d, title, first, sid):
     if not tokens:
@@ -271,10 +287,11 @@ if want_kind in ('', 'agy'):
                 dirs = [norm_dir(u) for u in uris if isinstance(u, str) and norm_dir(u)]
                 if not dirs:
                     continue
-                if want_dir:
-                    if want_dir not in dirs:
+                if want_dirs:
+                    matched = next((u for u in dirs if u in want_dirs), None)
+                    if not matched:
                         continue
-                    d = want_dir
+                    d = matched
                 else:
                     d = dirs[0]
                 t = clean(title, 120)

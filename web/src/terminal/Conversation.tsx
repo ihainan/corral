@@ -143,6 +143,7 @@ function said(cat: Category, tools: ConvoTool[]): string {
 // What the bar over the conversation says of the agent: where it is, what
 // it is doing (unknown when that cannot be trusted now).
 export interface ConvoAgent {
+  hostId?: number // host owning the session (for worktree cache correlation)
   where?: string // herdr: the workspace
   cwd?: string // herdr: working directory
   title?: string // the session's title (Claude Code's own), else the pane's
@@ -2366,7 +2367,7 @@ export function ConversationView({
         ended: bgSummary.ended,
         overflowCount: bgOverflowCount,
         openTaskIds,
-      })
+      }, agent?.hostId)
     : null
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const dockInfoVisible =
@@ -6294,7 +6295,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
     const p = placed?.get(r.key)
-    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, interrupted: r.interrupted, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
+    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, interrupted: r.interrupted, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt, worktree: r.worktree } : asHeld(r)
   }
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
@@ -6848,6 +6849,12 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : interrupted ? 'idle' : r.status)}>{t(failed ? 'convo.status.failed' : interrupted ? 'convo.status.interrupted' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
                 {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
+                {!(r.status === 'blocked' && r.now) && !failed && r.worktree && (
+                  <span className="convo-list-now convo-list-wt" title={r.worktree.title}>
+                    <GitFork size={11} className="convo-list-wt-ic" aria-hidden="true" />
+                    <span className="convo-list-wt-text">{r.worktree.label}</span>
+                  </span>
+                )}
               </span>
             </button>
             {(hasMenu || hasSub) && (
@@ -7362,6 +7369,7 @@ function cardData(
   cmds?: RowCmds,
   running?: ConvoRunning[],
   bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number; openTaskIds?: ReadonlySet<string> },
+  hostId?: number,
 ): CardData {
   const [sid, ofPane] = (convo.of ?? '').split(' ')
   const pane = ofPane || convo.bind?.pane || '' // (a tmux session's conversation: its own pane, not the focused one)
@@ -7384,6 +7392,7 @@ function cardData(
   return {
     sid,
     pane,
+    hostId,
     edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
     running: running ?? convo.running ?? [],
     cmds,

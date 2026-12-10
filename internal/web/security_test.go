@@ -85,6 +85,7 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"GET /api/subscriptions":                          false,
 		"POST /api/subscriptions/refresh":                 false,
 		"POST /api/sessions/{id}/conversation/permission": false,
+		"GET /api/sessions/{id}/git/worktrees":            false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -152,6 +153,7 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"GET", "/api/sessions/" + sessID + "/ws", nil},
 		{"POST", "/api/sessions/" + sessID + "/herdr/panes/%250/seen", map[string]any{"round": 1, "session": "s1"}},
 		{"POST", "/api/sessions/" + sessID + "/conversation/permission", map[string]any{"request_id": "req-1", "behavior": "allow"}},
+		{"GET", "/api/sessions/" + sessID + "/git/worktrees?dir=/tmp", nil},
 	}
 	for _, c := range checks {
 		r := b.do(c.method, c.path, c.body)
@@ -396,6 +398,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/picker.go: out, err := sshx.Output(ctx, c, tmuxListCommandForSocket(sock), 512<<10)":                                                                                                                                                                                                true, // fixed script, validated tmux socket (-L name or -S /abs/path) shell-quoted
 		"web/complete.go: res, err := sshx.Exec(ctx, sess.Client(), completeCommand(cwd), completeOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                      true, // fixed script, the folder quoted as its only argument
 		"web/git_info.go: res, err := sshx.Exec(ctx, sess.Client(), gitCommand(pr, cwd, root, branch), gitOutMax, sshx.ExecOptions{Interactive: pr, AwaitSlot: await})":                                                                                                                          true, // fixed scripts (git state; gh pr view), read only; the pane's own folder, and for the PR a checked path and branch name, quoted as arguments
+		"web/git_worktrees.go: res, err := sshx.Exec(ctx, sess.Client(), gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                         true, // fixed read-only git worktree list script; validated absolute or ~/ dir quoted as $1
 		"web/git_changes.go: res, err := sshx.Exec(ctx, sess.Client(), gitChangesCommand(cwd, against, file, from, nonce), gitChangesOut, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                      true, // fixed read-only git diff/ls-files script, output cut on the host; the pane's own folder, "work" or "base" (checked), a path and a renamed one's old path each checked by cleanRepoPath (relative, no "..", no control), quoted, after "--", literal pathspecs; a hex nonce of the gateway's
 		"web/host_check.go: out, err := sshx.Exec(ectx, res.Client, installKeyCommand(nonce), 64<<10, sshx.ExecOptions{Stdin: strings.NewReader(line + \"\\n\"), Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                true, // install-key: the fixed installKeyScript (no quote nor backslash in it: the same under any login shell) run by sh on a connection signed in with the password typed once (never stored or logged), after the form was validated as save validates it and the host key decided as a connection decides it; its one argument a hex nonce of the gateway's, quoted; the key line, from the user's own credential re-marshalled by ssh.MarshalAuthorizedKey with its comment cut to [A-Za-z0-9@._:+=-], only on stdin; it makes ~/.ssh (700) and authorized_keys (600) where missing, appends only a key not there, refuses links and what is not a file; output cut at 64 KiB, read only for its nonce's line; rate-limited per user and audited (host.install_key) without the password
 		"web/side_question.go: lr, err := sshx.Exec(lctx, sess.Client(), cmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                                  true, // the locating script (convoLocatePidsCommand fast path or convoLocateCommand fallback), fixed, mode/session/pane/pids validated and quoted

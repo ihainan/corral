@@ -8,7 +8,11 @@ import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
+import { paneName } from './agents'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
+import { WorktreePickerDialog } from './WorktreePickerDialog'
+import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
+import { computeScopeDirs, type RunningAgentRef } from './worktreeLogic'
 import {
   agentModelFlightKey,
   AgentModelFlightTracker,
@@ -243,7 +247,9 @@ export function NewAgentDialog({
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState('')
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
+  const [wtPickerOpen, setWtPickerOpen] = useState(false)
   const browseDirBtn = useRef<HTMLButtonElement>(null)
+  const wtPickerBtn = useRef<HTMLButtonElement>(null)
   const customModelInput = useRef<HTMLInputElement>(null)
   const modelReqSeq = useRef(0)
   const mountedRef = useRef(true)
@@ -409,6 +415,27 @@ export function NewAgentDialog({
     return out
   }, [sessions])
 
+  // Running agents on the selected host from already-loaded session summaries
+  // (no extra host calls), used to annotate active worktrees in the picker.
+  const hostRunningAgents = useMemo<RunningAgentRef[]>(() => {
+    if (!sess) return []
+    const out: RunningAgentRef[] = []
+    for (const s of sessions) {
+      if (s.host_id !== sess.host_id) continue
+      const meta = s.meta
+      if (!meta || (meta.t !== 'herdr' && meta.t !== 'tmux') || meta.lost) continue
+      const hostShort = meta.t === 'tmux' ? meta.host_short : undefined
+      for (const w of meta.workspaces ?? []) {
+        for (const a of w.agents ?? []) {
+          if (!a.cwd) continue
+          const name = a.thread_title || paneName(a, hostShort) || a.label || a.agent || ''
+          if (name) out.push({ cwd: a.cwd, name })
+        }
+      }
+    }
+    return out
+  }, [sessions, sess])
+
   // Load / search closed sessions whenever the Resume tab is open or filters change.
   useEffect(() => {
     if (tab !== 'resume' || !sess) return
@@ -421,7 +448,13 @@ export function NewAgentDialog({
         const params = new URLSearchParams()
         if (searchQ.trim()) params.set('q', searchQ.trim())
         if (kindFilter !== 'all') params.set('kind', kindFilter)
-        if (scope === 'folder' && dir.trim()) params.set('dir', dir.trim())
+        if (scope === 'folder' && dir.trim()) {
+          const wtRes = await fetchHostWorktrees(sess.id, sess.host_id, dir.trim()).catch(() => null)
+          if (n !== asked.current) return
+          for (const d of computeScopeDirs(dir.trim(), wtRes)) {
+            params.append('dir', d)
+          }
+        }
         const qs = params.toString()
         const r = await api<{ sessions: OldSession[] }>('GET', `/api/sessions/${sess.id}/agent-sessions${qs ? '?' + qs : ''}`)
         if (n === asked.current) setPool(r.sessions ?? [])
@@ -605,7 +638,10 @@ export function NewAgentDialog({
         ...(useModel ? { model: useModel } : {}),
         ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
       }
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
+      if (r.worktree_path) {
+        recordCreatedWorktree(sess.host_id, r.worktree_path, useDir, r.worktree_branch)
+      }
       keepDir(useDir)
       keepLastSession(sess.id)
       writeLastKindForHost(local, sess.host_id, useKind)
@@ -716,16 +752,28 @@ export function NewAgentDialog({
           spellCheck={false}
           onChange={(e) => setDir(e.target.value)}
         />
-        <button
-          ref={browseDirBtn}
-          type="button"
-          className="btn new-agent-dir-browse"
-          disabled={!sess || busy}
-          onClick={() => setDirPickerOpen(true)}
-        >
-          <Folder size={15} aria-hidden="true" />
-          <span>{t('newAgent.dirBrowse')}</span>
-        </button>
+        <div className="new-agent-dir-btns">
+          <button
+            ref={browseDirBtn}
+            type="button"
+            className="btn new-agent-dir-browse"
+            disabled={!sess || busy}
+            onClick={() => setDirPickerOpen(true)}
+          >
+            <Folder size={15} aria-hidden="true" />
+            <span>{t('newAgent.dirBrowse')}</span>
+          </button>
+          <button
+            ref={wtPickerBtn}
+            type="button"
+            className="btn new-agent-dir-browse"
+            disabled={!sess || busy}
+            onClick={() => setWtPickerOpen(true)}
+          >
+            <GitFork size={15} aria-hidden="true" />
+            <span>{t('newAgent.dirWorktree')}</span>
+          </button>
+        </div>
       </div>
       <datalist id="new-agent-dirs">
         {dirs.map((d) => (
@@ -1249,6 +1297,17 @@ export function NewAgentDialog({
           onSelect={(pickedDir) => setDir(pickedDir)}
           onClose={() => setDirPickerOpen(false)}
           returnFocus={() => browseDirBtn.current}
+        />
+      )}
+      {wtPickerOpen && sess && (
+        <WorktreePickerDialog
+          sessionId={sess.id}
+          hostId={sess.host_id}
+          initialDir={dir}
+          runningAgents={hostRunningAgents}
+          onSelect={(pickedDir) => setDir(pickedDir)}
+          onClose={() => setWtPickerOpen(false)}
+          returnFocus={() => wtPickerBtn.current}
         />
       )}
     </>

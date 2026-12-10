@@ -47,6 +47,21 @@ func TestParseGitInfo(t *testing.T) {
 	if !g.Detached || g.Branch != "" || g.Diff == nil || *g.Diff != (gitDiff{1, 1, 0}) {
 		t.Errorf("detached: %+v %+v", g, g.Diff)
 	}
+	// Linked worktree with standard /.git common dir and worktree count.
+	g = parseGitInfo("TOP /home/a/proj/.claude/worktrees/feat\nWT /home/a/proj/.git\nWTN 3\n# branch.head feat\nN 0 0\n")
+	if !g.Repo || !g.Worktree || g.WorktreeMain != "/home/a/proj" || g.WorktreeCount != 3 {
+		t.Errorf("linked worktree: %+v", g)
+	}
+	// Linked worktree whose common dir does not end with /.git (bare repo): Worktree true, WorktreeMain empty.
+	g = parseGitInfo("TOP /home/a/wt1\nWT /srv/repos/proj.git\nWTN 2\n# branch.head main\nN 0 0\n")
+	if !g.Repo || !g.Worktree || g.WorktreeMain != "" || g.WorktreeCount != 2 {
+		t.Errorf("bare-backed worktree: %+v", g)
+	}
+	// Normal main checkout: not a linked worktree.
+	g = parseGitInfo("TOP /home/a/proj\n# branch.head main\nN 0 0\n")
+	if !g.Repo || g.Worktree || g.WorktreeMain != "" || g.WorktreeCount != 0 {
+		t.Errorf("main checkout: %+v", g)
+	}
 }
 
 func TestParseGitPR(t *testing.T) {
