@@ -11,6 +11,7 @@ export interface ReconcileStatusInput {
   herdrRawStatus: AgentStatus // row.a.status (raw herdr status before withBg)
   herdrSince?: number
   herdrLost?: boolean
+  herdrReconnecting?: boolean
   bg?: 'running' | 'stale'
   bgChecking?: boolean // row.a.bg === 'checking'
   bgSince?: number
@@ -125,7 +126,7 @@ const answerableWaitingFor = (w?: string) =>
 // - Never downgrade herdr's 'working' or 'blocked' to 'idle' based on the log
 //   (a turn just started or compacting may not have flushed to the log yet).
 export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStatusResult {
-  if (input.herdrLost) {
+  if (input.herdrLost || input.herdrReconnecting) {
     return { sideStatus: 'unknown', viewStatus: 'unknown', bg: undefined, since: input.herdrSince, dialog: false }
   }
   const ended = (input.bg === 'running' || input.bgChecking) && (input.herdrRawStatus === 'done' || input.herdrRawStatus === 'idle')
@@ -1945,6 +1946,46 @@ export function formatBgRunningNote(
   return tr(fallbackKey)
 }
 
+export interface LiveTabMark {
+  status: string
+  mark: AgentStatusMark
+  bgNote?: string
+  active?: boolean
+  herdrGen?: number
+  round?: number
+  session?: string
+  rawStatus?: string
+}
+
+export interface LiveTabMarkRowInfo {
+  herdrGen: number
+  round?: number
+  session?: string
+  rawStatus?: string
+  lost?: boolean
+  reconnecting?: boolean
+}
+
+// Whether a live mark reported by an open AgentChat pane should take precedence
+// over the latest summary row when rendering its tab:
+// - Hidden/inactive panes never override a summary row (prevents stale unread
+//   marks after switching tabs and marking seen or viewing in another window).
+// - Any summary advance (newer herdrGen, round/session/rawStatus change, or
+//   entering lost/reconnecting) immediately supersedes the cached live mark.
+export function shouldUseLiveTabMark(
+  live: LiveTabMark | null | undefined,
+  row: LiveTabMarkRowInfo | null | undefined,
+): boolean {
+  if (!live || !live.active) return false
+  if (!row) return true
+  if (row.lost || row.reconnecting) return false
+  if (live.herdrGen !== undefined && row.herdrGen > live.herdrGen) return false
+  if (live.round !== undefined && row.round !== live.round) return false
+  if (live.session !== undefined && row.session !== live.session) return false
+  if (live.rawStatus !== undefined && row.rawStatus !== live.rawStatus) return false
+  return true
+}
+
 export interface WorkingSinceBindLike {
   pane?: string
   pid?: number
@@ -2076,6 +2117,21 @@ export function createHerdrGenTracker(): HerdrGenTracker {
 export function shouldKeepReadForSidebar(genBefore?: number, genAfter?: number): boolean {
   if (genBefore === undefined && genAfter === undefined) return true
   return genBefore !== undefined && genBefore > 0 && genAfter === genBefore
+}
+
+// Compute the next `readAt` timestamp for a completed `/conversation` response.
+// Cross-generation responses (keepForSidebar === false) or responses for another
+// pane must never advance `readAt`, and accepted responses stamp `reqStartedAt`
+// (not arrival time) so a request issued before a round became `done` cannot
+// mark that round seen before a fresh post-turn read finishes.
+export function nextConvoReadAt(opts: {
+  prev: number
+  reqStartedAt: number
+  samePane: boolean
+  keepForSidebar: boolean
+}): number {
+  if (!opts.samePane || !opts.keepForSidebar) return opts.prev
+  return Math.max(opts.prev, opts.reqStartedAt)
 }
 
 // How long a local `/rename` optimistic title stays protected from stale log

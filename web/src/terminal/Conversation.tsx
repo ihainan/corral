@@ -148,6 +148,8 @@ export interface ConvoAgent {
   cwd?: string // herdr: working directory
   title?: string // the session's title (Claude Code's own), else the pane's
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
+  lost?: boolean
+  reconnecting?: boolean
   bg?: 'running' | 'stale' | 'checking' // (its turn over: subagents still out, or that being read for; see agents.ts)
   bgN?: number // pending background subagent count reported by herdr/bgProber
   failed?: string // API error kind when the turn ended in failure
@@ -2158,6 +2160,8 @@ export function ConversationView({
         tasks: agent.tasks,
         bgOverflow: agent.bgTasks?.overflowCount,
         failed: agent.failed,
+        lost: agent.lost,
+        reconnecting: agent.reconnecting,
       })
     : null
   let status = ''

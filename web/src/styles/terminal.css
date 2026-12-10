@@ -2471,7 +2471,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 @media (max-width: 640px) {
   .convo-bar { gap: 6px; padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
-  .convo-bar-status { padding: 2px 4px; gap: 4px; max-width: 48vw; }
+  .convo-bar-status { padding: 2px 4px; gap: 4px; }
+  .convo-bar-bg-sub { display: none; }
 }
 @media (forced-colors: active) {
   .convo-bar-bg { border: 1px solid ButtonText; color: ButtonText; }

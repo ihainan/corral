@@ -273,6 +273,7 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
 const hasBgRunning = (r: ConvoListRow) =>
   !r.lost &&
   !r.reconnecting &&
+  r.bg !== 'stale' &&
   (r.bg === 'running' ||
     (r.cmds?.n ?? 0) > 0 ||
     hasBgCli(r) ||
@@ -1377,8 +1378,7 @@ export const asHeld = (r: ConvoListRow): ConvoListRow =>
   r.current &&
   r.placeAs.status === 'done' &&
   (r.liveStatus ?? r.status) === 'idle' &&
-  !r.cmds &&
-  r.bg !== 'running'
+  !hasBgRunning(r)
     ? { ...r, liveStatus: r.liveStatus ?? r.status, status: r.placeAs.status, since: r.placeAs.since, cmds: r.placeAs.cmds }
     : r
 

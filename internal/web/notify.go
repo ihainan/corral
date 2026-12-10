@@ -694,9 +694,51 @@ func (s *Server) forgetHerdrAgentAlert(sessionID string) {
 	if s == nil || sessionID == "" {
 		return
 	}
+	prefix := sessionID + "\x00"
 	s.herdrAlertMu.Lock()
 	delete(s.herdrAlertAt, sessionID)
+	for k := range s.doneNotifyRounds {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.doneNotifyRounds, k)
+		}
+	}
 	s.herdrAlertMu.Unlock()
+}
+
+type doneNotifyRound struct {
+	watcherID    uint64 // seenRounds instance ID for herdr (0 when unavailable / tmux)
+	round        int64
+	roundStartMs int64 // unix milliseconds; 0 when unknown
+}
+
+// claimDoneNotifyRound records that a done/failed push notification has been
+// claimed for (sessionID, paneID, watcherID, round, roundStart), returning
+// false only when the exact same round identity was already notified so
+// bg.setBack replays never double-push the same round. Exact equality is used
+// instead of >= so a watcher rebuild that resets round numbering back to 1
+// never swallows subsequent notifications. When roundStart is zero, comparison
+// falls back to (watcherID, round) equality. When round <= 0 (no round
+// tracker), it always allows sending.
+func (s *Server) claimDoneNotifyRound(sessionID, paneID string, watcherID uint64, round int64, roundStart time.Time) bool {
+	if s == nil || sessionID == "" || paneID == "" || round <= 0 {
+		return true
+	}
+	var startMs int64
+	if !roundStart.IsZero() {
+		startMs = roundStart.UnixMilli()
+	}
+	cur := doneNotifyRound{watcherID: watcherID, round: round, roundStartMs: startMs}
+	k := sessionID + "\x00" + paneID
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if s.doneNotifyRounds == nil {
+		s.doneNotifyRounds = map[string]doneNotifyRound{}
+	}
+	if prev, ok := s.doneNotifyRounds[k]; ok && prev == cur {
+		return false
+	}
+	s.doneNotifyRounds[k] = cur
+	return true
 }
 
 func getSendAlertHook() func(userID int64, note notify.Note) bool {
@@ -1279,6 +1321,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	// to know what was left running goes only if it is the round still.
 	var round int64
 	var roundStart time.Time
+	var watcherID uint64
 	isTmux := sess.CurrentPersistence() == store.PersistTmux
 	if isTmux {
 		if rn, _, ts, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID); ok {
@@ -1286,6 +1329,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			roundStart = ts
 		}
 	} else if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+		watcherID = rs.id
 		if x, ok := rs.current(tr.Pane.ID); ok {
 			round = x.n
 		}
@@ -1371,7 +1415,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			who.applyTo(&note)
 			prefs := s.notifyPrefs(sess.OwnerID)
-			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) || s.paneWatched(sess.ID, tr.Pane.ID) {
 				s.replaceAlert(sess.OwnerID, al, note, false)
 				return
 			}
@@ -1399,9 +1443,10 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				// (Not known in time: finished, as before there was any reading.
 				// Even when background tasks are still running, send the done
-				// alert with a note about the running background work.)
+				// alert with a note about the running background work, unless
+				// the pane is actively being watched.)
 				upgraded := false
-				if st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
+				if st != bgMoved && still() && !s.paneWatched(sess.ID, tr.Pane.ID) && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
 					outcome := s.turnOutcomeFor(sess, tr, round)
 					if moved() || !still() {
 						return
@@ -1441,16 +1486,17 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					if moved() {
 						return
 					}
-					if allow && still() {
+					if allow && still() && !s.paneWatched(sess.ID, tr.Pane.ID) && s.claimDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart) {
 						sub := al.subagent || isSub
 						if sub && pPane != "" && !al.subagent {
 							who = s.alertWhoDetail(sess, h, tr, pPane)
 						}
 						tEn, tZh, bEn, bZh = alertText(kind, sub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
-						if st == bgRunning && kind == alertDone {
-							bgN := s.bgRunningCount(sess.ID, tr.Pane.ID, round)
-							bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
-							detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+						if kind == alertDone {
+							if bgNow, bgN := s.bgRunningSummary(sess, tr.Pane, round, st); bgNow {
+								bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
+								detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+							}
 						}
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
@@ -1635,8 +1681,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
 				detailEn, detailZh := detail, detail
-				if st == bgRunning {
-					bgN := s.bgRunningCount(sess.ID, tr.Pane.ID, round)
+				if bgNow, bgN := s.bgRunningSummary(sess, tr.Pane, round, st); bgNow {
 					bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
 					detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
 				}
@@ -1649,7 +1694,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			// (The last look, after all that is read on the host: meanwhile at
 			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
+			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) || !s.claimDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart) {
 				return
 			}
 			s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
@@ -1935,6 +1980,36 @@ func (s *Server) bgRunningCount(session, pane string, round int64) int {
 		return 0
 	}
 	return p.runningCount(pane, round)
+}
+
+// bgRunningSummary returns whether background tasks are still running for pane
+// in round and their combined count (subagents from bgProber + background
+// commands / CLI subagents from the active cmdProber).
+func (s *Server) bgRunningSummary(sess *term.Session, pane herdr.Pane, round int64, bgState string) (running bool, count int) {
+	if bgState == bgRunning {
+		running = true
+		count += s.bgRunningCount(sess.ID, pane.ID, round)
+	}
+	var cp *cmdProber
+	if sess.CurrentPersistence() == store.PersistTmux {
+		if v, ok := s.tmuxCmds.Load(sess.ID); ok {
+			cp = v.(*cmdProber)
+		}
+	} else {
+		cp = s.herdrSocks.cmdsOf(sess.ID)
+	}
+	if cp != nil {
+		sid := agentSession(pane)
+		if sid == "" {
+			sid = s.bgSession(sess, pane.ID, "")
+		}
+		cmds, cliSubs := cp.runningTaskCounts(pane.ID, sid)
+		if cmds+cliSubs > 0 {
+			running = true
+			count += cmds + cliSubs
+		}
+	}
+	return running, count
 }
 
 func bgStillRunningNote(n int) (en, zh string) {

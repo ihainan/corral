@@ -62,6 +62,8 @@ const {
   reconcileAgentStatus,
   countBgWork,
   formatBgRunningNote,
+  nextConvoReadAt,
+  shouldUseLiveTabMark,
 } = await import(sideStateUrl)
 const { buildAgentGroups, isTodoRow, isWorkingRow, asHeld, rowFailedOf } = await import(agentOrderUrl)
 const { agentPaletteStatus } = await import(paletteLogicUrl)
@@ -374,6 +376,222 @@ const { withBg, ackBg, BG_STALE, classifyAgentState } = await import(agentsUrl)
   assert.equal(formatBgRunningNote({ cmds: 1 }, trEn), '1 background command running')
   assert.equal(formatBgRunningNote({}, trZh, 'agentTabs.status.bg'), '后台任务运行中')
   assert.equal(formatBgRunningNote({}, trEn, 'agentTabs.status.bg'), 'Background task running')
+}
+
+// ============================================================================
+// 6. Fix1 Item 1: cross-generation / pre-turn / other-pane responses must NOT
+//    advance readAt() so doneHere never marks a round seen before its reply is read
+// ============================================================================
+{
+  const freshSince = 2000
+  // Stale in-flight response whose summary gen changed mid-flight (keepForSidebar=false):
+  assert.equal(
+    nextConvoReadAt({ prev: 500, reqStartedAt: 1500, samePane: true, keepForSidebar: false }),
+    500,
+    'cross-gen response must not advance readAt',
+  )
+  // Response for a previous pane:
+  assert.equal(
+    nextConvoReadAt({ prev: 500, reqStartedAt: 2500, samePane: false, keepForSidebar: true }),
+    500,
+    'other-pane response must not advance readAt',
+  )
+  // Slow response started before freshSince (even without gen bump, e.g. tmux):
+  const beforeFresh = nextConvoReadAt({ prev: 500, reqStartedAt: 1800, samePane: true, keepForSidebar: true })
+  assert.equal(beforeFresh, 1800)
+  assert.equal(beforeFresh >= freshSince, false, 'request started before freshSince must not satisfy readAt >= freshSince')
+  // Follow-up fresh read started after freshSince on same pane & same gen:
+  const afterFresh = nextConvoReadAt({ prev: beforeFresh, reqStartedAt: 2100, samePane: true, keepForSidebar: true })
+  assert.equal(afterFresh, 2100)
+  assert.equal(afterFresh >= freshSince, true)
+
+  const convoTs = readSrc('../src/terminal/conversation.ts')
+  assert.ok(convoTs.includes('const reqStartedAt = Date.now()'), 'conversation.ts must capture reqStartedAt before fetch')
+  assert.ok(convoTs.includes('lastOk.current = nextConvoReadAt({'), 'conversation.ts must update lastOk via nextConvoReadAt')
+  assert.ok(convoTs.includes('keepForSidebar || (snapBefore === undefined && snapAfter === undefined)'), 'a read with no summary row on either side still advances readAt (tmux sessions not listed yet)')
+}
+
+// ============================================================================
+// 7. Fix1 Item 3: header bar parity for watched tmux done+cmds and reconnecting/lost
+// ============================================================================
+{
+  // Watched tmux: summary says done, live process says idle -> reconciled keeps done (not idle+bg)
+  const tmuxDone = reconcileAgentStatus({
+    herdrStatus: 'done',
+    herdrRawStatus: 'done',
+    herdrSince: 1000,
+    convoLive: true,
+    convoAgent: 'claude',
+    convoStatus: 'idle',
+  })
+  assert.equal(tmuxDone.sideStatus, 'done')
+  assert.equal(tmuxDone.viewStatus, 'done')
+  assert.deepEqual(
+    resolveAgentDisplayStatus({ status: tmuxDone.viewStatus, cmds: { n: 1 } }),
+    { primary: 'done', mark: 'done', hasBg: true, bgStale: false },
+  )
+
+  // Reconnecting host: reconciled yields unknown/no-bg, and display status never turns stale tasks into 'bg'
+  const reconn = reconcileAgentStatus({
+    herdrStatus: 'unknown',
+    herdrRawStatus: 'done',
+    herdrSince: 1000,
+    herdrReconnecting: true,
+    bg: 'running',
+    convoLive: true,
+    convoAgent: 'claude',
+    convoStatus: 'idle',
+  })
+  assert.equal(reconn.sideStatus, 'unknown')
+  assert.equal(reconn.viewStatus, 'unknown')
+  assert.equal(reconn.bg, undefined)
+  assert.deepEqual(
+    resolveAgentDisplayStatus({ status: 'unknown', tasks: [{ kind: 'cmd', live: true }], reconnecting: true }),
+    { primary: 'unknown', mark: '', hasBg: false, bgStale: false },
+  )
+  assert.deepEqual(
+    resolveAgentDisplayStatus({ status: 'unknown', cmds: { n: 2 }, lost: true }),
+    { primary: 'unknown', mark: '', hasBg: false, bgStale: false },
+  )
+
+  const convoTsx = readSrc('../src/terminal/Conversation.tsx')
+  assert.ok(convoTsx.includes('lost: agent.lost,') && convoTsx.includes('reconnecting: agent.reconnecting,'), 'Conversation header must pass lost/reconnecting to resolveAgentDisplayStatus')
+  const agentsChatTsx = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(agentsChatTsx.includes('herdrReconnecting: row.reconnecting'), 'AgentsChat must pass herdrReconnecting into reconcileAgentStatus')
+}
+
+// ============================================================================
+// 8. Fix1 Item 4: asHeld covers CLI-subagent / live-cmd tasks & ackBg stale+cmds parity
+// ============================================================================
+{
+  const NOW = 1_700_000_000_000
+  const staleSince = NOW - BG_STALE - 1000
+  const mk = (partial) => ({
+    where: '',
+    status: 'idle',
+    current: false,
+    onPick: () => {},
+    ...partial,
+  })
+
+  // 4a. Only bg_agent_list (CLI subagent in tasks), no bg='running' and no cmds:
+  //     after viewing (done -> idle), asHeld must NOT revert status back to 'done'.
+  const seenCliSub = asHeld(
+    mk({
+      key: 'r-cli-sub',
+      title: 'CliSubParent',
+      status: 'idle',
+      liveStatus: 'idle',
+      tasks: [{ kind: 'agent', id: 'c1', name: 'codex', agent: 'codex', live: true }],
+      current: true,
+      placeAs: { status: 'done', since: 100 },
+    }),
+  )
+  assert.equal(seenCliSub.status, 'idle', 'asHeld must not hold done when live CLI subagent task is running')
+  assert.equal(isWorkingRow(seenCliSub), true)
+  assert.equal(isTodoRow(seenCliSub, new Set(['r-cli-sub'])), false)
+  const cliGroups = buildAgentGroups([seenCliSub], { group: 'status', sort: 'recent', nestChildren: false })
+  assert.deepEqual(
+    cliGroups.map((g) => [g.kind, g.rows.map((r) => r.key)]),
+    [['working', ['r-cli-sub']]],
+  )
+
+  // Live cmd task or bgOverflow also exempts asHeld from reverting idle back to done.
+  const seenCmdTask = asHeld(
+    mk({
+      key: 'r-cmd-task',
+      title: 'CmdTask',
+      status: 'idle',
+      liveStatus: 'idle',
+      tasks: [{ kind: 'cmd', id: 't1', name: 'dev', live: true }],
+      current: true,
+      placeAs: { status: 'done', since: 100 },
+    }),
+  )
+  assert.equal(seenCmdTask.status, 'idle')
+
+  // 4b. ackBg stale + ordinary background command (bg_cmds > 0):
+  //     tab mark is 'stale', classifyAgentState is not working/done, and sidebar must NOT count it as working!
+  const staleWithCmdAgent = {
+    pane_id: 'w1:p-stale-cmd',
+    agent: 'claude',
+    status: 'done',
+    title: 'StaleWithCmd',
+    cwd: '/work',
+    bg: 'running',
+    bg_n: 1,
+    bg_since: staleSince,
+    bg_cmds: 1,
+    bg_cmd_list: [{ task: 'srv', title: 'pnpm dev', since: NOW - 5000 }],
+  }
+  ackBg('k-stale-cmd', staleSince)
+  const eff = withBg('k-stale-cmd', staleWithCmdAgent, 'done', NOW)
+  assert.deepEqual(eff, { status: 'idle', bg: 'stale' })
+  assert.deepEqual(classifyAgentState(staleWithCmdAgent, { key: 'k-stale-cmd', notifySubagents: 'needs', now: NOW }), {
+    waiting: false,
+    working: false,
+    done: false,
+  })
+  const staleRow = mk({
+    key: 'k-stale-cmd',
+    title: 'StaleWithCmd',
+    status: eff.status,
+    liveStatus: eff.status,
+    bg: eff.bg,
+    cmds: { n: 1, list: [{ task: 'srv', title: 'pnpm dev' }] },
+    since: staleSince,
+  })
+  assert.equal(resolveAgentDisplayStatus(staleRow).mark, 'stale')
+  assert.equal(isWorkingRow(staleRow), false, 'acked stale + cmds must not count as working in sidebar')
+  assert.equal(isTodoRow(staleRow, new Set(['k-stale-cmd'])), false)
+  const staleGroups = buildAgentGroups([staleRow], { group: 'status', sort: 'recent', nestChildren: false })
+  assert.deepEqual(
+    staleGroups.map((g) => [g.kind, g.workingCount, g.doneCount]),
+    [['idle', 0, 0]],
+  )
+}
+
+// ============================================================================
+// 9. Fix1 Item 5: cached live tab mark must not keep stale unread state after switch-away
+// ============================================================================
+{
+  const live = {
+    status: 'done',
+    mark: 'done',
+    bgNote: '2 个子智能体运行中',
+    active: true,
+    herdrGen: 5,
+    round: 3,
+    session: 's1',
+    rawStatus: 'done',
+  }
+  const sameRow = { herdrGen: 5, round: 3, session: 's1', rawStatus: 'done', lost: false, reconnecting: false }
+  assert.equal(shouldUseLiveTabMark(live, sameRow), true, 'active same-gen same-round live mark is valid')
+  assert.equal(shouldUseLiveTabMark({ ...live, active: false }, sameRow), false, 'inactive tab must fall back to summary row')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, herdrGen: 6 }), false, 'newer summary gen invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, rawStatus: 'idle' }), false, 'done -> idle summary update invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, round: 4 }), false, 'newer round invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, session: 's2' }), false, 'new session invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, lost: true }), false, 'lost row invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, { ...sameRow, reconnecting: true }), false, 'reconnecting row invalidates cached live mark')
+  assert.equal(shouldUseLiveTabMark(live, null), true, 'unwatched legacy tmux tab without row uses active live mark')
+  assert.equal(shouldUseLiveTabMark({ ...live, active: false }, null), false, 'inactive legacy tmux tab clears live mark')
+
+  const agentsChatTsx = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(agentsChatTsx.includes('onLiveMark({ key: cur.key, clear: true })'), 'AgentChat must clear liveMark on hide/cleanup')
+  assert.ok(agentsChatTsx.includes('shouldUseLiveTabMark(rawLive, rowInfo)'), 'buildTabView must gate liveMarks with shouldUseLiveTabMark')
+}
+
+// ============================================================================
+// 10. Fix1 Item 8: narrow phone header (<640px) hides secondary bg text to protect title width
+// ============================================================================
+{
+  const termCss = readSrc('../src/styles/terminal.css')
+  assert.match(
+    termCss,
+    /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]{0,400}\.convo-bar-bg-sub\s*\{\s*display:\s*none;\s*\}/,
+    'terminal.css must hide .convo-bar-bg-sub below 640px so title is not squeezed to zero width on 375px screens',
+  )
 }
 
 console.log('bg-done-priority: all tests passed')

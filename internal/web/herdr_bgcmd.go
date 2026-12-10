@@ -748,6 +748,40 @@ func (p *cmdProber) activeCmdsLocked(pane, session string) []bgCmd {
 	return nil
 }
 
+// runningTaskCounts returns the number of plain background commands and
+// recognized background CLI subagents currently active for pane/session while
+// the scan is fresh. When a turn has just ended before a post-turn scan lands,
+// it still counts commands already flagged as background (quiet or bgIDs) so
+// turn-end notifications reflect running background commands without counting
+// ordinary foreground commands that exited with the turn.
+func (p *cmdProber) runningTaskCounts(pane, session string) (cmds, cliSubs int) {
+	viewerAware, viewerActive := p.viewerState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
+		return 0, 0
+	}
+	list := p.activeCmdsLocked(pane, session)
+	if len(list) == 0 {
+		sid := p.paneSessionLocked(pane, session)
+		if sid == "" && session != "" {
+			sid = strings.ToLower(session)
+		}
+		if sid != "" {
+			for _, c := range p.cmds[sid] {
+				if c.quiet || p.bgIDs[sid][c.Task] {
+					list = append(list, c)
+				}
+			}
+		}
+	}
+	if len(list) == 0 {
+		return 0, 0
+	}
+	plain, cli := splitBgCmds(list)
+	return len(plain), len(cli)
+}
+
 // cliAgentsOf returns recognized background CLI subagents currently active for
 // pane/session (used by apiConversation to upgrade running commands).
 func (p *cmdProber) cliAgentsOf(pane, session string) []bgAgent {
