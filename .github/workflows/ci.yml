@@ -12,8 +12,73 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  test:
+  test-web-0:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.12' }
+      - id: shard
+        run: scripts/ci-web-shard.sh 0 4 -timeout 25m
+
+  test-web-1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.12' }
+      - id: shard
+        run: scripts/ci-web-shard.sh 1 4 -timeout 25m
+
+  test-web-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.12' }
+      - id: shard
+        run: scripts/ci-web-shard.sh 2 4 -timeout 25m
+
+  test-web-3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.12' }
+      - id: shard
+        run: scripts/ci-web-shard.sh 3 4 -timeout 25m
+
+  test-rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -24,7 +89,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - run: corepack enable # pnpm at the version in web/package.json
-      - run: make check
+      - run: make check-rest
       - run: python3 scripts/check-docs-i18n.py
       - run: python3 -B -m unittest scripts/test_check_docs_i18n.py
       - run: make codex-check
@@ -37,6 +102,53 @@ jobs:
         with:
           name: codex-browser
           path: ${{ runner.temp }}/codex-browser
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [lint, test-web-0, test-web-1, test-web-2, test-web-3, test-rest]
+    if: always()
+    steps:
+      - name: Verify test jobs and shard consistency
+        env:
+          RESULT_LINT: ${{ needs.lint.result }}
+          RESULT_TEST_WEB_0: ${{ needs.test-web-0.result }}
+          RESULT_TEST_WEB_1: ${{ needs.test-web-1.result }}
+          RESULT_TEST_WEB_2: ${{ needs.test-web-2.result }}
+          RESULT_TEST_WEB_3: ${{ needs.test-web-3.result }}
+          RESULT_TEST_REST: ${{ needs.test-rest.result }}
+          SHA_0: ${{ needs.test-web-0.outputs.list_sha }}
+          SHA_1: ${{ needs.test-web-1.outputs.list_sha }}
+          SHA_2: ${{ needs.test-web-2.outputs.list_sha }}
+          SHA_3: ${{ needs.test-web-3.outputs.list_sha }}
+          COUNT_0: ${{ needs.test-web-0.outputs.list_count }}
+          COUNT_1: ${{ needs.test-web-1.outputs.list_count }}
+          COUNT_2: ${{ needs.test-web-2.outputs.list_count }}
+          COUNT_3: ${{ needs.test-web-3.outputs.list_count }}
+        run: |
+          set -euo pipefail
+          fail=0
+          check_result() {
+            local name="$1" res="$2"
+            if [ "${res}" != "success" ]; then
+              echo "::error::job ${name} did not succeed (result=${res})"
+              fail=1
+            fi
+          }
+          check_result lint "${RESULT_LINT}"
+          check_result test-web-0 "${RESULT_TEST_WEB_0}"
+          check_result test-web-1 "${RESULT_TEST_WEB_1}"
+          check_result test-web-2 "${RESULT_TEST_WEB_2}"
+          check_result test-web-3 "${RESULT_TEST_WEB_3}"
+          check_result test-rest "${RESULT_TEST_REST}"
+          if [ "${fail}" -ne 0 ]; then
+            exit 1
+          fi
+          if [ -z "${SHA_0}" ] || [ "${SHA_0}" != "${SHA_1}" ] || [ "${SHA_0}" != "${SHA_2}" ] || [ "${SHA_0}" != "${SHA_3}" ]; then
+            echo "::error::test-web shard list_sha mismatch: 0=${SHA_0} 1=${SHA_1} 2=${SHA_2} 3=${SHA_3}"
+            exit 1
+          fi
+          echo "All test jobs succeeded (list_sha=${SHA_0}, list_count=${COUNT_0}/${COUNT_1}/${COUNT_2}/${COUNT_3})"
 
   lint:
     runs-on: ubuntu-24.04
@@ -57,11 +169,113 @@ jobs:
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
       - run: govulncheck ./...
 
-  race:
+  race-web-0:
     runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version: '1.27.x', check-latest: true }
-      - run: go test -race -timeout 60m ./...
+      - id: shard
+        run: scripts/ci-web-shard.sh 0 4 -race -timeout 40m
+
+  race-web-1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - id: shard
+        run: scripts/ci-web-shard.sh 1 4 -race -timeout 40m
+
+  race-web-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - id: shard
+        run: scripts/ci-web-shard.sh 2 4 -race -timeout 40m
+
+  race-web-3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      list_sha: ${{ steps.shard.outputs.list_sha }}
+      list_count: ${{ steps.shard.outputs.list_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - id: shard
+        run: scripts/ci-web-shard.sh 3 4 -race -timeout 40m
+
+  race-rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.x', check-latest: true }
+      - run: scripts/ci-go-rest.sh -race -timeout 40m
+
+  race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [race-web-0, race-web-1, race-web-2, race-web-3, race-rest]
+    if: always()
+    steps:
+      - name: Verify race jobs and shard consistency
+        env:
+          RESULT_RACE_WEB_0: ${{ needs.race-web-0.result }}
+          RESULT_RACE_WEB_1: ${{ needs.race-web-1.result }}
+          RESULT_RACE_WEB_2: ${{ needs.race-web-2.result }}
+          RESULT_RACE_WEB_3: ${{ needs.race-web-3.result }}
+          RESULT_RACE_REST: ${{ needs.race-rest.result }}
+          SHA_0: ${{ needs.race-web-0.outputs.list_sha }}
+          SHA_1: ${{ needs.race-web-1.outputs.list_sha }}
+          SHA_2: ${{ needs.race-web-2.outputs.list_sha }}
+          SHA_3: ${{ needs.race-web-3.outputs.list_sha }}
+          COUNT_0: ${{ needs.race-web-0.outputs.list_count }}
+          COUNT_1: ${{ needs.race-web-1.outputs.list_count }}
+          COUNT_2: ${{ needs.race-web-2.outputs.list_count }}
+          COUNT_3: ${{ needs.race-web-3.outputs.list_count }}
+        run: |
+          set -euo pipefail
+          fail=0
+          check_result() {
+            local name="$1" res="$2"
+            if [ "${res}" != "success" ]; then
+              echo "::error::job ${name} did not succeed (result=${res})"
+              fail=1
+            fi
+          }
+          check_result race-web-0 "${RESULT_RACE_WEB_0}"
+          check_result race-web-1 "${RESULT_RACE_WEB_1}"
+          check_result race-web-2 "${RESULT_RACE_WEB_2}"
+          check_result race-web-3 "${RESULT_RACE_WEB_3}"
+          check_result race-rest "${RESULT_RACE_REST}"
+          if [ "${fail}" -ne 0 ]; then
+            exit 1
+          fi
+          if [ -z "${SHA_0}" ] || [ "${SHA_0}" != "${SHA_1}" ] || [ "${SHA_0}" != "${SHA_2}" ] || [ "${SHA_0}" != "${SHA_3}" ]; then
+            echo "::error::race-web shard list_sha mismatch: 0=${SHA_0} 1=${SHA_1} 2=${SHA_2} 3=${SHA_3}"
+            exit 1
+          fi
+          echo "All race jobs succeeded (list_sha=${SHA_0}, list_count=${COUNT_0}/${COUNT_1}/${COUNT_2}/${COUNT_3})"

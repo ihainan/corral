@@ -11,6 +11,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Changed
 
+- GitHub CI now splits `internal/web` Go tests and `-race` tests into 4 parallel shard jobs (`scripts/ci-web-shard.sh`) with remaining packages in separate jobs (`scripts/ci-go-rest.sh` and `make check-rest`), aggregated so the required status check names (`test`, `race`, `vulncheck`) remain unchanged.
 - Background task probing for `herdr` hosts now slows to 3 minutes when no one is actively viewing the host, catches up within 1 second when a viewer returns or switches to the host, and shares a single probe across multiple `herdr` sessions on the same host.
 
 ## [0.4.1] - 2026-12-09

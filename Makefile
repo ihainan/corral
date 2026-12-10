@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 RELEASE ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
-.PHONY: precheck build corralctl corrald herdr web web-deps test race lint check notices clean codex-check codex-bench codex-contract codex-browser
+.PHONY: precheck build corralctl corrald herdr web web-deps test race lint check check-rest notices clean codex-check codex-bench codex-contract codex-browser
 
 build: web corralctl
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o corral ./cmd/corral
@@ -50,6 +50,14 @@ precheck: lint web-deps
 	cd web && node scripts/check-styles.mjs
 
 check: test lint web-deps
+	cd web && pnpm run typecheck
+	cd web && pnpm run test
+	python3 scripts/gen-notices.py --check
+	cd web && node scripts/check-styles.mjs
+
+check-rest: web-deps
+	go vet ./...
+	scripts/ci-go-rest.sh -timeout 25m
 	cd web && pnpm run typecheck
 	cd web && pnpm run test
 	python3 scripts/gen-notices.py --check
