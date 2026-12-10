@@ -116,7 +116,7 @@ type Server struct {
 	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete
 	notifyPrefsCache         notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
 	herdrAlertMu             sync.Mutex
-	herdrAlertAt             map[string]time.Time // session ID → last agent notification time (for 3s bell dedup)
+	herdrAlertAt             map[string]time.Time       // session ID → last agent notification time (for 3s bell dedup)
 	doneNotifyRounds         map[string]doneNotifyRound // sessionID + "\x00" + paneID → last round whose done/failed alert was sent
 	translateFlight          translateFlightState
 	translateClient          *http.Client // test hook; nil uses translateDefaultClient
