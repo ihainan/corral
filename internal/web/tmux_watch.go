@@ -880,6 +880,20 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 	allocRound func(serverPID, paneID string) int64,
 	priorSeen map[string]store.AgentSeen,
 ) tmuxTransitionResult {
+	return tr.applyScanWithSeenAndWorktree(sessionName, boundID, boundServerPID, boundSocketPath, panes, matched, cands, hostNow, now, allocRound, priorSeen, nil)
+}
+
+func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
+	sessionName, boundID, boundServerPID, boundSocketPath string,
+	panes []tmuxPaneRecord,
+	matched map[string]*convoProc,
+	cands []convoCand,
+	hostNow int64,
+	now time.Time,
+	allocRound func(serverPID, paneID string) int64,
+	priorSeen map[string]store.AgentSeen,
+	lookupWorktree func(cwd string) *agentWorktree,
+) tmuxTransitionResult {
 	var res tmuxTransitionResult
 
 	wantServerPID := boundServerPID
@@ -1361,6 +1375,10 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 			thread, bare = "", true
 		}
 		pIdx := pane.PaneIndex
+		var wt *agentWorktree
+		if lookupWorktree != nil {
+			wt = lookupWorktree(cwd)
+		}
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
@@ -1377,6 +1395,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeen(
 			TerminalID:  termID,
 			WaitKind:    st.waitKind,
 			Interrupted: st.interrupted,
+			Worktree:    wt,
 		})
 	}
 
@@ -1509,6 +1528,17 @@ func (tr *tmuxSessionTracker) clearSuppressLocked(paneID string) ([]byte, bool) 
 }
 
 func (tr *tmuxSessionTracker) rebuildSummaryLocked() ([]byte, bool) {
+	return tr.rebuildSummaryWithWorktreeLocked(nil)
+}
+
+func (tr *tmuxSessionTracker) refreshWorktreesLocked(lookup func(cwd string) *agentWorktree) ([]byte, bool) {
+	if lookup == nil {
+		return nil, false
+	}
+	return tr.rebuildSummaryWithWorktreeLocked(lookup)
+}
+
+func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd string) *agentWorktree) ([]byte, bool) {
 	if tr.lastSummary == nil {
 		return nil, false
 	}
@@ -1527,6 +1557,9 @@ func (tr *tmuxSessionTracker) rebuildSummaryLocked() ([]byte, bool) {
 				na.Since = ps.since
 				na.WaitKind = ps.waitKind
 				na.Interrupted = ps.interrupted
+			}
+			if lookup != nil {
+				na.Worktree = lookup(na.Cwd)
 			}
 			if na.Status == herdr.StatusBlocked {
 				waiting++
@@ -1877,6 +1910,9 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	m.mu.Unlock()
 
 	if cancel != nil {
+		if m.s != nil {
+			m.s.agentWorktrees.forgetSession(w.key.ownerID, w.key.hostID, w.worktreeWatcherID())
+		}
 		cancel()
 	}
 	if m.s != nil && !stillWatched {
@@ -1891,6 +1927,7 @@ func (m *tmuxWatchManager) shutdown() {
 	m.mu.Lock()
 	m.closed = true
 	cancels := make([]context.CancelFunc, 0, len(m.hosts))
+	var forgetHosts []*tmuxHostWatcher
 	for key, w := range m.hosts {
 		w.mu.Lock()
 		for id, ws := range w.sessions {
@@ -1902,10 +1939,16 @@ func (m *tmuxWatchManager) shutdown() {
 			cancels = append(cancels, w.cancel)
 		}
 		w.mu.Unlock()
+		forgetHosts = append(forgetHosts, w)
 		delete(m.hosts, key)
 	}
 	clear(m.sessToHost)
 	m.mu.Unlock()
+	if m.s != nil {
+		for _, w := range forgetHosts {
+			m.s.agentWorktrees.forgetSession(w.key.ownerID, w.key.hostID, w.worktreeWatcherID())
+		}
+	}
 	for _, cancel := range cancels {
 		cancel()
 	}
@@ -2011,6 +2054,40 @@ func (w *tmuxHostWatcher) nudgeForInput(sessID string) {
 
 	if fireNow {
 		w.nudge()
+	}
+}
+
+func (w *tmuxHostWatcher) worktreeWatcherID() string {
+	return fmt.Sprintf("tmux:%d:%d:%s", w.key.ownerID, w.key.hostID, w.key.hostConfig)
+}
+
+func (w *tmuxHostWatcher) refreshWorktrees() {
+	if w == nil || w.mgr == nil || w.mgr.s == nil {
+		return
+	}
+	lookup := func(cwd string) *agentWorktree {
+		return w.mgr.s.agentWorktrees.lookup(w.key.ownerID, w.key.hostID, cwd)
+	}
+	type pubJob struct {
+		ws  *tmuxWatchedSession
+		seq uint64
+		b   []byte
+	}
+	var jobs []pubJob
+	w.mu.Lock()
+	for _, ws := range w.sessions {
+		if ws.sess == nil || !sessRunning(ws.sess) || ws.sess.CurrentPersistence() != store.PersistTmux || ws.tracker == nil {
+			continue
+		}
+		if b, changed := ws.tracker.refreshWorktreesLocked(lookup); changed && len(b) > 0 {
+			ws.metaSeq++
+			jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+		}
+	}
+	w.mu.Unlock()
+	events := w.mgr.s.events
+	for _, j := range jobs {
+		j.ws.publishMeta(j.seq, j.b, events)
 	}
 }
 
@@ -2874,6 +2951,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		bytes           []byte
 		publish         bool
 		changed         bool
+		cwds            []string
 		transitions     []tmuxTransitionEvent
 		relocPanes      []string
 		gonePanes       []string
@@ -2882,6 +2960,13 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		boundSocketPath string
 		resolvedName    string
 		serverLost      bool
+	}
+
+	var lookupWorktree func(cwd string) *agentWorktree
+	if w.mgr != nil && w.mgr.s != nil {
+		lookupWorktree = func(cwd string) *agentWorktree {
+			return w.mgr.s.agentWorktrees.lookup(w.key.ownerID, w.key.hostID, cwd)
+		}
 	}
 
 	w.mu.Lock()
@@ -2941,7 +3026,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		if seenSrv != "" && w.priorSeen != nil {
 			priorForServer = w.priorSeen[tmuxSeenServerKey(w.key.hostConfig, seenSock, seenSrv)]
 		}
-		res := ws.tracker.applyScanWithSeen(
+		res := ws.tracker.applyScanWithSeenAndWorktree(
 			ws.sess.CurrentTmuxSession(),
 			ws.sess.CurrentTmuxSessionID(),
 			boundSrv,
@@ -2953,7 +3038,16 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			now,
 			allocRound,
 			priorForServer,
+			lookupWorktree,
 		)
+		var cwds []string
+		for _, grp := range res.summary.Workspaces {
+			for _, a := range grp.Agents {
+				if a.Cwd != "" {
+					cwds = append(cwds, a.Cwd)
+				}
+			}
+		}
 		beganInputSeq := beganInputSeqs[id]
 		needsInputAck := beganInputSeq > ws.tracker.fgInputSeq
 		var seq uint64
@@ -2976,6 +3070,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			bytes:           pubBytes,
 			publish:         len(pubBytes) > 0,
 			changed:         res.changed,
+			cwds:            cwds,
 			transitions:     res.transitions,
 			relocPanes:      res.relocPanes,
 			gonePanes:       res.gonePanes,
@@ -3044,6 +3139,15 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			if it.serverLost && sess.Client() != nil && sessRunning(sess) {
 				go w.mgr.s.rebindTmuxAfterServerChange(sess)
 			}
+		}
+	}
+	if w.mgr != nil && w.mgr.s != nil {
+		var allCwds []string
+		for _, it := range items {
+			allCwds = append(allCwds, it.cwds...)
+		}
+		if len(allCwds) > 0 {
+			w.mgr.s.agentWorktrees.observeDirs(w.key.ownerID, w.key.hostID, client, allCwds, w.worktreeWatcherID(), w.refreshWorktrees)
 		}
 	}
 }

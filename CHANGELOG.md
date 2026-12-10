@@ -5,6 +5,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
+### Added
+
+- Agents running in linked git worktrees (including worktrees created by `herdr`, Codex, or manual `git worktree add`, as well as subdirectories inside them) are now recognized asynchronously in the background by the gateway across both `herdr` and `tmux` agent summaries, batched per host (up to 32 uncached directories per read-only SSH exec) with 30-minute per-(user, host, directory) LRU caching, 1-minute transient error backoff, and no periodic polling; the resolved `worktree` metadata is attached to each agent row, displayed on the sidebar's second line ahead of in-page cache and `.claude/worktrees` path heuristics, and synced into the browser's worktree cache for reuse by the session card and worktree picker.
+
 ### Changed
 
 - Background task probing for `herdr` hosts now slows to 3 minutes when no one is actively viewing the host, catches up within 1 second when a viewer returns or switches to the host, and shares a single probe across multiple `herdr` sessions on the same host.

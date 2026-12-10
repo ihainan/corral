@@ -102,6 +102,60 @@ assert.equal(
   logic.resolveAgentWorktreeBadge('/home/alice/acme-api/.claude/worktrees/not-really', { worktree: false }),
   null,
 )
+// 2b. resolveAgentWorktreeBadge priority: serverWorktree > cached > path convention.
+assert.deepEqual(
+  logic.resolveAgentWorktreeBadge(
+    '/home/alice/acme-api/.claude/worktrees/path-guess/sub',
+    { worktree: true, path: '/home/alice/cached-wt', mainPath: '/home/alice/cached-repo' },
+    { path: '/home/alice/wt-server', main: '/home/alice/server-repo', branch: 'feat/gw' },
+  ),
+  {
+    label: 'wt-server · server-repo',
+    title: '~/wt-server · ~/server-repo',
+  },
+)
+// Server worktree overrides even a cached negative entry.
+assert.deepEqual(
+  logic.resolveAgentWorktreeBadge(
+    '/home/alice/wt-herdr/internal/web',
+    { worktree: false, path: '/home/alice/wt-herdr' },
+    { path: '/home/alice/wt-herdr', main: '/home/alice/corral', branch: 'feat/wt' },
+  ),
+  {
+    label: 'wt-herdr · corral',
+    title: '~/wt-herdr · ~/corral',
+  },
+)
+// Server bare-backed worktree (no main) shows worktree name only.
+assert.deepEqual(
+  logic.resolveAgentWorktreeBadge('/srv/wt-codex/pkg', null, {
+    path: '/srv/wt-codex',
+    branch: 'fix/one',
+  }),
+  {
+    label: 'wt-codex',
+    title: '/srv/wt-codex',
+  },
+)
+// When serverWorktree is null/undefined, falls back to cache, then path convention.
+assert.deepEqual(
+  logic.resolveAgentWorktreeBadge(
+    '/home/alice/acme-api/.claude/worktrees/path-only',
+    { worktree: true, path: '/home/alice/cache-win', mainPath: '/home/alice/main-repo' },
+    undefined,
+  ),
+  {
+    label: 'cache-win · main-repo',
+    title: '~/cache-win · ~/main-repo',
+  },
+)
+assert.deepEqual(
+  logic.resolveAgentWorktreeBadge('/home/alice/acme-api/.claude/worktrees/path-only', null, null),
+  {
+    label: 'path-only · acme-api',
+    title: '~/acme-api/.claude/worktrees/path-only',
+  },
+)
 
 // 3. matchRunningAgentsToWorktrees: longest-prefix matching prevents main checkout
 // from matching an agent running inside <main>/.claude/worktrees/<name>.
@@ -306,5 +360,93 @@ apiImpl = async () => ({ repo: false, reason: 'timeout' })
 await cache.fetchHostWorktrees('s1', 10, '/home/alice/slow-repo')
 await cache.fetchHostWorktrees('s1', 10, '/home/alice/slow-repo')
 assert.equal(apiCalls, 3, 'timeout response must not be cached')
+
+// 9. Backend agent worktree fields populate worktreeCache for SessionCard / picker reuse.
+let cacheNotifications = 0
+const unsub = cache.subscribeWorktreeCache(() => {
+  cacheNotifications++
+})
+const changedSingle = cache.recordAgentWorktree(20, '/home/alice/wt-herdr/internal/web', {
+  path: '/home/alice/wt-herdr',
+  main: '/home/alice/corral',
+  branch: 'feat/side',
+})
+assert.equal(changedSingle, true)
+assert.equal(cacheNotifications, 1)
+assert.deepEqual(cache.getCachedWorktreeForDir(20, '/home/alice/wt-herdr'), {
+  worktree: true,
+  path: '/home/alice/wt-herdr',
+  mainPath: '/home/alice/corral',
+  branch: 'feat/side',
+})
+assert.deepEqual(cache.getCachedWorktreeForDir(20, '/home/alice/wt-herdr/internal/web'), {
+  worktree: true,
+  path: '/home/alice/wt-herdr',
+  mainPath: '/home/alice/corral',
+  branch: 'feat/side',
+})
+// Sibling subdir under the worktree root also resolves via longest-prefix match.
+assert.deepEqual(cache.getCachedWorktreeForDir(20, '/home/alice/wt-herdr/cmd/corral'), {
+  worktree: true,
+  path: '/home/alice/wt-herdr',
+  mainPath: '/home/alice/corral',
+  branch: 'feat/side',
+})
+// Recording identical worktree is a no-op (no spurious re-render notification).
+assert.equal(
+  cache.recordAgentWorktree(20, '/home/alice/wt-herdr/internal/web', {
+    path: '/home/alice/wt-herdr',
+    main: '/home/alice/corral',
+    branch: 'feat/side',
+  }),
+  false,
+)
+assert.equal(cacheNotifications, 1)
+
+// Batch sync from herdr and tmux sessions writes all worktrees with a single notification.
+const changedBatch = cache.recordAgentWorktreesFromSessions([
+  {
+    host_id: 21,
+    meta: {
+      t: 'herdr',
+      workspaces: [
+        {
+          agents: [
+            { cwd: '/home/alice/wt-a/sub', worktree: { path: '/home/alice/wt-a', main: '/home/alice/repo-a', branch: 'a' } },
+            { cwd: '/home/alice/repo-a' },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    host_id: 22,
+    meta: {
+      t: 'tmux',
+      workspaces: [
+        {
+          agents: [
+            { cwd: '/home/alice/wt-b', worktree: { path: '/home/alice/wt-b', main: '/home/alice/repo-b', branch: 'b' } },
+          ],
+        },
+      ],
+    },
+  },
+])
+assert.equal(changedBatch, true)
+assert.equal(cacheNotifications, 2, 'batch sync should notify subscribers once')
+assert.deepEqual(cache.getCachedWorktreeForDir(21, '/home/alice/wt-a/other'), {
+  worktree: true,
+  path: '/home/alice/wt-a',
+  mainPath: '/home/alice/repo-a',
+  branch: 'a',
+})
+assert.deepEqual(cache.getCachedWorktreeForDir(22, '/home/alice/wt-b'), {
+  worktree: true,
+  path: '/home/alice/wt-b',
+  mainPath: '/home/alice/repo-b',
+  branch: 'b',
+})
+unsub()
 
 console.log('test-worktree-recog: all assertions passed')

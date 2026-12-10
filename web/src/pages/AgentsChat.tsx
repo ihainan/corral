@@ -68,7 +68,7 @@ import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
-import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from '../terminal/worktreeCache'
+import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
@@ -455,6 +455,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const { sessions, failed } = useRunningSessions(active, 3000)
   const wb = useWorkbench()
   const { banner: corraldHintBanner, dialog: corraldHintDialog } = useCorraldHintController(active)
+  useEffect(() => {
+    if (!sessions) return
+    recordAgentWorktreesFromSessions(sessions)
+  }, [sessions])
   // A sound when one finishes or comes to need the person (terminal/chime.ts).
   const chimeCounts = useRef(new ChimeCounter())
   useEffect(() => {
@@ -3116,7 +3120,7 @@ function buildAgentListRows(opts: {
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
-        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd)) ?? undefined,
+        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd), r.a.worktree) ?? undefined,
         onPick: (how) => onPick(e, how),
         ...(menuOf ? { menu: () => menuOf(e) } : {}),
       }
