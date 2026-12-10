@@ -33,6 +33,7 @@ type fakeCmdClock struct {
 type fakeCmdTimer struct {
 	clk      *fakeCmdClock
 	ch       chan time.Time
+	resetCh  chan struct{}
 	deadline time.Time
 	armed    bool
 	stopped  bool
@@ -56,6 +57,7 @@ func (c *fakeCmdClock) NewTimer(d time.Duration) cmdTimer {
 	t := &fakeCmdTimer{
 		clk:      c,
 		ch:       make(chan time.Time, 1),
+		resetCh:  make(chan struct{}, 1),
 		deadline: c.now.Add(d),
 		armed:    true,
 	}
@@ -79,6 +81,10 @@ func (t *fakeCmdTimer) Reset(d time.Duration) bool {
 	t.armed = true
 	t.deadline = c.now.Add(d)
 	t.resetSeq++
+	select {
+	case t.resetCh <- struct{}{}:
+	default:
+	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	return was
@@ -90,6 +96,9 @@ func (t *fakeCmdTimer) Stop() bool {
 	was := t.armed
 	t.armed = false
 	t.stopped = true
+	if idx := slices.Index(c.timers, t); idx >= 0 {
+		c.timers = slices.Delete(c.timers, idx, idx+1)
+	}
 	select {
 	case <-t.ch:
 	default:
@@ -131,6 +140,40 @@ func (c *fakeCmdClock) WaitTimerDeadline(idx int, pred func(deadline time.Time) 
 			}
 		}
 		c.cond.Wait()
+	}
+}
+
+// FireTimerUntil delivers a tick to timer idx (if armed) and waits for done to
+// signal. If a competing wake token causes the goroutine to Reset the timer
+// before entering the callback, FireTimerUntil re-fires once Reset occurs.
+func (c *fakeCmdClock) FireTimerUntil(idx int, done <-chan struct{}) {
+	for {
+		c.mu.Lock()
+		for idx >= len(c.timers) || !c.timers[idx].armed || c.timers[idx].stopped {
+			c.cond.Wait()
+		}
+		t := c.timers[idx]
+		select {
+		case <-t.resetCh:
+		default:
+		}
+		if t.deadline.After(c.now) {
+			c.now = t.deadline
+		}
+		t.armed = false
+		t.ch <- c.now
+		c.mu.Unlock()
+
+		select {
+		case <-done:
+			return
+		case <-t.resetCh:
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
 	}
 }
 
@@ -390,9 +433,10 @@ func TestCmdScanBgIDTailFallback(t *testing.T) {
 	})
 
 	t.Run("beyond_256KiB_bgid_falls_back_and_desc_preserves_first_match", func(t *testing.T) {
-		// Place a later decoy mentioning the same tool_use id inside the last 256 KiB;
-		// full-file first-match must still return the original description.
-		decoy := `{"type":"assistant","message":{"content":[{"type":"text","text":"quoted \"id\":\"toolu_TF1\" \"description\":\"Later decoy description\""}]}}`
+		// Place a later realistic JSONL record inside the last 256 KiB containing
+		// literal "id":"toolu_TF1" with a different description; full-file
+		// first-match must still return the original description.
+		decoy := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_TF1","name":"Bash","input":{"command":"sleep 30","description":"Later decoy description","run_in_background":true}}]}}`
 		bgIDs, cmds, grepLog := runCase(t, 300*1024, decoy)
 		if !bgIDs[sessID]["btTail01"] {
 			t.Fatalf("expected fallback bgid btTail01, got %+v", bgIDs)
@@ -1670,10 +1714,15 @@ func TestCmdProberNonBlockingPokeAndCloseWaits(t *testing.T) {
 		p1.setPoke(func() { poked.Add(1) })
 
 		inScan := make(chan struct{})
+		scanCtxCanceled := make(chan struct{})
 		releaseScan := make(chan struct{})
-		scanFn := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		scanFn := func(sctx context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 			close(inScan)
+			<-sctx.Done()
+			close(scanCtxCanceled)
 			<-releaseScan
+			// Deliberately return a successful result even after ctx cancellation
+			// to prove the runner distributes nothing after close().
 			return map[string][]bgCmd{sess1: {{Task: "late-1"}}}, nil, map[string]map[string]bool{sess1: {"late-1": true}}, true, nil
 		}
 
@@ -1685,12 +1734,7 @@ func TestCmdProberNonBlockingPokeAndCloseWaits(t *testing.T) {
 		p1.consider("w1:p1", "claude", "working", sess1)
 		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
 
-		advDone := make(chan struct{})
-		go func() {
-			defer close(advDone)
-			fc.Advance(0)
-		}()
-		<-inScan
+		fc.FireTimerUntil(0, inScan)
 
 		closeDone := make(chan struct{})
 		go func() {
@@ -1698,19 +1742,18 @@ func TestCmdProberNonBlockingPokeAndCloseWaits(t *testing.T) {
 			hub.close()
 		}()
 
-		// Give close() a chance to enter wg.Wait(); it must NOT finish while scanFn is still blocked.
-		for i := 0; i < 100; i++ {
-			select {
-			case <-closeDone:
-				t.Fatal("cmdHostHub.close() returned before in-flight runner exited")
-			default:
-				runtime.Gosched()
-			}
+		// Deterministically wait until close() has marked runner closed and
+		// canceled the scan's context; close() must still be blocked waiting
+		// on runner exit while scanFn holds on releaseScan.
+		<-scanCtxCanceled
+		select {
+		case <-closeDone:
+			t.Fatal("cmdHostHub.close() returned before in-flight runner exited")
+		default:
 		}
 
 		close(releaseScan)
 		<-closeDone
-		<-advDone
 
 		// No result or poke may be distributed after close.
 		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: "working", Session: sess1}}}}}
@@ -1721,5 +1764,165 @@ func TestCmdProberNonBlockingPokeAndCloseWaits(t *testing.T) {
 		if poked.Load() != 0 {
 			t.Fatalf("poke fired after close(): count=%d", poked.Load())
 		}
+	})
+}
+
+// TestCmdProberScanRoundTimeoutBounded verifies that a single scan round
+// (across all candidate connections and all batches) shares a 20s total timeout
+// while capping each individual scan call at 15s (or remaining round budget).
+func TestCmdProberScanRoundTimeoutBounded(t *testing.T) {
+	const sessID = "99999999-9999-4999-8999-999999999901"
+
+	t.Run("three_candidates_blocking_until_timeout_finish_within_round_timeout", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+		var hub cmdHostHub
+		hub.setClockForTest(fc)
+		hub.setViewer(func(ownerID, hostID int64) bool { return true })
+		defer hub.close()
+
+		key := cmdHostKey{ownerID: 1, hostID: 60, hostConfig: "cfg60"}
+		p1 := newCmdSubProber(nil)
+		p1.soonBy = 0
+		p2 := newCmdSubProber(nil)
+		p3 := newCmdSubProber(nil)
+
+		entered := [3]chan struct{}{
+			make(chan struct{}, 1),
+			make(chan struct{}, 1),
+			make(chan struct{}, 1),
+		}
+		var mu sync.Mutex
+		var durations [3]time.Duration
+		var calls [3]int
+
+		makeBlockingScan := func(idx int) cmdScanFunc {
+			return func(sctx context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+				start := fc.Now()
+				mu.Lock()
+				calls[idx]++
+				mu.Unlock()
+				entered[idx] <- struct{}{}
+				<-sctx.Done()
+				mu.Lock()
+				durations[idx] = fc.Now().Sub(start)
+				mu.Unlock()
+				return nil, nil, nil, false, sctx.Err()
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hub.attach(ctx, key, p1, makeBlockingScan(0), nil)
+		fc.WaitTimersReady(1)
+		hub.attach(ctx, key, p2, makeBlockingScan(1), nil)
+		hub.attach(ctx, key, p3, makeBlockingScan(2), nil)
+
+		p1.consider("w1:p1", "claude", "working", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+
+		// Start the round at t0; candidate 1 runs for 15s (cmdScanCallTimeout), then times out.
+		fc.FireTimerUntil(0, entered[0])
+		fc.Advance(cmdScanCallTimeout)
+
+		// Candidate 2 runs with only 5s remaining (20s - 15s), then times out.
+		<-entered[1]
+		fc.Advance(cmdScanRoundTimeout - cmdScanCallTimeout)
+
+		// Round must now finish within 20s and re-arm runner's timer without calling candidate 3.
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return dl.After(t0.Add(cmdScanRoundTimeout)) })
+		roundElapsed := fc.Now().Sub(t0)
+
+		mu.Lock()
+		gotCalls := calls
+		gotDurs := durations
+		mu.Unlock()
+
+		if roundElapsed > cmdScanRoundTimeout {
+			t.Fatalf("round elapsed %v exceeded cmdScanRoundTimeout (%v)", roundElapsed, cmdScanRoundTimeout)
+		}
+		if gotCalls[0] != 1 || gotCalls[1] != 1 || gotCalls[2] != 0 {
+			t.Fatalf("candidate calls = %v, want [1 1 0] (3rd skipped once 20s round timeout expired)", gotCalls)
+		}
+		if gotDurs[0] != cmdScanCallTimeout {
+			t.Fatalf("candidate 1 duration = %v, want %v", gotDurs[0], cmdScanCallTimeout)
+		}
+		wantRem := cmdScanRoundTimeout - cmdScanCallTimeout
+		if gotDurs[1] != wantRem {
+			t.Fatalf("candidate 2 duration = %v, want remaining round budget %v", gotDurs[1], wantRem)
+		}
+	})
+
+	t.Run("standalone_batched_scan_shares_round_timeout", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+
+		batch1Entered := make(chan struct{}, 1)
+		batch1Release := make(chan struct{})
+		batch2Entered := make(chan struct{}, 1)
+		var mu sync.Mutex
+		var batchNum int
+		var batch2Dur time.Duration
+
+		p := newCmdSubProber(func(sctx context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			mu.Lock()
+			batchNum++
+			n := batchNum
+			mu.Unlock()
+			if n == 1 {
+				batch1Entered <- struct{}{}
+				<-batch1Release
+				return map[string][]bgCmd{}, nil, nil, true, nil
+			}
+			start := fc.Now()
+			batch2Entered <- struct{}{}
+			<-sctx.Done()
+			mu.Lock()
+			batch2Dur = fc.Now().Sub(start)
+			mu.Unlock()
+			return nil, nil, nil, false, sctx.Err()
+		})
+		p.clock = fc
+		p.soonBy = 0
+
+		// 60 sessions => 2 batches (48 + 12) in one standalone round.
+		// Seed before starting p.run and drain p.wake so FireTimer(0) cannot race
+		// with a queued wake token.
+		for i := 0; i < 60; i++ {
+			sid := fmt.Sprintf("99999999-9999-4999-8999-99999999%04d", i+1)
+			p.consider(fmt.Sprintf("w1:p%d", i+1), "claude", "working", sid)
+		}
+		select {
+		case <-p.wake:
+		default:
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.run(ctx)
+		}()
+		fc.WaitTimersReady(1)
+
+		fc.FireTimerUntil(0, batch1Entered)
+		// Simulate batch 1 taking 14s before succeeding.
+		fc.Advance(14 * time.Second)
+		close(batch1Release)
+
+		// Batch 2 must only receive the remaining 6s (20s - 14s), not a fresh 15s.
+		<-batch2Entered
+		fc.Advance(6 * time.Second)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return dl.After(t0.Add(cmdScanRoundTimeout)) })
+
+		mu.Lock()
+		gotBatch2Dur := batch2Dur
+		mu.Unlock()
+		if gotBatch2Dur != 6*time.Second {
+			t.Fatalf("standalone batch 2 duration = %v, want remaining round budget 6s", gotBatch2Dur)
+		}
+
+		cancel()
+		<-done
 	})
 }

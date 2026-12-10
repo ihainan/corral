@@ -44,14 +44,16 @@ import (
 // viewer arrives; cmdRetryDelay: single retry delay on transient failures
 // while a viewer is active. (A prober's own: tests may override.)
 const (
-	cmdEvery           = time.Minute
-	cmdIdleViewerEvery = 3 * time.Minute
-	cmdSoon            = 5 * time.Second
-	cmdKept            = 3 * time.Minute
-	cmdIdleViewerKept  = 2*cmdIdleViewerEvery + time.Minute
-	cmdViewerStale     = 10 * time.Second
-	cmdViewerDebounce  = 500 * time.Millisecond
-	cmdRetryDelay      = 10 * time.Second
+	cmdEvery            = time.Minute
+	cmdIdleViewerEvery  = 3 * time.Minute
+	cmdSoon             = 5 * time.Second
+	cmdKept             = 3 * time.Minute
+	cmdIdleViewerKept   = 2*cmdIdleViewerEvery + time.Minute
+	cmdViewerStale      = 10 * time.Second
+	cmdViewerDebounce   = 500 * time.Millisecond
+	cmdRetryDelay       = 10 * time.Second
+	cmdScanCallTimeout  = 15 * time.Second
+	cmdScanRoundTimeout = 20 * time.Second
 )
 
 type cmdScanFunc func(ctx context.Context, watched []string) (cmds map[string][]bgCmd, subs map[string][]bgAgent, bgIDs map[string]map[string]bool, whole bool, err error)
@@ -80,6 +82,79 @@ type realCmdTimer struct{ t *time.Timer }
 func (r realCmdTimer) C() <-chan time.Time        { return r.t.C }
 func (r realCmdTimer) Reset(d time.Duration) bool { return r.t.Reset(d) }
 func (r realCmdTimer) Stop() bool                 { return r.t.Stop() }
+
+type cmdClockTimeoutCtx struct {
+	context.Context
+	deadline time.Time
+	timedOut func() bool
+}
+
+func (c *cmdClockTimeoutCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c *cmdClockTimeoutCtx) Err() error {
+	if c.timedOut() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+// withCmdTimeout creates a child context that expires after d on clk. In
+// production (realCmdClock or nil) it delegates directly to context.WithTimeout;
+// with a test fake clock it drives expiry via clk.NewTimer so timeout tests
+// remain deterministic without real sleeps.
+func withCmdTimeout(parent context.Context, clk cmdClock, d time.Duration) (context.Context, context.CancelFunc) {
+	if clk == nil {
+		return context.WithTimeout(parent, d)
+	}
+	if _, isReal := clk.(realCmdClock); isReal {
+		return context.WithTimeout(parent, d)
+	}
+	deadline := clk.Now().Add(d)
+	if pd, ok := parent.Deadline(); ok && pd.Before(deadline) {
+		deadline = pd
+		d = deadline.Sub(clk.Now())
+	}
+	cctx, cancel := context.WithCancel(parent)
+	var mu sync.Mutex
+	timedOut := false
+	isTimedOut := func() bool {
+		mu.Lock()
+		v := timedOut
+		mu.Unlock()
+		return v
+	}
+	if d <= 0 {
+		mu.Lock()
+		timedOut = true
+		mu.Unlock()
+		cancel()
+		return &cmdClockTimeoutCtx{Context: cctx, deadline: deadline, timedOut: isTimedOut}, cancel
+	}
+	timer := clk.NewTimer(d)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-timer.C():
+			mu.Lock()
+			if cctx.Err() == nil {
+				timedOut = true
+			}
+			mu.Unlock()
+			cancel()
+		case <-cctx.Done():
+		}
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			timer.Stop()
+			cancel()
+			<-done
+		})
+	}
+	return &cmdClockTimeoutCtx{Context: cctx, deadline: deadline, timedOut: isTimedOut}, stop
+}
 
 func isTransientCmdScanErr(err error) bool {
 	return errors.Is(err, sshx.ErrBusy) || errors.Is(err, context.DeadlineExceeded)
@@ -874,25 +949,35 @@ func mergeBgCmdMaps(dst, src map[string][]bgCmd) {
 
 // runBatchedCmdScan runs scan over watched in batches of at most
 // maxWatchedScanned so merging multiple sessions on one host never silently
-// drops watched sessions past the script's argument cap. Any batch error or
-// incomplete batch fails the entire round so partial results never wipe state.
-func runBatchedCmdScan(ctx context.Context, scan cmdScanFunc, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
-	if len(watched) <= maxWatchedScanned {
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+// drops watched sessions past the script's argument cap. Each individual call
+// is capped at min(cmdScanCallTimeout, remaining round budget), and all batches
+// share roundCtx / roundDeadline. Any batch error or incomplete batch fails the
+// entire round so partial results never wipe state.
+func runBatchedCmdScan(roundCtx context.Context, clk cmdClock, roundDeadline time.Time, scan cmdScanFunc, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+	if clk == nil {
+		clk = realCmdClock{}
+	}
+	runOne := func(batch []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		if err := roundCtx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+		rem := roundDeadline.Sub(clk.Now())
+		if rem <= 0 {
+			return nil, nil, nil, false, context.DeadlineExceeded
+		}
+		sctx, cancel := withCmdTimeout(roundCtx, clk, min(cmdScanCallTimeout, rem))
 		defer cancel()
-		return scan(sctx, watched)
+		return scan(sctx, batch)
+	}
+	if len(watched) <= maxWatchedScanned {
+		return runOne(watched)
 	}
 	mergedCmds := map[string][]bgCmd{}
 	mergedSubs := map[string][]bgAgent{}
 	mergedIDs := map[string]map[string]bool{}
 	for start := 0; start < len(watched); start += maxWatchedScanned {
-		if ctx.Err() != nil {
-			return nil, nil, nil, false, ctx.Err()
-		}
 		end := min(start+maxWatchedScanned, len(watched))
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		c, subs, ids, whole, err := scan(sctx, watched[start:end])
-		cancel()
+		c, subs, ids, whole, err := runOne(watched[start:end])
 		if err != nil {
 			return nil, nil, nil, false, err
 		}
@@ -1032,7 +1117,10 @@ func (p *cmdProber) run(ctx context.Context) {
 			continue
 		}
 		watched := mergeWatchedSessions(w, st)
-		found, subs, ids, whole, err := runBatchedCmdScan(ctx, scan, watched)
+		roundDeadline := clk.Now().Add(cmdScanRoundTimeout)
+		roundCtx, roundCancel := withCmdTimeout(ctx, clk, cmdScanRoundTimeout)
+		found, subs, ids, whole, err := runBatchedCmdScan(roundCtx, clk, roundDeadline, scan, watched)
+		roundCancel()
 		if ctx.Err() != nil {
 			return
 		}
@@ -1450,6 +1538,8 @@ func (r *cmdHostRunner) run(ctx context.Context) {
 			continue
 		}
 		watched := mergeWatchedSessions(working, standing)
+		roundDeadline := r.clock.Now().Add(cmdScanRoundTimeout)
+		roundCtx, roundCancel := withCmdTimeout(ctx, r.clock, cmdScanRoundTimeout)
 		var (
 			found      map[string][]bgCmd
 			subs       map[string][]bgAgent
@@ -1461,21 +1551,32 @@ func (r *cmdHostRunner) run(ctx context.Context) {
 		)
 		for _, cand := range candidates {
 			if ctx.Err() != nil || r.isClosed() {
+				roundCancel()
 				return
+			}
+			if roundCtx.Err() != nil || !roundDeadline.After(r.clock.Now()) {
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
+				break
 			}
 			if cand.isDetached() {
 				continue
 			}
 			ranAny = true
 			usedMember = cand
-			found, subs, ids, whole, err = runBatchedCmdScan(ctx, cand.scan, watched)
+			found, subs, ids, whole, err = runBatchedCmdScan(roundCtx, r.clock, roundDeadline, cand.scan, watched)
 			if err == nil {
 				break
 			}
 			if (errors.Is(err, sshx.ErrOutputTooLarge) || errors.Is(err, errScanBudget)) && !cand.isDetached() {
 				break
 			}
+			if roundCtx.Err() != nil || !roundDeadline.After(r.clock.Now()) {
+				break
+			}
 		}
+		roundCancel()
 		if ctx.Err() != nil || r.isClosed() {
 			return
 		}
