@@ -1511,7 +1511,7 @@ func stripReviewBulletPrefix(s string) string {
 	return s
 }
 
-// stripReviewGutter drops the vertical rule Claude Code (2.1.340 and later)
+// stripReviewGutter drops the vertical rule Claude Code (2.1.335 and later)
 // draws down the left of each question in "Review your answers" ("│ ● Q…",
 // "│   continued…"), so a wrapped question reassembles to its own text instead
 // of "…name│ continued…". Only a rule at the start of the row, as the screen
@@ -1596,18 +1596,28 @@ func truncatedQuestionMatches(shownNorm, wantNorm string) bool {
 	return strings.HasPrefix(wantNorm, prefix)
 }
 
+// askTextKey is a question's text with every space removed, the form the
+// AskUserQuestion checks compare. A question the screen wraps at a space loses
+// that space when the rows are joined ("约 10-15⏎分钟" comes back as
+// "10-15分钟"), and one wrapped inside a word can gain one, so spaces say nothing
+// about whether the screen shows the agent's question; any other difference in
+// the text still fails the check.
+func askTextKey(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
 func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool {
 	if len(wantQuestions) == 0 {
 		return false
 	}
 	switch sem.Kind {
 	case PromptKindClaudeAsk:
-		got := normMenuText(sem.Question)
+		got := askTextKey(sem.Question)
 		if got == "" {
 			return false
 		}
 		for _, q := range wantQuestions {
-			qn := normMenuText(q)
+			qn := askTextKey(q)
 			if qn == "" {
 				continue
 			}
@@ -1626,13 +1636,13 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 		}
 		entries := reassembleReviewEntries(srcLines)
 		for _, q := range wantQuestions {
-			qn := normMenuText(q)
+			qn := askTextKey(q)
 			if qn == "" {
 				return false
 			}
 			found := false
 			for _, line := range srcLines {
-				ln := normMenuText(stripReviewGutter(line))
+				ln := askTextKey(stripReviewBulletPrefix(stripReviewGutter(line)))
 				if strings.Contains(ln, qn) || truncatedQuestionMatches(ln, qn) {
 					found = true
 					break
@@ -1640,7 +1650,7 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 			}
 			if !found {
 				for _, entry := range entries {
-					en := normMenuText(entry)
+					en := askTextKey(entry)
 					if strings.Contains(en, qn) || truncatedQuestionMatches(en, qn) {
 						found = true
 						break
