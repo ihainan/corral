@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:eb5ad83dd1da -->
+<!-- i18n-source: README.md sha256:74851d43e236 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -137,7 +137,7 @@ volumes:
 - [部署指南](docs/zh-CN/deployment.md)——Docker、Docker Compose、反向代理、多域名、端口转发、VS Code 与会话恢复。
 - [配置参考](docs/zh-CN/configuration.md)——全部 `CORRAL_*` 环境变量、默认值、校验规则与系统设置优先级。
 - [运维指南](docs/zh-CN/operations.md)——备份与恢复（SQLite WAL 与主密钥）、升级与单向迁移、故障排查及非 Docker 部署（`systemd`）。
-- [主机要求与能力](docs/zh-CN/hosts.md)——目标主机前提条件（`/proc`、`herdr`、`tmux`、`python3`/`sqlite3`）、`herdr` / `tmux` / 普通 shell 能力对比及不支持的场景。
+- [主机要求与能力](docs/zh-CN/hosts.md)——目标主机前提条件（`/proc`、`herdr`、`tmux`、`python3`/`sqlite3`）、`herdr` / `tmux` / 普通 shell 能力对比、经过测试的智能体版本及不支持的场景。
 - [架构说明](docs/zh-CN/architecture.md)——系统组件、浏览器 ↔ 网关 ↔ 主机数据流、Mermaid 架构图及贡献者代码导航。
 - [安全说明](docs/zh-CN/security.md)——信任模型、凭据加密、网络暴露（含 Tailscale）、`corrald` 安全保障、常见问题与已知限制。
 - [单点登录](docs/zh-CN/single-sign-on.md)——OpenID Connect 配置、账户关联、用户组映射、后端通道登出与 Keycloak / Google Workspace 示例。

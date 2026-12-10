@@ -58,6 +58,8 @@ Corral summarizes each host's capabilities into three experience tiers:
 
 Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`codex`), **OpenCode** (`opencode`), **Antigravity CLI** (`agy`), **Devin CLI** (`devin`), and **Pi** (`pi`; the conversation view is read-only, so replies are typed in the terminal).
 
+See [Agent Versions](#agent-versions) for which versions are tested and what happens with a newer one.
+
 | Capability | `herdr` Session | `tmux` Session | Plain Shell |
 |---|---|---|---|
 | Survives browser disconnect (up to `CORRAL_DETACH_TIMEOUT`) | Yes | Yes | Yes |
@@ -73,6 +75,21 @@ Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`
 | Live pane terminal in session dock | Yes (direct WebSocket PTY via `/api/sessions/{id}/pane-ws`, falling back to polled snapshots if unavailable) | Polled screen snapshots with discrete key presses (`tmux capture-pane` / `tmux send-keys`, plus a button to open the full terminal; `/api/sessions/{id}/pane-ws` is `herdr`-only) | No |
 | `@` file completion base directory | Pane's current working directory | Pane's current working directory | User's home directory (`$HOME`) |
 | Full terminal, SFTP file browser, drag/paste uploads, port forwarding, VS Code, recording, live watching | Yes | Yes | Yes |
+
+### Agent Versions
+
+Corral reads each agent's conversation log and, for its dialogs (permission prompts, questions, menus), the agent's screen. Both change between agent releases, so support is stated per version range:
+
+| Agent | Versions covered by tests | Notes |
+|---|---|---|
+| Claude Code | 2.1.330 and later | The question dialog (`AskUserQuestion`) changed layout in 2.1.340; both layouts are covered by recorded screens in `testdata/screens/` and by an end-to-end run against the real CLI. |
+| Codex, OpenCode, Antigravity CLI, Devin CLI, Pi | The release current at the time of the Corral release | Covered by recorded screens and logs; older releases are not tested separately. |
+
+Using a newer release than the ones tested:
+
+- **Dialogs Corral cannot read whole are not answered by guesswork.** The card says so and asks you to answer in the terminal; a choice is never sent to a dialog whose keys were not recognized.
+- **The conversation view keeps working** as long as the log format is unchanged, which is the usual case.
+- **Report a dialog that falls back to the terminal** with the agent's version (`claude --version`); support for a changed layout is added with a recorded screen of it, so the layout stays covered.
 
 ## `tmux` Limitations
 

@@ -136,7 +136,7 @@ See [Configuration](docs/configuration.md) for the complete reference.
 - [Deployment](docs/deployment.md) — Docker, Docker Compose, reverse proxy, multiple domains, forwarded ports, VS Code, and session restoration.
 - [Configuration](docs/configuration.md) — Complete reference of all `CORRAL_*` environment variables, defaults, validation rules, and Admin System Settings precedence.
 - [Operations](docs/operations.md) — Backup and restore (SQLite WAL + master key), upgrades and one-way migrations, troubleshooting, and running without Docker (`systemd`).
-- [Host Requirements and Capabilities](docs/hosts.md) — Target host prerequisites (`/proc`, `herdr`, `tmux`, `python3`/`sqlite3`), `herdr` vs `tmux` vs plain shell capability matrix, and unsupported scenarios.
+- [Host Requirements and Capabilities](docs/hosts.md) — Target host prerequisites (`/proc`, `herdr`, `tmux`, `python3`/`sqlite3`), `herdr` vs `tmux` vs plain shell capability matrix, tested agent versions, and unsupported scenarios.
 - [Architecture](docs/architecture.md) — System components, Browser ↔ Gateway ↔ Host data flow, Mermaid diagram, and codebase guide for contributors.
 - [Security](docs/security.md) — Trust model, credential encryption, network exposure (including Tailscale), `corrald` guarantees, FAQ, and known limitations.
 - [Single Sign-On](docs/single-sign-on.md) — OpenID Connect setup, account linking, group mapping, back-channel logout, and a Keycloak example.
