@@ -73,6 +73,7 @@ type Server struct {
 	static        fs.FS
 
 	herdrSocks               herdrSockets
+	herdrCmds                cmdHostHub       // shared per-host herdr background-command scanner (herdr_bgcmd.go)
 	tmuxWatch                tmuxWatchManager // shared per-host tmux per-pane watcher (tmux_watch.go)
 	herdrSeenSync            sync.Map         // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
 	paneAttaches             paneAttachSlots  // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
@@ -243,6 +244,8 @@ func New(d Deps) *Server {
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
 	s.initReconnects()
 	s.events = newEventHub(s)
+	s.herdrCmds.setViewer(s.events.HasActiveHostViewer)
+	s.events.SetOnHostViewerActive(s.herdrCmds.onViewerActive)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
 	if s.cfg.OIDC != nil {
 		s.oidc = auth.NewOIDC(s.cfg.OIDC, s.auth, d.OIDCClient)

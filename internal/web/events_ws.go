@@ -237,16 +237,17 @@ type eventHub struct {
 	focusTTL        time.Duration
 	nowFn           func() time.Time
 
-	mu            sync.Mutex
-	closed        bool
-	subs          map[*eventSub]struct{}
-	byUser        map[int64]map[*eventSub]struct{}
-	bindings      map[convoBindKey]*convoHintBinding
-	coalesce      map[coalesceKey]*coalesceEntry
-	wakeSeen      map[userHostKey]*hostWakeSeen
-	deferredWakes map[convoBindKey]*deferredWakeEntry
-	onDeliverHint func(key coalesceKey)                       // test hook, nil in production
-	coverFn       func(userID int64, watched []int64) []int64 // test hook, nil in production
+	mu                 sync.Mutex
+	closed             bool
+	subs               map[*eventSub]struct{}
+	byUser             map[int64]map[*eventSub]struct{}
+	bindings           map[convoBindKey]*convoHintBinding
+	coalesce           map[coalesceKey]*coalesceEntry
+	wakeSeen           map[userHostKey]*hostWakeSeen
+	deferredWakes      map[convoBindKey]*deferredWakeEntry
+	onDeliverHint      func(key coalesceKey)                       // test hook, nil in production
+	coverFn            func(userID int64, watched []int64) []int64 // test hook, nil in production
+	onHostViewerActive func(userID, hostID int64)
 }
 
 func newEventHub(s *Server) *eventHub {
@@ -353,6 +354,105 @@ func (h *eventHub) HasFocusedFrontend(userID int64) bool {
 	h.mu.Unlock()
 	for _, sub := range subs {
 		if ok, _ := sub.focusedTargetAt(now); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// SetOnHostViewerActive registers a callback invoked when userID begins
+// actively viewing hostID over /api/events/ws (focus gained or a newly watched
+// host added while focused).
+func (h *eventHub) SetOnHostViewerActive(fn func(userID, hostID int64)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onHostViewerActive = fn
+	h.mu.Unlock()
+}
+
+func (h *eventHub) notifyHostViewersActive(userID int64, hostIDs []int64) {
+	if h == nil || userID <= 0 || len(hostIDs) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	fn := h.onHostViewerActive
+	h.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	for _, hid := range hostIDs {
+		if hid > 0 {
+			fn(userID, hid)
+		}
+	}
+}
+
+// handleSubFocus updates sub's focused state and notifies host-viewer
+// listeners only when transitioning from unfocused/expired to focused.
+func (h *eventHub) handleSubFocus(sub *eventSub, focused bool, subHash string) {
+	if h == nil || sub == nil {
+		return
+	}
+	now := h.now()
+	wasFocused, _ := sub.focusedTargetAt(now)
+	sub.setFocused(focused, subHash, now, h.getFocusTTL())
+	if focused && !wasFocused {
+		h.notifyHostViewersActive(sub.userID, sub.watchedHostList())
+	}
+}
+
+// handleSubWatch replaces sub's watched host set, prunes unwatched deferred
+// wakes, and notifies host-viewer listeners for newly added hosts if sub is
+// currently focused.
+func (h *eventHub) handleSubWatch(sub *eventSub, owned []int64) {
+	if h == nil || sub == nil {
+		return
+	}
+	sub.mu.Lock()
+	prev := sub.watchedHosts
+	next := make(map[int64]struct{}, len(owned))
+	var added []int64
+	for _, id := range owned {
+		next[id] = struct{}{}
+		if _, existed := prev[id]; !existed {
+			added = append(added, id)
+		}
+	}
+	sub.watchedHosts = next
+	sub.mu.Unlock()
+	h.pruneUnwatchedDeferredWakes(sub.userID)
+	if len(added) > 0 {
+		if ok, _ := sub.focusedTargetAt(h.now()); ok {
+			h.notifyHostViewersActive(sub.userID, added)
+		}
+	}
+}
+
+// HasActiveHostViewer reports whether userID currently has at least one
+// focused /api/events/ws tab actively watching hostID.
+func (h *eventHub) HasActiveHostViewer(userID, hostID int64) bool {
+	if h == nil || userID <= 0 || hostID <= 0 {
+		return false
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		if ok, _ := sub.focusedTargetAt(now); ok && sub.watchesHost(hostID) {
 			return true
 		}
 	}
@@ -1766,7 +1866,7 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			// Plain heartbeat pings do NOT extend focus; only an explicit
 			// focused field from the active page refreshes or clears focus.
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
+				s.events.handleSubFocus(sub, *msg.Focused, msg.Sub)
 			}
 			if err := writeRaw([]byte(`{"t":"pong"}`)); err != nil {
 				cancel()
@@ -1775,18 +1875,11 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		case "focus":
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
+				s.events.handleSubFocus(sub, *msg.Focused, msg.Sub)
 			}
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)
-			sub.mu.Lock()
-			next := make(map[int64]struct{}, len(owned))
-			for _, id := range owned {
-				next[id] = struct{}{}
-			}
-			sub.watchedHosts = next
-			sub.mu.Unlock()
-			s.events.pruneUnwatchedDeferredWakes(u.ID)
+			s.events.handleSubWatch(sub, owned)
 			if s.corrald != nil {
 				s.corrald.SetWatcher(sub, u.ID, owned)
 			}

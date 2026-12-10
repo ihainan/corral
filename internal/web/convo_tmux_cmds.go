@@ -21,7 +21,7 @@ func (s *Server) tmuxCmdsOf(sess *term.Session) *cmdProber {
 	if p, ok := s.tmuxCmds.Load(sess.ID); ok {
 		return p.(*cmdProber)
 	}
-	p := newCmdProber(func(ctx context.Context) (map[string][]bgCmd, bool, error) {
+	rawScan := func(ctx context.Context) (map[string][]bgCmd, bool, error) {
 		out, err := sshx.Output(ctx, sess.Client(), cmdScanCommand(), cmdScanMax)
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
@@ -32,7 +32,8 @@ func (s *Server) tmuxCmdsOf(sess *term.Session) *cmdProber {
 			return nil, false, errScanBudget
 		}
 		return got, whole, nil
-	})
+	}
+	p := newCmdProber(s.wrapTmuxBgCmdScan(sess.HostID, rawScan))
 	p.forget = tmuxForget
 	if was, loaded := s.tmuxCmds.LoadOrStore(sess.ID, p); loaded {
 		return was.(*cmdProber)
