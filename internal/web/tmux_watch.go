@@ -1730,13 +1730,17 @@ type tmuxNotifyDedupKey struct {
 type tmuxWatchManager struct {
 	s *Server
 
-	mu               sync.Mutex
-	closed           bool
-	hosts            map[tmuxHostKey]*tmuxHostWatcher
-	sessToHost       map[string]*tmuxHostWatcher
-	notified         map[tmuxNotifyDedupKey]time.Time
-	takenCompact     map[string]string
-	takenCompactFail map[string]string
+	mu         sync.Mutex
+	closed     bool
+	hosts      map[tmuxHostKey]*tmuxHostWatcher
+	sessToHost map[string]*tmuxHostWatcher
+	notified   map[tmuxNotifyDedupKey]time.Time
+
+	// compactMu is a leaf mutex (never acquires mu or hostWatcher.mu) guarding
+	// per-session consumed compaction and compaction-failure marker sets.
+	compactMu        sync.Mutex
+	takenCompact     seenMarkerSet
+	takenCompactFail seenMarkerSet
 
 	// Test hooks (nil/zero in production).
 	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
@@ -1803,35 +1807,54 @@ func (m *tmuxWatchManager) claimNotify(ownerID, hostID int64, serverPID, paneID 
 	return true
 }
 
-func (m *tmuxWatchManager) claimCompact(ownerID, hostID int64, sid, key string) bool {
-	return m.claimTmuxMarker(&m.takenCompact, ownerID, hostID, sid, key)
+// claimCompactForRound atomically verifies that (sessID, paneID) is still in
+// StatusDone at round (matching notify.go's still()) BEFORE checking and
+// recording all compaction marker keys for (ownerID, hostID, sid). If the
+// round has already advanced or left StatusDone, no marker is consumed.
+func (m *tmuxWatchManager) claimCompactForRound(sessID, paneID string, round int64, ownerID, hostID int64, sid string, keys []string) bool {
+	return m.claimTmuxMarkersForRound(&m.takenCompact, sessID, paneID, round, ownerID, hostID, sid, keys)
 }
 
-func (m *tmuxWatchManager) claimCompactFail(ownerID, hostID int64, sid, key string) bool {
-	return m.claimTmuxMarker(&m.takenCompactFail, ownerID, hostID, sid, key)
+// claimCompactFailForRound atomically verifies that (sessID, paneID) is still
+// in StatusDone at round BEFORE checking and recording a compaction failure
+// row key for (ownerID, hostID, sid).
+func (m *tmuxWatchManager) claimCompactFailForRound(sessID, paneID string, round int64, ownerID, hostID int64, sid string, key string) bool {
+	if key == "" {
+		return false
+	}
+	return m.claimTmuxMarkersForRound(&m.takenCompactFail, sessID, paneID, round, ownerID, hostID, sid, []string{key})
 }
 
-func (m *tmuxWatchManager) claimTmuxMarker(storeMap *map[string]string, ownerID, hostID int64, sid, key string) bool {
-	if m == nil || sid == "" || key == "" {
+func (m *tmuxWatchManager) claimTmuxMarkersForRound(set *seenMarkerSet, sessID, paneID string, round int64, ownerID, hostID int64, sid string, keys []string) bool {
+	if m == nil || sessID == "" || paneID == "" || round <= 0 || sid == "" || len(keys) == 0 {
 		return false
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if *storeMap == nil {
-		*storeMap = map[string]string{}
-	}
-	scope := fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, strings.ToLower(sid))
-	if (*storeMap)[scope] == key {
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w == nil {
 		return false
 	}
-	if len(*storeMap) > maxBgTaken {
-		for k := range *storeMap {
-			if k != scope && len(*storeMap) > maxBgTaken {
-				delete(*storeMap, k)
-			}
-		}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ws := w.sessions[sessID]
+	if ws == nil || ws.tracker == nil {
+		return false
 	}
-	(*storeMap)[scope] = key
+	st := ws.tracker.panes[paneID]
+	if st == nil || st.round != round || st.status != herdr.StatusDone {
+		return false
+	}
+	scope := fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, strings.ToLower(sid))
+	m.compactMu.Lock()
+	defer m.compactMu.Unlock()
+	if set.hasAny(scope, keys) {
+		return false
+	}
+	set.addAll(scope, keys)
+	if set.len() > maxBgTaken {
+		set.prune(map[string]bool{scope: true}, maxBgTaken)
+	}
 	return true
 }
 

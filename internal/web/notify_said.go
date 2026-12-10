@@ -142,7 +142,7 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 	} else if isDevinAgent(tr.Pane.Agent) {
 		out = s.devinTurnOutcomeForPane(sess, tr.Pane, round)
 	} else if isClaudeAgent(tr.Pane.Agent) && sess.CurrentPersistence() == store.PersistTmux {
-		out = s.claudeTmuxTurnOutcomeForPane(sess, tr.Pane, round)
+		out = s.claudeTmuxTurnOutcomeForPane(sess, tr.Pane, round, true)
 	}
 	out.round = round
 	return out
@@ -152,10 +152,11 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 // pane's JSONL log tail to detect compaction-only turns (suppressing false Done
 // alerts) and compaction failures (sending a failed alert). Because tmux does
 // not run a persistent bgProber, deduplication of compaction markers is
-// enforced via s.tmuxWatch.claimCompact / claimCompactFail.
-func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
+// enforced atomically with a live round/status check via
+// s.tmuxWatch.claimCompactForRound / claimCompactFailForRound.
+func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64, checkFail bool) turnOutcome {
 	sid := strings.ToLower(strings.TrimSpace(agentSession(pane)))
-	if !convoUUID.MatchString(sid) {
+	if !convoUUID.MatchString(sid) || round <= 0 {
 		return turnOutcome{round: round}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
@@ -166,17 +167,28 @@ func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pan
 	}
 	got := parseBgTails(out)
 	r, ok := got[sid]
-	if !ok || r.readErr {
+	if !ok || r.readErr || r.uuid == "" {
 		return turnOutcome{round: round}
 	}
-	if r.compactFailed != "" {
-		if s.tmuxWatch.claimCompactFail(sess.OwnerID, sess.HostID, sid, bgCompactFailKey(r)) {
-			return turnOutcome{failKind: r.compactFailed, round: round}
+	if checkFail {
+		if r.compactFailed != "" && r.compactFailAfter {
+			fk := bgCompactFailKey(r.compactFailed, r.compactFailUUID, r.uuid)
+			if s.tmuxWatch.claimCompactFailForRound(sess.ID, pane.ID, round, sess.OwnerID, sess.HostID, sid, fk) {
+				return turnOutcome{failKind: r.compactFailed, round: round}
+			}
+			return turnOutcome{round: round}
 		}
-		return turnOutcome{round: round}
+		if r.failed == "compact_failed" && !r.afterTurn {
+			fk := bgCompactFailKey(r.failed, r.failedUUID, r.uuid)
+			if s.tmuxWatch.claimCompactFailForRound(sess.ID, pane.ID, round, sess.OwnerID, sess.HostID, sid, fk) {
+				return turnOutcome{failKind: r.failed, round: round}
+			}
+			return turnOutcome{round: round}
+		}
 	}
-	if r.compactOnly {
-		if s.tmuxWatch.claimCompact(sess.OwnerID, sess.HostID, sid, bgCompactKey(r)) {
+	if r.compactOnly && r.compactAfterTurn {
+		keys := bgCompactKeys(r)
+		if len(keys) > 0 && s.tmuxWatch.claimCompactForRound(sess.ID, pane.ID, round, sess.OwnerID, sess.HostID, sid, keys) {
 			return turnOutcome{
 				compactOnly: true,
 				round:       round,

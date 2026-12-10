@@ -52,13 +52,89 @@ const (
 	bgUnknown  = "unknown"  // could not be told
 	bgMoved    = "moved"    // (await only) worked again, or another session, meanwhile
 
-	bgTries    = 3
-	bgTail     = 64 << 10  // of each log
-	bgFar      = 512 << 10 // of one whose end had no turn record (what came after the turn: request records, a compaction while idle)
-	bgBatch    = 12        // logs read in one go
-	bgWait     = 5 * time.Second
-	maxBgTaken = 256
+	bgTries              = 3
+	bgTail               = 64 << 10  // of each log
+	bgFar                = 512 << 10 // of one whose end had no turn record (what came after the turn: request records, a compaction while idle)
+	bgBatch              = 12        // logs read in one go
+	bgWait               = 5 * time.Second
+	maxBgTaken           = 256
+	maxMarkersPerSession = 32
 )
+
+// seenMarkerSet tracks recently consumed marker keys (such as compact_boundary /
+// idle informational UUIDs, or compact failure row UUIDs) per session with a
+// bounded FIFO window per session so the same marker can never be consumed twice.
+type seenMarkerSet struct {
+	bySession map[string][]string
+}
+
+func (s *seenMarkerSet) hasAny(session string, keys []string) bool {
+	if s == nil || session == "" || len(keys) == 0 || len(s.bySession) == 0 {
+		return false
+	}
+	seen := s.bySession[session]
+	if len(seen) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		for _, prev := range seen {
+			if prev == k {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *seenMarkerSet) addAll(session string, keys []string) {
+	if s == nil || session == "" || len(keys) == 0 {
+		return
+	}
+	if s.bySession == nil {
+		s.bySession = map[string][]string{}
+	}
+	seen := s.bySession[session]
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		dup := false
+		for _, prev := range seen {
+			if prev == k {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			seen = append(seen, k)
+		}
+	}
+	if len(seen) > maxMarkersPerSession {
+		seen = append([]string(nil), seen[len(seen)-maxMarkersPerSession:]...)
+	}
+	s.bySession[session] = seen
+}
+
+func (s *seenMarkerSet) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.bySession)
+}
+
+func (s *seenMarkerSet) prune(live map[string]bool, maxSessions int) {
+	if s == nil || len(s.bySession) <= maxSessions {
+		return
+	}
+	for k := range s.bySession {
+		if !live[k] && len(s.bySession) > maxSessions {
+			delete(s.bySession, k)
+		}
+	}
+}
 
 type bgPane struct {
 	session     string
@@ -92,13 +168,15 @@ type bgProber struct {
 	// not mistake the previous round's interrupt for its own while waiting for
 	// its new turn_duration record to flush.
 	takenInterrupt map[string]string
-	// takenCompact: agent session → key of the last compaction marker already
-	// consumed by a suppressed round, so a single compact_boundary / idle
-	// informational row can suppress at most one round.
-	takenCompact map[string]string
-	// takenCompactFail: agent session → key of the last compaction failure row
-	// already reported for a round.
-	takenCompactFail map[string]string
+	// takenCompact: agent session → bounded set of consumed compaction marker
+	// keys (compact_boundary + idle informational UUIDs), so any compaction
+	// marker can suppress at most one round even if a sibling marker scrolls
+	// out of a later tail read.
+	takenCompact seenMarkerSet
+	// takenCompactFail: agent session → bounded set of already-reported
+	// compaction failure row UUIDs, shared across pre- and post-turn_duration
+	// paths and never cleared by normal turns.
+	takenCompactFail seenMarkerSet
 	// workSince: pane → when this watcher last saw the pane enter working,
 	// used as a baseline on the very first probe before taken has a prior UUID.
 	workSince map[string]time.Time
@@ -125,26 +203,27 @@ type bgRecord struct {
 	uuid               string
 	n                  int
 	said               string    // (the agent's last words before the record: lastSaidIn)
-	failed             string    // (the API error the turn ended on: failedIn)
+	failed             string    // (the API error or compact failure the turn ended on: failedInWithUUID)
+	failedUUID         string    // (uuid of the error row that produced failed, when present)
 	model              string    // (the model its last answer was of: modelIn)
 	ts                 time.Time // (the turn_duration record's timestamp, when present)
 	afterTurn          bool      // (true when non-sidechain turn messages exist after the turn_duration record)
 	interrupted        bool      // (true when the latest turn ended via user interrupt)
 	interruptUUID      string    // (uuid of the interrupt marker row, when present)
 	interruptAfterTurn bool      // (true when the interrupt marker appears after the latest turn_duration record in log order)
-	compactOnly        bool      // (true when the latest activity is context compaction only, with no reply/prompt/error)
-	compactUUID        string    // (uuid of the compact_boundary or idle informational marker row)
-	compactAfterTurn   bool      // (true when the compaction appears after the latest turn_duration record, or none present)
-	compactFailed      string    // (failKind when a compaction ended with stderr or an API error)
+	compactOnly        bool      // (true when every row after the latest turn_duration is in the strict compaction whitelist)
+	compactUUIDs       []string  // (all compact_boundary / idle informational marker uuids in the post-turn_duration window)
+	compactAfterTurn   bool      // (true when the compaction appears after the latest turn_duration record)
+	compactFailed      string    // (failKind when a compaction after turn_duration ended with stderr or an API error)
 	compactFailUUID    string    // (uuid of the compaction failure row)
-	compactFailAfter   bool      // (true when the compaction failure appears after the latest turn_duration record, or none present)
+	compactFailAfter   bool      // (true when the compaction failure appears after the latest turn_duration record)
 	readErr            bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
 
 func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord, error)) *bgProber {
-	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, takenCompact: map[string]string{}, takenCompactFail: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
 }
 
 // consider: pane's agent is in status (in round, of agent session session):
@@ -480,12 +559,6 @@ func (p *bgProber) once(ctx context.Context) {
 		if p.takenInterrupt == nil {
 			p.takenInterrupt = map[string]string{}
 		}
-		if p.takenCompact == nil {
-			p.takenCompact = map[string]string{}
-		}
-		if p.takenCompactFail == nil {
-			p.takenCompactFail = map[string]string{}
-		}
 		intKey := bgInterruptKey(r)
 		// Determine interrupt freshness strictly by log-internal ordering and
 		// UUIDs (never comparing remote log timestamps against gateway clock):
@@ -496,17 +569,22 @@ func (p *bgProber) once(ctx context.Context) {
 		freshInterrupt := r.interrupted &&
 			(intKey == "" || p.takenInterrupt[b.session] != intKey) &&
 			(r.uuid == "" || r.interruptAfterTurn || !have || r.uuid != was)
-		compactKey := bgCompactKey(r)
-		freshCompact := b.state == bgChecking && r.compactOnly &&
-			(compactKey == "" || p.takenCompact[b.session] != compactKey) &&
-			(r.uuid == "" || r.compactAfterTurn || !have || r.uuid != was)
-		compactFailKey := bgCompactFailKey(r)
-		freshCompactFail := b.state == bgChecking && r.compactFailed != "" &&
-			(compactFailKey == "" || p.takenCompactFail[b.session] != compactFailKey) &&
-			(r.uuid == "" || r.compactFailAfter || !have || r.uuid != was)
+		// Compaction-only suppression and post-turn compaction failure both
+		// require a non-empty turn_duration anchor in the read tail (r.uuid != "");
+		// when p.taken already records a prior turn_duration, the anchor MUST
+		// equal that exact UUID (!have || r.uuid == was) so a brand-new turn
+		// followed by an idle compaction is never swallowed.
+		compactKeys := bgCompactKeys(r)
+		freshCompact := b.state == bgChecking && r.compactOnly && r.compactAfterTurn &&
+			r.uuid != "" && (!have || r.uuid == was) &&
+			!p.takenCompact.hasAny(b.session, compactKeys)
+		compactFailKey := bgCompactFailKey(r.compactFailed, r.compactFailUUID, r.uuid)
+		freshCompactFail := b.state == bgChecking && r.compactFailed != "" && r.compactFailAfter &&
+			r.uuid != "" && (!have || r.uuid == was) &&
+			(compactFailKey == "" || !p.takenCompactFail.hasAny(b.session, []string{compactFailKey}))
 		applyCompactFail := func() {
 			if compactFailKey != "" {
-				p.takenCompactFail[b.session] = compactFailKey
+				p.takenCompactFail.addAll(b.session, []string{compactFailKey})
 			}
 			if r.uuid != "" && !have {
 				p.taken[b.session] = r.uuid
@@ -518,9 +596,7 @@ func (p *bgProber) once(ctx context.Context) {
 			b.settle()
 		}
 		applyCompactOnly := func() {
-			if compactKey != "" {
-				p.takenCompact[b.session] = compactKey
-			}
+			p.takenCompact.addAll(b.session, compactKeys)
 			if r.uuid != "" && !have {
 				p.taken[b.session] = r.uuid
 			}
@@ -565,14 +641,9 @@ func (p *bgProber) once(ctx context.Context) {
 				})
 				continue
 			}
-			if err == nil && ok && !r.readErr && freshCompactFail {
-				applyCompactFail()
-				continue
-			}
-			if err == nil && ok && !r.readErr && freshCompact {
-				applyCompactOnly()
-				continue
-			}
+			// Do NOT short-circuit compaction here when r.uuid == "": allow
+			// b.far = true below to widen the next read to 512 KiB so a
+			// turn_duration pushed past 64 KiB can still be read honestly.
 			if err == nil && ok && !r.readErr {
 				b.far = true // (none near the end: further back next)
 			}
@@ -630,11 +701,11 @@ func (p *bgProber) once(ctx context.Context) {
 		case b.state == bgRunning && have && r.uuid == was:
 			b.due = now.Add(bgRecheck)
 		default:
-			if freshCompactFail && r.compactFailAfter {
+			if freshCompactFail {
 				applyCompactFail()
 				continue
 			}
-			if freshCompact && r.compactAfterTurn {
+			if freshCompact {
 				applyCompactOnly()
 				continue
 			}
@@ -643,12 +714,6 @@ func (p *bgProber) once(ctx context.Context) {
 				p.takenInterrupt[b.session] = intKey
 			} else if !r.interrupted {
 				delete(p.takenInterrupt, b.session)
-			}
-			if !r.compactOnly {
-				delete(p.takenCompact, b.session)
-			}
-			if r.compactFailed == "" {
-				delete(p.takenCompactFail, b.session)
 			}
 			state := bgNone
 			if r.n > 0 {
@@ -663,8 +728,19 @@ func (p *bgProber) once(ctx context.Context) {
 			// or we recorded turnStart and the record carries a timestamp at/after it,
 			// AND no newer turn messages appear after the turn_duration record.
 			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
-			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || freshInterrupt != b.interrupted || b.compactOnly
-			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = state, r.n, r.said, r.failed, fresh, freshInterrupt, false
+			effFailed := r.failed
+			if effFailed == "compact_failed" {
+				fk := bgCompactFailKey(effFailed, r.failedUUID, r.uuid)
+				if fk != "" && p.takenCompactFail.hasAny(b.session, []string{fk}) {
+					// Already reported before turn_duration was flushed: never double-report.
+					effFailed = ""
+					fresh = false
+				} else if fresh && fk != "" {
+					p.takenCompactFail.addAll(b.session, []string{fk})
+				}
+			}
+			changed = changed || state != b.state || r.n != b.n || effFailed != b.failed || freshInterrupt != b.interrupted || b.compactOnly
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted, b.compactOnly = state, r.n, r.said, effFailed, fresh, freshInterrupt, false
 			b.liveRead, b.readRound = true, b.round
 			b.due = now.Add(bgRecheck)
 			b.settle()
@@ -685,7 +761,7 @@ func (p *bgProber) once(ctx context.Context) {
 	}
 	// (Kept across turns, the pane at work meanwhile: what tells this turn's
 	// record from the last. Bounded: one of those no pane is of goes.)
-	if len(p.taken) > maxBgTaken || len(p.takenInterrupt) > maxBgTaken || len(p.takenCompact) > maxBgTaken || len(p.takenCompactFail) > maxBgTaken {
+	if len(p.taken) > maxBgTaken || len(p.takenInterrupt) > maxBgTaken || p.takenCompact.len() > maxBgTaken || p.takenCompactFail.len() > maxBgTaken {
 		live := map[string]bool{}
 		for _, b := range p.panes {
 			live[b.session] = true
@@ -702,8 +778,8 @@ func (p *bgProber) once(ctx context.Context) {
 		}
 		pruneTaken(p.taken)
 		pruneTaken(p.takenInterrupt)
-		pruneTaken(p.takenCompact)
-		pruneTaken(p.takenCompactFail)
+		p.takenCompact.prune(live, maxBgTaken)
+		p.takenCompactFail.prune(live, maxBgTaken)
 	}
 	poke, back, onInt, onCmp := p.poke, p.back, p.onInterrupt, p.onCompact
 	p.mu.Unlock()
@@ -886,7 +962,7 @@ func parseBgTails(out []byte) map[string]bgRecord {
 			}
 			at = i
 			rec.said = lastSaidIn(lines[:i])
-			rec.failed = failedIn(lines[:i])
+			rec.failed, rec.failedUUID = failedInWithUUID(lines[:i])
 			rec.afterTurn = hasTurnActivityAfter(lines[i+1:])
 			break
 		}
@@ -910,7 +986,7 @@ func parseBgTails(out []byte) map[string]bgRecord {
 		rec.interruptAfterTurn = intFound && (at < 0 || intIdx > at)
 		ci := compactStatusIn(lines, at)
 		rec.compactOnly = ci.compactOnly
-		rec.compactUUID = ci.compactUUID
+		rec.compactUUIDs = ci.compactUUIDs
 		rec.compactAfterTurn = ci.afterTurn
 		rec.compactFailed = ci.failKind
 		rec.compactFailUUID = ci.failUUID
@@ -1066,14 +1142,14 @@ func hasTurnActivityAfter(lines [][]byte) bool {
 	return false
 }
 
-// failedIn: the kind of the API error a turn ended on, of lines (a log's
-// end up to the turn's record) — where the last of the agent's messages
-// since the person's last is one Claude Code wrote for an error
-// (isApiErrorMessage: a rate limit, the server's error, a login gone), or a
+// failedInWithUUID: the kind of the API error (or compact failure) a turn ended
+// on, of lines (a log's end up to the turn's record), together with the error
+// row's UUID when present — where the last of the agent's messages since the
+// person's last is one Claude Code wrote for an error (isApiErrorMessage), or a
 // compaction turn ended on <local-command-stderr> or an API error.
 // One it went on past (retried, answered) is not; nor a subagent's. ""
 // where none; "unknown" for a kind not named as one.
-func failedIn(lines [][]byte) string {
+func failedInWithUUID(lines [][]byte) (string, string) {
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
 		isUser := bytes.Contains(l, []byte(`"type":"user"`))
@@ -1082,6 +1158,7 @@ func failedIn(lines [][]byte) string {
 		}
 		var r struct {
 			Type    string `json:"type"`
+			UUID    string `json:"uuid"`
 			Side    bool   `json:"isSidechain"`
 			Meta    bool   `json:"isMeta"`
 			APIErr  bool   `json:"isApiErrorMessage"`
@@ -1096,40 +1173,57 @@ func failedIn(lines [][]byte) string {
 		switch r.Type {
 		case "assistant":
 			if !r.APIErr {
-				return ""
+				return "", ""
 			}
 			if compactOnlyContextBefore(lines[:i]) {
-				return "compact_failed"
+				return "compact_failed", clipStr(r.UUID, 128)
 			}
 			if !errorKind.MatchString(r.Kind) {
-				return "unknown"
+				return "unknown", clipStr(r.UUID, 128)
 			}
-			return r.Kind
+			return r.Kind, clipStr(r.UUID, 128)
 		case "user":
 			// (The person's own words: the turn is of after them. A tool's
 			// result, or a line Claude Code wrote itself, is looked past.)
-			text, hasText, _ := claudeUserContent(r.Message.Content)
-			if hasText && hasLocalCommandStderr(text) {
-				if compactOnlyContextBefore(lines[:i]) {
-					return "compact_failed"
+			var words string
+			if json.Unmarshal(r.Message.Content, &words) == nil {
+				if hasLocalCommandStderr(words) {
+					if compactOnlyContextBefore(lines[:i]) {
+						return "compact_failed", clipStr(r.UUID, 128)
+					}
+					return "", ""
 				}
-				return ""
+				if r.Meta {
+					continue
+				}
+				if words != "" {
+					return "", ""
+				}
+				continue
 			}
 			if r.Meta {
 				continue
 			}
-			if hasText {
-				return ""
+			var blocks []struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(r.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" || b.Type == "image" {
+						return "", ""
+					}
+				}
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // compactOnlyContextBefore reports whether the turn immediately preceding
-// lines (back to the previous turn_duration, normal assistant reply, or real
-// user prompt) is a compaction invocation (/compact, compact_boundary, or idle
-// compact informational) with no real user prompt in that turn.
+// lines (back to the previous turn_duration or normal assistant reply) is a
+// compaction invocation (/compact, compact_boundary, or idle compact
+// informational) with no real user prompt (text, image, tool_result, or
+// queued_command) in that turn.
 func compactOnlyContextBefore(lines [][]byte) bool {
 	sawCompact := false
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -1145,7 +1239,10 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 			CompactSummary bool            `json:"isCompactSummary"`
 			APIErr         bool            `json:"isApiErrorMessage"`
 			Content        json.RawMessage `json:"content"`
-			Message        *struct {
+			Attachment     *struct {
+				Type string `json:"type"`
+			} `json:"attachment"`
+			Message *struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
@@ -1169,22 +1266,33 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 			if !r.APIErr {
 				return sawCompact
 			}
+		case "attachment":
+			if r.Attachment == nil || !isCompactWhitelistAttachment(r.Attachment.Type) {
+				return false
+			}
 		case "user":
-			if r.CompactSummary || r.Meta {
-				continue
-			}
 			if r.Message == nil {
+				return false
+			}
+			var s string
+			if json.Unmarshal(r.Message.Content, &s) != nil {
+				// Any array/non-string content (image, tool_result, etc.) is not a compact-only turn.
+				return false
+			}
+			if r.CompactSummary {
 				continue
 			}
-			text, hasText, _ := claudeUserContent(r.Message.Content)
-			if !hasText {
-				continue
+			if r.Meta {
+				if isLocalCommandCaveat(s) {
+					continue
+				}
+				return false
 			}
-			if isPlainCompactCommand(text) || isCompactCommandEnvelope(text) {
+			if isPlainCompactCommand(s) || isCompactCommandEnvelope(s) {
 				sawCompact = true
 				continue
 			}
-			if isLocalCommandCaveat(text) || isLocalCommandStdout(text) || hasLocalCommandStderr(text) {
+			if isLocalCommandStdout(s) || hasLocalCommandStderr(s) {
 				continue
 			}
 			// Real user prompt in this turn: not a compact-only turn.
@@ -1194,193 +1302,229 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 	return sawCompact
 }
 
-// bgCompactKey returns a stable identity for a compaction-only marker in r so
-// the same compaction can suppress at most one round.
-func bgCompactKey(r bgRecord) string {
+// bgCompactKeys returns all stable dedup keys for compaction markers in r so
+// every marker UUID in the window is recorded and checked together.
+func bgCompactKeys(r bgRecord) []string {
 	if !r.compactOnly {
-		return ""
+		return nil
 	}
-	if r.compactUUID != "" {
-		return "u:" + r.compactUUID
+	if len(r.compactUUIDs) > 0 {
+		out := make([]string, 0, len(r.compactUUIDs))
+		for _, u := range r.compactUUIDs {
+			if u != "" {
+				out = append(out, "u:"+u)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
-	return "after:" + r.uuid
+	if r.uuid != "" {
+		return []string{"after:" + r.uuid}
+	}
+	return nil
 }
 
-// bgCompactFailKey returns a stable identity for a compaction failure marker
-// in r so the same failure is reported at most once.
-func bgCompactFailKey(r bgRecord) string {
-	if r.compactFailed == "" {
+// bgCompactFailKey returns a stable dedup key for a compaction failure row so
+// the same failure (whether read before or after turn_duration flushes) is
+// reported at most once across both herdr and tmux.
+func bgCompactFailKey(failKind, failUUID, turnUUID string) string {
+	if failKind == "" {
 		return ""
 	}
-	if r.compactFailUUID != "" {
-		return "u:" + r.compactFailUUID
+	if failUUID != "" {
+		return "u:" + failUUID
 	}
-	return "after:" + r.uuid
+	if turnUUID != "" {
+		return "after:" + turnUUID
+	}
+	return ""
 }
 
 type bgCompactInfo struct {
-	compactOnly bool
-	compactUUID string
-	failKind    string
-	failUUID    string
-	afterTurn   bool
+	compactOnly  bool
+	compactUUIDs []string
+	failKind     string
+	failUUID     string
+	afterTurn    bool
 }
 
-// compactStatusIn inspects the tail of a Claude Code log after turnIdx (the
-// latest non-sidechain system/turn_duration, or after the last real user input
-// when turnIdx < 0) to determine whether the latest activity is purely context
-// compaction (manual /compact or idle compaction) or a compaction failure
-// (<local-command-stderr> or API error during compaction).
-func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
-	start := 0
-	lastRealUserIdx := -1
-	if turnIdx >= 0 {
-		start = turnIdx + 1
-	} else {
-		for i := len(lines) - 1; i >= 0; i-- {
-			if isRealClaudeUserLine(lines[i]) {
-				lastRealUserIdx = i
-				start = i + 1
-				break
-			}
-		}
+// isCompactWhitelistAttachment reports whether an attachment.type is one of
+// the fixed post-compaction metadata attachments emitted by Claude Code.
+// Other attachments (notably queued_command) must never be whitelisted.
+func isCompactWhitelistAttachment(attType string) bool {
+	switch attType {
+	case "deferred_tools_delta", "agent_listing_delta", "skill_listing", "environment", "model":
+		return true
+	default:
+		return false
 	}
-	if start >= len(lines) {
+}
+
+func isCompactMetadataType(rowType string) bool {
+	switch rowType {
+	case "last-prompt", "mode", "permission-mode", "atis-latch", "file-history-snapshot":
+		return true
+	default:
+		return false
+	}
+}
+
+// compactStatusIn inspects the tail of a Claude Code log strictly AFTER turnIdx
+// (the latest non-sidechain system/turn_duration). When turnIdx < 0 (no
+// turn_duration in the read tail, e.g. truncated by 64 KiB or never written), it
+// ALWAYS returns an empty result so callers never suppress on an incomplete tail
+// and herdr can widen its read to 512 KiB.
+//
+// For compactOnly to be true, EVERY non-empty, non-sidechain line after turnIdx
+// must match the strict whitelist, with at least one compact marker
+// (compact_boundary or idle informational).
+func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
+	if turnIdx < 0 || turnIdx+1 >= len(lines) {
 		return bgCompactInfo{}
 	}
-	window := lines[start:]
+	window := lines[turnIdx+1:]
 	var (
-		hasRealUserInWindow bool
-		hasAssistantInTurn  bool
-		hasCompactContext   bool
-		markerActive        bool
-		markerExplicit      bool
-		markerFromBoundary  bool
-		markerUUID          string
-		pendingFail         bool
-		pendingFailUUID     string
+		whitelistOK       = true
+		sawMarker         bool
+		markerUUIDs       []string
+		markerUUIDSeen    = map[string]bool{}
+		hasCompactContext bool
+		hasRealActivity   bool
+		pendingFail       bool
+		pendingFailUUID   string
 	)
+	addMarkerUUID := func(raw string) {
+		u := clipStr(raw, 128)
+		if u == "" || markerUUIDSeen[u] {
+			return
+		}
+		markerUUIDSeen[u] = true
+		markerUUIDs = append(markerUUIDs, u)
+	}
 	for _, l := range window {
 		if len(bytes.TrimSpace(l)) == 0 {
 			continue
 		}
 		var r struct {
-			Type            string          `json:"type"`
-			Subtype         string          `json:"subtype"`
-			UUID            string          `json:"uuid"`
-			Side            bool            `json:"isSidechain"`
-			Meta            bool            `json:"isMeta"`
-			CompactSummary  bool            `json:"isCompactSummary"`
-			APIErr          bool            `json:"isApiErrorMessage"`
-			Content         json.RawMessage `json:"content"`
-			CompactMetadata *struct {
-				Trigger string `json:"trigger"`
-			} `json:"compactMetadata"`
+			Type           string          `json:"type"`
+			Subtype        string          `json:"subtype"`
+			UUID           string          `json:"uuid"`
+			Side           bool            `json:"isSidechain"`
+			Meta           bool            `json:"isMeta"`
+			CompactSummary bool            `json:"isCompactSummary"`
+			APIErr         bool            `json:"isApiErrorMessage"`
+			Content        json.RawMessage `json:"content"`
+			Attachment     *struct {
+				Type string `json:"type"`
+			} `json:"attachment"`
 			Message *struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(l, &r) != nil || r.Side {
+		if json.Unmarshal(l, &r) != nil {
+			whitelistOK = false
+			hasRealActivity = true
 			continue
 		}
-		switch r.Type {
-		case "system":
+		if r.Side {
+			continue
+		}
+		switch {
+		case isCompactMetadataType(r.Type):
+			// Strictly allowed metadata row.
+		case r.Type == "system":
 			switch r.Subtype {
 			case "compact_boundary":
+				sawMarker = true
 				hasCompactContext = true
-				markerActive = true
-				markerFromBoundary = true
-				markerUUID = clipStr(r.UUID, 128)
-				if r.CompactMetadata != nil && r.CompactMetadata.Trigger == "manual" {
-					markerExplicit = true
-				}
+				addMarkerUUID(r.UUID)
 				pendingFail = false
 				pendingFailUUID = ""
 			case "informational":
 				var s string
 				if json.Unmarshal(r.Content, &s) == nil && isIdleCompactText(s) {
+					sawMarker = true
 					hasCompactContext = true
-					markerActive = true
-					markerExplicit = true
-					if !markerFromBoundary || markerUUID == "" {
-						markerUUID = clipStr(r.UUID, 128)
-					}
+					addMarkerUUID(r.UUID)
 					pendingFail = false
 					pendingFailUUID = ""
+				} else {
+					whitelistOK = false
 				}
+			default:
+				whitelistOK = false
 			}
-		case "assistant":
+		case r.Type == "attachment":
+			if r.Attachment == nil || !isCompactWhitelistAttachment(r.Attachment.Type) {
+				whitelistOK = false
+				hasRealActivity = true
+			}
+		case r.Type == "assistant":
+			whitelistOK = false
 			if r.APIErr {
-				markerActive = false
-				markerFromBoundary = false
-				if hasCompactContext && !hasRealUserInWindow {
+				if hasCompactContext && !hasRealActivity {
 					pendingFail = true
 					pendingFailUUID = clipStr(r.UUID, 128)
 				}
 			} else {
-				hasAssistantInTurn = true
-				markerActive = false
-				markerFromBoundary = false
-				markerUUID = ""
+				hasRealActivity = true
 				hasCompactContext = false
 				pendingFail = false
 				pendingFailUUID = ""
 			}
-		case "user":
-			var text string
-			var hasText, hasNonText bool
-			if r.Message != nil {
-				text, hasText, hasNonText = claudeUserContent(r.Message.Content)
+		case r.Type == "user":
+			if r.Message == nil {
+				whitelistOK = false
+				hasRealActivity = true
+				continue
 			}
-			if hasText && hasLocalCommandStderr(text) {
-				markerActive = false
-				markerFromBoundary = false
-				if hasCompactContext && !hasRealUserInWindow {
+			var s string
+			if json.Unmarshal(r.Message.Content, &s) != nil {
+				// Any array/non-string content (image, tool_result, etc.) is real activity, never compact-only.
+				whitelistOK = false
+				hasRealActivity = true
+				hasCompactContext = false
+				pendingFail = false
+				pendingFailUUID = ""
+				continue
+			}
+			if hasLocalCommandStderr(s) {
+				whitelistOK = false
+				if hasCompactContext && !hasRealActivity {
 					pendingFail = true
 					pendingFailUUID = clipStr(r.UUID, 128)
 				}
 				continue
 			}
-			if r.CompactSummary || r.Meta {
-				continue
-			}
-			if !hasText {
-				if hasNonText && markerActive {
-					// Tool result after compact_boundary indicates active turn work, not compact-only.
-					markerActive = false
-					markerFromBoundary = false
+			switch {
+			case r.CompactSummary:
+				// Allowed compact summary string row.
+			case r.Meta:
+				if !isLocalCommandCaveat(s) {
+					whitelistOK = false
 				}
-				continue
-			}
-			if isLocalCommandCaveat(text) || isLocalCommandStdout(text) {
-				continue
-			}
-			if isCompactCommandEnvelope(text) {
+			case isCompactCommandEnvelope(s):
 				hasCompactContext = true
-				markerExplicit = true
-				continue
-			}
-			if isPlainCompactCommand(text) {
-				if markerActive {
-					// A brand-new /compact command started after an earlier compact_boundary.
-					markerActive = false
-					markerFromBoundary = false
-					markerUUID = ""
-				}
+			case isLocalCommandStdout(s):
+				// Allowed local-command-stdout row.
+			case !sawMarker && isPlainCompactCommand(s):
 				hasCompactContext = true
-				markerExplicit = true
 				pendingFail = false
 				pendingFailUUID = ""
-				continue
+			default:
+				whitelistOK = false
+				hasRealActivity = true
+				hasCompactContext = false
+				pendingFail = false
+				pendingFailUUID = ""
 			}
-			// Real user input.
-			hasRealUserInWindow = true
-			markerActive = false
-			markerFromBoundary = false
-			markerUUID = ""
-			hasCompactContext = false
-			pendingFail = false
-			pendingFailUUID = ""
+		default:
+			// Any other row type (e.g. api-request*, progress, unknown) is
+			// outside the compactOnly whitelist. Telemetry lines (api-request*)
+			// do not clear compactFailed context because Claude Code emits them
+			// when /compact calls the API.
+			whitelistOK = false
 		}
 	}
 	if pendingFail {
@@ -1390,87 +1534,14 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			afterTurn: true,
 		}
 	}
-	if !markerActive {
-		return bgCompactInfo{}
-	}
-	if turnIdx >= 0 {
-		if hasRealUserInWindow || hasAssistantInTurn {
-			return bgCompactInfo{}
-		}
+	if whitelistOK && sawMarker {
 		return bgCompactInfo{
-			compactOnly: true,
-			compactUUID: markerUUID,
-			afterTurn:   true,
+			compactOnly:  true,
+			compactUUIDs: markerUUIDs,
+			afterTurn:    true,
 		}
 	}
-	// turnIdx < 0: when a real user prompt immediately preceded an auto
-	// compact_boundary with no assistant reply in between and no explicit
-	// manual/idle marker, treat it as mid-turn auto-compact (never suppress).
-	if lastRealUserIdx >= 0 && !hasAssistantInTurn && !markerExplicit {
-		return bgCompactInfo{}
-	}
-	return bgCompactInfo{
-		compactOnly: true,
-		compactUUID: markerUUID,
-		afterTurn:   true,
-	}
-}
-
-func isRealClaudeUserLine(l []byte) bool {
-	if !bytes.Contains(l, []byte(`"type":"user"`)) {
-		return false
-	}
-	var r struct {
-		Type           string `json:"type"`
-		Side           bool   `json:"isSidechain"`
-		Meta           bool   `json:"isMeta"`
-		CompactSummary bool   `json:"isCompactSummary"`
-		Message        *struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(l, &r) != nil || r.Side || r.Type != "user" || r.Meta || r.CompactSummary || r.Message == nil {
-		return false
-	}
-	text, hasText, _ := claudeUserContent(r.Message.Content)
-	if !hasText {
-		return false
-	}
-	if isPlainCompactCommand(text) || isCompactCommandEnvelope(text) || isLocalCommandCaveat(text) || isLocalCommandStdout(text) || hasLocalCommandStderr(text) {
-		return false
-	}
-	return true
-}
-
-func claudeUserContent(raw json.RawMessage) (text string, hasText bool, hasNonText bool) {
-	var words string
-	if json.Unmarshal(raw, &words) == nil {
-		if strings.TrimSpace(words) != "" {
-			return words, true, false
-		}
-		return "", false, false
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return "", false, false
-	}
-	var parts []string
-	for _, b := range blocks {
-		if b.Type == "text" {
-			if strings.TrimSpace(b.Text) != "" {
-				parts = append(parts, b.Text)
-			}
-		} else if b.Type != "" {
-			hasNonText = true
-		}
-	}
-	if len(parts) == 0 {
-		return "", false, hasNonText
-	}
-	return strings.Join(parts, "\n"), true, hasNonText
+	return bgCompactInfo{}
 }
 
 func isIdleCompactText(s string) bool {
