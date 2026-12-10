@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:2c82204c028a -->
+<!-- i18n-source: docs/hosts.md sha256:de7dde8e57a0 -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -59,6 +59,8 @@ Corral 将每台主机的能力汇总为三个可用功能级别：
 
 Linux 主机上支持的编程智能体包括：**Claude Code**（`claude`）、**Codex**（`codex`）、**OpenCode**（`opencode`）、**Antigravity CLI**（`agy`）、**Devin CLI**（`devin`）与 **Pi**（`pi`；对话视图为只读，回复需在终端中输入）。
 
+各智能体经过测试的版本，以及使用更新版本时的行为，见[智能体版本](#智能体版本)。
+
 | 能力 | `herdr` 会话 | `tmux` 会话 | 普通 shell |
 |---|---|---|---|
 | 浏览器断开后继续存活（最长 `CORRAL_DETACH_TIMEOUT`） | 支持 | 支持 | 支持 |
@@ -74,6 +76,21 @@ Linux 主机上支持的编程智能体包括：**Claude Code**（`claude`）、
 | 会话侧栏中的实时窗格终端 | 支持（通过 `/api/sessions/{id}/pane-ws` 直连 WebSocket PTY，不可用时自动回退为轮询快照） | 轮询屏幕快照加逐键发送（通过 `tmux capture-pane` / `tmux send-keys`，并提供**打开完整终端**按钮；`/api/sessions/{id}/pane-ws` 仅限 `herdr`） | 不支持 |
 | `@` 文件补全基准目录 | 窗格当前工作目录 | 窗格当前工作目录 | 用户主目录（`$HOME`） |
 | 完整终端、SFTP 文件浏览器、拖拽/粘贴上传、端口转发、VS Code、录像、实时旁观 | 支持 | 支持 | 支持 |
+
+### 智能体版本
+
+Corral 读取各智能体的会话日志；对于对话框（权限请求、提问、菜单），还会读取智能体的屏幕。这两者都可能随智能体版本变化，因此按版本范围说明支持情况：
+
+| 智能体 | 测试覆盖的版本 | 说明 |
+|---|---|---|
+| Claude Code | 2.1.330 及以后 | 提问对话框（`AskUserQuestion`）在 2.1.340 改版；新旧两种布局均有 `testdata/screens/` 中的录制屏幕测试，并有针对真实命令行的端到端测试。 |
+| Codex、OpenCode、Antigravity CLI、Devin CLI、Pi | Corral 发布时的当前版本 | 有录制的屏幕与日志测试；更早的版本不单独测试。 |
+
+使用比上述更新的版本时：
+
+- **无法完整识别的对话框不会被猜测作答。** 卡片会说明情况并提示在终端里操作；按键没有识别出来的对话框，Corral 不会替你发送选择。
+- **对话视图照常可用**，只要日志格式没有变化（通常如此）。
+- **遇到退回终端的对话框，请连同智能体版本（`claude --version`）一起反馈。** 新布局的支持会附带它的录制屏幕一起加入，此后一直有测试覆盖。
 
 ## `tmux` 限制
 
