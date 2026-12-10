@@ -1452,6 +1452,8 @@ func failedReason(kind string) (en, zh string) {
 		return "Model service error; the turn did not finish.", "模型服务出错，这一轮没有完成"
 	case "invalid_request":
 		return "Request rejected by the API; the turn did not finish.", "请求被接口拒绝，这一轮没有完成"
+	case "compact_failed":
+		return "Compacting the context failed.", "压缩上下文失败"
 	default:
 		return "API request failed; the turn did not finish.", "请求没有成功，这一轮没有完成"
 	}

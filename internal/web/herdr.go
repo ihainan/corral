@@ -1394,6 +1394,8 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 								}
 								if outcome.interrupted {
 									s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+								} else if outcome.compactOnly {
+									s.maySuppressDone(sess.ID, pane.ID, roundN, outcome.compactEv)
 								} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
 									s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
 								}
@@ -1417,6 +1419,8 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					}
 					if outcome.interrupted {
 						s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+					} else if outcome.compactOnly {
+						s.maySuppressDone(sess.ID, pane.ID, roundN, outcome.compactEv)
 					} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
 						s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
 					}
@@ -1496,6 +1500,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	bg.setPoke(again)
 	bg.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
 		s.mayMarkRoundInterrupted(sess.ID, pane, round, ev)
+	})
+	bg.setOnCompact(func(pane string, round int64, ev doneDecisionEvidence) {
+		s.maySuppressDone(sess.ID, pane, round, ev)
 	})
 	cmds.setPoke(func() {
 		for _, link := range cmds.envPaneLinks(socket) {

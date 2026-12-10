@@ -1336,6 +1336,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}()
 			}
 		}
+		if tr.To == herdr.StatusDone && (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked) && sess.CurrentPersistence() == store.PersistTmux {
+			if rn, _, _, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID); ok && rn > 0 {
+				s.probeTmuxClaudeCompactAsync(sess, tr, rn)
+			}
+		}
 		return
 	}
 	// The round this change began (see seenRounds): a "finished" that waits
@@ -1438,6 +1443,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			prefs := s.notifyPrefs(sess.OwnerID)
 			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) || s.paneWatched(sess.ID, tr.Pane.ID) {
 				s.replaceAlert(sess.OwnerID, al, note, false)
+				if isTmux && tr.To == herdr.StatusDone {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
+				}
 				return
 			}
 			// (Finished, unless subagents it sent off are still out.)
@@ -1460,6 +1468,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				prefs := s.notifyPrefs(sess.OwnerID)
 				if isSub && prefs.NotifySubagents != "all" {
 					s.replaceAlert(sess.OwnerID, al, note, false)
+					if isTmux && tr.To == herdr.StatusDone {
+						s.probeTmuxClaudeCompactAsync(sess, tr, round)
+					}
 					return
 				}
 				// (Not known in time: finished, as before there was any reading.
@@ -1474,6 +1485,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					}
 					if outcome.interrupted {
 						if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+							s.replaceAlert(sess.OwnerID, al, note, false)
+							return
+						}
+					}
+					if outcome.compactOnly {
+						if s.maySuppressDone(sess.ID, tr.Pane.ID, round, outcome.compactEv) {
 							s.replaceAlert(sess.OwnerID, al, note, false)
 							return
 						}
@@ -1533,6 +1550,8 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						}
 						upgraded = true
 					}
+				} else if isTmux && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
 				}
 				if !s.replaceAlert(sess.OwnerID, al, note, upgraded) && upgraded {
 					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
@@ -1583,6 +1602,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
 			s.recordNotifySuppression(sess.OwnerID, "done", tr.Pane.Agent, "viewing")
 		}
+		if isTmux && tr.To == herdr.StatusDone && (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked) {
+			s.probeTmuxClaudeCompactAsync(sess, tr, round)
+		}
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
@@ -1591,6 +1613,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		}
 		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
 			s.recordNotifySuppression(sess.OwnerID, "done", tr.Pane.Agent, "disabled_by_pref")
+			if isTmux {
+				s.probeTmuxClaudeCompactAsync(sess, tr, round)
+			}
 			return
 		}
 		if isTmux {
@@ -1626,9 +1651,18 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			prefs := s.notifyPrefs(sess.OwnerID)
 			if isSub && prefs.NotifySubagents != "all" {
+				if isTmux {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
+				}
 				return
 			}
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
+			if !still() {
+				return
+			}
+			if s.paneWatched(sess.ID, tr.Pane.ID) {
+				if isTmux {
+					s.probeTmuxClaudeCompactAsync(sess, tr, round)
+				}
 				return
 			}
 			// Devin CLI 3000.16+: herdr may report "done" while Devin sits on a
@@ -1667,6 +1701,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			if outcome.interrupted {
 				if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+					return
+				}
+			}
+			if outcome.compactOnly {
+				if s.maySuppressDone(sess.ID, tr.Pane.ID, round, outcome.compactEv) {
 					return
 				}
 			}
@@ -1724,7 +1763,39 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 			}
 		}()
+		return
 	}
+	if isTmux && tr.From == herdr.StatusBlocked && tr.To == herdr.StatusDone {
+		s.probeTmuxClaudeCompactAsync(sess, tr, round)
+	}
+}
+
+// probeTmuxClaudeCompactAsync runs a live Claude JSONL log-tail check in the
+// background for tmux panes whose completion notification path returned early
+// (notifier nil, notifications disabled by prefs, pane watched, or blocked->done
+// without an active wait alert), so compact-only rounds still suppress
+// StatusDone back to StatusIdle via maySuppressDone.
+func (s *Server) probeTmuxClaudeCompactAsync(sess *term.Session, tr herdr.Transition, round int64) {
+	if s == nil || sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.Client() == nil || !isClaudeAgent(tr.Pane.Agent) || round <= 0 {
+		return
+	}
+	if tr.To != herdr.StatusDone || (tr.From != herdr.StatusWorking && tr.From != herdr.StatusBlocked) {
+		return
+	}
+	if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+		return
+	}
+	s.notifyWg.Add(1)
+	go func() {
+		defer s.notifyWg.Done()
+		if !sessRunning(sess) {
+			return
+		}
+		outcome := s.claudeTmuxTurnOutcomeForPane(sess, tr.Pane, round, false)
+		if outcome.compactOnly {
+			s.maySuppressDone(sess.ID, tr.Pane.ID, round, outcome.compactEv)
+		}
+	}()
 }
 
 func doneReasonFromSaid(rawSaid, title, agent string) string {
