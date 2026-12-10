@@ -284,13 +284,11 @@ export function WorktreePickerDialog({
                           className="wt-picker-row-running"
                           title={t('worktree.running', { names: row.runningAgents.join(t('convo.sep')) })}
                         >
-                          {' · '}
                           {t('worktree.running', { names: row.runningAgents.join(t('convo.sep')) })}
                         </span>
                       )}
                       {row.lockReason && (
                         <span className="wt-picker-row-reason" title={row.lockReason}>
-                          {' · '}
                           {t('worktree.lockReason', { reason: row.lockReason })}
                         </span>
                       )}

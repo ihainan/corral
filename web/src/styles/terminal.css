@@ -4410,6 +4410,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   color: var(--fg-2);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
 }
+/* The separator is drawn here: a flex item drops its own leading space, so ' · ' in the text came out as '·'. */
+.wt-picker-row-running::before, .wt-picker-row-reason::before { content: '\00B7'; margin: 0 0.4em; color: var(--fg-3); font-weight: 400; }
 .wt-picker-selected {
   padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-sm);
   background: var(--bg-subtle); color: var(--fg-2); font-family: var(--font-mono);
