@@ -1378,7 +1378,8 @@ export const asHeld = (r: ConvoListRow): ConvoListRow =>
   r.current &&
   r.placeAs.status === 'done' &&
   (r.liveStatus ?? r.status) === 'idle' &&
-  !hasBgRunning(r)
+  !hasBgRunning(r) &&
+  r.bg !== 'stale'
     ? { ...r, liveStatus: r.liveStatus ?? r.status, status: r.placeAs.status, since: r.placeAs.since, cmds: r.placeAs.cmds }
     : r
 

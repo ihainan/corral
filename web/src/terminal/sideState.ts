@@ -2120,18 +2120,33 @@ export function shouldKeepReadForSidebar(genBefore?: number, genAfter?: number):
 }
 
 // Compute the next `readAt` timestamp for a completed `/conversation` response.
-// Cross-generation responses (keepForSidebar === false) or responses for another
-// pane must never advance `readAt`, and accepted responses stamp `reqStartedAt`
-// (not arrival time) so a request issued before a round became `done` cannot
-// mark that round seen before a fresh post-turn read finishes.
+// Cross-generation responses (`keepForSidebar === false`) or responses for
+// another pane must never advance `readAt`. Same-pane, same-generation
+// responses stamp arrival time (`now`) so a first read issued slightly before
+// `visibleAt` / `freshSince` (e.g. when opening an already-done session) still
+// confirms the read on arrival without waiting for another poll cycle.
 export function nextConvoReadAt(opts: {
   prev: number
-  reqStartedAt: number
+  now: number
   samePane: boolean
   keepForSidebar: boolean
 }): number {
   if (!opts.samePane || !opts.keepForSidebar) return opts.prev
-  return Math.max(opts.prev, opts.reqStartedAt)
+  return Math.max(opts.prev, opts.now)
+}
+
+// Whether the active conversation view has completed a fresh, same-generation
+// read for the current visit/round and may mark the pane seen. Both 'ready'
+// and 'none' responses require `readAt >= freshSince` so a cross-generation
+// `available: false` response cannot mark a newer round seen before its own
+// conversation check completes.
+export function canMarkConvoSeen(opts: {
+  status: 'loading' | 'ready' | 'none' | 'error'
+  failing: boolean
+  readAt: number
+  freshSince: number
+}): boolean {
+  return (opts.status === 'ready' || opts.status === 'none') && !opts.failing && opts.readAt >= opts.freshSince
 }
 
 // How long a local `/rename` optimistic title stays protected from stale log

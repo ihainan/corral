@@ -63,6 +63,7 @@ const {
   countBgWork,
   formatBgRunningNote,
   nextConvoReadAt,
+  canMarkConvoSeen,
   shouldUseLiveTabMark,
 } = await import(sideStateUrl)
 const { buildAgentGroups, isTodoRow, isWorkingRow, asHeld, rowFailedOf } = await import(agentOrderUrl)
@@ -379,36 +380,60 @@ const { withBg, ackBg, BG_STALE, classifyAgentState } = await import(agentsUrl)
 }
 
 // ============================================================================
-// 6. Fix1 Item 1: cross-generation / pre-turn / other-pane responses must NOT
-//    advance readAt() so doneHere never marks a round seen before its reply is read
+// 6. Fix1 Item 1 + Fix3 Items 1 & 2:
+//    - cross-generation / other-pane responses must NOT advance readAt()
+//    - same-generation responses use arrival time (`now`) so a first read started
+//      just before `freshSince` (opening an already-done session) confirms seen on arrival
+//    - `none` responses are also gated by `readAt >= freshSince` via `canMarkConvoSeen`,
+//      so a cross-generation `available: false` response never marks a newer round seen
 // ============================================================================
 {
   const freshSince = 2000
   // Stale in-flight response whose summary gen changed mid-flight (keepForSidebar=false):
   assert.equal(
-    nextConvoReadAt({ prev: 500, reqStartedAt: 1500, samePane: true, keepForSidebar: false }),
+    nextConvoReadAt({ prev: 500, now: 3500, samePane: true, keepForSidebar: false }),
     500,
-    'cross-gen response must not advance readAt',
+    'cross-gen response must not advance readAt even when arriving after freshSince',
+  )
+  // Cross-generation `none` response arriving > 1s after freshSince must NOT mark seen:
+  assert.equal(
+    canMarkConvoSeen({ status: 'none', failing: false, readAt: 500, freshSince }),
+    false,
+    'cross-gen none response must not bypass readAt >= freshSince',
   )
   // Response for a previous pane:
   assert.equal(
-    nextConvoReadAt({ prev: 500, reqStartedAt: 2500, samePane: false, keepForSidebar: true }),
+    nextConvoReadAt({ prev: 500, now: 2500, samePane: false, keepForSidebar: true }),
     500,
     'other-pane response must not advance readAt',
   )
-  // Slow response started before freshSince (even without gen bump, e.g. tmux):
-  const beforeFresh = nextConvoReadAt({ prev: 500, reqStartedAt: 1800, samePane: true, keepForSidebar: true })
-  assert.equal(beforeFresh, 1800)
-  assert.equal(beforeFresh >= freshSince, false, 'request started before freshSince must not satisfy readAt >= freshSince')
-  // Follow-up fresh read started after freshSince on same pane & same gen:
-  const afterFresh = nextConvoReadAt({ prev: beforeFresh, reqStartedAt: 2100, samePane: true, keepForSidebar: true })
-  assert.equal(afterFresh, 2100)
-  assert.equal(afterFresh >= freshSince, true)
+  // Fix3 Item 2: opening an already-done session — request starts BEFORE freshSince
+  // (e.g. t=1999) and arrives AFTER freshSince (t=2050) in the SAME generation -> counts as seen!
+  const sameGenArrival = nextConvoReadAt({ prev: 0, now: 2050, samePane: true, keepForSidebar: true })
+  assert.equal(sameGenArrival, 2050)
+  assert.equal(
+    canMarkConvoSeen({ status: 'ready', failing: false, readAt: sameGenArrival, freshSince }),
+    true,
+    'same-gen response started before freshSince and arriving after freshSince must count as seen',
+  )
+  // Follow-up same-generation `none` response advances readAt and allows marking seen:
+  assert.equal(
+    canMarkConvoSeen({ status: 'none', failing: false, readAt: sameGenArrival, freshSince }),
+    true,
+    'same-gen none response with readAt >= freshSince marks seen',
+  )
+  // Failing or still-loading views never mark seen:
+  assert.equal(canMarkConvoSeen({ status: 'ready', failing: true, readAt: sameGenArrival, freshSince }), false)
+  assert.equal(canMarkConvoSeen({ status: 'loading', failing: false, readAt: sameGenArrival, freshSince }), false)
 
   const convoTs = readSrc('../src/terminal/conversation.ts')
-  assert.ok(convoTs.includes('const reqStartedAt = Date.now()'), 'conversation.ts must capture reqStartedAt before fetch')
+  assert.ok(!convoTs.includes('const reqStartedAt = Date.now()'), 'conversation.ts must use response arrival time, not reqStartedAt')
   assert.ok(convoTs.includes('lastOk.current = nextConvoReadAt({'), 'conversation.ts must update lastOk via nextConvoReadAt')
   assert.ok(convoTs.includes('keepForSidebar || (snapBefore === undefined && snapAfter === undefined)'), 'a read with no summary row on either side still advances readAt (tmux sessions not listed yet)')
+
+  const agentsChatTsx = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(agentsChatTsx.includes('canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })'), 'AgentsChat doneHere must gate both ready and none via canMarkConvoSeen')
+  assert.ok(!agentsChatTsx.includes('shownNone'), 'AgentsChat must not keep the shownNone readAt bypass')
 }
 
 // ============================================================================
@@ -549,6 +574,37 @@ const { withBg, ackBg, BG_STALE, classifyAgentState } = await import(agentsUrl)
     staleGroups.map((g) => [g.kind, g.workingCount, g.doneCount]),
     [['idle', 0, 0]],
   )
+
+  // Fix3 Item 3: selected acked stale session (with stale subagent + ordinary bg cmd)
+  // must NOT be reverted back to 'done' by asHeld while still selected, and stays out of todo/working.
+  const selectedAckedStale = asHeld(
+    mk({
+      ...staleRow,
+      current: true,
+      placeAs: { status: 'done', since: staleSince },
+    }),
+  )
+  assert.equal(selectedAckedStale.status, 'idle', 'asHeld must exempt bg=stale from reverting idle back to done')
+  assert.equal(isTodoRow(selectedAckedStale, new Set(['k-stale-cmd'])), false)
+  assert.equal(isWorkingRow(selectedAckedStale), false)
+  const heldStaleGroups = buildAgentGroups([selectedAckedStale], { group: 'status', sort: 'recent', nestChildren: false })
+  assert.deepEqual(
+    heldStaleGroups.map((g) => [g.kind, g.workingCount, g.doneCount]),
+    [['idle', 0, 0]],
+  )
+
+  // Plain selected done -> idle row with NO background work is still held as 'done' by asHeld.
+  const plainHeld = asHeld(
+    mk({
+      key: 'k-plain-done',
+      title: 'PlainDone',
+      status: 'idle',
+      liveStatus: 'idle',
+      current: true,
+      placeAs: { status: 'done', since: NOW - 1000 },
+    }),
+  )
+  assert.equal(plainHeld.status, 'done', 'plain done -> idle without bg work stays held while selected')
 }
 
 // ============================================================================

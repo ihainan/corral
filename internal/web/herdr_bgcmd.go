@@ -748,12 +748,12 @@ func (p *cmdProber) activeCmdsLocked(pane, session string) []bgCmd {
 	return nil
 }
 
-// runningTaskCounts returns the number of plain background commands and
-// recognized background CLI subagents currently active for pane/session while
-// the scan is fresh. When a turn has just ended before a post-turn scan lands,
-// it still counts commands already flagged as background (quiet or bgIDs) so
-// turn-end notifications reflect running background commands without counting
-// ordinary foreground commands that exited with the turn.
+// runningTaskCounts returns the number of explicitly-marked background commands
+// (quiet or bgIDs) and recognized background CLI subagents currently recorded
+// for pane/session while the scan is within TTL. It intentionally does not call
+// ofLocked (which depends on ended.from scan freshness), because tmux turn
+// transitions do not always advance ended.from and could otherwise miscount a
+// finished foreground command as a running background task.
 func (p *cmdProber) runningTaskCounts(pane, session string) (cmds, cliSubs int) {
 	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
@@ -761,24 +761,38 @@ func (p *cmdProber) runningTaskCounts(pane, session string) (cmds, cliSubs int) 
 	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return 0, 0
 	}
-	list := p.activeCmdsLocked(pane, session)
-	if len(list) == 0 {
-		sid := p.paneSessionLocked(pane, session)
-		if sid == "" && session != "" {
-			sid = strings.ToLower(session)
+	sid := p.paneSessionLocked(pane, session)
+	if sid == "" && session != "" {
+		sid = strings.ToLower(session)
+	}
+	if sid == "" {
+		return 0, 0
+	}
+	bgIDs := p.bgIDs[sid]
+	var explicitBg []bgCmd
+	var cliOnly []bgCmd
+	for _, c := range p.cmds[sid] {
+		if c.quiet || bgIDs[c.Task] {
+			explicitBg = append(explicitBg, c)
+		} else if len(c.clis) > 0 {
+			cliOnly = append(cliOnly, c)
 		}
-		if sid != "" {
-			for _, c := range p.cmds[sid] {
-				if c.quiet || p.bgIDs[sid][c.Task] {
-					list = append(list, c)
+	}
+	plain, cli := splitBgCmds(explicitBg)
+	if len(cliOnly) > 0 {
+		if _, extraCli := splitBgCmds(cliOnly); len(extraCli) > 0 {
+			seen := make(map[string]bool, len(cli))
+			for _, a := range cli {
+				seen[a.Agent+"\x00"+a.ID] = true
+			}
+			for _, a := range extraCli {
+				if k := a.Agent + "\x00" + a.ID; !seen[k] {
+					seen[k] = true
+					cli = append(cli, a)
 				}
 			}
 		}
 	}
-	if len(list) == 0 {
-		return 0, 0
-	}
-	plain, cli := splitBgCmds(list)
 	return len(plain), len(cli)
 }
 

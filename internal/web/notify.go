@@ -741,6 +741,27 @@ func (s *Server) claimDoneNotifyRound(sessionID, paneID string, watcherID uint64
 	return true
 }
 
+// releaseDoneNotifyRound rolls back a prior claimDoneNotifyRound if and only if
+// the stored entry still equals this exact round identity, so a dropped push
+// (e.g. rate-limited) does not block a subsequent replay for the same round
+// without ever clobbering a newer round's claim.
+func (s *Server) releaseDoneNotifyRound(sessionID, paneID string, watcherID uint64, round int64, roundStart time.Time) {
+	if s == nil || sessionID == "" || paneID == "" || round <= 0 {
+		return
+	}
+	var startMs int64
+	if !roundStart.IsZero() {
+		startMs = roundStart.UnixMilli()
+	}
+	cur := doneNotifyRound{watcherID: watcherID, round: round, roundStartMs: startMs}
+	k := sessionID + "\x00" + paneID
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if prev, ok := s.doneNotifyRounds[k]; ok && prev == cur {
+		delete(s.doneNotifyRounds, k)
+	}
+}
+
 func getSendAlertHook() func(userID int64, note notify.Note) bool {
 	notifyTimingMu.RLock()
 	defer notifyTimingMu.RUnlock()
@@ -1513,7 +1534,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						upgraded = true
 					}
 				}
-				s.replaceAlert(sess.OwnerID, al, note, upgraded)
+				if !s.replaceAlert(sess.OwnerID, al, note, upgraded) && upgraded {
+					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
+				}
 			}()
 			return
 		}
@@ -1697,7 +1720,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) || !s.claimDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart) {
 				return
 			}
-			s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
+			if out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true); out == notify.SendDropped {
+				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
+			}
 		}()
 	}
 }
@@ -2038,11 +2063,16 @@ func appendBgRunningLines(en, zh string, bgCount int) (string, string) {
 }
 
 // replaceAlert replaces an alert, unless the agent waits again meanwhile.
-func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note, recordDedup bool) {
+// It returns true when the replacement was sent or held for summary, and false
+// when skipped or dropped.
+func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note, recordDedup bool) bool {
+	sent := false
 	s.waitAlerts.sendReplacement(al.tag, func() bool {
 		out := s.sendHerdrAgentNote(context.Background(), al.session, user, note, recordDedup)
-		return out == notify.SendSent || out == notify.SendHeld
+		sent = out == notify.SendSent || out == notify.SendHeld
+		return sent
 	})
+	return sent
 }
 
 // endSessionAlerts cleans up all wait state for a session that ended and

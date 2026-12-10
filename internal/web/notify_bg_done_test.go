@@ -3,10 +3,12 @@ package web
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -635,5 +637,235 @@ func TestNotifyDoneRoundDedupReconnectAndReset(t *testing.T) {
 	}
 	if !h.srv.claimDoneNotifyRound("herdr-collide", "w1:p1", 102, 1, t1) {
 		t.Fatal("rebuilt watcher 102 with colliding (round=1, t1) should succeed")
+	}
+}
+
+func TestNotifyDoneDropRollbackAndTmuxFgExcluded(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+
+	// Allow toggling SendDropped on demand via sendAlertHook returning false.
+	var dropDone atomic.Bool
+	notifyTimingMu.Lock()
+	sendAlertHook = func(_ int64, n notify.Note) bool {
+		if n.Kind == "done" && dropDone.Load() {
+			return false
+		}
+		mu.Lock()
+		*notes = append(*notes, n)
+		mu.Unlock()
+		return true
+	}
+	notifyTimingMu.Unlock()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	// --- Fix3 Item 4: rollback round claim when send returns SendDropped ---
+	sessID := "bgdone-drop-1"
+	const claudeSID = "44444444-4444-4444-4444-444444444444"
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		WorkspaceID:  "w1",
+		Agent:        "claude",
+		AgentStatus:  herdr.StatusDone,
+		AgentSession: &herdr.AgentSessionInfo{Value: claudeSID},
+		Label:        "Drop Rollback Task",
+		TerminalID:   "t-drop",
+	}
+	snap := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}},
+		Panes:      []herdr.Pane{pane},
+	}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-drop.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-drop", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+
+	rounds := newSeenRounds(nil, nil)
+	rounds.changed(pane.ID, herdr.StatusDone, claudeSID)
+	r1, ok := rounds.current(pane.ID)
+	if !ok || r1.n <= 0 {
+		t.Fatalf("expected active round, got ok=%v r=%+v", ok, r1)
+	}
+	h.srv.herdrSocks.setRounds(sessID, rounds)
+
+	settled := make(chan struct{})
+	close(settled)
+	bg := newBgProber(nil)
+	bg.panes[pane.ID] = &bgPane{session: claudeSID, round: r1.n, state: bgRunning, n: 1, said: "Turn 1 done.", settled: settled}
+	h.srv.herdrSocks.setBg(sessID, bg)
+
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistHerdr}
+	host := &store.Host{ID: 1, Name: "box1"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// 4a. working -> done: first attempt returns SendDropped -> claim must be rolled back,
+	// so a same-round bg.setBack replay succeeds once quota allows delivery.
+	dropDone.Store(true)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("dropped working->done unexpectedly delivered %+v", *notes)
+	}
+	mu.Unlock()
+
+	dropDone.Store(false)
+	bg.mu.Lock()
+	bg.panes[pane.ID].state = bgNone
+	bg.panes[pane.ID].n = 0
+	bg.mu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("same-round replay after SendDropped: got %+v, want 1 done note", got)
+	}
+
+	// Once actually delivered, a subsequent replay for the SAME round is deduped.
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("replay after successful delivery sent %d duplicate notes", len(*notes))
+	}
+	mu.Unlock()
+
+	// 4b. blocked -> done replacement upgrade: if SendDropped, claim is rolled back so
+	// same-round replay can still deliver done.
+	rounds.changed(pane.ID, herdr.StatusWorking, claudeSID)
+	rounds.changed(pane.ID, herdr.StatusBlocked, claudeSID)
+	blockedPane := pane
+	blockedPane.AgentStatus = herdr.StatusBlocked
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: blockedPane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	_ = waitForNotes(t, notes, mu, 1, time.Second)
+
+	rounds.changed(pane.ID, herdr.StatusDone, claudeSID)
+	r2, _ := rounds.current(pane.ID)
+	bg.mu.Lock()
+	bg.panes[pane.ID] = &bgPane{session: claudeSID, round: r2.n, state: bgRunning, n: 1, said: "Upgrade done.", settled: settled}
+	bg.mu.Unlock()
+
+	dropDone.Store(true)
+	resetNotes()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusDone})
+	h.srv.notifyWg.Wait()
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("dropped blocked->done upgrade delivered %+v", *notes)
+	}
+	mu.Unlock()
+
+	dropDone.Store(false)
+	bg.mu.Lock()
+	bg.panes[pane.ID].state = bgNone
+	bg.panes[pane.ID].n = 0
+	bg.mu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("same-round replay after dropped blocked->done upgrade: got %+v, want 1 done note", got)
+	}
+
+	// 4c. releaseDoneNotifyRound only deletes if stored entry still matches exact identity.
+	base := time.Now()
+	if !h.srv.claimDoneNotifyRound("rel-s", "p1", 7, 1, base.Add(-5*time.Second)) {
+		t.Fatal("claim round 1 should succeed")
+	}
+	if !h.srv.claimDoneNotifyRound("rel-s", "p1", 7, 2, base) {
+		t.Fatal("claim round 2 should succeed")
+	}
+	// Stale release for round 1 must NOT delete round 2's claim.
+	h.srv.releaseDoneNotifyRound("rel-s", "p1", 7, 1, base.Add(-5*time.Second))
+	if h.srv.claimDoneNotifyRound("rel-s", "p1", 7, 2, base) {
+		t.Fatal("round 2 claim must remain intact after stale round 1 release")
+	}
+	// Matching release for round 2 deletes it so round 2 can be claimed again.
+	h.srv.releaseDoneNotifyRound("rel-s", "p1", 7, 2, base)
+	if !h.srv.claimDoneNotifyRound("rel-s", "p1", 7, 2, base) {
+		t.Fatal("round 2 should be re-claimable after matching release")
+	}
+
+	// --- Fix3 Item 5: tmux done push never counts finished foreground commands ---
+	tmuxSessID := "bgdone-tmux-fg-1"
+	const tmuxSID = "55555555-5555-5555-5555-555555555555"
+	tmuxPane := herdr.Pane{
+		ID:           "%0",
+		WorkspaceID:  "main",
+		Agent:        "claude",
+		AgentStatus:  herdr.StatusDone,
+		AgentSession: &herdr.AgentSessionInfo{Value: tmuxSID},
+		Label:        "Tmux Fg Cmd",
+	}
+	tmuxCP := newCmdProber(nil)
+	now := time.Now()
+	// Simulate tmux watcher seeing working->done without refreshing ended.from:
+	// ended.from is older than p.at, and p.cmds holds a foreground command (quiet=false, not in bgIDs)
+	// captured during the working turn.
+	tmuxCP.mu.Lock()
+	tmuxCP.at = now
+	tmuxCP.ended[tmuxPane.ID] = cmdPane{session: tmuxSID, from: now.Add(-10 * time.Second), told: now.Add(-10 * time.Second)}
+	tmuxCP.cmds = map[string][]bgCmd{
+		tmuxSID: {
+			{Task: "fg-test", Title: "go test ./...", quiet: false},
+		},
+	}
+	tmuxCP.mu.Unlock()
+	h.srv.tmuxCmds.Store(tmuxSessID, tmuxCP)
+	t.Cleanup(func() { h.srv.tmuxCmds.Delete(tmuxSessID) })
+
+	tmuxSess := &term.Session{ID: tmuxSessID, OwnerID: uid, HostID: 1, HostName: "box1", Persistence: store.PersistTmux}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(tmuxSess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// 5a. Foreground-only command MUST NOT produce a "background task still running" note.
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, host, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux fg-only: got %+v, want 1 done note", got)
+	}
+	if strings.Contains(got[0].Body, "background task") || strings.Contains(got[0].BodyZh, "后台任务") {
+		t.Fatalf("tmux fg-only miscounted foreground command as background: Body=%q BodyZh=%q", got[0].Body, got[0].BodyZh)
+	}
+
+	// 5b. Mix of 1 foreground cmd + 1 bgIDs cmd + 1 CLI subagent -> counts ONLY the 2 background tasks.
+	tmuxCP.mu.Lock()
+	tmuxCP.bgIDs = map[string]map[string]bool{
+		tmuxSID: {"bg-dev": true},
+	}
+	tmuxCP.cmds = map[string][]bgCmd{
+		tmuxSID: {
+			{Task: "fg-test", Title: "go test ./...", quiet: false},
+			{Task: "bg-dev", Title: "pnpm dev", quiet: false},
+			{Task: "t-cli", Title: "codex exec", quiet: false, clis: []bgCLI{{Agent: "codex", Session: "66666666-6666-6666-6666-666666666666"}}},
+		},
+	}
+	tmuxCP.mu.Unlock()
+
+	resetNotes()
+	h.srv.onHerdrTransition(tmuxSess, host, herdr.Transition{Pane: tmuxPane, Workspace: "main", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
+	if len(got) != 1 || got[0].Kind != "done" {
+		t.Fatalf("tmux fg+bgIDs+cli: got %+v, want 1 done note", got)
+	}
+	if !strings.Contains(got[0].Body, "2 background tasks still running") || !strings.Contains(got[0].BodyZh, "还有 2 个后台任务在运行") {
+		t.Fatalf("tmux fg+bgIDs+cli Body/BodyZh = %q / %q, want count 2", got[0].Body, got[0].BodyZh)
 	}
 }

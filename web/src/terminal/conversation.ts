@@ -947,7 +947,6 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       if (asksOlder) q.set('older', '1')
       let next = isPushHostCovered(currentHostId()) ? CONVO_POLL_COVERED : POLL
       try {
-        const reqStartedAt = Date.now()
         const snapBefore = currentHerdrSnapshot(sessionId, pane)
         const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
           signal: mine.signal,
@@ -967,7 +966,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         const now = Date.now()
         lastOk.current = nextConvoReadAt({
           prev: lastOk.current,
-          reqStartedAt,
+          now,
           samePane: pane === paneRef.current,
           // (No summary row on either side, e.g. a tmux session not listed as an agent yet: there is no
           // generation to cross, so the read counts; only a generation seen to move holds readAt back.)
