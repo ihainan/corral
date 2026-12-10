@@ -4,6 +4,7 @@
 // capping, status mapping, and recency tracking directly.
 
 import type { AgentStatus } from './terminal/agents'
+import { resolveAgentDisplayStatus } from './terminal/sideState'
 
 export type PaletteMode = 'all' | 'commands' | 'hosts' | 'agents'
 export type PalettePrefix = '' | '>' | '@' | '#'
@@ -257,20 +258,26 @@ export function stepPaletteSelection(
   return dir === 1 ? 0 : keys.length - 1
 }
 
-export type PaletteStatusTone = 'blocked' | 'working' | 'bg' | 'stale' | 'done' | 'idle' | ''
+export type PaletteStatusTone = 'blocked' | 'failed' | 'working' | 'bg' | 'stale' | 'done' | 'idle' | ''
 
 export function agentPaletteStatus(r: {
   status: AgentStatus
   lost?: boolean
+  reconnecting?: boolean
   bg?: 'running' | 'stale'
-}): { tone: PaletteStatusTone; labelKey: string } {
-  if (r.lost) return { tone: '', labelKey: '' }
-  if (r.status === 'blocked') return { tone: 'blocked', labelKey: 'convo.status.blocked' }
-  if (r.bg === 'running') return { tone: 'bg', labelKey: 'convo.status.bg' }
-  if (r.bg === 'stale') return { tone: 'stale', labelKey: 'convo.status.bgStale' }
-  if (r.status === 'working') return { tone: 'working', labelKey: 'convo.status.working' }
-  if (r.status === 'done') return { tone: 'done', labelKey: 'convo.status.done' }
-  if (r.status === 'idle') return { tone: 'idle', labelKey: 'convo.status.idle' }
+  cmds?: boolean | { n?: number }
+  tasks?: readonly { kind: string; agent?: string; live?: boolean }[]
+  bgOverflow?: number
+  failed?: string
+}): { tone: PaletteStatusTone; labelKey: string; hasBg?: boolean } {
+  const d = resolveAgentDisplayStatus(r)
+  if (d.primary === 'blocked') return { tone: 'blocked', labelKey: 'convo.status.blocked' }
+  if (d.primary === 'failed') return d.hasBg ? { tone: 'failed', labelKey: 'convo.status.failed', hasBg: true } : { tone: 'failed', labelKey: 'convo.status.failed' }
+  if (d.primary === 'stale') return { tone: 'stale', labelKey: 'convo.status.bgStale' }
+  if (d.primary === 'done') return d.hasBg ? { tone: 'done', labelKey: 'convo.status.done', hasBg: true } : { tone: 'done', labelKey: 'convo.status.done' }
+  if (d.primary === 'working') return { tone: 'working', labelKey: 'convo.status.working' }
+  if (d.primary === 'bg') return { tone: 'bg', labelKey: 'convo.status.bg' }
+  if (d.primary === 'idle') return { tone: 'idle', labelKey: 'convo.status.idle' }
   return { tone: '', labelKey: '' }
 }
 

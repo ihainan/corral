@@ -69,10 +69,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     'const agentsNextPollDelay = () => 3000; const allVisibleHostsCovered = () => false; const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })',
   ],
   ["import { agentKey } from './sessionName'", `import { agentKey } from '${sessionNameUrl}'`],
-  [
-    "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
-    `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
-  ],
+  ["from './sideState'", `from '${sideStateUrl}'`],
   ["from './tmuxRow'", `from '${tmuxRowUrl}'`],
 ])
 const hostsLogicUrl = transpileToDataURL('../src/pages/hostsLogic.ts', [
@@ -229,7 +226,7 @@ function makeListRow(overrides = {}) {
       wantTabDone: 0,
     },
     {
-      name: 'done agent with background server (bg_cmds > 0) -> working=1, done=0, waiting=0',
+      name: 'done agent with background server (bg_cmds > 0) -> done=1, working=0, waiting=0',
       subMode: 'needs',
       sessions: [
         makeHerdrSession('s1', [
@@ -242,15 +239,44 @@ function makeListRow(overrides = {}) {
         ]),
       ],
       wantWaiting: 0,
-      wantWorking: 1,
-      wantTabDone: 0,
+      wantWorking: 0,
+      wantTabDone: 1,
     },
     {
-      name: 'done agent with bg=running (not stale) -> working=1, done=0',
+      name: 'done agent with bg=running (not stale) -> done=1, working=0',
       subMode: 'needs',
       sessions: [
         makeHerdrSession('s1', [
           makeAgent({ pane_id: 'p-bg-sub', status: 'done', bg: 'running', bg_since: NOW - 10_000 }),
+        ]),
+      ],
+      wantWaiting: 0,
+      wantWorking: 0,
+      wantTabDone: 1,
+    },
+    {
+      name: 'idle (seen) agent with background server (bg_cmds > 0) -> working=1, done=0, waiting=0',
+      subMode: 'needs',
+      sessions: [
+        makeHerdrSession('s1', [
+          makeAgent({
+            pane_id: 'p-idle-server',
+            status: 'idle',
+            bg_cmds: 1,
+            bg_cmd_list: [{ task: 'srv-2', title: 'pnpm dev', since: NOW - 5000 }],
+          }),
+        ]),
+      ],
+      wantWaiting: 0,
+      wantWorking: 1,
+      wantTabDone: 0,
+    },
+    {
+      name: 'idle (seen) agent with bg=running (not stale) -> working=1, done=0',
+      subMode: 'needs',
+      sessions: [
+        makeHerdrSession('s1', [
+          makeAgent({ pane_id: 'p-idle-bg-sub', status: 'idle', bg: 'running', bg_since: NOW - 10_000 }),
         ]),
       ],
       wantWaiting: 0,
@@ -319,13 +345,21 @@ function makeListRow(overrides = {}) {
     ...Array.from({ length: 5 }, (_, i) =>
       makeAgent({ pane_id: `p-t2-i${i}`, status: 'idle', parent_pane: 'p-t2', since: 100 + i }),
     ),
-    // Tree 3: done agent with background dev server running -> belongs to "working", NOT "todo"!
+    // Tree 3: done agent with background dev server running -> stays in "todo" until seen!
     makeAgent({
       pane_id: 'p-srv',
       status: 'done',
       bg_cmds: 1,
       bg_cmd_list: [{ task: 'dev-srv', title: 'pnpm dev', since: NOW - 3000 }],
       since: 700,
+    }),
+    // Tree 4: seen (idle) agent with background dev server running -> belongs to "working"!
+    makeAgent({
+      pane_id: 'p-srv-seen',
+      status: 'idle',
+      bg_cmds: 1,
+      bg_cmd_list: [{ task: 'dev-srv-2', title: 'pnpm dev', since: NOW - 4000 }],
+      since: 650,
     }),
   ])
   // Session 2 (e.g., unopened in terminal tabs): 1 top-level blocked agent
@@ -369,23 +403,25 @@ function makeListRow(overrides = {}) {
   waitingTitle(statusBarWaiting, sessions)
   const pageSwitchWaiting = waitingAgents(sessions, { now: NOW })
 
-  // Waiting = 2 (p-t1-blk + p-s2-blk); NOT 6 (didn't count idle parent + 3 idle siblings), NOT 3 (didn't count p-srv).
-  assert.equal(todoGroup.rows.length, 6, 'todo group contains 5 tree members + 1 top-level blocked row')
-  assert.equal(todoGroup.headerCount, 2, 'todo group header count = 2')
-  assert.equal(phoneMineRows.length, 2, 'phone filter button count = 2')
+  // Waiting = 2 (p-t1-blk + p-s2-blk); todo headerCount = 3 (2 blocked + 1 unseen done with bg cmd p-srv).
+  assert.equal(todoGroup.rows.length, 7, 'todo group contains 5 tree members + 1 top-level blocked row + unseen done p-srv')
+  assert.equal(todoGroup.headerCount, 3, 'todo group header count = 3')
+  assert.equal(phoneMineRows.length, 3, 'phone filter button count = 3')
   assert.equal(statusBarWaiting, 2, 'status bar waiting = 2')
   assert.equal(statusBarPopup.waiting.length, 2, 'status bar popup waiting list = 2')
   assert.equal(pageSwitchWaiting, 2, 'PageSwitch waiting = 2')
   assert.equal(fakeTitle, '(2) Corral', 'document.title = "(2) Corral"')
   assert.deepEqual(badgeCalls[badgeCalls.length - 1], ['set', 2], 'setAppBadge(2)')
 
-  // Working = 2 (p-t2 + p-srv); NOT 7 (didn't count 5 folded idle subagents under p-t2).
-  assert.equal(workGroup.rows.length, 7, 'working group contains 6 tree members + p-srv')
+  // Working = 2 (p-t2 + p-srv-seen); NOT 7 (didn't count 5 folded idle subagents under p-t2), NOT including unseen done p-srv.
+  assert.equal(workGroup.rows.length, 7, 'working group contains 6 tree members + p-srv-seen')
   assert.equal(workGroup.headerCount, 2, 'working group header count = 2')
   assert.equal(statusBarWorking, 2, 'status bar working = 2')
   assert.equal(statusBarPopup.working.length, 2, 'status bar popup working list = 2')
-  assert.equal(isWorkingRow(listRows.find((r) => r.title === 'p-srv')), true)
-  assert.equal(isTodoRow(listRows.find((r) => r.title === 'p-srv'), liveKeys), false)
+  assert.equal(isWorkingRow(listRows.find((r) => r.title === 'p-srv')), false)
+  assert.equal(isTodoRow(listRows.find((r) => r.title === 'p-srv'), liveKeys), true)
+  assert.equal(isWorkingRow(listRows.find((r) => r.title === 'p-srv-seen')), true)
+  assert.equal(isTodoRow(listRows.find((r) => r.title === 'p-srv-seen'), liveKeys), false)
 
   // Search filtering in AgentList: searching for "p-t2" keeps only matching rows and updates headerCount accurately.
   const searchQuery = 'p-t2'

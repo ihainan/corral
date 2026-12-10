@@ -33,7 +33,9 @@ const stepFormatUrl = toDataUrl(transpile(readSrc('../src/terminal/stepFormat.ts
 const interruptDraftUrl = toDataUrl(transpile(readSrc('../src/terminal/interruptDraft.ts')))
 const sideStateUrl = toDataUrl(transpile(readSrc('../src/terminal/sideState.ts')))
 const pickerNavUrl = toDataUrl(transpile(readSrc('../src/terminal/pickerNav.ts')))
-const paletteLogicUrl = toDataUrl(transpile(readSrc('../src/paletteLogic.ts')))
+const paletteLogicUrl = toDataUrl(
+  transpile(readSrc('../src/paletteLogic.ts')).replace(/from\s+['"]\.\/terminal\/sideState['"]/, `from '${sideStateUrl}'`),
+)
 const screenDecorUrl = toDataUrl(transpile(readSrc('../src/terminal/screenDecor.ts')))
 const askScreenUrl = toDataUrl(transpile(readSrc('../src/terminal/askScreen.ts')).replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`))
 const menuUrl = toDataUrl(transpile(readSrc('../src/terminal/menu.ts')).replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`))

@@ -10,7 +10,7 @@ import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
-import { OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
+import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -964,7 +964,14 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         }
         // (An answer for the pane that was in front: ask again for this one.)
         const now = Date.now()
-        lastOk.current = now
+        lastOk.current = nextConvoReadAt({
+          prev: lastOk.current,
+          now,
+          samePane: pane === paneRef.current,
+          // (No summary row on either side, e.g. a tmux session not listed as an agent yet: there is no
+          // generation to cross, so the read counts; only a generation seen to move holds readAt back.)
+          keepForSidebar: keepForSidebar || (snapBefore === undefined && snapAfter === undefined),
+        })
         lastError = false
         const covered = isPushHostCovered(currentHostId())
         if (pane !== paneRef.current) {

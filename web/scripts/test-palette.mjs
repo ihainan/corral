@@ -3,14 +3,22 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
-function loadTs(relPath) {
+function transpileToDataUrl(relPath, replacements = []) {
   const srcPath = fileURLToPath(new URL(relPath, import.meta.url))
-  const src = readFileSync(srcPath, 'utf8')
+  let src = readFileSync(srcPath, 'utf8')
   const { outputText } = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   })
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+  let out = outputText
+  for (const [pat, rep] of replacements) out = out.replace(pat, rep)
+  return `data:text/javascript;base64,${Buffer.from(out).toString('base64')}`
 }
+
+function loadTs(relPath, replacements = []) {
+  return import(transpileToDataUrl(relPath, replacements))
+}
+
+const sideStateUrl = transpileToDataUrl('../src/terminal/sideState.ts')
 
 const {
   parsePaletteQuery,
@@ -28,7 +36,7 @@ const {
   resolveActiveAgentTab,
   resolveInitialAgentSession,
   PALETTE_CAPS,
-} = await loadTs('../src/paletteLogic.ts')
+} = await loadTs('../src/paletteLogic.ts', [[/from\s+['"]\.\/terminal\/sideState['"]/, `from '${sideStateUrl}'`]])
 
 const { unpinAgentTab } = await loadTs('../src/terminal/agentTabPolicy.ts')
 
@@ -177,11 +185,16 @@ assert.equal(initialPaletteSelection(['c 1', 'c 2'], 'a 2', { hasQuery: false, m
 assert.equal(initialPaletteSelection([], 'a 2', { hasQuery: false, mode: 'all' }), -1)
 assert.equal(stepPaletteSelection([], -1, 'a 2', 1), -1)
 
-// 7. Status mapping matches sidebar keys (convo.status.*)
+// 7. Status mapping matches sidebar keys (convo.status.*) and unified priority
 assert.deepEqual(agentPaletteStatus({ status: 'blocked' }), { tone: 'blocked', labelKey: 'convo.status.blocked' })
+assert.deepEqual(agentPaletteStatus({ status: 'blocked', bg: 'running' }), { tone: 'blocked', labelKey: 'convo.status.blocked' })
+assert.deepEqual(agentPaletteStatus({ status: 'done', failed: 'rate_limit', bg: 'running' }), { tone: 'failed', labelKey: 'convo.status.failed', hasBg: true })
+assert.deepEqual(agentPaletteStatus({ status: 'done', bg: 'running' }), { tone: 'done', labelKey: 'convo.status.done', hasBg: true })
 assert.deepEqual(agentPaletteStatus({ status: 'working' }), { tone: 'working', labelKey: 'convo.status.working' })
-assert.deepEqual(agentPaletteStatus({ status: 'working', bg: 'running' }), { tone: 'bg', labelKey: 'convo.status.bg' })
+assert.deepEqual(agentPaletteStatus({ status: 'working', bg: 'running' }), { tone: 'working', labelKey: 'convo.status.working' })
+assert.deepEqual(agentPaletteStatus({ status: 'idle', bg: 'running' }), { tone: 'bg', labelKey: 'convo.status.bg' })
 assert.deepEqual(agentPaletteStatus({ status: 'done', bg: 'stale' }), { tone: 'stale', labelKey: 'convo.status.bgStale' })
+assert.deepEqual(agentPaletteStatus({ status: 'idle', bg: 'stale' }), { tone: 'stale', labelKey: 'convo.status.bgStale' })
 assert.deepEqual(agentPaletteStatus({ status: 'done' }), { tone: 'done', labelKey: 'convo.status.done' })
 assert.deepEqual(agentPaletteStatus({ status: 'idle' }), { tone: 'idle', labelKey: 'convo.status.idle' })
 assert.deepEqual(agentPaletteStatus({ status: 'blocked', lost: true }), { tone: '', labelKey: '' })

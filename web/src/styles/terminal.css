@@ -1305,6 +1305,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .convo-panes.is-split .convo-bar { gap: 6px; padding: 8px 12px; }
 .convo-panes.is-split .convo-bar-where,
 .convo-panes.is-split .convo-bar-dur,
+.convo-panes.is-split .convo-bar-bg-sub,
 .convo-panes.is-split .convo-card-btn,
 .convo-panes.is-split .convo-split-pane .convo-tray-btn,
 .convo-panes.is-split .composer-keys,
@@ -1381,6 +1382,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .agent-groups.is-split .convo-bar { gap: 6px; padding: 8px 12px; }
 .agent-groups.is-split .convo-bar-where,
 .agent-groups.is-split .convo-bar-dur,
+.agent-groups.is-split .convo-bar-bg-sub,
 .agent-groups.is-split .convo-card-btn,
 .agent-groups.is-split .composer-keys,
 .agent-groups.is-split .convo-runs-side-name,
@@ -2426,18 +2428,21 @@ button.gch-ut:hover { background: var(--term-hover); }
    behind it. The desktop's own rule for that stood before this one and lost
    to it, so the pill stayed — redesign 11-23.) */
 .convo-bar-status {
-  flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: var(--r-sm);
+  flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: var(--r-sm);
   --st: var(--term-fg-3); color: var(--term-fg-2); background: none;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
+.convo-bar-status-main { flex: none; }
+.convo-bar-bg-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--term-fg-3); font-weight: 400; }
 /* (Its dot, in its colour; at work the spinner is in its place.) */
 .convo-bar-status::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--st); }
 .convo-bar-status:has(.convo-spin)::before { display: none; }
 .convo-bar-status .convo-spin { margin: 0; }
-/* The status, in one colour each wherever it shows: at work, waiting for you (as the tabs' count), done */
+/* The status, in one colour each wherever it shows: at work, waiting for you (as the tabs' count), done, failed */
 .convo-bar-status.is-working { --st: var(--term-accent-text); color: var(--term-accent-text); }
 .convo-bar-status.is-blocked { --st: var(--term-warn-text); color: var(--term-warn-text); font-weight: 600; }
 .convo-bar-status.is-done { --st: var(--term-ok-text); color: var(--term-ok-text); }
+.convo-bar-status.is-failed { --st: var(--term-danger-text); color: var(--term-danger-text); font-weight: 600; }
 .convo-bar-status:empty { display: none; }
 /* (Commands left running: a press lists them, in the session card. 11-15) */
 .convo-bar-status.is-act { border: 0; font-family: inherit; cursor: pointer; }
@@ -2467,6 +2472,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 @media (max-width: 640px) {
   .convo-bar { gap: 6px; padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
   .convo-bar-status { padding: 2px 4px; gap: 4px; }
+  .convo-bar-bg-sub { display: none; }
 }
 @media (forced-colors: active) {
   .convo-bar-bg { border: 1px solid ButtonText; color: ButtonText; }
@@ -3433,7 +3439,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 /* Its second line: where it is (the session's title, which tells alike names apart) and, at its end, when. One line. */
 /* (Its turn over, work of its left going: said by its time, in the dot's colour.) */
 .convo-list-bg { color: var(--term-accent-text); font-weight: 500; }
-.convo-list-bg.is-stale { color: var(--term-fg-3); font-weight: 400; }
+.convo-list-bg.is-stale, .convo-list-bg.is-secondary { color: var(--term-fg-3); font-weight: 400; }
 /* (Its time beside it in the plain grey: one colour of meaning in the line, not the background's and a status's.) */
 .convo-list-row .convo-list-when:has(.convo-list-bg) { color: var(--term-fg-3); font-weight: 400; }
 .convo-list-draft { display: inline-flex; align-items: center; gap: 3px; color: var(--term-fg-2); font-weight: 400; }
@@ -3477,6 +3483,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-row-tip-state.is-working, .convo-row-tip-state.is-bg { color: var(--term-accent-text); }
 .convo-row-tip-state.is-done { color: var(--term-ok-text); }
 .convo-row-tip-state.is-failed { color: var(--term-danger-text); }
+.convo-row-tip-bg-sub { color: var(--term-fg-3); font-weight: 400; }
 .convo-row-tip-state.is-bg .convo-row-tip-dot, .convo-row-tip-state.is-stale .convo-row-tip-dot { background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
 /* A command's (or subagent's) card: its mark in a small square, not an agent's; its words a block of code. */
 .convo-row-tip.is-task { gap: 8px; }

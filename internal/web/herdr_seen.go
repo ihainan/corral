@@ -2,11 +2,14 @@ package web
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 )
+
+var nextSeenRoundsID atomic.Uint64
 
 // seenKeptFor: how long a look is kept (see seenRounds.kept).
 const seenKeptFor = 30 * 24 * time.Hour
@@ -51,6 +54,7 @@ const seenKeptFor = 30 * 24 * time.Hour
 // keeps none open, say). A terminal begun again (herdr started anew) is
 // told by the log, as before.
 type seenRounds struct {
+	id     uint64 // monotonic watcher instance ID assigned by newSeenRounds
 	mu     sync.Mutex
 	at     map[string]seenRound // pane → the round it is in
 	seen   map[string]seenRound // pane → the round of "done" looked at
@@ -577,7 +581,7 @@ func newSeenRounds(prior map[string]store.AgentSeen, keep func(pane string, a st
 	for p, k := range prior {
 		last[p] = k
 	}
-	return &seenRounds{prior: prior, keep: keep, last: last}
+	return &seenRounds{id: nextSeenRoundsID.Add(1), prior: prior, keep: keep, last: last}
 }
 
 // wantsLook: a look over the host is wanted for what was kept (see

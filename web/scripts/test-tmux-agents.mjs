@@ -47,10 +47,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     'const agentsNextPollDelay = () => 3000; const allVisibleHostsCovered = () => false; const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })',
   ],
   ["import { agentKey } from './sessionName'", `import { agentKey } from '${sessionNameUrl}'`],
-  [
-    "import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'",
-    `import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay } from '${sideStateUrl}'`,
-  ],
+  ["from './sideState'", `from '${sideStateUrl}'`],
   ["from './tmuxRow'", `from '${tmuxRowUrl}'`],
 ])
 

@@ -694,9 +694,72 @@ func (s *Server) forgetHerdrAgentAlert(sessionID string) {
 	if s == nil || sessionID == "" {
 		return
 	}
+	prefix := sessionID + "\x00"
 	s.herdrAlertMu.Lock()
 	delete(s.herdrAlertAt, sessionID)
+	for k := range s.doneNotifyRounds {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.doneNotifyRounds, k)
+		}
+	}
 	s.herdrAlertMu.Unlock()
+}
+
+type doneNotifyRound struct {
+	watcherID    uint64 // seenRounds instance ID for herdr (0 when unavailable / tmux)
+	round        int64
+	roundStartMs int64 // unix milliseconds; 0 when unknown
+}
+
+// claimDoneNotifyRound records that a done/failed push notification has been
+// claimed for (sessionID, paneID, watcherID, round, roundStart), returning
+// false only when the exact same round identity was already notified so
+// bg.setBack replays never double-push the same round. Exact equality is used
+// instead of >= so a watcher rebuild that resets round numbering back to 1
+// never swallows subsequent notifications. When roundStart is zero, comparison
+// falls back to (watcherID, round) equality. When round <= 0 (no round
+// tracker), it always allows sending.
+func (s *Server) claimDoneNotifyRound(sessionID, paneID string, watcherID uint64, round int64, roundStart time.Time) bool {
+	if s == nil || sessionID == "" || paneID == "" || round <= 0 {
+		return true
+	}
+	var startMs int64
+	if !roundStart.IsZero() {
+		startMs = roundStart.UnixMilli()
+	}
+	cur := doneNotifyRound{watcherID: watcherID, round: round, roundStartMs: startMs}
+	k := sessionID + "\x00" + paneID
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if s.doneNotifyRounds == nil {
+		s.doneNotifyRounds = map[string]doneNotifyRound{}
+	}
+	if prev, ok := s.doneNotifyRounds[k]; ok && prev == cur {
+		return false
+	}
+	s.doneNotifyRounds[k] = cur
+	return true
+}
+
+// releaseDoneNotifyRound rolls back a prior claimDoneNotifyRound if and only if
+// the stored entry still equals this exact round identity, so a dropped push
+// (e.g. rate-limited) does not block a subsequent replay for the same round
+// without ever clobbering a newer round's claim.
+func (s *Server) releaseDoneNotifyRound(sessionID, paneID string, watcherID uint64, round int64, roundStart time.Time) {
+	if s == nil || sessionID == "" || paneID == "" || round <= 0 {
+		return
+	}
+	var startMs int64
+	if !roundStart.IsZero() {
+		startMs = roundStart.UnixMilli()
+	}
+	cur := doneNotifyRound{watcherID: watcherID, round: round, roundStartMs: startMs}
+	k := sessionID + "\x00" + paneID
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if prev, ok := s.doneNotifyRounds[k]; ok && prev == cur {
+		delete(s.doneNotifyRounds, k)
+	}
 }
 
 func getSendAlertHook() func(userID int64, note notify.Note) bool {
@@ -1279,6 +1342,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	// to know what was left running goes only if it is the round still.
 	var round int64
 	var roundStart time.Time
+	var watcherID uint64
 	isTmux := sess.CurrentPersistence() == store.PersistTmux
 	if isTmux {
 		if rn, _, ts, ok := s.tmuxWatch.currentRound(sess.ID, tr.Pane.ID); ok {
@@ -1286,6 +1350,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			roundStart = ts
 		}
 	} else if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+		watcherID = rs.id
 		if x, ok := rs.current(tr.Pane.ID); ok {
 			round = x.n
 		}
@@ -1371,7 +1436,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			who.applyTo(&note)
 			prefs := s.notifyPrefs(sess.OwnerID)
-			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) || s.paneWatched(sess.ID, tr.Pane.ID) {
 				s.replaceAlert(sess.OwnerID, al, note, false)
 				return
 			}
@@ -1397,9 +1462,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					s.replaceAlert(sess.OwnerID, al, note, false)
 					return
 				}
-				// (Not known in time: finished, as before there was any reading.)
+				// (Not known in time: finished, as before there was any reading.
+				// Even when background tasks are still running, send the done
+				// alert with a note about the running background work, unless
+				// the pane is actively being watched.)
 				upgraded := false
-				if st != bgRunning && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
+				if st != bgMoved && still() && !s.paneWatched(sess.ID, tr.Pane.ID) && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
 					outcome := s.turnOutcomeFor(sess, tr, round)
 					if moved() || !still() {
 						return
@@ -1439,12 +1507,18 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					if moved() {
 						return
 					}
-					if allow && still() {
+					if allow && still() && !s.paneWatched(sess.ID, tr.Pane.ID) && s.claimDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart) {
 						sub := al.subagent || isSub
 						if sub && pPane != "" && !al.subagent {
 							who = s.alertWhoDetail(sess, h, tr, pPane)
 						}
 						tEn, tZh, bEn, bZh = alertText(kind, sub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
+						if kind == alertDone {
+							if bgNow, bgN := s.bgRunningSummary(sess, tr.Pane, round, st); bgNow {
+								bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
+								detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+							}
+						}
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
 						who.applyTo(&note)
@@ -1460,7 +1534,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						upgraded = true
 					}
 				}
-				s.replaceAlert(sess.OwnerID, al, note, upgraded)
+				if !s.replaceAlert(sess.OwnerID, al, note, upgraded) && upgraded {
+					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
+				}
 			}()
 			return
 		}
@@ -1527,15 +1603,16 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 		}
 		doneAt := time.Now().UnixMilli()
-		// Not while subagents it sent off are out (it works on once they
-		// are back); and only if, once that is known, it is done still, in
-		// the same round, with no one looking.
+		// Wait for bgProber to settle (to read said/failed/bg count); still
+		// send the completion alert if background tasks are running, skipping
+		// only when another round has superseded this one (bgMoved).
 		s.notifyWg.Add(1)
 		go func() {
 			defer s.notifyWg.Done()
 			// (Not known in time — a slow host — it goes, as before there was
 			// any reading: one too many over one never sent.)
-			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {
+			st := s.bgAwait(sess.ID, tr.Pane.ID, round)
+			if st == bgMoved {
 				return
 			}
 			// Subagent completion (and subagent errors) do not send push alerts
@@ -1626,19 +1703,26 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
+				detailEn, detailZh := detail, detail
+				if bgNow, bgN := s.bgRunningSummary(sess, tr.Pane, round, st); bgNow {
+					bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
+					detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+				}
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					Detail: detail, DetailZh: detail,
+					Detail: detailEn, DetailZh: detailZh,
 					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound, Kind: "done",
 				}
 				who.applyTo(&note)
 			}
 			// (The last look, after all that is read on the host: meanwhile at
 			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
+			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) || !s.claimDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart) {
 				return
 			}
-			s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
+			if out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true); out == notify.SendDropped {
+				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
+			}
 		}()
 	}
 }
@@ -1915,12 +1999,80 @@ func (s *Server) bgAwait(session, pane string, round int64) string {
 	return p.await(ctx, pane, round)
 }
 
+func (s *Server) bgRunningCount(session, pane string, round int64) int {
+	p := s.herdrSocks.bgOf(session)
+	if p == nil {
+		return 0
+	}
+	return p.runningCount(pane, round)
+}
+
+// bgRunningSummary returns whether background tasks are still running for pane
+// in round and their combined count (subagents from bgProber + background
+// commands / CLI subagents from the active cmdProber).
+func (s *Server) bgRunningSummary(sess *term.Session, pane herdr.Pane, round int64, bgState string) (running bool, count int) {
+	if bgState == bgRunning {
+		running = true
+		count += s.bgRunningCount(sess.ID, pane.ID, round)
+	}
+	var cp *cmdProber
+	if sess.CurrentPersistence() == store.PersistTmux {
+		if v, ok := s.tmuxCmds.Load(sess.ID); ok {
+			cp = v.(*cmdProber)
+		}
+	} else {
+		cp = s.herdrSocks.cmdsOf(sess.ID)
+	}
+	if cp != nil {
+		sid := agentSession(pane)
+		if sid == "" {
+			sid = s.bgSession(sess, pane.ID, "")
+		}
+		cmds, cliSubs := cp.runningTaskCounts(pane.ID, sid)
+		if cmds+cliSubs > 0 {
+			running = true
+			count += cmds + cliSubs
+		}
+	}
+	return running, count
+}
+
+func bgStillRunningNote(n int) (en, zh string) {
+	if n == 1 {
+		return "1 background task still running", "还有 1 个后台任务在运行"
+	}
+	if n > 1 {
+		return fmt.Sprintf("%d background tasks still running", n), fmt.Sprintf("还有 %d 个后台任务在运行", n)
+	}
+	return "Background tasks still running", "还有后台任务在运行"
+}
+
+func appendBgRunningLines(en, zh string, bgCount int) (string, string) {
+	bgEn, bgZh := bgStillRunningNote(bgCount)
+	if en != "" {
+		en += "\n" + bgEn
+	} else {
+		en = bgEn
+	}
+	if zh != "" {
+		zh += "\n" + bgZh
+	} else {
+		zh = bgZh
+	}
+	return en, zh
+}
+
 // replaceAlert replaces an alert, unless the agent waits again meanwhile.
-func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note, recordDedup bool) {
+// It returns true when the replacement was sent or held for summary, and false
+// when skipped or dropped.
+func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note, recordDedup bool) bool {
+	sent := false
 	s.waitAlerts.sendReplacement(al.tag, func() bool {
 		out := s.sendHerdrAgentNote(context.Background(), al.session, user, note, recordDedup)
-		return out == notify.SendSent || out == notify.SendHeld
+		sent = out == notify.SendSent || out == notify.SendHeld
+		return sent
 	})
+	return sent
 }
 
 // endSessionAlerts cleans up all wait state for a session that ended and

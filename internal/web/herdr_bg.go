@@ -229,6 +229,18 @@ func (p *bgProber) await(ctx context.Context, pane string, round int64) string {
 	return b.state
 }
 
+// runningCount returns the number of background tasks recorded for pane in
+// round when state is bgRunning (0 when unavailable or for another round).
+func (p *bgProber) runningCount(pane string, round int64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || (round != 0 && b.round != round) || b.state != bgRunning || b.n <= 0 {
+		return 0
+	}
+	return b.n
+}
+
 // said: what pane's agent said last in the turn of round, as read at its
 // end ("" where not read, or of another round). After await.
 func (p *bgProber) said(pane string, round int64) string {

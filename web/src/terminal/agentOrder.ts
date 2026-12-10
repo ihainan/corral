@@ -44,6 +44,7 @@ export interface ConvoListRow {
   lastStatus?: 'working' | 'blocked' | 'done' | 'idle'
   lostAt?: number // (unix ms) when the status connection was lost
   bg?: 'running' | 'stale' // (its turn over, subagents still out)
+  bgN?: number // number of pending background subagents reported by herdr/bgProber
   model?: string // (the model its last turn was answered by, where known: said on a child's row)
   failed?: string // (done, not seen yet: the API error its turn ended on — workbench 11-23)
   interrupted?: boolean // (latest ended turn was interrupted by the user: show "已中断" instead of "已完成")
@@ -259,23 +260,31 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
   for (const r of rows) {
     if (r.lost || r.reconnecting) continue
     if (isLiveBlocked(r)) blockedCount++
-    else if (working(r)) workingCount++
     else if (r.status === 'done' && !isLiveSubagent(r, liveKeys)) doneCount++
+    else if (working(r)) workingCount++
   }
   return { blockedCount, workingCount, doneCount }
 }
 
-// What is for the person to do: one waiting for an answer, one done and not
-// looked at since. Above the rest, those waiting first: working ones are
-// not, nothing being for the person there yet (and coming and going often).
-// (A turn over with commands it left running in the background — a build, a
-// server — counts as at work, as the person asked (11-04): even a server
-// that runs on keeps it there, and not "done, not looked at".)
-const working = (r: ConvoListRow) => !isLiveBlocked(r) && (groupStatus(r) === 'working' || !!r.cmds || hasBgCli(r))
+// What is for the person to do: one waiting for an answer, or one done and not
+// looked at since (even when background subagents or commands are still running:
+// unseen results stay in "For you" until viewed, then downgrade to background
+// working while those tasks keep running).
+const hasBgRunning = (r: ConvoListRow) =>
+  !r.lost &&
+  !r.reconnecting &&
+  r.bg !== 'stale' &&
+  (r.bg === 'running' ||
+    (r.cmds?.n ?? 0) > 0 ||
+    hasBgCli(r) ||
+    !!r.tasks?.some((x) => x.kind === 'cmd' && x.live !== false) ||
+    (r.bgOverflow ?? 0) > 0)
+const working = (r: ConvoListRow) =>
+  !isLiveBlocked(r) && !isStaleBlocked(r) && !isDone(r) && (groupStatus(r) === 'working' || hasBgRunning(r))
 export const isWorkingRow = working
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
-  isLiveBlocked(r) || ((isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveKeys))) && !working(r))
-const forYou = (r: ConvoListRow) => isLiveBlocked(r) || ((isStaleBlocked(r) || isDone(r)) && !working(r))
+  isLiveBlocked(r) || isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveKeys))
+const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
 
 // Group header count: for status buckets where a parent tree may pull idle/other
 // members into the group ("todo", "working"), count only rows whose own status
@@ -348,14 +357,16 @@ export const GROUPS: { name: I18nKey; of: (r: ConvoListRow) => boolean }[] = [
   { name: 'convo.group.recent', of: (r) => !pinned(r) && !forYou(r) && !working(r) },
 ]
 
-// Priority rank for "Smart" sort: waiting for approval first, then actively
-// working / background tasks, then finished (unseen), then idle, then unknown.
+// Priority rank for "Smart" sort: blocked -> failed -> done (unseen, even with
+// background work) -> working -> background running (idle) -> idle -> unknown.
 function smartRank(r: ConvoListRow): number {
   if (isLiveBlocked(r)) return 0
-  if (working(r)) return 1
+  if (isDone(r) && r.bg !== 'stale' && r.failed) return 1
   if (isStaleBlocked(r) || isDone(r)) return 2
-  if (groupStatus(r) === 'idle') return 3
-  return 4
+  if (groupStatus(r) === 'working') return 3
+  if (working(r)) return 4
+  if (groupStatus(r) === 'idle') return 5
+  return 6
 }
 
 // The latest to change first; those of no known time last, as they were.
@@ -411,7 +422,7 @@ export function rowFailedOf(
   r: { lost?: boolean; reconnecting?: boolean; bg?: string; a: { failed?: string } },
   st: string,
 ): string | undefined {
-  return (!r.lost && !r.reconnecting && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
+  return (!r.lost && !r.reconnecting && r.bg !== 'stale' && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
 // Idle/ended child row folding under an expanded parent: ALL idle/done/failed
@@ -1367,7 +1378,8 @@ export const asHeld = (r: ConvoListRow): ConvoListRow =>
   r.current &&
   r.placeAs.status === 'done' &&
   (r.liveStatus ?? r.status) === 'idle' &&
-  !r.cmds
+  !hasBgRunning(r) &&
+  r.bg !== 'stale'
     ? { ...r, liveStatus: r.liveStatus ?? r.status, status: r.placeAs.status, since: r.placeAs.since, cmds: r.placeAs.cmds }
     : r
 

@@ -55,9 +55,12 @@ globalThis.window = {
   dispatchEvent() {},
 }
 
-// Load real storage.ts, paletteLogic.ts, accessHint.ts, chimeRules.ts, and agents.ts (title/bgAck paths).
+// Load real storage.ts, sideState.ts, paletteLogic.ts, accessHint.ts, chimeRules.ts, and agents.ts (title/bgAck paths).
 const storageMod = await import(toDataUrl(await transpileTs(readSrc('../src/storage.ts'))))
-const paletteMod = await import(toDataUrl(await transpileTs(readSrc('../src/paletteLogic.ts'))))
+const sideStateUrl = toDataUrl(await transpileTs(readSrc('../src/terminal/sideState.ts')))
+const paletteMod = await import(
+  toDataUrl((await transpileTs(readSrc('../src/paletteLogic.ts'))).replace(/from\s+['"]\.\/terminal\/sideState['"]/, `from '${sideStateUrl}'`)),
+)
 const accessHintMod = await import(toDataUrl(await transpileTs(readSrc('../src/terminal/accessHint.ts'))))
 const chimeMod = await import(toDataUrl(await transpileTs(readSrc('../src/terminal/chimeRules.ts'))))
 
@@ -68,7 +71,7 @@ const agentsSrc = readSrc('../src/terminal/agents.ts')
   .replace("import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'", 'const isPushConnected = () => false; const isPushHostCovered = () => false; const onPushAgents = () => () => {}; const onPushStateChange = () => () => {}; const watchPushHosts = () => () => {}')
   .replace("import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'", 'const agentsNextPollDelay = () => 3000; const allVisibleHostsCovered = () => false; const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })')
   .replace(/^import .* from '\.\/sessionName'\r?\n/m, 'const agentKey = () => ""; const sameAgentKey = () => false;\n')
-  .replace(/^import .* from '\.\/sideState'\r?\n/m, 'const createHerdrGenTracker = () => ({ clear() {}, note() {} }); const hasActiveBgSubagents = () => false; const isSubagentRow = () => false;\n')
+  .replace(/^import .* from '\.\/sideState'\r?\n/m, 'const createHerdrGenTracker = () => ({ clear() {}, note() {} }); const herdrSummaryFingerprint = () => ""; const resolveAgentDisplayStatus = () => ({ primary: "unknown", mark: "", hasBg: false, bgStale: false }); const resolveHerdrKeptOverlay = () => ({});\n')
   .replace(/^import .* from '\.\/tmuxRow'\r?\n/m, 'const tmuxRowTitle = () => "";\n')
 const agentsMod = await import(toDataUrl(await transpileTs(agentsSrc)))
 

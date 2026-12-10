@@ -13,7 +13,7 @@ import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -148,7 +148,11 @@ export interface ConvoAgent {
   cwd?: string // herdr: working directory
   title?: string // the session's title (Claude Code's own), else the pane's
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
+  lost?: boolean
+  reconnecting?: boolean
   bg?: 'running' | 'stale' | 'checking' // (its turn over: subagents still out, or that being read for; see agents.ts)
+  bgN?: number // pending background subagent count reported by herdr/bgProber
+  failed?: string // API error kind when the turn ended in failure
   dialog?: boolean // (Claude Code has a dialog of its own open, a picker or /usage, say: not a question to answer here)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
   tasks?: RowTask[] // (what it set going in the background, as the gateway found on the host: its side-list row's)
@@ -2148,22 +2152,59 @@ export function ConversationView({
     )
 
   const effectiveStatus = waits && agent?.status === 'working' ? 'blocked' : agent?.status
-  let status = agent
-    ? t(
-        agent.exited && effectiveStatus !== 'working' && effectiveStatus !== 'blocked'
+  const barDisplay = agent
+    ? resolveAgentDisplayStatus({
+        status: effectiveStatus,
+        bg: agent.bg,
+        cmds: agent.cmds,
+        tasks: agent.tasks,
+        bgOverflow: agent.bgTasks?.overflowCount,
+        failed: agent.failed,
+        lost: agent.lost,
+        reconnecting: agent.reconnecting,
+      })
+    : null
+  let status = ''
+  if (agent && barDisplay) {
+    if (answered && waits) {
+      status = t('convo.answered')
+    } else if (barDisplay.primary === 'blocked') {
+      status = t('convo.status.blocked')
+    } else if (barDisplay.primary === 'failed') {
+      status = t('convo.status.failed')
+    } else if (barDisplay.primary === 'stale') {
+      status = t('convo.status.bgStale')
+    } else if (barDisplay.primary === 'done') {
+      status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.done')
+    } else if (barDisplay.primary === 'working') {
+      status = t(
+        compacting && working
+          ? 'convo.status.compacting'
+          : working && quietLong > 0 && agentsOut === 0 && !retrying && !reviewing
+            ? 'convo.status.maybeStuck'
+            : 'convo.status.working',
+      )
+    } else if (barDisplay.primary === 'bg') {
+      status = t('convo.status.bg')
+    } else if (barDisplay.primary === 'idle') {
+      status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+    } else {
+      status = t(
+        agent.exited
           ? 'convo.status.exited'
-          : agent.interrupted && effectiveStatus !== 'working' && effectiveStatus !== 'blocked'
+          : agent.interrupted
             ? 'convo.status.interrupted'
             : (`convo.status.${effectiveStatus}` as I18nKey),
       )
-    : ''
+    }
+  }
+  const barBgNote =
+    agent && barDisplay && (barDisplay.primary === 'done' || barDisplay.primary === 'failed') && barDisplay.hasBg
+      ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: agent.tasks, bgOverflow: agent.bgTasks?.overflowCount }), t, 'convo.status.bg')
+      : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
-  if (answered && waits) status = t('convo.answered')
-  if (agent?.bg) status = t(agent.bg === 'running' ? 'convo.status.bg' : agent.bg === 'stale' ? 'convo.status.bgStale' : 'convo.status.working')
-  else if (compacting && working) status = t('convo.status.compacting')
-  else if (working && quietLong > 0 && agentsOut === 0 && !retrying && !reviewing) status = t('convo.status.maybeStuck')
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
   // bar had them the other way round. Where the list has no row of it, fall back
@@ -2563,7 +2604,17 @@ export function ConversationView({
           )}
           {inWb && runsAt(true)}
           {(() => {
-            const cls = 'convo-bar-status' + (agent && !convo.failing && !stop ? ' is-' + (agent.bg === 'running' || agent.bg === 'checking' ? 'working' : answered && waits ? 'answered' : effectiveStatus) : '')
+            const barTone =
+              answered && waits
+                ? 'answered'
+                : barDisplay?.primary === 'bg'
+                  ? 'working'
+                  : barDisplay?.primary === 'stale'
+                    ? 'idle'
+                    : barDisplay?.primary === 'unknown'
+                      ? effectiveStatus
+                      : (barDisplay?.primary ?? effectiveStatus)
+            const cls = 'convo-bar-status' + (agent && !convo.failing && !stop && barTone ? ' is-' + barTone : '')
             const says = (
               <>
                 {working && !convo.failing && !stop && <span className="convo-spin" aria-hidden="true" />}
@@ -2573,7 +2624,8 @@ export function ConversationView({
                 ) : (
                   stop || (
                     <>
-                      {status}
+                      {status && <span className="convo-bar-status-main">{status}</span>}
+                      {barBgNote && <span className="convo-bar-bg-sub"> · {barBgNote}</span>}
                       {/* (How long: dropped where the bar is narrow, the name needing the room.) */}
                       {workedFor && !agent?.bg && <span className="convo-bar-dur"> · {workedFor}</span>}
                     </>
@@ -2581,7 +2633,7 @@ export function ConversationView({
                 )}
               </>
             )
-            return <span className={cls}>{says}</span>
+            return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
           })()}
           {bgSummary.count > 0 && !stop && convo.of && (convo.status === 'ready' || convo.status === 'none') && (() => {
             const singleOnly = bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
@@ -6643,18 +6695,24 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
-          const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
-          const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
-          // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
-          const failed = r.status === 'done' && !r.bg ? r.failed : undefined
-          const interrupted = !r.lost && !failed && !r.bg && !hasBgWork && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+          const { bgTasks: otherTasks } = splitRowTasks(r.tasks)
+          const display = resolveAgentDisplayStatus(r)
+          const mark = display.mark
+          // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
+          const failed = display.primary === 'failed' ? r.failed : undefined
+          const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
           // (At rest, nothing to say of it but when; interrupted turns explicitly say "已中断".)
-          const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done' || interrupted
+          const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted
           const since = stamp(r, now)
           // (Its turn over, work of its left going — subagents, commands —: said in
-          // words by its time, as its hollow dot alone did not say it; what goes on,
-          // in its tooltip. As the dot: running, or commands, not while it waits.)
-          const bgSaid = r.bg === 'running' || (hasBgWork && r.status !== 'blocked') ? 'bg' : r.bg === 'stale' ? 'stale' : ''
+          // words by its time, as its dot alone did not say it; what goes on, in its
+          // tooltip. When done/failed, shown in secondary muted styling so done keeps priority.)
+          const bgSaid = display.bgStale ? 'stale' : display.hasBg && display.primary !== 'blocked' && display.primary !== 'working' ? 'bg' : ''
+          const bgSecondary = bgSaid === 'bg' && (display.primary === 'done' || display.primary === 'failed')
+          const rowBgNote =
+            (display.primary === 'done' || display.primary === 'failed') && display.hasBg
+              ? formatBgRunningNote(countBgWork({ bgN: r.bgN, cmds: r.cmds, tasks: r.tasks, bgOverflow: r.bgOverflow }), t, 'convo.status.bg')
+              : ''
           const hasMenu = !!(menus && r.menu)
           const hasSub = !!sub
           const parentRef = r.viaParentTitle
@@ -6665,7 +6723,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           // (A child's model first: what tells a parent's helpers apart — workbench 11-23.)
           const childSub = isChild ? [r.model ? shortModelName(r.model) : '', r.where, parentRef ? '↳ ' + parentRef : ''].filter(Boolean).join(' · ') : ''
           const isSingleChild = isChild && !childSub
-          const mark = agentStatusMark(r)
           // (One line a row, with a mouse: its state the dot on its icon's corner, and
           // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
           const bgWords = flat ? '' : bgSaid
@@ -6675,14 +6732,14 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           const drafted = !r.current && hasAgentDraft(r.key)
           const sinceTip = since
             ? t(
-                bgSaid
-                  ? 'convo.list.timeTip.bg'
-                  : r.status === 'blocked'
-                    ? 'convo.list.timeTip.blocked'
-                    : r.status === 'working'
+                display.primary === 'blocked'
+                  ? 'convo.list.timeTip.blocked'
+                  : display.primary === 'done' || display.primary === 'failed'
+                    ? 'convo.list.timeTip.done'
+                    : display.primary === 'working'
                       ? 'convo.list.timeTip.working'
-                      : r.status === 'done'
-                        ? 'convo.list.timeTip.done'
+                      : display.primary === 'bg' || display.primary === 'stale'
+                        ? 'convo.list.timeTip.bg'
                         : 'convo.list.timeTip.idle',
                 { d: since },
               )
@@ -6696,7 +6753,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                     takes their place on hover or focus, and its mark stays.) */}
                 {(bgWords || since || drafted) && (
                   <span className="convo-list-when-t" title={!drafted ? sinceTip : undefined}>
-                    {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
+                    {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '') + (bgSecondary ? ' is-secondary' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
                     {bgWords && (since || drafted) && ' · '}
                     {drafted ? (
                       <span className="convo-list-draft" title={sinceTip || since || undefined}>
@@ -6845,8 +6902,33 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 {!isChild && parentRef && <span className="convo-list-parent-ref">↳ {parentRef}</span>}
                 {/* (Its status by its dot only, and its group: in words for a screen
                     reader, and shown where the system's colours take the dot's away.) */}
-                {/* (Commands it left running: at work in the background, as its group says — review batch4.) */}
-                {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : interrupted ? 'idle' : r.status)}>{t(failed ? 'convo.status.failed' : interrupted ? 'convo.status.interrupted' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
+                {said && (
+                  <span
+                    className={
+                      'convo-list-status is-' +
+                      (display.primary === 'bg'
+                        ? 'working'
+                        : display.primary === 'stale' || interrupted
+                          ? 'idle'
+                          : display.primary)
+                    }
+                  >
+                    {(() => {
+                      const base = t(
+                        display.primary === 'failed'
+                          ? 'convo.status.failed'
+                          : interrupted
+                            ? 'convo.status.interrupted'
+                            : display.primary === 'bg'
+                              ? 'convo.status.bg'
+                              : display.primary === 'stale'
+                                ? 'convo.status.bgStale'
+                                : (`convo.status.${display.primary}` as I18nKey),
+                      )
+                      return rowBgNote ? `${base} · ${rowBgNote}` : base
+                    })()}
+                  </span>
+                )}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
                 {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
                 {!(r.status === 'blocked' && r.now) && !failed && r.worktree && (
@@ -7210,7 +7292,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         const tipRow = rows.find((r) => r.key === rowTip.key)
         if (!tipRow) return null
         const tipSince = stamp(tipRow, now)
-        const tipMark = agentStatusMark(tipRow)
+        const tipDisplay = resolveAgentDisplayStatus(tipRow)
+        const tipMark = tipDisplay.mark
         const tipStatusKey: I18nKey | null =
           tipMark === 'blocked'
             ? 'convo.status.blocked'
@@ -7227,6 +7310,10 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                       : !tipRow.lost && tipRow.interrupted
                         ? 'convo.status.interrupted'
                         : null
+        const tipSecondaryBg =
+          (tipDisplay.primary === 'done' || tipDisplay.primary === 'failed') && tipDisplay.hasBg
+            ? formatBgRunningNote(countBgWork({ bgN: tipRow.bgN, cmds: tipRow.cmds, tasks: tipRow.tasks, bgOverflow: tipRow.bgOverflow }), t, 'convo.status.bg')
+            : ''
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []
@@ -7255,7 +7342,10 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 {tipStatusKey && (
                   <div className={'convo-row-tip-state is-' + tipStatusTone}>
                     <span className="convo-row-tip-dot" aria-hidden="true" />
-                    <span>{t(tipStatusKey)}</span>
+                    <span>
+                      {t(tipStatusKey)}
+                      {tipSecondaryBg && <span className="convo-row-tip-bg-sub"> · {tipSecondaryBg}</span>}
+                    </span>
                   </div>
                 )}
                 {tipRow.reconnecting && (

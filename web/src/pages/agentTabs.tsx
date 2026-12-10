@@ -159,9 +159,11 @@ const MARK_CLASS: Record<Exclude<AgentStatusMark, ''>, string> = {
   stale: 'term-tab-stale',
   failed: 'term-tab-failed',
 }
-const statusWord = (mark: AgentStatusMark, st: string) =>
-  mark ? t(MARK_WORD[mark]) : st === 'idle' ? t('agentTabs.status.idle') : ''
-export type TabView = { tab: AgentTab; title: string; program?: string; status: string; mark: AgentStatusMark; ended: boolean; address: string }
+const statusWord = (mark: AgentStatusMark, st: string, bgNote?: string) => {
+  const base = mark ? t(MARK_WORD[mark]) : st === 'idle' ? t('agentTabs.status.idle') : ''
+  return base && bgNote ? `${base} · ${bgNote}` : base
+}
+export type TabView = { tab: AgentTab; title: string; program?: string; status: string; mark: AgentStatusMark; bgNote?: string; ended: boolean; address: string }
 
 export function AgentTabBar(p: {
   groupId: string
@@ -320,7 +322,7 @@ export function AgentTabBar(p: {
         {p.views.map((v, j) => {
           const dx = offset(j)
           const front = v.tab.id === p.front
-          const label = statusWord(v.mark, v.status)
+          const label = statusWord(v.mark, v.status, v.bgNote)
           const markCls = !v.ended && v.mark ? MARK_CLASS[v.mark] : ''
           const tip = [v.title, v.tab.preview ? t('agentTabs.previewTip') : '', v.ended ? t('agentTabs.ended') : label].filter(Boolean).join(' · ')
           const isHeld = drag?.id === v.tab.id
@@ -420,7 +422,7 @@ export function AgentTabBar(p: {
           items={p.views.map((v) => ({
             label: v.title,
             icon: <AgentIcon program={v.program} size={16} bare />,
-            hint: [v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : statusWord(v.mark, v.status)].filter(Boolean).join(' · ') || undefined,
+            hint: [v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : statusWord(v.mark, v.status, v.bgNote)].filter(Boolean).join(' · ') || undefined,
             onSelect: () => (v.tab.id !== p.front || p.isFocused === false) && p.onGo(v.tab),
           }))}
           onClose={() => setAll(null)}

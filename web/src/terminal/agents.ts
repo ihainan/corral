@@ -4,7 +4,7 @@ import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
-import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
+import { createHerdrGenTracker, herdrSummaryFingerprint, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
 import { fallbackAgentTitle, herdrRowTitle, isDefaultShellTitle, tmuxRowTitle } from './tmuxRow'
 
 // The agents of the sessions the gateway has open, as the Agents page and
@@ -72,15 +72,18 @@ export function ackBg(key: string, since: number) {
   }
 }
 
-// What a herdr agent's status is told as, with what it left running: done
-// or idle with subagents out works on; out for over BG_STALE, done, until
-// looked at here. (While that is read for, as it is: not marked seen
-// meanwhile, see AgentsChat; it moves only if it works on.)
-function withBg(key: string, a: HerdrAgent, known: AgentStatus, now: number): { status: AgentStatus; bg?: AgentRow['bg'] } {
+// What a herdr agent's status is told as, with what it left running:
+// - Unseen 'done' stays 'done' with bg: 'running' so finished results are never
+//   hidden behind background work until the user views them (-> 'idle').
+// - Seen 'idle' stays 'idle' with bg: 'running' so consumers surface it as
+//   background running.
+// - Out for over BG_STALE: 'done' + 'stale' until acknowledged on this device,
+//   then 'idle' + 'stale'.
+export function withBg(key: string, a: HerdrAgent, known: AgentStatus, now: number): { status: AgentStatus; bg?: AgentRow['bg'] } {
   if (known !== 'done' && known !== 'idle') return { status: known }
   if (a.bg !== 'running') return { status: known }
   if (a.bg_since && now - a.bg_since > BG_STALE) return bgAcks()[key] === a.bg_since ? { status: 'idle', bg: 'stale' } : { status: 'done', bg: 'stale' }
-  return { status: 'working', bg: 'running' }
+  return { status: known, bg: 'running' }
 }
 
 export const isClaude = (name?: string) => !!name && /claude/i.test(name)
@@ -368,9 +371,9 @@ export interface CountAgentsOpts {
 }
 
 // Single classification rule for whether an agent counts as waiting (needs user),
-// working (actively running or left background subagents/commands running), or
-// finished-unseen ("done"), respecting notifySubagents across all badges, status
-// bars, tabs, and host session summaries.
+// working (actively running, or seen/idle with background subagents/commands), or
+// finished-unseen ("done", including done turns with background work still running),
+// respecting notifySubagents across all badges, status bars, tabs, and host summaries.
 export function classifyAgentState(
   a: HerdrAgent,
   opts: { key: string; lost?: boolean; notifySubagents: SubagentNotifyMode; now: number },
@@ -378,27 +381,30 @@ export function classifyAgentState(
   if (opts.lost) return { waiting: false, working: false, done: false }
   const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
   const eff = withBg(opts.key, a, known, opts.now)
+  const display = resolveAgentDisplayStatus({
+    status: eff.status,
+    bg: eff.bg,
+    cmds: (known === 'done' || known === 'idle') && (a.bg_cmds ?? 0) > 0,
+    tasks: a.bg_agent_list?.map((x) => ({ kind: 'agent', agent: x.agent, live: true })),
+    failed: eff.bg !== 'stale' && eff.status === 'done' ? a.failed : undefined,
+  })
   const isSub = !!a.parent_pane && a.parent_pane !== a.pane_id
-  if (eff.status === 'blocked') {
+  if (display.primary === 'blocked') {
     return { waiting: !(opts.notifySubagents === 'off' && isSub), working: false, done: false }
   }
-  const isWorking =
-    eff.status === 'working' ||
-    ((known === 'done' || known === 'idle') && (a.bg_cmds ?? 0) > 0) ||
-    !!a.bg_agent_list?.some((x) => !!x.agent)
-  if (isWorking) {
-    return { waiting: false, working: true, done: false }
-  }
-  if (eff.status === 'done') {
+  if (display.primary === 'failed' || display.primary === 'done' || (display.primary === 'stale' && eff.status === 'done')) {
     return { waiting: false, working: false, done: !isSub || opts.notifySubagents === 'all' }
+  }
+  if (display.primary === 'working' || display.primary === 'bg') {
+    return { waiting: false, working: true, done: false }
   }
   return { waiting: false, working: false, done: false }
 }
 
 // Single source of truth for global waiting / working agent rows and counts:
 // deduplicates across tabs via listAgents, ignores lost summaries, obeys
-// notifySubagents, and treats done/idle agents with running background work as
-// working (matching agentOrder.ts).
+// notifySubagents, and counts unseen done + background work as done (not
+// working), matching agentOrder.ts.
 export function selectCountedAgents(
   list: SessionInfo[],
   opts?: CountAgentsOpts,

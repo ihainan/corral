@@ -22,18 +22,20 @@ assert.equal(agentStatusMark({ status: 'idle' }), '')
 assert.equal(agentStatusMark({ status: 'unknown' }), '')
 assert.equal(agentStatusMark({}), '')
 
-// 2. Background running: subagents (bg='running', with or without status='working' from withBg)
-//    and background commands (cmds truthy on idle/done/unknown) produce 'bg' (hollow ring).
-assert.equal(agentStatusMark({ status: 'working', bg: 'running' }), 'bg')
+// 2. Background running: idle/unknown with subagents (bg='running') or background
+//    commands (cmds truthy) or CLI subagents produce 'bg' (hollow ring).
+//    Unseen 'done' and active 'working' keep their own higher-priority marks.
+assert.equal(agentStatusMark({ status: 'working', bg: 'running' }), 'working')
 assert.equal(agentStatusMark({ status: 'idle', bg: 'running' }), 'bg')
-assert.equal(agentStatusMark({ status: 'done', bg: 'running' }), 'bg')
+assert.equal(agentStatusMark({ status: 'done', bg: 'running' }), 'done')
 assert.equal(agentStatusMark({ status: 'idle', cmds: { n: 1 } }), 'bg')
-assert.equal(agentStatusMark({ status: 'done', cmds: { n: 2 } }), 'bg')
+assert.equal(agentStatusMark({ status: 'done', cmds: { n: 2 } }), 'done')
 assert.equal(agentStatusMark({ status: 'unknown', cmds: true }), 'bg')
 assert.equal(agentStatusMark({ status: 'idle', cmds: { n: 0 } }), '')
-// An agent CLI run as a background command (UI item 50) counts as background work too;
-// a plain command task without an agent CLI does not, and working still wins over it.
-assert.equal(agentStatusMark({ status: 'done', tasks: [{ kind: 'agent', agent: 'agy' }] }), 'bg')
+// An agent CLI run as a background command (UI item 50) counts as background work
+// once the turn is seen (idle/unknown); done and working keep priority over it.
+assert.equal(agentStatusMark({ status: 'done', tasks: [{ kind: 'agent', agent: 'agy' }] }), 'done')
+assert.equal(agentStatusMark({ status: 'idle', tasks: [{ kind: 'agent', agent: 'agy' }] }), 'bg')
 assert.equal(agentStatusMark({ status: 'unknown', tasks: [{ kind: 'agent', agent: 'claude' }] }), 'bg')
 assert.equal(agentStatusMark({ status: 'done', tasks: [{ kind: 'agent' }] }), 'done')
 assert.equal(agentStatusMark({ status: 'working', tasks: [{ kind: 'agent', agent: 'codex' }] }), 'working')
@@ -43,12 +45,12 @@ assert.equal(agentStatusMark({ status: 'idle', cmds: false }), '')
 assert.equal(agentStatusMark({ status: 'done', bg: 'stale' }), 'stale')
 assert.equal(agentStatusMark({ status: 'idle', bg: 'stale' }), 'stale')
 
-// 4. Failed unseen turn ('done' + !bg + failed) produces 'failed', taking precedence over cmds.
+// 4. Failed unseen turn ('done' + !stale + failed) produces 'failed', taking precedence over bg/cmds.
 assert.equal(agentStatusMark({ status: 'done', failed: 'rate_limit' }), 'failed')
 assert.equal(agentStatusMark({ status: 'done', failed: 'server_error', cmds: { n: 1 } }), 'failed')
-// Once seen ('idle') or while bg subagents are still tracked, failed does not trigger 'failed'.
+// Once seen ('idle'), failed does not trigger 'failed'; bg='running' still shows 'failed' on unseen done, while stale keeps 'stale'.
 assert.equal(agentStatusMark({ status: 'idle', failed: 'rate_limit' }), '')
-assert.equal(agentStatusMark({ status: 'done', bg: 'running', failed: 'rate_limit' }), 'bg')
+assert.equal(agentStatusMark({ status: 'done', bg: 'running', failed: 'rate_limit' }), 'failed')
 assert.equal(agentStatusMark({ status: 'done', bg: 'stale', failed: 'rate_limit' }), 'stale')
 
 // 5. Blocked (waiting for the user) always takes precedence over bg / stale / cmds.
