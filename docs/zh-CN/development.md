@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:305e007e78ef -->
+<!-- i18n-source: docs/development.md sha256:23df9b7b5d4b -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -135,3 +135,5 @@ Corral 在多个模块中解析 Claude Code、Codex、Antigravity CLI 与 Devin 
 ## 发布与 CI Go 工具链
 
 `go.mod` 指定了最低 Go 版本（`1.26.0`），而 CI 与发布工作流（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）通过 `actions/setup-go`（`go-version: '1.27.x'`、`check-latest: true`）安装该次版本线的最新补丁版，而非锁定在 `go.mod` 的精确补丁号。发布构建在编译发布产物前会先运行 `govulncheck ./...`，检测到任何可达漏洞即失败；同时生成 `SHA256SUMS` 并通过 `actions/attest-build-provenance` 发布 SLSA 构建来源证明。
+
+在 `.github/workflows/ci.yml` 中，`internal/web` 包的常规 Go 测试与 `-race` 竞态测试各拆分为 4 个并行分片作业（`test-web-0` 至 `test-web-3` 以及 `race-web-0` 至 `race-web-3`，由 `scripts/ci-web-shard.sh` 驱动），其余 Go 包及非 `internal/web` 检查由 `test-rest`（`make check-rest`）和 `race-rest`（`scripts/ci-go-rest.sh`）执行，与 `lint`、`vulncheck` 并行运行。汇总作业保持必需状态检查名称（`test`、`race`、`vulncheck`）不变，任一依赖作业未成功即失败，并核对每组 4 个分片枚举出的测试清单 SHA-256 摘要一致。本地开发仍按原有方式使用 `make check`、`make test` 与 `make race`。
