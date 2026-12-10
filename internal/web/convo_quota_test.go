@@ -750,20 +750,23 @@ func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
 		}
 	}
 
-	// 1. /usage and /credits run in parallel: two 300ms calls finish well under 600ms,
-	//    preserve usage-then-credits output order, and clean up temp files.
-	parallelScript := "#!/bin/sh\nsleep 0.3\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	// 1. /usage and /credits run in parallel, preserve usage-then-credits output
+	//    order, and clean up temp files. Shown without a clock: each call marks
+	//    that it started and waits for the other's mark before it answers, so
+	//    run one after the other the first waits in vain, gives up (10s) and
+	//    leaves "serial" behind. (A <550ms bound on two 300ms calls failed under
+	//    load on the build server — 593ms, 12-10.)
+	meet := t.TempDir()
+	parallelScript := "#!/bin/sh\nn=$(printf '%s' \"$2\" | tr -d /)\n: > '" + meet + "'/started.$n\ni=0\nwhile [ ! -e '" + meet + "'/started.usage ] || [ ! -e '" + meet + "'/started.credits ]; do\n  i=$((i+1))\n  if [ $i -gt 200 ]; then : > '" + meet + "'/serial; exit 3; fi\n  sleep 0.05\ndone\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(parallelScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	out, err := runCmd()
-	elapsed := time.Since(start)
+	if _, serr := os.Stat(filepath.Join(meet, "serial")); serr == nil {
+		t.Fatalf("expected /usage and /credits to run in parallel: one waited 10s for the other to start")
+	}
 	if err != nil {
 		t.Fatalf("parallel run failed: %v", err)
-	}
-	if elapsed >= 550*time.Millisecond {
-		t.Fatalf("expected /usage and /credits to run in parallel (<550ms), took %v", elapsed)
 	}
 	if q, ok := quotaOfAgyUsage(out, time.Now()); !ok || !q.Known || q.Plan != "Google AI Pro" {
 		t.Fatalf("parallel output parse failed: ok=%v q=%+v out=%q", ok, q, out)

@@ -45,7 +45,7 @@ Hosts need nothing but SSH. The agent workbench works on Linux hosts, with agent
 - **Every agent in one list** — Agents across all hosts and sessions, waiting ones first, subagents nested under their parent, background commands tracked.
 - **Readable conversations** — Each agent's log rendered as turns: formatted answers, collapsed tool calls, per-turn file changes and diffs, search, and Markdown export.
 - **Answers without the terminal** — Send prompts, approve commands, answer questions, queue or broadcast messages, stop a turn, and switch models or permission modes.
-- **Review beside the conversation** — Git branch, uncommitted and base-branch diffs with line comments sent back to the agent, pull request status, tasks, context, and cost.
+- **Review beside the conversation** — Git branch, read-only git worktree recognition (pick existing worktrees, inspect linked worktree status, and filter history across checkouts), uncommitted and base-branch diffs with line comments sent back to the agent, pull request status, tasks, context, and cost.
 - **A full terminal as well** — Persistent `herdr` and `tmux` sessions in tabs, an SFTP file browser, port forwarding, VS Code in the browser, and jump hosts.
 - **Phones and tablets** — A touch key bar and gestures, voice dictation, and an installable app whose Web Push alerts open the waiting agent.
 - **Teams** — Accounts with OpenID Connect SSO and TOTP, per-user hosts and keys, administrator policies, session recording, and an audit log.
@@ -136,7 +136,7 @@ See [Configuration](docs/configuration.md) for the complete reference.
 - [Deployment](docs/deployment.md) — Docker, Docker Compose, reverse proxy, multiple domains, forwarded ports, VS Code, and session restoration.
 - [Configuration](docs/configuration.md) — Complete reference of all `CORRAL_*` environment variables, defaults, validation rules, and Admin System Settings precedence.
 - [Operations](docs/operations.md) — Backup and restore (SQLite WAL + master key), upgrades and one-way migrations, troubleshooting, and running without Docker (`systemd`).
-- [Host Requirements and Capabilities](docs/hosts.md) — Target host prerequisites (`/proc`, `herdr`, `tmux`, `python3`/`sqlite3`), `herdr` vs `tmux` vs plain shell capability matrix, and unsupported scenarios.
+- [Host Requirements and Capabilities](docs/hosts.md) — Target host prerequisites (`/proc`, `herdr`, `tmux`, `python3`/`sqlite3`), `herdr` vs `tmux` vs plain shell capability matrix, tested agent versions, and unsupported scenarios.
 - [Architecture](docs/architecture.md) — System components, Browser ↔ Gateway ↔ Host data flow, Mermaid diagram, and codebase guide for contributors.
 - [Security](docs/security.md) — Trust model, credential encryption, network exposure (including Tailscale), `corrald` guarantees, FAQ, and known limitations.
 - [Single Sign-On](docs/single-sign-on.md) — OpenID Connect setup, account linking, group mapping, back-channel logout, and a Keycloak example.

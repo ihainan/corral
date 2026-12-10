@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/ccmock/proj
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  平台数据 ✔   收藏   Submit
+
+  │ 繁星没有「收藏」功能。要不要新增一个「收藏」（文章页一个按钮，「我的」里能看到收藏列表），并作
+  │ 为推荐信号？
+  ❯ 1. 不加，有「有用」就够
+       保持现状
+    2. 加收藏
+       新增按钮
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+
+
+

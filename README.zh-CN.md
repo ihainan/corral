@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:c75dd2762eb4 -->
+<!-- i18n-source: README.md sha256:74851d43e236 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -46,7 +46,7 @@ Corral 是自托管的 Web 网关，面向你通过 SSH 运行的编程智能体
 - **全部智能体集中在一个列表**——汇总所有主机与会话中的智能体，等待处理的排在最前，子智能体嵌套在父智能体下，并追踪后台命令。
 - **可读的对话**——按轮次呈现每个智能体的日志：格式化的回答、折叠的工具调用、每轮的文件改动与差异、会话内搜索及 Markdown 导出。
 - **无需进入终端即可回复**——发送提示词、批准命令、回答提问、排队或群发消息、停止当前轮次，以及切换模型与权限模式。
-- **在对话旁审查改动**——Git 分支、未提交与相对基准分支的差异（行级评审意见可发回给智能体）、拉取请求状态、任务清单、上下文与费用。
+- **在对话旁审查改动**——Git 分支、只读 git worktree 识别（新建时选择已有 worktree、会话信息展示独立 worktree 与跨检出筛选历史对话）、未提交与相对基准分支的差异（行级评审意见可发回给智能体）、拉取请求状态、任务清单、上下文与费用。
 - **完整的终端**——以标签页保持 `herdr` 与 `tmux` 持久会话，提供 SFTP 文件浏览、端口转发、浏览器内 VS Code 与跳板机。
 - **手机与平板**——触控按键栏与手势、语音输入，可安装为应用，Web Push 提醒可直达等待中的智能体。
 - **团队使用**——支持 OpenID Connect 单点登录与 TOTP 的账户、按用户隔离的主机与密钥、管理员策略、会话录像与审计日志。
@@ -137,7 +137,7 @@ volumes:
 - [部署指南](docs/zh-CN/deployment.md)——Docker、Docker Compose、反向代理、多域名、端口转发、VS Code 与会话恢复。
 - [配置参考](docs/zh-CN/configuration.md)——全部 `CORRAL_*` 环境变量、默认值、校验规则与系统设置优先级。
 - [运维指南](docs/zh-CN/operations.md)——备份与恢复（SQLite WAL 与主密钥）、升级与单向迁移、故障排查及非 Docker 部署（`systemd`）。
-- [主机要求与能力](docs/zh-CN/hosts.md)——目标主机前提条件（`/proc`、`herdr`、`tmux`、`python3`/`sqlite3`）、`herdr` / `tmux` / 普通 shell 能力对比及不支持的场景。
+- [主机要求与能力](docs/zh-CN/hosts.md)——目标主机前提条件（`/proc`、`herdr`、`tmux`、`python3`/`sqlite3`）、`herdr` / `tmux` / 普通 shell 能力对比、经过测试的智能体版本及不支持的场景。
 - [架构说明](docs/zh-CN/architecture.md)——系统组件、浏览器 ↔ 网关 ↔ 主机数据流、Mermaid 架构图及贡献者代码导航。
 - [安全说明](docs/zh-CN/security.md)——信任模型、凭据加密、网络暴露（含 Tailscale）、`corrald` 安全保障、常见问题与已知限制。
 - [单点登录](docs/zh-CN/single-sign-on.md)——OpenID Connect 配置、账户关联、用户组映射、后端通道登出与 Keycloak / Google Workspace 示例。

@@ -38,10 +38,10 @@ export type AskScreen =
       own?: number
       multi: boolean // ticks
       beside: boolean // previews beside: a number only moves the cursor
-      submit?: { cursor: boolean } // (a choice of many) the line that goes on
+      submit?: { cursor: boolean; label?: string } // (a choice of many) the line that goes on ("Submit" or "Next")
       partial?: boolean // header/question or some choices scrolled off (matched against the log only)
     }
-  | { kind: 'review'; answers: { question: string; answer: string }[]; incomplete: boolean; options: ScreenOption[] }
+  | { kind: 'review'; answers: { question: string; answer: string }[]; incomplete: boolean; compact?: boolean; options: ScreenOption[] }
   | { kind: 'plan'; options: ScreenOption[] }
   | { kind: 'unknown' }
 
@@ -51,8 +51,10 @@ const chatLine = /^\s*(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const loneTabLine = /^\s*[☐☒]\s+\S.*$/
-const isMultiTabLine = (l: string) => multiTabLine.test(l) || submitTabLine.test(l)
-const isTabLine = (l: string) => isMultiTabLine(l) || loneTabLine.test(l)
+const newMultiTabLine = /^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$/
+const newLoneTabLine = /^[ \t]*Ask[ \t]+·[ \t]+\S.*$/
+const isMultiTabLine = (l: string) => multiTabLine.test(l) || submitTabLine.test(l) || newMultiTabLine.test(l)
+const isTabLine = (l: string) => isMultiTabLine(l) || loneTabLine.test(l) || newLoneTabLine.test(l)
 
 // The dialog's own tab bar, above the hint. Claude Code draws a rule right
 // over it, a lone question's "☐ Header" too (seen on 2.1.312 and 2.1.330),
@@ -74,18 +76,39 @@ function findTabTop(lines: string[], hint: number): number {
   const endsBetween = (a: number, b: number, choices: boolean) =>
     lines.slice(a + 1, b).some((l) => isRuleLine(l) || isBoxTopLine(l) || /^\s*Review your answers\s*$/.test(l) || isAskKeyHintLine(l) || (choices && optionLine.test(besideAt(l))))
   const under = latest((l, i) => isTabLine(l) && ruled(i))
-  const bar = latest((l) => multiTabLine.test(l))
+  const bar = latest((l) => multiTabLine.test(l) || newMultiTabLine.test(l))
   if (under >= 0) return bar > under && endsBetween(under, bar, false) ? bar : under
   const top = latest((l) => isTabLine(l))
   if (bar < 0 || bar === top) return top
   return endsBetween(bar, top, true) ? top : bar
 }
-const ownLabel = /^Type something\.?$/
+const ownLabel = /^Type something(?:\s+else)?\.?$/i
 const cjk = /[\u3000-\u9fff\uff00-\uffef]/
 const joinWrapped = (a: string, b: string) => (!a ? b : cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b)
 
+function stripTrailingTabCheck(s: string): { label: string; answered: boolean } {
+  const t = s.trim()
+  const m = /^(.*?)[ \t]+[✔✓]$/.exec(t)
+  if (m) return { label: m[1].trim(), answered: true }
+  return { label: t, answered: false }
+}
+
 // Parse tab labels without splitting on "✔" inside a label such as "Color ✔ dark".
 function parseTabs(line: string): { label: string; answered: boolean }[] {
+  const s = line.trim()
+  if (newLoneTabLine.test(s)) {
+    const rest = s.replace(/^Ask[ \t]+·[ \t]+/, '')
+    const tab = stripTrailingTabCheck(rest)
+    return tab.label ? [tab] : []
+  }
+  if (newMultiTabLine.test(s)) {
+    const body = s.replace(/^Ask[ \t]{2,}/, '').replace(/[ \t]{2,}Submit$/, '').trim()
+    if (!body) return []
+    return body
+      .split(/[ \t]{2,}/)
+      .map(stripTrailingTabCheck)
+      .filter((t) => !!t.label)
+  }
   const re = /\s{2,}[☐☒☑]/.test(line)
     ? /([☐☒☑])\s+(\S.*?)(?=\s{2,}[☐☒☑]|\s+[✔✓]\s+Submit(?:\s+→)?\s*$|\s+→\s*$|\s*$)/g
     : /([☐☒☑])\s+(\S.*?)(?=\s+[☐☒☑]|\s+[✔✓]\s+Submit(?:\s+→)?\s*$|\s+→\s*$|\s*$)/g
@@ -140,7 +163,7 @@ function options(lines: string[], beside = false): ScreenOption[] {
         words &&
         !/^[\u2500-\u257f]/.test(words) &&
         !isPreviewCutLine(words) &&
-        !/^(?:❯\s*)?Submit$/.test(words) &&
+        !/^(?:❯\s*)?(?:Submit|Next)$/.test(words) &&
         !/^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) &&
         !/^Notes: press n/.test(words) &&
         !isScrollHint(words) &&
@@ -171,7 +194,7 @@ function described(lines: string[]): ScreenOption[] {
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || isScrollHint(l) || isPreviewCutLine(words) || l.search(/\S/) <= indent) continue
+    if (!last || !words || /^(❯\s*)?(?:Submit|Next)$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || isScrollHint(l) || isPreviewCutLine(words) || l.search(/\S/) <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
   }
   return out
@@ -230,50 +253,158 @@ export interface AskScreenFailure {
   lineText: string
 }
 
-const isQuestionHintAt = (lines: string[], i: number) =>
-  /Enter to (?:select|submit)/i.test(lines[i]) &&
-  /(?:navigate|Space to toggle)/i.test(lines[i] + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? ''))
+const isQuestionHintAt = (lines: string[], i: number) => {
+  const l = lines[i]
+  if (!l || l.includes('❯')) return false
+  if (!/(?:Enter to (?:select|submit|confirm)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to navigate)/i.test(l)) return false
+  const win = l + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? '')
+  return /(?:Enter to (?:select|submit|confirm)|Space to toggle)/i.test(win) && /(?:to navigate|Space to toggle)/i.test(win)
+}
+
+function parseCompactReviewLine(l: string): { header: string; answer: string } | null {
+  const t = l.trim()
+  if (!t || /^[●⏺•→↳]|^->/.test(t)) return null
+  const idx = t.indexOf(':')
+  if (idx <= 0 || idx + 1 >= t.length) return null
+  if (t[idx + 1] !== ' ' && t[idx + 1] !== '\t') return null
+  const header = t.slice(0, idx).replace(/\s+/g, ' ').trim()
+  const answer = t.slice(idx + 1).replace(/\s+/g, ' ').trim()
+  if (!header || !answer || [...header].length > 48) return null
+  return { header, answer }
+}
 
 // Parse Claude Code's "Review your answers" page, which may appear with or
 // without "Ready to submit your answers?", with a leading "│" gutter and
 // multi-line wrapped questions/answers, scroll notes ("↑ 1 more line"), and
 // either no footer or known "Enter to select · ... · Esc to cancel" hints
-// plus decorative borders.
+// plus decorative borders. Also parses Claude Code 2.1.340+ compact review
+// pages ("Ask  <tabs>  Submit" + "<Header>:  <Answer>" rows + Submit/Cancel).
 function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'review' }> | null; fail?: AskScreenFailure } {
   const review = lines.findLastIndex((l) => /^\s*Review your answers\s*$/.test(l))
-  if (review < 0) return { screen: null }
-  const rest = lines.slice(review + 1)
-  // (A tab bar after "Review your answers" belongs to a newer question drawn below an old review in scrollback.)
-  if (rest.some((l) => isTabLine(l))) return { screen: null }
-  const ready = rest.findIndex((l) => /Ready to submit your answers\?/.test(l))
-  const firstOpt = rest.findIndex((l, i) => i > ready && optionLine.test(besideAt(l)))
-  if (firstOpt < 0) return { screen: null, fail: { rule: 'review_no_options', lineIndex: review, lineText: lines[review] } }
-  const summaryEnd = ready >= 0 ? ready : firstOpt
-  // Any divider rule between "Review your answers" and the menu means another
-  // dialog (such as a permission prompt) started below a stale review summary.
-  const ruleBetween = rest.slice(0, firstOpt).findIndex((l) => isRuleLine(l) || isBoxTopLine(l))
-  if (ruleBetween >= 0) {
-    return {
-      screen: null,
-      fail: { rule: 'review_rule_before_menu', lineIndex: review + 1 + ruleBetween, lineText: rest[ruleBetween] },
-    }
-  }
-  if (ready >= 0) {
-    const badAfterReady = rest.slice(ready + 1, firstOpt).findIndex((l) => l.trim() && !isScrollHint(l) && !isBoxLine(l))
-    if (badAfterReady >= 0) {
-      const idx = ready + 1 + badAfterReady
+  if (review >= 0) {
+    const rest = lines.slice(review + 1)
+    // (A tab bar after "Review your answers" belongs to a newer question drawn below an old review in scrollback.)
+    if (rest.some((l) => isTabLine(l))) return parseCompactReview(lines)
+    const ready = rest.findIndex((l) => /Ready to submit your answers\?/.test(l))
+    const firstOpt = rest.findIndex((l, i) => i > ready && optionLine.test(besideAt(l)))
+    if (firstOpt < 0) return { screen: null, fail: { rule: 'review_no_options', lineIndex: review, lineText: lines[review] } }
+    const summaryEnd = ready >= 0 ? ready : firstOpt
+    // Any divider rule between "Review your answers" and the menu means another
+    // dialog (such as a permission prompt) started below a stale review summary.
+    const ruleBetween = rest.slice(0, firstOpt).findIndex((l) => isRuleLine(l) || isBoxTopLine(l))
+    if (ruleBetween >= 0) {
       return {
         screen: null,
-        fail: { rule: 'review_unexpected_between_ready_and_menu', lineIndex: review + 1 + idx, lineText: rest[idx] },
+        fail: { rule: 'review_rule_before_menu', lineIndex: review + 1 + ruleBetween, lineText: rest[ruleBetween] },
       }
     }
+    if (ready >= 0) {
+      const badAfterReady = rest.slice(ready + 1, firstOpt).findIndex((l) => l.trim() && !isScrollHint(l) && !isBoxLine(l))
+      if (badAfterReady >= 0) {
+        const idx = ready + 1 + badAfterReady
+        return {
+          screen: null,
+          fail: { rule: 'review_unexpected_between_ready_and_menu', lineIndex: review + 1 + idx, lineText: rest[idx] },
+        }
+      }
+    }
+    const after = rest.slice(firstOpt)
+    const opts = options(after)
+    const last = after.findLastIndex((l) => optionLine.test(besideAt(l)))
+    if (!whole(opts)) {
+      return { screen: null, fail: { rule: 'review_bad_options', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
+    }
+    const tail = checkDecorativeTail(after.slice(last + 1))
+    if (!tail.ok) {
+      const failOff = tail.failOffset ?? 0
+      return {
+        screen: null,
+        fail: {
+          rule: 'review_bad_tail',
+          lineIndex: review + 1 + firstOpt + last + 1 + failOff,
+          lineText: tail.failLine ?? '',
+        },
+      }
+    }
+    const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
+    if (ready < 0 && !isSubmitMenu) {
+      return { screen: null, fail: { rule: 'review_not_submit_menu', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
+    }
+
+    const summary = rest.slice(0, summaryEnd)
+    const answers: { question: string; answer: string }[] = []
+    let cur: { question: string; answer: string; mode: 'q' | 'a' } | null = null
+    let blankSeen = false
+    const flush = () => {
+      if (cur && cur.question && cur.answer) answers.push({ question: cur.question, answer: cur.answer })
+      cur = null
+    }
+    for (let sIdx = 0; sIdx < summary.length; sIdx++) {
+      const raw = summary[sIdx]
+      if (isBlankLine(raw)) {
+        blankSeen = true
+        continue
+      }
+      const hasBar = /^\s*\u2502/.test(raw)
+      const indent = raw.search(/\S/)
+      const l = stripBar(raw)
+      if (!l) {
+        blankSeen = true
+        continue
+      }
+      if (isScrollHint(raw)) {
+        blankSeen = false
+        continue
+      }
+      if (/not answered all questions/i.test(l)) {
+        flush()
+        blankSeen = true
+        continue
+      }
+      const q = /^[●•]\s+(.*\S)\s*$/.exec(l)
+      if (q) {
+        flush()
+        cur = { question: q[1], answer: '', mode: 'q' }
+        blankSeen = false
+        continue
+      }
+      const a = /^→\s+(.*\S)\s*$/.exec(l)
+      if (a && cur) {
+        cur.answer = a[1]
+        cur.mode = 'a'
+        blankSeen = false
+        continue
+      }
+      if (cur && !blankSeen && (hasBar || indent >= 2)) {
+        if (cur.mode === 'q') cur.question = joinWrapped(cur.question, l)
+        else cur.answer = joinWrapped(cur.answer, l)
+        continue
+      }
+      // Unrecognized text inside the summary region (e.g. a subsequent permission
+      // dialog below a stale review) disqualifies this as a review screen.
+      return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: review + 1 + sIdx, lineText: raw } }
+    }
+    flush()
+    const incomplete = summary.some((l) => /not answered all questions/i.test(l))
+    return { screen: { kind: 'review', answers, incomplete, options: opts } }
   }
+  return parseCompactReview(lines)
+}
+
+function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'review' }> | null; fail?: AskScreenFailure } {
+  const tabIdx = lines.findLastIndex((l) => newMultiTabLine.test(l))
+  if (tabIdx < 0) return { screen: null }
+  const rest = lines.slice(tabIdx + 1)
+  if (rest.some((l) => isTabLine(l))) return { screen: null }
+  const firstOpt = rest.findIndex((l) => optionLine.test(besideAt(l)))
+  if (firstOpt < 0) return { screen: null }
+  if (rest.slice(0, firstOpt).some((l) => isRuleLine(l) || isBoxTopLine(l))) return { screen: null }
   const after = rest.slice(firstOpt)
   const opts = options(after)
   const last = after.findLastIndex((l) => optionLine.test(besideAt(l)))
-  if (!whole(opts)) {
-    return { screen: null, fail: { rule: 'review_bad_options', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
-  }
+  if (!whole(opts)) return { screen: null }
+  const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
+  if (!isSubmitMenu) return { screen: null }
   const tail = checkDecorativeTail(after.slice(last + 1))
   if (!tail.ok) {
     const failOff = tail.failOffset ?? 0
@@ -281,24 +412,14 @@ function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'rev
       screen: null,
       fail: {
         rule: 'review_bad_tail',
-        lineIndex: review + 1 + firstOpt + last + 1 + failOff,
+        lineIndex: tabIdx + 1 + firstOpt + last + 1 + failOff,
         lineText: tail.failLine ?? '',
       },
     }
   }
-  const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-  if (ready < 0 && !isSubmitMenu) {
-    return { screen: null, fail: { rule: 'review_not_submit_menu', lineIndex: review + 1 + firstOpt, lineText: rest[firstOpt] } }
-  }
-
-  const summary = rest.slice(0, summaryEnd)
+  const summary = rest.slice(0, firstOpt)
   const answers: { question: string; answer: string }[] = []
-  let cur: { question: string; answer: string; mode: 'q' | 'a' } | null = null
   let blankSeen = false
-  const flush = () => {
-    if (cur && cur.question && cur.answer) answers.push({ question: cur.question, answer: cur.answer })
-    cur = null
-  }
   for (let sIdx = 0; sIdx < summary.length; sIdx++) {
     const raw = summary[sIdx]
     if (isBlankLine(raw)) {
@@ -312,41 +433,25 @@ function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'rev
       blankSeen = true
       continue
     }
-    if (isScrollHint(raw)) {
+    if (isScrollHint(raw) || isBoxLine(raw)) continue
+    const parsed = parseCompactReviewLine(l)
+    if (parsed) {
+      answers.push({ question: parsed.header, answer: parsed.answer })
       blankSeen = false
       continue
     }
-    if (/not answered all questions/i.test(l)) {
-      flush()
-      blankSeen = true
+    if (answers.length > 0 && !blankSeen && (hasBar || indent >= 2)) {
+      const prev = answers[answers.length - 1]
+      prev.answer = joinWrapped(prev.answer, l)
       continue
     }
-    const q = /^[●•]\s+(.*\S)\s*$/.exec(l)
-    if (q) {
-      flush()
-      cur = { question: q[1], answer: '', mode: 'q' }
-      blankSeen = false
-      continue
-    }
-    const a = /^→\s+(.*\S)\s*$/.exec(l)
-    if (a && cur) {
-      cur.answer = a[1]
-      cur.mode = 'a'
-      blankSeen = false
-      continue
-    }
-    if (cur && !blankSeen && (hasBar || indent >= 2)) {
-      if (cur.mode === 'q') cur.question = joinWrapped(cur.question, l)
-      else cur.answer = joinWrapped(cur.answer, l)
-      continue
-    }
-    // Unrecognized text inside the summary region (e.g. a subsequent permission
-    // dialog below a stale review) disqualifies this as a review screen.
-    return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: review + 1 + sIdx, lineText: raw } }
+    return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: tabIdx + 1 + sIdx, lineText: raw } }
   }
-  flush()
-  const incomplete = summary.some((l) => /not answered all questions/i.test(l))
-  return { screen: { kind: 'review', answers, incomplete, options: opts } }
+  if (!answers.length) {
+    return { screen: null, fail: { rule: 'review_empty_summary', lineIndex: tabIdx, lineText: lines[tabIdx] } }
+  }
+  const incomplete = answers.some((a) => /^Not answered$/i.test(a.answer.trim()))
+  return { screen: { kind: 'review', answers, incomplete, compact: true, options: opts } }
 }
 
 export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {
@@ -359,7 +464,8 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
   let bestFail: AskScreenFailure | undefined = reviewed.fail
 
   // (The key hints, last: wrapped on a narrow screen, followed only by decorative chrome.)
-  const hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
+  let hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
+  while (hint > 0 && isQuestionHintAt(lines, hint - 1)) hint--
   // A question: its tabs (or a lone one's header), the question, its choices
   // to the rule above "Chat about this", the key hints last. On a narrow pane
   // the dialog may scroll, clipping the header/question and/or some choices:
@@ -527,11 +633,14 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             opts = opts.slice(0, -1)
           }
           const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-          if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) {
+          if (isSubmitMenu && (top < 0 || newMultiTabLine.test(lines[top]) || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) {
             bestFail = bestFail ?? { rule: 'ask_submit_menu_without_review', lineIndex: optEnd, lineText: lines[optEnd] }
           } else {
-            const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(besideAt(l)))
-            const subCursor = !!sub && /❯/.test(besideAt(sub))
+            const sub = optBlock.find((l) => /^\s*(❯\s*)?(Submit|Next)\s*$/.test(besideAt(l)))
+            const subMatch = sub ? /^\s*(❯\s*)?(Submit|Next)\s*$/.exec(besideAt(sub)) : null
+            const subCursor = !!subMatch && !!subMatch[1]
+            const subLabel = subMatch?.[2]
+            const submitInfo = sub ? { cursor: subCursor, ...(subLabel && subLabel !== 'Submit' ? { label: subLabel } : {}) } : undefined
 
             let badAfterLastOpt = -1
             if (top < 0 && !besideNow) {
@@ -544,7 +653,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                 for (let k = lastOptIdx + 1; k < optBlock.length; k++) {
                   const l = optBlock[k]
                   const w = l.trim()
-                  if (!w || /^\s*(❯\s*)?Submit\s*$/.test(l) || isScrollHint(l) || isBoxLine(l)) continue
+                  if (!w || /^\s*(❯\s*)?(?:Submit|Next)\s*$/.test(l) || isScrollHint(l) || isBoxLine(l)) continue
                   if (l.search(/\S/) <= lastIndent) {
                     badAfterLastOpt = optEnd - (optBlock.length - 1 - k)
                     break
@@ -577,7 +686,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                       ...(own ? { own } : {}),
                       multi,
                       beside: besideNow,
-                      ...(sub ? { submit: { cursor: subCursor } } : {}),
+                      ...(submitInfo ? { submit: submitInfo } : {}),
                       partial: true,
                     },
                   }
@@ -598,7 +707,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                     ...(own ? { own } : {}),
                     multi,
                     beside: besideNow,
-                    ...(sub ? { submit: { cursor: subCursor } } : {}),
+                    ...(submitInfo ? { submit: submitInfo } : {}),
                   },
                 }
               }

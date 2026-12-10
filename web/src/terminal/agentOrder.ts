@@ -62,6 +62,7 @@ export interface ConvoListRow {
   parentKey?: string // agentKey of confirmed herdr parent within the same server
   lineageSource?: string
   waitKind?: string // when liveStatus === 'blocked', classified wait kind matching askTextData.json
+  worktree?: { label: string; title: string } // linked git worktree label shown on the row's second line when idle/working
   // (how: from a click with ⌘/Ctrl, the middle button or a menu, a new tab; with ⌥/Alt, beside the one shown; double-click, pin.)
   onPick: (how?: 'tab' | 'split' | 'pin') => void
   menu?: () => (MenuItem | null)[] // what else is done with it, from its row's menu (the side list's)

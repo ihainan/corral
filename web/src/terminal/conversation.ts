@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { shouldCarryConvo } from './convoCarry'
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
@@ -1167,6 +1168,18 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     const was = paneSeen.current
     paneSeen.current = pane
     if (was === null || was === pane) return
+    if (was === undefined && pane) {
+      const from = keyOf(sessionId, undefined)
+      const to = keyOf(sessionId, pane)
+      const k = kept.get(from)
+      if (k && !kept.has(to) && shouldCarryConvo(was, pane, k.a.bind?.pane)) {
+        kept.set(to, k)
+        const pr = pendingRenames.get(from)
+        if (pr && !pendingRenames.has(to)) pendingRenames.set(to, pr)
+        const sc = keptScreens.get(from)
+        if (sc && !keptScreens.has(to)) keptScreens.set(to, sc)
+      }
+    }
     poke.current()
   }, [pane])
 

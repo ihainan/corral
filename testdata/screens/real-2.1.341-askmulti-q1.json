@@ -1,0 +1,44 @@
+{
+  "name": "real-2.1.341-askmulti-q1",
+  "description": "Real Claude Code 2.1.341 multi-question AskUserQuestion Q1 single-select with new tab bar",
+  "agent": "claude",
+  "kind": "question",
+  "tabs": [
+    {
+      "label": "Database",
+      "answered": false
+    },
+    {
+      "label": "Features",
+      "answered": false
+    }
+  ],
+  "question": "Which database should the service use?",
+  "options": [
+    {
+      "n": 1,
+      "label": "PostgreSQL",
+      "cursor": true,
+      "desc": "Relational, strong consistency"
+    },
+    {
+      "n": 2,
+      "label": "SQLite",
+      "cursor": false,
+      "desc": "One file, no server"
+    },
+    {
+      "n": 3,
+      "label": "Redis",
+      "cursor": false,
+      "desc": "In memory"
+    },
+    {
+      "n": 4,
+      "label": "Type something else",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

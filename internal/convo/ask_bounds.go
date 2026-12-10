@@ -15,8 +15,10 @@ var (
 	boundsDialogTitle  = regexp.MustCompile(`^[ \t]*[A-Z][A-Za-z0-9 ,-]{2,}\?[ \t]*$`)
 	boundsMultiTab     = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
 	boundsLoneTab      = regexp.MustCompile(`^[ \t]*(?:☐|☒)[ \t]+[^ \t]`)
+	boundsNewMultiTab  = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}[^ \t].*[ \t]{2,}Submit[ \t]*$`)
+	boundsNewLoneTab   = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
 	boundsOptLine      = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
-	boundsSubmitLn     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?Submit[ \t]*$`)
+	boundsSubmitLn     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
 	boundsChatLine     = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd     = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
 	boundsSpinnerLine  = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
@@ -56,6 +58,8 @@ func IsOverlineChrome(plain []string, i int) bool {
 			boundsPromptTop.MatchString(nxt) ||
 			boundsMultiTab.MatchString(nxt) ||
 			boundsLoneTab.MatchString(nxt) ||
+			boundsNewMultiTab.MatchString(nxt) ||
+			boundsNewLoneTab.MatchString(nxt) ||
 			boundsReviewHd.MatchString(nxt) ||
 			boundsDialogTitle.MatchString(nxt)
 	}
@@ -185,7 +189,7 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	}
 	for i := scanStart; i >= limit; i-- {
 		l := lines[i]
-		if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
+		if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsNewMultiTab.MatchString(l) || boundsNewLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
 			break
 		}
 		if m := boundsOptLine.FindStringSubmatch(l); m != nil {
@@ -266,6 +270,28 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			}
 			return top, end, true
 		}
+		// New 2.1.340+ compact review page: "Ask  <tabs>  Submit" + "<Header>: <Answer>" rows.
+		newTabIdx := -1
+		hasColon := false
+		for j := firstOpt - 1; j >= revLimit; j-- {
+			l := lines[j]
+			if strings.Contains(l, "❯") {
+				return 0, 0, false
+			}
+			if IsRuleLine(l) || IsBoxTopLine(l) {
+				break
+			}
+			if boundsNewMultiTab.MatchString(l) {
+				newTabIdx = j
+				break
+			}
+			if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) && strings.Contains(l, ": ") {
+				hasColon = true
+			}
+		}
+		if newTabIdx >= 0 && hasColon {
+			return newTabIdx, end, true
+		}
 	}
 	// (B) AskUserQuestion dialog: anchor the tab bar strictly at the first
 	// non-decorative line under the dialog's top border rule (or at the very top
@@ -296,7 +322,8 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		}
 	}
 	if (hitRule || tabLimit == 0) && firstNonBlank >= 0 && nonBlankCount >= 2 &&
-		(boundsMultiTab.MatchString(lines[firstNonBlank]) || boundsLoneTab.MatchString(lines[firstNonBlank])) {
+		(boundsMultiTab.MatchString(lines[firstNonBlank]) || boundsLoneTab.MatchString(lines[firstNonBlank]) ||
+			boundsNewMultiTab.MatchString(lines[firstNonBlank]) || boundsNewLoneTab.MatchString(lines[firstNonBlank])) {
 		return firstNonBlank, end, true
 	}
 	return 0, 0, false

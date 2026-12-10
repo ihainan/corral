@@ -67,7 +67,7 @@ var (
 	menuChoiceHeadRe    = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
 	menuChoiceHeadNumRe = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+`)
 	menuDescribesRe     = regexp.MustCompile(`(?i)to navigate|space to toggle`)
-	menuOwnAnswerRe     = regexp.MustCompile(`^(?:(?:\[[ ✔✓xX]\]\s+)?Type something\.?|Chat about this)$`)
+	menuOwnAnswerRe     = regexp.MustCompile(`(?i)^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$`)
 	menuCheckboxRe      = regexp.MustCompile(`^\[[ ✔✓xX]\]\s+`)
 	menuNumPrefixRe     = regexp.MustCompile(`^[1-9][.)]\s+`)
 	menuCodexHintRe     = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
@@ -90,7 +90,7 @@ var (
 	menuNotesContRe    = regexp.MustCompile(`(?i)^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$`)
 	menuChatFooterRe   = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
 	menuChatRowRe      = regexp.MustCompile(`(?i)^\s*(?:❯\s+)?Chat about this\s*$`)
-	menuSubmitRowRe    = regexp.MustCompile(`^(?:\s*(❯)\s+|\s+)Submit\s*$`)
+	menuSubmitRowRe    = regexp.MustCompile(`^(?:\s*(❯)\s+|\s+)(Submit|Next)\s*$`)
 	menuAskFooterCueRe = regexp.MustCompile(`(?i)\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b`)
 )
 
@@ -498,7 +498,7 @@ func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 		if hasDescribes {
 			if q, ok := parseNumberedChoiceMenu(lines, true, false); ok {
 				for _, o := range q.Options {
-					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" {
+					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
 						return q, true
 					}
 				}
@@ -635,7 +635,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 						if sel {
 							marked++
 						}
-						rows = append([]row{{text: "Submit", selected: sel, submit: true}}, rows...)
+						rows = append([]row{{text: sm[2], selected: sel, submit: true}}, rows...)
 						seenSubmit = true
 						continue
 					}
@@ -707,9 +707,13 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			if r.selected {
 				selIdx = i
 			}
+			lbl := r.text
+			if lbl == "" {
+				lbl = "Submit"
+			}
 			opts[i] = MenuOption{
-				Target:   "Submit",
-				Label:    "Submit",
+				Target:   lbl,
+				Label:    lbl,
 				Selected: r.selected,
 			}
 			continue
@@ -1204,6 +1208,11 @@ func StepSemanticKey(
 	wantIdx := curSem.SelectedIndex
 	var wantChecked []int
 
+	curOnOwn := curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) &&
+		semOwnTypeRe.MatchString(curSem.Options[curSem.SelectedIndex].Label)
+	curOnSubmit := curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) &&
+		curSem.Options[curSem.SelectedIndex].IsSubmit
+
 	switch normKey {
 	case "down":
 		if curSem.SelectedIndex+1 >= len(curSem.Options) {
@@ -1220,11 +1229,17 @@ func StepSemanticKey(
 		wantIdx = curSem.SelectedIndex - 1
 		wantChecked = curSem.CheckedSet
 	case "space":
-		if curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Checkbox {
+		if curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Checkbox && !curOnOwn {
 			mode = stepModeToggle
 			wantChecked = toggleIntInSortedSet(curSem.CheckedSet, curSem.Options[curSem.SelectedIndex].Number)
 		}
 	case "tab", "shift+tab", "btab", "left", "right":
+		// When cursor is on the free-text "Type something else" row or on the
+		// multi-select "Next"/"Submit" row in 2.1.340+, Left/Right move the
+		// input cursor instead of switching question tabs.
+		if (normKey == "left" || normKey == "right") && (curOnOwn || curOnSubmit) {
+			break
+		}
 		if curSem.Kind == PromptKindClaudeAsk || curSem.Kind == PromptKindClaudeReview {
 			if len(curSem.Tabs) > 1 || (len(curSem.Tabs) >= 1 && curSem.HasSubmitTab) {
 				mode = stepModeTab
@@ -1233,7 +1248,7 @@ func StepSemanticKey(
 	case "esc", "escape":
 		mode = stepModeTerminal
 	default:
-		if d, ok := semanticKeyDigit(normKey); ok {
+		if d, ok := semanticKeyDigit(normKey); ok && !curOnOwn {
 			// Check if this digit corresponds to a checkbox option in multi-select.
 			for _, o := range curSem.Options {
 				if o.Number == d && o.Checkbox {

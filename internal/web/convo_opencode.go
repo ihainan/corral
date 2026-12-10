@@ -183,13 +183,17 @@ if mode == 'find_title':
 sid = sys.argv[3]
 # OpenCode 2 keeps its sessions apart (session_v2, session_message: a row
 # for each message, a step of an answer one, what it holds in it; no part
-# rows), each message read as 1's are: a message row and one for each of
+# rows till 2.5, see P2), each message read as 1's are: a message row and one for each of
 # what it holds, those numbered after it ("prt_" its id's, and where it is
 # in it). With its order (o: 2's own, seq) and how many it holds (np).
 try:
     V2 = c.execute('select 1 from session_v2 where id = ?', (sid,)).fetchone() is not None
 except sqlite3.OperationalError:
     V2 = False
+# (OpenCode 2.5 on: what an answer holds is no longer in its message's
+# content but a row each in session_part, in order (ordinal), shaped as
+# content's items were; its message's content left empty.)
+P2 = V2 and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_part'").fetchone() is not None
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else 0
 sess_dir = ''
@@ -277,6 +281,16 @@ def v2rows(m):
     t = d['time'] if isinstance(d.get('time'), dict) else {}
     o = {'role': m[4], 'time': {'created': num(t.get('created')) or m[1]}}
     held = []
+    up = m[2]  # (when it was last written: a part of it written after it, then)
+    items = d.get('content') or []
+    if P2 and m[4] == 'assistant' and not items:
+        items = []
+        for pr in c.execute('select data, time_updated from session_part where session_id = ? and message_id = ? order by ordinal', (sid, m[0])):
+            try:
+                items.append(json.loads(pr[0]))
+            except ValueError:
+                items.append({})
+            up = max(up, num(pr[1]))
     if m[4] == 'user':
         if isinstance(d.get('text'), str):
             held.append({'type': 'text', 'text': d['text']})
@@ -302,7 +316,7 @@ def v2rows(m):
             else:
                 o['error'] = {'name': str(e.get('type') or 'error')[:200], 'data': {'message': cut(str(e.get('message') or ''), 8192)}}
                 if isinstance(e.get('statusCode'), int): o['error']['data']['statusCode'] = e['statusCode']
-        for it in d.get('content') or []:
+        for it in items:
             if not isinstance(it, dict):
                 continue
             k = it.get('type')
@@ -313,12 +327,12 @@ def v2rows(m):
             else:
                 held.append({'type': 'other'})  # (kept in its place: what follows keeps its number)
     o['np'] = len(held)  # (in what it says too: written over in the same millisecond, fewer, it is read again)
-    rows = [(m[2], 0, m[0], line({'k': 'm', 'id': m[0], 'c': m[1], 'u': m[2], 'o': m[5], 'np': len(held), 'd': json.dumps(o, ensure_ascii=False, separators=(',', ':'))}))]
+    rows = [(up, 0, m[0], line({'k': 'm', 'id': m[0], 'c': m[1], 'u': up, 'o': m[5], 'np': len(held), 'd': json.dumps(o, ensure_ascii=False, separators=(',', ':'))}))]
     for i, h in enumerate(held):
         pid = 'prt_' + m[0][4:] + '%04d' % i
         d = slim(json.dumps(h, ensure_ascii=False))
         if d is not None:
-            rows.append((m[2], 1, pid, line({'k': 'p', 'id': pid, 'm': m[0], 'c': m[1], 'u': m[2], 'd': d})))
+            rows.append((up, 1, pid, line({'k': 'p', 'id': pid, 'm': m[0], 'c': m[1], 'u': up, 'd': d})))
     return rows
 V2M = "select id, time_created, time_updated, data, type, seq from session_message where type in ('user', 'assistant') and "
 def inbox():
@@ -347,7 +361,12 @@ if mode == 'since':
         if known < 0 or c.execute('select count(*) from ' + mt + w, a).fetchone()[0] != known:
             out.write(line({'k': 'ids', 'u': cur, 'ids': [m[0] for m in c.execute('select id from ' + mt + w, a)]}))
     if V2:
-        rows = [r for m in c.execute(V2M + 'session_id = ? and time_updated >= ?', (sid, cur)) for r in v2rows(m)]
+        if P2:
+            # (A message whose parts were written since, itself not: read too.)
+            q = c.execute(V2M + 'session_id = ? and (time_updated >= ? or id in (select message_id from session_part where session_id = ? and time_updated >= ?))', (sid, cur, sid, cur)).fetchall()
+        else:
+            q = c.execute(V2M + 'session_id = ? and time_updated >= ?', (sid, cur)).fetchall()
+        rows = [r for m in q for r in v2rows(m)]
         inbox()
     else:
         rows = [(m[2], 0, m[0], mrow(m)) for m in c.execute('select id, time_created, time_updated, data from message where session_id = ? and time_updated >= ?', (sid, cur))]

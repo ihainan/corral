@@ -356,7 +356,19 @@ func AtomicSymlink(target, linkPath string) error {
 // pgrep show) to name. A hot update starts the new release through
 // /proc/self/fd/N, which would otherwise leave the process named "N" and
 // hide it from anyone looking for corrald on the host.
+//
+// PR_SET_NAME renames only the calling thread, and a Go program is not on its
+// main thread at will: called from another thread it left /proc/<pid>/comm,
+// the main thread's, unchanged (seen as "6" after a hot update, now and then).
+// /proc/self/comm is the main thread's however it is reached, so it is
+// written first; prctl stays for a /proc that refuses the write.
 func SetProcessName(name string) {
+	if len(name) > 15 {
+		name = name[:15]
+	}
+	if err := os.WriteFile("/proc/self/comm", []byte(name), 0); err == nil {
+		return
+	}
 	b := make([]byte, 16)
 	copy(b[:15], name)
 	_, _, _ = syscall.RawSyscall(syscall.SYS_PRCTL, syscall.PR_SET_NAME, uintptr(unsafe.Pointer(&b[0])), 0)

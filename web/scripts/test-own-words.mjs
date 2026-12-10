@@ -374,6 +374,37 @@ await run('claudeApprovalAmendUsesSingleInputWithTwoButtonsAndHidesThirdForm', (
   assert.match(termCSS, /\.convo-ask-amend-acts \.btn\s*\{[^}]*min-height:\s*44px;/, 'mobile touch target for AmendBox buttons must be >= 44px')
 })
 
+await run('ownWordsSupportsClaude21341AskUI', () => {
+  const own341 = questionOwn(3)
+  assert.equal(own341.ready('Type something else'), true)
+  assert.equal(own341.ready('Type something.'), true)
+  assert.equal(own341.ready('8080'), false)
+
+  const screenA = [
+    '✽ Working… (1m 10s)',
+    '────────────────────────────────────────────────────────────────────────────────',
+    '  Ask · Port',
+    '',
+    '  Which port?',
+    '  ❯ 1. 8080',
+    '       The usual',
+    '    2. 3000',
+    "       Node's",
+    '    3. Type something else',
+    '',
+    '  ↑/↓ to navigate · enter to select · esc to cancel',
+  ].join('\n')
+  const screenB = screenA
+    .replace('✽ Working… (1m 10s)', '* Thinking… (1m 11s)')
+    .replace('  ❯ 1. 8080', '    1. 8080')
+    .replace('    3. Type something else', '  ❯ 3. Type something else')
+    .replace('enter to select · esc to cancel', 'enter to submit · ctrl+g to edit in Vim · esc to cancel')
+
+  assert.ok(extractAskRegion(screenA), 'extractAskRegion must recognize Ask · Port')
+  assert.ok(extractAskRegion(screenB), 'extractAskRegion must recognize cursor on Type something else')
+  assert.equal(frame(screenA, 3), frame(screenB, 3), 'frame must stay invariant across cursor move, spinner tick, and footer hint change')
+})
+
 if (failures.length) {
   console.error('FAIL:\n' + failures.join('\n\n'))
   process.exit(1)

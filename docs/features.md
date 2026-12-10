@@ -21,6 +21,15 @@ Corral holds persistent SSH connections on a gateway you control and serves both
 - **Session dock and workbench tools** — Inspect git branch, working-tree and base-branch diffs with line-level review comments (persisted per session, pane, and comparison scope, flagging changed lines on refresh, and sent back through an editable preview on the composer's send path), pull request status, pane processes, environment variables, task lists, context usage, cost, files, and a live pane terminal alongside the conversation. Includes icon-rail navigation, a command palette (`⌘K` / `Ctrl+K`), global waiting/working status bar, optional AI translation or summarization of thinking blocks (`CORRAL_AUX_LLM_*`), and Web Push or webhook alerts with quick-reply actions.
 - **Script API and `corralctl` CLI** — Issue scoped personal access tokens (`read` or `write`, SHA-256 hashed, per-token 120 req/min rate limit, administrator kill-switch) to inspect your own hosts, sessions, and agent conversations or send messages over `/api/v1` and the standalone `corralctl` CLI (`login`, `hosts`, `sessions`, `read`, `send`, `wait`); see [Script API](api.md).
 
+### Git Worktree Recognition
+
+Corral recognizes existing git worktrees across both `herdr` and `tmux` sessions without adding background polling or managing worktree lifecycles on disk:
+
+- **Pick an existing worktree when starting an agent** — In the **New Agent** dialog, click **Existing worktrees** beside **Browse** to read `git worktree list` on demand for the current folder. Each entry shows its branch (or short detached commit hash), path, type badge (**Main checkout**, **Worktree**, **Locked**, or **Directory missing**), and any live agent currently running in that directory. Locked worktrees left behind after an agent exits are flagged and remain selectable so you can resume work in them; missing (`prunable`) entries are disabled.
+- **Session info and agent list visibility** — When a session runs inside a linked worktree, the session info card adds a **Linked worktree** row with the main repository path, total worktree count, and a **Copy path** button, while `herdr` diagnostics display the main repository name and branch. The agent list shows `worktree · repo` on the second line (yielding to higher-priority approval or error text) using known path conventions and cached lookups, without changing grouping or adding extra host calls.
+- **Cross-worktree history filtering** — In the **Resume** tab, **This folder only** expands to include all checkouts of the same repository when worktree information is available, falling back to exact-folder matching otherwise.
+- **Read-only by design (no deletion)** — Corral intentionally does not delete, prune, unlock, or auto-clean worktrees, and leaves worktree creation to the agent (`claude -w`, `codex --worktree`) or `herdr`. Removing worktrees automatically or from a remote web UI risks discarding uncommitted changes; when you want to clean up a finished worktree, let the agent handle it or run `git worktree remove` directly in the terminal.
+
 ## Terminal and Hosts
 
 <p align="center">

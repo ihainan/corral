@@ -1,0 +1,41 @@
+{
+  "name": "real-2.1.340-longask-review-all",
+  "description": "Real Claude Code 2.1.340 compact review page with capitalized Enter/Esc footer",
+  "agent": "claude",
+  "kind": "review",
+  "incomplete": false,
+  "tabs": [
+    {
+      "label": "平台数据",
+      "answered": true
+    },
+    {
+      "label": "收藏",
+      "answered": true
+    }
+  ],
+  "answers": [
+    {
+      "question": "平台数据",
+      "answer": "用到第 4 级"
+    },
+    {
+      "question": "收藏",
+      "answer": "不加，有「有用」就够"
+    }
+  ],
+  "options": [
+    {
+      "n": 1,
+      "label": "Submit answers",
+      "cursor": true
+    },
+    {
+      "n": 2,
+      "label": "Cancel",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

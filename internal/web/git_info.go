@@ -69,6 +69,13 @@ func gitInfoCommand(dir string) string {
 		`q() { r 3 git -c core.fsmonitor=$FS -c core.quotepath=true -c i18n.logOutputEncoding=UTF-8 "$@"; }; ` +
 		`top=$(q rev-parse --show-toplevel 2>/dev/null) || { case $? in 124|137|143) echo 'E timeout' ;; *) echo 'E norepo' ;; esac; exit 0; }; ` +
 		`printf 'TOP %s\n' "$top"; ` +
+		`gd=$(q rev-parse --git-dir 2>/dev/null); gc=$(q rev-parse --git-common-dir 2>/dev/null); ` +
+		`if [ -n "$gd" ] && [ -n "$gc" ]; then ` +
+		`gd=$(cd -- "$gd" 2>/dev/null && pwd -P); gc=$(cd -- "$gc" 2>/dev/null && pwd -P); ` +
+		`if [ -n "$gd" ] && [ -n "$gc" ] && [ "$gd" != "$gc" ]; then ` +
+		`printf 'WT %s\n' "$gc"; ` +
+		`wtout=$(q worktree list --porcelain 2>/dev/null) && printf 'WTN %s\n' "$(printf '%s\n' "$wtout" | awk '/^worktree /{c++} END{print c+0}')"; ` +
+		`fi; fi; ` +
 		`if [ -n "$T" ] && st=$(r 6 git -c core.fsmonitor=$FS status --porcelain=v2 --branch --untracked-files=normal 2>/dev/null); then ` +
 		`printf '%s\n' "$st" | awk '/^# branch\./{print; next} /^[12u] /{c++} /^\? /{u++} END{printf "N %d %d\n", c, u}'; ` +
 		// (The status not read: its branch at least — detached said only where git says so, exit 1.)
@@ -150,6 +157,10 @@ type gitInfo struct {
 	Base      string   `json:"base,omitempty"`
 	BaseAhead int      `json:"base_ahead,omitempty"`
 	Diff      *gitDiff `json:"diff,omitempty"`
+	// Linked git worktree metadata (omitted for the main checkout).
+	Worktree      bool   `json:"worktree,omitempty"`
+	WorktreeMain  string `json:"worktree_main,omitempty"`
+	WorktreeCount int    `json:"worktree_count,omitempty"`
 }
 
 // parseGitInfo reads gitInfoCommand's lines.
@@ -199,6 +210,17 @@ func parseGitInfo(out string) gitInfo {
 			g.BaseAhead, _ = strconv.Atoi(rest)
 		case "DIFF":
 			g.Diff = parseShortstat(rest)
+		case "WT":
+			g.Worktree = true
+			if strings.HasSuffix(rest, "/.git") {
+				if m := strings.TrimSuffix(rest, "/.git"); m != "" {
+					g.WorktreeMain = m
+				}
+			}
+		case "WTN":
+			if n, err := strconv.Atoi(rest); err == nil && n > 0 {
+				g.WorktreeCount = n
+			}
 		}
 	}
 	if !g.Repo {

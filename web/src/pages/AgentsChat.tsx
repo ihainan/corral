@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
+import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -68,6 +68,8 @@ import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from '../terminal/worktreeCache'
+import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
@@ -92,6 +94,7 @@ import {
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
 import { useDictation } from '../speech/useDictation'
@@ -115,6 +118,7 @@ import {
   createEmptyWorkspace,
   decideSplitAutoFoldSide,
   effectiveSplitDirection,
+  findAgentInWorkspace,
   findTabInWorkspace,
   flattenWorkspaceTabs,
   focusGroupInWorkspace,
@@ -701,6 +705,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its session is not there or not current, stays shown as last seen; one
   // a current summary no longer has (its pane closed) does not.
   const lastCur = useRef<Entry | undefined>(undefined)
+  // (Each group's agent view, as React knows it: see nextViewIdentity.)
+  const viewIdentity = useRef(new Map<string, ViewIdentity>())
   const summaryMissing = (x: SessionInfo) =>
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
@@ -927,6 +933,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         const synced = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x))
         if (synced.changed) putWorkspace(synced.state)
       }
+      return
+    }
+    if (f && adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))) {
+      const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
+      if (adopted.changed) putWorkspace(adopted.state)
       return
     }
     const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
@@ -1753,6 +1764,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // current) so switching sessions never remounts the sidebar, changes row
   // tasks/status/counts, or shifts layout.
   const keptConvoVer = useKeptConvoVersion()
+  const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
@@ -1880,7 +1892,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, lang])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, wtCacheVer, lang])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
@@ -2256,12 +2268,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     const k = gEntry.key
+    const ident = nextViewIdentity(viewIdentity.current.get(g.id), gEntry.s.id, gEntry.pane, k)
+    viewIdentity.current.set(g.id, ident)
     const siblingGroup = isSplitVisible ? visibleGroups.find((x) => x.id !== g.id) : undefined
     const siblingEntry = siblingGroup ? groupEntries.get(siblingGroup.id) : undefined
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
     return (
       <AgentChat
-        key={k + ' ' + gEntry.s.id}
+        key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
         entries={entries}
         all={sessions ?? []}
@@ -3102,6 +3116,7 @@ function buildAgentListRows(opts: {
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
+        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd)) ?? undefined,
         onPick: (how) => onPick(e, how),
         ...(menuOf ? { menu: () => menuOf(e) } : {}),
       }
@@ -3376,7 +3391,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       const tasks = bgTasks.tasks
       const cmds = liveRowCmds(tasks, { rawCmds, endedCmds: liveConvoEndedCmds, turnOver: !!st && st !== 'waiting' && status !== 'working', blocked: status === 'blocked' })
       const interrupted = status === 'idle' && !convoEndedExited && convoEndedInterrupted
-      return { title: convoTitle || convo.bind.title, status, interrupted, exited: convoEndedExited, since: convoEndedExitedAt ?? convoWorkingSince, dialog, cmds, tasks, bgTasks, program: convo.bind.agent }
+      return { hostId: cur.s.host_id, title: convoTitle || convo.bind.title, status, interrupted, exited: convoEndedExited, since: convoEndedExitedAt ?? convoWorkingSince, dialog, cmds, tasks, bgTasks, program: convo.bind.agent }
     }
     if (!row || !reconciled) {
       const fallbackProg = convo.bind?.agent || starting?.kind
@@ -3394,6 +3409,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         fallbackProg
       const bgTasks = resolveAgentBgTasks({ convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds })
       return {
+        hostId: cur.s.host_id,
         title: fallbackTitle,
         status,
         dialog,
@@ -3441,8 +3457,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where, cwd: row.a.cwd, title, status: viewStatus, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [cur.s.host_id, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     onHead?.(
@@ -6889,6 +6905,7 @@ function PhoneList({
   }
   const pins = usePrefs().pinnedAgents
   const keptConvoVer = useKeptConvoVersion()
+  const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
   const onPickRef = useRef(onPick)
   onPickRef.current = onPick
@@ -6906,7 +6923,7 @@ function PhoneList({
         menuOf: menuOfRef.current ? (e) => menuOfRef.current!(e) : undefined,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, all, pins, keptConvoVer, lang],
+    [entries, all, pins, keptConvoVer, wtCacheVer, lang],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const mineRows = useMemo(

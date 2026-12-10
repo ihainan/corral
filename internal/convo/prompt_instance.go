@@ -654,22 +654,40 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 	return out, true
 }
 
-func extractAskQuestionTexts(raw json.RawMessage) []string {
+type askToolQuestion struct {
+	Header   string
+	Question string
+}
+
+func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 	var in struct {
 		Questions []struct {
+			Header   string `json:"header"`
 			Question string `json:"question"`
 		} `json:"questions"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(raw), &in) != nil || len(in.Questions) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(in.Questions))
+	out := make([]askToolQuestion, 0, len(in.Questions))
 	for _, q := range in.Questions {
-		s := strings.TrimSpace(q.Question)
-		if s == "" {
+		qt := strings.TrimSpace(q.Question)
+		if qt == "" {
 			return nil
 		}
-		out = append(out, s)
+		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt})
+	}
+	return out
+}
+
+func extractAskQuestionTexts(raw json.RawMessage) []string {
+	qs := extractAskToolQuestions(raw)
+	if len(qs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(qs))
+	for _, q := range qs {
+		out = append(out, q.Question)
 	}
 	return out
 }
@@ -1052,18 +1070,19 @@ func ParseReleasedSubagentInstanceID(instanceID string) (string, bool) {
 // subagent PermissionRequest hook released to Claude Code's terminal dialog
 // (via timeout or explicit "Move to terminal").
 type ReleasedSubagentPrompt struct {
-	ID          string
-	ToolName    string
-	Command     string   // Bash: tool_input.command
-	Description string   // Bash: optional tool_input.description (for unruled screen disambiguation)
-	FilePath    string   // Edit/MultiEdit/Write/Read: file_path; NotebookEdit: notebook_path
-	CWD         string   // optional working directory for relative screen path matching
-	Questions   []string // AskUserQuestion: question texts
-	URL         string   // WebFetch: url
-	Query       string   // WebSearch: query
-	AgentID     string
-	AgentType   string
-	ReleasedAt  time.Time
+	ID           string
+	ToolName     string
+	Command      string            // Bash: tool_input.command
+	Description  string            // Bash: optional tool_input.description (for unruled screen disambiguation)
+	FilePath     string            // Edit/MultiEdit/Write/Read: file_path; NotebookEdit: notebook_path
+	CWD          string            // optional working directory for relative screen path matching
+	Questions    []string          // AskUserQuestion: question texts
+	AskQuestions []askToolQuestion // AskUserQuestion: headers and question texts
+	URL          string            // WebFetch: url
+	Query        string            // WebSearch: query
+	AgentID      string
+	AgentType    string
+	ReleasedAt   time.Time
 }
 
 // ExtractReleasedSubagentPrompt extracts the identifying fields used by the 2a
@@ -1108,9 +1127,13 @@ func ExtractReleasedSubagentPrompt(id, toolName string, toolInput json.RawMessag
 			return ReleasedSubagentPrompt{}, false
 		}
 	case "AskUserQuestion":
-		rec.Questions = extractAskQuestionTexts(toolInput)
-		if len(rec.Questions) == 0 {
+		rec.AskQuestions = extractAskToolQuestions(toolInput)
+		if len(rec.AskQuestions) == 0 {
 			return ReleasedSubagentPrompt{}, false
+		}
+		rec.Questions = make([]string, len(rec.AskQuestions))
+		for i, q := range rec.AskQuestions {
+			rec.Questions[i] = q.Question
 		}
 	case "WebFetch":
 		rec.URL = extractJSONStringField(toolInput, "url")
@@ -1150,6 +1173,9 @@ func (r ReleasedSubagentPrompt) MatchesPromptSemantic(sem *PromptSemantic) bool 
 	case "Edit", "MultiEdit", "Write", "Read", "NotebookEdit":
 		return filePromptMatchesPath(r.FilePath, r.CWD, sem)
 	case "AskUserQuestion":
+		if len(r.AskQuestions) > 0 {
+			return askPromptMatchesToolQuestions(r.AskQuestions, sem)
+		}
 		return askPromptMatchesQuestions(r.Questions, sem)
 	case "WebFetch":
 		return singleValuePromptMatches(r.URL, "url:", sem)
@@ -1511,6 +1537,24 @@ func stripReviewBulletPrefix(s string) string {
 	return s
 }
 
+// stripReviewGutter drops the vertical rule Claude Code (2.1.335 and later)
+// draws down the left of each question in "Review your answers" ("│ ● Q…",
+// "│   continued…"), so a wrapped question reassembles to its own text instead
+// of "…name│ continued…". Only a rule at the start of the row, as the screen
+// draws it, is dropped; the question's own text is left as it is.
+func stripReviewGutter(s string) string {
+	t := strings.TrimSpace(s)
+	for _, g := range []string{"│", "┃"} {
+		if t == g {
+			return ""
+		}
+		if strings.HasPrefix(t, g+" ") {
+			return strings.TrimSpace(strings.TrimPrefix(t, g))
+		}
+	}
+	return t
+}
+
 func isReviewAnswerLine(s string) bool {
 	t := strings.TrimSpace(s)
 	return strings.HasPrefix(t, "→") || strings.HasPrefix(t, "->") || strings.HasPrefix(t, "↳")
@@ -1543,7 +1587,7 @@ func reassembleReviewEntries(lines []string) []string {
 		cur = nil
 	}
 	for _, raw := range lines {
-		t := strings.TrimSpace(raw)
+		t := stripReviewGutter(raw)
 		if t == "" || isReviewAnswerLine(t) {
 			flush()
 			continue
@@ -1578,18 +1622,110 @@ func truncatedQuestionMatches(shownNorm, wantNorm string) bool {
 	return strings.HasPrefix(wantNorm, prefix)
 }
 
+// askTextKey is a question's text with every space removed, the form the
+// AskUserQuestion checks compare. A question the screen wraps at a space loses
+// that space when the rows are joined ("约 10-15⏎分钟" comes back as
+// "10-15分钟"), and one wrapped inside a word can gain one, so spaces say nothing
+// about whether the screen shows the agent's question; any other difference in
+// the text still fails the check.
+func askTextKey(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
+func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bool {
+	if len(qs) == 0 || sem == nil {
+		return false
+	}
+	switch sem.Kind {
+	case PromptKindClaudeAsk:
+		if len(sem.Tabs) > 1 {
+			allHaveHeader := true
+			for _, q := range qs {
+				if normMenuText(q.Header) == "" {
+					allHaveHeader = false
+					break
+				}
+			}
+			if allHaveHeader {
+				if len(sem.Tabs) != len(qs) {
+					return false
+				}
+				for i, q := range qs {
+					if normMenuText(sem.Tabs[i].Label) != normMenuText(q.Header) {
+						return false
+					}
+				}
+			}
+		}
+		texts := make([]string, len(qs))
+		for i, q := range qs {
+			texts[i] = q.Question
+		}
+		return askPromptMatchesQuestions(texts, sem)
+	case PromptKindClaudeReview:
+		// Compact review (Claude Code 2.1.340+): no full question text on screen;
+		// strictly verify every header, tab bar label, answered mark, and answer
+		// against tool_use's headers and option labels.
+		if len(sem.ReviewEntries) > 0 {
+			if len(sem.ReviewEntries) != len(qs) || len(sem.Tabs) != len(qs) {
+				return false
+			}
+			for i, q := range qs {
+				hdr := normMenuText(q.Header)
+				if hdr == "" {
+					return false
+				}
+				if normMenuText(sem.Tabs[i].Label) != hdr {
+					return false
+				}
+				if normMenuText(sem.ReviewEntries[i].Header) != hdr {
+					return false
+				}
+				ans := normMenuText(sem.ReviewEntries[i].Answer)
+				if strings.EqualFold(ans, "Not answered") {
+					if sem.Tabs[i].Answered {
+						return false
+					}
+					continue
+				}
+				if !sem.Tabs[i].Answered {
+					return false
+				}
+				// The answer itself is what the user chose, an option label or their own
+				// words from "Type something else" ("Database:  MySQL"), and the card
+				// shows it as on screen. As on the classic review, whose answer lines are
+				// never compared, it is not checked against the options: refusing typed
+				// answers sent every such submit back to the terminal. What ties the
+				// screen to this tool_use is the rest: every header, in order, on the tab
+				// bar and the summary, the answered marks, and the question count.
+				if ans == "" {
+					return false
+				}
+			}
+			return true
+		}
+		texts := make([]string, len(qs))
+		for i, q := range qs {
+			texts[i] = q.Question
+		}
+		return askPromptMatchesQuestions(texts, sem)
+	default:
+		return false
+	}
+}
+
 func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool {
 	if len(wantQuestions) == 0 {
 		return false
 	}
 	switch sem.Kind {
 	case PromptKindClaudeAsk:
-		got := normMenuText(sem.Question)
+		got := askTextKey(sem.Question)
 		if got == "" {
 			return false
 		}
 		for _, q := range wantQuestions {
-			qn := normMenuText(q)
+			qn := askTextKey(q)
 			if qn == "" {
 				continue
 			}
@@ -1599,6 +1735,11 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 		}
 		return false
 	case PromptKindClaudeReview:
+		// Compact review without full question text cannot be verified with
+		// question texts alone; require full tool_use headers and options.
+		if len(sem.ReviewEntries) > 0 {
+			return false
+		}
 		srcLines := sem.RawReviewSummary
 		if len(srcLines) == 0 {
 			srcLines = sem.ReviewSummary
@@ -1608,13 +1749,13 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 		}
 		entries := reassembleReviewEntries(srcLines)
 		for _, q := range wantQuestions {
-			qn := normMenuText(q)
+			qn := askTextKey(q)
 			if qn == "" {
 				return false
 			}
 			found := false
 			for _, line := range srcLines {
-				ln := normMenuText(line)
+				ln := askTextKey(stripReviewBulletPrefix(stripReviewGutter(line)))
 				if strings.Contains(ln, qn) || truncatedQuestionMatches(ln, qn) {
 					found = true
 					break
@@ -1622,7 +1763,7 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 			}
 			if !found {
 				for _, entry := range entries {
-					en := normMenuText(entry)
+					en := askTextKey(entry)
 					if strings.Contains(en, qn) || truncatedQuestionMatches(en, qn) {
 						found = true
 						break
@@ -1711,11 +1852,11 @@ func ClaudeToolInputMatchesPrompt(toolName string, toolInput json.RawMessage, cw
 		}
 		return filePromptMatchesPath(fp, cwd, sem)
 	case "AskUserQuestion":
-		qs := extractAskQuestionTexts(toolInput)
+		qs := extractAskToolQuestions(toolInput)
 		if len(qs) == 0 {
 			return false
 		}
-		return askPromptMatchesQuestions(qs, sem)
+		return askPromptMatchesToolQuestions(qs, sem)
 	case "WebFetch":
 		u := extractJSONStringField(toolInput, "url")
 		if u == "" {
