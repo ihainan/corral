@@ -13,10 +13,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AppLink } from '../components/AppLink'
-import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
+import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitFork, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { t } from '../i18n'
-import { copyText, Dialog, DialogHead } from '../components/ui'
+import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
+import { recordGitInfoWorktree } from './worktreeCache'
+import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
 import { duration } from './convoTime'
 import { AgentIcon } from './agentIcons'
 import type { ConvoTask } from './conversation'
@@ -54,6 +56,9 @@ type GitInfo = {
   base?: string
   base_ahead?: number
   diff?: { files: number; add: number; del: number }
+  worktree?: boolean
+  worktree_main?: string
+  worktree_count?: number
 }
 type GitPR = { gh: boolean; pr: { number: number; state: string; title: string; url: string; draft: boolean } | null }
 
@@ -89,6 +94,7 @@ export interface CardFile {
 export interface CardData {
   sid: string
   pane: string
+  hostId?: number
   // What the agent's log says it changed, of what is loaded of it.
   edits: { files: CardFile[]; add: number; del: number } | null
   running: { id: string; kind: string; what: string; ts?: string; agent?: string; task?: string }[]
@@ -123,7 +129,7 @@ const shortDir = (p: string) => {
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const FILES_SHOWN = 5
 
-function useGit(sid: string, pane: string) {
+function useGit(sid: string, pane: string, hostId?: number) {
   const [git, setGit] = useState<GitInfo | null>(null)
   const [pr, setPR] = useState<GitPR | null>(null)
   const [error, setError] = useState('')
@@ -136,6 +142,7 @@ function useGit(sid: string, pane: string) {
       (g) => {
         if (ctl.signal.aborted) return
         setGit(g)
+        recordGitInfoWorktree(hostId, g)
         // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
         if (g.repo && g.branch)
           api<GitPR>('GET', `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(), undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
@@ -146,7 +153,7 @@ function useGit(sid: string, pane: string) {
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),
     )
     return () => ctl.abort()
-  }, [sid, pane, again])
+  }, [sid, pane, hostId, again])
   return { git, pr, error, retry: () => setAgain((n) => n + 1) }
 }
 
@@ -428,7 +435,9 @@ function Counts({ add, del }: { add: number; del: number }) {
 }
 
 export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
-  const { git, pr, error, retry } = useGit(data.sid, data.pane)
+  const toast = useToast()
+  const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId)
+  const [copiedWtPath, setCopiedWtPath] = useState(false)
   const [inspectOpen, setInspectOpen] = useState(false)
   const { inspect, loading: inspectLoading } = usePaneInspect(data.sid, data.pane, inspectOpen)
   const [envOpen, setEnvOpen] = useState(false)
@@ -496,6 +505,48 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
             <Row icon={<FolderOpen size={16} />} onClick={acts.onFolder && git.root ? act(() => acts.onFolder!(git.root!)) : undefined} title={git.root}>
               {shortDir(git.root ?? '')}
             </Row>
+            {(() => {
+              const wtMeta = formatCardWorktreeMeta(git)
+              if (!wtMeta.show) return null
+              const wtPath = git.root || git.dir || ''
+              const wtSub = [
+                wtMeta.mainPath ? t('card.worktreeMain', { path: wtMeta.mainPath }) : '',
+                wtMeta.count > 0 ? t('card.worktreeCount', { n: wtMeta.count }) : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+              return (
+                <div className="scard-row scard-wt-row" title={wtPath || undefined}>
+                  <span className="scard-ic" aria-hidden="true">
+                    <GitFork size={16} />
+                  </span>
+                  <span className="scard-text">
+                    <span className="scard-main">
+                      <span className="scard-strong">{t('card.worktreeTitle')}</span>
+                    </span>
+                    {wtSub && <span className="scard-sub">{wtSub}</span>}
+                  </span>
+                  {wtPath && (
+                    <button
+                      type="button"
+                      className="btn scard-wt-copy"
+                      onClick={() => {
+                        void copyText(wtPath).then((ok) => {
+                          if (ok) {
+                            setCopiedWtPath(true)
+                            window.setTimeout(() => setCopiedWtPath(false), 1500)
+                          } else {
+                            toast(wtPath)
+                          }
+                        })
+                      }}
+                    >
+                      {copiedWtPath ? t('common.copied') : t('card.worktreeCopyPath')}
+                    </button>
+                  )}
+                </div>
+              )
+            })()}
             <Row
               icon={<GitBranch size={16} />}
               onClick={acts.onGitChanges && git.status && (git.changed || git.untracked) ? act(() => acts.onGitChanges!('work', git.base)) : undefined}
@@ -683,11 +734,21 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
         {inspectOpen && (
           <div className="scard-inspect">
             {inspectLoading && !inspect && <p className="scard-note">{t('card.inspectLoading')}</p>}
-            {inspect?.worktree?.linked && (
-              <div className="scard-inspect-meta">
-                <span className="scard-chip">{t('card.inspectWorktree', { n: inspect.worktree.total ?? 1 })}</span>
-              </div>
-            )}
+            {(() => {
+              const wtTag = inspect?.worktree ? formatInspectWorktreeTag(inspect.worktree) : null
+              if (!wtTag) return null
+              const label =
+                wtTag.kind === 'named'
+                  ? t('card.inspectWorktreeNamed', { repo: wtTag.repo, branch: wtTag.branch })
+                  : t('card.inspectWorktree', { n: wtTag.total })
+              return (
+                <div className="scard-inspect-meta">
+                  <span className="scard-chip" title={label}>
+                    {label}
+                  </span>
+                </div>
+              )
+            })()}
             {inspect?.explain && (
               <div className="scard-inspect-meta">
                 <span className="scard-chip">

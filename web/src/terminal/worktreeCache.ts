@@ -1,0 +1,207 @@
+// Shared in-memory cache for read-only git worktree lookups and SessionCard
+// git info results. Prevents redundant host calls between the worktree picker,
+// the "This folder only" history filter, and the agent list second line.
+// Never initiates background polling on its own.
+
+import { api } from '../api'
+import {
+  normalizeDirPath,
+  type CachedWorktreeState,
+  type GitWorktreesResponse,
+} from './worktreeLogic'
+
+const LIST_TTL_MS = 8_000
+const LIST_MAX = 64
+const AGENT_STATE_MAX = 256
+
+interface ListCacheEntry {
+  at: number
+  data: GitWorktreesResponse
+}
+
+const listCache = new Map<string, ListCacheEntry>()
+const listInFlight = new Map<string, Promise<GitWorktreesResponse>>()
+// Per-(hostId, normalizedPath) known linked-worktree metadata harvested from
+// SessionCard (`GET .../git`) and WorktreePicker (`GET .../git/worktrees`).
+const agentStateCache = new Map<string, CachedWorktreeState>()
+const listeners = new Set<() => void>()
+let stateVersion = 0
+
+function cacheKey(hostId: number, dir: string): string {
+  return `${hostId}\x00${normalizeDirPath(dir)}`
+}
+
+function notifyStateChange() {
+  stateVersion++
+  for (const fn of listeners) fn()
+}
+
+export function subscribeWorktreeCache(fn: () => void): () => void {
+  listeners.add(fn)
+  return () => {
+    listeners.delete(fn)
+  }
+}
+
+export function getWorktreeCacheVersion(): number {
+  return stateVersion
+}
+
+function putAgentState(hostId: number, dir: string, state: CachedWorktreeState): boolean {
+  if (!hostId || !dir) return false
+  const k = cacheKey(hostId, dir)
+  const prev = agentStateCache.get(k)
+  if (
+    prev &&
+    prev.worktree === state.worktree &&
+    prev.path === state.path &&
+    prev.mainPath === state.mainPath &&
+    prev.branch === state.branch
+  ) {
+    return false
+  }
+  if (agentStateCache.size >= AGENT_STATE_MAX && !agentStateCache.has(k)) {
+    const oldest = agentStateCache.keys().next().value
+    if (oldest !== undefined) agentStateCache.delete(oldest)
+  }
+  agentStateCache.set(k, state)
+  return true
+}
+
+export function getCachedWorktreeForDir(hostId: number, cwd: string | undefined): CachedWorktreeState | null {
+  if (!hostId || !cwd) return null
+  const norm = normalizeDirPath(cwd)
+  if (!norm) return null
+  const exact = agentStateCache.get(`${hostId}\x00${norm}`)
+  if (exact) return exact
+  // Check if cwd is a subdirectory of a known worktree root on this host
+  // using longest-prefix match so a linked worktree nested under the main repo
+  // does not inherit the main repo's non-worktree entry.
+  const prefix = `${hostId}\x00`
+  let bestLen = -1
+  let best: CachedWorktreeState | null = null
+  for (const [k, v] of agentStateCache) {
+    if (!k.startsWith(prefix)) continue
+    const root = k.slice(prefix.length)
+    if (!root || root === '/') continue
+    if (norm.startsWith(root + '/') && root.length > bestLen) {
+      bestLen = root.length
+      best = v
+    }
+  }
+  return best
+}
+
+// recordGitInfoWorktree harvests linked-worktree metadata already returned by
+// GET /api/sessions/{id}/git so the agent list can display it with zero extra
+// host calls.
+export function recordGitInfoWorktree(
+  hostId: number | undefined,
+  git: { repo?: boolean; dir?: string; root?: string; branch?: string; worktree?: boolean; worktree_main?: string },
+) {
+  if (!hostId || !git.repo) return
+  const root = git.root || git.dir || ''
+  if (!root) return
+  const state: CachedWorktreeState = git.worktree
+    ? { worktree: true, path: root, mainPath: git.worktree_main || undefined, branch: git.branch || undefined }
+    : { worktree: false, path: root }
+  let changed = putAgentState(hostId, root, state)
+  if (git.dir && normalizeDirPath(git.dir) !== normalizeDirPath(root)) {
+    changed = putAgentState(hostId, git.dir, state) || changed
+  }
+  if (changed) notifyStateChange()
+}
+
+// recordCreatedWorktree records a herdr-created worktree returned directly by
+// POST /api/sessions/{id}/agents so the agent list recognizes it immediately.
+export function recordCreatedWorktree(hostId: number | undefined, wtPath: string | undefined, mainPath: string | undefined, branch?: string) {
+  if (!hostId || !wtPath) return
+  const changed = putAgentState(hostId, wtPath, {
+    worktree: true,
+    path: wtPath,
+    mainPath: mainPath || undefined,
+    branch: branch || undefined,
+  })
+  if (changed) notifyStateChange()
+}
+
+function storeWorktreeList(hostId: number, requestedDir: string, data: GitWorktreesResponse) {
+  if (data.reason === 'timeout') return
+  const now = Date.now()
+  const putList = (d: string) => {
+    const k = cacheKey(hostId, d)
+    if (listCache.size >= LIST_MAX && !listCache.has(k)) {
+      const oldest = listCache.keys().next().value
+      if (oldest !== undefined) listCache.delete(oldest)
+    }
+    listCache.set(k, { at: now, data })
+  }
+  putList(requestedDir)
+  if (data.repo && Array.isArray(data.worktrees)) {
+    let changed = false
+    for (const wt of data.worktrees) {
+      if (!wt.path) continue
+      if (!wt.bare && !wt.prunable) {
+        putList(wt.path)
+      }
+      if (!wt.bare) {
+        const isLinked = !wt.main
+        changed =
+          putAgentState(
+            hostId,
+            wt.path,
+            isLinked
+              ? { worktree: true, path: wt.path, mainPath: data.main_path || undefined, branch: wt.branch || undefined }
+              : { worktree: false, path: wt.path },
+          ) || changed
+      }
+    }
+    if (changed) notifyStateChange()
+  }
+}
+
+export function peekCachedWorktrees(hostId: number, dir: string): GitWorktreesResponse | null {
+  if (!hostId || !dir) return null
+  const k = cacheKey(hostId, dir)
+  const hit = listCache.get(k)
+  if (!hit) return null
+  if (Date.now() - hit.at >= LIST_TTL_MS) {
+    listCache.delete(k)
+    return null
+  }
+  return hit.data
+}
+
+// fetchHostWorktrees returns a fresh cached worktree list for (hostId, dir) if
+// available, coalesces concurrent callers, and queries GET
+// /api/sessions/{id}/git/worktrees?dir=... only on cache miss (or force refresh).
+export async function fetchHostWorktrees(
+  sessionId: string,
+  hostId: number,
+  dir: string,
+  opts?: { force?: boolean; signal?: AbortSignal },
+): Promise<GitWorktreesResponse> {
+  const norm = normalizeDirPath(dir) || '~'
+  const k = cacheKey(hostId, norm)
+  if (!opts?.force) {
+    const cached = peekCachedWorktrees(hostId, norm)
+    if (cached) return cached
+    const inflight = listInFlight.get(k)
+    if (inflight) return inflight
+  }
+  const p = api<GitWorktreesResponse>(
+    'GET',
+    `/api/sessions/${sessionId}/git/worktrees?dir=${encodeURIComponent(norm)}`,
+    undefined,
+    { timeoutMs: 20_000, signal: opts?.signal },
+  ).then((res) => {
+    storeWorktreeList(hostId, norm, res)
+    return res
+  })
+  listInFlight.set(k, p)
+  try {
+    return await p
+  } finally {
+    if (listInFlight.get(k) === p) listInFlight.delete(k)
+  }
+}
