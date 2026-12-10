@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -214,4 +216,49 @@ func locateOp(op string, shared bool) string {
 		return "locate.shared"
 	}
 	return op
+}
+
+func bgCmdScanOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, sshx.ErrBusy):
+		return "busy"
+	case errors.Is(err, sshx.ErrOutputTooLarge), errors.Is(err, errScanBudget):
+		return "budget"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "error"
+	}
+}
+
+func bgCmdWatchedBucket(watched []string) string {
+	w, st := 0, 0
+	for _, a := range watched {
+		if strings.HasPrefix(a, "w:") {
+			w++
+		} else if strings.HasPrefix(a, "s:") {
+			st++
+		}
+	}
+	cap9 := func(n int) string {
+		if n > 9 {
+			return "9+"
+		}
+		return strconv.Itoa(n)
+	}
+	return "w" + cap9(w) + "s" + cap9(st)
+}
+
+func (s *Server) wrapBgCmdScan(hostID int64, scan cmdScanFunc) cmdScanFunc {
+	if scan == nil {
+		return nil
+	}
+	return func(ctx context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		start := time.Now()
+		got, subs, ids, whole, err := scan(ctx, watched)
+		s.perfObserve("bgcmd.scan", start, bgCmdScanOutcome(err), hostID, bgCmdWatchedBucket(watched))
+		return got, subs, ids, whole, err
+	}
 }

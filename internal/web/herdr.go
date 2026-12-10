@@ -1106,7 +1106,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 	})
 	go bg.run(ctx)
-	cmds := newCmdSubProber(func(ctx context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+	rawCmdScan := func(ctx context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 		out, err := sshx.Output(ctx, sess.Client(), cmdScanCommand(watched...), cmdScanMax)
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
@@ -1117,10 +1117,14 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			return nil, nil, nil, false, errScanBudget
 		}
 		return got, parseBgSubScan(string(out)), parseBgIDs(string(out)), whole, nil
-	})
+	}
+	cmds := newCmdSubProber(nil)
 	cmds.setSocket(socket)
 	s.herdrSocks.setCmds(sess.ID, cmds)
-	go cmds.run(ctx)
+	detachCmds := s.herdrCmds.attach(ctx, cmdHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}, cmds, s.wrapBgCmdScan(sess.HostID, rawCmdScan), func() bool {
+		return s.vis.watched(sess.ID)
+	})
+	defer detachCmds()
 	titles := newCodexTitler(func(ctx context.Context) (map[string]string, error) {
 		panes, err := s.codexPanes.of(ctx, sess, socket)
 		if err != nil {

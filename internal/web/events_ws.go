@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -37,6 +38,12 @@ const DefaultFallbackWakeTTL = 10 * time.Minute
 // every 30s). If the tab blurs, hides, closes, or drops offline without
 // reporting blur, focus expires automatically so notifications are never lost.
 const DefaultEventFocusTTL = 45 * time.Second
+
+// DefaultSessionsPollActiveWindow is the fallback window for GET /api/sessions
+// polling when /api/events/ws is unavailable. Hidden tabs poll every 30s, so a
+// 10s window treats active foreground pollers as viewing without misclassifying
+// background tabs.
+const DefaultSessionsPollActiveWindow = 10 * time.Second
 
 const (
 	maxWatchedHostsPerConn     = 512
@@ -245,8 +252,13 @@ type eventHub struct {
 	coalesce      map[coalesceKey]*coalesceEntry
 	wakeSeen      map[userHostKey]*hostWakeSeen
 	deferredWakes map[convoBindKey]*deferredWakeEntry
-	onDeliverHint func(key coalesceKey)                       // test hook, nil in production
-	coverFn       func(userID int64, watched []int64) []int64 // test hook, nil in production
+	onDeliverHint      func(key coalesceKey)                       // test hook, nil in production
+	coverFn            func(userID int64, watched []int64) []int64 // test hook, nil in production
+	onHostViewerActive func(userID, hostID int64)
+
+	// sessionsPollAt maps userID (int64) -> *atomic.Int64 storing unix nanos of
+	// the user's most recent GET /api/sessions request (lock-free hot path).
+	sessionsPollAt sync.Map
 }
 
 func newEventHub(s *Server) *eventHub {
@@ -354,6 +366,101 @@ func (h *eventHub) HasFocusedFrontend(userID int64) bool {
 	for _, sub := range subs {
 		if ok, _ := sub.focusedTargetAt(now); ok {
 			return true
+		}
+	}
+	return false
+}
+
+// NoteSessionsPoll records the timestamp of userID's latest GET /api/sessions
+// request using an atomic store so background probers have a fallback viewer
+// signal when /api/events/ws is unavailable.
+func (h *eventHub) NoteSessionsPoll(userID int64) {
+	if h == nil || userID <= 0 {
+		return
+	}
+	nowNs := h.now().UnixNano()
+	if v, ok := h.sessionsPollAt.Load(userID); ok {
+		v.(*atomic.Int64).Store(nowNs)
+		return
+	}
+	cell := new(atomic.Int64)
+	cell.Store(nowNs)
+	if actual, loaded := h.sessionsPollAt.LoadOrStore(userID, cell); loaded {
+		actual.(*atomic.Int64).Store(nowNs)
+	}
+}
+
+// ForgetUser drops per-user polling memory when a user signs out or is removed.
+func (h *eventHub) ForgetUser(userID int64) {
+	if h == nil || userID <= 0 {
+		return
+	}
+	h.sessionsPollAt.Delete(userID)
+}
+
+// SetOnHostViewerActive registers a callback invoked when userID begins
+// actively viewing hostID over /api/events/ws (focus gained or a newly watched
+// host added while focused).
+func (h *eventHub) SetOnHostViewerActive(fn func(userID, hostID int64)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onHostViewerActive = fn
+	h.mu.Unlock()
+}
+
+func (h *eventHub) notifyHostViewersActive(userID int64, hostIDs []int64) {
+	if h == nil || userID <= 0 || len(hostIDs) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	fn := h.onHostViewerActive
+	h.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	for _, hid := range hostIDs {
+		if hid > 0 {
+			fn(userID, hid)
+		}
+	}
+}
+
+// HasActiveHostViewer reports whether userID is currently actively viewing
+// hostID: either via a focused /api/events/ws tab watching hostID, or via a
+// fallback GET /api/sessions poll within DefaultSessionsPollActiveWindow (10s).
+func (h *eventHub) HasActiveHostViewer(userID, hostID int64) bool {
+	if h == nil || userID <= 0 || hostID <= 0 {
+		return false
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		if ok, _ := sub.focusedTargetAt(now); ok && sub.watchesHost(hostID) {
+			return true
+		}
+	}
+	if v, ok := h.sessionsPollAt.Load(userID); ok {
+		lastNs := v.(*atomic.Int64).Load()
+		if lastNs > 0 {
+			age := now.Sub(time.Unix(0, lastNs))
+			if age >= 0 && age <= DefaultSessionsPollActiveWindow {
+				return true
+			}
 		}
 	}
 	return false
@@ -551,6 +658,7 @@ func (h *eventHub) Close() {
 		delete(h.deferredWakes, k)
 	}
 	clear(h.wakeSeen)
+	h.sessionsPollAt.Clear()
 	h.mu.Unlock()
 }
 
@@ -1766,7 +1874,12 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			// Plain heartbeat pings do NOT extend focus; only an explicit
 			// focused field from the active page refreshes or clears focus.
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
+				now := s.events.now()
+				wasFocused, _ := sub.focusedTargetAt(now)
+				sub.setFocused(*msg.Focused, msg.Sub, now, s.events.getFocusTTL())
+				if *msg.Focused && !wasFocused {
+					s.events.notifyHostViewersActive(u.ID, sub.watchedHostList())
+				}
 			}
 			if err := writeRaw([]byte(`{"t":"pong"}`)); err != nil {
 				cancel()
@@ -1775,14 +1888,24 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		case "focus":
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
+				now := s.events.now()
+				wasFocused, _ := sub.focusedTargetAt(now)
+				sub.setFocused(*msg.Focused, msg.Sub, now, s.events.getFocusTTL())
+				if *msg.Focused && !wasFocused {
+					s.events.notifyHostViewersActive(u.ID, sub.watchedHostList())
+				}
 			}
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)
 			sub.mu.Lock()
+			prev := sub.watchedHosts
 			next := make(map[int64]struct{}, len(owned))
+			var added []int64
 			for _, id := range owned {
 				next[id] = struct{}{}
+				if _, existed := prev[id]; !existed {
+					added = append(added, id)
+				}
 			}
 			sub.watchedHosts = next
 			sub.mu.Unlock()
@@ -1791,6 +1914,11 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 				s.corrald.SetWatcher(sub, u.ID, owned)
 			}
 			s.events.sendCoverIfChanged(sub, false)
+			if len(added) > 0 {
+				if ok, _ := sub.focusedTargetAt(s.events.now()); ok {
+					s.events.notifyHostViewersActive(u.ID, added)
+				}
+			}
 		}
 	}
 }

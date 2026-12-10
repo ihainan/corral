@@ -5,6 +5,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ## [Unreleased]
 
+### Changed
+
+- Background task probing for `herdr` hosts now slows to 3 minutes when no one is actively viewing the host, catches up within 1 second when a viewer returns or switches to the host, and shares a single probe across multiple `herdr` sessions on the same host.
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed
