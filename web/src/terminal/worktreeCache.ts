@@ -6,6 +6,7 @@
 import { api } from '../api'
 import {
   normalizeDirPath,
+  type AgentWorktreeLike,
   type CachedWorktreeState,
   type GitWorktreesResponse,
 } from './worktreeLogic'
@@ -110,6 +111,79 @@ export function recordGitInfoWorktree(
     changed = putAgentState(hostId, git.dir, state) || changed
   }
   if (changed) notifyStateChange()
+}
+
+// recordAgentWorktree writes gateway-resolved linked-worktree metadata from a
+// herdr/tmux agent summary into the shared in-memory cache (same shape as
+// recordGitInfoWorktree) so the session card and worktree picker can reuse it.
+export function recordAgentWorktree(
+  hostId: number | undefined,
+  cwd: string | undefined,
+  worktree: AgentWorktreeLike | null | undefined,
+): boolean {
+  if (!hostId || !worktree?.path) return false
+  const root = worktree.path.trim()
+  if (!root) return false
+  const state: CachedWorktreeState = {
+    worktree: true,
+    path: root,
+    mainPath: worktree.main?.trim() || undefined,
+    branch: worktree.branch?.trim() || undefined,
+  }
+  let changed = putAgentState(hostId, root, state)
+  if (cwd && normalizeDirPath(cwd) !== normalizeDirPath(root)) {
+    changed = putAgentState(hostId, cwd, state) || changed
+  }
+  if (changed) notifyStateChange()
+  return changed
+}
+
+// recordAgentWorktreesFromSessions harvests gateway-reported agent worktrees
+// across active herdr/tmux sessions into the shared cache, notifying
+// subscribers at most once per batch.
+export function recordAgentWorktreesFromSessions(
+  sessions:
+    | readonly {
+        host_id?: number
+        meta?: {
+          t?: string
+          workspaces?: readonly {
+            agents?: readonly { cwd?: string; worktree?: AgentWorktreeLike }[]
+          }[]
+        }
+      }[]
+    | null
+    | undefined,
+): boolean {
+  if (!sessions || sessions.length === 0) return false
+  let changed = false
+  for (const s of sessions) {
+    const hostId = s.host_id
+    if (!hostId) continue
+    const meta = s.meta
+    if (!meta || (meta.t !== 'herdr' && meta.t !== 'tmux') || !Array.isArray(meta.workspaces)) continue
+    for (const w of meta.workspaces) {
+      if (!Array.isArray(w.agents)) continue
+      for (const a of w.agents) {
+        const wt = a.worktree
+        if (!wt?.path) continue
+        const root = wt.path.trim()
+        if (!root) continue
+        const state: CachedWorktreeState = {
+          worktree: true,
+          path: root,
+          mainPath: wt.main?.trim() || undefined,
+          branch: wt.branch?.trim() || undefined,
+        }
+        if (putAgentState(hostId, root, state)) changed = true
+        if (a.cwd && normalizeDirPath(a.cwd) !== normalizeDirPath(root)) {
+          if (putAgentState(hostId, a.cwd, state)) changed = true
+        }
+      }
+    }
+  }
+  if (changed) notifyStateChange()
+  return changed
 }
 
 // recordCreatedWorktree records a herdr-created worktree returned directly by

@@ -73,21 +73,22 @@ type Server struct {
 	static        fs.FS
 
 	herdrSocks               herdrSockets
-	tmuxWatch                tmuxWatchManager // shared per-host tmux per-pane watcher (tmux_watch.go)
-	herdrSeenSync            sync.Map         // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
-	paneAttaches             paneAttachSlots  // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
-	gitCalls                 gitCalls         // the session card's git state, per folder (git_info.go)
-	codexPanes               codexPaneLooks   // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
-	codexThreadLooks         sync.Map         // session id → a look begun for cmdSession (herdr_bgcmd.go)
-	convoClaimed             convoClaims      // (which Codex each conversation was found to be of)
-	ocContested              ocContests       // (folders where two OpenCodes ran at once)
-	herdrTimes               herdrServers     // when each herdr server's agents last changed (shared by its watchers)
-	replies                  paneReplies      // answers to agents in herdr panes
-	countdowns               screenCountdowns // remembered countdown prompt digests for host-side replycd gate
-	lookCountdowns           screenCountdowns // remembered live panel-screen countdown digests for lookcd / herdr panel gate
-	semScreens               semScreenStore   // remembered semantic prompt + tool_use instance per screen digest
-	permHooks                permHookStore    // pending & recently resolved structured permission requests
-	codexPerms               codexPermWatcher // active Corral-known Codex threads synced to corrald
+	tmuxWatch                tmuxWatchManager   // shared per-host tmux per-pane watcher (tmux_watch.go)
+	herdrSeenSync            sync.Map           // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
+	paneAttaches             paneAttachSlots    // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
+	gitCalls                 gitCalls           // the session card's git state, per folder (git_info.go)
+	agentWorktrees           agentWorktreeCache // background read-only git worktree recognition per (owner, host, dir) (agent_worktree.go)
+	codexPanes               codexPaneLooks     // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
+	codexThreadLooks         sync.Map           // session id → a look begun for cmdSession (herdr_bgcmd.go)
+	convoClaimed             convoClaims        // (which Codex each conversation was found to be of)
+	ocContested              ocContests         // (folders where two OpenCodes ran at once)
+	herdrTimes               herdrServers       // when each herdr server's agents last changed (shared by its watchers)
+	replies                  paneReplies        // answers to agents in herdr panes
+	countdowns               screenCountdowns   // remembered countdown prompt digests for host-side replycd gate
+	lookCountdowns           screenCountdowns   // remembered live panel-screen countdown digests for lookcd / herdr panel gate
+	semScreens               semScreenStore     // remembered semantic prompt + tool_use instance per screen digest
+	permHooks                permHookStore      // pending & recently resolved structured permission requests
+	codexPerms               codexPermWatcher   // active Corral-known Codex threads synced to corrald
 	ocBridgeNudge            openCodeBridgeNudger
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
 	replyRefusals            replyRefusalStore                                                         // bounded in-memory answer-card refusal evidence (admin only)
@@ -316,6 +317,7 @@ func New(d Deps) *Server {
 		s.permHooks.forgetUser(userID)
 		s.ocBridgeNudge.forgetUser(userID)
 		s.codexPerms.forgetUser(s, userID)
+		s.agentWorktrees.forgetUser(userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)

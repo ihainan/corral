@@ -582,6 +582,7 @@ func (s *Server) Close() {
 		s.WaitReconnects(wctx)
 		wcancel()
 		s.tmuxWatch.shutdown()
+		s.agentWorktrees.shutdown()
 		if s.events != nil {
 			s.events.Close()
 		}

@@ -39,6 +39,12 @@ export interface CachedWorktreeState {
   branch?: string
 }
 
+export interface AgentWorktreeLike {
+  path: string
+  main?: string
+  branch?: string
+}
+
 export interface AgentWorktreeBadge {
   label: string
   title: string
@@ -140,11 +146,24 @@ export function detectWorktreeFromPath(cwd: string): WorktreePathMatch | null {
 }
 
 // resolveAgentWorktreeBadge returns the second-line badge for an agent in the
-// agent list, combining already-cached host data with path conventions.
+// agent list. Priority: gateway-resolved serverWorktree > in-page cached lookup
+// > known path convention (.claude/worktrees).
 export function resolveAgentWorktreeBadge(
   cwd: string | undefined,
   cached?: CachedWorktreeState | null,
+  serverWorktree?: AgentWorktreeLike | null,
 ): AgentWorktreeBadge | null {
+  const srvPath = serverWorktree?.path?.trim() || ''
+  if (srvPath) {
+    const name = pathBaseName(srvPath) || serverWorktree?.branch?.trim() || ''
+    if (name) {
+      const mainPath = serverWorktree?.main?.trim() || ''
+      const repoName = mainPath ? pathBaseName(mainPath) : ''
+      const label = repoName ? `${name} · ${repoName}` : name
+      const title = mainPath ? `${shortHomePath(srvPath)} · ${shortHomePath(mainPath)}` : shortHomePath(srvPath)
+      return { label, title }
+    }
+  }
   if (cached) {
     if (!cached.worktree) return null
     const wtPath = cached.path || cwd || ''

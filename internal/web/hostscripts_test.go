@@ -62,10 +62,14 @@ func TestHostScriptsParse(t *testing.T) {
 		"fresh proc model claude":   freshProcModelCommand("claude", 123, 456),
 		"fresh proc model codex":    freshProcModelCommand("codex", 123, 456),
 		"fresh proc model agy":      freshProcModelCommand("agy", 123, 456),
+		"agent worktree batch":      agentWorktreeBatchCommand([]string{"/home/u/repo", "~/wt/a"}),
 	}
 	shells := []string{sh}
 	if dash, err := exec.LookPath("dash"); err == nil && dash != sh {
 		shells = append(shells, dash)
+	}
+	if bash, err := exec.LookPath("bash"); err == nil && bash != sh {
+		shells = append(shells, bash)
 	}
 	for name, cmd := range cmds {
 		// Linux MAX_ARG_STRLEN is 131072 bytes per argv element; keep every

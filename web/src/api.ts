@@ -697,6 +697,12 @@ export function errorText(e: unknown): string {
   return t('error.internal')
 }
 
+export interface AgentWorktree {
+  path: string
+  main?: string
+  branch?: string
+}
+
 export interface HerdrAgent {
   pane_id: string
   agent: string
@@ -749,6 +755,9 @@ export interface HerdrAgent {
   // Tmux-only pane metadata (omitted for herdr panes).
   pane_index?: number
   current_cmd?: string
+  // Linked git worktree metadata resolved by the gateway in the background
+  // (omitted for main checkouts, non-repos, or while unknown).
+  worktree?: AgentWorktree
 }
 
 export interface HerdrWorkspace {

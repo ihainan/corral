@@ -118,6 +118,10 @@ type herdrAgent struct {
 	// window and the pane's foreground command (`pane_current_command`).
 	PaneIndex  *int   `json:"pane_index,omitempty"`
 	CurrentCmd string `json:"current_cmd,omitempty"`
+	// Worktree is populated asynchronously by the gateway when Cwd is confirmed
+	// to lie inside a linked git worktree (omitted for main checkouts, non-repos,
+	// or while unknown).
+	Worktree *agentWorktree `json:"worktree,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -991,6 +995,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 	}()
 	defer func() {
+		s.agentWorktrees.forgetSession(sess.OwnerID, sess.HostID, sess.ID)
 		s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
 		s.codexPanes.forget(sess.ID)
 		s.endSessionAlerts(sess) // (its agents wait no more)
@@ -1246,6 +1251,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		agyTitles.decorate(&told)
 		lineage.decorate(&told)
 		waitKinds.decorate(&told)
+		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
 			semantic := told
@@ -1291,6 +1297,15 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 	}()
 	var latest func() *herdr.Snapshot // (the watcher's, once made)
+	// An agent looked at: the last summary goes again, with it no longer
+	// "done"; or what one left running told.
+	again := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if last != nil && ctx.Err() == nil {
+			send(*last)
+		}
+	}
 	w := herdr.NewWatcher(sess.Client(), socket,
 		func(snap *herdr.Snapshot) {
 			if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
@@ -1324,6 +1339,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				s.recordOpenCodeHostSeen(sess)
 			}
 			publish(sum)
+			s.agentWorktrees.observeWorkspaces(sess.OwnerID, sess.HostID, sess.Client(), sum.Workspaces, sess.ID, again)
 		},
 		// (A change is told before the snapshot that has it.)
 		func(tr herdr.Transition) {
@@ -1472,15 +1488,6 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	s.herdrSocks.setServerAccount(sess.ID, acct)
-	// An agent looked at: the last summary goes again, with it no longer
-	// "done"; or what one left running told.
-	again := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if last != nil && ctx.Err() == nil {
-			send(*last)
-		}
-	}
 	rounds.setPoke(again)
 	bg.setPoke(again)
 	bg.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
