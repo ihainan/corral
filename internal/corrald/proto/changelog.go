@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-10",
+		Zh: []string{
+			"辅助进程热更新后，在主机上偶尔显示为名为「6」的进程，按名字查找 corrald 会找不到。现在无论更新方式如何，进程名都稳定显示为 corrald。",
+		},
+		En: []string{
+			"After a hot update the helper daemon was now and then listed on the host as a process named \"6\", so looking for corrald by name missed it. It is now always named corrald.",
+		},
+	},
+	{
 		Version: "2026-12-09",
 		Zh: []string{
 			"Claude Code 2.1.340 在自动模式下遇到看不懂的命令时会弹出带倒计时的确认框，窗格较矮时框的顶部会被截掉。现在卡片能认出这种确认框，注明命令被收起，并显示倒计时；在卡片或终端面板里选「是」都能生效，不会因为倒计时在走而被当成画面已变化。",
