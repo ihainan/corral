@@ -22,10 +22,13 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/sshx"
 	"golang.org/x/crypto/ssh"
@@ -36,6 +39,7 @@ const (
 	agentWorktreeErrTTL      = 1 * time.Minute
 	agentWorktreeCacheMax    = 4096
 	agentWorktreeBatchMax    = 32
+	agentWorktreePendingMax  = 256
 	agentWorktreeOutMax      = 64 << 10
 	agentWorktreeExecTimeout = 20 * time.Second
 )
@@ -68,18 +72,31 @@ func cloneAgentWorktree(wt *agentWorktree) *agentWorktree {
 }
 
 // normalizeAgentWorktreeDir cleans and validates a remote working directory
-// for cache keying and script arguments, matching git_worktrees.go.
+// for cache keying and script arguments without trimming leading or trailing
+// spaces (a directory name may legitimately end with a space).
 func normalizeAgentWorktreeDir(raw string) (string, bool) {
-	d, ok := agentDir(raw)
-	if !ok {
+	if raw == "" || len(raw) > maxAgentDir || !utf8.ValidString(raw) || strings.ContainsFunc(raw, unicode.IsControl) {
 		return "", false
 	}
-	return normalizeWorktreeCacheDir(d), true
+	var cleaned string
+	switch {
+	case raw == "~":
+		cleaned = "~"
+	case strings.HasPrefix(raw, "~/"):
+		cleaned = "~" + path.Clean("/"+raw[2:])
+	case strings.HasPrefix(raw, "/"):
+		cleaned = path.Clean(raw)
+	default:
+		return "", false
+	}
+	return normalizeWorktreeCacheDir(cleaned), true
 }
 
 const agentWorktreeBatchScript = `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 LC_ALL=C
 printf 'WTBATCH1\0'
+t0=$(date +%s 2>/dev/null)
+case "$t0" in ''|*[!0-9]*) t0= ;; esac
 command -v git >/dev/null 2>&1 || { printf 'G\0nogit\0'; exit 0; }
 T=; K=
 if command -v timeout >/dev/null 2>&1; then T=timeout; elif command -v gtimeout >/dev/null 2>&1; then T=gtimeout; fi
@@ -93,6 +110,13 @@ if [ "$maj" -gt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -ge 36 ]; }; then FS=false
 q() { r 3 git -c core.fsmonitor=$FS -c core.quotepath=false "$@"; }
 i=0
 for raw in "$@"; do
+  if [ -n "$t0" ] && [ "$i" -gt 0 ]; then
+    tn=$(date +%s 2>/dev/null)
+    case "$tn" in
+      ''|*[!0-9]*) ;;
+      *) [ $((tn - t0)) -ge 12 ] && break ;;
+    esac
+  fi
   (
     d=$raw
     case "$d" in '~') d=$HOME ;; '~/'*) d=$HOME/${d#'~/'} ;; esac
@@ -281,12 +305,14 @@ type agentWorktreeEntry struct {
 }
 
 type agentWorktreeHostQueue struct {
-	running  bool
-	client   *ssh.Client
-	pending  []string
-	pendSet  map[string]struct{}
-	inflight map[string]struct{}
-	pokes    map[string]func()
+	running         bool
+	client          *ssh.Client
+	pending         []string
+	pendSet         map[string]struct{}
+	inflight        map[string]struct{}
+	pokes           map[string]func()
+	watchers        map[string]struct{}
+	trackedWatchers bool
 }
 
 type agentWorktreeCache struct {
@@ -303,6 +329,7 @@ type agentWorktreeCache struct {
 	errTTL     time.Duration
 	maxEntries int
 	batchMax   int
+	pendingMax int
 	nowFn      func() time.Time
 	execFn     func(ctx context.Context, ownerID, hostID int64, client *ssh.Client, dirs []string) ([]byte, error)
 }
@@ -340,6 +367,13 @@ func (c *agentWorktreeCache) batchMaxCap() int {
 		return c.batchMax
 	}
 	return agentWorktreeBatchMax
+}
+
+func (c *agentWorktreeCache) pendingMaxCap() int {
+	if c != nil && c.pendingMax > 0 {
+		return c.pendingMax
+	}
+	return agentWorktreePendingMax
 }
 
 func (c *agentWorktreeCache) initLocked() {
@@ -491,16 +525,25 @@ func (c *agentWorktreeCache) observeDirs(ownerID, hostID int64, client *ssh.Clie
 			pendSet:  map[string]struct{}{},
 			inflight: map[string]struct{}{},
 			pokes:    map[string]func(){},
+			watchers: map[string]struct{}{},
 		}
 		c.hosts[hk] = hq
 	}
 	if client != nil {
 		hq.client = client
 	}
-	if watcherID != "" && poke != nil {
-		hq.pokes[watcherID] = poke
+	if watcherID != "" {
+		hq.trackedWatchers = true
+		hq.watchers[watcherID] = struct{}{}
+		if poke != nil {
+			hq.pokes[watcherID] = poke
+		}
 	}
+	pendingCap := c.pendingMaxCap()
 	for _, d := range toQueue {
+		if len(hq.pending) >= pendingCap {
+			break
+		}
 		hq.pending = append(hq.pending, d)
 		hq.pendSet[d] = struct{}{}
 	}
@@ -570,9 +613,14 @@ func (c *agentWorktreeCache) markErrLocked(key agentWorktreeCacheKey, now time.T
 func (c *agentWorktreeCache) runHost(hk agentWorktreeHostKey, hq *agentWorktreeHostQueue) {
 	for {
 		c.mu.Lock()
-		if c.closed || len(hq.pending) == 0 {
+		if c.closed || len(hq.pending) == 0 || (hq.trackedWatchers && len(hq.watchers) == 0) {
+			hq.pending = nil
+			clear(hq.pendSet)
+			clear(hq.pokes)
+			clear(hq.watchers)
+			hq.trackedWatchers = false
 			hq.running = false
-			if len(hq.pending) == 0 && len(hq.inflight) == 0 && c.hosts[hk] == hq {
+			if len(hq.inflight) == 0 && c.hosts[hk] == hq {
 				delete(c.hosts, hk)
 			}
 			c.mu.Unlock()
@@ -669,15 +717,17 @@ func (c *agentWorktreeCache) runHost(hk agentWorktreeHostKey, hq *agentWorktreeH
 				pokes = append(pokes, fn)
 			}
 		}
-		if transportFailed {
-			for _, d := range hq.pending {
-				c.markErrLocked(agentWorktreeCacheKey{ownerID: hk.ownerID, hostID: hk.hostID, dir: d}, now)
-			}
+		if transportFailed && hq.client == client {
+			// Same connection failed with no replacement from another session:
+			// drop remaining pending dirs to avoid hammering a bad/busy link
+			// without tainting them with long-cache entries or backoff.
 			hq.pending = nil
 			clear(hq.pendSet)
 		}
 		if len(hq.pending) == 0 {
 			clear(hq.pokes)
+			clear(hq.watchers)
+			hq.trackedWatchers = false
 		}
 		c.mu.Unlock()
 
@@ -694,6 +744,7 @@ func (c *agentWorktreeCache) forgetSession(ownerID, hostID int64, watcherID stri
 	c.mu.Lock()
 	if hq := c.hosts[agentWorktreeHostKey{ownerID: ownerID, hostID: hostID}]; hq != nil {
 		delete(hq.pokes, watcherID)
+		delete(hq.watchers, watcherID)
 	}
 	c.mu.Unlock()
 }
@@ -719,6 +770,8 @@ func (c *agentWorktreeCache) forgetUser(ownerID int64) {
 			hq.pending = nil
 			clear(hq.pendSet)
 			clear(hq.pokes)
+			clear(hq.watchers)
+			hq.trackedWatchers = false
 		}
 	}
 	c.mu.Unlock()
@@ -739,6 +792,8 @@ func (c *agentWorktreeCache) shutdown() {
 		hq.pending = nil
 		clear(hq.pendSet)
 		clear(hq.pokes)
+		clear(hq.watchers)
+		hq.trackedWatchers = false
 	}
 	clear(c.hosts)
 	c.mu.Unlock()

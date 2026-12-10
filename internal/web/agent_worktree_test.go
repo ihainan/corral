@@ -659,6 +659,512 @@ func TestTmuxSessionTrackerWorktreeRefresh(t *testing.T) {
 	}
 }
 
+func TestAgentWorktreeBatchTimeBudget(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	mainRepo := filepath.Join(root, "repo")
+	runGit(root, "init", "-q", "-b", "main", mainRepo)
+	if err := os.WriteFile(filepath.Join(mainRepo, "f.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", ".")
+	runGit(mainRepo, "commit", "-qm", "init")
+
+	wt0 := filepath.Join(root, "wt-0")
+	wt1 := filepath.Join(root, "wt-1")
+	wt2 := filepath.Join(root, "wt-2")
+	runGit(mainRepo, "worktree", "add", "-q", "-b", "b0", wt0)
+	runGit(mainRepo, "worktree", "add", "-q", "-b", "b1", wt1)
+	runGit(mainRepo, "worktree", "add", "-q", "-b", "b2", wt2)
+
+	// Install a fake `date` in synthetic $HOME/.local/bin so the real production
+	// script observes elapsed=5s before dir 1 and elapsed=13s (>=12s) before dir 2,
+	// breaking early and emitting DONE without running dir 2.
+	binDir := filepath.Join(root, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seqFile := filepath.Join(root, "date-seq.txt")
+	if err := os.WriteFile(seqFile, []byte("1000\n1005\n1013\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeDate := filepath.Join(binDir, "date")
+	fakeDateScript := fmt.Sprintf("#!/bin/sh\n"+
+		"line=$(head -n 1 %q 2>/dev/null)\n"+
+		"tail -n +2 %q > %q.tmp && mv %q.tmp %q\n"+
+		"printf '%%s\\n' \"${line:-1000}\"\n", seqFile, seqFile, seqFile, seqFile, seqFile)
+	if err := os.WriteFile(fakeDate, []byte(fakeDateScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	now := time.Now()
+	var calls atomic.Int32
+	poked := make(chan struct{}, 4)
+
+	cache := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 64,
+		batchMax:   32,
+		nowFn:      func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		execFn: func(_ context.Context, _ int64, _ int64, _ *ssh.Client, dirs []string) ([]byte, error) {
+			n := calls.Add(1)
+			cmdStr := agentWorktreeBatchCommand(dirs)
+			c := exec.Command("sh", "-c", cmdStr)
+			if n == 1 {
+				// First call uses fakeDate so dir 2 hits the 12s time budget.
+				c.Env = append(os.Environ(), "HOME="+root, "GIT_CONFIG_GLOBAL=/dev/null")
+			} else {
+				// Retry uses real date (no fake bin in HOME).
+				c.Env = append(os.Environ(), "HOME="+t.TempDir(), "GIT_CONFIG_GLOBAL=/dev/null")
+			}
+			return c.Output()
+		},
+	}
+	defer cache.shutdown()
+
+	cache.observeDirs(1, 81, nil, []string{wt0, wt1, wt2}, "s1", func() { poked <- struct{}{} })
+	select {
+	case <-poked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for partial batch completion poke")
+	}
+
+	// Completed dirs (wt0, wt1) are cached for 30 minutes despite early budget cutoff.
+	if got := cache.lookup(1, 81, wt0); got == nil || got.Path != wt0 || got.Main != mainRepo || got.Branch != "b0" {
+		t.Fatalf("wt0 lookup = %+v", got)
+	}
+	if got := cache.lookup(1, 81, wt1); got == nil || got.Path != wt1 || got.Main != mainRepo || got.Branch != "b1" {
+		t.Fatalf("wt1 lookup = %+v", got)
+	}
+	// Skipped dir (wt2) is NOT written to the long cache and is backed off for 1 minute.
+	if got := cache.lookup(1, 81, wt2); got != nil {
+		t.Fatalf("wt2 should not be in long cache after budget cutoff: %+v", got)
+	}
+	cache.mu.Lock()
+	_, inEntries := cache.entries[agentWorktreeCacheKey{ownerID: 1, hostID: 81, dir: wt2}]
+	_, inBackoff := cache.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 81, dir: wt2}]
+	cache.mu.Unlock()
+	if inEntries {
+		t.Fatal("wt2 must not be written to long cache")
+	}
+	if !inBackoff {
+		t.Fatal("wt2 should be recorded in 1-minute error backoff")
+	}
+
+	// Within 1 minute: wt2 is suppressed (no retry yet).
+	mu.Lock()
+	now = now.Add(30 * time.Second)
+	mu.Unlock()
+	cache.observeDirs(1, 81, nil, []string{wt0, wt1, wt2}, "s1", func() { poked <- struct{}{} })
+	time.Sleep(25 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("wt2 retried during backoff: calls=%d", calls.Load())
+	}
+
+	// After 1 minute: only wt2 is retried and succeeds; wt0/wt1 stay cached.
+	mu.Lock()
+	now = now.Add(31 * time.Second)
+	mu.Unlock()
+	cache.observeDirs(1, 81, nil, []string{wt0, wt1, wt2}, "s1", func() { poked <- struct{}{} })
+	select {
+	case <-poked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for wt2 retry poke")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 total calls, got %d", calls.Load())
+	}
+	if got := cache.lookup(1, 81, wt2); got == nil || got.Path != wt2 || got.Main != mainRepo || got.Branch != "b2" {
+		t.Fatalf("wt2 lookup after retry = %+v", got)
+	}
+}
+
+func TestAgentWorktreeCacheFailedClientKeepsPendingForNewClient(t *testing.T) {
+	clientA := new(ssh.Client)
+	clientB := new(ssh.Client)
+
+	batch1Started := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	pokeB := make(chan struct{}, 2)
+
+	var mu sync.Mutex
+	type callRec struct {
+		client *ssh.Client
+		dirs   []string
+	}
+	var calls []callRec
+
+	cache := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 64,
+		batchMax:   32,
+		execFn: func(_ context.Context, _ int64, _ int64, client *ssh.Client, dirs []string) ([]byte, error) {
+			mu.Lock()
+			calls = append(calls, callRec{client: client, dirs: append([]string(nil), dirs...)})
+			mu.Unlock()
+			if client == clientA {
+				close(batch1Started)
+				<-releaseBatch1
+				return nil, errors.New("session A disconnected")
+			}
+			var recs []string
+			for i, d := range dirs {
+				recs = append(recs, wtRec(i, d, "/repo/.git", "feat-"+filepath.Base(d)))
+			}
+			return formatBatchOutput(recs...), nil
+		},
+	}
+	defer cache.shutdown()
+
+	// Session A starts a batch on clientA.
+	cache.observeDirs(1, 82, clientA, []string{"/wt/from-a"}, "sess-a", func() {})
+	<-batch1Started
+
+	// While clientA's batch is in flight, Session B submits /wt/from-b with clientB.
+	cache.observeDirs(1, 82, clientB, []string{"/wt/from-b"}, "sess-b", func() { pokeB <- struct{}{} })
+
+	// Release clientA so its batch fails with a transport error.
+	close(releaseBatch1)
+
+	select {
+	case <-pokeB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending dir /wt/from-b to run on clientB")
+	}
+
+	mu.Lock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 exec calls (clientA then clientB), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].client != clientA || len(calls[0].dirs) != 1 || calls[0].dirs[0] != "/wt/from-a" {
+		t.Fatalf("call 0 = %+v", calls[0])
+	}
+	if calls[1].client != clientB || len(calls[1].dirs) != 1 || calls[1].dirs[0] != "/wt/from-b" {
+		t.Fatalf("call 1 = %+v", calls[1])
+	}
+	mu.Unlock()
+
+	// /wt/from-a (failed batch) is in backoff; /wt/from-b succeeded on clientB and is NOT in backoff.
+	if got := cache.lookup(1, 82, "/wt/from-b"); got == nil || got.Path != "/wt/from-b" || got.Main != "/repo" {
+		t.Fatalf("lookup /wt/from-b = %+v", got)
+	}
+	cache.mu.Lock()
+	_, aBacked := cache.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 82, dir: "/wt/from-a"}]
+	_, bBacked := cache.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 82, dir: "/wt/from-b"}]
+	cache.mu.Unlock()
+	if !aBacked {
+		t.Fatal("/wt/from-a should be in backoff after clientA failure")
+	}
+	if bBacked {
+		t.Fatal("/wt/from-b must not be in backoff")
+	}
+
+	// Complementary check: if client does NOT change on transport failure, remaining
+	// pending dirs are dropped (no second call hammering the bad client) and not put in backoff.
+	var sameCalls atomic.Int32
+	sameStart := make(chan struct{})
+	sameRelease := make(chan struct{})
+	cache2 := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 64,
+		batchMax:   1,
+		execFn: func(_ context.Context, _ int64, _ int64, _ *ssh.Client, _ []string) ([]byte, error) {
+			if sameCalls.Add(1) == 1 {
+				close(sameStart)
+				<-sameRelease
+			}
+			return nil, errors.New("still dead")
+		},
+	}
+	defer cache2.shutdown()
+
+	cache2.observeDirs(1, 83, clientA, []string{"/wt/p1", "/wt/p2"}, "s1", func() {})
+	<-sameStart
+	close(sameRelease)
+	waitCond(t, func() bool {
+		cache2.mu.Lock()
+		defer cache2.mu.Unlock()
+		return len(cache2.hosts) == 0
+	})
+	if sameCalls.Load() != 1 {
+		t.Fatalf("expected 1 call when client unchanged, got %d", sameCalls.Load())
+	}
+	cache2.mu.Lock()
+	_, p1Backed := cache2.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 83, dir: "/wt/p1"}]
+	_, p2Backed := cache2.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 83, dir: "/wt/p2"}]
+	cache2.mu.Unlock()
+	if !p1Backed {
+		t.Fatal("failed batch dir /wt/p1 should be in backoff")
+	}
+	if p2Backed {
+		t.Fatal("un-run pending dir /wt/p2 should not be tainted with backoff")
+	}
+}
+
+func TestAgentWorktreeCachePendingCapAndForgetExit(t *testing.T) {
+	// Part A: pending/pendSet capped at pendingMax; overflow dirs are skipped
+	// without writing cache or backoff and can be enqueued on the next snapshot.
+	batch1Started := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	var mu sync.Mutex
+	var seenDirs []string
+	var batchCount atomic.Int32
+
+	cache := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 64,
+		batchMax:   2,
+		pendingMax: 4,
+		execFn: func(_ context.Context, _ int64, _ int64, _ *ssh.Client, dirs []string) ([]byte, error) {
+			if batchCount.Add(1) == 1 {
+				close(batch1Started)
+				<-releaseBatch1
+			}
+			mu.Lock()
+			seenDirs = append(seenDirs, dirs...)
+			mu.Unlock()
+			var recs []string
+			for i, d := range dirs {
+				recs = append(recs, wtRec(i, d, "/repo/.git", "b"))
+			}
+			return formatBatchOutput(recs...), nil
+		},
+	}
+	defer cache.shutdown()
+
+	// Start Batch 1 with 2 dirs and pause it so subsequent observeDirs fills pending.
+	cache.observeDirs(1, 84, nil, []string{"/wt/init0", "/wt/init1"}, "s1", func() {})
+	<-batch1Started
+
+	// Submit 7 new dirs while pendingMax=4: only first 4 enter pending; last 3 overflow.
+	more := []string{"/wt/m0", "/wt/m1", "/wt/m2", "/wt/m3", "/wt/m4", "/wt/m5", "/wt/m6"}
+	cache.observeDirs(1, 84, nil, more, "s1", func() {})
+
+	cache.mu.Lock()
+	hq := cache.hosts[agentWorktreeHostKey{ownerID: 1, hostID: 84}]
+	pendLen := 0
+	if hq != nil {
+		pendLen = len(hq.pending)
+	}
+	cache.mu.Unlock()
+	if pendLen != 4 {
+		t.Fatalf("pending len = %d, want 4 (pendingMax)", pendLen)
+	}
+
+	close(releaseBatch1)
+	waitCond(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return len(cache.hosts) == 0
+	})
+
+	// First 4 queued dirs are cached; overflow 3 (m4..m6) are NOT cached and NOT backed off.
+	for _, d := range more[:4] {
+		if cache.lookup(1, 84, d) == nil {
+			t.Fatalf("queued dir %s should be cached", d)
+		}
+	}
+	for _, d := range more[4:] {
+		if cache.lookup(1, 84, d) != nil {
+			t.Fatalf("overflow dir %s should not be cached yet", d)
+		}
+		cache.mu.Lock()
+		_, inEntries := cache.entries[agentWorktreeCacheKey{ownerID: 1, hostID: 84, dir: d}]
+		_, inBackoff := cache.errBackoff[agentWorktreeCacheKey{ownerID: 1, hostID: 84, dir: d}]
+		cache.mu.Unlock()
+		if inEntries || inBackoff {
+			t.Fatalf("overflow dir %s must not be in entries (%v) or backoff (%v)", d, inEntries, inBackoff)
+		}
+	}
+
+	// Next snapshot observes overflow dirs and resolves them naturally.
+	cache.observeDirs(1, 84, nil, more[4:], "s1", func() {})
+	waitCond(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return len(cache.hosts) == 0
+	})
+	for _, d := range more[4:] {
+		if cache.lookup(1, 84, d) == nil {
+			t.Fatalf("overflow dir %s should be cached on next snapshot", d)
+		}
+	}
+
+	// Part B: when all observers call forgetSession, worker clears remaining pending
+	// before starting the next batch and exits cleanly.
+	b1Start := make(chan struct{})
+	b1Release := make(chan struct{})
+	b2Start := make(chan struct{})
+	b2Release := make(chan struct{})
+	var forgetCalls atomic.Int32
+
+	cacheForget := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 64,
+		batchMax:   2,
+		pendingMax: 32,
+		execFn: func(_ context.Context, _ int64, _ int64, _ *ssh.Client, dirs []string) ([]byte, error) {
+			n := forgetCalls.Add(1)
+			switch n {
+			case 1:
+				close(b1Start)
+				<-b1Release
+			case 2:
+				close(b2Start)
+				<-b2Release
+			}
+			var recs []string
+			for i, d := range dirs {
+				recs = append(recs, wtRec(i, d, "/repo/.git", "b"))
+			}
+			return formatBatchOutput(recs...), nil
+		},
+	}
+	defer cacheForget.shutdown()
+
+	// Two observers queue 6 dirs (3 batches of 2).
+	dirs6 := []string{"/wt/f0", "/wt/f1", "/wt/f2", "/wt/f3", "/wt/f4", "/wt/f5"}
+	cacheForget.observeDirs(1, 85, nil, dirs6, "s1", func() {})
+	<-b1Start
+	cacheForget.observeDirs(1, 85, nil, dirs6, "s2", func() {})
+
+	// s1 forgets during Batch 1: s2 is still watching, so Batch 2 MUST still run.
+	cacheForget.forgetSession(1, 85, "s1")
+	close(b1Release)
+	<-b2Start
+
+	// s2 (the last observer) forgets during Batch 2: Batch 3 must NOT start and
+	// remaining pending dirs (/wt/f4, /wt/f5) are cleared as worker exits.
+	cacheForget.forgetSession(1, 85, "s2")
+	close(b2Release)
+
+	waitCond(t, func() bool {
+		cacheForget.mu.Lock()
+		defer cacheForget.mu.Unlock()
+		return len(cacheForget.hosts) == 0
+	})
+	if forgetCalls.Load() != 2 {
+		t.Fatalf("expected worker to stop after Batch 2 when all observers forgot, got %d calls", forgetCalls.Load())
+	}
+	if cacheForget.lookup(1, 85, "/wt/f4") != nil || cacheForget.lookup(1, 85, "/wt/f5") != nil {
+		t.Fatal("pending dirs after last observer forgot should not have been probed")
+	}
+}
+
+func TestAgentWorktreeTrailingSpaceDir(t *testing.T) {
+	// Unit check: normalizeAgentWorktreeDir preserves trailing spaces while still
+	// cleaning slashes and rejecting control chars or non-absolute paths.
+	if got, ok := normalizeAgentWorktreeDir("/home/alice/wt "); !ok || got != "/home/alice/wt " {
+		t.Fatalf("trailing space: got (%q, %v)", got, ok)
+	}
+	if got, ok := normalizeAgentWorktreeDir("/home/alice/wt /"); !ok || got != "/home/alice/wt " {
+		t.Fatalf("trailing space + slash: got (%q, %v)", got, ok)
+	}
+	if got, ok := normalizeAgentWorktreeDir("~/wt "); !ok || got != "~/wt " {
+		t.Fatalf("tilde trailing space: got (%q, %v)", got, ok)
+	}
+	if got, ok := normalizeAgentWorktreeDir("~/wt /"); !ok || got != "~/wt " {
+		t.Fatalf("tilde trailing space + slash: got (%q, %v)", got, ok)
+	}
+	if _, ok := normalizeAgentWorktreeDir(" /home/alice/wt"); ok {
+		t.Fatal("leading space before / must be rejected")
+	}
+	if _, ok := normalizeAgentWorktreeDir("/home/alice/wt\n"); ok {
+		t.Fatal("control char must be rejected")
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	// Real git repo and linked worktree whose directory names end with a space.
+	mainRepo := filepath.Join(root, "repo ")
+	runGit(root, "init", "-q", "-b", "main", mainRepo)
+	if err := os.WriteFile(filepath.Join(mainRepo, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", ".")
+	runGit(mainRepo, "commit", "-qm", "init")
+
+	wtSpace := filepath.Join(root, "wt space ")
+	runGit(mainRepo, "worktree", "add", "-q", "-b", "feat/space", wtSpace)
+	wtSubSpace := filepath.Join(wtSpace, "sub ")
+	if err := os.MkdirAll(wtSubSpace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	poked := make(chan struct{}, 2)
+	cache := &agentWorktreeCache{
+		ttl:        30 * time.Minute,
+		errTTL:     time.Minute,
+		maxEntries: 32,
+		batchMax:   32,
+		execFn: func(_ context.Context, _ int64, _ int64, _ *ssh.Client, dirs []string) ([]byte, error) {
+			c := exec.Command("sh", "-c", agentWorktreeBatchCommand(dirs))
+			c.Env = append(os.Environ(), "HOME="+root, "GIT_CONFIG_GLOBAL=/dev/null")
+			return c.Output()
+		},
+	}
+	defer cache.shutdown()
+
+	cache.observeDirs(1, 86, nil, []string{wtSubSpace, mainRepo}, "s1", func() { poked <- struct{}{} })
+	select {
+	case <-poked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for trailing-space worktree poke")
+	}
+
+	got := cache.lookup(1, 86, wtSubSpace)
+	if got == nil || got.Path != wtSpace || got.Main != mainRepo || got.Branch != "feat/space" {
+		t.Fatalf("trailing-space lookup = %+v, want path=%q main=%q branch=%q", got, wtSpace, mainRepo, "feat/space")
+	}
+	if cache.lookup(1, 86, mainRepo) != nil {
+		t.Fatal("main repo with trailing space should not be marked as linked worktree")
+	}
+}
+
 func waitCond(t *testing.T, fn func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
