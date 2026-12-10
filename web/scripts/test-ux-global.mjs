@@ -21,7 +21,14 @@ async function loadTsModule(rel, replacements = []) {
 }
 
 const i18nMod = await loadTsModule('i18n.ts')
-const paletteLogic = await loadTsModule('paletteLogic.ts')
+const sideStateUrl = `data:text/javascript;base64,${Buffer.from(
+  ts.transpileModule(readSrc('terminal/sideState.ts'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText,
+).toString('base64')}`
+const paletteLogic = await loadTsModule('paletteLogic.ts', [
+  [/from\s+['"]\.\/terminal\/sideState['"]/, `from '${sideStateUrl}'`],
+])
 const costMod = await loadTsModule('terminal/costFormat.ts')
 const askData = JSON.parse(readSrc('terminal/askTextData.json'))
 const askMod = await loadTsModule('terminal/askText.ts', [

@@ -1397,9 +1397,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					s.replaceAlert(sess.OwnerID, al, note, false)
 					return
 				}
-				// (Not known in time: finished, as before there was any reading.)
+				// (Not known in time: finished, as before there was any reading.
+				// Even when background tasks are still running, send the done
+				// alert with a note about the running background work.)
 				upgraded := false
-				if st != bgRunning && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
+				if st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
 					outcome := s.turnOutcomeFor(sess, tr, round)
 					if moved() || !still() {
 						return
@@ -1445,6 +1447,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 							who = s.alertWhoDetail(sess, h, tr, pPane)
 						}
 						tEn, tZh, bEn, bZh = alertText(kind, sub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
+						if st == bgRunning && kind == alertDone {
+							bgN := s.bgRunningCount(sess.ID, tr.Pane.ID, round)
+							bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
+							detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+						}
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
 						who.applyTo(&note)
@@ -1527,15 +1534,16 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 		}
 		doneAt := time.Now().UnixMilli()
-		// Not while subagents it sent off are out (it works on once they
-		// are back); and only if, once that is known, it is done still, in
-		// the same round, with no one looking.
+		// Wait for bgProber to settle (to read said/failed/bg count); still
+		// send the completion alert if background tasks are running, skipping
+		// only when another round has superseded this one (bgMoved).
 		s.notifyWg.Add(1)
 		go func() {
 			defer s.notifyWg.Done()
 			// (Not known in time — a slow host — it goes, as before there was
 			// any reading: one too many over one never sent.)
-			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {
+			st := s.bgAwait(sess.ID, tr.Pane.ID, round)
+			if st == bgMoved {
 				return
 			}
 			// Subagent completion (and subagent errors) do not send push alerts
@@ -1626,9 +1634,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
+				detailEn, detailZh := detail, detail
+				if st == bgRunning {
+					bgN := s.bgRunningCount(sess.ID, tr.Pane.ID, round)
+					bEn, bZh = appendBgRunningLines(bEn, bZh, bgN)
+					detailEn, detailZh = appendBgRunningLines(detailEn, detailZh, bgN)
+				}
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					Detail: detail, DetailZh: detail,
+					Detail: detailEn, DetailZh: detailZh,
 					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound, Kind: "done",
 				}
 				who.applyTo(&note)
@@ -1913,6 +1927,39 @@ func (s *Server) bgAwait(session, pane string, round int64) string {
 	ctx, cancel := context.WithTimeout(context.Background(), bgWait)
 	defer cancel()
 	return p.await(ctx, pane, round)
+}
+
+func (s *Server) bgRunningCount(session, pane string, round int64) int {
+	p := s.herdrSocks.bgOf(session)
+	if p == nil {
+		return 0
+	}
+	return p.runningCount(pane, round)
+}
+
+func bgStillRunningNote(n int) (en, zh string) {
+	if n == 1 {
+		return "1 background task still running", "还有 1 个后台任务在运行"
+	}
+	if n > 1 {
+		return fmt.Sprintf("%d background tasks still running", n), fmt.Sprintf("还有 %d 个后台任务在运行", n)
+	}
+	return "Background tasks still running", "还有后台任务在运行"
+}
+
+func appendBgRunningLines(en, zh string, bgCount int) (string, string) {
+	bgEn, bgZh := bgStillRunningNote(bgCount)
+	if en != "" {
+		en += "\n" + bgEn
+	} else {
+		en = bgEn
+	}
+	if zh != "" {
+		zh += "\n" + bgZh
+	} else {
+		zh = bgZh
+	}
+	return en, zh
 }
 
 // replaceAlert replaces an alert, unless the agent waits again meanwhile.

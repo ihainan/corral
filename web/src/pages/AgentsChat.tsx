@@ -67,7 +67,7 @@ import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTit
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
@@ -1473,13 +1473,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const at = missingSince.current.get(k)
     return at !== undefined && Date.now() - at >= MISSING_MS
   }
-  const [liveMarks, setLiveMarks] = useState<Record<string, { status: string; mark: AgentStatusMark }>>({})
-  const onLiveMark = useCallback((v: { key: string; status: string; mark: AgentStatusMark } | null) => {
+  const [liveMarks, setLiveMarks] = useState<Record<string, { status: string; mark: AgentStatusMark; bgNote?: string }>>({})
+  const onLiveMark = useCallback((v: { key: string; status: string; mark: AgentStatusMark; bgNote?: string } | null) => {
     if (!v) return
     setLiveMarks((was) => {
       const prev = was[v.key]
-      if (prev && prev.status === v.status && prev.mark === v.mark) return was
-      return { ...was, [v.key]: { status: v.status, mark: v.mark } }
+      if (prev && prev.status === v.status && prev.mark === v.mark && prev.bgNote === v.bgNote) return was
+      return { ...was, [v.key]: { status: v.status, mark: v.mark, bgNote: v.bgNote } }
     })
   }, [])
   const buildTabView = (x: AgentTab): TabView => {
@@ -1518,8 +1518,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const inFront = x.id === front
     const live = e && liveMarks[x.key] ? liveMarks[x.key] : null
     const status = live ? live.status : (r?.status ?? 'unknown')
-    const mark: AgentStatusMark = live
-      ? live.mark
+    const tabDisplay: { mark: AgentStatusMark; bgNote?: string } = live
+      ? { mark: live.mark, bgNote: live.bgNote }
       : r
         ? (() => {
             const overlay = resolveHerdrKeptOverlay({
@@ -1532,9 +1532,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               kept: keptConvoState(e!.s.id, e!.pane),
             })
             const endedForRow = overlay.endedCmds
-            const mergedTasks = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost }).tasks
+            const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost })
+            const mergedTasks = bgInfo.tasks
             const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
-            return agentStatusMark({ status: r.status, bg: r.lost ? undefined : r.bg, cmds: mergedCmds, tasks: mergedTasks, failed: failedOf(r, r.status), lost: r.lost })
+            const d = resolveAgentDisplayStatus({ status: r.status, bg: r.lost ? undefined : r.bg, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount, failed: failedOf(r, r.status), lost: r.lost, reconnecting: r.reconnecting })
+            const bgNote =
+              (d.primary === 'done' || d.primary === 'failed') && d.hasBg
+                ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
+                : undefined
+            return { mark: d.mark, bgNote }
           })()
         : e
           ? (() => {
@@ -1542,15 +1548,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               const endedForRow = keptEndedCmds(e.s.id, e.pane)
               const mergedTasks = resolveAgentBgTasks({ herdrTasks: rowTasks(tbg.agents, tbg.cmds), endedCmds: endedForRow, rawCmds: tbg.cmds }).tasks
               const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: tbg.cmds, endedCmds: endedForRow })
-              return agentStatusMark({ status: 'unknown', cmds: mergedCmds, tasks: mergedTasks })
+              return { mark: resolveAgentDisplayStatus({ status: 'unknown', cmds: mergedCmds, tasks: mergedTasks }).mark }
             })()
-          : ''
+          : { mark: '' }
     return {
       tab: x,
       title: title || t('nav.agents'),
       program: r?.a.agent ?? (isArrivingTab ? arriving.kind : undefined) ?? x.program,
       status,
-      mark,
+      mark: tabDisplay.mark,
+      bgNote: tabDisplay.bgNote,
       ended: isArrivingTab ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
       address: chatAddress(x),
     }
@@ -3102,10 +3109,11 @@ function buildAgentListRows(opts: {
         lastStatus: (r.lost || r.reconnecting) && r.last && r.last !== 'unknown' ? r.last : undefined,
         lostAt: r.lost ? r.lostAt : undefined,
         bg,
+        bgN: r.lost ? undefined : r.a.bg_n,
         failed: failedOf(r, st),
         interrupted,
         model: r.lost ? undefined : r.a.model,
-        glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
+        glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
         cmds,
         tasks,
         bgOverflow: bgInfo.overflowCount || undefined,
@@ -3187,7 +3195,7 @@ function buildAgentListRows(opts: {
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
 function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
-  onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
+  onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark; bgNote?: string } | null) => void
   cur: Entry
   entries: Entry[]
   all: SessionInfo[]
@@ -3461,47 +3469,65 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+    const failed = failedOf(row, viewStatus)
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, bgN: row.lost ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [cur.s.host_id, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
-    onHead?.(
-      agent
-        ? {
-            title: agent.title ?? '',
-            program: agent.program,
-            status:
-              agent.bg && agent.status !== 'blocked'
-                ? 'bg'
-                : agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked'
-                  ? 'interrupted'
-                  : agent.status,
-          }
-        : null,
-    )
+    if (!agent) {
+      onHead?.(null)
+    } else {
+      const d = resolveAgentDisplayStatus({
+        status: agent.status,
+        bg: agent.bg,
+        cmds: agent.cmds,
+        tasks: agent.tasks,
+        bgOverflow: agent.bgTasks?.overflowCount,
+        failed: agent.failed,
+      })
+      const headStatus =
+        d.primary === 'bg' || d.primary === 'stale'
+          ? 'bg'
+          : agent.interrupted && d.primary !== 'working' && d.primary !== 'blocked' && d.primary !== 'failed'
+            ? 'interrupted'
+            : d.primary
+      onHead?.({
+        title: agent.title ?? '',
+        program: agent.program,
+        status: headStatus,
+      })
+    }
     return () => onHead?.(null) // (none in front any more — the last closed, its session gone: the tab says so)
-  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg, agent?.interrupted]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg, agent?.cmds, agent?.tasks, agent?.bgTasks?.overflowCount, agent?.failed, agent?.interrupted]) // eslint-disable-line react-hooks/exhaustive-deps
   // (Report the reconciled front-agent status mark back to AgentsChat so the front tab always matches its sidebar row.)
   const liveRowStatus = row ? (reconciled ? reconciled.sideStatus : row.status) : (agent?.status ?? 'unknown')
-  const liveRowMark: AgentStatusMark = row
+  const liveRowDisplay = row
     ? (() => {
-        const mergedTasks = agent ? agent.tasks : resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: rawCmdsOf(row), lost: row.lost }).tasks
+        const bgInfo = agent?.bgTasks ?? resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: rawCmdsOf(row), lost: row.lost })
+        const mergedTasks = agent ? agent.tasks : bgInfo.tasks
         const mergedCmds = agent ? agent.cmds : liveRowCmds(mergedTasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: liveRowStatus === 'done' || liveRowStatus === 'idle', blocked: liveRowStatus === 'blocked', lost: row.lost })
-        return agentStatusMark({
+        const d = resolveAgentDisplayStatus({
           status: liveRowStatus,
           bg: reconciled ? reconciled.bg : (row.lost ? undefined : row.bg),
           cmds: mergedCmds,
           tasks: mergedTasks,
+          bgOverflow: bgInfo.overflowCount,
           failed: failedOf(row, liveRowStatus as AgentStatus),
           lost: row.lost,
+          reconnecting: row.reconnecting,
         })
+        const bgNote =
+          (d.primary === 'done' || d.primary === 'failed') && d.hasBg
+            ? formatBgRunningNote(countBgWork({ bgN: row.a.bg_n, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
+            : undefined
+        return { mark: d.mark, bgNote }
       })()
-    : agentStatusMark({ status: liveRowStatus, cmds: agent?.cmds ?? tmuxBgOf(cur).cmds, tasks: agent?.tasks })
+    : { mark: resolveAgentDisplayStatus({ status: liveRowStatus, cmds: agent?.cmds ?? tmuxBgOf(cur).cmds, tasks: agent?.tasks }).mark, bgNote: undefined }
   useEffect(() => {
     if (!onLiveMark) return
-    onLiveMark({ key: cur.key, status: liveRowStatus, mark: liveRowMark })
+    onLiveMark({ key: cur.key, status: liveRowStatus, mark: liveRowDisplay.mark, bgNote: liveRowDisplay.bgNote })
     return () => onLiveMark(null)
-  }, [onLiveMark, cur.key, liveRowStatus, liveRowMark])
+  }, [onLiveMark, cur.key, liveRowStatus, liveRowDisplay.mark, liveRowDisplay.bgNote])
   // A finished one looked at here is seen: the gateway keeps it, so it is
   // no longer "done" in any browser (herdr's own word goes only with its
   // pane focused in herdr). Not while the page is behind another.
@@ -3558,12 +3584,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const shownNone = convo.status === 'none' && Date.now() - freshSince >= NONE_SEEN_AFTER_MS
   const canSeen = (herdr || cur.s.persistence === 'tmux') && !!row
   const doneStatus = herdr ? agent?.status === 'done' : !agent || agent.status === 'idle' || agent.status === 'unknown'
-  const doneHere = canSeen && active && !document.hidden && someoneHere() && (convo.status === 'ready' || convo.status === 'none') && !convo.failing && (convo.readAt() >= freshSince || shownNone) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && !row.bg && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const doneHere = canSeen && active && !document.hidden && someoneHere() && (convo.status === 'ready' || convo.status === 'none') && !convo.failing && (convo.readAt() >= freshSince || shownNone) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
   const [, recheck] = useReducer((n: number) => n + 1, 0)
-  const awaitingRead = canSeen && active && !doneHere && row.status === 'done' && row.a.status === 'done' && !row.bg
+  const awaitingRead = canSeen && active && !doneHere && row.status === 'done' && row.a.status === 'done' && row.bg !== 'stale'
   useEffect(() => {
     if (!awaitingRead) return
     const timer = setInterval(recheck, 2000)
@@ -3581,7 +3607,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // conversation to read — all its view would have shown — the round it was
   // in front for is marked seen. One with a conversation is not: that is to
   // be seen. (The gateway marks nothing of a round over meanwhile.)
-  const doneVisit = canSeen && active && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && !row.bg ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
+  const doneVisit = canSeen && active && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status

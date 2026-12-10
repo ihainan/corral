@@ -7,7 +7,7 @@ import type { BgAgentLike, ConvoListRow, RowCmds, RowTask } from './agentOrder'
 // timestamps, and background tasks.
 
 export interface ReconcileStatusInput {
-  herdrStatus: AgentStatus // row.status (after withBg: done/idle + bg='running' -> 'working')
+  herdrStatus: AgentStatus // row.status (after withBg: done/idle keep their status with bg='running'; stale maps to done/idle by ack)
   herdrRawStatus: AgentStatus // row.a.status (raw herdr status before withBg)
   herdrSince?: number
   herdrLost?: boolean
@@ -130,8 +130,8 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
   }
   const ended = (input.bg === 'running' || input.bgChecking) && (input.herdrRawStatus === 'done' || input.herdrRawStatus === 'idle')
   const herdrView: AgentStatus = ended && input.bg !== 'stale' ? input.herdrRawStatus : input.herdrStatus
-  const herdrSide: AgentStatus = input.herdrStatus
-  const defaultSince = input.bg ? input.bgSince : input.herdrSince
+  const herdrSide: AgentStatus = ended && input.bg !== 'stale' ? input.herdrRawStatus : input.herdrStatus
+  const defaultSince = input.bg ? (input.bgSince ?? input.herdrSince) : input.herdrSince
 
   if (!input.convoLive) {
     return { sideStatus: herdrSide, viewStatus: herdrView, bg: input.bg, since: defaultSince, dialog: false }
@@ -1423,9 +1423,18 @@ export function stampAgeMs(since: number | undefined, now: number, maxFutureSkew
   return Math.max(0, age)
 }
 
-// Single source of truth for an agent's status mark, shared by the sidebar list
-// rows and the top agent tabs so both always show the exact same indicator.
+// Single source of truth for an agent's display status and visual mark across
+// the sidebar, top agent tabs, conversation header bar, command palette, and
+// global counters. Priority (high -> low):
+//   1. blocked (waiting for user)
+//   2. failed (unseen error stop)
+//   3. done (unseen result, with running background work as secondary info)
+//   4. working (active foreground turn)
+//   5. bg (background tasks running, only once the turn result has been seen)
+//   6. idle
+// Stale background work (> BG_STALE) preserves its existing behavior.
 export type AgentStatusMark = '' | 'blocked' | 'working' | 'done' | 'failed' | 'bg' | 'stale'
+export type AgentPrimaryStatus = 'blocked' | 'failed' | 'done' | 'working' | 'bg' | 'stale' | 'idle' | 'unknown'
 
 export interface AgentMarkInput {
   status?: string
@@ -1433,8 +1442,17 @@ export interface AgentMarkInput {
   cmds?: boolean | { n?: number }
   failed?: string | boolean
   lost?: boolean
-  /** Its background tasks: an agent CLI among them counts as background work, as commands do. */
+  reconnecting?: boolean
+  bgOverflow?: number
+  /** Its background tasks: an agent CLI or live command among them counts as background work. */
   tasks?: readonly { kind: string; agent?: string; live?: boolean }[]
+}
+
+export interface AgentDisplayStatus {
+  primary: AgentPrimaryStatus
+  mark: AgentStatusMark
+  hasBg: boolean
+  bgStale: boolean
 }
 
 const BG_LOG_OUTPUT_TAG = /<output>([\s\S]*?)<\/output>/
@@ -1842,18 +1860,89 @@ export function resolveBgCmdPanel(opts: {
   }
 }
 
-export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
-  if (input.lost) return ''
+export function resolveAgentDisplayStatus(input: AgentMarkInput): AgentDisplayStatus {
+  if (input.lost || input.reconnecting) {
+    return { primary: 'unknown', mark: '', hasBg: false, bgStale: false }
+  }
   const st = input.status ?? ''
-  if (st === 'done' && !input.bg && input.failed) return 'failed'
-  if (st === 'blocked') return 'blocked'
-  if (input.bg === 'running') return 'bg'
-  if (st === 'working') return 'working'
   const hasCmds = typeof input.cmds === 'boolean' ? input.cmds : !!(input.cmds && (input.cmds.n === undefined || input.cmds.n > 0))
-  if (hasCmds || input.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)) return 'bg'
-  if (input.bg === 'stale') return 'stale'
-  if (st === 'done') return 'done'
-  return ''
+  const hasLiveBgCli = !!input.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
+  const hasLiveCmdTask = !!input.tasks?.some((x) => x.kind === 'cmd' && x.live !== false)
+  const hasBg = input.bg === 'running' || hasCmds || hasLiveBgCli || hasLiveCmdTask || (input.bgOverflow ?? 0) > 0
+  const bgStale = input.bg === 'stale'
+
+  // 1. Blocked (waiting for user) always takes precedence.
+  if (st === 'blocked') {
+    return { primary: 'blocked', mark: 'blocked', hasBg, bgStale }
+  }
+  // 2. Failed (unseen error stop; stale bg preserves existing stale handling).
+  if (st === 'done' && !bgStale && input.failed) {
+    return { primary: 'failed', mark: 'failed', hasBg, bgStale: false }
+  }
+  // Stale background work (> BG_STALE) preserves existing unacked/acked behavior.
+  if (bgStale) {
+    return { primary: 'stale', mark: 'stale', hasBg: false, bgStale: true }
+  }
+  // 3. Done (unseen result) beats working/background; running bg work is secondary.
+  if (st === 'done') {
+    return { primary: 'done', mark: 'done', hasBg, bgStale: false }
+  }
+  // 4. Working (active foreground turn) beats background-only status.
+  if (st === 'working') {
+    return { primary: 'working', mark: 'working', hasBg, bgStale: false }
+  }
+  // 5. Background running (only when the turn result has been seen, i.e. idle/unknown).
+  if (hasBg) {
+    return { primary: 'bg', mark: 'bg', hasBg: true, bgStale: false }
+  }
+  // 6. Idle.
+  if (st === 'idle') {
+    return { primary: 'idle', mark: '', hasBg: false, bgStale: false }
+  }
+  return { primary: 'unknown', mark: '', hasBg: false, bgStale: false }
+}
+
+export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
+  return resolveAgentDisplayStatus(input).mark
+}
+
+export function countBgWork(input: {
+  bgN?: number
+  cmds?: { n?: number }
+  tasks?: readonly { kind: string; agent?: string; live?: boolean }[]
+  bgOverflow?: number
+}): { agents: number; cmds: number; total: number } {
+  let liveAgents = 0
+  let liveCmds = 0
+  for (const x of input.tasks ?? []) {
+    if (x.live === false) continue
+    if (x.kind === 'agent') liveAgents++
+    else if (x.kind === 'cmd') liveCmds++
+  }
+  const agents = Math.max(liveAgents, Math.max(0, input.bgN ?? 0))
+  const cmdsFromTasks = liveCmds + Math.max(0, input.bgOverflow ?? 0)
+  const cmds = Math.max(cmdsFromTasks, Math.max(0, input.cmds?.n ?? 0))
+  return { agents, cmds, total: agents + cmds }
+}
+
+export function formatBgRunningNote(
+  counts: { agents?: number; cmds?: number; total?: number },
+  tr: (key: I18nKey, params?: Record<string, string | number>) => string,
+  fallbackKey: I18nKey = 'convo.status.bg',
+): string {
+  const agents = Math.max(0, counts.agents ?? 0)
+  const cmds = Math.max(0, counts.cmds ?? 0)
+  if (agents > 0 && cmds > 0) {
+    return tr('convo.bgRunningMixed', {
+      agents: agents === 1 ? tr('convo.bgSubagentCountOne') : tr('convo.bgSubagentCount', { n: agents }),
+      cmds: cmds === 1 ? tr('convo.bgCmdCountOne') : tr('convo.bgCmdCount', { n: cmds }),
+    })
+  }
+  if (agents > 0) return tr(agents === 1 ? 'convo.bgRunningAgents1' : 'convo.bgRunningAgents', { n: agents })
+  if (cmds > 0) return tr(cmds === 1 ? 'convo.bgRunningCmds1' : 'convo.bgRunningCmds', { n: cmds })
+  const total = Math.max(0, counts.total ?? 0)
+  if (total > 0) return tr(total === 1 ? 'convo.bg1' : 'convo.bg', { n: total })
+  return tr(fallbackKey)
 }
 
 export interface WorkingSinceBindLike {

@@ -31,6 +31,8 @@ import { navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { rowFailedOf } from './terminal/agentOrder'
+import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
@@ -86,6 +88,7 @@ type Item = {
   sub?: string
   badge?: 'current' | 'open'
   statusLabel?: string
+  statusSub?: string
   statusTone?: PaletteStatusTone
   shortcut?: string
   keywords?: string
@@ -254,7 +257,20 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
         )
           .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent))
           .map(({ row: r }): Item => {
-            const st = agentPaletteStatus(r)
+            const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', agent: x.agent, live: true }))
+            const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds } : undefined
+            const st = agentPaletteStatus({
+              status: r.status,
+              lost: r.lost,
+              reconnecting: r.reconnecting,
+              bg: r.bg,
+              cmds: bgCmds,
+              tasks: bgTasks,
+              failed: rowFailedOf(r, r.status),
+            })
+            const statusSub = st.hasBg
+              ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: bgCmds, tasks: bgTasks }), t, 'convo.status.bg')
+              : undefined
             const isCur = r.key === currentAgentKey
             const isOpen = !isCur && openTabKeys.has(r.key)
             const title = rowTitle(r)
@@ -277,6 +293,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
               sub,
               badge: isCur ? 'current' : isOpen ? 'open' : undefined,
               statusLabel: st.labelKey ? t(st.labelKey as I18nKey) : undefined,
+              statusSub,
               statusTone: st.tone,
               go: go(() => {
                 noteRecentAgent(r.key)
@@ -890,9 +907,13 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                   </span>
                   <span className="palette-trail">
                     {it.statusLabel && (
-                      <span className={'palette-status' + (it.statusTone ? ' is-' + it.statusTone : '')}>
+                      <span
+                        className={'palette-status' + (it.statusTone ? ' is-' + it.statusTone : '')}
+                        title={it.statusSub ? `${it.statusLabel} · ${it.statusSub}` : undefined}
+                      >
                         <span className="palette-sdot" aria-hidden="true" />
-                        <span>{it.statusLabel}</span>
+                        <span className="palette-status-main">{it.statusLabel}</span>
+                        {it.statusSub && <span className="palette-status-sub">· {it.statusSub}</span>}
                       </span>
                     )}
                     {showShortcuts && it.shortcut && <kbd className="palette-kbd">{it.shortcut}</kbd>}

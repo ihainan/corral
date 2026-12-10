@@ -11,6 +11,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Changed
 
+- Unseen finished agent turns ("Done, not seen") are no longer masked as "Working in the background" while background subagents or commands are still running: across the sidebar (grouping, smart sort, counts, and hover cards), agent tabs, command palette, and conversation header bar, unseen results keep `done` (or `failed`) priority with running background tasks shown as secondary info and only downgrade to background-running once viewed; completion push alerts also fire on turn end with a bilingual note listing still-running background tasks (while still suppressing rounds superseded by `bgMoved`).
 - Background task probing for `herdr` hosts now slows to 3 minutes when no one is actively viewing the host, catches up within 1 second when a viewer returns or switches to the host, and shares a single probe across multiple `herdr` sessions on the same host.
 
 ## [0.4.1] - 2026-12-09

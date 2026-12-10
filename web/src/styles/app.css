@@ -287,10 +287,13 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 }
 .palette-badge.is-current { background: var(--accent-soft); color: var(--accent-text); }
 .palette-badge.is-open { background: var(--bg-hover); color: var(--fg-2); border: 1px solid var(--line); }
-.palette-trail { flex: none; display: inline-flex; align-items: center; gap: 8px; }
-.palette-status { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); white-space: nowrap; }
+.palette-trail { flex: 0 1 auto; min-width: 0; max-width: 55%; display: inline-flex; align-items: center; gap: 8px; }
+.palette-status { min-width: 0; overflow: hidden; display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); white-space: nowrap; }
+.palette-status-main { flex: none; }
+.palette-status-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-3); font-weight: 400; }
 .palette-sdot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .palette-status.is-blocked { color: var(--warn); font-weight: 500; }
+.palette-status.is-failed { color: var(--danger); font-weight: 500; }
 .palette-status.is-working, .palette-status.is-bg { color: var(--accent-text); }
 .palette-status.is-done { color: var(--ok); }
 .palette-status.is-idle, .palette-status.is-stale { color: var(--fg-3); }
