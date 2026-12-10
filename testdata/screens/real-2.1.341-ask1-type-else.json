@@ -1,0 +1,28 @@
+{
+  "name": "real-2.1.341-ask1-type-else",
+  "description": "Real Claude Code 2.1.341 single-question AskUserQuestion with cursor on Type something else and enter to submit footer",
+  "agent": "claude",
+  "kind": "question",
+  "question": "Which port?",
+  "options": [
+    {
+      "n": 1,
+      "label": "8080",
+      "cursor": false,
+      "desc": "The usual"
+    },
+    {
+      "n": 2,
+      "label": "3000",
+      "cursor": false,
+      "desc": "Node's"
+    },
+    {
+      "n": 3,
+      "label": "Type something else",
+      "cursor": true
+    }
+  ],
+  "cursor": 3,
+  "notify_kind": "question"
+}

@@ -754,17 +754,19 @@ var (
 		`)$`)
 
 	// Status bar patterns across Antigravity CLI, Claude Code, and Codex.
-	statusEffortChip   = regexp.MustCompile(`(?i)(?:^|\s|·)\s*(?:low|medium|high|xhigh|max)\s*(?:·|$)`)
-	statusEffortDot    = regexp.MustCompile(`(?i)·\s*(?:low|medium|high|xhigh|max)\b`)
-	statusContextLeft  = regexp.MustCompile(`(?i)\b\d+%\s*(?:context\s+)?left\b|\bcontext\s+left\b`)
-	statusClaudeBar    = regexp.MustCompile(`(?i)(?:bypass permissions|accept edits on|plan mode on|shift\+tab to cycle|background task.*view|thinking (?:on|off)|auto mode\b)`)
-	statusCodexBar     = regexp.MustCompile(`(?i)(?:gpt-\S+|codex|o[1-9]\S*)\s+.*·.*(?:left|~/|/)|^tab to queue\b|ask codex to do`)
-	statusAgyBar       = regexp.MustCompile(`(?i)(?:\?\s*for shortcuts|esc to cancel|\d+\s+task\(s\)|/tasks\b|(?:auto|plan|accept-edits)\s+·)`)
-	statusEmptyPrompt  = regexp.MustCompile(`^[\s│|]*[❯›>]\s*(?:Try\s+"[^"]*"|Ask\s+Codex.*|Type\s+a\s+message.*|Message\s+.*)?$`)
-	statusTokenFooter  = regexp.MustCompile(`(?i)(?:^|\s)[↑↓]\s*[\d.,]+k?\s*tokens\b`)
-	askTabHeaderLine   = regexp.MustCompile(`^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s*)+(?:\s*[✔✓]\s*Submit(?:\s+→)?)?\s*$`)
-	askCommandHeaderRe = regexp.MustCompile(`(?i)^(?:bash command|shell command|run command|command|execute command)$`)
-	askEditHeaderRe    = regexp.MustCompile(`(?i)^(?:edit file|write file|create file|update file|modify file)$`)
+	statusEffortChip    = regexp.MustCompile(`(?i)(?:^|\s|·)\s*(?:low|medium|high|xhigh|max)\s*(?:·|$)`)
+	statusEffortDot     = regexp.MustCompile(`(?i)·\s*(?:low|medium|high|xhigh|max)\b`)
+	statusContextLeft   = regexp.MustCompile(`(?i)\b\d+%\s*(?:context\s+)?left\b|\bcontext\s+left\b`)
+	statusClaudeBar     = regexp.MustCompile(`(?i)(?:bypass permissions|accept edits on|plan mode on|shift\+tab to cycle|background task.*view|thinking (?:on|off)|auto mode\b)`)
+	statusCodexBar      = regexp.MustCompile(`(?i)(?:gpt-\S+|codex|o[1-9]\S*)\s+.*·.*(?:left|~/|/)|^tab to queue\b|ask codex to do`)
+	statusAgyBar        = regexp.MustCompile(`(?i)(?:\?\s*for shortcuts|esc to cancel|\d+\s+task\(s\)|/tasks\b|(?:auto|plan|accept-edits)\s+·)`)
+	statusEmptyPrompt   = regexp.MustCompile(`^[\s│|]*[❯›>]\s*(?:Try\s+"[^"]*"|Ask\s+Codex.*|Type\s+a\s+message.*|Message\s+.*)?$`)
+	statusTokenFooter   = regexp.MustCompile(`(?i)(?:^|\s)[↑↓]\s*[\d.,]+k?\s*tokens\b`)
+	askTabHeaderLine    = regexp.MustCompile(`^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s*)+(?:\s*[✔✓]\s*Submit(?:\s+→)?)?\s*$`)
+	askNewTabHeaderLine = regexp.MustCompile(`^\s*Ask(?:\s+·\s+\S.*|\s{2,}\S.*?\s{2,}Submit)\s*$`)
+	askNewMultiTabLine  = regexp.MustCompile(`^\s*Ask\s{2,}\S.*?\s{2,}Submit\s*$`)
+	askCommandHeaderRe  = regexp.MustCompile(`(?i)^(?:bash command|shell command|run command|command|execute command)$`)
+	askEditHeaderRe     = regexp.MustCompile(`(?i)^(?:edit file|write file|create file|update file|modify file)$`)
 
 	// Classification regexes.
 	// Relogin matches only explicit agent authentication/sign-in prompts, never
@@ -990,6 +992,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	// lack a visible top border rule. Scan up to 48 lines (stopping at any
 	// horizontal rule so a stale review above another dialog is never matched).
 	if len(menu) == 2 && strings.TrimSpace(menu[0].label) == "Submit answers" && strings.TrimSpace(menu[1].label) == "Cancel" {
+		hasCompactRow := false
 		for i := start - 1; i >= 0 && start-i <= 48; i-- {
 			if waitRuleLine.MatchString(lines[i]) || convo.IsRuleLine(lines[i]) || convo.IsBoxTopLine(lines[i]) || agyRule.MatchString(lines[i]) {
 				break
@@ -997,6 +1000,13 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			if reReviewLine.MatchString(trimmed(i)) {
 				q = []string{"Review your answers"}
 				break
+			}
+			if askNewMultiTabLine.MatchString(lines[i]) && hasCompactRow {
+				q = []string{"Review your answers"}
+				break
+			}
+			if strings.Contains(trimmed(i), ": ") {
+				hasCompactRow = true
 			}
 		}
 	}
@@ -1023,7 +1033,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 				break
 			}
 			l := trimmed(i)
-			if l == "" || askTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
+			if l == "" || askTabHeaderLine.MatchString(l) || askNewTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
 				continue
 			}
 			for k := range dashQIdx {
@@ -1332,10 +1342,11 @@ func formatWaitLines(kind waitKind, qLines []string, menu []waitChoice) (en, zh 
 	en = strings.Join(enParts, " ")
 	zh = strings.Join(zhParts, " ")
 	if kind == waitKindQuestion && len(menu) >= 2 {
-		// Count selectable options (excluding free-text "Type something").
+		// Count selectable options (excluding free-text "Type something" / "Type something else").
 		nOpts := 0
 		for _, c := range menu {
-			if !strings.EqualFold(strings.TrimRight(strings.TrimSpace(c.label), "."), "Type something") {
+			lbl := strings.TrimRight(strings.TrimSpace(c.label), ".")
+			if !strings.EqualFold(lbl, "Type something") && !strings.EqualFold(lbl, "Type something else") {
 				nOpts++
 			}
 		}

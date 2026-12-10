@@ -78,7 +78,7 @@ function normalizeMenuOptions(opts, expOptions) {
   }
   return list.map((o) => {
     const raw = (o.rawLabel ?? o.label).split('\t')[0].replace(/\s+/g, ' ').trim()
-    const isSubmit = o.key === '↵' || raw === 'Submit'
+    const isSubmit = o.key === '↵' || raw === 'Submit' || raw === 'Next'
     const cursor = Array.isArray(o.keys) ? o.keys.length === 1 && o.keys[0] === 'enter' : false
     return {
       n: isSubmit ? 0 : Number(o.key),
@@ -135,7 +135,7 @@ for (const jp of jsonFiles) {
       ? [
           ...askRes.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, is_submit: false })),
           ...(askRes.kind === 'question' && askRes.submit
-            ? [{ n: 0, label: 'Submit', cursor: askRes.submit.cursor, is_submit: true }]
+            ? [{ n: 0, label: askRes.submit.label ?? 'Submit', cursor: askRes.submit.cursor, is_submit: true }]
             : []),
         ]
       : []

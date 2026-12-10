@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/ccmock/proj
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  平台数据 ✔   收藏 ✔   Submit
+
+  平台数据:  用到第 4 级
+  收藏:      不加，有「有用」就够
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel
+
+
+
+
+

@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/ccmock/proj
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Database   Features   Submit
+
+  Which database should the service use?
+  ❯ 1. PostgreSQL
+       Relational, strong consistency
+    2. SQLite
+       One file, no server
+    3. Redis
+       In memory
+    4. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

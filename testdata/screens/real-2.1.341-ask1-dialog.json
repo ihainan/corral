@@ -1,0 +1,28 @@
+{
+  "name": "real-2.1.341-ask1-dialog",
+  "description": "Real Claude Code 2.1.341 single-question AskUserQuestion (Ask · Port) with Type something else",
+  "agent": "claude",
+  "kind": "question",
+  "question": "Which port?",
+  "options": [
+    {
+      "n": 1,
+      "label": "8080",
+      "cursor": true,
+      "desc": "The usual"
+    },
+    {
+      "n": 2,
+      "label": "3000",
+      "cursor": false,
+      "desc": "Node's"
+    },
+    {
+      "n": 3,
+      "label": "Type something else",
+      "cursor": false
+    }
+  ],
+  "cursor": 1,
+  "notify_kind": "question"
+}

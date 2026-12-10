@@ -38,7 +38,7 @@ const askHintSegments = [
   /^shift\+tab to approve with this feedback$/i,
   /^ctrl\+g to edit in Vim$/i,
   /^Enter to (?:select|confirm|submit)$/i,
-  /^(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to navigate$/i,
+  /^(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to (?:navigate|switch)$/i,
   /^Tab to (?:switch questions|amend)$/i,
   /^Space to toggle$/i,
   /^n to add notes$/i,

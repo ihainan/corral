@@ -3902,6 +3902,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-ask-answers { margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-answers dt { color: var(--term-fg-3); }
 .convo-ask-answers dd { margin: 0; color: var(--term-fg); }
+.convo-ask-answers.is-compact > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; }
+.convo-ask-answers.is-compact dt { flex-shrink: 0; }
+.convo-ask-answers dd.is-unanswered { color: var(--term-fg-3); }
 .convo-ask-plan { max-height: 50vh; overflow: auto; margin: 0; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-line); background: var(--term-chrome); }
 .convo-ask-plan.is-expanded { max-height: 60vh; }
 
