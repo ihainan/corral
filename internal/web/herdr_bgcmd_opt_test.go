@@ -99,14 +99,6 @@ func (t *fakeCmdTimer) Stop() bool {
 	return was
 }
 
-func (c *fakeCmdClock) totalResetsLocked() uint64 {
-	var sum uint64
-	for _, t := range c.timers {
-		sum += t.resetSeq
-	}
-	return sum
-}
-
 // WaitTimersReady blocks until at least n timers exist and have each called Reset once.
 func (c *fakeCmdClock) WaitTimersReady(n int) {
 	c.mu.Lock()
@@ -125,17 +117,21 @@ func (c *fakeCmdClock) WaitTimersReady(n int) {
 	}
 }
 
-// DoAndWaitReset executes fn and waits for at least one timer Reset to occur.
-func (c *fakeCmdClock) DoAndWaitReset(fn func()) {
+// WaitTimerDeadline blocks until timer idx exists, is armed, and its deadline
+// satisfies pred. Waiting on a specific deadline condition prevents an earlier
+// unrelated reset from satisfying the wait prematurely.
+func (c *fakeCmdClock) WaitTimerDeadline(idx int, pred func(deadline time.Time) bool) {
 	c.mu.Lock()
-	before := c.totalResetsLocked()
-	c.mu.Unlock()
-	fn()
-	c.mu.Lock()
-	for c.totalResetsLocked() == before {
+	defer c.mu.Unlock()
+	for {
+		if idx < len(c.timers) {
+			t := c.timers[idx]
+			if t.armed && !t.stopped && pred(t.deadline) {
+				return
+			}
+		}
 		c.cond.Wait()
 	}
-	c.mu.Unlock()
 }
 
 // Advance moves the fake clock forward by d, firing every due timer in order
@@ -244,7 +240,6 @@ func TestCmdScanBgIDOnlyGrepsMatchedSession(t *testing.T) {
 	writeArgLoggingWrapper(t, stubDir, "grep", argLog)
 	writeArgLoggingWrapper(t, stubDir, "tail", argLog)
 
-	// Wait for the child sleep process to open tasks/btA0001.output.
 	fakeProc := filepath.Join(home, "proc")
 	if err := os.MkdirAll(fakeProc, 0o755); err != nil {
 		t.Fatal(err)
@@ -286,17 +281,20 @@ func TestCmdScanBgIDOnlyGrepsMatchedSession(t *testing.T) {
 	}
 }
 
-// TestCmdScanBgIDTailFallback verifies that bgid and description lookups read
-// the trailing 256 KiB first (avoiding full-file grep when present near EOF)
-// and fall back to full-file grep when the matching lines lie >256 KiB before
-// EOF.
+// TestCmdScanBgIDTailFallback verifies that:
+//   - bgid lookup reads the trailing 256 KiB first (avoiding full-file bgid
+//     grep when present near EOF) and falls back to full-file grep when the
+//     matching line lies >256 KiB before EOF;
+//   - description lookup preserves full-file first-match semantics even when a
+//     later line inside the last 256 KiB mentions the same tool_use id with a
+//     different description.
 func TestCmdScanBgIDTailFallback(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc")
 	}
 	const sessID = "cccccccc-1111-4222-8333-444444444403"
 
-	runCase := func(t *testing.T, padBytes int) (bgIDs map[string]map[string]bool, cmds []bgCmd, grepLog string) {
+	runCase := func(t *testing.T, padBytes int, trailingDecoy string) (bgIDs map[string]map[string]bool, cmds []bgCmd, grepLog string) {
 		t.Helper()
 		home := t.TempDir()
 		proj := filepath.Join(home, ".claude", "projects", "-home-u-proj")
@@ -318,6 +316,9 @@ func TestCmdScanBgIDTailFallback(t *testing.T) {
 			for n := 0; n < padBytes; n += len(padLine) {
 				sb.WriteString(padLine)
 			}
+		}
+		if trailingDecoy != "" {
+			sb.WriteString(trailingDecoy + "\n")
 		}
 		logPath := filepath.Join(proj, sessID+".jsonl")
 		if err := os.WriteFile(logPath, []byte(sb.String()), 0o644); err != nil {
@@ -366,39 +367,52 @@ func TestCmdScanBgIDTailFallback(t *testing.T) {
 		return nil, nil, ""
 	}
 
-	t.Run("within_256KiB_uses_tail_without_full_grep", func(t *testing.T) {
-		bgIDs, cmds, grepLog := runCase(t, 0)
+	hasFullBgIDGrep := func(grepLog string) bool {
+		for _, line := range strings.Split(grepLog, "\n") {
+			if strings.Contains(line, `-o "backgroundTaskId":"[A-Za-z0-9_-]*"`) && strings.Contains(line, sessID+".jsonl") {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("within_256KiB_bgid_uses_tail_without_full_bgid_grep", func(t *testing.T) {
+		bgIDs, cmds, grepLog := runCase(t, 0, "")
 		if !bgIDs[sessID]["btTail01"] {
 			t.Fatalf("expected bgid btTail01, got %+v", bgIDs)
 		}
 		if len(cmds) != 1 || cmds[0].Desc != "Build release artifacts" {
 			t.Fatalf("expected desc 'Build release artifacts', got %+v", cmds)
 		}
-		if strings.Contains(grepLog, sessID+".jsonl") {
-			t.Fatalf("expected tail-only hit without direct full-file grep on %s.jsonl; grep log:\n%s", sessID, grepLog)
+		if hasFullBgIDGrep(grepLog) {
+			t.Fatalf("expected bgid tail-only hit without direct full-file bgid grep on %s.jsonl; grep log:\n%s", sessID, grepLog)
 		}
 	})
 
-	t.Run("beyond_256KiB_falls_back_to_full_grep", func(t *testing.T) {
-		bgIDs, cmds, grepLog := runCase(t, 300*1024)
+	t.Run("beyond_256KiB_bgid_falls_back_and_desc_preserves_first_match", func(t *testing.T) {
+		// Place a later decoy mentioning the same tool_use id inside the last 256 KiB;
+		// full-file first-match must still return the original description.
+		decoy := `{"type":"assistant","message":{"content":[{"type":"text","text":"quoted \"id\":\"toolu_TF1\" \"description\":\"Later decoy description\""}]}}`
+		bgIDs, cmds, grepLog := runCase(t, 300*1024, decoy)
 		if !bgIDs[sessID]["btTail01"] {
 			t.Fatalf("expected fallback bgid btTail01, got %+v", bgIDs)
 		}
 		if len(cmds) != 1 || cmds[0].Desc != "Build release artifacts" {
-			t.Fatalf("expected fallback desc 'Build release artifacts', got %+v", cmds)
+			t.Fatalf("expected first-match desc 'Build release artifacts', got %+v", cmds)
 		}
-		if !strings.Contains(grepLog, sessID+".jsonl") {
-			t.Fatalf("expected fallback full-file grep on %s.jsonl; grep log:\n%s", sessID, grepLog)
+		if !hasFullBgIDGrep(grepLog) {
+			t.Fatalf("expected fallback full-file bgid grep on %s.jsonl; grep log:\n%s", sessID, grepLog)
 		}
 	})
 }
 
 func TestCmdProberPerfMetricsRecorded(t *testing.T) {
 	const (
-		hostID int64 = 77
-		s1           = "11111111-1111-4111-8111-111111111101"
-		s2           = "11111111-1111-4111-8111-111111111102"
-		s3           = "11111111-1111-4111-8111-111111111103"
+		hostID     int64 = 77
+		tmuxHostID int64 = 88
+		s1               = "11111111-1111-4111-8111-111111111101"
+		s2               = "11111111-1111-4111-8111-111111111102"
+		s3               = "11111111-1111-4111-8111-111111111103"
 	)
 
 	// Verify bucket bounding ("w2s1", "9+" over 9).
@@ -417,28 +431,34 @@ func TestCmdProberPerfMetricsRecorded(t *testing.T) {
 	}
 
 	s := &Server{perf: perf.New(perf.Options{})}
-	outcomes := []error{
-		nil,
-		context.DeadlineExceeded,
-		sshx.ErrBusy,
-		errScanBudget,
-		sshx.ErrOutputTooLarge,
-		errors.New("eof"),
+	type scanCase struct {
+		whole bool
+		err   error
+	}
+	cases := []scanCase{
+		{whole: true, err: nil},
+		{whole: false, err: nil}, // incomplete ("more" or missing /proc) must NOT record as ok
+		{whole: false, err: context.DeadlineExceeded},
+		{whole: false, err: sshx.ErrBusy},
+		{whole: false, err: errScanBudget},
+		{whole: false, err: sshx.ErrOutputTooLarge},
+		{whole: false, err: errors.New("eof")},
 	}
 	var call atomic.Int32
 	fakeScan := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 		idx := int(call.Add(1)) - 1
-		if idx >= len(outcomes) {
+		if idx >= len(cases) {
 			return map[string][]bgCmd{}, nil, nil, true, nil
 		}
-		err := outcomes[idx]
-		if err != nil {
-			return nil, nil, nil, false, err
+		tc := cases[idx]
+		if tc.err != nil {
+			return nil, nil, nil, false, tc.err
 		}
-		return map[string][]bgCmd{s1: {{Task: "b1"}}}, nil, nil, true, nil
+		return map[string][]bgCmd{s1: {{Task: "b1"}}}, nil, nil, tc.whole, nil
 	}
 
-	fc := newFakeCmdClock(time.Now().Truncate(time.Second))
+	t0 := time.Now().Truncate(time.Second)
+	fc := newFakeCmdClock(t0)
 	p := newCmdSubProber(s.wrapBgCmdScan(hostID, fakeScan))
 	p.clock = fc
 	p.hasViewer = func() bool { return false } // disable retry so each advance triggers exactly 1 scan
@@ -451,36 +471,55 @@ func TestCmdProberPerfMetricsRecorded(t *testing.T) {
 	}()
 	fc.WaitTimersReady(1)
 
-	fc.DoAndWaitReset(func() {
-		p.consider("w1:p1", "claude", "working", s1)
-		p.consider("w1:p2", "claude", "working", s2)
-		p.consider("w1:p3", "claude", "done", s3)
-	})
-	// Call 1 at t=0 (ok), call 2 at t=5s (timeout), then calls 3..6 at +3m each.
+	p.consider("w1:p1", "claude", "working", s1)
+	p.consider("w1:p2", "claude", "working", s2)
+	p.consider("w1:p3", "claude", "done", s3)
+	fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+
+	// Call 1 at t=0 (ok), call 2 at t=5s (incomplete), then calls 3..7 at +3m each.
 	fc.Advance(6 * time.Second)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		fc.Advance(cmdIdleViewerEvery)
 	}
 	cancel()
 	<-done
 
-	if got := call.Load(); got != int32(len(outcomes)) {
-		t.Fatalf("expected %d scans, got %d", len(outcomes), got)
+	if got := call.Load(); got != int32(len(cases)) {
+		t.Fatalf("expected %d herdr scans, got %d", len(cases), got)
 	}
+
+	// Verify tmux scan wrapper also records bgcmd.scan (including incomplete & busy).
+	tmuxCases := []scanCase{
+		{whole: true, err: nil},
+		{whole: false, err: nil},
+		{whole: false, err: sshx.ErrBusy},
+	}
+	var tmuxIdx int
+	tmuxWrapped := s.wrapTmuxBgCmdScan(tmuxHostID, func(_ context.Context) (map[string][]bgCmd, bool, error) {
+		tc := tmuxCases[tmuxIdx]
+		tmuxIdx++
+		return nil, tc.whole, tc.err
+	})
+	for range tmuxCases {
+		_, _, _ = tmuxWrapped(context.Background())
+	}
+
 	snap := s.perf.Snapshot()
 	op, ok := snap.Ops["bgcmd.scan"]
 	if !ok {
 		t.Fatalf("missing bgcmd.scan op in perf snapshot: %+v", snap.Ops)
 	}
-	if op.Count != len(outcomes) {
-		t.Fatalf("bgcmd.scan count = %d, want %d", op.Count, len(outcomes))
+	wantTotal := len(cases) + len(tmuxCases)
+	if op.Count != wantTotal {
+		t.Fatalf("bgcmd.scan count = %d, want %d", op.Count, wantTotal)
 	}
 	wantOutcomes := map[string]int{
-		"ok":      1,
-		"timeout": 1,
-		"busy":    1,
-		"budget":  2, // errScanBudget + sshx.ErrOutputTooLarge
-		"error":   1,
+		"ok":         2, // 1 herdr + 1 tmux
+		"incomplete": 2, // 1 herdr + 1 tmux
+		"timeout":    1,
+		"busy":       2, // 1 herdr + 1 tmux
+		"budget":     2, // errScanBudget + sshx.ErrOutputTooLarge
+		"error":      1,
 	}
 	for k, want := range wantOutcomes {
 		if got := op.Outcomes[k]; got != want {
@@ -491,11 +530,18 @@ func TestCmdProberPerfMetricsRecorded(t *testing.T) {
 		t.Errorf("expected bgcmd.scan to record latency percentiles")
 	}
 	hostKey := strconv.FormatInt(hostID, 10)
-	if op.ByHost[hostKey].Count != len(outcomes) {
-		t.Errorf("bgcmd.scan by_host[%s] = %+v, want count %d", hostKey, op.ByHost[hostKey], len(outcomes))
+	if op.ByHost[hostKey].Count != len(cases) {
+		t.Errorf("bgcmd.scan by_host[%s] = %+v, want count %d", hostKey, op.ByHost[hostKey], len(cases))
 	}
-	if op.ByBucket["w2s1"].Count != len(outcomes) {
-		t.Errorf("bgcmd.scan by_bucket[w2s1] = %+v, want count %d", op.ByBucket["w2s1"], len(outcomes))
+	tmuxHostKey := strconv.FormatInt(tmuxHostID, 10)
+	if op.ByHost[tmuxHostKey].Count != len(tmuxCases) {
+		t.Errorf("bgcmd.scan by_host[%s] (tmux) = %+v, want count %d", tmuxHostKey, op.ByHost[tmuxHostKey], len(tmuxCases))
+	}
+	if op.ByBucket["w2s1"].Count != len(cases) {
+		t.Errorf("bgcmd.scan by_bucket[w2s1] = %+v, want count %d", op.ByBucket["w2s1"], len(cases))
+	}
+	if op.ByBucket["w0s0"].Count != len(tmuxCases) {
+		t.Errorf("bgcmd.scan by_bucket[w0s0] (tmux) = %+v, want count %d", op.ByBucket["w0s0"], len(tmuxCases))
 	}
 }
 
@@ -503,33 +549,44 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 	const sessID = "22222222-2222-4222-8222-222222222201"
 	baseTime := time.Now().Truncate(time.Second)
 
-	t.Run("idle_viewer_10m_bounded_and_viewer_arrival_catches_up_within_1s", func(t *testing.T) {
+	t.Run("idle_viewer_10m_bounded_and_eventhub_focus_watch_catches_up_within_debounce", func(t *testing.T) {
+		const (
+			userID int64 = 11
+			hostID int64 = 22
+			host2  int64 = 23
+		)
 		fc := newFakeCmdClock(baseTime)
-		var viewer atomic.Bool
+		evHub := newEventHub(nil)
+		defer evHub.Close()
+		evHub.SetNowForTest(fc.Now)
+
+		var hostHub cmdHostHub
+		hostHub.setClockForTest(fc)
+		hostHub.setViewer(evHub.HasActiveHostViewer)
+		evHub.SetOnHostViewerActive(hostHub.onViewerActive)
+		defer hostHub.close()
+
+		sub := newEventSub(userID)
+		evHub.addSub(sub)
+		defer evHub.removeSub(sub)
+		// Watching hostID while unfocused: not an active viewer yet.
+		evHub.handleSubWatch(sub, []int64{hostID})
+
 		var mu sync.Mutex
 		var scanTimes []time.Time
-
-		p := newCmdSubProber(func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		p := newCmdSubProber(nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hostHub.attach(ctx, cmdHostKey{ownerID: userID, hostID: hostID, hostConfig: "cfg"}, p, func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 			mu.Lock()
 			scanTimes = append(scanTimes, fc.Now())
 			mu.Unlock()
 			return map[string][]bgCmd{sessID: {{Task: "b1", Title: "dev"}}}, nil, map[string]map[string]bool{sessID: {"b1": true}}, true, nil
-		})
-		p.clock = fc
-		p.hasViewer = viewer.Load
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			p.run(ctx)
-		}()
+		}, nil)
 		fc.WaitTimersReady(1)
 
-		// Enter working while no viewer is watching; settle startup (t=0 + soon=5s).
-		fc.DoAndWaitReset(func() {
-			p.consider("w1:p1", "claude", "working", sessID)
-		})
+		p.consider("w1:p1", "claude", "working", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(baseTime) })
 		fc.Advance(6 * time.Second)
 
 		mu.Lock()
@@ -555,13 +612,15 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		countAt2m := len(scanTimes)
 		mu.Unlock()
 
-		// Flip viewer flag and deliver viewer-active event -> must scan within 1s (500ms debounce).
+		// Trigger through real eventHub focus transition (not direct p.onViewerActive).
 		arrivedAt := fc.Now()
-		viewer.Store(true)
-		fc.DoAndWaitReset(func() {
-			p.onViewerActive()
-		})
-		fc.Advance(time.Second)
+		evHub.handleSubFocus(sub, true, "")
+		wantDue := arrivedAt.Add(cmdViewerDebounce)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return dl.Equal(wantDue) })
+
+		// Upper bound 1.5x cmdViewerDebounce (750ms) distinguishes 500ms debounce from slower delays.
+		maxBound := cmdViewerDebounce * 3 / 2
+		fc.Advance(maxBound)
 
 		mu.Lock()
 		afterCount := len(scanTimes)
@@ -571,79 +630,149 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		}
 		mu.Unlock()
 		if afterCount != countAt2m+1 {
-			t.Fatalf("expected 1 catch-up scan within 1s of viewer arrival, got %d", afterCount-countAt2m)
+			t.Fatalf("expected 1 catch-up scan within %v of focus event, got %d", maxBound, afterCount-countAt2m)
 		}
 		delay := catchupAt.Sub(arrivedAt)
-		if delay < cmdViewerDebounce || delay > time.Second {
-			t.Fatalf("catch-up scan delay = %v, want in [%v, 1s]", delay, cmdViewerDebounce)
+		if delay < cmdViewerDebounce || delay > maxBound {
+			t.Fatalf("catch-up scan delay = %v, want in [%v, %v]", delay, cmdViewerDebounce, maxBound)
 		}
 
-		cancel()
-		<-done
+		// A heartbeat focus refresh while already focused (e.g. 30s ping) must NOT trigger early catch-up.
+		fc.Advance(20 * time.Second)
+		mu.Lock()
+		beforePing := len(scanTimes)
+		mu.Unlock()
+		evHub.handleSubFocus(sub, true, "")
+		fc.Advance(2 * time.Second)
+		mu.Lock()
+		if len(scanTimes) != beforePing {
+			mu.Unlock()
+			t.Fatalf("repeated focused=true ping triggered spurious catch-up scan")
+		}
+		mu.Unlock()
+
+		// Adding a newly watched host while focused triggers catch-up on that host via handleSubWatch.
+		var scans2 atomic.Int32
+		p2 := newCmdSubProber(nil)
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		hostHub.attach(ctx2, cmdHostKey{ownerID: userID, hostID: host2, hostConfig: "cfg2"}, p2, func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			scans2.Add(1)
+			return map[string][]bgCmd{}, nil, nil, true, nil
+		}, nil)
+		fc.WaitTimersReady(2)
+		now2 := fc.Now()
+		p2.consider("w2:p1", "claude", "working", sessID)
+		fc.WaitTimerDeadline(1, func(dl time.Time) bool { return !dl.After(now2) })
+		fc.Advance(20 * time.Second) // past 10s stale window while host2 is unwatched
+		beforeWatch2 := scans2.Load()
+		watchAt := fc.Now()
+		evHub.handleSubWatch(sub, []int64{hostID, host2})
+		fc.WaitTimerDeadline(1, func(dl time.Time) bool { return dl.Equal(watchAt.Add(cmdViewerDebounce)) })
+		fc.Advance(maxBound)
+		if got := scans2.Load() - beforeWatch2; got != 1 {
+			t.Fatalf("handleSubWatch adding host2 expected 1 catch-up scan within %v, got %d", maxBound, got)
+		}
 	})
 
-	t.Run("sessions_poll_10s_fallback_keeps_1m_cadence_without_ws", func(t *testing.T) {
+	t.Run("terminal_visibility_keeps_1m_cadence_and_wakes_on_vis_set", func(t *testing.T) {
 		const (
-			userID int64 = 11
-			hostID int64 = 22
+			userID int64 = 15
+			hostID int64 = 25
 		)
 		fc := newFakeCmdClock(baseTime)
-		hub := newEventHub(nil)
-		defer hub.Close()
-		hub.SetNowForTest(fc.Now)
+		evHub := newEventHub(nil)
+		defer evHub.Close()
+		evHub.SetNowForTest(fc.Now)
 
-		if hub.HasActiveHostViewer(userID, hostID) {
-			t.Fatal("expected HasActiveHostViewer=false before any WS or poll")
-		}
+		var vis visibility
+		var hostHub cmdHostHub
+		hostHub.setClockForTest(fc)
+		hostHub.setViewer(evHub.HasActiveHostViewer)
+		defer hostHub.close()
 
-		var scans atomic.Int32
-		p := newCmdSubProber(func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
-			scans.Add(1)
-			return map[string][]bgCmd{}, nil, nil, true, nil
-		})
-		p.clock = fc
-		p.hasViewer = func() bool { return hub.HasActiveHostViewer(userID, hostID) }
-
+		var mu sync.Mutex
+		var scanTimes []time.Time
+		p := newCmdSubProber(nil)
 		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			p.run(ctx)
-		}()
+		defer cancel()
+		hostHub.attach(ctx, cmdHostKey{ownerID: userID, hostID: hostID, hostConfig: "cfg"}, p, func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			mu.Lock()
+			scanTimes = append(scanTimes, fc.Now())
+			mu.Unlock()
+			return map[string][]bgCmd{}, nil, nil, true, nil
+		}, func() bool {
+			return vis.watched("term-sess-1")
+		})
 		fc.WaitTimersReady(1)
 
-		hub.NoteSessionsPoll(userID)
-		if !hub.HasActiveHostViewer(userID, hostID) {
-			t.Fatal("expected HasActiveHostViewer=true right after GET /api/sessions poll")
-		}
-
-		fc.DoAndWaitReset(func() {
-			p.consider("w1:p1", "claude", "working", sessID)
-		})
+		p.consider("w1:p1", "claude", "working", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(baseTime) })
 		fc.Advance(6 * time.Second)
-		before := scans.Load()
 
-		// Keep polling every 5s (simulating active foreground tab without WS) for 5 minutes.
-		for step := 0; step < 60; step++ {
-			hub.NoteSessionsPoll(userID)
-			fc.Advance(5 * time.Second)
+		// Hidden terminal and no WS: 3m cadence (advance 2m -> 0 scans).
+		mu.Lock()
+		beforeIdle := len(scanTimes)
+		mu.Unlock()
+		fc.Advance(2 * time.Minute)
+		mu.Lock()
+		if len(scanTimes) != beforeIdle {
+			mu.Unlock()
+			t.Fatalf("expected 0 scans during 2m hidden window, got %d", len(scanTimes)-beforeIdle)
 		}
-		got := scans.Load() - before
-		if got != 5 {
-			t.Fatalf("with 10s /api/sessions heartbeat and no WS, 5m scan count = %d, want 5", got)
+		mu.Unlock()
+
+		// Terminal becomes visible via s.vis.set -> triggers catch-up scan within 1.5x debounce.
+		ls := &liveSocket{}
+		visAt := fc.Now()
+		if vis.set("term-sess-1", ls, true) {
+			hostHub.onViewerActive(userID, hostID)
+		} else {
+			t.Fatal("first visible socket must return becameWatched=true")
+		}
+		if vis.set("term-sess-1", &liveSocket{}, true) {
+			t.Fatal("second visible socket while already watched must return false")
+		}
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return dl.Equal(visAt.Add(cmdViewerDebounce)) })
+		fc.Advance(cmdViewerDebounce * 3 / 2)
+		mu.Lock()
+		if len(scanTimes) != beforeIdle+1 {
+			mu.Unlock()
+			t.Fatalf("expected 1 catch-up scan after terminal visible, got %d", len(scanTimes)-beforeIdle)
+		}
+		mu.Unlock()
+
+		// While visible without WS, cadence stays 1m (5 scans in 5m).
+		mu.Lock()
+		beforeVis5m := len(scanTimes)
+		mu.Unlock()
+		fc.Advance(5 * time.Minute)
+		mu.Lock()
+		vis5m := len(scanTimes) - beforeVis5m
+		mu.Unlock()
+		if vis5m != 5 {
+			t.Fatalf("visible terminal 5m scans = %d, want 5", vis5m)
 		}
 
-		// Stop polling for 11s: hidden tab (30s poll) must not count as active.
-		fc.Advance(11 * time.Second)
-		if hub.HasActiveHostViewer(userID, hostID) {
-			t.Fatal("expected HasActiveHostViewer=false after 11s without /api/sessions poll")
+		// Hide terminal: returns to 3m cadence.
+		vis.drop("term-sess-1", ls)
+		// Drop the second socket too by resetting via fresh drop or clearing visibility.
+		vis.mu.Lock()
+		delete(vis.seen, "term-sess-1")
+		vis.mu.Unlock()
+		mu.Lock()
+		beforeHidden := len(scanTimes)
+		mu.Unlock()
+		fc.Advance(10 * time.Minute)
+		mu.Lock()
+		hidden10m := len(scanTimes) - beforeHidden
+		mu.Unlock()
+		if hidden10m > 4 {
+			t.Fatalf("hidden terminal 10m scans = %d, want <= 4", hidden10m)
 		}
-
-		cancel()
-		<-done
 	})
 
-	t.Run("ws_focus_and_watch_viewer_predicate", func(t *testing.T) {
+	t.Run("ws_focus_and_watch_viewer_predicate_strictly_per_host", func(t *testing.T) {
 		const (
 			userID int64 = 3
 			hostA  int64 = 10
@@ -658,14 +787,11 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		hub.addSub(sub)
 		defer hub.removeSub(sub)
 
-		sub.mu.Lock()
-		sub.watchedHosts[hostA] = struct{}{}
-		sub.mu.Unlock()
-
+		hub.handleSubWatch(sub, []int64{hostA})
 		if hub.HasActiveHostViewer(userID, hostA) {
 			t.Fatal("unfocused watched host must not count as active viewer")
 		}
-		sub.setFocused(true, "", fc.Now(), hub.getFocusTTL())
+		hub.handleSubFocus(sub, true, "")
 		if !hub.HasActiveHostViewer(userID, hostA) {
 			t.Fatal("focused watched hostA must count as active viewer")
 		}
@@ -679,34 +805,90 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		if hub.HasActiveHostViewer(userID, hostA) {
 			t.Fatal("expired focus must not count as active viewer")
 		}
-
-		// Verify visibility.set reports false->true transitions only.
-		var vis visibility
-		s1, s2 := &liveSocket{}, &liveSocket{}
-		if !vis.set("sess-1", s1, true) {
-			t.Fatal("first visible socket must report becameWatched=true")
-		}
-		if vis.set("sess-1", s2, true) {
-			t.Fatal("second visible socket while already watched must report false")
-		}
-		vis.set("sess-1", s1, false)
-		vis.set("sess-1", s2, false)
-		if !vis.set("sess-1", s1, true) {
-			t.Fatal("returning to visible from hidden must report becameWatched=true")
-		}
-
-		// Verify eventHub callback invokes cmdHostHub.onViewerActive.
-		var gotUser, gotHost int64
-		hub.SetOnHostViewerActive(func(uid, hid int64) {
-			gotUser, gotHost = uid, hid
-		})
-		hub.notifyHostViewersActive(userID, []int64{hostA})
-		if gotUser != userID || gotHost != hostA {
-			t.Fatalf("notifyHostViewersActive delivered (%d, %d), want (%d, %d)", gotUser, gotHost, userID, hostA)
-		}
 	})
 
-	t.Run("transient_error_retries_once_at_10s_only_when_viewed", func(t *testing.T) {
+	t.Run("standalone_without_hasViewer_keeps_legacy_cadence_and_no_retry", func(t *testing.T) {
+		fc := newFakeCmdClock(baseTime)
+		var mu sync.Mutex
+		var scanTimes []time.Time
+		var retErr error
+		setErr := func(e error) {
+			mu.Lock()
+			retErr = e
+			mu.Unlock()
+		}
+
+		// Mirrors tmuxCmdsOf: newCmdProber with hasViewer == nil.
+		p := newCmdProber(func(_ context.Context) (map[string][]bgCmd, bool, error) {
+			mu.Lock()
+			scanTimes = append(scanTimes, fc.Now())
+			err := retErr
+			mu.Unlock()
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string][]bgCmd{}, true, nil
+		})
+		p.clock = fc
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.run(ctx)
+		}()
+		fc.WaitTimersReady(1)
+
+		p.consider("%1", "claude", "idle", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(baseTime) })
+		fc.Advance(6 * time.Second)
+
+		// ErrBusy must NOT trigger a 10s retry when hasViewer is nil.
+		setErr(sshx.ErrBusy)
+		mu.Lock()
+		beforeBusy := len(scanTimes)
+		mu.Unlock()
+		fc.Advance(cmdEvery) // triggers regular scan at 1m05s
+		fc.Advance(30 * time.Second)
+		mu.Lock()
+		if len(scanTimes) != beforeBusy+1 {
+			mu.Unlock()
+			t.Fatalf("hasViewer==nil prober must not retry on ErrBusy: got %d scans: %v", len(scanTimes)-beforeBusy, scanTimes[beforeBusy:])
+		}
+		mu.Unlock()
+
+		// DeadlineExceeded must NOT trigger a 10s retry either.
+		setErr(context.DeadlineExceeded)
+		mu.Lock()
+		beforeTimeout := len(scanTimes)
+		mu.Unlock()
+		fc.Advance(30 * time.Second) // reaches next 1m tick
+		fc.Advance(30 * time.Second)
+		mu.Lock()
+		if len(scanTimes) != beforeTimeout+1 {
+			mu.Unlock()
+			t.Fatalf("hasViewer==nil prober must not retry on timeout: got %d scans", len(scanTimes)-beforeTimeout)
+		}
+		mu.Unlock()
+
+		// onViewerActive must be a no-op when hasViewer is nil.
+		mu.Lock()
+		beforeWake := len(scanTimes)
+		mu.Unlock()
+		p.onViewerActive()
+		fc.Advance(2 * time.Second)
+		mu.Lock()
+		if len(scanTimes) != beforeWake {
+			mu.Unlock()
+			t.Fatalf("hasViewer==nil prober must ignore onViewerActive")
+		}
+		mu.Unlock()
+
+		cancel()
+		<-done
+	})
+
+	t.Run("transient_retry_resets_each_normal_scan_and_cancels_when_viewer_leaves", func(t *testing.T) {
 		fc := newFakeCmdClock(baseTime)
 		var viewer atomic.Bool
 		viewer.Store(true)
@@ -740,115 +922,127 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		}()
 		fc.WaitTimersReady(1)
 
-		// First start with a successful scan + settle soon=5s so we test cleanly from steady state.
-		setErr(nil)
-		fc.DoAndWaitReset(func() {
-			p.consider("w1:p1", "claude", "working", sessID)
-		})
+		p.consider("w1:p1", "claude", "working", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(baseTime) })
 		fc.Advance(6 * time.Second)
 
-		// Next regular scan at +59s (t=1m05s) fails with ErrBusy.
+		// Normal scan #1 fails with ErrBusy -> retries once at +10s (fails again) -> no second retry.
 		setErr(sshx.ErrBusy)
 		mu.Lock()
-		beforeBusy := len(scanTimes)
+		before1 := len(scanTimes)
 		mu.Unlock()
-
-		fc.Advance(60 * time.Second) // reaches t=1m06s: 1 failed scan at 1m05s, retry scheduled for 1m15s
+		fc.Advance(cmdEvery) // normal scan #1 at t=1m05s
 		mu.Lock()
-		if len(scanTimes) != beforeBusy+1 {
+		if len(scanTimes) != before1+1 {
 			mu.Unlock()
-			t.Fatalf("expected 1 failed scan, got %d", len(scanTimes)-beforeBusy)
+			t.Fatalf("expected 1 failed scan, got %d", len(scanTimes)-before1)
 		}
-		failAt := scanTimes[beforeBusy]
+		fail1 := scanTimes[before1]
 		mu.Unlock()
 
-		// 8s after failure: retry must not have fired yet.
 		fc.Advance(8 * time.Second)
 		mu.Lock()
-		if len(scanTimes) != beforeBusy+1 {
+		if len(scanTimes) != before1+1 {
 			mu.Unlock()
-			t.Fatalf("retry fired too early: %v", scanTimes[beforeBusy:])
+			t.Fatalf("retry fired too early")
 		}
 		mu.Unlock()
 
-		// At +10s after failure: single retry fires (and also fails with ErrBusy).
-		fc.Advance(2 * time.Second)
+		fc.Advance(2 * time.Second) // hits +10s retry (fails with ErrBusy too)
 		mu.Lock()
-		if len(scanTimes) != beforeBusy+2 {
+		if len(scanTimes) != before1+2 {
 			mu.Unlock()
-			t.Fatalf("expected 1 retry at +10s, got %d scans: %v", len(scanTimes)-beforeBusy, scanTimes[beforeBusy:])
+			t.Fatalf("expected 1 retry at +10s, got %d scans", len(scanTimes)-before1)
 		}
-		retryAt := scanTimes[beforeBusy+1]
+		retry1 := scanTimes[before1+1]
 		mu.Unlock()
-		if retryAt.Sub(failAt) != cmdRetryDelay {
-			t.Fatalf("retry delay = %v, want %v", retryAt.Sub(failAt), cmdRetryDelay)
+		if retry1.Sub(fail1) != cmdRetryDelay {
+			t.Fatalf("retry1 delay = %v, want %v", retry1.Sub(fail1), cmdRetryDelay)
 		}
 
-		// Advancing another 45s (total 55s after retry): must NOT retry a second time!
+		// Advancing 45s after retry1: must NOT retry a second time.
 		fc.Advance(45 * time.Second)
 		mu.Lock()
-		if len(scanTimes) != beforeBusy+2 {
+		if len(scanTimes) != before1+2 {
 			mu.Unlock()
-			t.Fatalf("retried more than once: %v", scanTimes[beforeBusy:])
+			t.Fatalf("retried more than once in round 1: %v", scanTimes[before1:])
 		}
 		mu.Unlock()
 
-		// Succeed once so retryUsed resets, then test context.DeadlineExceeded retries once too.
-		setErr(nil)
-		fc.Advance(20 * time.Second) // hits regular scan at retryAt + 1m
-		setErr(context.DeadlineExceeded)
+		// Next normal scan #2 (at retry1 + 1m) ALSO fails with ErrBusy without any intervening
+		// success: retryUsed must reset on normal scan #2 so round 2 gets its own 10s retry!
 		mu.Lock()
-		beforeTimeout := len(scanTimes)
+		before2 := len(scanTimes)
 		mu.Unlock()
-		fc.Advance(60 * time.Second) // 1 timeout scan
-		fc.Advance(10 * time.Second) // 1 retry at +10s
-		fc.Advance(40 * time.Second) // no second retry
+		fc.Advance(15 * time.Second) // reaches retry1 + 1m -> normal scan #2 fails
 		mu.Lock()
-		if len(scanTimes) != beforeTimeout+2 {
+		if len(scanTimes) != before2+1 {
 			mu.Unlock()
-			t.Fatalf("timeout error expected 1 scan + 1 retry, got %d: %v", len(scanTimes)-beforeTimeout, scanTimes[beforeTimeout:])
+			t.Fatalf("expected normal scan #2, got %d", len(scanTimes)-before2)
 		}
+		fail2 := scanTimes[before2]
 		mu.Unlock()
 
-		// Succeed once so retryUsed resets, then test errScanBudget does NOT retry.
-		setErr(nil)
-		fc.Advance(25 * time.Second) // hits regular scan
+		fc.Advance(cmdRetryDelay) // round 2 retry fires at fail2 + 10s
+		mu.Lock()
+		if len(scanTimes) != before2+2 {
+			mu.Unlock()
+			t.Fatalf("normal scan #2 failed to reset retry eligibility: got %d scans: %v", len(scanTimes)-before2, scanTimes[before2:])
+		}
+		retry2 := scanTimes[before2+1]
+		mu.Unlock()
+		if retry2.Sub(fail2) != cmdRetryDelay {
+			t.Fatalf("retry2 delay = %v, want %v", retry2.Sub(fail2), cmdRetryDelay)
+		}
+
+		// Budget error must NOT trigger 10s retry.
 		setErr(errScanBudget)
 		mu.Lock()
 		beforeBudget := len(scanTimes)
 		mu.Unlock()
-		fc.Advance(60 * time.Second) // 1 budget scan
-		fc.Advance(30 * time.Second) // no retry at +10s
+		fc.Advance(cmdEvery + 30*time.Second)
 		mu.Lock()
 		if len(scanTimes) != beforeBudget+1 {
 			mu.Unlock()
-			t.Fatalf("budget error must not trigger 10s retry: got %d scans", len(scanTimes)-beforeBudget)
+			t.Fatalf("budget error must not retry: got %d scans", len(scanTimes)-beforeBudget)
 		}
 		mu.Unlock()
 
-		// Switch to no viewer: ErrBusy must NOT retry at +10s (waits full 3m idle cadence).
-		setErr(nil)
-		fc.Advance(35 * time.Second) // regular scan succeeds, resets retryUsed
-		viewer.Store(false)
+		// Scheduled retry canceled when viewer leaves BEFORE the 10s retry fires (no wake event).
 		setErr(sshx.ErrBusy)
 		mu.Lock()
-		beforeIdleBusy := len(scanTimes)
+		beforeCancel := len(scanTimes)
 		mu.Unlock()
-		// Trigger the next scheduled scan (fails with ErrBusy while viewer=false).
-		fc.Advance(cmdEvery)
+		fc.Advance(35 * time.Second) // hits next normal scan while viewer=true -> schedules retry at +10s
 		mu.Lock()
-		if len(scanTimes) != beforeIdleBusy+1 {
+		if len(scanTimes) != beforeCancel+1 {
 			mu.Unlock()
-			t.Fatalf("expected 1 idle ErrBusy scan, got %d", len(scanTimes)-beforeIdleBusy)
+			t.Fatalf("expected normal ErrBusy scan before viewer leaves, got %d", len(scanTimes)-beforeCancel)
 		}
-		idleFailAt := scanTimes[beforeIdleBusy]
+		failBeforeLeave := scanTimes[beforeCancel]
 		mu.Unlock()
-		// Advance 2m59s after the idle failure: must be 0 retries.
-		fc.Advance(cmdIdleViewerEvery - time.Second - fc.Now().Sub(idleFailAt))
+
+		// Viewer leaves passively BEFORE the scheduled +10s retry fires (no wake call).
+		if !fc.Now().Before(failBeforeLeave.Add(cmdRetryDelay)) {
+			t.Fatalf("test setup error: clock %v already reached retry %v", fc.Now(), failBeforeLeave.Add(cmdRetryDelay))
+		}
+		viewer.Store(false)
+
+		// Advance past +10s all the way to +2m59s after failBeforeLeave: retry must be canceled!
+		fc.Advance(cmdIdleViewerEvery - time.Second - fc.Now().Sub(failBeforeLeave))
 		mu.Lock()
-		if len(scanTimes) != beforeIdleBusy+1 {
+		if len(scanTimes) != beforeCancel+1 {
 			mu.Unlock()
-			t.Fatalf("idle viewer ErrBusy must not retry, got %d scans: %v", len(scanTimes)-beforeIdleBusy, scanTimes[beforeIdleBusy:])
+			t.Fatalf("scheduled retry must be canceled when viewer leaves before firing; got %d scans: %v", len(scanTimes)-beforeCancel, scanTimes[beforeCancel:])
+		}
+		mu.Unlock()
+
+		// At +3m (normal idle cadence), scan resumes.
+		fc.Advance(2 * time.Second)
+		mu.Lock()
+		if len(scanTimes) != beforeCancel+2 {
+			mu.Unlock()
+			t.Fatalf("expected normal 3m idle scan after canceled retry, got %d", len(scanTimes)-beforeCancel)
 		}
 		mu.Unlock()
 
@@ -878,9 +1072,8 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 		}()
 		fc.WaitTimersReady(1)
 
-		fc.DoAndWaitReset(func() {
-			p.consider("w1:p1", "claude", "done", sessID)
-		})
+		p.consider("w1:p1", "claude", "done", sessID)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(baseTime) })
 		fc.Advance(6 * time.Second)
 
 		readCount := func() int {
@@ -908,7 +1101,7 @@ func TestCmdProberViewerAwareCadenceBounds(t *testing.T) {
 
 		// Still failing with budget past 7m01s from p.at: expires naturally.
 		viewer.Store(false)
-		fc.Advance(4 * time.Minute) // total > 8m since p.at
+		fc.Advance(4 * time.Minute)
 		if got := readCount(); got != 0 {
 			t.Fatalf("expected stale result to expire past idleKept (%v), got BgCmds = %d", cmdIdleViewerKept, got)
 		}
@@ -926,7 +1119,8 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 		sessOther = "44444444-4444-4444-8444-444444444401"
 	)
 
-	fc := newFakeCmdClock(time.Now().Truncate(time.Second))
+	t0 := time.Now().Truncate(time.Second)
+	fc := newFakeCmdClock(t0)
 	var hub cmdHostHub
 	hub.setClockForTest(fc)
 	hub.setViewer(func(ownerID, hostID int64) bool { return true })
@@ -935,16 +1129,20 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 	keyA := cmdHostKey{ownerID: 1, hostID: 10, hostConfig: "host10-cfg"}
 	keyB := cmdHostKey{ownerID: 1, hostID: 20, hostConfig: "host20-cfg"}
 
+	type scanRec struct {
+		member  string
+		watched []string
+	}
 	var muA sync.Mutex
-	var scansA [][]string
+	var scansA []scanRec
 	var scanErrA error
 	var scanRev atomic.Int32
-	makeScanA := func() cmdScanFunc {
+	makeNamedScanA := func(memberName string) cmdScanFunc {
 		return func(_ context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 			cp := append([]string(nil), watched...)
 			slices.Sort(cp)
 			muA.Lock()
-			scansA = append(scansA, cp)
+			scansA = append(scansA, scanRec{member: memberName, watched: cp})
 			err := scanErrA
 			muA.Unlock()
 			if err != nil {
@@ -977,32 +1175,33 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 	defer cancel2()
 	defer cancel3()
 
-	hub.attach(ctx1, keyA, p1, makeScanA(), nil)
+	hub.attach(ctx1, keyA, p1, makeNamedScanA("m1"), nil)
 	fc.WaitTimersReady(1)
-	hub.attach(ctx2, keyA, p2, makeScanA(), nil)
-	hub.attach(ctx3, keyA, p3, makeScanA(), nil)
+	hub.attach(ctx2, keyA, p2, makeNamedScanA("m2"), nil)
+	hub.attach(ctx3, keyA, p3, makeNamedScanA("m3"), nil)
 
-	// Each prober watches a different session on the same host.
-	fc.DoAndWaitReset(func() {
-		p1.consider("w1:p1", "claude", "working", sess1)
-		p2.consider("w2:p1", "claude", "working", sess2)
-		p3.consider("w3:p1", "claude", "done", sess3)
-	})
+	p1.consider("w1:p1", "claude", "working", sess1)
+	p2.consider("w2:p1", "claude", "working", sess2)
+	p3.consider("w3:p1", "claude", "done", sess3)
+	fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
 
-	// Advance 5 minutes: shared runner should scan <= 6 times (not 18).
+	// Advance 5 minutes: shared runner should scan <= 6 times (not 18), using m1.
 	fc.Advance(5 * time.Minute)
 
 	muA.Lock()
 	count5m := len(scansA)
-	lastWatched := scansA[len(scansA)-1]
+	lastRec := scansA[len(scansA)-1]
 	muA.Unlock()
 	if count5m == 0 || count5m > 6 {
 		t.Fatalf("same-host 3 probers over 5m ran %d scans, want 1..6", count5m)
 	}
+	if lastRec.member != "m1" {
+		t.Fatalf("expected initial scans to use m1, got %q", lastRec.member)
+	}
 	wantUnion := []string{"s:" + sess3, "w:" + sess1, "w:" + sess2}
 	slices.Sort(wantUnion)
-	if !slices.Equal(lastWatched, wantUnion) {
-		t.Fatalf("shared scan watched = %v, want union %v", lastWatched, wantUnion)
+	if !slices.Equal(lastRec.watched, wantUnion) {
+		t.Fatalf("shared scan watched = %v, want union %v", lastRec.watched, wantUnion)
 	}
 
 	readTask := func(p *cmdProber, pane, status, sid string) string {
@@ -1036,9 +1235,9 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 		return map[string][]bgCmd{sessOther: {{Task: "other-1"}}}, nil, map[string]map[string]bool{sessOther: {"other-1": true}}, true, nil
 	}, nil)
 	fc.WaitTimersReady(2)
-	fc.DoAndWaitReset(func() {
-		pOther.consider("w9:p1", "claude", "working", sessOther)
-	})
+	nowB := fc.Now()
+	pOther.consider("w9:p1", "claude", "working", sessOther)
+	fc.WaitTimerDeadline(1, func(dl time.Time) bool { return !dl.After(nowB) })
 	fc.Advance(2 * time.Minute)
 	muB.Lock()
 	if len(scansB) == 0 || !slices.Equal(scansB[len(scansB)-1], []string{"w:" + sessOther}) {
@@ -1047,10 +1246,8 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 	}
 	muB.Unlock()
 
-	// Closing p1 (the first attached prober whose scan func was being used)
-	// must NOT break scanning for p2 and p3.
+	// Closing p1 (m1) must switch subsequent scans specifically to m2.
 	cancel1()
-	// Wait deterministically for p1's detach goroutine to remove it from keyA's runner.
 	for {
 		hub.mu.Lock()
 		r := hub.hosts[keyA]
@@ -1073,16 +1270,20 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 	muA.Unlock()
 	fc.Advance(2 * time.Minute)
 	muA.Lock()
-	afterCloseCount := len(scansA) - beforeAfterClose
-	afterCloseWatched := scansA[len(scansA)-1]
+	afterRecs := append([]scanRec(nil), scansA[beforeAfterClose:]...)
 	muA.Unlock()
-	if afterCloseCount < 2 {
-		t.Fatalf("expected p2/p3 to keep scanning after p1 closed, got %d scans", afterCloseCount)
+	if len(afterRecs) < 2 {
+		t.Fatalf("expected p2/p3 to keep scanning after p1 closed, got %d scans", len(afterRecs))
+	}
+	for _, rec := range afterRecs {
+		if rec.member != "m2" {
+			t.Fatalf("expected scans after detaching m1 to use m2, got %q", rec.member)
+		}
 	}
 	wantRemaining := []string{"s:" + sess3, "w:" + sess2}
 	slices.Sort(wantRemaining)
-	if !slices.Equal(afterCloseWatched, wantRemaining) {
-		t.Fatalf("watched after p1 closed = %v, want %v", afterCloseWatched, wantRemaining)
+	if !slices.Equal(afterRecs[len(afterRecs)-1].watched, wantRemaining) {
+		t.Fatalf("watched after p1 closed = %v, want %v", afterRecs[len(afterRecs)-1].watched, wantRemaining)
 	}
 	if got := readTask(p2, "w2:p1", "working", sess2); got != "t2-1" {
 		t.Fatalf("p2 task after p1 closed = %q, want t2-1", got)
@@ -1103,7 +1304,7 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 		t.Fatalf("errScanBudget wiped p3: got %q, want t3-1", got)
 	}
 
-	// Non-budget failure clears results on every remaining prober.
+	// Non-budget failure across all remaining members clears results on every remaining prober.
 	muA.Lock()
 	scanErrA = errors.New("ssh error")
 	muA.Unlock()
@@ -1114,4 +1315,411 @@ func TestCmdProberSameHostDedup(t *testing.T) {
 	if got := readTask(p3, "w3:p1", "done", sess3); got != "" {
 		t.Fatalf("non-budget error should clear p3: got %q", got)
 	}
+}
+
+// TestCmdProberSameHostBatchesOver48Sessions verifies Item A: when merged
+// sessions exceed maxWatchedScanned (48), scanning splits into bounded batches,
+// merges all results, and fails the whole round if any batch fails.
+func TestCmdProberSameHostBatchesOver48Sessions(t *testing.T) {
+	t0 := time.Now().Truncate(time.Second)
+	fc := newFakeCmdClock(t0)
+	var hub cmdHostHub
+	hub.setClockForTest(fc)
+	hub.setViewer(func(ownerID, hostID int64) bool { return true })
+	defer hub.close()
+
+	key := cmdHostKey{ownerID: 1, hostID: 30, hostConfig: "cfg30"}
+	p1 := newCmdSubProber(nil)
+	p2 := newCmdSubProber(nil)
+
+	var mu sync.Mutex
+	var batches [][]string
+	var failSecondBatch bool
+	scanFn := func(_ context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		mu.Lock()
+		batches = append(batches, append([]string(nil), watched...))
+		batchNum := len(batches)
+		fail2 := failSecondBatch
+		mu.Unlock()
+		if len(watched) > maxWatchedScanned {
+			return nil, nil, nil, false, fmt.Errorf("batch exceeded cap: %d > %d", len(watched), maxWatchedScanned)
+		}
+		if fail2 && batchNum%2 == 0 {
+			return nil, nil, nil, false, errors.New("batch 2 failed")
+		}
+		cmds := map[string][]bgCmd{}
+		subs := map[string][]bgAgent{}
+		ids := map[string]map[string]bool{}
+		for _, w := range watched {
+			sid := w[2:]
+			cmds[sid] = []bgCmd{{Task: "task-" + sid[len(sid)-4:], Title: "run"}}
+			subs[sid] = []bgAgent{{ID: "sub" + sid[len(sid)-4:], What: "work"}}
+			if strings.HasPrefix(w, "w:") {
+				ids[sid] = map[string]bool{"task-" + sid[len(sid)-4:]: true}
+			}
+		}
+		return cmds, subs, ids, true, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub.attach(ctx, key, p1, scanFn, nil)
+	fc.WaitTimersReady(1)
+	hub.attach(ctx, key, p2, scanFn, nil)
+
+	const totalPerProber = 30 // 60 total > maxWatchedScanned (48)
+	sids1 := make([]string, totalPerProber)
+	sids2 := make([]string, totalPerProber)
+	for i := 0; i < totalPerProber; i++ {
+		sids1[i] = fmt.Sprintf("55555555-5555-4555-8555-55555555%04d", i+1)
+		sids2[i] = fmt.Sprintf("66666666-6666-4666-8666-66666666%04d", i+1)
+		p1.consider(fmt.Sprintf("w1:p%d", i+1), "claude", "working", sids1[i])
+		p2.consider(fmt.Sprintf("w2:p%d", i+1), "claude", "done", sids2[i])
+	}
+	fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+	fc.Advance(0)
+
+	mu.Lock()
+	gotBatches := append([][]string(nil), batches...)
+	mu.Unlock()
+	if len(gotBatches) != 2 {
+		t.Fatalf("expected 2 batches for 60 sessions (cap=%d), got %d", maxWatchedScanned, len(gotBatches))
+	}
+	if len(gotBatches[0]) != maxWatchedScanned || len(gotBatches[1]) != 60-maxWatchedScanned {
+		t.Fatalf("unexpected batch sizes: %d, %d", len(gotBatches[0]), len(gotBatches[1]))
+	}
+	seen := map[string]bool{}
+	for _, b := range gotBatches {
+		for _, w := range b {
+			seen[w] = true
+		}
+	}
+	if len(seen) != 60 {
+		t.Fatalf("scanned %d unique sessions, want 60", len(seen))
+	}
+
+	// Verify every single session (including those in batch 2) received results on both probers.
+	for i, sid := range sids1 {
+		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: fmt.Sprintf("w1:p%d", i+1), Agent: "claude", Status: "working", Session: sid}}}}}
+		p1.decorate(&sum)
+		a := sum.Workspaces[0].Agents[0]
+		if a.BgCmds != 1 || len(a.BgAgentList) != 1 {
+			t.Fatalf("p1 session #%d (%s) missing merged result: BgCmds=%d subs=%d", i+1, sid, a.BgCmds, len(a.BgAgentList))
+		}
+	}
+	for i, sid := range sids2 {
+		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: fmt.Sprintf("w2:p%d", i+1), Agent: "claude", Status: "done", Session: sid, Bg: bgRunning, BgN: 1}}}}}
+		p2.decorate(&sum)
+		a := sum.Workspaces[0].Agents[0]
+		if a.BgCmds != 1 || len(a.BgAgentList) != 1 {
+			t.Fatalf("p2 session #%d (%s) missing merged result: BgCmds=%d subs=%d", i+1, sid, a.BgCmds, len(a.BgAgentList))
+		}
+	}
+
+	// If batch 2 fails, the entire round must fail (do not distribute partial batch 1 results).
+	mu.Lock()
+	batches = nil
+	failSecondBatch = true
+	mu.Unlock()
+	fc.Advance(6 * time.Second) // triggers soon scan; both batch 1 and batch 2 run and batch 2 fails
+	sum1 := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: "working", Session: sids1[0]}}}}}
+	p1.decorate(&sum1)
+	if sum1.Workspaces[0].Agents[0].BgCmds != 0 {
+		t.Fatalf("expected failed batch 2 to fail whole round (not apply partial batch 1), got BgCmds=%d", sum1.Workspaces[0].Agents[0].BgCmds)
+	}
+}
+
+// TestCmdProberSameHostFallbackAndDetachSafety verifies Item B:
+//   - when the first member's scan returns an error, the runner falls back in
+//     order to the next member's scan (at most once per member per round) and
+//     delivers the healthy result to all attached members;
+//   - a member detached mid-scan receives no result, and an error from a
+//     detached member is discarded with an immediate rescan instead of wiping
+//     healthy members.
+func TestCmdProberSameHostFallbackAndDetachSafety(t *testing.T) {
+	const (
+		sess1 = "77777777-7777-4777-8777-777777777701"
+		sess2 = "77777777-7777-4777-8777-777777777702"
+	)
+
+	t.Run("fallback_to_next_member_on_error", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+		var hub cmdHostHub
+		hub.setClockForTest(fc)
+		hub.setViewer(func(ownerID, hostID int64) bool { return true })
+		defer hub.close()
+
+		key := cmdHostKey{ownerID: 1, hostID: 40, hostConfig: "cfg40"}
+		p1 := newCmdSubProber(nil)
+		p2 := newCmdSubProber(nil)
+
+		var calls1, calls2 atomic.Int32
+		scan1 := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			calls1.Add(1)
+			return nil, nil, nil, false, errors.New("ssh1 broken")
+		}
+		scan2 := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			calls2.Add(1)
+			return map[string][]bgCmd{
+				sess1: {{Task: "ok-1", Title: "from-m2"}},
+				sess2: {{Task: "ok-2", Title: "from-m2"}},
+			}, nil, map[string]map[string]bool{sess1: {"ok-1": true}, sess2: {"ok-2": true}}, true, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hub.attach(ctx, key, p1, scan1, nil)
+		fc.WaitTimersReady(1)
+		hub.attach(ctx, key, p2, scan2, nil)
+
+		p1.consider("w1:p1", "claude", "working", sess1)
+		p2.consider("w2:p1", "claude", "working", sess2)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+		fc.Advance(0)
+
+		if calls1.Load() != 1 || calls2.Load() != 1 {
+			t.Fatalf("expected scan1=1, scan2=1 in one round, got %d, %d", calls1.Load(), calls2.Load())
+		}
+		readTask := func(p *cmdProber, pane, sid string) string {
+			sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: pane, Agent: "claude", Status: "working", Session: sid}}}}}
+			p.decorate(&sum)
+			if len(sum.Workspaces[0].Agents[0].BgCmdList) == 0 {
+				return ""
+			}
+			return sum.Workspaces[0].Agents[0].BgCmdList[0].Task
+		}
+		if got := readTask(p1, "w1:p1", sess1); got != "ok-1" {
+			t.Fatalf("p1 task = %q, want ok-1 from fallback scan2", got)
+		}
+		if got := readTask(p2, "w2:p1", sess2); got != "ok-2" {
+			t.Fatalf("p2 task = %q, want ok-2 from fallback scan2", got)
+		}
+	})
+
+	t.Run("mid_scan_detach_skips_detached_and_discards_detached_error", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+		var hub cmdHostHub
+		hub.setClockForTest(fc)
+		hub.setViewer(func(ownerID, hostID int64) bool { return true })
+		defer hub.close()
+
+		key := cmdHostKey{ownerID: 1, hostID: 41, hostConfig: "cfg41"}
+		p1 := newCmdSubProber(nil)
+		p2 := newCmdSubProber(nil)
+
+		var p1Pokes atomic.Int32
+		p1.setPoke(func() { p1Pokes.Add(1) })
+
+		scan1Entered := make(chan struct{}, 1)
+		scan1Release := make(chan struct{})
+		var scan1Calls atomic.Int32
+		scan1 := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			n := scan1Calls.Add(1)
+			if n == 1 {
+				return map[string][]bgCmd{
+					sess1: {{Task: "init-1"}},
+					sess2: {{Task: "init-2"}},
+				}, nil, map[string]map[string]bool{sess1: {"init-1": true}, sess2: {"init-2": true}}, true, nil
+			}
+			scan1Entered <- struct{}{}
+			<-scan1Release
+			return nil, nil, nil, false, errors.New("m1 closed")
+		}
+		var scan2Calls atomic.Int32
+		scan2 := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			scan2Calls.Add(1)
+			return map[string][]bgCmd{
+				sess2: {{Task: "fresh-2"}},
+			}, nil, map[string]map[string]bool{sess2: {"fresh-2": true}}, true, nil
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		detach1 := hub.attach(ctx1, key, p1, scan1, nil)
+		fc.WaitTimersReady(1)
+
+		p1.consider("w1:p1", "claude", "working", sess1)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+		fc.Advance(0) // initial scan #1 succeeds on m1
+
+		// Wait briefly for initial poke on p1 to finish before recording baseline.
+		for p1Pokes.Load() == 0 {
+			runtime.Gosched()
+		}
+		pokesBefore := p1Pokes.Load()
+
+		// Trigger scan #2 (at t=5s) on m1 in a goroutine so we can detach m1 mid-scan
+		// and attach m2 concurrently (so m2 was not in initial candidates).
+		advDone := make(chan struct{})
+		go func() {
+			defer close(advDone)
+			fc.Advance(cmdSoon)
+		}()
+		<-scan1Entered
+
+		// While m1 is blocked mid-scan: attach p2 (with its own healthy state seeded) and detach p1.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		hub.attach(ctx2, key, p2, scan2, nil)
+		p2.consider("w2:p1", "claude", "working", sess2)
+		detach1()
+		// Release m1 to return an error: since m1 detached, the error must be discarded
+		// and an immediate rescan must run on m2 without delivering anything to p1.
+		close(scan1Release)
+		<-advDone
+
+		// Trigger the immediate rescan (deadline <= current clock).
+		fc.Advance(0)
+
+		if scan2Calls.Load() == 0 {
+			t.Fatal("expected immediate rescan on m2 after detached m1 errored")
+		}
+		sum2 := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w2:p1", Agent: "claude", Status: "working", Session: sess2}}}}}
+		p2.decorate(&sum2)
+		if len(sum2.Workspaces[0].Agents[0].BgCmdList) != 1 || sum2.Workspaces[0].Agents[0].BgCmdList[0].Task != "fresh-2" {
+			t.Fatalf("p2 did not get fresh-2 after m1 detached: %+v", sum2.Workspaces[0].Agents[0].BgCmdList)
+		}
+		if p1Pokes.Load() != pokesBefore {
+			t.Fatalf("detached p1 must not receive further results/pokes (before=%d, after=%d)", pokesBefore, p1Pokes.Load())
+		}
+	})
+}
+
+// TestCmdProberNonBlockingPokeAndCloseWaits verifies Item F:
+//   - a blocking poke callback on one member never blocks result distribution
+//     or poke delivery for sibling members on the same host;
+//   - cmdHostHub.close() waits for all runner goroutines to exit and distributes
+//     no further results after close begins.
+func TestCmdProberNonBlockingPokeAndCloseWaits(t *testing.T) {
+	const (
+		sess1 = "88888888-8888-4888-8888-888888888801"
+		sess2 = "88888888-8888-4888-8888-888888888802"
+	)
+
+	t.Run("blocking_poke_does_not_block_sibling_distribution", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+		var hub cmdHostHub
+		hub.setClockForTest(fc)
+		hub.setViewer(func(ownerID, hostID int64) bool { return true })
+		defer hub.close()
+
+		key := cmdHostKey{ownerID: 1, hostID: 50, hostConfig: "cfg50"}
+		p1 := newCmdSubProber(nil)
+		p2 := newCmdSubProber(nil)
+
+		p1InPoke := make(chan struct{}, 1)
+		p1Unblock := make(chan struct{})
+		defer close(p1Unblock)
+		p1.setPoke(func() {
+			select {
+			case p1InPoke <- struct{}{}:
+			default:
+			}
+			<-p1Unblock
+		})
+		p2Poked := make(chan struct{}, 1)
+		p2.setPoke(func() {
+			select {
+			case p2Poked <- struct{}{}:
+			default:
+			}
+		})
+
+		scanFn := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			return map[string][]bgCmd{
+				sess1: {{Task: "t1"}},
+				sess2: {{Task: "t2"}},
+			}, nil, map[string]map[string]bool{sess1: {"t1": true}, sess2: {"t2": true}}, true, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hub.attach(ctx, key, p1, scanFn, nil)
+		fc.WaitTimersReady(1)
+		hub.attach(ctx, key, p2, scanFn, nil)
+
+		p1.consider("w1:p1", "claude", "working", sess1)
+		p2.consider("w2:p1", "claude", "working", sess2)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+
+		// Advance returns even while p1's poke is blocked, and p2 receives both state and poke.
+		fc.Advance(0)
+		<-p1InPoke
+		<-p2Poked
+
+		sum2 := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w2:p1", Agent: "claude", Status: "working", Session: sess2}}}}}
+		p2.decorate(&sum2)
+		if len(sum2.Workspaces[0].Agents[0].BgCmdList) != 1 || sum2.Workspaces[0].Agents[0].BgCmdList[0].Task != "t2" {
+			t.Fatalf("p2 did not receive t2 while p1 poke blocked: %+v", sum2.Workspaces[0].Agents[0].BgCmdList)
+		}
+	})
+
+	t.Run("close_waits_for_runner_exit_and_blocks_post_close_distribution", func(t *testing.T) {
+		t0 := time.Now().Truncate(time.Second)
+		fc := newFakeCmdClock(t0)
+		var hub cmdHostHub
+		hub.setClockForTest(fc)
+		hub.setViewer(func(ownerID, hostID int64) bool { return true })
+
+		key := cmdHostKey{ownerID: 1, hostID: 51, hostConfig: "cfg51"}
+		p1 := newCmdSubProber(nil)
+		var poked atomic.Int32
+		p1.setPoke(func() { poked.Add(1) })
+
+		inScan := make(chan struct{})
+		releaseScan := make(chan struct{})
+		scanFn := func(_ context.Context, _ []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+			close(inScan)
+			<-releaseScan
+			return map[string][]bgCmd{sess1: {{Task: "late-1"}}}, nil, map[string]map[string]bool{sess1: {"late-1": true}}, true, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hub.attach(ctx, key, p1, scanFn, nil)
+		fc.WaitTimersReady(1)
+
+		p1.consider("w1:p1", "claude", "working", sess1)
+		fc.WaitTimerDeadline(0, func(dl time.Time) bool { return !dl.After(t0) })
+
+		advDone := make(chan struct{})
+		go func() {
+			defer close(advDone)
+			fc.Advance(0)
+		}()
+		<-inScan
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			hub.close()
+		}()
+
+		// Give close() a chance to enter wg.Wait(); it must NOT finish while scanFn is still blocked.
+		for i := 0; i < 100; i++ {
+			select {
+			case <-closeDone:
+				t.Fatal("cmdHostHub.close() returned before in-flight runner exited")
+			default:
+				runtime.Gosched()
+			}
+		}
+
+		close(releaseScan)
+		<-closeDone
+		<-advDone
+
+		// No result or poke may be distributed after close.
+		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: "working", Session: sess1}}}}}
+		p1.decorate(&sum)
+		if sum.Workspaces[0].Agents[0].BgCmds != 0 {
+			t.Fatalf("result was distributed after close(): BgCmds=%d", sum.Workspaces[0].Agents[0].BgCmds)
+		}
+		if poked.Load() != 0 {
+			t.Fatalf("poke fired after close(): count=%d", poked.Load())
+		}
+	})
 }

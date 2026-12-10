@@ -218,18 +218,20 @@ func locateOp(op string, shared bool) string {
 	return op
 }
 
-func bgCmdScanOutcome(err error) string {
+func bgCmdScanOutcome(whole bool, err error) string {
 	switch {
-	case err == nil:
-		return "ok"
 	case errors.Is(err, sshx.ErrBusy):
 		return "busy"
 	case errors.Is(err, sshx.ErrOutputTooLarge), errors.Is(err, errScanBudget):
 		return "budget"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
-	default:
+	case err != nil:
 		return "error"
+	case !whole:
+		return "incomplete"
+	default:
+		return "ok"
 	}
 }
 
@@ -258,7 +260,19 @@ func (s *Server) wrapBgCmdScan(hostID int64, scan cmdScanFunc) cmdScanFunc {
 	return func(ctx context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
 		start := time.Now()
 		got, subs, ids, whole, err := scan(ctx, watched)
-		s.perfObserve("bgcmd.scan", start, bgCmdScanOutcome(err), hostID, bgCmdWatchedBucket(watched))
+		s.perfObserve("bgcmd.scan", start, bgCmdScanOutcome(whole, err), hostID, bgCmdWatchedBucket(watched))
 		return got, subs, ids, whole, err
+	}
+}
+
+func (s *Server) wrapTmuxBgCmdScan(hostID int64, scan func(context.Context) (map[string][]bgCmd, bool, error)) func(context.Context) (map[string][]bgCmd, bool, error) {
+	if scan == nil {
+		return nil
+	}
+	return func(ctx context.Context) (map[string][]bgCmd, bool, error) {
+		start := time.Now()
+		got, whole, err := scan(ctx)
+		s.perfObserve("bgcmd.scan", start, bgCmdScanOutcome(whole, err), hostID, bgCmdWatchedBucket(nil))
+		return got, whole, err
 	}
 }

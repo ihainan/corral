@@ -319,7 +319,6 @@ func New(d Deps) *Server {
 		s.permHooks.forgetUser(userID)
 		s.ocBridgeNudge.forgetUser(userID)
 		s.codexPerms.forgetUser(s, userID)
-		s.events.ForgetUser(userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)

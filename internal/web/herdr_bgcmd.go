@@ -90,21 +90,25 @@ type cmdScanSchedule struct {
 	retryAt   time.Time
 	retryUsed bool
 	viewerDue time.Time
+	rescanNow bool
 }
 
-func (sc *cmdScanSchedule) nextWait(now time.Time, hasTargets, viewerActive bool, every, idleEvery time.Duration, soon time.Time) time.Duration {
+func (sc *cmdScanSchedule) nextWait(now time.Time, hasTargets, viewerAware, viewerActive bool, every, idleEvery time.Duration, soon time.Time) time.Duration {
 	if !hasTargets {
 		return time.Hour
+	}
+	if sc.rescanNow {
+		return 0
 	}
 	cadence := every
 	if cadence <= 0 {
 		cadence = cmdEvery
 	}
-	if !viewerActive && idleEvery > cadence {
+	if viewerAware && !viewerActive && idleEvery > cadence {
 		cadence = idleEvery
 	}
 	next := sc.last.Add(cadence)
-	if viewerActive && !sc.viewerDue.IsZero() {
+	if viewerAware && viewerActive && !sc.viewerDue.IsZero() {
 		if !sc.last.IsZero() && next.Before(sc.viewerDue) {
 			// Returning from idle after >every: honor the short viewer debounce
 			// instead of firing immediately at 0ms.
@@ -116,7 +120,7 @@ func (sc *cmdScanSchedule) nextWait(now time.Time, hasTargets, viewerActive bool
 	if !soon.IsZero() && soon.Before(next) {
 		next = soon
 	}
-	if viewerActive && !sc.retryAt.IsZero() && sc.retryAt.Before(next) {
+	if viewerAware && viewerActive && !sc.retryAt.IsZero() && sc.retryAt.Before(next) {
 		next = sc.retryAt
 	}
 	return max(0, next.Sub(now))
@@ -126,17 +130,21 @@ func (sc *cmdScanSchedule) markBegan(began time.Time) bool {
 	wasRetry := !sc.retryAt.IsZero() && !sc.retryAt.After(began)
 	sc.retryAt = time.Time{}
 	sc.viewerDue = time.Time{}
+	sc.rescanNow = false
 	sc.last = began
+	if !wasRetry {
+		sc.retryUsed = false
+	}
 	return wasRetry
 }
 
-func (sc *cmdScanSchedule) noteResult(now time.Time, err error, wasRetry, viewerActive bool, retryDelay time.Duration) {
+func (sc *cmdScanSchedule) noteResult(now time.Time, err error, wasRetry, allowRetry bool, retryDelay time.Duration) {
 	if err == nil {
 		sc.retryUsed = false
 		sc.retryAt = time.Time{}
 		return
 	}
-	if viewerActive && !wasRetry && !sc.retryUsed && isTransientCmdScanErr(err) && retryDelay > 0 {
+	if allowRetry && !wasRetry && !sc.retryUsed && isTransientCmdScanErr(err) && retryDelay > 0 {
 		sc.retryAt = now.Add(retryDelay)
 		sc.retryUsed = true
 		return
@@ -235,12 +243,14 @@ type cmdProber struct {
 	subs    map[string][]bgAgent // agent session → its subagents at work in the background, as last found (see parseBgSubScan)
 	// cliLogs: server-side verified log paths of CLI subagents seen in recent
 	// scans, keyed by "<agent>\x00<session>".
-	cliLogs map[string]bgCLILogEntry
-	at      time.Time // when they were found (zero: not known)
-	soon    time.Time // a look due soon (a pane came to done or idle)
-	wake chan struct{}
-	poke func()
-	scan cmdScanFunc
+	cliLogs     map[string]bgCLILogEntry
+	at          time.Time // when they were found (zero: not known)
+	soon        time.Time // a look due soon (a pane came to done or idle)
+	wake        chan struct{}
+	poke        func()
+	pokePending bool
+	pokeRunning bool
+	scan        cmdScanFunc
 	// bgIDs: of the sessions at work, which of their commands running the
 	// last look found their log says they set going in the background.
 	bgIDs map[string]map[string]bool
@@ -317,14 +327,18 @@ func (p *cmdProber) nowLocked() time.Time {
 	return p.getClockLocked().Now()
 }
 
-func (p *cmdProber) isViewerActive() bool {
+func (p *cmdProber) viewerState() (aware, active bool) {
 	p.mu.Lock()
+	host := p.host
 	fn := p.hasViewer
 	p.mu.Unlock()
-	if fn == nil {
-		return true
+	if host != nil {
+		return host.viewerState()
 	}
-	return fn()
+	if fn == nil {
+		return false, true
+	}
+	return true, fn()
 }
 
 func (p *cmdProber) effectiveActiveKeptLocked() time.Duration {
@@ -343,9 +357,9 @@ func (p *cmdProber) effectiveIdleKeptLocked() time.Duration {
 	return max(k, idle)
 }
 
-func (p *cmdProber) effectiveKeptLocked(viewerActive bool) time.Duration {
+func (p *cmdProber) effectiveKeptLocked(viewerAware, viewerActive bool) time.Duration {
 	k := p.effectiveActiveKeptLocked()
-	if p.hasViewer == nil {
+	if !viewerAware {
 		return k
 	}
 	if !viewerActive {
@@ -372,14 +386,19 @@ func (p *cmdProber) signalWakeUnlocked(wakeFn func()) {
 	}
 }
 
-// onViewerActive wakes a standalone prober (or its shared host runner) when a
-// viewer becomes active so a stale host is refreshed within viewerDebounce.
+// onViewerActive wakes a viewer-aware standalone prober (or its shared host
+// runner) when a viewer becomes active so a stale host is refreshed within
+// viewerDebounce. Standalone probers without hasViewer ignore this call.
 func (p *cmdProber) onViewerActive() {
 	p.mu.Lock()
 	host := p.host
 	if host != nil {
 		p.mu.Unlock()
 		host.onViewerActive()
+		return
+	}
+	if p.hasViewer == nil {
+		p.mu.Unlock()
 		return
 	}
 	now := p.nowLocked()
@@ -395,6 +414,21 @@ func (p *cmdProber) onViewerActive() {
 	wakeFn := p.wakeFn
 	p.mu.Unlock()
 	p.signalWakeUnlocked(wakeFn)
+}
+
+func (p *cmdProber) drainPoke() {
+	for {
+		p.mu.Lock()
+		if !p.pokePending || p.poke == nil {
+			p.pokeRunning = false
+			p.mu.Unlock()
+			return
+		}
+		p.pokePending = false
+		fn := p.poke
+		p.mu.Unlock()
+		fn()
+	}
 }
 
 func (p *cmdProber) setPoke(f func()) {
@@ -501,11 +535,11 @@ func (p *cmdProber) readAt(session string, idle bool, mark string) {
 // look tells it for sure: whole (none cut short, on a host whose processes
 // can be read), recent, begun after its conversation came to rest as read.
 func (p *cmdProber) readSeen(session string) ([]bgCmd, bool) {
-	viewerActive := p.isViewerActive()
+	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.read[session]
-	if !ok || p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerActive) || p.at.Before(e.from) {
+	if !ok || p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) || p.at.Before(e.from) {
 		return nil, false
 	}
 	return p.cmds[session], true
@@ -519,10 +553,10 @@ const readForget = cmdKept
 // background subagents (including recognized agent CLIs running inside
 // background commands), while what was found is recent.
 func (p *cmdProber) decorate(sum *herdrSummary) {
-	viewerActive := p.isViewerActive()
+	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerActive) {
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return
 	}
 	livePanes := map[string]bool{}
@@ -597,10 +631,10 @@ func (p *cmdProber) envPaneLinks(socket string) []envPaneLink {
 	if socket == "" {
 		return nil
 	}
-	viewerActive := p.isViewerActive()
+	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerActive) {
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return nil
 	}
 	seen := map[envPaneLink]bool{}
@@ -642,10 +676,10 @@ func (p *cmdProber) activeCmdsLocked(pane, session string) []bgCmd {
 // cliAgentsOf returns recognized background CLI subagents currently active for
 // pane/session (used by apiConversation to upgrade running commands).
 func (p *cmdProber) cliAgentsOf(pane, session string) []bgAgent {
-	viewerActive := p.isViewerActive()
+	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerActive) {
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return nil
 	}
 	_, cliSubs := splitBgCmds(p.activeCmdsLocked(pane, session))
@@ -713,10 +747,10 @@ func (p *cmdProber) recordCLILogsLocked(found map[string][]bgCmd, now time.Time)
 // of: the commands pane's agent (of session; "" any) left running, while
 // what was found is recent; nil where none or not known.
 func (p *cmdProber) of(pane, session string) []bgCmd {
-	viewerActive := p.isViewerActive()
+	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerActive) {
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return nil
 	}
 	return p.ofLocked(pane, session)
@@ -803,7 +837,87 @@ func mergeWatchedSessions(working, standing []string) []string {
 	return out
 }
 
-func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, subs map[string][]bgAgent, ids map[string]map[string]bool, whole bool, err error, viewerActive bool) {
+func mergeBgCmdMaps(dst, src map[string][]bgCmd) {
+	for sid, list := range src {
+		cur := dst[sid]
+		if len(cur) == 0 {
+			copied := make([]bgCmd, len(list))
+			for i, c := range list {
+				if len(c.clis) > 0 {
+					c.clis = append([]bgCLI(nil), c.clis...)
+				}
+				copied[i] = c
+			}
+			dst[sid] = copied
+			continue
+		}
+		for _, c := range list {
+			if idx := slices.IndexFunc(cur, func(o bgCmd) bool { return o.Task == c.Task }); idx >= 0 {
+				if cur[idx].Desc == "" && c.Desc != "" {
+					cur[idx].Desc = c.Desc
+				}
+				for _, cli := range c.clis {
+					if !slices.Contains(cur[idx].clis, cli) {
+						cur[idx].clis = append(cur[idx].clis, cli)
+					}
+				}
+			} else {
+				if len(c.clis) > 0 {
+					c.clis = append([]bgCLI(nil), c.clis...)
+				}
+				cur = append(cur, c)
+			}
+		}
+		dst[sid] = cur
+	}
+}
+
+// runBatchedCmdScan runs scan over watched in batches of at most
+// maxWatchedScanned so merging multiple sessions on one host never silently
+// drops watched sessions past the script's argument cap. Any batch error or
+// incomplete batch fails the entire round so partial results never wipe state.
+func runBatchedCmdScan(ctx context.Context, scan cmdScanFunc, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+	if len(watched) <= maxWatchedScanned {
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return scan(sctx, watched)
+	}
+	mergedCmds := map[string][]bgCmd{}
+	mergedSubs := map[string][]bgAgent{}
+	mergedIDs := map[string]map[string]bool{}
+	for start := 0; start < len(watched); start += maxWatchedScanned {
+		if ctx.Err() != nil {
+			return nil, nil, nil, false, ctx.Err()
+		}
+		end := min(start+maxWatchedScanned, len(watched))
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		c, subs, ids, whole, err := scan(sctx, watched[start:end])
+		cancel()
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if !whole {
+			return nil, nil, nil, false, nil
+		}
+		mergeBgCmdMaps(mergedCmds, c)
+		for sid, list := range subs {
+			mergedSubs[sid] = append([]bgAgent(nil), list...)
+		}
+		for sid, set := range ids {
+			if mergedIDs[sid] == nil {
+				mergedIDs[sid] = map[string]bool{}
+			}
+			for tid, ok := range set {
+				if ok {
+					mergedIDs[sid][tid] = true
+				}
+			}
+		}
+	}
+	return mergedCmds, mergedSubs, mergedIDs, true, nil
+}
+
+func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, subs map[string][]bgAgent, ids map[string]map[string]bool, whole bool, err error, viewerAware, viewerActive bool) {
 	p.mu.Lock()
 	// (What this look found, in place of the last's: one ended, or of a session no longer at
 	// work, goes with it — review of 11-25.)
@@ -814,7 +928,7 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 	var changed bool
 	if errors.Is(err, sshx.ErrOutputTooLarge) || errors.Is(err, errScanBudget) {
 		changed = false
-		if !viewerActive && p.hasViewer != nil {
+		if viewerAware && !viewerActive {
 			if idle := p.effectiveIdleKeptLocked(); idle > p.atKept {
 				p.atKept = idle
 			}
@@ -844,7 +958,7 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 				}
 			}
 			p.at, p.cmds, p.subs = began, found, subs // (as of when the look began)
-			if p.hasViewer != nil {
+			if viewerAware {
 				if viewerActive {
 					p.atKept = p.effectiveActiveKeptLocked()
 				} else {
@@ -854,10 +968,17 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 			p.recordCLILogsLocked(found, began)
 		}
 	}
-	poke := p.poke
+	startPoke := false
+	if changed && p.poke != nil {
+		p.pokePending = true
+		if !p.pokeRunning {
+			p.pokeRunning = true
+			startPoke = true
+		}
+	}
 	p.mu.Unlock()
-	if changed && poke != nil {
-		poke()
+	if startPoke {
+		go p.drainPoke()
 	}
 }
 
@@ -869,16 +990,16 @@ func (p *cmdProber) run(ctx context.Context) {
 	timer := clk.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
-		viewerActive := p.isViewerActive()
+		viewerAware, viewerActive := p.viewerState()
 		p.mu.Lock()
 		now := p.nowLocked()
 		hasTargets := len(p.ended) > 0 || len(p.read) > 0 || len(p.working) > 0
-		if !viewerActive && p.hasViewer != nil {
+		if viewerAware && !viewerActive {
 			if idle := p.effectiveIdleKeptLocked(); idle > p.atKept {
 				p.atKept = idle
 			}
 		}
-		wait := p.sched.nextWait(now, hasTargets, viewerActive, p.every, p.idleEvery, p.soon)
+		wait := p.sched.nextWait(now, hasTargets, viewerAware, viewerActive, p.every, p.idleEvery, p.soon)
 		p.mu.Unlock()
 		timer.Reset(wait)
 		select {
@@ -888,8 +1009,17 @@ func (p *cmdProber) run(ctx context.Context) {
 			continue
 		case <-timer.C():
 		}
+		viewerAwareNow, viewerNow := p.viewerState()
 		p.mu.Lock()
 		began := p.nowLocked()
+		if !p.sched.retryAt.IsZero() && !p.sched.retryAt.After(began) && viewerAwareNow && !viewerNow {
+			p.sched.retryAt = time.Time{}
+			hasTargetsNow := len(p.ended) > 0 || len(p.read) > 0 || len(p.working) > 0
+			if p.sched.nextWait(began, hasTargetsNow, viewerAwareNow, viewerNow, p.every, p.idleEvery, p.soon) > 0 {
+				p.mu.Unlock()
+				continue
+			}
+		}
 		due, w, st := p.prepareScanLocked(began)
 		scan := p.scan
 		retryDelay := p.retryDelay
@@ -902,17 +1032,15 @@ func (p *cmdProber) run(ctx context.Context) {
 			continue
 		}
 		watched := mergeWatchedSessions(w, st)
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		found, subs, ids, whole, err := scan(sctx, watched)
-		cancel()
+		found, subs, ids, whole, err := runBatchedCmdScan(ctx, scan, watched)
 		if ctx.Err() != nil {
 			return
 		}
-		viewerAfter := p.isViewerActive()
+		viewerAwareAfter, viewerAfter := p.viewerState()
 		p.mu.Lock()
-		p.sched.noteResult(p.nowLocked(), err, wasRetry, viewerAfter, retryDelay)
+		p.sched.noteResult(p.nowLocked(), err, wasRetry, viewerAwareAfter && viewerAfter, retryDelay)
 		p.mu.Unlock()
-		p.applyScanResult(began, found, subs, ids, whole, err, viewerAfter)
+		p.applyScanResult(began, found, subs, ids, whole, err, viewerAwareAfter, viewerAfter)
 	}
 }
 
@@ -936,6 +1064,15 @@ func (m *cmdHostMember) markDetached() {
 	m.once.Do(func() { close(m.detached) })
 }
 
+func (m *cmdHostMember) isDetached() bool {
+	select {
+	case <-m.detached:
+		return true
+	default:
+		return false
+	}
+}
+
 type cmdHostRunner struct {
 	hub    *cmdHostHub
 	key    cmdHostKey
@@ -944,6 +1081,7 @@ type cmdHostRunner struct {
 	wake   chan struct{}
 
 	mu      sync.Mutex
+	closed  bool
 	members []*cmdHostMember
 	sched   cmdScanSchedule
 }
@@ -954,6 +1092,7 @@ type cmdHostHub struct {
 	hosts  map[cmdHostKey]*cmdHostRunner
 	clock  cmdClock
 	viewer func(ownerID, hostID int64) bool
+	wg     sync.WaitGroup
 }
 
 func (h *cmdHostHub) setViewer(fn func(ownerID, hostID int64) bool) {
@@ -981,17 +1120,17 @@ func (h *cmdHostHub) getClockLocked() cmdClock {
 	return realCmdClock{}
 }
 
-func (h *cmdHostHub) hasHostViewer(ownerID, hostID int64) bool {
+func (h *cmdHostHub) checkHostViewer(ownerID, hostID int64) (aware, active bool) {
 	if h == nil {
-		return true
+		return false, true
 	}
 	h.mu.Lock()
 	fn := h.viewer
 	h.mu.Unlock()
 	if fn == nil {
-		return true
+		return false, true
 	}
-	return fn(ownerID, hostID)
+	return true, fn(ownerID, hostID)
 }
 
 // attach registers prober under key so all herdr sessions of the same
@@ -1024,6 +1163,7 @@ func (h *cmdHostHub) attach(ctx context.Context, key cmdHostKey, p *cmdProber, s
 		}
 		h.hosts[key] = r
 		startLoop = true
+		h.wg.Add(1)
 	}
 	m := &cmdHostMember{
 		prober:    p,
@@ -1035,15 +1175,20 @@ func (h *cmdHostHub) attach(ctx context.Context, key cmdHostKey, p *cmdProber, s
 	r.members = append(r.members, m)
 	p.mu.Lock()
 	p.clock = r.clock
-	p.hasViewer = r.hasActiveViewer
 	p.wakeFn = r.signalWake
 	p.host = r
 	p.mu.Unlock()
 	r.mu.Unlock()
+	if ctx != nil {
+		h.wg.Add(1)
+	}
 	h.mu.Unlock()
 
 	if startLoop {
-		go r.run(loopCtx)
+		go func() {
+			defer h.wg.Done()
+			r.run(loopCtx)
+		}()
 	} else {
 		r.signalWake()
 	}
@@ -1053,6 +1198,7 @@ func (h *cmdHostHub) attach(ctx context.Context, key cmdHostKey, p *cmdProber, s
 	}
 	if ctx != nil {
 		go func() {
+			defer h.wg.Done()
 			select {
 			case <-ctx.Done():
 				detach()
@@ -1077,6 +1223,7 @@ func (h *cmdHostHub) detach(key cmdHostKey, r *cmdHostRunner, m *cmdHostMember) 
 	var cancel context.CancelFunc
 	if empty && h.hosts[key] == r {
 		delete(h.hosts, key)
+		r.closed = true
 		cancel = r.cancel
 	}
 	r.mu.Unlock()
@@ -1104,6 +1251,9 @@ func (h *cmdHostHub) onViewerActive(ownerID, hostID int64) {
 	}
 }
 
+// close cancels every host runner, clears memberships, and waits until all
+// runner and context-watcher goroutines have exited so no further scan results
+// are distributed after close returns.
 func (h *cmdHostHub) close() {
 	if h == nil {
 		return
@@ -1118,6 +1268,7 @@ func (h *cmdHostHub) close() {
 	h.mu.Unlock()
 	for _, r := range runners {
 		r.mu.Lock()
+		r.closed = true
 		ms := append([]*cmdHostMember(nil), r.members...)
 		r.members = nil
 		cancel := r.cancel
@@ -1129,6 +1280,14 @@ func (h *cmdHostHub) close() {
 			cancel()
 		}
 	}
+	h.wg.Wait()
+}
+
+func (r *cmdHostRunner) isClosed() bool {
+	r.mu.Lock()
+	c := r.closed
+	r.mu.Unlock()
+	return c
 }
 
 func (r *cmdHostRunner) signalWake() {
@@ -1138,10 +1297,8 @@ func (r *cmdHostRunner) signalWake() {
 	}
 }
 
-func (r *cmdHostRunner) hasActiveViewer() bool {
-	if r.hub.hasHostViewer(r.key.ownerID, r.key.hostID) {
-		return true
-	}
+func (r *cmdHostRunner) viewerState() (aware, active bool) {
+	hubAware, hubActive := r.hub.checkHostViewer(r.key.ownerID, r.key.hostID)
 	r.mu.Lock()
 	visFns := make([]func() bool, 0, len(r.members))
 	for _, m := range r.members {
@@ -1150,16 +1307,31 @@ func (r *cmdHostRunner) hasActiveViewer() bool {
 		}
 	}
 	r.mu.Unlock()
+	aware = hubAware || len(visFns) > 0
+	if !aware {
+		return false, true
+	}
+	if hubAware && hubActive {
+		return true, true
+	}
 	for _, fn := range visFns {
 		if fn() {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return true, false
 }
 
 func (r *cmdHostRunner) onViewerActive() {
+	aware, _ := r.viewerState()
+	if !aware {
+		return
+	}
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
 	now := r.clock.Now()
 	stale, debounce := cmdViewerStale, cmdViewerDebounce
 	for _, m := range r.members {
@@ -1177,43 +1349,50 @@ func (r *cmdHostRunner) onViewerActive() {
 	r.signalWake()
 }
 
+func (r *cmdHostRunner) collectScheduleLocked(viewerAware, viewerActive bool) (hasTargets bool, soon time.Time, every, idleEvery time.Duration) {
+	every = cmdEvery
+	idleEvery = cmdIdleViewerEvery
+	firstEvery, firstIdle := true, true
+	for _, m := range r.members {
+		p := m.prober
+		p.mu.Lock()
+		if len(p.ended) > 0 || len(p.read) > 0 || len(p.working) > 0 {
+			hasTargets = true
+		}
+		if !p.soon.IsZero() && (soon.IsZero() || p.soon.Before(soon)) {
+			soon = p.soon
+		}
+		if p.every > 0 && (firstEvery || p.every < every) {
+			every = p.every
+			firstEvery = false
+		}
+		if p.idleEvery > 0 && (firstIdle || p.idleEvery < idleEvery) {
+			idleEvery = p.idleEvery
+			firstIdle = false
+		}
+		if viewerAware && !viewerActive {
+			if idle := p.effectiveIdleKeptLocked(); idle > p.atKept {
+				p.atKept = idle
+			}
+		}
+		p.mu.Unlock()
+	}
+	return hasTargets, soon, every, idleEvery
+}
+
 func (r *cmdHostRunner) run(ctx context.Context) {
 	timer := r.clock.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
-		viewerActive := r.hasActiveViewer()
+		viewerAware, viewerActive := r.viewerState()
 		r.mu.Lock()
-		now := r.clock.Now()
-		hasTargets := false
-		var soon time.Time
-		every := cmdEvery
-		idleEvery := cmdIdleViewerEvery
-		firstEvery, firstIdle := true, true
-		for _, m := range r.members {
-			p := m.prober
-			p.mu.Lock()
-			if len(p.ended) > 0 || len(p.read) > 0 || len(p.working) > 0 {
-				hasTargets = true
-			}
-			if !p.soon.IsZero() && (soon.IsZero() || p.soon.Before(soon)) {
-				soon = p.soon
-			}
-			if p.every > 0 && (firstEvery || p.every < every) {
-				every = p.every
-				firstEvery = false
-			}
-			if p.idleEvery > 0 && (firstIdle || p.idleEvery < idleEvery) {
-				idleEvery = p.idleEvery
-				firstIdle = false
-			}
-			if !viewerActive && p.hasViewer != nil {
-				if idle := p.effectiveIdleKeptLocked(); idle > p.atKept {
-					p.atKept = idle
-				}
-			}
-			p.mu.Unlock()
+		if r.closed || ctx.Err() != nil {
+			r.mu.Unlock()
+			return
 		}
-		wait := r.sched.nextWait(now, hasTargets, viewerActive, every, idleEvery, soon)
+		now := r.clock.Now()
+		hasTargets, soon, every, idleEvery := r.collectScheduleLocked(viewerAware, viewerActive)
+		wait := r.sched.nextWait(now, hasTargets, viewerAware, viewerActive, every, idleEvery, soon)
 		r.mu.Unlock()
 
 		timer.Reset(wait)
@@ -1225,15 +1404,28 @@ func (r *cmdHostRunner) run(ctx context.Context) {
 		case <-timer.C():
 		}
 
+		viewerAwareNow, viewerNow := r.viewerState()
 		r.mu.Lock()
+		if r.closed || ctx.Err() != nil {
+			r.mu.Unlock()
+			return
+		}
 		began := r.clock.Now()
+		if !r.sched.retryAt.IsZero() && !r.sched.retryAt.After(began) && viewerAwareNow && !viewerNow {
+			r.sched.retryAt = time.Time{}
+			hasTargetsNow, soonNow, everyNow, idleEveryNow := r.collectScheduleLocked(viewerAwareNow, viewerNow)
+			if r.sched.nextWait(began, hasTargetsNow, viewerAwareNow, viewerNow, everyNow, idleEveryNow, soonNow) > 0 {
+				r.mu.Unlock()
+				continue
+			}
+		}
 		due := false
 		var working, standing []string
-		var scan cmdScanFunc
+		candidates := make([]*cmdHostMember, 0, len(r.members))
 		retryDelay := cmdRetryDelay
 		for _, m := range r.members {
-			if scan == nil && m.scan != nil {
-				scan = m.scan
+			if m.scan != nil && !m.isDetached() {
+				candidates = append(candidates, m)
 			}
 			p := m.prober
 			p.mu.Lock()
@@ -1249,31 +1441,83 @@ func (r *cmdHostRunner) run(ctx context.Context) {
 			p.mu.Unlock()
 		}
 		var wasRetry bool
-		if due && scan != nil {
+		if due && len(candidates) > 0 {
 			wasRetry = r.sched.markBegan(began)
 		}
 		r.mu.Unlock()
 
-		if !due || scan == nil {
+		if !due || len(candidates) == 0 {
 			continue
 		}
 		watched := mergeWatchedSessions(working, standing)
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		found, subs, ids, whole, err := scan(sctx, watched)
-		cancel()
-		if ctx.Err() != nil {
+		var (
+			found      map[string][]bgCmd
+			subs       map[string][]bgAgent
+			ids        map[string]map[string]bool
+			whole      bool
+			err        error
+			usedMember *cmdHostMember
+			ranAny     bool
+		)
+		for _, cand := range candidates {
+			if ctx.Err() != nil || r.isClosed() {
+				return
+			}
+			if cand.isDetached() {
+				continue
+			}
+			ranAny = true
+			usedMember = cand
+			found, subs, ids, whole, err = runBatchedCmdScan(ctx, cand.scan, watched)
+			if err == nil {
+				break
+			}
+			if (errors.Is(err, sshx.ErrOutputTooLarge) || errors.Is(err, errScanBudget)) && !cand.isDetached() {
+				break
+			}
+		}
+		if ctx.Err() != nil || r.isClosed() {
 			return
 		}
-		viewerAfter := r.hasActiveViewer()
+		if !ranAny {
+			r.mu.Lock()
+			if !r.closed && len(r.members) > 0 {
+				r.sched.rescanNow = true
+			}
+			r.mu.Unlock()
+			continue
+		}
+		if err != nil && usedMember != nil && usedMember.isDetached() {
+			// Error came from a session that detached mid-scan; drop it and
+			// rescan immediately on a remaining healthy member instead of
+			// wiping sibling sessions' state.
+			r.mu.Lock()
+			if !r.closed && len(r.members) > 0 {
+				r.sched.rescanNow = true
+			}
+			r.mu.Unlock()
+			continue
+		}
+
+		viewerAwareAfter, viewerAfter := r.viewerState()
 		r.mu.Lock()
-		r.sched.noteResult(r.clock.Now(), err, wasRetry, viewerAfter, retryDelay)
-		probers := make([]*cmdProber, 0, len(r.members))
+		if r.closed || ctx.Err() != nil {
+			r.mu.Unlock()
+			return
+		}
+		r.sched.noteResult(r.clock.Now(), err, wasRetry, viewerAwareAfter && viewerAfter, retryDelay)
+		targets := make([]*cmdHostMember, 0, len(r.members))
 		for _, m := range r.members {
-			probers = append(probers, m.prober)
+			if !m.isDetached() {
+				targets = append(targets, m)
+			}
 		}
 		r.mu.Unlock()
-		for _, p := range probers {
-			p.applyScanResult(began, found, subs, ids, whole, err, viewerAfter)
+		for _, m := range targets {
+			if m.isDetached() || r.isClosed() {
+				continue
+			}
+			m.prober.applyScanResult(began, found, subs, ids, whole, err, viewerAwareAfter, viewerAfter)
 		}
 	}
 }
@@ -1721,7 +1965,8 @@ for k in $kids; do
   esac
 done
 # (Of a session at work, which of the commands found running its log says it set going in the
-# background — only sessions actually present in $pairs; tail 256 KiB first, falling back to
+# background — only sessions actually present in $pairs; intentionally filters per session so
+# one session's task ID does not cross-emit for another; tail 256 KiB first, falling back to
 # the full log if any active task of that session is not in the tail.)
 for a in "$@"; do
   case $a in w:*) ;; *) continue;; esac
@@ -1758,7 +2003,7 @@ done
 # (Of each command a Claude Code's task file tells, what the agent said it does — its call's
 # "description", as the agent's own page shows it: the call is the one whose result names the
 # task, read up to the next call's id — one with none does not take the next one's. At most 16,
-# tail 256 KiB first, falling back to full-file grep on miss.)
+# full-file first match to preserve exact semantics across the whole log.)
 i=0; told=
 for p in $pairs; do
   [ "$i" -lt 16 ] || break
@@ -1771,11 +2016,9 @@ for p in $pairs; do
   f=$_best
   [ -f "$f" ] || continue
   i=$((i + 1))
-  tu=$(tail -c 262144 "$f" 2>/dev/null | grep -m 1 -F "\"backgroundTaskId\":\"$id\"" | grep -o '"tool_use_id":"[A-Za-z0-9_-]*"' | head -n 1 | cut -d'"' -f4)
-  [ -n "$tu" ] || tu=$(grep -m 1 -F "\"backgroundTaskId\":\"$id\"" "$f" | grep -o '"tool_use_id":"[A-Za-z0-9_-]*"' | head -n 1 | cut -d'"' -f4)
+  tu=$(grep -m 1 -F "\"backgroundTaskId\":\"$id\"" "$f" | grep -o '"tool_use_id":"[A-Za-z0-9_-]*"' | head -n 1 | cut -d'"' -f4)
   [ -n "$tu" ] || continue
-  w=$(tail -c 262144 "$f" 2>/dev/null | grep -m 1 -F "\"id\":\"$tu\"" | sed "s/^.*\"id\":\"$tu\"//; s/\"id\":\".*//; s/\"type\":\"tool_use\".*//" | grep -oE '"description":"([^"\\]|\\.)*"' | head -n 1 | head -c 600)
-  [ -n "$w" ] || w=$(grep -m 1 -F "\"id\":\"$tu\"" "$f" | sed "s/^.*\"id\":\"$tu\"//; s/\"id\":\".*//; s/\"type\":\"tool_use\".*//" | grep -oE '"description":"([^"\\]|\\.)*"' | head -n 1 | head -c 600)
+  w=$(grep -m 1 -F "\"id\":\"$tu\"" "$f" | sed "s/^.*\"id\":\"$tu\"//; s/\"id\":\".*//; s/\"type\":\"tool_use\".*//" | grep -oE '"description":"([^"\\]|\\.)*"' | head -n 1 | head -c 600)
   [ -n "$w" ] && { _sc_emit "$(printf 'desc\t%s\t%s\t{%s}' "$s" "$id" "$w")" || true; }
 done
 # Priority 2: native background subagents — bounded newest-first streaming
