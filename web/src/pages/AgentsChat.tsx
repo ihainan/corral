@@ -94,6 +94,7 @@ import {
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
 import { useDictation } from '../speech/useDictation'
@@ -117,6 +118,7 @@ import {
   createEmptyWorkspace,
   decideSplitAutoFoldSide,
   effectiveSplitDirection,
+  findAgentInWorkspace,
   findTabInWorkspace,
   flattenWorkspaceTabs,
   focusGroupInWorkspace,
@@ -703,6 +705,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its session is not there or not current, stays shown as last seen; one
   // a current summary no longer has (its pane closed) does not.
   const lastCur = useRef<Entry | undefined>(undefined)
+  // (Each group's agent view, as React knows it: see nextViewIdentity.)
+  const viewIdentity = useRef(new Map<string, ViewIdentity>())
   const summaryMissing = (x: SessionInfo) =>
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
@@ -929,6 +933,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         const synced = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x))
         if (synced.changed) putWorkspace(synced.state)
       }
+      return
+    }
+    if (f && adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))) {
+      const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
+      if (adopted.changed) putWorkspace(adopted.state)
       return
     }
     const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
@@ -2259,12 +2268,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     const k = gEntry.key
+    const ident = nextViewIdentity(viewIdentity.current.get(g.id), gEntry.s.id, gEntry.pane, k)
+    viewIdentity.current.set(g.id, ident)
     const siblingGroup = isSplitVisible ? visibleGroups.find((x) => x.id !== g.id) : undefined
     const siblingEntry = siblingGroup ? groupEntries.get(siblingGroup.id) : undefined
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
     return (
       <AgentChat
-        key={k + ' ' + gEntry.s.id}
+        key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
         entries={entries}
         all={sessions ?? []}
