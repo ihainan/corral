@@ -85,6 +85,13 @@ assert.ok(checked >= 60, `only ${checked} screens had a prompt`)
     const cols = Math.max(...lines.map((l) => [...l].length))
     assert.equal(promptRegionLines(screen + statusTail(cols)).at(-1), '  ' + hint, `footer ${JSON.stringify(hint)} must end the prompt`)
   }
+  // On a narrow screen the footer wraps after a key of more than one word: its
+  // second row is still the footer.
+  {
+    const screen = [...lines.slice(0, foot), '  Esc to cancel · ctrl+x r to report', '  unwanted prompt'].join('\n')
+    const cols = Math.max(...lines.map((l) => [...l].length))
+    assert.equal(promptRegionLines(screen + statusTail(cols)).at(-1), '  unwanted prompt', 'a wrapped multi-word footer keeps its second row')
+  }
   // With no footer on the screen, a "❯" line between rules drawn inside the
   // command (indented, narrower) is the command's text, not the input box.
   const noFoot = lines.slice(0, foot)
@@ -100,4 +107,5 @@ assert.equal(textCols('👨‍👩‍👧'), 2, 'a ZWJ family is two columns')
 assert.equal(textCols('👍🏽'), 2, 'a skin-toned emoji is two columns')
 assert.equal(textCols('❤️'), 2, 'an emoji with the variation selector is two columns')
 assert.equal(textCols('ab中'), 4, 'plain and CJK text unchanged')
+assert.equal(textCols('a☀\u200d'), 2, 'a joiner with nothing after it joins nothing')
 console.log(`prompt region: ${checked} screens ok`)

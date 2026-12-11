@@ -59,6 +59,9 @@ type PromptOption struct {
 	Selected    bool   `json:"selected,omitempty"`
 	IsSubmit    bool   `json:"is_submit,omitempty"`
 	Target      string `json:"target"` // canonical menu target matching ResolveMenuEnterTarget
+	// Rows are the option's rows as drawn, label row first, with the number and
+	// indent stripped (AskUserQuestion with descriptions under the labels).
+	Rows []string `json:"-"`
 }
 
 // PromptSemantic is the structured semantic representation of an active Claude
@@ -106,10 +109,13 @@ type PromptSemantic struct {
 	// QuestionLines are the screen rows the question is drawn on, as Claude Code
 	// wrapped it, so a comparison can tell a space lost at a row break from a
 	// space that is really missing.
-	QuestionLines    []string            `json:"-"`
-	RawReviewSummary []string            `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
-	ReviewEntries    []PromptReviewEntry `json:"-"` // parsed compact review entries ("Header: Answer") when present
-	TopClipped       bool                `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
+	QuestionLines []string `json:"-"`
+	// QuestionScreenRows are those rows as drawn, gutter and margin kept, for
+	// redrawing the question at the screen's width.
+	QuestionScreenRows []string            `json:"-"`
+	RawReviewSummary   []string            `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
+	ReviewEntries      []PromptReviewEntry `json:"-"` // parsed compact review entries ("Header: Answer") when present
+	TopClipped         bool                `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
 	// BoxLines are the lines of the box Claude Code draws the command in,
 	// between its dashed rules (or above the only one when the top scrolled
 	// off), exactly as drawn: gutter, indentation and blank lines kept, so
@@ -177,6 +183,7 @@ func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*Promp
 			sem.RawSubjectBody = jSem.RawSubjectBody
 			sem.RawQuestion = jSem.RawQuestion
 			sem.QuestionLines = jSem.QuestionLines
+			sem.QuestionScreenRows = jSem.QuestionScreenRows
 			sem.RawReviewSummary = jSem.RawReviewSummary
 			if len(jSem.BoxLines) > 0 {
 				sem.BoxLines = jSem.BoxLines
@@ -1188,8 +1195,12 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		if tabIdx >= 0 {
 			qStart = tabIdx + 1
 		}
-		var qLines []string
+		var qLines, qRows []string
 		for _, l := range cleanHeader[qStart:] {
+			if strings.TrimSpace(l) == "│" && len(qRows) > 0 {
+				qRows = append(qRows, l) // (a blank row between paragraphs)
+				continue
+			}
 			if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) {
 				continue
 			}
@@ -1201,7 +1212,13 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 					}
 				}
 				qLines = append(qLines, t)
+				qRows = append(qRows, l)
+			} else if len(qRows) > 0 {
+				qRows = append(qRows, l) // (a blank row between paragraphs)
 			}
+		}
+		for len(qRows) > 0 && StripBar(qRows[len(qRows)-1]) == "" {
+			qRows = qRows[:len(qRows)-1]
 		}
 		question := joinSmartWrapped(qLines)
 		// Require at least a question or a tab bar so random lists don't match.
@@ -1210,19 +1227,21 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		}
 		opts, checked := buildPromptOptions(blk, true, beside)
 		return &PromptSemantic{
-			Version:       PromptSemanticVersion,
-			Kind:          PromptKindClaudeAsk,
-			Tabs:          tabs,
-			HasSubmitTab:  hasSubmit,
-			AgentType:     askAgentType,
-			Question:      question,
-			QuestionLines: qLines,
-			Options:       opts,
-			SelectedIndex: blk.selectedIdx,
-			CheckedSet:    checked,
-			RegionText:    joinRegionLines(rawLines, headerStart, blk.lastLine),
-			RegionStart:   headerStart,
-			RegionEnd:     blk.lastLine,
+			Version:            PromptSemanticVersion,
+			Kind:               PromptKindClaudeAsk,
+			Tabs:               tabs,
+			HasSubmitTab:       hasSubmit,
+			AgentType:          askAgentType,
+			Question:           question,
+			QuestionLines:      qLines,
+			QuestionScreenRows: qRows,
+			ScreenCols:         promptScreenCols(rawLines[max(0, headerStart-2) : headerStart+1]),
+			Options:            opts,
+			SelectedIndex:      blk.selectedIdx,
+			CheckedSet:         checked,
+			RegionText:         joinRegionLines(rawLines, headerStart, blk.lastLine),
+			RegionStart:        headerStart,
+			RegionEnd:          blk.lastLine,
 		}, true
 	}
 
@@ -1472,8 +1491,15 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 			continue
 		}
 		var label, desc, scope, targetText string
+		var optRows []string
 		if isAsk {
 			label = normMenuText(r.label)
+			if !beside {
+				optRows = append([]string{strings.TrimSpace(r.label)}, r.extra...)
+				for j := range optRows {
+					optRows[j] = strings.TrimSpace(optRows[j])
+				}
+			}
 			if len(r.extra) > 0 {
 				if beside {
 					parts := append([]string{r.label}, r.extra...)
@@ -1513,6 +1539,7 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 			Checked:     r.checked,
 			Selected:    r.selected,
 			Target:      strconv.Itoa(r.num) + ". " + targetText,
+			Rows:        optRows,
 		}
 	}
 	slices.Sort(checked)

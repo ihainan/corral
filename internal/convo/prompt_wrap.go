@@ -357,11 +357,25 @@ func wrapEmptyLine(l string) bool {
 func wrapContent(lines []string) (content []string, margin int, ok bool) {
 	first := -1
 	var gutter bool
+	// The margin comes from the first row with something on it. A box cut
+	// at the top can start on a blank "│" row, which says only that the box
+	// has a gutter; a "│" above a row without one is part of the value.
 	for i, l := range lines {
-		if !wrapEmptyLine(l) {
-			first = i
-			margin, _, gutter = wrapLineMargin(strings.TrimRight(l, " \t"))
-			break
+		if wrapBlankLine(l) {
+			continue
+		}
+		if m, _, g := wrapLineMargin(strings.TrimRight(l, " \t")); g {
+			first, margin, gutter = i, m, true
+		}
+		break
+	}
+	if first < 0 {
+		for i, l := range lines {
+			if !wrapEmptyLine(l) {
+				first = i
+				margin, _, gutter = wrapLineMargin(strings.TrimRight(l, " \t"))
+				break
+			}
 		}
 	}
 	if first < 0 {
@@ -529,16 +543,14 @@ func wrappedRunAt(lines []string, start, cols int, kind wrapKind, version, want 
 	return false
 }
 
-// labelledRunMatches reports a value drawn under its label, the label alone
-// on the row above ("│ url:" then the URL's rows).
-func labelledRunMatches(lines []string, cols int, version, label, want string) bool {
-	for i := 0; i+1 < len(lines); i++ {
-		_, c, _ := wrapLineMargin(strings.TrimRight(lines[i], " \t"))
-		if strings.TrimSpace(c) == label && wrappedRunAt(lines, i+1, cols, wrapKindText, version, want) {
-			return true
-		}
+// labelledRunAt reports a value drawn under its label, the label alone on
+// lines[at] ("│ url:") and the value's rows below it.
+func labelledRunAt(lines []string, at, cols int, version, label, want string) bool {
+	if at < 0 || at+1 >= len(lines) {
+		return false
 	}
-	return false
+	_, c, _ := wrapLineMargin(strings.TrimRight(lines[at], " \t"))
+	return strings.TrimSpace(c) == label && wrappedRunAt(lines, at+1, cols, wrapKindText, version, want)
 }
 
 // wrapLabelRe is a label drawn alone on the row above its value ("url:").
@@ -580,8 +592,9 @@ func wrapRunBounded(lines []string, from, to int) bool {
 	return true
 }
 
-// wrapFieldRe is a line that starts another labelled field ("prompt: …").
-var wrapFieldRe = regexp.MustCompile(`^[a-z][a-z_]*: `)
+// wrapFieldRe is a line that starts another labelled field ("prompt: …",
+// or "prompt:" alone when its text starts on the row below).
+var wrapFieldRe = regexp.MustCompile(`^[a-z][a-z_]*:( |$)`)
 
 // wrapNonSpace counts the characters of s that are not spaces or tabs.
 func wrapNonSpace(s string) int {

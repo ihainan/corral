@@ -1368,6 +1368,7 @@ export function codexOptions(labels: string[]): { label: string; desc?: string }
 // all), none for a mark put on the one before (not one beside it), else one.
 function cols(ch: string): number {
   if (/[\p{Mn}\p{Me}]/u.test(ch)) return 0 // (not a spacing mark, Mc: that takes its column)
+  if (/[\u200b-\u200f\u2060\ufeff]/u.test(ch)) return 0 // (zero-width space, joiners, marks)
   const c = ch.codePointAt(0)!
   if (c >= 0x1f1e6 && c <= 0x1f1ff) return 1 // (a flag's two halves, two columns between them)
   if (/\p{Emoji_Presentation}/u.test(ch)) return 2
@@ -1436,8 +1437,9 @@ function lastFooter(lines: string[]): { end: number } | -1 {
     if (!t) continue
     const segs = t.split(/\s+·\s+/)
     if (segs.every((s) => footerHint.test(s)) && segs.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
-    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel": a footer wrapped on a narrow screen.
-    if (i > 0 && /^[\w-]+$/.test(t)) {
+    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", or "Esc to cancel · ctrl+x r to
+    // report" / "unwanted prompt": a footer wrapped on a narrow screen.
+    if (i > 0 && /^[\w-]+(?:\s+[\w-]+)*$/.test(t)) {
       const prev = lines[i - 1].trim().split(/\s+·\s+/)
       const joined = [...prev.slice(0, -1), prev[prev.length - 1] + ' ' + t]
       if (prev.length > 1 && joined.every((s) => footerHint.test(s)) && joined.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
@@ -1469,17 +1471,18 @@ function withoutInputBox(lines: string[]): string[] {
 }
 
 // textCols: the columns a terminal draws a line of text in.
-// A character sequence a terminal draws as one emoji: joined by a zero-width
-// joiner, or ended by the emoji variation selector or a skin tone. It takes two
-// columns, not the sum of its parts.
-const emojiCluster = /\u200d|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
+// A character sequence a terminal draws as one emoji: two joined by a
+// zero-width joiner, or one ended by the emoji variation selector or a skin
+// tone. It takes two columns, not the sum of its parts. A joiner with nothing
+// after it joins nothing ("☀" and a stray joiner is still one column).
+const emojiCluster = /\u200d(?!$)|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
 const graphemes: Intl.Segmenter | null = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
 
 export function textCols(s: string): number {
   let n = 0
   if (graphemes && /[\u200d\ufe0f\u{1f3fb}-\u{1f3ff}]/u.test(s)) {
     for (const { segment } of graphemes.segment(s)) {
-      if (emojiCluster.test(segment) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
+      if (emojiCluster.test(segment.replace(/\u200d+$/u, '')) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
       else for (const ch of segment) n += cols(ch)
     }
     return n

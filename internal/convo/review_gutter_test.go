@@ -54,6 +54,11 @@ func TestReviewWithGutterMatchesWrappedQuestions(t *testing.T) {
 			if ClaudeToolInputMatchesPrompt("AskUserQuestion", askInput(t, gutterQ1, gutterQ2, "第三个问题不在页面上？"), "", sem) {
 				t.Fatalf("a question not on the page still matches")
 			}
+			// The page lists both questions: a tool_use with only one of them is
+			// another set of questions.
+			if ClaudeToolInputMatchesPrompt("AskUserQuestion", askInput(t, gutterQ2), "", sem) {
+				t.Fatalf("one of the page's two questions alone still matches")
+			}
 		})
 	}
 }

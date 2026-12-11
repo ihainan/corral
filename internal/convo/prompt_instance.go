@@ -669,9 +669,14 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 type askToolQuestion struct {
 	Header   string
 	Question string
-	// Options are the labels of the question's choices, in order; nil when the
-	// tool_use gave none.
-	Options []string
+	// Options are the question's choices, in order; nil when the tool_use gave
+	// none.
+	Options []askToolOption
+}
+
+type askToolOption struct {
+	Label       string
+	Description string
 }
 
 func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
@@ -680,7 +685,8 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 			Header   string `json:"header"`
 			Question string `json:"question"`
 			Options  []struct {
-				Label string `json:"label"`
+				Label       string `json:"label"`
+				Description string `json:"description"`
 			} `json:"options"`
 		} `json:"questions"`
 	}
@@ -693,9 +699,9 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 		if qt == "" {
 			return nil
 		}
-		var labels []string
+		var labels []askToolOption
 		for _, o := range q.Options {
-			labels = append(labels, o.Label)
+			labels = append(labels, askToolOption{Label: o.Label, Description: o.Description})
 		}
 		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, Options: labels})
 	}
@@ -1428,7 +1434,12 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 			bodyLines = bl
 		}
 	}
-	if commandLinesEqualExact(bodyLines, wantLines) {
+	// A box whose start scrolled off is checked by redrawing it below, where
+	// "↑ N more lines" bounds what is hidden: its visible rows alone are not
+	// the command.
+	redrawable := len(sem.BoxLines) > 0 && sem.ScreenCols > 0
+	clipped := sem.TopClipped && !sem.SubjectHasBothRules
+	if !(redrawable && clipped) && commandLinesEqualExact(bodyLines, wantLines) {
 		return true
 	}
 	// Only allow tail/suffix matching when the command body itself may be
@@ -1436,7 +1447,6 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 	// the entire command body is framed on screen and must match verbatim.
 	// (With the box and the screen width known, a clipped box is checked by
 	// redrawing it below; joining its rows here would ignore where they end.)
-	redrawable := len(sem.BoxLines) > 0 && sem.ScreenCols > 0
 	if !redrawable && sem.TopClipped && !sem.SubjectHasBothRules && commandLinesMatchClippedTail(bodyLines, wantLines) {
 		return true
 	}
@@ -1551,8 +1561,11 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		}
 		return wrapWidth(strings.TrimRight(drawn, " \t")) >= sem.ScreenCols-1
 	}
-	for _, rawLine := range subjLines {
-		if matchesCand(rawLine) {
+	// A row matches alone only when it is the whole block it sits in: one
+	// row of a path wrapped over several ("phone/screen/notes.md" under
+	// "../outside/…/edge/of/a/") is not that path.
+	for i, rawLine := range subjLines {
+		if matchesCand(rawLine) && wrapRunBounded(subjLines, i, i+1) {
 			return true
 		}
 	}
@@ -1571,46 +1584,9 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 			return true
 		}
 	}
-	// Some Claude Code prompts name the target path directly in the question
-	// line (e.g. "Do you want to create /path/to/file.txt?"). Use RawQuestion
-	// so consecutive spaces inside filenames (e.g. "版本  说明.md") are preserved.
-	q := sem.RawQuestion
-	if q == "" {
-		q = sem.Question
-	}
-	if q != "" {
-		for _, c := range candidates {
-			if containsBoundedPath(q, c) {
-				return true
-			}
-		}
-	}
+	// The question ("Do you want to create notes.md?") names only the file,
+	// not its directory: it never stands in for the path the box shows.
 	return false
-}
-
-// containsBoundedPath reports a path in a sentence
-// ("Do you want to create notes.md?"): a path may itself hold ":", "(" and
-// the like, so only a space, a newline, a quote or the sentence's closing
-// "?" ends it.
-func containsBoundedPath(haystack, needle string) bool {
-	if needle == "" || haystack == "" {
-		return false
-	}
-	for offset := 0; ; {
-		idx := strings.Index(haystack[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		end := pos + len(needle)
-		left := pos == 0 || strings.ContainsRune(" \t\n`\"'", rune(haystack[pos-1]))
-		right := end == len(haystack) || strings.ContainsRune(" \t\n`\"'", rune(haystack[end])) ||
-			(haystack[end] == '?' && strings.TrimSpace(haystack[end+1:]) == "")
-		if left && right {
-			return true
-		}
-		offset = pos + 1
-	}
 }
 
 func stripReviewBulletPrefix(s string) string {
@@ -1854,23 +1830,14 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 			return false
 		}
 		groups := reviewEntryRows(srcLines)
-		// Every question must be on the summary as a whole entry, in order: the
-		// summary lists them as the tool_use asked them.
-		if len(groups) < len(wantQuestions) {
+		// The summary lists every question of the tool_use, in order, each as a
+		// whole entry, and nothing else: a summary with one more entry is
+		// another set of questions.
+		if len(groups) != len(wantQuestions) {
 			return false
 		}
-		next := 0
-		for _, q := range wantQuestions {
-			found := false
-			for next < len(groups) {
-				g := groups[next]
-				next++
-				if askRowsMatch(g, q) {
-					found = true
-					break
-				}
-			}
-			if !found {
+		for i, q := range wantQuestions {
+			if !askRowsMatch(groups[i], q) {
 				return false
 			}
 		}
@@ -1887,7 +1854,49 @@ func askQuestionShown(sem *PromptSemantic, want string) bool {
 	if len(rows) == 0 {
 		rows = []string{sem.Question}
 	}
-	return askRowsMatch(rows, want)
+	if askQuestionRedrawn(sem, want) {
+		return true
+	}
+	if !askRowsMatch(rows, want) {
+		return false
+	}
+	// Rows matched with their breaks taken loosely. With the width known, a
+	// question over several rows must be drawn exactly like that at it:
+	// "the notification" and "thenotification" can both be read off rows
+	// broken after "the", but only one of them breaks there.
+	if len(rows) > 1 && sem.ScreenCols > 0 && len(sem.QuestionScreenRows) > 0 {
+		last := strings.TrimSpace(rows[len(rows)-1])
+		return strings.HasSuffix(last, "…") || strings.HasSuffix(last, "...")
+	}
+	return true
+}
+
+// askQuestionRedrawn reports whether the question's rows are want drawn at the
+// screen's width, row for row.
+func askQuestionRedrawn(sem *PromptSemantic, want string) bool {
+	rows := sem.QuestionScreenRows
+	w := strings.TrimSpace(want)
+	if sem.ScreenCols <= 0 || len(rows) == 0 || w == "" {
+		return false
+	}
+	margin, _, _ := wrapLineMargin(strings.TrimRight(rows[0], " \t"))
+	content, m, ok := wrapContent(rows)
+	if !ok || m != margin {
+		return false
+	}
+	content = wrapTrimBlankRows(content)
+	for _, rule := range wrapKindText.rules(sem.claudeVersion) {
+		for _, limit := range wrapKindText.rowWidths(sem.ScreenCols, margin) {
+			got := wrapTrimBlankRows(wrapRows(w, limit, rule))
+			if len(got) > 1 && wrapHasUncertain(w) {
+				continue
+			}
+			if wrapRowsEqual(got, content) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // askFreeTextOption reports whether label is one of the entries Claude Code adds
@@ -1901,31 +1910,79 @@ func askFreeTextOption(label string) bool {
 }
 
 // askOptionsShown reports whether the choices on the page are want, in order.
-// A label Claude Code cut short with "…" must spell the start of its label. No
-// labels in the tool_use (older logs, tests) checks nothing.
-func askOptionsShown(sem *PromptSemantic, want []string) bool {
+// Claude Code adds its own entries ("Type something else", "Chat about this",
+// Submit) after the agent's choices, so only those at the end are left out: a
+// choice of the agent's that happens to be called "Type something else" is
+// still one of them. With the rows each choice is drawn on known, its label and
+// description must be those rows as Claude Code wraps them, all at one width;
+// otherwise the label alone must match. No choices in the tool_use (older logs,
+// tests) checks nothing.
+func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 	if len(want) == 0 {
 		return true
 	}
-	var got []string
-	for _, o := range sem.Options {
-		if o.IsSubmit || askFreeTextOption(o.Label) {
-			continue
-		}
-		got = append(got, o.Label)
+	got := sem.Options
+	for len(got) > 0 && (got[len(got)-1].IsSubmit || askFreeTextOption(got[len(got)-1].Label)) {
+		got = got[:len(got)-1]
 	}
 	if len(got) != len(want) {
 		return false
 	}
-	for i := range want {
-		if askRowsMatch([]string{got[i]}, want[i]) {
-			continue
+	withRows := true
+	widest := 0
+	for _, o := range got {
+		if len(o.Rows) == 0 {
+			withRows = false
+			break
 		}
-		// A label too long for its row goes on below it, where the parser may read
-		// the rest as the description: the row shown must then be the start of the
-		// label, and long enough (8 characters) to tell labels apart.
-		g, w := askSpaceKey(got[i]), askSpaceKey(want[i])
-		if g == "" || utf8.RuneCountInString(g) < 8 || !strings.HasPrefix(w, g) {
+		for _, r := range o.Rows {
+			widest = max(widest, wrapWidth(r))
+		}
+	}
+	if !withRows {
+		for i := range want {
+			if !askRowsMatch([]string{got[i].Label}, want[i].Label) {
+				return false
+			}
+		}
+		return true
+	}
+	// The width the choices were wrapped at is not on the screen: try each one
+	// from the widest row up to the screen's.
+	top := sem.ScreenCols
+	if top <= 0 || top < widest {
+		top = widest + 40
+	}
+	for limit := max(widest, 2); limit <= top; limit++ {
+		for _, rule := range wrapKindText.rules(sem.claudeVersion) {
+			if askOptionsDrawnAt(got, want, limit, rule) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// askOptionsDrawnAt reports whether every choice's rows are its label, then its
+// description, wrapped at limit.
+func askOptionsDrawnAt(got []PromptOption, want []askToolOption, limit int, rule wrapRule) bool {
+	for i, w := range want {
+		lbl := strings.TrimSpace(w.Label)
+		if lbl == "" || strings.Contains(lbl, "\n") {
+			return false
+		}
+		rows := wrapRows(lbl, limit, rule)
+		if len(rows) > 1 && wrapHasUncertain(lbl) {
+			return false
+		}
+		if d := strings.TrimSpace(w.Description); d != "" {
+			if wrapHasUncertain(d) && len(wrapRows(d, limit, rule)) > 1 {
+				return false
+			}
+			rows = append(rows, wrapRows(d, limit, rule)...)
+		}
+		rows = wrapTrimBlankRows(rows)
+		if !wrapRowsEqual(rows, wrapTrimBlankRows(got[i].Rows)) {
 			return false
 		}
 	}
@@ -1963,10 +2020,24 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 		}
 	}
 	for _, ls := range promptValueLines(sem) {
-		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, sem.claudeVersion, forms) {
-			return true
+		if labelPrefix == "url:" {
+			// The URL is the box's first field, drawn on its first rows: a
+			// "url:" further down is the prompt's text, not the field.
+			first := 0
+			for first < len(ls) && wrapBlankLine(ls[first]) {
+				first++
+			}
+			for _, f := range forms {
+				if wrappedRunAt(ls, first, sem.ScreenCols, wrapKindText, sem.claudeVersion, f) {
+					return true
+				}
+			}
+			if labelledRunAt(ls, first, sem.ScreenCols, sem.claudeVersion, labelPrefix, v) {
+				return true
+			}
+			continue
 		}
-		if labelPrefix == "url:" && labelledRunMatches(ls, sem.ScreenCols, sem.claudeVersion, labelPrefix, v) {
+		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, sem.claudeVersion, forms) {
 			return true
 		}
 	}

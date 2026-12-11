@@ -65,18 +65,6 @@ func TestWebSearchSpacesAreExact(t *testing.T) {
 	}
 }
 
-func TestQuestionPathIsBounded(t *testing.T) {
-	if containsBoundedPath("Do you want to create /srv/a.yaml:backup?", "/srv/a.yaml") {
-		t.Fatal("/srv/a.yaml:backup is not /srv/a.yaml")
-	}
-	if !containsBoundedPath("Do you want to create /srv/a.yaml?", "/srv/a.yaml") {
-		t.Fatal("the path before the question mark must match")
-	}
-	if containsBoundedPath("Do you want to create x/srv/a.yaml?", "/srv/a.yaml") {
-		t.Fatal("a path inside another is not that path")
-	}
-}
-
 func TestBoxWrapRuleFollowsVersion(t *testing.T) {
 	row := fullRow(60)
 	keep := wrapBox{Lines: []string{"│ " + row, "│  bbb"}, Cols: 60}

@@ -28,11 +28,13 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-11",
 		Zh: []string{
 			"在卡片上回答 Claude Code 的审批时，长命令、长路径、网址、搜索词或问题被 Claude Code 在提示框内自动折行，不再被误判为与智能体要执行的内容不一致而拒绝。现在会按绘制该提示的 Claude Code 版本重新排版预期内容，与屏幕逐行一致才放行；内容哪怕只差一个字符仍会拒绝。",
-			"回答提问（AskUserQuestion）时，屏幕上的选项必须属于正在显示的那个问题，问题里的空格只在折行处允许省略。",
+			"回答提问（AskUserQuestion）时，问题按屏幕宽度重新排版后必须逐行一致，每个选项的标签和说明必须正是屏幕上它自己的那几行，「Review your answers」页必须列出全部问题。",
+			"文件类审批只认提示框里的完整路径，问句里的文件名、折行路径中的某一行都不再算数；网址必须是框内的第一个字段。",
 		},
 		En: []string{
 			"Answering a Claude Code approval from a card no longer fails as not matching what the agent is about to run when Claude Code wraps a long command, path, URL, search query or question inside its prompt box. The expected value is redrawn the way the Claude Code version that drew the prompt wraps it and must match the screen row by row; a value that differs by one character is still refused.",
-			"When answering a question (AskUserQuestion), the choices on screen must belong to the question shown, and a space in the question may only be missing where Claude Code broke the row.",
+			"When answering a question (AskUserQuestion), the question redrawn at the screen's width must match row by row, each choice's label and description must be exactly its own rows on screen, and the Review page must list every question.",
+			"A file approval is bound to the full path in the prompt box: the file name in the question, or one row of a wrapped path, no longer counts; a URL must be the box's first field.",
 		},
 	},
 	{
