@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:23df9b7b5d4b -->
+<!-- i18n-source: docs/development.md sha256:d2fa982cb6d0 -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -10,7 +10,7 @@
 ## 前置条件
 
 - Go（版本见 [`go.mod`](../../go.mod)）
-- Node.js 22 并启用 `corepack`（`pnpm` 版本固定在 [`web/package.json`](../../web/package.json) 中）
+- Node.js 24 并启用 `corepack`（`pnpm` 版本固定在 [`web/package.json`](../../web/package.json) 中）
 - Python 3（用于第三方声明校验及 Codex 验证脚本）
 - Docker（用于运行本地测试 SSH 服务器）
 
