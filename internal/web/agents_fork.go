@@ -204,7 +204,7 @@ func forkCopyCommand(src, dst string, off int64, from, id string) string {
 	q := sshx.QuoteShell
 	n := strconv.FormatInt(off, 10)
 	return `umask 077; d=` + q(dst) + `; { [ -e "$d" ] || [ -L "$d" ]; } && exit 3; ` +
-		`t=$(mktemp "$d.XXXXXX") || exit 1; trap 'rm -f "$t"' EXIT; trap 'exit 1' HUP INT TERM; ` +
+		`t=; trap 'rm -f "$t"' EXIT; trap 'exit 1' HUP INT TERM; t=$(mktemp "$d.XXXXXX") || exit 1; ` +
 		`head -c ` + n + ` ` + q(src) + ` | sed ` + q(`s/"sessionId":"`+from+`"/"sessionId":"`+id+`"/g`) + ` > "$t" && ` +
 		`[ "$(wc -c < "$t")" -eq ` + n + ` ] && ln "$t" "$d" && [ "$t" -ef "$d" ] && echo ok`
 }

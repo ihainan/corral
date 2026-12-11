@@ -1036,9 +1036,10 @@ func convoScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) stri
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
 if [ "$mode" = tmux ]; then
-` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+` + tmuxCheckPaneSh + `f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
 check_tmux_pane || exit 22
 tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22
@@ -1068,10 +1069,11 @@ func convoScreenJoinedCommandWithTmux(mode, pane, socket string, id tmuxTargetID
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
-f=$(mktemp) || exit 4
-g=$(mktemp) || { rm -f "$f"; exit 4; }
+f= g=
 trap 'rm -f "$f" "$g"' EXIT
 trap 'exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
+g=$(mktemp) || exit 4
 if [ "$mode" = tmux ]; then
 ` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
   tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
@@ -5736,10 +5738,10 @@ owned() {
   [ "$or" = 1 ] || exit 19
   case $o in subagent) exit 13;; list|sessions) exit 14;; *) exit 15;; esac
 }
-b=corral-send-$$ typing=0 partdir=
-f=$(mktemp) || exit 4
+b=corral-send-$$ typing=0 partdir= f=
 trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "${lk2:-}" ] && rm -f "$lk2"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tcmd delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
 trap '[ "$typing" = 1 ] && exit 6; exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
 if [ "$len" != keys ]; then cat >"$f" || exit 4; fi
 _lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)` + lockSockTag + `"
 _u=$(id -u 2>/dev/null)

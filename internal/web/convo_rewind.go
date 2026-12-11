@@ -1284,8 +1284,9 @@ func (p *tmuxClaudeRewindPane) captureScript(color bool) string {
 	b.WriteString(claudeRewindCheckBodySh("tmux"))
 	b.WriteString("}\n")
 	b.WriteString("check_id\n")
-	b.WriteString(`f=$(mktemp "${TMPDIR:-/tmp}/.corral-rw.XXXXXX" 2>/dev/null) || exit 1` + "\n")
+	b.WriteString("f=\n")
 	b.WriteString(`trap 'rm -f "$f"' EXIT INT TERM HUP` + "\n")
+	b.WriteString(`f=$(mktemp "${TMPDIR:-/tmp}/.corral-rw.XXXXXX" 2>/dev/null) || exit 1` + "\n")
 	if color {
 		b.WriteString(`tcmd -u capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1` + "\n")
 	} else {
