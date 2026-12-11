@@ -94,18 +94,22 @@ type PromptSemantic struct {
 	// RegionText holds ONLY the prompt's own lines (never the full screen),
 	// excluded from JSON marshaling of PromptStruct and returned separately as
 	// refusal evidence.
-	RegionText          string              `json:"-"`
-	RegionStart         int                 `json:"-"`
-	RegionEnd           int                 `json:"-"`
-	SubjectBody         string              `json:"-"`
-	SubjectHasRules     bool                `json:"-"`
-	SubjectHasBothRules bool                `json:"-"` // both upper and lower dashed rules framing the body are visible
-	RawSubjectLines     []string            `json:"-"` // raw subject lines preserving consecutive spaces
-	RawSubjectBody      string              `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
-	RawQuestion         string              `json:"-"` // raw question text preserving consecutive spaces
-	RawReviewSummary    []string            `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
-	ReviewEntries       []PromptReviewEntry `json:"-"` // parsed compact review entries ("Header: Answer") when present
-	TopClipped          bool                `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
+	RegionText          string   `json:"-"`
+	RegionStart         int      `json:"-"`
+	RegionEnd           int      `json:"-"`
+	SubjectBody         string   `json:"-"`
+	SubjectHasRules     bool     `json:"-"`
+	SubjectHasBothRules bool     `json:"-"` // both upper and lower dashed rules framing the body are visible
+	RawSubjectLines     []string `json:"-"` // raw subject lines preserving consecutive spaces
+	RawSubjectBody      string   `json:"-"` // raw command/body lines with only gutter + uniform UI margin stripped
+	RawQuestion         string   `json:"-"` // raw question text preserving consecutive spaces
+	// QuestionLines are the screen rows the question is drawn on, as Claude Code
+	// wrapped it, so a comparison can tell a space lost at a row break from a
+	// space that is really missing.
+	QuestionLines    []string            `json:"-"`
+	RawReviewSummary []string            `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
+	ReviewEntries    []PromptReviewEntry `json:"-"` // parsed compact review entries ("Header: Answer") when present
+	TopClipped       bool                `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
 	// BoxLines are the lines of the box Claude Code draws the command in,
 	// between its dashed rules (or above the only one when the top scrolled
 	// off), exactly as drawn: gutter, indentation and blank lines kept, so
@@ -114,6 +118,13 @@ type PromptSemantic struct {
 	// SubjectScreenLines are the subject lines as drawn (RawSubjectLines with
 	// their margin kept), so a wrapped path's row width can be told.
 	SubjectScreenLines []string `json:"-"`
+	// claudeVersion is the Claude Code version that made the call being
+	// checked against this prompt (set only on a copy, by
+	// ClaudeToolInputMatchesPromptVersion).
+	claudeVersion string
+	// HiddenAbove is N of a "↑ N more lines" hint below the options (the
+	// prompt's lines above the screen), 0 when there is none.
+	HiddenAbove int `json:"-"`
 	// ScreenCols is the terminal width, taken from the prompt's rules; 0 when unknown.
 	ScreenCols int `json:"-"`
 }
@@ -165,6 +176,7 @@ func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*Promp
 			sem.SubjectScreenLines = jSem.SubjectScreenLines
 			sem.RawSubjectBody = jSem.RawSubjectBody
 			sem.RawQuestion = jSem.RawQuestion
+			sem.QuestionLines = jSem.QuestionLines
 			sem.RawReviewSummary = jSem.RawReviewSummary
 			if len(jSem.BoxLines) > 0 {
 				sem.BoxLines = jSem.BoxLines
@@ -930,16 +942,30 @@ func isCJK(r rune) bool {
 }
 
 func hasUpScrollHintBelow(lines []string, lastOptLine int) bool {
+	return upScrollHiddenBelow(lines, lastOptLine) >= 0
+}
+
+// upScrollHiddenBelow is N of a "↑ N more lines" hint just below the
+// options, or -1 when there is none.
+func upScrollHiddenBelow(lines []string, lastOptLine int) int {
 	lim := lastOptLine + 6
 	if lim > len(lines) {
 		lim = len(lines)
 	}
 	for i := lastOptLine + 1; i < lim; i++ {
-		if semUpScrollHintRe.MatchString(StripBar(lines[i])) {
-			return true
+		l := StripBar(lines[i])
+		if semUpScrollHintRe.MatchString(l) {
+			n := 0
+			for _, f := range strings.Fields(l) {
+				if v, err := strconv.Atoi(f); err == nil {
+					n = v
+					break
+				}
+			}
+			return n
 		}
 	}
-	return false
+	return -1
 }
 
 func hasAmendHintBelow(lines []string, lastOptLine int) bool {
@@ -1190,6 +1216,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			HasSubmitTab:  hasSubmit,
 			AgentType:     askAgentType,
 			Question:      question,
+			QuestionLines: qLines,
 			Options:       opts,
 			SelectedIndex: blk.selectedIdx,
 			CheckedSet:    checked,
@@ -1346,13 +1373,19 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			dashLines = append(dashLines, i)
 			dashIndices = append(dashIndices, len(rawSubj))
 			rawSubj = append(rawSubj, l)
+			subjScreen = append(subjScreen, "") // (a rule ends the block above it)
 			continue
 		}
 		if semTipLineRe.MatchString(l) {
+			subjScreen = append(subjScreen, "")
 			continue
 		}
 		if !boundsIsIndented(l) && IsUnindentedSolidPureRule(l) && hasCountdown {
+			subjScreen = append(subjScreen, "")
 			continue
+		}
+		if normMenuText(l) == "" {
+			subjScreen = append(subjScreen, "")
 		}
 		if t := normMenuText(l); t != "" {
 			subjLines = append(subjLines, t)
@@ -1379,10 +1412,11 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		boxFrom, boxTo = subjectStart, dashLines[0]
 	}
 	for i := boxFrom; i >= 0 && i < boxTo; i++ {
-		if IsDashedRule(cleanHeader[i]) || semTipLineRe.MatchString(cleanHeader[i]) {
+		if IsDashedRule(cleanHeader[i]) {
 			continue
 		}
-		// (As drawn: cleanHeader strips "│ … │" borders, which a command line
+		// (A "Tip:" line inside the box is part of the command: Claude Code
+		// draws its tips above the box. As drawn: cleanHeader strips "│ … │" borders, which a command line
 		// that starts and ends with "│" also looks like.)
 		l := cleanHeader[i]
 		if i < len(headerLines) {
@@ -1410,6 +1444,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		RawQuestion:         rawQuestion,
 		HasCountdown:        hasCountdown,
 		TopClipped:          topClipped,
+		HiddenAbove:         max(0, upScrollHiddenBelow(workLines, blk.lastLine)),
 		Options:             opts,
 		SelectedIndex:       blk.selectedIdx,
 		CheckedSet:          checked,

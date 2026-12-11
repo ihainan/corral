@@ -39,11 +39,26 @@ func TestAskWrappedAtSpacesMatchesItsQuestion(t *testing.T) {
 	}
 }
 
-func TestAskTextKeyIgnoresOnlySpaces(t *testing.T) {
-	if askTextKey("约 10-15 分钟") != askTextKey("约 10-15分钟") || askTextKey("a b\tc") != "abc" {
-		t.Fatal("spaces are not ignored")
-	}
-	if askTextKey("10-15") == askTextKey("10-25") {
-		t.Fatal("text differences are ignored")
+func TestAskRowsMatchSpacesOnlyAtRowBreaks(t *testing.T) {
+	for _, c := range []struct {
+		rows []string
+		want string
+		ok   bool
+	}{
+		{[]string{"约 10-15", "分钟"}, "约 10-15 分钟", true},      // the break took the space
+		{[]string{"约 10-15", "分钟"}, "约 10-15分钟", true},       // break beside CJK, no space
+		{[]string{"a b\tc"}, "a b c", true},                  // runs of white space count once
+		{[]string{"Is it apart?"}, "Is it a part?", false},   // a space missing inside a row
+		{[]string{"Is it a part?"}, "Is it apart?", false},   // a space added inside a row
+		{[]string{"Is it a", "part?"}, "Is it apart?", true}, // a break inside a word
+		{[]string{"10-15"}, "10-25", false},
+		{[]string{"Which database"}, "Which database should we use?", false}, // a prefix is not the question
+		{[]string{"Which database sho…"}, "Which database should we use?", true},
+		{[]string{"Which…"}, "Which database should we use?", false}, // too short a cut
+		{[]string{"Which database"}, "Which database", true},
+	} {
+		if got := askRowsMatch(c.rows, c.want); got != c.ok {
+			t.Errorf("askRowsMatch(%q, %q) = %v, want %v", c.rows, c.want, got, c.ok)
+		}
 	}
 }

@@ -1167,9 +1167,13 @@ func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
 	}, "\n")
 	longLog := `{"type":"assistant","cwd":"/tmp/proj","message":{"content":[{"type":"tool_use","id":"toolu_pc_long","name":"Bash","input":{"command":` +
 		strconv.Quote(longCmd) + `}}]}}` + "\n"
+	// (Drawn at 90 columns as Claude Code 2.1.341 and later wrap it: the
+	// rows keep the command's own indentation, and the rules span the screen.)
 	clippedTailScreen := strings.Join([]string{
-		` │ = 1 ] && exit 0; sleep 20; done`,
-		`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+		` │  "${seen[q$x]}" ] &&`,
+		` │   echo "p138$x quota/error"; seen[q$x]=1; else seen[q$x]=; fi; done; [ $done_all`,
+		` │   = 1 ] && exit 0; sleep 20; done`,
+		strings.Repeat("╌", 90),
 		``,
 		` │ Claude Code can't be sure it read this command the way the shell will, so it`,
 		` │ can't rule out a dangerous removal. Read the command, and don't go ahead if you`,
@@ -1180,9 +1184,9 @@ func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
 		` Do you want to proceed?`,
 		` ❯ 1. Yes`,
 		`   2. No`,
-		` ↑ 12 more lines`,
+		` ↑ 6 more lines`,
 		` Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt`,
-		`────────────────────────────────────────── ZGCAI 两院内部博客系统 ────`,
+		strings.Repeat("─", 90),
 	}, "\n")
 	semTail, ok := ParseClaudePromptSemantic(clippedTailScreen)
 	if !ok || semTail.Kind != PromptKindClaudePermission || !semTail.TopClipped || !semTail.HasCountdown {
@@ -1191,12 +1195,23 @@ func TestPromptSemanticParsecheck21340Samples(t *testing.T) {
 	if semTail.ToolName != "Bash command" {
 		t.Fatalf("clippedTailScreen ToolName = %q, want Bash command", semTail.ToolName)
 	}
-	if semTail.RawSubjectBody != "= 1 ] && exit 0; sleep 20; done" {
+	if !strings.HasSuffix(semTail.RawSubjectBody, "= 1 ] && exit 0; sleep 20; done") {
 		t.Fatalf("clippedTailScreen RawSubjectBody = %q", semTail.RawSubjectBody)
 	}
 	mTail, mismatchTail := VerifyClaudePromptAgainstLog([]byte(longLog), semTail)
 	if mTail.Status != InstanceOK || mismatchTail {
 		t.Fatalf("clippedTailScreen VerifyClaudePromptAgainstLog = (status=%q, mismatch=%v), want (ok, false)", mTail.Status, mismatchTail)
+	}
+
+	// The same rows with the indentation Claude Code keeps taken away are not
+	// what it draws for this command.
+	flat := strings.Replace(clippedTailScreen, ` │   = 1 ]`, ` │ = 1 ]`, 1)
+	semFlat, ok := ParseClaudePromptSemantic(flat)
+	if !ok {
+		t.Fatal("flat tail should still parse")
+	}
+	if _, mm := VerifyClaudePromptAgainstLog([]byte(longLog), semFlat); !mm {
+		t.Fatal("a clipped tail without the command's own indentation must not match")
 	}
 
 	// Spoofed clipped tail that does NOT match the real pending command MUST still fail closed!

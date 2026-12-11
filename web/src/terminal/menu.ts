@@ -1422,8 +1422,12 @@ function ruleAbove(lines: string[], top: number): number {
 }
 
 // A key hint: "esc to cancel", "Tab to amend", "↑/↓ to navigate",
-// "shift+tab to cycle"; a footer line is made of these alone, joined by "·".
-const footerHint = /^(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+to(?:\s+[\w-]+)*$/i
+// "shift+tab to cycle", "Tab/Arrow keys to navigate", "ctrl+x r to report
+// unwanted prompt": a key, a "/" alternative and "keys", or a chord's second
+// key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
+// alone, joined by "·".
+const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
+const footerHint = new RegExp(String.raw`^${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?\s+to(?:\s+[\w-]+)*$`, 'i')
 
 // lastFooter finds the last footer line (a wrapped one's second line
 // included) and returns the line after it.
@@ -1447,10 +1451,16 @@ function lastFooter(lines: string[]): { end: number } | -1 {
 // and the status lines under it from the bottom of a screen with no key hints,
 // so its "❯" is not taken for a menu cursor and the status bar never reaches the card.
 function withoutInputBox(lines: string[]): string[] {
+  let widest = 0
+  for (const l of lines) widest = Math.max(widest, textCols(l.trimEnd()))
+  const fullRule = (l: string) => isUnindentedSolidPureRule(l) && textCols(l.trimEnd()) >= widest
   let last = lines.length - 1
   while (last >= 0 && lines[last].trim() === '') last--
   for (let i = last; i >= 1 && last - i <= 12; i--) {
-    if (/^\s*❯/.test(lines[i]) && isSolidPureRule(lines[i - 1]) && lines.slice(i + 1, i + 4).some(isSolidPureRule)) {
+    // (Its rules start at the left edge and span the screen; a rule drawn in a
+    // command is indented or narrower, so a "❯" line between those is the
+    // command's text, not the input box.)
+    if (/^\s*❯/.test(lines[i]) && fullRule(lines[i - 1]) && lines.slice(i + 1, i + 4).some(fullRule)) {
       let cut = i - 1
       while (cut > 0 && lines[cut - 1].trim() === '') cut--
       return lines.slice(0, cut)
@@ -1460,8 +1470,21 @@ function withoutInputBox(lines: string[]): string[] {
 }
 
 // textCols: the columns a terminal draws a line of text in.
+// A character sequence a terminal draws as one emoji: joined by a zero-width
+// joiner, or ended by the emoji variation selector or a skin tone. It takes two
+// columns, not the sum of its parts.
+const emojiCluster = /\u200d|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
+const graphemes: Intl.Segmenter | null = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
+
 export function textCols(s: string): number {
   let n = 0
+  if (graphemes && /[\u200d\ufe0f\u{1f3fb}-\u{1f3ff}]/u.test(s)) {
+    for (const { segment } of graphemes.segment(s)) {
+      if (emojiCluster.test(segment) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
+      else for (const ch of segment) n += cols(ch)
+    }
+    return n
+  }
   for (const ch of s) n += cols(ch)
   return n
 }

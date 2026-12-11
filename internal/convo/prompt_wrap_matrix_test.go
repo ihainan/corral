@@ -138,7 +138,7 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 			bad = append(bad, tag+": not parsed")
 			continue
 		}
-		if !ClaudeToolInputMatchesPrompt(c.Tool, c.Input, cwd, sem) {
+		if !ClaudeToolInputMatchesPromptVersion(c.Tool, c.Input, cwd, c.Version, sem) {
 			bad = append(bad, tag+": its own input does not match")
 			continue
 		}
@@ -149,7 +149,7 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 		}
 		for _, f := range fracs {
 			if mut := mutateAt(c.Tool, c.Input, f); string(mut) != string(c.Input) && utf8.Valid(mut) {
-				if ClaudeToolInputMatchesPrompt(c.Tool, mut, cwd, sem) {
+				if ClaudeToolInputMatchesPromptVersion(c.Tool, mut, cwd, c.Version, sem) {
 					bad = append(bad, fmt.Sprintf("%s: input changed at %.0f%% still matches", tag, f*100))
 				}
 			}

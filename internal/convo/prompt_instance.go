@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // InstanceStatus describes the result of resolving or verifying a Claude Code
@@ -28,6 +29,7 @@ type ClaudeInstanceMatch struct {
 	ToolName   string          `json:"tool_name,omitempty"`
 	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
 	CWD        string          `json:"cwd,omitempty"`
+	Version    string          `json:"version,omitempty"` // Claude Code version that made the call
 	Candidates []string        `json:"candidates,omitempty"`
 }
 
@@ -39,6 +41,7 @@ type ClaudeInstanceCheck struct {
 	ToolName   string          `json:"tool_name,omitempty"`
 	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
 	CWD        string          `json:"cwd,omitempty"`
+	Version    string          `json:"version,omitempty"` // Claude Code version that made the call
 	Candidates []string        `json:"candidates,omitempty"`
 }
 
@@ -48,10 +51,11 @@ func (c ClaudeInstanceCheck) OK() bool {
 }
 
 type pendingToolUseItem struct {
-	id    string
-	name  string
-	input json.RawMessage
-	cwd   string
+	id      string
+	name    string
+	input   json.RawMessage
+	cwd     string
+	version string // Claude Code version on the row that made the call
 }
 
 // parseClaudePendingToolUses scans Claude Code JSONL log bytes (full file or a
@@ -113,9 +117,12 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 						if lastCwd != "" {
 							allTools[idx].cwd = lastCwd
 						}
+						if v := strings.TrimSpace(r.Version); v != "" {
+							allTools[idx].version = v
+						}
 					} else {
 						seenTool[id] = len(allTools)
-						allTools = append(allTools, pendingToolUseItem{id: id, name: b.Name, input: inp, cwd: lastCwd})
+						allTools = append(allTools, pendingToolUseItem{id: id, name: b.Name, input: inp, cwd: lastCwd, version: strings.TrimSpace(r.Version)})
 					}
 				default:
 					if strings.HasSuffix(b.Type, "_tool_result") && b.ToolUseID != "" {
@@ -190,6 +197,7 @@ func FindPendingClaudeToolUse(jsonlData []byte, kind PromptKind, screenToolName 
 			ToolName:  matches[0].name,
 			ToolInput: matches[0].input,
 			CWD:       matches[0].cwd,
+			Version:   matches[0].version,
 		}
 	default:
 		ids := make([]string, len(matches))
@@ -219,6 +227,7 @@ func FindAnyPendingClaudeToolUse(jsonlData []byte) ClaudeInstanceMatch {
 			ToolName:  pending[0].name,
 			ToolInput: pending[0].input,
 			CWD:       pending[0].cwd,
+			Version:   pending[0].version,
 		}
 	default:
 		ids := make([]string, len(pending))
@@ -254,11 +263,12 @@ func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (Claude
 			ToolName:  item.name,
 			ToolInput: item.input,
 			CWD:       item.cwd,
+			Version:   item.version,
 		}
 		if !claudeToolMatchesPrompt(item.name, sem.Kind, sem.ToolName) {
 			return m, true
 		}
-		if !ClaudeToolInputMatchesPrompt(item.name, item.input, item.cwd, sem) {
+		if !ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, sem) {
 			return m, true
 		}
 		return m, false
@@ -284,8 +294,9 @@ func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (Claude
 				ToolName:  item.name,
 				ToolInput: item.input,
 				CWD:       item.cwd,
+				Version:   item.version,
 			}
-			if !ClaudeToolInputMatchesPrompt(item.name, item.input, item.cwd, sem) {
+			if !ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, sem) {
 				return m, true
 			}
 			return m, false
@@ -327,6 +338,7 @@ func VerifyClaudeToolUsePending(jsonlData []byte, wantID string, kind PromptKind
 			ToolName:  m.ToolName,
 			ToolInput: m.ToolInput,
 			CWD:       m.CWD,
+			Version:   m.Version,
 		}
 	case InstanceAmbiguous:
 		return ClaudeInstanceCheck{
@@ -657,6 +669,9 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 type askToolQuestion struct {
 	Header   string
 	Question string
+	// Options are the labels of the question's choices, in order; nil when the
+	// tool_use gave none.
+	Options []string
 }
 
 func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
@@ -664,6 +679,9 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 		Questions []struct {
 			Header   string `json:"header"`
 			Question string `json:"question"`
+			Options  []struct {
+				Label string `json:"label"`
+			} `json:"options"`
 		} `json:"questions"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(raw), &in) != nil || len(in.Questions) == 0 {
@@ -675,7 +693,11 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 		if qt == "" {
 			return nil
 		}
-		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt})
+		var labels []string
+		for _, o := range q.Options {
+			labels = append(labels, o.Label)
+		}
+		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, Options: labels})
 	}
 	return out
 }
@@ -1412,13 +1434,16 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 	// Only allow tail/suffix matching when the command body itself may be
 	// clipped at the top. When both upper and lower dashed rules are visible,
 	// the entire command body is framed on screen and must match verbatim.
-	if sem.TopClipped && !sem.SubjectHasBothRules && commandLinesMatchClippedTail(bodyLines, wantLines) {
+	// (With the box and the screen width known, a clipped box is checked by
+	// redrawing it below; joining its rows here would ignore where they end.)
+	redrawable := len(sem.BoxLines) > 0 && sem.ScreenCols > 0
+	if !redrawable && sem.TopClipped && !sem.SubjectHasBothRules && commandLinesMatchClippedTail(bodyLines, wantLines) {
 		return true
 	}
 	// Claude Code word-wraps a long command inside its box with real line
 	// breaks; match the box as drawn, wraps allowed only where a line ran out
 	// of room (prompt_wrap.go).
-	if len(sem.BoxLines) > 0 && boxWrapMatches(wrapBox{Lines: sem.BoxLines, Cols: sem.ScreenCols, TopClipped: sem.TopClipped && !sem.SubjectHasBothRules}, wantCmd) {
+	if len(sem.BoxLines) > 0 && boxWrapMatches(wrapBox{Lines: sem.BoxLines, Cols: sem.ScreenCols, TopClipped: sem.TopClipped && !sem.SubjectHasBothRules, HiddenAbove: sem.HiddenAbove, Version: sem.claudeVersion}, wantCmd) {
 		return true
 	}
 	// When no dashed rules frame the command, Claude Code may show the tool's
@@ -1465,10 +1490,19 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 			candidates = append(candidates, rel)
 		}
 	}
+	isRead := strings.HasPrefix(strings.ToLower(strings.TrimSpace(sem.ToolName)), "read")
+	var cutRowFull func(drawn string) bool
 	matchesCand := func(s string) bool {
 		t := strings.Trim(s, " \t")
 		if t == "" {
 			return false
+		}
+		if isRead {
+			// Read draws its path as Read(<path>): compare the path inside,
+			// never the whole line (a path named "Read(x)" is not x).
+			if inner, ok := strings.CutPrefix(t, "Read("); ok && strings.HasSuffix(inner, ")") {
+				t = strings.TrimSuffix(inner, ")")
+			}
 		}
 		low := strings.ToLower(t)
 		for _, pfx := range []string{"file:", "path:", "notebook:"} {
@@ -1493,18 +1527,29 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		// ("…e-notification-channels-edit.md"). Accept the
 		// visible tail only when it is long enough to say something and the
 		// path it stands for really is longer.
-		if tail, ok := strings.CutPrefix(t, "…"); ok && len([]rune(strings.TrimSpace(tail))) >= wrapClippedMinCover {
+		if tail, ok := strings.CutPrefix(t, "…"); ok && len([]rune(strings.TrimSpace(tail))) >= wrapClippedMinCover && cutRowFull(s) {
 			for _, c := range candidates {
-				if len(c) > len(tail) && strings.HasSuffix(c, tail) {
+				if len(c) > len(tail) && strings.HasSuffix(c, tail) && wrapWidth(c) > wrapWidth(t) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	subjLines := sem.RawSubjectLines
+	subjLines := sem.SubjectScreenLines
+	if len(subjLines) == 0 {
+		subjLines = sem.RawSubjectLines
+	}
 	if len(subjLines) == 0 && sem.Subject != "" {
 		subjLines = strings.Split(sem.Subject, "\n")
+	}
+	// A path shown whole on its own line; Claude Code cuts a long one's start
+	// only to fit it on a row, so a cut line must reach the row's end.
+	cutRowFull = func(drawn string) bool {
+		if sem.ScreenCols <= 0 {
+			return false
+		}
+		return wrapWidth(strings.TrimRight(drawn, " \t")) >= sem.ScreenCols-1
 	}
 	for _, rawLine := range subjLines {
 		if matchesCand(rawLine) {
@@ -1514,7 +1559,6 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	// A path wider than the box wraps across lines, usually inside a word
 	// ("…/direct⏎ory/…"), and Read shows it as "Read(<path>)".
 	// Only the Read prompt draws its path as "Read(<path>)".
-	isRead := strings.HasPrefix(strings.ToLower(strings.TrimSpace(sem.ToolName)), "read")
 	var wants []string
 	for _, c := range candidates {
 		wants = append(wants, c)
@@ -1523,7 +1567,7 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		}
 	}
 	for _, ls := range promptValueLines(sem) {
-		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, wants) {
+		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, sem.claudeVersion, wants) {
 			return true
 		}
 	}
@@ -1536,12 +1580,37 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	}
 	if q != "" {
 		for _, c := range candidates {
-			if containsBoundedToken(q, c) {
+			if containsBoundedPath(q, c) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// containsBoundedPath is containsBoundedToken for a path in a sentence
+// ("Do you want to create notes.md?"): a path may itself hold ":", "(" and
+// the like, so only a space, a newline, a quote or the sentence's closing
+// "?" ends it.
+func containsBoundedPath(haystack, needle string) bool {
+	if needle == "" || haystack == "" {
+		return false
+	}
+	for offset := 0; ; {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		left := pos == 0 || strings.ContainsRune(" \t\n`\"'", rune(haystack[pos-1]))
+		right := end == len(haystack) || strings.ContainsRune(" \t\n`\"'", rune(haystack[end])) ||
+			(haystack[end] == '?' && strings.TrimSpace(haystack[end+1:]) == "")
+		if left && right {
+			return true
+		}
+		offset = pos + 1
+	}
 }
 
 func containsBoundedToken(haystack, needle string) bool {
@@ -1619,15 +1688,25 @@ func isReviewBulletLine(s string) bool {
 // "Review your answers" summary so long questions wrapped across multiple rows
 // match without requiring the full question to fit on a single screen row.
 func reassembleReviewEntries(lines []string) []string {
-	var entries []string
+	groups := reviewEntryRows(lines)
+	entries := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if joined := joinSmartWrapped(g); joined != "" {
+			entries = append(entries, joined)
+		}
+	}
+	return entries
+}
+
+// reviewEntryRows is reassembleReviewEntries before the rows are joined: each
+// question's screen rows, gutter and bullet removed, so a comparison can tell a
+// space dropped at a row break from one that is really missing.
+func reviewEntryRows(lines []string) [][]string {
+	var groups [][]string
 	var cur []string
 	flush := func() {
-		if len(cur) == 0 {
-			return
-		}
-		joined := joinSmartWrapped(cur)
-		if joined != "" {
-			entries = append(entries, joined)
+		if len(cur) > 0 {
+			groups = append(groups, cur)
 		}
 		cur = nil
 	}
@@ -1645,7 +1724,7 @@ func reassembleReviewEntries(lines []string) []string {
 		cur = append(cur, t)
 	}
 	flush()
-	return entries
+	return groups
 }
 
 // truncatedQuestionMatches checks whether shownNorm represents an ellipsis-
@@ -1667,14 +1746,60 @@ func truncatedQuestionMatches(shownNorm, wantNorm string) bool {
 	return strings.HasPrefix(wantNorm, prefix)
 }
 
-// askTextKey is a question's text with every space removed, the form the
-// AskUserQuestion checks compare. A question the screen wraps at a space loses
-// that space when the rows are joined ("约 10-15⏎分钟" comes back as
-// "10-15分钟"), and one wrapped inside a word can gain one, so spaces say nothing
-// about whether the screen shows the agent's question; any other difference in
-// the text still fails the check.
-func askTextKey(s string) string {
-	return strings.Join(strings.Fields(s), "")
+// askSpaceKey collapses every run of white space (newlines included) to one
+// space and trims the ends: Claude Code draws a question's runs of spaces and
+// its paragraph breaks as single spaces or row breaks, so only whether there is
+// a space between two words is compared, never how many.
+func askSpaceKey(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// askRowsMatch reports whether rows, the screen rows a question is drawn on, show
+// want. Inside a row the text must equal want's text space for space (after
+// askSpaceKey). Only at a row break may want's one space go missing (Claude Code
+// breaks the row there and drops it) or no space be in want at all (a break
+// inside a word or beside CJK text): "Is it a part?" never matches a screen
+// showing "Is it apart?" on one row, which deleting every space would allow.
+// The last row may end in "…" or "..." when Claude Code cut the question short;
+// then the rows must spell the start of want and at least 8 characters of it.
+func askRowsMatch(rows []string, want string) bool {
+	w := askSpaceKey(want)
+	if w == "" {
+		return false
+	}
+	var parts []string
+	for _, r := range rows {
+		if p := askSpaceKey(r); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	pos := 0
+	shown := 0
+	for i, p := range parts {
+		last := i == len(parts)-1
+		if last {
+			for _, cut := range []string{"…", "..."} {
+				if strings.HasSuffix(p, cut) {
+					q := strings.TrimRight(strings.TrimSuffix(p, cut), " ")
+					if strings.HasPrefix(w[pos:], q) && shown+utf8.RuneCountInString(q) >= 8 {
+						return true
+					}
+				}
+			}
+		}
+		if !strings.HasPrefix(w[pos:], p) {
+			return false
+		}
+		pos += len(p)
+		shown += utf8.RuneCountInString(p)
+		if !last && pos < len(w) && w[pos] == ' ' {
+			pos++
+		}
+	}
+	return pos == len(w)
 }
 
 func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bool {
@@ -1702,11 +1827,15 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 				}
 			}
 		}
-		texts := make([]string, len(qs))
-		for i, q := range qs {
-			texts[i] = q.Question
+		// The page shows one question at a time. It must be one of this tool_use's
+		// questions, and the choices under it must be that same question's: a page
+		// showing question 2's text over question 1's options is not this prompt.
+		for _, q := range qs {
+			if askQuestionShown(sem, q.Question) && askOptionsShown(sem, q.Options) {
+				return true
+			}
 		}
-		return askPromptMatchesQuestions(texts, sem)
+		return false
 	case PromptKindClaudeReview:
 		// Compact review (Claude Code 2.1.340+): no full question text on screen;
 		// strictly verify every header, tab bar label, answered mark, and answer
@@ -1765,16 +1894,8 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 	}
 	switch sem.Kind {
 	case PromptKindClaudeAsk:
-		got := askTextKey(sem.Question)
-		if got == "" {
-			return false
-		}
 		for _, q := range wantQuestions {
-			qn := askTextKey(q)
-			if qn == "" {
-				continue
-			}
-			if qn == got || truncatedQuestionMatches(got, qn) {
+			if askQuestionShown(sem, q) {
 				return true
 			}
 		}
@@ -1792,27 +1913,21 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 		if len(srcLines) == 0 {
 			return false
 		}
-		entries := reassembleReviewEntries(srcLines)
+		groups := reviewEntryRows(srcLines)
+		// Every question must be on the summary as a whole entry, in order: the
+		// summary lists them as the tool_use asked them.
+		if len(groups) < len(wantQuestions) {
+			return false
+		}
+		next := 0
 		for _, q := range wantQuestions {
-			qn := askTextKey(q)
-			if qn == "" {
-				return false
-			}
 			found := false
-			for _, line := range srcLines {
-				ln := askTextKey(stripReviewBulletPrefix(stripReviewGutter(line)))
-				if strings.Contains(ln, qn) || truncatedQuestionMatches(ln, qn) {
+			for next < len(groups) {
+				g := groups[next]
+				next++
+				if askRowsMatch(g, q) {
 					found = true
 					break
-				}
-			}
-			if !found {
-				for _, entry := range entries {
-					en := askTextKey(entry)
-					if strings.Contains(en, qn) || truncatedQuestionMatches(en, qn) {
-						found = true
-						break
-					}
 				}
 			}
 			if !found {
@@ -1825,49 +1940,93 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 	}
 }
 
-func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) bool {
-	wantNorm := normMenuText(want)
-	if wantNorm == "" {
+// askQuestionShown reports whether the AskUserQuestion page shows want as its
+// question, row by row as Claude Code drew it (see askRowsMatch).
+func askQuestionShown(sem *PromptSemantic, want string) bool {
+	rows := sem.QuestionLines
+	if len(rows) == 0 {
+		rows = []string{sem.Question}
+	}
+	return askRowsMatch(rows, want)
+}
+
+// askFreeTextOption reports whether label is one of the entries Claude Code adds
+// under every question rather than one of the agent's choices.
+func askFreeTextOption(label string) bool {
+	switch strings.ToLower(askSpaceKey(label)) {
+	case "type something.", "type something", "type something else", "type something else.", "chat about this":
+		return true
+	}
+	return false
+}
+
+// askOptionsShown reports whether the choices on the page are want, in order.
+// A label Claude Code cut short with "…" must spell the start of its label. No
+// labels in the tool_use (older logs, tests) checks nothing.
+func askOptionsShown(sem *PromptSemantic, want []string) bool {
+	if len(want) == 0 {
+		return true
+	}
+	var got []string
+	for _, o := range sem.Options {
+		if o.IsSubmit || askFreeTextOption(o.Label) {
+			continue
+		}
+		got = append(got, o.Label)
+	}
+	if len(got) != len(want) {
 		return false
 	}
-	bodySrc := sem.RawSubjectBody
-	if bodySrc == "" {
-		bodySrc = sem.SubjectBody
-	}
-	bodyLines := rawCommandLines(bodySrc)
-	if len(bodyLines) > 0 {
-		if normMenuText(strings.Join(bodyLines, " ")) == wantNorm || normMenuText(strings.Join(bodyLines, "")) == wantNorm {
-			return true
+	for i := range want {
+		if askRowsMatch([]string{got[i]}, want[i]) {
+			continue
+		}
+		// A label too long for its row goes on below it, where the parser may read
+		// the rest as the description: the row shown must then be the start of the
+		// label, and long enough (8 characters) to tell labels apart.
+		g, w := askSpaceKey(got[i]), askSpaceKey(want[i])
+		if g == "" || utf8.RuneCountInString(g) < 8 || !strings.HasPrefix(w, g) {
+			return false
 		}
 	}
-	subjLines := sem.RawSubjectLines
-	if len(subjLines) == 0 {
-		subjLines = strings.Split(sem.Subject, "\n")
+	return true
+}
+
+func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) bool {
+	v := want
+	if strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n") {
+		return false
 	}
-	for _, rawLine := range subjLines {
-		t := normMenuText(rawLine)
-		if t == wantNorm {
-			return true
+	// Exactly the forms Claude Code draws: "url: <url>" on one line or the
+	// label alone above the URL's rows, and the query as Web Search("<query>").
+	// A bare value elsewhere on the screen (another field's continuation, the
+	// description above the box) is not the one being asked about.
+	var forms []string
+	switch labelPrefix {
+	case "url:":
+		if v != strings.TrimSpace(v) {
+			return false // (a URL holds no spaces, and the screen would not show them)
 		}
-		if labelPrefix != "" && strings.HasPrefix(strings.ToLower(t), labelPrefix) {
-			if strings.TrimSpace(t[len(labelPrefix):]) == wantNorm {
-				return true
-			}
+		forms = []string{"url: " + v}
+	case "query:":
+		forms = []string{"Web Search(\"" + v + "\")"}
+		if v == strings.TrimSpace(v) {
+			forms = append(forms, "query: "+v)
 		}
-	}
-	// A long value wraps across lines: a URL inside a word, a query at its
-	// spaces, shown as "url: <value>" or "Web Search(\"<value>\")".
-	v := strings.TrimSpace(want)
-	wants := []string{v}
-	if labelPrefix != "" {
-		wants = append(wants, labelPrefix+" "+v)
-	}
-	if labelPrefix == "query:" {
-		// The web search prompt draws its query as Web Search("<query>").
-		wants = append(wants, "Web Search(\""+v+"\")")
+	default:
+		if v != strings.TrimSpace(v) {
+			return false
+		}
+		forms = []string{v}
+		if labelPrefix != "" {
+			forms = append(forms, labelPrefix+" "+v)
+		}
 	}
 	for _, ls := range promptValueLines(sem) {
-		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, wants) {
+		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, sem.claudeVersion, forms) {
+			return true
+		}
+		if labelPrefix == "url:" && labelledRunMatches(ls, sem.ScreenCols, sem.claudeVersion, labelPrefix, v) {
 			return true
 		}
 	}
@@ -1879,8 +2038,22 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 // displayed on the terminal screen fallback card (sem). This prevents pane
 // output from spoofing a different command/path than the actual pending call.
 func ClaudeToolInputMatchesPrompt(toolName string, toolInput json.RawMessage, cwd string, sem *PromptSemantic) bool {
+	return ClaudeToolInputMatchesPromptVersion(toolName, toolInput, cwd, "", sem)
+}
+
+// ClaudeToolInputMatchesPromptVersion is ClaudeToolInputMatchesPrompt for a
+// call made by Claude Code version (the log row's "version"): Claude Code
+// changed how it wraps a command between 2.1.334 and 2.1.341, and knowing
+// which build drew the box lets only that build's wrapping stand for a
+// screen. With version empty or not understood both are tried.
+func ClaudeToolInputMatchesPromptVersion(toolName string, toolInput json.RawMessage, cwd, version string, sem *PromptSemantic) bool {
 	if sem == nil {
 		return false
+	}
+	if v := strings.TrimSpace(version); v != "" {
+		cp := *sem
+		cp.claudeVersion = v
+		sem = &cp
 	}
 	name := strings.TrimSpace(toolName)
 	if name == "" {
