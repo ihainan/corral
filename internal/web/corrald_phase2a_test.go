@@ -3247,13 +3247,14 @@ func TestCorraldFix10_RetryInitFailureWakesQueuedPeerInstall(t *testing.T) {
 }
 
 // waitCorraldRunning waits until hostID's corrald row is running with no
-// active op, and fails with the host row and its latest op otherwise.
+// active op and its latest op is done, and fails with both otherwise.
 func waitCorraldRunning(t *testing.T, h *harness, hostID int64, what string) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
-		if err == nil && ch.State == gw.StateRunning && ch.ActiveOpID == "" {
+		op, oerr := h.srv.store.LatestCorraldOp(context.Background(), hostID)
+		if err == nil && ch.State == gw.StateRunning && ch.ActiveOpID == "" && oerr == nil && op.State == gw.OpDone {
 			return
 		}
 		if time.Now().After(deadline) {
