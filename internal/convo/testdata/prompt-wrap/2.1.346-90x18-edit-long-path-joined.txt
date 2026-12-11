@@ -1,0 +1,18 @@
+                                                                                          
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Edit file                                                                                
+ …s/channels/bark/configuration-reference-for-the-dashboard-notification-channels-edit.md 
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  # Bark                                                                               
+ 2 -BARK_URL=                                                                             
+ 2 +BARK_URL=https://example.com/push                                                     
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to make this edit to                                                         
+ configuration-reference-for-the-dashboard-notification-channels-edit.md?   
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) 
+      for this session (shift+tab)                                                        
+   3. No                                        
+
+ tab to amend · esc to cancel                       

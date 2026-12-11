@@ -1,0 +1,1 @@
+{"tool": "Bash", "input": {"command": "echo start   \necho middle line that is long enough to wrap in the narrow terminal width box drawn by claude code   \necho end > out.txt"}, "cols": 90, "rows": 18, "version": "2.1.346"}

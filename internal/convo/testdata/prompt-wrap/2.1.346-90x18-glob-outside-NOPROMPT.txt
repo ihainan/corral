@@ -1,0 +1,18 @@
+
+● Write(~/mm1211m/outside/another/very/long/directory/name/that/keeps/going/pas…/notes.md)
+  ⎿  Rejected write ~/mm1211m/outside/another/very/long/directory/name/that/keeps/going/pa
+     to             st/the/edge/of/a/phone/screen/notes.md
+      1 x
+
+❯ case glob-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Brewed for 0s · done 11:21 PM
+
+──────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

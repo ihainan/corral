@@ -1,0 +1,40 @@
+  ⎿  $ git commit -m 'feat: 推送通知 🚀 support ✅ done — em dash, “curly quotes” and a combining é character, long enough to wrap'
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case write-long-path
+
+● Write(docs/notifications/channels/bark/configuration-reference-for-the-dashboard-notification-channels-推送渠道配置说明.md)
+  ⎿  Rejected write to docs/notifications/channels/bark/configuration-reference-for-the-dashboard-notification-channels-推送渠道配置说明.md
+      1 # Bark
+      2
+      3 BARK_URL=
+
+❯ case read-outside
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case webfetch-long
+
+● Fetch(https://docs.example.com/notifications/bark/api/v2/reference/push-endpoints?section=device-keys&lang=zh-CN&highlight=xxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case websearch-long
+
+● Web Search("Bark iOS push notification server self hosted device key rotation best practices 推送 服务端 自建 设备 密钥 轮换 2026
+            site:github.com OR site:docs.example.com")
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case grep-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Baked for 0s · done 11:17 PM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

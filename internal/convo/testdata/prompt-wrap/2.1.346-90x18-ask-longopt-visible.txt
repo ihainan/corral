@@ -1,0 +1,18 @@
+     · Which events should send a notification when the agent is waiting for you, finishes
+     a long task, or fails? (Waiting / Finished)
+
+❯ case ask-longopt
+
+──────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Store   Keep   Submit
+
+  │ Where should the dashboard keep the notification history?
+  │
+  │ It grows by about 2 MB a day.
+  ❯ 1. In the existing PostgreSQL database next to the user tables
+       One backup covers everything
+    2. In a separate SQLite file under the data directory
+       Easy to delete or move
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
