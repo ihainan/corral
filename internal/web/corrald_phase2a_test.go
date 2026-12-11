@@ -3246,6 +3246,138 @@ func TestCorraldFix10_RetryInitFailureWakesQueuedPeerInstall(t *testing.T) {
 	}
 }
 
+// waitCorraldRunning waits until hostID's corrald row is running with no
+// active op, and fails with the host row and its latest op otherwise.
+func waitCorraldRunning(t *testing.T, h *harness, hostID int64, what string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
+		if err == nil && ch.State == gw.StateRunning && ch.ActiveOpID == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			op, _ := h.srv.store.LatestCorraldOp(context.Background(), hostID)
+			t.Fatalf("%s: install did not finish running: host=(%+v, %v) op=%+v", what, ch, err, op)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A host connect that checked for a running op just before an install began
+// must not then read that install's row and finish it as an interrupted one.
+func TestCorraldConnectLeavesInstallStartedDuringIt(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires linux")
+	}
+	dir, _ := buildTestCorraldDist(t)
+	dist, err := gw.LoadDist(dir)
+	if err != nil {
+		t.Fatalf("LoadDist: %v", err)
+	}
+	const gwID = "gw-connect-race.local"
+	h := newHarness(t, func(c *config.Config) {
+		c.CorraldDir = dir
+		c.GatewayID = gwID
+	})
+	admin := h.admin()
+	adminID := userIDOf(t, admin)
+	sshSrv, _ := startCorraldSSH(t)
+	hid, _ := createAndPinHost(t, admin, sshSrv, "connect-race")
+	fp := hostFingerprint(t, h, adminID, hid)
+	// The row an earlier uninstall leaves: off, binding kept.
+	if err := h.srv.store.UpsertCorraldHost(context.Background(), &store.CorraldHost{
+		HostID: hid, State: gw.StateOff, BoundFingerprint: fp, BoundUsername: "alice", BoundGateway: gwID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	var once sync.Once
+	h.srv.corrald.Close()
+	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		Store:     h.store,
+		Dist:      dist,
+		GatewayID: gwID,
+		SSH:       &webSSHProvider{s: h.srv},
+		AfterConnectOpCheck: func(id int64) {
+			if id != hid {
+				return
+			}
+			once.Do(func() {
+				_, serr := h.srv.corrald.StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false)
+				started <- serr
+			})
+		},
+	})
+	cl := dialTestSSH(t, sshSrv)
+	defer cl.Close()
+	h.srv.corrald.OnHostConnected(context.Background(), adminID, hid, "admin", fp, "alice", cl)
+	if serr := <-started; serr != nil {
+		t.Fatalf("StartInstall: %v", serr)
+	}
+	waitCorraldRunning(t, h, hid, "install started during a host connect")
+}
+
+// gatedSSH holds AcquireSSH for one host until gate is closed.
+type gatedSSH struct {
+	*webSSHProvider
+	hostID int64
+	gate   chan struct{}
+}
+
+func (g *gatedSSH) AcquireSSH(ctx context.Context, ownerID, hostID int64) (*ssh.Client, func(), string, string, error) {
+	if hostID == g.hostID {
+		select {
+		case <-g.gate:
+		case <-ctx.Done():
+			return nil, nil, "", "", ctx.Err()
+		}
+	}
+	return g.webSSHProvider.AcquireSSH(ctx, ownerID, hostID)
+}
+
+// A host connect still running on a closed manager must not finish the
+// install the next manager started.
+func TestCorraldClosedManagerConnectLeavesNextManagersInstall(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires linux")
+	}
+	dir, _ := buildTestCorraldDist(t)
+	dist, err := gw.LoadDist(dir)
+	if err != nil {
+		t.Fatalf("LoadDist: %v", err)
+	}
+	const gwID = "gw-closed-connect.local"
+	h := newHarness(t, func(c *config.Config) {
+		c.CorraldDir = dir
+		c.GatewayID = gwID
+	})
+	admin := h.admin()
+	adminID := userIDOf(t, admin)
+	sshSrv, _ := startCorraldSSH(t)
+	hid, _ := createAndPinHost(t, admin, sshSrv, "closed-connect")
+	fp := hostFingerprint(t, h, adminID, hid)
+	old := h.srv.corrald
+	old.Close()
+	gated := &gatedSSH{webSSHProvider: &webSSHProvider{s: h.srv}, hostID: hid, gate: make(chan struct{})}
+	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		Store:     h.store,
+		Dist:      dist,
+		GatewayID: gwID,
+		SSH:       gated,
+	})
+	// The new manager's install is recorded and waits for its SSH connection.
+	if _, err := h.srv.corrald.StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false); err != nil {
+		t.Fatalf("StartInstall: %v", err)
+	}
+	// Meanwhile a connect callback still running on the old manager lands.
+	cl := dialTestSSH(t, sshSrv)
+	defer cl.Close()
+	old.OnHostConnected(context.Background(), adminID, hid, "admin", fp, "alice", cl)
+	close(gated.gate)
+	waitCorraldRunning(t, h, hid, "install while a closed manager's connect ran")
+}
+
 // Regression test for Fix Round 10 Item #5 [P2]:
 // Account-level sole-gateway cleanup MUST also recover "binary missing, no
 // tombstone" hosts when install.json / clients.json are present: verifies
