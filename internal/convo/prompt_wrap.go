@@ -495,10 +495,6 @@ func boxWrapMatches(box wrapBox, want string) bool {
 				}
 				continue
 			}
-			content := content
-			if len(content) != len(whole) && wrapRowsEqual(rows, whole) {
-				content = whole
-			}
 			if len(content) > len(rows) || !wrapRowsEqual(rows[len(rows)-len(content):], content) {
 				continue
 			}
@@ -528,7 +524,7 @@ func boxWrapMatches(box wrapBox, want string) bool {
 func wrappedRunMatches(lines []string, cols int, kind wrapKind, version string, wants []string) bool {
 	for i := range lines {
 		for _, w := range wants {
-			if wrappedRunAt(lines, i, cols, kind, version, w) {
+			if wrappedRunAt(lines, i, cols, kind, version, w, false) {
 				return true
 			}
 		}
@@ -537,15 +533,16 @@ func wrappedRunMatches(lines []string, cols int, kind wrapKind, version string, 
 }
 
 // wrappedRunAt reports whether the block starting at lines[start] is
-// exactly want as Claude Code draws a value of kind.
-func wrappedRunAt(lines []string, start, cols int, kind wrapKind, version, want string) bool {
+// exactly want as Claude Code draws a value of kind. fields is set for a
+// value drawn as a labelled field of a WebFetch box (see wrapRunBounded).
+func wrappedRunAt(lines []string, start, cols int, kind wrapKind, version, want string, fields bool) bool {
 	w := strings.TrimSpace(want)
 	if start < 0 || start >= len(lines) || wrapBlankLine(lines[start]) || w == "" || strings.Contains(w, "\n") {
 		return false
 	}
 	margin, c, _ := wrapLineMargin(strings.TrimRight(lines[start], " \t"))
 	if cols <= 0 {
-		return c == w && wrapRunBounded(lines, start, start+1)
+		return c == w && wrapRunBounded(lines, start, start+1, fields)
 	}
 	for _, rule := range kind.rules(version) {
 		for _, limit := range kind.rowWidths(cols, margin) {
@@ -554,7 +551,7 @@ func wrappedRunAt(lines []string, start, cols int, kind wrapKind, version, want 
 				continue
 			}
 			content, m, ok := wrapContent(lines[start : start+len(rows)])
-			if ok && m == margin && wrapRowsEqual(rows, content) && wrapRunBounded(lines, start, start+len(rows)) {
+			if ok && m == margin && wrapRowsEqual(rows, content) && wrapRunBounded(lines, start, start+len(rows), fields) {
 				return true
 			}
 		}
@@ -569,17 +566,20 @@ func labelledRunAt(lines []string, at, cols int, version, label, want string) bo
 		return false
 	}
 	_, c, _ := wrapLineMargin(strings.TrimRight(lines[at], " \t"))
-	return strings.TrimSpace(c) == label && wrappedRunAt(lines, at+1, cols, wrapKindText, version, want)
+	return strings.TrimSpace(c) == label && wrappedRunAt(lines, at+1, cols, wrapKindText, version, want, true)
 }
 
 // wrapLabelRe is a label drawn alone on the row above its value ("url:").
 var wrapLabelRe = regexp.MustCompile(`^[a-z][a-z_ ]*:$`)
 
 // wrapRunBounded reports whether lines[from:to] is a whole block: the lines
-// around it are blank, drawn with another margin, or (above it) a label on
-// its own row. A line with the same margin next to the run would be more of
-// the same text.
-func wrapRunBounded(lines []string, from, to int) bool {
+// around it are blank or drawn with another margin. A line with the same
+// margin next to the run would be more of the same text. With fields (a
+// WebFetch box, whose fields share one margin) a label alone on the row above
+// ("url:") and the next field below ("prompt: …") end the run too; for any
+// other value such rows are more of it (a path's second row can start
+// "prompt:").
+func wrapRunBounded(lines []string, from, to int, fields bool) bool {
 	margin, _, gutter := wrapLineMargin(strings.TrimRight(lines[from], " \t"))
 	same := func(l string) bool {
 		if wrapEmptyLine(l) || (gutter && wrapBlankLine(l)) {
@@ -596,15 +596,13 @@ func wrapRunBounded(lines []string, from, to int) bool {
 	}
 	if from > 0 && same(lines[from-1]) {
 		_, c, _ := wrapLineMargin(strings.TrimRight(lines[from-1], " \t"))
-		if !wrapLabelRe.MatchString(strings.TrimSpace(c)) {
+		if !fields || !wrapLabelRe.MatchString(strings.TrimSpace(c)) {
 			return false
 		}
 	}
 	if to < len(lines) && same(lines[to]) {
-		// (The next field of the same box, "prompt: …" under "url: …", is not
-		// more of the value.)
 		_, c, _ := wrapLineMargin(strings.TrimRight(lines[to], " \t"))
-		if !wrapFieldRe.MatchString(c) {
+		if !fields || !wrapFieldRe.MatchString(c) {
 			return false
 		}
 	}

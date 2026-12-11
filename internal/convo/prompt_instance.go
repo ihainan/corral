@@ -1557,7 +1557,7 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	// contents: a line of the contents ("1 x" in a new file) that reads like a
 	// path is not the one asked about.
 	head := false
-	if pathRows, ok := filePromptPathRows(sem); ok {
+	if pathRows, ok := filePromptPathRows(sem, isRead); ok {
 		subjLines, head = pathRows, true
 	}
 	// A path shown whole on its own line; Claude Code cuts a long one's start
@@ -1572,7 +1572,7 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	// row of a path wrapped over several ("phone/screen/notes.md" under
 	// "../outside/…/edge/of/a/") is not that path.
 	for i, rawLine := range subjLines {
-		if matchesCand(rawLine) && wrapRunBounded(subjLines, i, i+1) {
+		if matchesCand(rawLine) && wrapRunBounded(subjLines, i, i+1, false) {
 			return true
 		}
 	}
@@ -1601,10 +1601,11 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 }
 
 // filePromptPathRows returns the rows a file prompt draws its path on: those
-// above the subject's first dashed rule, or, with only blank rows there (Read
-// draws "Read(<path>)" in a box), those inside the first box. ok is false when
-// the subject has no dashed rule.
-func filePromptPathRows(sem *PromptSemantic) ([]string, bool) {
+// above the subject's first dashed rule (Write, Edit: the file's contents
+// are in the box below), or for Read, which draws "Read(<path>)" in a box,
+// those inside the first box when nothing is above it. ok is false when the
+// subject has no dashed rule.
+func filePromptPathRows(sem *PromptSemantic, isRead bool) ([]string, bool) {
 	ls := sem.SubjectScreenLines
 	if len(ls) == 0 || len(sem.SubjectRuleRows) == 0 {
 		return nil, false
@@ -1620,6 +1621,10 @@ func filePromptPathRows(sem *PromptSemantic) ([]string, bool) {
 		if strings.TrimSpace(l) != "" {
 			return above, true
 		}
+	}
+	if !isRead {
+		// The path scrolled off with the top; the box holds the contents.
+		return nil, true
 	}
 	end := len(ls)
 	if len(sem.SubjectRuleRows) > 1 {
@@ -1664,6 +1669,17 @@ func isReviewAnswerLine(s string) bool {
 	return strings.HasPrefix(t, "→") || strings.HasPrefix(t, "->") || strings.HasPrefix(t, "↳")
 }
 
+// reviewBulletPrefix is the bullet a review line starts with ("● "), "" if none.
+func reviewBulletPrefix(s string) string {
+	t := strings.TrimSpace(s)
+	for _, pfx := range []string{"● ", "⏺ ", "• ", "- ", "* "} {
+		if strings.HasPrefix(t, pfx) {
+			return pfx
+		}
+	}
+	return ""
+}
+
 func isReviewBulletLine(s string) bool {
 	t := strings.TrimSpace(s)
 	for _, pfx := range []string{"● ", "⏺ ", "• ", "- ", "* "} {
@@ -1691,13 +1707,17 @@ func reviewEntryRows(lines []string) [][]string {
 	// below its "→" row without one ("→ 标记已处理并写处理说明" over
 	// "的作用是什么……"): rows after an answer are more of it until the next
 	// bullet, not another question.
-	bullets := false
+	// The questions all start with the page's own bullet ("● "); inside an
+	// answer only that bullet starts the next question, so an answer row that
+	// starts "- " is more of the answer.
+	qBullet := ""
 	for _, raw := range lines {
-		if isReviewBulletLine(stripReviewGutter(raw)) {
-			bullets = true
+		if t := stripReviewGutter(raw); isReviewBulletLine(t) {
+			qBullet = reviewBulletPrefix(t)
 			break
 		}
 	}
+	bullets := qBullet != ""
 	inAnswer := false
 	for _, raw := range lines {
 		t := stripReviewGutter(raw)
@@ -1711,7 +1731,7 @@ func reviewEntryRows(lines []string) [][]string {
 			inAnswer = true
 			continue
 		}
-		if isReviewBulletLine(t) {
+		if isReviewBulletLine(t) && (!inAnswer || reviewBulletPrefix(t) == qBullet) {
 			flush()
 			inAnswer = false
 			cur = append(cur, stripReviewBulletPrefix(t))
@@ -1933,10 +1953,22 @@ func askQuestionShown(sem *PromptSemantic, want string) bool {
 	// ("…") is matched by the part it shows.
 	if sem.ScreenCols > 0 && len(sem.QuestionScreenRows) > 0 {
 		last := strings.TrimSpace(rows[len(rows)-1])
-		return strings.HasSuffix(last, "…") || strings.HasSuffix(last, "...")
+		if !strings.HasSuffix(last, "…") && !strings.HasSuffix(last, "...") {
+			return false
+		}
+		// Claude Code cuts a question only where it runs out of row: a short
+		// "Which mode..." that fits with room to spare is the question's own
+		// text, not a cut.
+		drawn := strings.TrimRight(sem.QuestionScreenRows[len(sem.QuestionScreenRows)-1], " \t")
+		return wrapWidth(drawn) >= sem.ScreenCols-askCutSlack
 	}
 	return true
 }
+
+// askCutSlack is how far short of the screen's width a row cut with "…" may
+// end: the cut falls before a character that does not fit, which can be a
+// wide one, and the row keeps its last column free.
+const askCutSlack = 3
 
 // askQuestionRedrawn reports whether the question's rows are want drawn at the
 // screen's width, row for row.
@@ -1992,9 +2024,12 @@ func askAgentOptions(opts []PromptOption) []PromptOption {
 			got = got[:len(got)-1]
 		}
 	}
+	// (Claude Code's own entries have no description: a choice with one is
+	// the agent's, whatever it is called.)
+	bare := func(o PromptOption) bool { return strings.TrimSpace(o.Description) == "" && len(o.Rows) <= 1 }
 	drop(func(o PromptOption) bool { return o.IsSubmit })
-	drop(func(o PromptOption) bool { return askChatOption(o.Label) })
-	drop(func(o PromptOption) bool { return askTypeOption(o.Label) })
+	drop(func(o PromptOption) bool { return bare(o) && askChatOption(o.Label) })
+	drop(func(o PromptOption) bool { return bare(o) && askTypeOption(o.Label) })
 	return got
 }
 
@@ -2114,7 +2149,7 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 				first++
 			}
 			for _, f := range forms {
-				if wrappedRunAt(ls, first, sem.ScreenCols, wrapKindText, sem.claudeVersion, f) {
+				if wrappedRunAt(ls, first, sem.ScreenCols, wrapKindText, sem.claudeVersion, f, true) {
 					return true
 				}
 			}

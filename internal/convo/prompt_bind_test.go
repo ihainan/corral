@@ -54,6 +54,48 @@ func TestFilePromptBoundToTheBoxPath(t *testing.T) {
 			t.Fatalf("%s: one row of the wrapped path matches", tag)
 		}
 	}
+	// With the top scrolled off and both rules still on screen, the box
+	// between them is the file's contents, not the path.
+	{
+		tag := "2.1.345-44x40-write-outside-long"
+		sem := wrapMatrixSem(t, tag)
+		cut := -1
+		for i, l := range sem.SubjectScreenLines {
+			if IsDashedRule(strings.TrimSpace(l)) || (i > 0 && len(sem.SubjectRuleRows) > 0 && i == sem.SubjectRuleRows[0]) {
+				cut = i
+				break
+			}
+		}
+		if cut < 0 {
+			t.Fatal("fixture changed: no rule in the subject")
+		}
+		clipped := *sem
+		clipped.TopClipped = true
+		clipped.SubjectScreenLines = sem.SubjectScreenLines[cut:]
+		clipped.RawSubjectLines = nil
+		clipped.BoxLines = nil
+		var rules []int
+		for _, r := range sem.SubjectRuleRows {
+			rules = append(rules, r-cut)
+		}
+		clipped.SubjectRuleRows = rules
+		if filePromptMatchesPath("/home/alice/mm1211m/work/1 x", "/home/alice/mm1211m/work", &clipped) {
+			t.Fatal("a line of the file's contents matches as the path once the top scrolled off")
+		}
+	}
+	// A path's second row that starts "prompt:" is more of the path, not a field.
+	{
+		p := "docs/" + strings.Repeat("a", 35)
+		sem := &PromptSemantic{ToolName: "Create file", ScreenCols: 44, SubjectScreenLines: []string{
+			" │ " + p, " │ prompt: notes.md",
+		}}
+		if filePromptMatchesPath("/home/alice/mm1211m/work/"+p, "/home/alice/mm1211m/work", sem) {
+			t.Fatal("the path cut before its prompt: row matches")
+		}
+		if !filePromptMatchesPath("/home/alice/mm1211m/work/"+p+"prompt: notes.md", "/home/alice/mm1211m/work", sem) {
+			t.Fatal("the whole path must match")
+		}
+	}
 	tag := "2.1.345-90x40-read-outside"
 	if !matrixMatches(t, tag, loadWrapMatrix(t)[tag].Input) {
 		t.Fatalf("%s: own input does not match", tag)
@@ -99,15 +141,25 @@ func TestAskQuestionLineBreakIsDrawn(t *testing.T) {
 	if askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
 		t.Fatal("the question with a line break matches the one-row question")
 	}
-	// A question cut short matches by the part it shows.
+	// A question cut short (its row full) matches by the part it shows.
 	sem = &PromptSemantic{
-		ScreenCols:         40,
+		ScreenCols:         36,
 		Question:           "Use PostgreSQL or SQLite for the…",
 		QuestionLines:      []string{"Use PostgreSQL or SQLite for the…"},
 		QuestionScreenRows: []string{" Use PostgreSQL or SQLite for the…"},
 	}
 	if !askQuestionShown(sem, "Use PostgreSQL or SQLite for the notification history?") {
 		t.Fatal("a question cut short with … must match by its shown part")
+	}
+	// A short row ending in "..." with room to spare is the whole question.
+	sem = &PromptSemantic{
+		ScreenCols:         44,
+		Question:           "Which mode...",
+		QuestionLines:      []string{"Which mode..."},
+		QuestionScreenRows: []string{" Which mode..."},
+	}
+	if askQuestionShown(sem, "Which mode should we use?") {
+		t.Fatal("a question ending in ... with room on its row matches a longer one")
 	}
 }
 
@@ -151,6 +203,28 @@ func TestAskChoiceNamedLikeTheBuiltInEntry(t *testing.T) {
 	}
 	if !ClaudeToolInputMatchesPromptVersion(c.Tool, json.RawMessage(in), "", c.Version, sem) {
 		t.Fatal("a last choice named like the built-in entry is refused")
+	}
+	// A choice with a description is the agent's, whatever it is called: a
+	// call without it is not the one on screen (here the built-in entry
+	// after it is "Chat about this").
+	chat := func(s string) string {
+		return strings.Replace(swapLast(s), "3. Type something else", "3. Chat about this", 1)
+	}
+	v, j = chat(string(vis)), chat(string(joined))
+	if !strings.Contains(v, "3. Chat about this") {
+		t.Fatal("fixture changed: no built-in entry to rename")
+	}
+	uw, _ = UnwrapScreen(v, j)
+	sem, ok = ParseClaudePromptSemanticWithJoined(v, uw)
+	if !ok {
+		t.Fatal("no prompt")
+	}
+	without := strings.Replace(string(c.Input), `, {"label": "邮件", "description": "发到登记的邮箱"}`, "", 1)
+	if without == string(c.Input) {
+		t.Fatal("fixture changed: no 邮件 option to drop")
+	}
+	if ClaudeToolInputMatchesPromptVersion(c.Tool, json.RawMessage(without), "", c.Version, sem) {
+		t.Fatal("a shown choice with a description is dropped as a built-in entry")
 	}
 }
 
@@ -275,5 +349,14 @@ func TestReviewWrappedAnswerIsNotAQuestion(t *testing.T) {
 	}
 	if ClaudeToolInputMatchesPrompt("AskUserQuestion", in(q1, q2, "的作用是什么，为什么我们要给作者开放这种功能，有需要吗。"), "", sem) {
 		t.Fatal("the wrapped answer row matches as a third question")
+	}
+	// An answer row that starts with another bullet ("- ") is more of the answer.
+	dash := strings.Replace(screen, "    的作用是什么", "    - 的作用是什么", 1)
+	semDash, ok := ParseClaudePromptSemantic(dash)
+	if !ok || semDash.Kind != PromptKindClaudeReview {
+		t.Fatal("no review page with a dash row")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", in(q1, q2), "", semDash) {
+		t.Fatal("an answer row starting with - is taken for another question")
 	}
 }

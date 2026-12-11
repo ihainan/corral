@@ -625,7 +625,6 @@ func TestPromptSemanticAndReleasedSubagentMatcher(t *testing.T) {
 	subEditScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────────────────",
 		" Edit file · from the general-purpose agent",
-		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
 		" src/app.ts",
 		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
 		" 1 - old",

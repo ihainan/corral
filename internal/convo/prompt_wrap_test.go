@@ -155,3 +155,15 @@ func TestFilePromptParentRelative(t *testing.T) {
 		t.Fatal("a different file must not match")
 	}
 }
+
+// A box cut at the top that starts on a blank row shows that blank line: a
+// command without it is not the one drawn, even if the rest is a whole command.
+func TestClippedBoxKeepsItsLeadingBlankRow(t *testing.T) {
+	box := wrapBox{Lines: []string{"│", "│ echo hello", "│ printf 'done\\n'"}, Cols: 44, TopClipped: true, HiddenAbove: 5, Version: "2.1.345"}
+	if boxWrapMatches(box, "echo hello\nprintf 'done\\n'") {
+		t.Fatal("a command without the shown blank line matches the cut box")
+	}
+	if !boxWrapMatches(box, "a\nb\nc\nd\ne\n\necho hello\nprintf 'done\\n'") {
+		t.Fatal("the command with the blank line does not match the cut box")
+	}
+}
