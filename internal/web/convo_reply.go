@@ -88,6 +88,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 				toolName:           match.ToolName,
 				toolInput:          match.ToolInput,
 				toolCWD:            match.CWD,
+				toolVersion:        match.Version,
 				contentMismatch:    contentMismatch,
 				releasedSubagentID: releasedID,
 				logPath:            logPath,

@@ -2415,7 +2415,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 					bashMultiline = true
 				}
 			}
-			if relID == "" && len(match.ToolInput) > 0 && !convo.ClaudeToolInputMatchesPrompt(match.ToolName, match.ToolInput, match.CWD, sem) {
+			if relID == "" && len(match.ToolInput) > 0 && !convo.ClaudeToolInputMatchesPromptVersion(match.ToolName, match.ToolInput, match.CWD, match.Version, sem) {
 				allowQuickButtons = false
 			} else if bashMultiline {
 				allowQuickButtons = false
@@ -2563,7 +2563,7 @@ func (s *Server) verifyHerdrAlertInstance(ctx context.Context, sess *term.Sessio
 		return false
 	}
 	if sem, ok := convo.ParseClaudePromptSemantic(fullShown); ok {
-		if !convo.ClaudeToolInputMatchesPrompt(chk.ToolName, chk.ToolInput, chk.CWD, sem) {
+		if !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, sem) {
 			return false
 		}
 	}

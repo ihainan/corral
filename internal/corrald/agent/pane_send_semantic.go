@@ -156,7 +156,7 @@ func (r *gatedRun) verifySemInstance() (convo.ClaudeInstanceCheck, int, string) 
 	chk := convo.VerifyClaudeToolUsePending(tail, r.pg.semInstanceID, kind, tool)
 	switch chk.Status {
 	case convo.InstanceOK:
-		if r.curSem != nil && !convo.ClaudeToolInputMatchesPrompt(chk.ToolName, chk.ToolInput, chk.CWD, r.curSem) {
+		if r.curSem != nil && !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, r.curSem) {
 			return chk, 10, "prompt_content_mismatch"
 		}
 		return chk, 0, ""
@@ -221,7 +221,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 			if _, instExit, instReason := r.verifyReleasedSubagentInstance(reqID, sem); instExit != 0 {
 				return sem, instExit, instReason
 			}
-		} else if !convo.ClaudeToolInputMatchesPrompt(instChk.ToolName, instChk.ToolInput, instChk.CWD, sem) {
+		} else if !convo.ClaudeToolInputMatchesPromptVersion(instChk.ToolName, instChk.ToolInput, instChk.CWD, instChk.Version, sem) {
 			return sem, 10, "prompt_content_mismatch"
 		}
 		return sem, 0, ""

@@ -7722,6 +7722,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				instToolName := semEntry.toolName
 				instToolInput := semEntry.toolInput
 				instToolCWD := semEntry.toolCWD
+				instToolVersion := semEntry.toolVersion
 				instMismatch := semEntry.contentMismatch
 				if strings.TrimSpace(semEntry.sem.AgentType) != "" || semEntry.releasedSubagentID != "" {
 					// Always re-verify released subagent records live right
@@ -7741,6 +7742,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					instToolName = fresh.ToolName
 					instToolInput = fresh.ToolInput
 					instToolCWD = fresh.CWD
+					instToolVersion = fresh.Version
 					instMismatch = freshMismatch
 				}
 				wantInst := strings.TrimSpace(b.InstanceID)
@@ -7756,7 +7758,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
 					return
 				}
-				if releasedSubagentID == "" && (instMismatch || (instStatus == convo.InstanceOK && instToolName != "" && !convo.ClaudeToolInputMatchesPrompt(instToolName, instToolInput, instToolCWD, semEntry.sem))) {
+				if releasedSubagentID == "" && (instMismatch || (instStatus == convo.InstanceOK && instToolName != "" && !convo.ClaudeToolInputMatchesPromptVersion(instToolName, instToolInput, instToolCWD, instToolVersion, semEntry.sem))) {
 					ended.Done()
 					reason = "prompt_content_mismatch"
 					writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
