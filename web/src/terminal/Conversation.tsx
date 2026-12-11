@@ -11,9 +11,9 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -7113,8 +7113,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               kidsInList.push(list[i + 1])
               i++
             }
-            const allKids = childMap.get(r.key) ?? kidsInList
-            const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const expandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
@@ -7131,26 +7129,27 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
             )
             const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks
             const rawVisibleKids = isParentCollapsed
-              ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
+              ? kidsInList.filter(showWhenParentCollapsed)
               : kidsInList
+            const hiddenKids = isParentCollapsed
+              ? (childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))
+              : []
             const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
             const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds }) : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
             const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
-            const subDot = isParentCollapsed
-              ? allKids.some(isLiveBlocked)
-                ? 'blocked'
-                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasRunningBgWork(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false)
-                  ? 'working'
-                  : ''
-              : ''
+            const collapsedPill = isParentCollapsed
+              ? collapsedParentCounts(r, hiddenKids, expandedVisibleTasks)
+              : null
+            const pillCounts = collapsedPill ? collapsedPill.counts : subCounts
+            const subDot = collapsedPill ? collapsedPill.dot : ''
             items.push(
               <Fragment key={r.key}>
                 {renderRow(
                   r,
                   subCounts.hasToggle
-                    ? { counts: subCounts, count: subCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
+                    ? { counts: pillCounts, count: pillCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
                     : undefined,
                 )}
                 {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (

@@ -27,14 +27,16 @@ const {
   isChildCompleted,
   isFailedChildEntry,
   isFailedTask,
+  isFoldableChildEntry,
   isFoldableIdleChild,
   isFoldableIdleTask,
   mergeAndSortChildren,
+  showWhenParentCollapsed,
   splitIdleChildEntries,
   splitIdleChildRows,
   splitIdleChildren,
 } = order
-const { createOpenTaskRegistry, parentChildCounts } = side
+const { collapsedParentCounts, createOpenTaskRegistry, parentChildCounts, parentToggleLabels } = side
 
 function makeRow(partial) {
   return {
@@ -48,7 +50,8 @@ function makeRow(partial) {
 
 const NOW = Date.parse('2026-12-03T10:00:00.000Z')
 
-// 1. Ended 1 second ago folds IMMEDIATELY (no grace period / no timer / keep === 0)
+// 1. Ended background tasks and viewed (idle) subagents fold IMMEDIATELY (keep === 0),
+//    while unseen finished (done) subagents stay visible until viewed.
 {
   assert.equal(IDLE_CHILDREN_KEEP, 0)
   const justEndedCmd = {
@@ -80,10 +83,17 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     since: NOW - 1_000,
     createdAt: NOW - 60_000,
   })
+  const viewedIdleSub = makeRow({
+    ...justDoneSub,
+    status: 'idle',
+  })
 
   assert.equal(isFoldableIdleTask(justEndedCmd), true)
   assert.equal(isFoldableIdleTask(justEndedCli), true)
-  assert.equal(isFoldableIdleChild(justDoneSub), true)
+  assert.equal(isFoldableIdleChild(justDoneSub), false, 'unseen done subagent must stay visible outside fold')
+  assert.equal(isFoldableChildEntry({ kind: 'row', row: justDoneSub }), false)
+  assert.equal(isFoldableIdleChild(viewedIdleSub), true, 'viewed (idle) subagent must fold immediately')
+  assert.equal(isFoldableChildEntry({ kind: 'row', row: viewedIdleSub }), true)
 
   const cmdOnly = splitIdleChildEntries(mergeAndSortChildren([], [justEndedCmd]), false)
   assert.deepEqual(cmdOnly.visible, [], 'command finished 1s ago must fold immediately')
@@ -91,9 +101,13 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(cmdOnly.foldedCount, 1)
   assert.equal(idleFoldLabelKey(cmdOnly.foldedCmdCount, cmdOnly.foldedAgentCount, false), 'convo.lineage.idleFoldCmds1')
 
-  const subOnly = splitIdleChildren([justDoneSub], false)
-  assert.deepEqual(subOnly.visible, [], 'subagent finished 1s ago must fold immediately')
-  assert.deepEqual(subOnly.folded.map((r) => r.key), ['sub-1s'])
+  const doneSubOnly = splitIdleChildren([justDoneSub], false)
+  assert.deepEqual(doneSubOnly.visible.map((r) => r.key), ['sub-1s'], 'unseen done subagent stays visible')
+  assert.deepEqual(doneSubOnly.folded, [])
+
+  const viewedSubOnly = splitIdleChildren([viewedIdleSub], false)
+  assert.deepEqual(viewedSubOnly.visible, [], 'after viewing (status -> idle), subagent folds immediately')
+  assert.deepEqual(viewedSubOnly.folded.map((r) => r.key), ['sub-1s'])
 }
 
 // 2. Failed tasks (cmd / CLI agent) and failed subagents fold IMMEDIATELY and are counted as failed
@@ -143,6 +157,7 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     live: false,
   }
   const failedSub = makeRow({ key: 'sub-fail', title: 'Rate limited sub', status: 'idle', failed: 'rate_limit' })
+  const unseenFailedSub = makeRow({ key: 'sub-fail-unseen', title: 'Unseen failed sub', status: 'done', failed: 'rate_limit' })
   const failedSubCurrent = makeRow({ key: 'sub-fail-cur', title: 'Open failed sub', status: 'idle', failed: 'rate_limit', current: true })
   const failedSubSplit = makeRow({ key: 'sub-fail-split', title: 'Split failed sub', status: 'done', failed: 'timeout', inSplit: true })
   const failedSubPinned = makeRow({ key: 'sub-fail-pin', title: 'Pinned failed sub', status: 'idle', failed: 'rate_limit', pinned: 0 })
@@ -153,6 +168,7 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(isFailedTask(okCmd), false)
   assert.equal(isFailedTask(stoppedCmd), false)
   assert.equal(isFailedChildEntry({ kind: 'row', row: failedSub }), true)
+  assert.equal(isFailedChildEntry({ kind: 'row', row: unseenFailedSub }), true)
 
   assert.equal(isFoldableIdleTask(failedByStatus), true)
   assert.equal(isFoldableIdleTask(failedByCode), true)
@@ -160,26 +176,28 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(isFoldableIdleTask(okCmd), true)
   assert.equal(isFoldableIdleTask(stoppedCmd), true)
   assert.equal(isFoldableIdleChild(failedSub), true)
+  assert.equal(isFoldableIdleChild(unseenFailedSub), false, 'unseen failed (done) subagent must not fold')
+  assert.equal(isFoldableChildEntry({ kind: 'row', row: unseenFailedSub }), false)
   assert.equal(isFoldableIdleChild(failedSubCurrent), false, 'current failed subagent must not fold')
   assert.equal(isFoldableIdleChild(failedSubSplit), false, 'in-split failed subagent must not fold')
   assert.equal(isFoldableIdleChild(failedSubPinned), false, 'pinned failed subagent must not fold')
 
   const res = splitIdleChildEntries(
     mergeAndSortChildren(
-      [failedSub, failedSubCurrent, failedSubSplit, failedSubPinned],
+      [failedSub, unseenFailedSub, failedSubCurrent, failedSubSplit, failedSubPinned],
       [failedByStatus, failedByCode, failedCli, okCmd, stoppedCmd],
     ),
     false,
   )
   assert.deepEqual(
     res.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)).sort(),
-    ['sub-fail-cur', 'sub-fail-pin', 'sub-fail-split'],
-    'only current/split/pinned failed subagents stay outside the fold',
+    ['sub-fail-cur', 'sub-fail-pin', 'sub-fail-split', 'sub-fail-unseen'],
+    'unseen failed (done) and current/split/pinned failed subagents stay outside the fold',
   )
   assert.deepEqual(
     res.folded.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)).sort(),
     ['fail-cli', 'fail-code', 'fail-status', 'ok-1', 'stop-1', 'sub-fail'],
-    'all failed and normal ended tasks/subagents fold immediately',
+    'viewed failed (idle) subagents and all ended tasks fold immediately',
   )
   assert.equal(res.foldedCount, 6)
   assert.equal(res.foldedFailedCount, 4)
@@ -243,9 +261,9 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     { kind: 'cmd', id: 'end-3', name: 'Ended 3', since: 88, endedAt: 99, status: 'done', code: 0, live: false },
   ]
   const res = splitIdleChildRows(kids, tasks, false)
-  assert.deepEqual(res.visibleKids.map((k) => k.key), ['k-blocked', 'k-working', 'k-current', 'k-split', 'k-pinned'])
+  assert.deepEqual(res.visibleKids.map((k) => k.key), ['k-blocked', 'k-working', 'k-current', 'k-split', 'k-pinned', 'k-done-2'])
   assert.deepEqual(res.visibleTasks.map((t) => t.id), ['live-1', 'live-cli'])
-  assert.equal(res.foldedCount, 5, 'all 3 ended cmds + 2 idle/done subagents must fold')
+  assert.equal(res.foldedCount, 4, 'all 3 ended cmds + 1 idle subagent must fold; unseen done stays visible')
 
   const expanded = splitIdleChildRows(kids, tasks, true)
   assert.equal(expanded.foldedCount, 0)
@@ -391,8 +409,8 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(isFoldableIdleChild(staleWithRawCmds), false)
   assert.equal(parentChildCounts({}, [staleWithRawCmds]).count, 1)
 
-  // Stale subagent whose tasks all finished DOES fold and does NOT count
-  const staleEnded = makeRow({
+  // Stale subagent whose tasks all finished stays visible while unseen (done), and folds once viewed (idle)
+  const staleEndedDone = makeRow({
     key: 'sub-stale-ended',
     title: 'Stale ended worker',
     parentKey: 'p1',
@@ -400,12 +418,17 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     bg: 'stale',
     tasks: [{ kind: 'agent', id: 'native-done', name: 'Explore done', live: false, status: 'done' }],
   })
-  assert.equal(hasRunningBgWork(staleEnded), false)
-  assert.equal(isFoldableIdleChild(staleEnded), true)
-  assert.equal(parentChildCounts({}, [staleEnded]).count, 0)
+  assert.equal(hasRunningBgWork(staleEndedDone), false)
+  assert.equal(isFoldableIdleChild(staleEndedDone), false)
+  assert.equal(parentChildCounts({}, [staleEndedDone]).count, 0)
 
-  // Lost subagent ignores stale live tasks
-  const staleLost = makeRow({
+  const staleEndedIdle = makeRow({ ...staleEndedDone, status: 'idle' })
+  assert.equal(hasRunningBgWork(staleEndedIdle), false)
+  assert.equal(isFoldableIdleChild(staleEndedIdle), true)
+  assert.equal(parentChildCounts({}, [staleEndedIdle]).count, 0)
+
+  // Lost subagent ignores stale live tasks (unseen lastStatus=done stays visible; lastStatus=idle folds)
+  const staleLostDone = makeRow({
     key: 'sub-stale-lost',
     title: 'Lost worker',
     parentKey: 'p1',
@@ -415,9 +438,14 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     bg: 'stale',
     tasks: [nativeRunning],
   })
-  assert.equal(hasRunningBgWork(staleLost), false)
-  assert.equal(isFoldableIdleChild(staleLost), true)
-  assert.equal(parentChildCounts({}, [staleLost]).count, 0)
+  assert.equal(hasRunningBgWork(staleLostDone), false)
+  assert.equal(isFoldableIdleChild(staleLostDone), false)
+  assert.equal(parentChildCounts({}, [staleLostDone]).count, 0)
+
+  const staleLostIdle = makeRow({ ...staleLostDone, lastStatus: 'idle' })
+  assert.equal(hasRunningBgWork(staleLostIdle), false)
+  assert.equal(isFoldableIdleChild(staleLostIdle), true)
+  assert.equal(parentChildCounts({}, [staleLostIdle]).count, 0)
 }
 
 // 8. Nested subagent's own ended AND failed commands fold via splitIdleChildEntries (and respect openTaskIds)
@@ -691,6 +719,10 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.ok(convoSrc.includes('splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })'), 'AgentList top-level rows must use shared openTaskIds')
   assert.ok(convoSrc.includes('splitIdleChildEntries(nestedEntries, isNestedIdleOpen, { openTaskIds })'), 'AgentList nested subagent tasks must fold via splitIdleChildEntries with openTaskIds')
   assert.ok(convoSrc.includes('renderIdleFoldRow(r.key, nestedIdleSplit!, canCollapseNested)'), 'AgentList nested subagents must render the ended-items fold row')
+  assert.ok(convoSrc.includes('kidsInList.filter(showWhenParentCollapsed)'), 'AgentList collapsed parent must filter visible children via showWhenParentCollapsed')
+  assert.ok(convoSrc.includes('(childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))'), 'AgentList collapsed parent hiddenKids must fall back to childMap so sliced groups do not drop hidden children')
+  assert.ok(convoSrc.includes('const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks'), 'AgentList collapsed parent must keep background tasks hidden')
+  assert.ok(convoSrc.includes('collapsedParentCounts(r, hiddenKids, expandedVisibleTasks)'), 'AgentList collapsed parent pill must count only hidden children')
   assert.ok(convoSrc.includes('formatIdleFoldLabel('), 'AgentList fold row must use formatIdleFoldLabel')
   assert.ok(convoSrc.includes('aria-label={label.ariaLabel}'), 'AgentList fold row must sync aria-label')
   assert.ok(convoSrc.includes('className="convo-idle-fold-failed"'), 'AgentList fold row must wrap failed segment in danger class')
@@ -735,6 +767,43 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   const ids = res.visible.map((e) => e.task.id)
   assert.deepEqual(ids.slice(0, 2).sort(), ['run-a', 'run-b'], 'live rows come first when the fold is expanded')
   assert.deepEqual(ids.slice(2), ['new-end', 'mid-end', 'old-end'], 'finished rows follow, most recently finished first')
+}
+
+// 12. Collapsed parent exposes working/done/blocked/current children, hides idle & bg tasks,
+//     and keeps collapsed pill count/dot/labels strictly consistent with hidden items.
+{
+  const parent = makeRow({
+    key: 'p1',
+    title: 'Lead',
+    status: 'idle',
+    tasks: [
+      { kind: 'cmd', id: 'live-cmd', name: 'Watch tests', live: true },
+      { kind: 'cmd', id: 'ended-cmd', name: 'Old lint', live: false, status: 'done', code: 0 },
+    ],
+  })
+  const kids = [
+    makeRow({ key: 'k-wrk', title: 'Working', status: 'working', parentKey: 'p1' }),
+    makeRow({ key: 'k-done', title: 'Unseen Done', status: 'done', parentKey: 'p1' }),
+    makeRow({ key: 'k-idle', title: 'Seen Idle', status: 'idle', parentKey: 'p1' }),
+  ]
+  const visibleWhenCollapsed = kids.filter(showWhenParentCollapsed)
+  const hiddenWhenCollapsed = kids.filter((k) => !showWhenParentCollapsed(k))
+  assert.deepEqual(visibleWhenCollapsed.map((k) => k.key), ['k-wrk', 'k-done'])
+  assert.deepEqual(hiddenWhenCollapsed.map((k) => k.key), ['k-idle'])
+
+  const pill = collapsedParentCounts(parent, hiddenWhenCollapsed, parent.tasks)
+  assert.equal(pill.counts.count, 1, 'collapsed count reflects only the 1 hidden running cmd, not exposed working subagent')
+  assert.equal(pill.dot, 'working')
+  i18n.setLang('zh-CN')
+  assert.deepEqual(parentToggleLabels(pill.counts, true, i18n.t), {
+    ariaLabel: '展开 1 条运行中的命令',
+    title: '后台命令',
+  })
+  i18n.setLang('en')
+  assert.deepEqual(parentToggleLabels(pill.counts, true, i18n.t), {
+    ariaLabel: 'Expand 1 running command',
+    title: 'Background command',
+  })
 }
 
 console.log('test-fold-ended: ok')

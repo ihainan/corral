@@ -470,7 +470,7 @@ export interface ParentChildCounts {
   inactiveSubagentCount: number
   /** Idle/done/lost nested subagent rows (excludes failed and active subagents). */
   idleSubagentCount: number
-  /** Failed nested subagent rows (kept visible outside the fold; excluded from idle/ended wording). */
+  /** Failed nested subagent rows (excluded from idle/ended wording). */
   failedSubagentCount: number
   /** Running background CLI subagents (`live !== false`). */
   runningCliCount: number
@@ -492,7 +492,7 @@ export interface ParentChildCounts {
 
 export type SubagentRowLike = Pick<
   ConvoListRow,
-  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'failed'
+  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'reconnecting' | 'failed'
 >
 
 // Tracks currently visible detail-panel task IDs across all visible panes
@@ -713,7 +713,7 @@ export function createOpenTaskRegistry(): OpenTaskRegistry {
 // (idle, done, failed, and lost subagents are excluded from the parent chip number).
 // Matches hasRunningBgWork so active-child counting stays aligned with idle folding.
 export function isActiveSubagentRow(r: SubagentRowLike): boolean {
-  if (r.lost) return false
+  if (r.lost || r.reconnecting) return false
   const st = r.liveStatus ?? r.status
   if (st === 'blocked' || st === 'working') return true
   if (r.bg === 'running') return true
@@ -780,6 +780,29 @@ export function parentChildCounts(
     endedBgCount,
     hasToggle,
   }
+}
+
+// Computes the parent fold pill's counts and status dot while collapsed so they
+// strictly reflect ONLY the children actually hidden beneath the collapsed parent
+// (excluding subagents already exposed via showWhenParentCollapsed, and excluding
+// native non-CLI tasks that remain visible in their own bgTasks strip).
+export function collapsedParentCounts(
+  row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'reconnecting'>,
+  hiddenChildren: readonly SubagentRowLike[] = [],
+  hiddenChildTasks: readonly RowTask[] = [],
+): { counts: ParentChildCounts; dot: '' | 'blocked' | 'working' } {
+  const counts = parentChildCounts(row, hiddenChildren, { tasks: hiddenChildTasks })
+  const dot: '' | 'blocked' | 'working' =
+    row.lost || row.reconnecting
+      ? ''
+      : hiddenChildren.some((k) => (k.liveStatus ?? k.status) === 'blocked')
+        ? 'blocked'
+        : hiddenChildren.some((k) => k.status === 'working' || !!k.cmds || isActiveSubagentRow(k)) ||
+            counts.runningCliCount > 0 ||
+            counts.runningCmdCount > 0
+          ? 'working'
+          : ''
+  return { counts, dot }
 }
 
 export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
@@ -889,6 +912,10 @@ export function parentToggleLabels(
       ariaLabel: tr(ariaKey, { n }),
       title: n === 1 ? tr('convo.bgCmds1') : tr('convo.bgCmds', { n }),
     }
+  }
+  if (counts.count === 0) {
+    const label = tr('convo.lineage.toggleChildren')
+    return { ariaLabel: label, title: label }
   }
   return {
     ariaLabel: tr('convo.lineage.toggleChildren'),

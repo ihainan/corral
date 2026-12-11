@@ -164,33 +164,36 @@ function row(partial) {
   assert.deepEqual(sp.folded.map((r) => r.key), ['c1', 'c2'])
 }
 
-// 2b. All idle/done/failed children fold immediately; working/blocked/current/pinned stay visible!
+// 2b. Seen idle (including viewed failed) children fold immediately;
+//     working/blocked/done (unseen normal & failed)/current/pinned stay visible!
 {
   const kids = [
     row({ key: 'blocked', title: 'Waiting', status: 'blocked', parentKey: 'p', createdAt: 50 }),
     row({ key: 'working', title: 'Working', status: 'working', parentKey: 'p', createdAt: 100 }),
-    row({ key: 'failed', title: 'Failed', status: 'done', failed: 'rate_limit', parentKey: 'p', createdAt: 150 }),
+    row({ key: 'failedUnseen', title: 'Unseen Failed', status: 'done', failed: 'rate_limit', parentKey: 'p', createdAt: 150 }),
+    row({ key: 'failedSeen', title: 'Seen Failed', status: 'idle', failed: 'rate_limit', parentKey: 'p', createdAt: 175 }),
     row({ key: 'current', title: 'Viewing', status: 'idle', current: true, parentKey: 'p', createdAt: 200 }),
     row({ key: 'pinned', title: 'Pinned', status: 'idle', pinned: 0, parentKey: 'p', createdAt: 250 }),
     row({ key: 'idle1', title: 'Idle 1', status: 'idle', parentKey: 'p', createdAt: 300 }),
     row({ key: 'idle2', title: 'Idle 2', status: 'idle', parentKey: 'p', createdAt: 400 }),
     row({ key: 'idle3', title: 'Idle 3', status: 'idle', parentKey: 'p', createdAt: 500 }),
-    row({ key: 'idle4', title: 'Idle 4', status: 'done', parentKey: 'p', createdAt: 600 }),
+    row({ key: 'doneUnseen', title: 'Unseen Done', status: 'done', parentKey: 'p', createdAt: 600 }),
   ]
   assert.equal(isFoldableIdleChild(kids[0]), false)
   assert.equal(isFoldableIdleChild(kids[1]), false)
-  assert.equal(isFoldableIdleChild(kids[2]), true)
-  assert.equal(isFoldableIdleChild(kids[3]), false)
+  assert.equal(isFoldableIdleChild(kids[2]), false)
+  assert.equal(isFoldableIdleChild(kids[3]), true)
   assert.equal(isFoldableIdleChild(kids[4]), false)
-  assert.equal(isFoldableIdleChild(kids[5]), true)
-  assert.equal(isFoldableIdleChild(kids[8]), true)
+  assert.equal(isFoldableIdleChild(kids[5]), false)
+  assert.equal(isFoldableIdleChild(kids[6]), true)
+  assert.equal(isFoldableIdleChild(kids[9]), false)
 
   const collapsed = splitIdleChildren(kids, false)
   assert.deepEqual(
     collapsed.visible.map((r) => r.key),
-    ['blocked', 'working', 'current', 'pinned'],
+    ['blocked', 'working', 'failedUnseen', 'current', 'pinned', 'doneUnseen'],
   )
-  assert.deepEqual(collapsed.folded.map((r) => r.key), ['failed', 'idle1', 'idle2', 'idle3', 'idle4'])
+  assert.deepEqual(collapsed.folded.map((r) => r.key), ['failedSeen', 'idle1', 'idle2', 'idle3'])
 
   const expanded = splitIdleChildren(kids, true)
   assert.equal(expanded.visible.length, kids.length)
