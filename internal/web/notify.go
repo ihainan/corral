@@ -2578,9 +2578,10 @@ func tmuxReadPaneScreenCommand(sessionID, serverPID, socketPath, pane string) st
 	id := sanitizeTmuxTarget(tmuxTargetID{SessionID: sessionID, ServerPID: serverPID, SocketPath: socketPath})
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 sidwant=$1 pidwant=$2 tsock=$3 pane=$4
-` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+` + tmuxCheckPaneSh + `f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
 check_tmux_pane || exit 22
 tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22

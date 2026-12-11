@@ -532,8 +532,9 @@ func TestScreenJoinedEndedLeavesNothing(t *testing.T) {
 	dir := t.TempDir()
 	tmp := filepath.Join(dir, "tmp")
 	os.Mkdir(tmp, 0o700)
+	hanging := filepath.Join(dir, "hanging")
 	// (The joined read hangs: the command is ended there.)
-	os.WriteFile(filepath.Join(dir, "herdr"), []byte("#!/bin/sh\nif [ \"$5\" = recent-unwrapped ]; then exec sleep 20; fi\nprintf 'a screen\\n'\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "herdr"), []byte("#!/bin/sh\nif [ \"$5\" = recent-unwrapped ]; then : >'"+strings.ReplaceAll(hanging, "'", "'\\''")+"'; exec sleep 20; fi\nprintf 'a screen\\n'\n"), 0o755)
 	c := exec.Command("sh", "-c", convoScreenJoinedCommand("herdr", "p1", "/run/x.sock"))
 	c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "HOME="+dir, "TMPDIR="+tmp)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // (its group ended, as the SSH session's end ends it)
@@ -542,17 +543,21 @@ func TestScreenJoinedEndedLeavesNothing(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if es, _ := os.ReadDir(tmp); len(es) == 2 || time.Now().After(deadline) {
+		if _, err := os.Stat(hanging); err == nil || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(hanging); err != nil {
+		t.Fatalf("joined read did not start: %v", err)
 	}
 	if es, _ := os.ReadDir(tmp); len(es) != 2 {
 		t.Fatalf("its files not made: %d", len(es))
 	}
 	syscall.Kill(-c.Process.Pid, syscall.SIGTERM)
 	c.Wait()
-	for time.Now().Before(deadline.Add(5 * time.Second)) {
+	cleanDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(cleanDeadline) {
 		if es, _ := os.ReadDir(tmp); len(es) == 0 {
 			break
 		}

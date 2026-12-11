@@ -509,9 +509,49 @@ func (h *isolatedTmuxHarness) resetInputLog() {
 }
 
 func (h *isolatedTmuxHarness) readInputLog() []byte {
+	const (
+		pollEvery = 20 * time.Millisecond
+		stableFor = 250 * time.Millisecond
+		maxWait   = 5 * time.Second
+	)
+	path := filepath.Join(h.stateDir, "input.log")
+	start := time.Now()
+	last, _ := os.ReadFile(path)
+	lastChange := start
+	for {
+		time.Sleep(pollEvery)
+		now := time.Now()
+		cur, _ := os.ReadFile(path)
+		if !bytes.Equal(cur, last) {
+			last = cur
+			lastChange = now
+		}
+		if now.Sub(lastChange) >= stableFor || now.Sub(start) >= maxWait {
+			return cur
+		}
+	}
+}
+
+func (h *isolatedTmuxHarness) readInputLogMatching(want []byte) []byte {
+	const (
+		pollEvery = 20 * time.Millisecond
+		maxWait   = 5 * time.Second
+	)
+	path := filepath.Join(h.stateDir, "input.log")
 	time.Sleep(40 * time.Millisecond)
-	b, _ := os.ReadFile(filepath.Join(h.stateDir, "input.log"))
-	return b
+	cur, _ := os.ReadFile(path)
+	if bytes.Equal(cur, want) {
+		return cur
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(pollEvery)
+		cur, _ = os.ReadFile(path)
+		if bytes.Equal(cur, want) {
+			return cur
+		}
+	}
+	return cur
 }
 
 func (h *isolatedTmuxHarness) targetIdentity(session string) (sessionID, serverPID string) {
@@ -587,7 +627,7 @@ func (h *isolatedTmuxHarness) assertParity(name string, setup func(), gate, sess
 		setup()
 		h.resetInputLog()
 		goExit, goOut := h.runGo(gate, session, pane, pid, start, sid, lenSpec, keys, read, text)
-		goIn := h.readInputLog()
+		goIn := h.readInputLogMatching(shIn)
 
 		if shExit != wantExit || goExit != wantExit {
 			t.Fatalf("exit mismatch: shell=%d go=%d want=%d (shOut=%q goOut=%q)", shExit, goExit, wantExit, shOut, goOut)
