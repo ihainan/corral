@@ -425,6 +425,13 @@ func wrapTrimBlankRows(rows []string) []string {
 	return rows
 }
 
+func wrapTrimTrailingBlankRows(rows []string) []string {
+	for len(rows) > 0 && rows[len(rows)-1] == "" {
+		rows = rows[:len(rows)-1]
+	}
+	return rows
+}
+
 func wrapRowsEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -463,9 +470,17 @@ func boxWrapMatches(box wrapBox, want string) bool {
 	if !ok {
 		return false
 	}
-	content = wrapTrimBlankRows(content)
-	if len(content) == 0 {
+	// With the top scrolled off, a blank first row is a row of the command
+	// (the line after a "break"), not padding: it is compared and counted.
+	// Only with the whole command in view is it the space above it.
+	whole := wrapTrimBlankRows(content)
+	if len(whole) == 0 {
 		return false
+	}
+	if box.TopClipped {
+		content = wrapTrimTrailingBlankRows(content)
+	} else {
+		content = whole
 	}
 	k := wrapKindCommand
 	for _, rule := range k.rules(box.Version) {
@@ -479,6 +494,10 @@ func boxWrapMatches(box wrapBox, want string) bool {
 					return true
 				}
 				continue
+			}
+			content := content
+			if len(content) != len(whole) && wrapRowsEqual(rows, whole) {
+				content = whole
 			}
 			if len(content) > len(rows) || !wrapRowsEqual(rows[len(rows)-len(content):], content) {
 				continue
@@ -592,9 +611,12 @@ func wrapRunBounded(lines []string, from, to int) bool {
 	return true
 }
 
-// wrapFieldRe is a line that starts another labelled field ("prompt: …",
-// or "prompt:" alone when its text starts on the row below).
-var wrapFieldRe = regexp.MustCompile(`^[a-z][a-z_]*:( |$)`)
+// wrapFieldRe is a line that starts the next labelled field of a box: the
+// only one Claude Code draws under another value is WebFetch's "prompt:"
+// under its URL ("prompt: …", or "prompt:" alone when its text starts on the
+// row below). Any other "word:" row is more of the value: a URL's row that
+// happens to start "data:" is not the end of the URL.
+var wrapFieldRe = regexp.MustCompile(`^prompt:( |$)`)
 
 // wrapNonSpace counts the characters of s that are not spaces or tabs.
 func wrapNonSpace(s string) int {

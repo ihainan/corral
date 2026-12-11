@@ -1432,6 +1432,18 @@ const footerHint = new RegExp(String.raw`^${footerKey}(?:\/[\w↑↓←→]+)?(?
 // lastFooter finds the last footer line (a wrapped one's second line
 // included) and returns the line after it.
 function lastFooter(lines: string[]): { end: number } | -1 {
+  // A footer wraps only when its next word does not fit on the row, so a
+  // short line under a footer that has room to spare ("Working tree clean")
+  // is not more of it. The screen is as wide as its rules (drawn across it),
+  // or, with none, at least its widest line.
+  let widest = 0
+  let ruleCols = 0
+  for (const l of lines) {
+    const w = textCols(l.trimEnd())
+    widest = Math.max(widest, w)
+    if (/^─{8,}$/.test(l.trim())) ruleCols = Math.max(ruleCols, w)
+  }
+  if (ruleCols > 0) widest = ruleCols
   for (let i = lines.length - 1; i >= 0; i--) {
     const t = lines[i].trim()
     if (!t) continue
@@ -1439,7 +1451,7 @@ function lastFooter(lines: string[]): { end: number } | -1 {
     if (segs.every((s) => footerHint.test(s)) && segs.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
     // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", or "Esc to cancel · ctrl+x r to
     // report" / "unwanted prompt": a footer wrapped on a narrow screen.
-    if (i > 0 && /^[\w-]+(?:\s+[\w-]+)*$/.test(t)) {
+    if (i > 0 && /^[\w-]+(?:\s+[\w-]+)*$/.test(t) && textCols(lines[i - 1].trimEnd()) + 1 + textCols(t.split(/\s+/)[0]) > widest) {
       const prev = lines[i - 1].trim().split(/\s+·\s+/)
       const joined = [...prev.slice(0, -1), prev[prev.length - 1] + ' ' + t]
       if (prev.length > 1 && joined.every((s) => footerHint.test(s)) && joined.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
@@ -1473,16 +1485,17 @@ function withoutInputBox(lines: string[]): string[] {
 // textCols: the columns a terminal draws a line of text in.
 // A character sequence a terminal draws as one emoji: two joined by a
 // zero-width joiner, or one ended by the emoji variation selector or a skin
-// tone. It takes two columns, not the sum of its parts. A joiner with nothing
-// after it joins nothing ("☀" and a stray joiner is still one column).
-const emojiCluster = /\u200d(?!$)|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
+// tone. It takes two columns, not the sum of its parts. A joiner joins only
+// when an emoji follows it: "☀" and a stray joiner, or a joiner and an accent,
+// is still one column.
+const emojiCluster = /\u200d\p{Extended_Pictographic}|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
 const graphemes: Intl.Segmenter | null = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
 
 export function textCols(s: string): number {
   let n = 0
   if (graphemes && /[\u200d\ufe0f\u{1f3fb}-\u{1f3ff}]/u.test(s)) {
     for (const { segment } of graphemes.segment(s)) {
-      if (emojiCluster.test(segment.replace(/\u200d+$/u, '')) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
+      if (emojiCluster.test(segment) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
       else for (const ch of segment) n += cols(ch)
     }
     return n

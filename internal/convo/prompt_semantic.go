@@ -124,6 +124,11 @@ type PromptSemantic struct {
 	// SubjectScreenLines are the subject lines as drawn (RawSubjectLines with
 	// their margin kept), so a wrapped path's row width can be told.
 	SubjectScreenLines []string `json:"-"`
+	// SubjectRuleRows are the indexes in SubjectScreenLines of the subject's
+	// dashed rules. A file prompt draws its path above the first rule (Write,
+	// Edit: the file's contents follow below it) or, with nothing above, inside
+	// the first box (Read).
+	SubjectRuleRows []int `json:"-"`
 	// claudeVersion is the Claude Code version that made the call being
 	// checked against this prompt (set only on a copy, by
 	// ClaudeToolInputMatchesPromptVersion).
@@ -180,6 +185,7 @@ func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*Promp
 		if jSem, jok := ParseClaudePromptSemantic(joinedScreen); jok && jSem.Kind == sem.Kind {
 			sem.RawSubjectLines = jSem.RawSubjectLines
 			sem.SubjectScreenLines = jSem.SubjectScreenLines
+			sem.SubjectRuleRows = jSem.SubjectRuleRows
 			sem.RawSubjectBody = jSem.RawSubjectBody
 			sem.RawQuestion = jSem.RawQuestion
 			sem.QuestionLines = jSem.QuestionLines
@@ -1386,9 +1392,11 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 	var rawSubj []string
 	var dashIndices []int
 	var dashLines []int // indexes into cleanHeader, for BoxLines
+	var subjRuleRows []int
 	for i := subjectStart; i < subjectEnd; i++ {
 		l := cleanHeader[i]
 		if !boundsIsIndented(l) && IsDashedRule(l) {
+			subjRuleRows = append(subjRuleRows, len(subjScreen))
 			dashLines = append(dashLines, i)
 			dashIndices = append(dashIndices, len(rawSubj))
 			rawSubj = append(rawSubj, l)
@@ -1456,6 +1464,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		SubjectHasBothRules: len(dashIndices) >= 2,
 		RawSubjectLines:     rawSubjLines,
 		SubjectScreenLines:  subjScreen,
+		SubjectRuleRows:     subjRuleRows,
 		RawSubjectBody:      rawSubjectBody,
 		BoxLines:            boxLines,
 		ScreenCols:          promptScreenCols(headerLines),

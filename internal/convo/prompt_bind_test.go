@@ -37,13 +37,17 @@ func matrixMatches(t *testing.T, tag string, input any) bool {
 }
 
 func TestFilePromptBoundToTheBoxPath(t *testing.T) {
-	for _, tag := range []string{"2.1.341-44x40-write-outside-long", "2.1.345-44x40-write-outside-long"} {
+	for _, tag := range []string{"2.1.334-44x40-write-outside-long", "2.1.341-44x40-write-outside-long", "2.1.345-44x40-write-outside-long"} {
 		if !matrixMatches(t, tag, loadWrapMatrix(t)[tag].Input) {
 			t.Fatalf("%s: own input does not match", tag)
 		}
 		// The question says only "create notes.md?"; the box shows another directory.
 		if matrixMatches(t, tag, map[string]any{"file_path": "/home/alice/mm1211m/work/notes.md", "content": "x\n"}) {
 			t.Fatalf("%s: a notes.md in the working directory matches the question", tag)
+		}
+		// The new file's contents ("1 x") are not the path.
+		if matrixMatches(t, tag, map[string]any{"file_path": "/home/alice/mm1211m/work/1 x", "content": "x\n"}) {
+			t.Fatalf("%s: a line of the file's contents matches as the path", tag)
 		}
 		// The path's last row is not a path of its own.
 		if matrixMatches(t, tag, map[string]any{"file_path": "/home/alice/mm1211m/work/phone/screen/notes.md", "content": "x\n"}) {
@@ -80,6 +84,33 @@ func TestAskQuestionAndChoicesAsDrawn(t *testing.T) {
 
 // A choice of the agent's own named like Claude Code's free-text entry is one
 // of its choices: only the entries Claude Code adds at the end are left out.
+// A line break in the question is drawn as one: a question shown on one row
+// is not the same words with a break in them.
+func TestAskQuestionLineBreakIsDrawn(t *testing.T) {
+	sem := &PromptSemantic{
+		ScreenCols:         90,
+		Question:           "Use PostgreSQL or SQLite?",
+		QuestionLines:      []string{"Use PostgreSQL or SQLite?"},
+		QuestionScreenRows: []string{" Use PostgreSQL or SQLite?"},
+	}
+	if !askQuestionShown(sem, "Use PostgreSQL or SQLite?") {
+		t.Fatal("the question as drawn must match")
+	}
+	if askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
+		t.Fatal("the question with a line break matches the one-row question")
+	}
+	// A question cut short matches by the part it shows.
+	sem = &PromptSemantic{
+		ScreenCols:         40,
+		Question:           "Use PostgreSQL or SQLite for the…",
+		QuestionLines:      []string{"Use PostgreSQL or SQLite for the…"},
+		QuestionScreenRows: []string{" Use PostgreSQL or SQLite for the…"},
+	}
+	if !askQuestionShown(sem, "Use PostgreSQL or SQLite for the notification history?") {
+		t.Fatal("a question cut short with … must match by its shown part")
+	}
+}
+
 func TestAskChoiceNamedLikeTheBuiltInEntry(t *testing.T) {
 	tag := "2.1.345-90x40-ask-two"
 	dir := filepath.Join("testdata", "prompt-wrap")
@@ -103,6 +134,24 @@ func TestAskChoiceNamedLikeTheBuiltInEntry(t *testing.T) {
 	if !ClaudeToolInputMatchesPromptVersion(c.Tool, json.RawMessage(in), "", c.Version, sem) {
 		t.Fatal("a choice named like the built-in entry is refused")
 	}
+	// The same for the last choice, drawn right above the built-in entry.
+	swapLast := func(s string) string { return strings.Replace(s, "2. 邮件", "2. Type something else", 1) }
+	v, j = swapLast(string(vis)), swapLast(string(joined))
+	if v == string(vis) {
+		t.Fatal("fixture changed: no second choice to rename")
+	}
+	uw, _ = UnwrapScreen(v, j)
+	sem, ok = ParseClaudePromptSemanticWithJoined(v, uw)
+	if !ok {
+		t.Fatal("no prompt")
+	}
+	in = strings.Replace(string(c.Input), `"label": "邮件"`, `"label": "Type something else"`, 1)
+	if in == string(c.Input) {
+		t.Fatal("fixture changed: no 邮件 label")
+	}
+	if !ClaudeToolInputMatchesPromptVersion(c.Tool, json.RawMessage(in), "", c.Version, sem) {
+		t.Fatal("a last choice named like the built-in entry is refused")
+	}
 }
 
 func TestURLIsTheBoxFirstField(t *testing.T) {
@@ -124,6 +173,18 @@ func TestURLIsTheBoxFirstField(t *testing.T) {
 	}}
 	if !singleValuePromptMatches(real, "url:", sem) {
 		t.Fatal("a URL followed by a bare prompt: label must match")
+	}
+	// A URL's next row that starts with another word and a colon is more of
+	// the URL, not a field: the URL without it is not the one shown.
+	long := "https://example.com/" + strings.Repeat("x", 20)
+	sem = &PromptSemantic{ToolName: "Fetch", ScreenCols: 44, SubjectScreenLines: []string{
+		" │ url:", " │ " + long, " │ data:", " │ prompt: Summarize",
+	}}
+	if singleValuePromptMatches(long, "url:", sem) {
+		t.Fatal("a URL cut before its data: row matches")
+	}
+	if !singleValuePromptMatches(long+"data:", "url:", sem) {
+		t.Fatal("the whole URL must match")
 	}
 }
 
@@ -152,5 +213,67 @@ func TestClippedBoxStartingOnABlankRow(t *testing.T) {
 	}
 	if boxWrapMatches(box, strings.Replace(in["command"], "print(len(val))", "print(len(key))", 1)) {
 		t.Fatal("a changed command matches the cut box")
+	}
+	// The blank row the box starts on is part of the command: without that
+	// line the command is not the one shown.
+	lines := strings.Split(in["command"], "\n")
+	var drop []string
+	removed := false
+	for i, l := range lines {
+		if !removed && strings.TrimSpace(l) == "" && i > 0 {
+			removed = true
+			continue
+		}
+		drop = append(drop, l)
+	}
+	if !removed {
+		t.Fatal("fixture changed: no blank line in the command")
+	}
+	short := wrapBox{Lines: box.Lines, Cols: box.Cols, TopClipped: true, HiddenAbove: box.HiddenAbove - 1, Version: box.Version}
+	if boxWrapMatches(short, strings.Join(drop, "\n")) {
+		t.Fatal("the command without the blank line the box starts on matches")
+	}
+}
+
+// A Review answer that wraps goes on below its "→" row without one; the rows
+// after it are more of that answer, not another question.
+func TestReviewWrappedAnswerIsNotAQuestion(t *testing.T) {
+	screen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"←  ☒ 讨论功能  ☒ 段落讨论  ✔ Submit  →",
+		"",
+		"Review your answers",
+		"",
+		"  │ ● 讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理",
+		"  │   并写处理说明」，要不要删？",
+		"    → 标记已处理并写处理说明",
+		"    的作用是什么，为什么我们要给作者开放这种功能，有需要吗。",
+		"  ● 段落讨论（选中正文某一段后在侧边讨论）要不要保留？",
+		"    → 保留 (Recommended)",
+		"",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+		"────────────────────────────────────────────────────────────────────────────────",
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(screen)
+	if !ok || sem.Kind != PromptKindClaudeReview {
+		t.Fatalf("no review page: ok=%v", ok)
+	}
+	q1 := "讨论的「类型标签」（疑问、纠错、复现结果、合作意向）和作者的「标记已处理并写处理说明」，要不要删？"
+	q2 := "段落讨论（选中正文某一段后在侧边讨论）要不要保留？"
+	in := func(qs ...string) json.RawMessage {
+		var list []map[string]any
+		for i, q := range qs {
+			list = append(list, map[string]any{"header": []string{"讨论功能", "段落讨论", "其他"}[i], "question": q, "multiSelect": false,
+				"options": []map[string]string{{"label": "保留", "description": "a"}, {"label": "删掉", "description": "b"}}})
+		}
+		b, _ := json.Marshal(map[string]any{"questions": list})
+		return b
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", in(q1, q2), "", sem) {
+		t.Fatal("the two questions the page lists are refused")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", in(q1, q2, "的作用是什么，为什么我们要给作者开放这种功能，有需要吗。"), "", sem) {
+		t.Fatal("the wrapped answer row matches as a third question")
 	}
 }

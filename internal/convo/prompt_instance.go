@@ -1553,6 +1553,13 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	if len(subjLines) == 0 && sem.Subject != "" {
 		subjLines = strings.Split(sem.Subject, "\n")
 	}
+	// The path is drawn in the prompt's first block, above the file's
+	// contents: a line of the contents ("1 x" in a new file) that reads like a
+	// path is not the one asked about.
+	head := false
+	if pathRows, ok := filePromptPathRows(sem); ok {
+		subjLines, head = pathRows, true
+	}
 	// A path shown whole on its own line; Claude Code cuts a long one's start
 	// only to fit it on a row, so a cut line must reach the row's end.
 	cutRowFull = func(drawn string) bool {
@@ -1579,7 +1586,11 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 			wants = append(wants, "Read("+c+")")
 		}
 	}
-	for _, ls := range promptValueLines(sem) {
+	valueLines := promptValueLines(sem)
+	if head {
+		valueLines = [][]string{subjLines}
+	}
+	for _, ls := range valueLines {
 		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, sem.claudeVersion, wants) {
 			return true
 		}
@@ -1587,6 +1598,37 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	// The question ("Do you want to create notes.md?") names only the file,
 	// not its directory: it never stands in for the path the box shows.
 	return false
+}
+
+// filePromptPathRows returns the rows a file prompt draws its path on: those
+// above the subject's first dashed rule, or, with only blank rows there (Read
+// draws "Read(<path>)" in a box), those inside the first box. ok is false when
+// the subject has no dashed rule.
+func filePromptPathRows(sem *PromptSemantic) ([]string, bool) {
+	ls := sem.SubjectScreenLines
+	if len(ls) == 0 || len(sem.SubjectRuleRows) == 0 {
+		return nil, false
+	}
+	if sem.TopClipped && len(sem.SubjectRuleRows) < 2 {
+		// With the top scrolled off and one rule left, the rows above it are
+		// the end of the file's contents; the path went with the top.
+		return nil, true
+	}
+	first := min(sem.SubjectRuleRows[0], len(ls))
+	above := ls[:first]
+	for _, l := range above {
+		if strings.TrimSpace(l) != "" {
+			return above, true
+		}
+	}
+	end := len(ls)
+	if len(sem.SubjectRuleRows) > 1 {
+		end = min(sem.SubjectRuleRows[1], len(ls))
+	}
+	if first+1 > end {
+		return nil, true
+	}
+	return ls[first+1 : end], true
 }
 
 func stripReviewBulletPrefix(s string) string {
@@ -1645,17 +1687,40 @@ func reviewEntryRows(lines []string) [][]string {
 		}
 		cur = nil
 	}
+	// With each question drawn after a bullet, an answer that wraps goes on
+	// below its "→" row without one ("→ 标记已处理并写处理说明" over
+	// "的作用是什么……"): rows after an answer are more of it until the next
+	// bullet, not another question.
+	bullets := false
+	for _, raw := range lines {
+		if isReviewBulletLine(stripReviewGutter(raw)) {
+			bullets = true
+			break
+		}
+	}
+	inAnswer := false
 	for _, raw := range lines {
 		t := stripReviewGutter(raw)
-		if t == "" || isReviewAnswerLine(t) {
+		if t == "" {
 			flush()
+			inAnswer = false
+			continue
+		}
+		if isReviewAnswerLine(t) {
+			flush()
+			inAnswer = true
 			continue
 		}
 		if isReviewBulletLine(t) {
 			flush()
+			inAnswer = false
 			cur = append(cur, stripReviewBulletPrefix(t))
 			continue
 		}
+		if inAnswer && bullets {
+			continue
+		}
+		inAnswer = false
 		cur = append(cur, t)
 	}
 	flush()
@@ -1860,11 +1925,13 @@ func askQuestionShown(sem *PromptSemantic, want string) bool {
 	if !askRowsMatch(rows, want) {
 		return false
 	}
-	// Rows matched with their breaks taken loosely. With the width known, a
-	// question over several rows must be drawn exactly like that at it:
-	// "the notification" and "thenotification" can both be read off rows
-	// broken after "the", but only one of them breaks there.
-	if len(rows) > 1 && sem.ScreenCols > 0 && len(sem.QuestionScreenRows) > 0 {
+	// Rows matched with their breaks taken loosely. With the width known, the
+	// question must be drawn exactly like that at it: "the notification" and
+	// "thenotification" can both be read off rows broken after "the", but
+	// only one of them breaks there; and "Use A\nor B?" is drawn on two rows,
+	// never as "Use A or B?" on one. Only a question Claude Code cut short
+	// ("…") is matched by the part it shows.
+	if sem.ScreenCols > 0 && len(sem.QuestionScreenRows) > 0 {
 		last := strings.TrimSpace(rows[len(rows)-1])
 		return strings.HasSuffix(last, "…") || strings.HasSuffix(last, "...")
 	}
@@ -1899,14 +1966,36 @@ func askQuestionRedrawn(sem *PromptSemantic, want string) bool {
 	return false
 }
 
-// askFreeTextOption reports whether label is one of the entries Claude Code adds
-// under every question rather than one of the agent's choices.
-func askFreeTextOption(label string) bool {
+// askTypeOption and askChatOption report the entries Claude Code adds under
+// every question ("Type something else", "Chat about this") rather than one
+// of the agent's choices.
+func askTypeOption(label string) bool {
 	switch strings.ToLower(askSpaceKey(label)) {
-	case "type something.", "type something", "type something else", "type something else.", "chat about this":
+	case "type something.", "type something", "type something else", "type something else.":
 		return true
 	}
 	return false
+}
+
+func askChatOption(label string) bool {
+	return strings.ToLower(askSpaceKey(label)) == "chat about this"
+}
+
+// askAgentOptions drops the entries Claude Code adds after the agent's
+// choices: in order, one "Type something…", one "Chat about this" and one
+// Submit, each at most once, so a last choice of the agent's that is also
+// called "Type something else" stays.
+func askAgentOptions(opts []PromptOption) []PromptOption {
+	got := opts
+	drop := func(is func(PromptOption) bool) {
+		if len(got) > 0 && is(got[len(got)-1]) {
+			got = got[:len(got)-1]
+		}
+	}
+	drop(func(o PromptOption) bool { return o.IsSubmit })
+	drop(func(o PromptOption) bool { return askChatOption(o.Label) })
+	drop(func(o PromptOption) bool { return askTypeOption(o.Label) })
+	return got
 }
 
 // askOptionsShown reports whether the choices on the page are want, in order.
@@ -1921,10 +2010,7 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 	if len(want) == 0 {
 		return true
 	}
-	got := sem.Options
-	for len(got) > 0 && (got[len(got)-1].IsSubmit || askFreeTextOption(got[len(got)-1].Label)) {
-		got = got[:len(got)-1]
-	}
+	got := askAgentOptions(sem.Options)
 	if len(got) != len(want) {
 		return false
 	}
