@@ -1346,8 +1346,10 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 }
 .agent-group-bar { min-width: 0; z-index: 10; }
 .agent-group-bar.is-slot-0 { grid-column: 1; grid-row: 1; }
-.agent-pane-view { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
-.agent-group-slot { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+/* (clip, not hidden: a hidden box is still scrolled by the browser when focus or scrollIntoView lands past its edge — the
+   whole pane slid up under the tab bar, the Files panel's head and tools out of sight, 12-11; see .wb-status-left, 11-23.) */
+.agent-pane-view { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: clip; display: flex; flex-direction: column; }
+.agent-group-slot { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: clip; display: flex; flex-direction: column; }
 .agent-group-slot.has-kept { z-index: 2; pointer-events: none; }
 .agent-pane-view.is-slot-0,
 .agent-group-slot.is-slot-0 { grid-column: 1; grid-row: 2; }
@@ -2955,7 +2957,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 
 /* The agents to go to: beside the thread (wide), over it (narrow, or folded away) */
 .convo-side {
-  flex: none; width: 288px; /* (as dragged: its style) */ display: flex; flex-direction: column; overflow: hidden;
+  flex: none; width: 288px; /* (as dragged: its style) */ display: flex; flex-direction: column; overflow: clip; /* (clip: as .agent-pane-view) */
   padding: 8px 8px 6px; border-right: 1px solid var(--term-line); background: var(--term-side, var(--term-chrome)); font-family: var(--font-ui);
 }
 /* (Its rows on its own surface: the one read lifted off it, as a card; a

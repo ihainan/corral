@@ -19,6 +19,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- Agents page: the agent pane, a split pane, and the agent list no longer slide up under the tab bar and stay there (hiding, for example, the side panel's tabs and the Files panel's path and tools above the filter box). These boxes now clip their overflow instead of hiding it, so the browser can no longer scroll them when focus lands past their edge.
 - OpenCode 2.5+ on plain `tmux` hosts: a command waiting for your approval now shows as "Waiting for approval" instead of "Running", a question it asks now appears in the thread with its options, and the live terminal opens in the card so you can answer there. A long-running command with OpenCode's input box still on screen keeps showing as running; OpenCode 1.x and 2.2.x behave as before.
 - Plain `tmux` hosts, every agent: after you answer a question or approval, the sidebar and the composer leave "waiting for you" within about a second, instead of up to five seconds later; a message sent in that gap is no longer refused with "answer its question first". The same holds the other way, when an agent starts waiting.
 - Scripts the gateway runs on hosts (reading a pane, sending input, suggestions, alerts, rewind, fork) now install their cleanup traps before creating temporary files, so a session that ends at that moment no longer leaves temporary files behind on the host.
