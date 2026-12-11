@@ -25,6 +25,17 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-11",
+		Zh: []string{
+			"在卡片上回答 Claude Code 的审批时，长命令、长路径、网址、搜索词或问题被 Claude Code 在提示框内自动折行，不再被误判为与智能体要执行的内容不一致而拒绝。现在会按绘制该提示的 Claude Code 版本重新排版预期内容，与屏幕逐行一致才放行；内容哪怕只差一个字符仍会拒绝。",
+			"回答提问（AskUserQuestion）时，屏幕上的选项必须属于正在显示的那个问题，问题里的空格只在折行处允许省略。",
+		},
+		En: []string{
+			"Answering a Claude Code approval from a card no longer fails as not matching what the agent is about to run when Claude Code wraps a long command, path, URL, search query or question inside its prompt box. The expected value is redrawn the way the Claude Code version that drew the prompt wraps it and must match the screen row by row; a value that differs by one character is still refused.",
+			"When answering a question (AskUserQuestion), the choices on screen must belong to the question shown, and a space in the question may only be missing where Claude Code broke the row.",
+		},
+	},
+	{
 		Version: "2026-12-10",
 		Zh: []string{
 			"辅助进程热更新后，在主机上偶尔显示为名为「6」的进程，按名字查找 corrald 会找不到。现在无论更新方式如何，进程名都稳定显示为 corrald。",
