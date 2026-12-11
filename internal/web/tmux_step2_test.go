@@ -1333,8 +1333,18 @@ func TestTmuxStep2WatcherUpdatesDisplayNameOnExternalRename(t *testing.T) {
 	sessName.Store("dev-renamed")
 	h.srv.tmuxWatch.nudge(sessID)
 
-	eventually(t, "watcher syncs gateway display name to dev-renamed", func() bool {
-		return sess.CurrentTmuxSession() == "dev-renamed" && sess.Info().MuxSession == "dev-renamed"
+	// The watcher sets the name, then renames the open tab, then publishes meta: wait for all three
+	// before asserting, or a check can land between the steps (12-11 race-web-3 flake).
+	eventually(t, "watcher syncs gateway display name, open tab and meta to dev-renamed", func() bool {
+		if sess.CurrentTmuxSession() != "dev-renamed" || sess.Info().MuxSession != "dev-renamed" {
+			return false
+		}
+		var m tmuxSummary
+		if json.Unmarshal(sess.Info().Meta, &m) != nil || m.Session != "dev-renamed" {
+			return false
+		}
+		tab, err := h.srv.store.OpenTabByID(context.Background(), sess.OwnerID, sessID)
+		return err == nil && tab.Name == "dev-renamed"
 	})
 
 	// Pane %2 must remain tracked and bound session_id must remain $0.
