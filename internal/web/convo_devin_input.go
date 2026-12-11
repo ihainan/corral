@@ -27,9 +27,10 @@ func devinScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) stri
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
 if [ "$mode" = tmux ]; then
-` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+` + tmuxCheckPaneSh + `f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
 check_tmux_pane || exit 22
 tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22
@@ -51,9 +52,10 @@ func devinColorScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
 if [ "$mode" = tmux ]; then
-` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+` + tmuxCheckPaneSh + `f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
+f=$(mktemp) || exit 4
 check_tmux_pane || exit 22
 tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
 check_tmux_pane || exit 22

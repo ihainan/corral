@@ -18,6 +18,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- Scripts the gateway runs on hosts (reading a pane, sending input, suggestions, alerts, rewind, fork) now install their cleanup traps before creating temporary files, so a session that ends at that moment no longer leaves temporary files behind on the host.
 - Claude Code context compaction on its own (idle auto-compaction or a manual `/compact`) no longer sends a completion alert or marks the agent "Done, not seen"; the agent stays idle. The check is fail-safe: a round is silenced only when every log row after the previous turn is a known compaction row, so any reply, image, queued message, or unrecognized row keeps the alert. One compaction never silences two rounds, auto-compaction inside a turn with a real reply still alerts once at turn end, and a failed compaction is reported as an error ("Stopped on an error: compacting the context failed"). This applies to both `herdr` and `tmux`, and to the sidebar state even when push alerts are turned off.
 
 ## [0.4.1] - 2026-12-09
