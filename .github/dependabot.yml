@@ -23,3 +23,8 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Odd-numbered Node majors never become LTS; move between even (LTS) majors by hand,
+      # together with the CI and release workflows' node-version.
+      - dependency-name: "node"
+        versions: ["23.x", "25.x", "27.x", "29.x"]

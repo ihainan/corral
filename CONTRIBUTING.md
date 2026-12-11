@@ -9,7 +9,7 @@ Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDU
 
 The [Development](docs/development.md) guide has the commands: a test
 SSH server in a container, the web interface built once, the gateway run with
-`go run`. You need Go (the version in `go.mod`), Node.js 22 with corepack, and
+`go run`. You need Go (the version in `go.mod`), Node.js 24 with corepack, and
 Docker for the test server.
 
 ## Before sending a change

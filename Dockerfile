@@ -1,7 +1,7 @@
 # Build the web UI, then a static Go binary that embeds it. Everything that
 # runs commands runs on the build machine (BUILDPLATFORM), so images for other
 # architectures (linux/arm64) build without emulation.
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web
 WORKDIR /src/web
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml ./

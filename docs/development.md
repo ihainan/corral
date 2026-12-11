@@ -9,7 +9,7 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) before opening a pull request, and [CH
 ## Prerequisites
 
 - Go (version specified in [`go.mod`](../go.mod))
-- Node.js 22 with `corepack` enabled (`pnpm` version pinned in [`web/package.json`](../web/package.json))
+- Node.js 24 with `corepack` enabled (`pnpm` version pinned in [`web/package.json`](../web/package.json))
 - Python 3 (for third-party notice verification and Codex validation scripts)
 - Docker (for the local test SSH server)
 
