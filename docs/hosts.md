@@ -83,7 +83,8 @@ Corral reads each agent's conversation log and, for its dialogs (permission prom
 | Agent | Versions covered by tests | Notes |
 |---|---|---|
 | Claude Code | 2.1.330 and later | The question dialog (`AskUserQuestion`) changed layout in 2.1.340; both layouts are covered by recorded screens in `testdata/screens/` and by an end-to-end run against the real CLI. |
-| Codex, OpenCode, Antigravity CLI, Devin CLI, Pi | The release current at the time of the Corral release | Covered by recorded screens and logs; older releases are not tested separately. |
+| OpenCode | 1.x, 2.2.6, and 2.5.1 | 2.x moved conversations to a new session database, and 2.5 records a tool call as soon as it starts; both formats are covered by tests and by end-to-end runs against the real CLI on `tmux` and `herdr` hosts. With `herdr`, OpenCode 2.5 and later need `herdr` 0.9.5 or later: OpenCode 2.5 refuses the plugin shipped with older `herdr` releases, so the pane's status is not reported (host diagnostics show `herdr_too_old`). |
+| Codex, Antigravity CLI, Devin CLI, Pi | The release current at the time of the Corral release | Covered by recorded screens and logs; older releases are not tested separately. |
 
 Using a newer release than the ones tested:
 
