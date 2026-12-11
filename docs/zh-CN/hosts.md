@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:de7dde8e57a0 -->
+<!-- i18n-source: docs/hosts.md sha256:dd93361e8cef -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -84,7 +84,8 @@ Corral 读取各智能体的会话日志；对于对话框（权限请求、提�
 | 智能体 | 测试覆盖的版本 | 说明 |
 |---|---|---|
 | Claude Code | 2.1.330 及以后 | 提问对话框（`AskUserQuestion`）在 2.1.340 改版；新旧两种布局均有 `testdata/screens/` 中的录制屏幕测试，并有针对真实命令行的端到端测试。 |
-| Codex、OpenCode、Antigravity CLI、Devin CLI、Pi | Corral 发布时的当前版本 | 有录制的屏幕与日志测试；更早的版本不单独测试。 |
+| OpenCode | 1.x、2.2.6、2.5.1 | 2.x 把会话移到了新的会话数据库，2.5 起工具调用一开始就会写入记录；两种格式都有测试覆盖，并在 `tmux` 和 `herdr` 主机上针对真实命令行做过端到端测试。使用 `herdr` 时，OpenCode 2.5 及以后需要 `herdr` 0.9.5 或更高版本：OpenCode 2.5 会拒绝加载旧版 `herdr` 自带的插件，窗格状态因此无法上报（主机诊断会提示 `herdr_too_old`）。 |
+| Codex、Antigravity CLI、Devin CLI、Pi | Corral 发布时的当前版本 | 有录制的屏幕与日志测试；更早的版本不单独测试。 |
 
 使用比上述更新的版本时：
 
