@@ -9968,6 +9968,7 @@ function liveText(tool: ConvoTool): string {
   //  a command of several lines begins "cd … &&" on a line of its own.)
   const cmd = firstLine((tool.detail ?? '').replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&;|]+)\s*&&\s*/, ''))
   const o = v === 'cmd' && cmd ? cmd : object(tool).text
+  if (v === 'ask' && o) return t('convo.waitAnswer', { s: o })
   return v ? t(VERB_SAID[v].live, { s: o }) : t('convo.live.other', { s: toolName(tool.name) })
 }
 

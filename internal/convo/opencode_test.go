@@ -312,3 +312,75 @@ func TestOpenCodePrependOrphan(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestOpenCodeQuestionToolAsksAndOpenTool(t *testing.T) {
+	c := NewOpenCode()
+	if c.IsV2() || c.OpenTool() != nil {
+		t.Fatalf("fresh parser: IsV2=%v OpenTool=%+v", c.IsV2(), c.OpenTool())
+	}
+	c.Feed([]byte(
+		`{"k":"s","title":"Pick one","busy":true}` + "\n" +
+			`{"k":"m","id":"msg_00001","c":10,"u":10,"o":1,"np":1,"d":"{\"role\":\"user\",\"time\":{\"created\":10}}"}` + "\n" +
+			`{"k":"p","id":"prt_000010000","m":"msg_00001","c":10,"u":10,"d":"{\"type\":\"text\",\"text\":\"ask me\"}"}` + "\n" +
+			`{"k":"m","id":"msg_00002","c":20,"u":25,"o":2,"np":1,"d":"{\"role\":\"assistant\",\"time\":{\"created\":20}}"}` + "\n" +
+			`{"k":"p","id":"prt_000020000","m":"msg_00002","c":20,"u":25,"d":"{\"type\":\"tool\",\"tool\":\"question\",\"callID\":\"call_q1\",\"state\":{\"status\":\"running\",\"input\":{\"questions\":[{\"header\":\"Pick\",\"question\":\"Which one should it be?\",\"multiple\":true,\"options\":[{\"label\":\"Red\",\"description\":\"the first\"},{\"label\":\"Blue\",\"description\":\"the second\"}]}]}}}"}` + "\n",
+	))
+	if !c.IsV2() {
+		t.Fatal("expected IsV2() true after session row with busy")
+	}
+	open := c.OpenTool()
+	if open == nil {
+		t.Fatal("expected OpenTool() for running question")
+	}
+	if open.Name != "AskUserQuestion" || open.Done || open.Detail != "Which one should it be?" {
+		t.Fatalf("open question tool = %+v", open)
+	}
+	if len(open.Asks) != 1 || open.Asks[0].Header != "Pick" || open.Asks[0].Question != "Which one should it be?" || !open.Asks[0].Multi {
+		t.Fatalf("open.Asks = %+v", open.Asks)
+	}
+	if len(open.Asks[0].Options) != 2 || open.Asks[0].Options[0].Label != "Red" || open.Asks[0].Options[0].Description != "the first" || open.Asks[0].Options[1].Label != "Blue" || open.Asks[0].Options[1].Description != "the second" {
+		t.Fatalf("open.Asks[0].Options = %+v", open.Asks[0].Options)
+	}
+
+	// Completing the question clears OpenTool while preserving Asks on the entry.
+	c.Feed([]byte(
+		`{"k":"p","id":"prt_000020000","m":"msg_00002","c":20,"u":40,"d":"{\"type\":\"tool\",\"tool\":\"question\",\"callID\":\"call_q1\",\"state\":{\"status\":\"completed\",\"input\":{\"questions\":[{\"header\":\"Pick\",\"question\":\"Which one should it be?\",\"multiple\":true,\"options\":[{\"label\":\"Red\",\"description\":\"the first\"},{\"label\":\"Blue\",\"description\":\"the second\"}]}]},\"output\":\"Red\"}}"}` + "\n",
+	))
+	if got := c.OpenTool(); got != nil {
+		t.Fatalf("expected OpenTool() nil after completion, got %+v", got)
+	}
+	es := c.Since(0)
+	if len(es) != 2 || len(es[1].Parts) != 1 || es[1].Parts[0].Tool == nil || len(es[1].Parts[0].Tool.Asks) != 1 {
+		t.Fatalf("expected completed AskUserQuestion to preserve Asks: %+v", es)
+	}
+
+	// Reverted or interrupted turns must not leak an earlier unfinished tool into OpenTool.
+	c2 := NewOpenCode()
+	c2.Feed([]byte(
+		`{"k":"s","title":"Aborted","busy":true}` + "\n" +
+			`{"k":"m","id":"msg_00010","c":10,"u":15,"o":1,"np":1,"d":"{\"role\":\"assistant\",\"time\":{\"created\":10},\"error\":{\"name\":\"MessageAbortedError\"}}"}` + "\n" +
+			`{"k":"p","id":"prt_000100000","m":"msg_00010","c":10,"u":15,"d":"{\"type\":\"tool\",\"tool\":\"shell\",\"callID\":\"call_s1\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"sleep 10\"}}}"}` + "\n",
+	))
+	if got := c2.OpenTool(); got != nil {
+		t.Fatalf("aborted turn with RoleNote must not report OpenTool, got %+v", got)
+	}
+
+	// Words of its after a call still marked running: it went on, nothing held.
+	c3 := NewOpenCode()
+	c3.Feed([]byte(
+		`{"k":"s","title":"Went on","busy":true}` + "\n" +
+			`{"k":"m","id":"msg_00020","c":10,"u":10,"o":1,"np":1,"d":"{\"role\":\"user\",\"time\":{\"created\":10}}"}` + "\n" +
+			`{"k":"p","id":"prt_000200000","m":"msg_00020","c":10,"u":10,"d":"{\"type\":\"text\",\"text\":\"make it\"}"}` + "\n" +
+			`{"k":"m","id":"msg_00021","c":20,"u":30,"o":2,"np":2,"d":"{\"role\":\"assistant\",\"time\":{\"created\":20}}"}` + "\n" +
+			`{"k":"p","id":"prt_000210000","m":"msg_00021","c":20,"u":25,"d":"{\"type\":\"tool\",\"tool\":\"shell\",\"callID\":\"call_s2\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"touch x\"}}}"}` + "\n",
+	))
+	if got := c3.OpenTool(); got == nil || got.Done {
+		t.Fatalf("running call as the last part: want it open, got %+v", got)
+	}
+	c3.Feed([]byte(
+		`{"k":"p","id":"prt_000210001","m":"msg_00021","c":26,"u":30,"d":"{\"type\":\"text\",\"text\":\"after the permission\"}"}` + "\n",
+	))
+	if got := c3.OpenTool(); got != nil {
+		t.Fatalf("words after the call: want nothing open, got %+v", got)
+	}
+}

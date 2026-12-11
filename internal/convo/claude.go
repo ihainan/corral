@@ -4488,6 +4488,7 @@ func asksOf(input json.RawMessage) []Ask {
 			Header      string `json:"header"`
 			Question    string `json:"question"`
 			MultiSelect bool   `json:"multiSelect"`
+			Multiple    bool   `json:"multiple"`
 			Options     []struct {
 				Label       string `json:"label"`
 				Description string `json:"description"`
@@ -4506,7 +4507,7 @@ func asksOf(input json.RawMessage) []Ask {
 			}
 			break
 		}
-		a := Ask{Header: clip(q.Header, maxMeta), Multi: q.MultiSelect}
+		a := Ask{Header: clip(q.Header, maxMeta), Multi: q.MultiSelect || q.Multiple}
 		var cutQ bool
 		a.Question, cutQ = cut(clean(q.Question), maxAskText)
 		a.Cut = cutQ || len(q.Options) > maxOptions

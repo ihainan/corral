@@ -1465,17 +1465,25 @@ func (tr *tmuxSessionTracker) markSeen(paneID string) ([]byte, bool) {
 	return tr.rebuildSummaryLocked()
 }
 
-func (tr *tmuxSessionTracker) noteConvoStatus(paneID string, pid, start int64, status, waitingFor string, now time.Time) ([]byte, bool) {
+// noteConvoStatus records the live conversation's status for paneID's agent;
+// the next scan takes it up. It reports whether the agent began or stopped
+// waiting for the person, so the caller can scan now rather than leave the
+// row blocked (or not yet blocked) for up to a scan interval.
+func (tr *tmuxSessionTracker) noteConvoStatus(paneID string, pid, start int64, status, waitingFor string, now time.Time) bool {
 	st := tr.panes[paneID]
 	if st == nil || st.pid != pid || st.start != start {
-		return nil, false
+		return false
+	}
+	prev := st.convoStatus
+	if st.convoPID != pid || st.convoStart != start {
+		prev = ""
 	}
 	st.convoStatus = status
 	st.convoWaitingFor = waitingFor
 	st.convoAt = now
 	st.convoPID = pid
 	st.convoStart = start
-	return nil, false
+	return prev != status && (prev == "waiting" || status == "waiting")
 }
 
 func (tr *tmuxSessionTracker) suppressDoneLocked(paneID string, round int64) ([]byte, bool, bool) {
@@ -2749,16 +2757,24 @@ func (m *tmuxWatchManager) noteConvoStatus(sess *term.Session, paneID string, pi
 	now := m.now()
 	w.mu.Lock()
 	ws := w.sessions[sess.ID]
+	flipped := false
 	if ws != nil && ws.tracker != nil {
-		ws.tracker.noteConvoStatus(paneID, pid, start, status, waitingFor, now)
+		flipped = ws.tracker.noteConvoStatus(paneID, pid, start, status, waitingFor, now)
 		for id, peer := range w.sessions {
 			if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
 				continue
 			}
-			peer.tracker.noteConvoStatus(paneID, pid, start, status, waitingFor, now)
+			if peer.tracker.noteConvoStatus(paneID, pid, start, status, waitingFor, now) {
+				flipped = true
+			}
 		}
 	}
 	w.mu.Unlock()
+	// (A question answered, or one just put: the sidebar and the composer's
+	// "answer it first" follow now, not at the next scan up to 5s on.)
+	if flipped {
+		w.nudge()
+	}
 }
 
 type tmuxPaneCacheState int

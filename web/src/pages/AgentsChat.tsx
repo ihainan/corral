@@ -1589,6 +1589,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               convoWorkingSince: overlay.convoWorkingSince,
               convoExited: overlay.exited,
               convoExitedAt: overlay.exitedAt,
+              tmux: e!.s.persistence === 'tmux',
             })
             const endedForRow = overlay.endedCmds
             const rowUnavailable = r.lost || r.reconnecting
@@ -3111,6 +3112,7 @@ function buildAgentListRows(opts: {
         convoWorkingSince: overlay.convoWorkingSince,
         convoExited: overlay.exited,
         convoExitedAt: overlay.exitedAt,
+        tmux: e.s.persistence === 'tmux',
       })
       const rawSt = rec.sideStatus
       const bg = rec.bg
@@ -3450,6 +3452,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoWorkingSince,
       convoExited: convoEndedExited,
       convoExitedAt: convoEndedExitedAt,
+      tmux: cur.s.persistence === 'tmux',
     })
   }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt])
   // What the bar says of it: reconciled from the shared summary row (both herdr
@@ -3740,8 +3743,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (Claude Code's and Devin's, their process known: through the conversation,
   // which checks on the host, right before the keys, that this process still
   // waits for an answer on the screen shown (and for Devin, its session lock);
-  // Codex/Agy in tmux likewise. Another agent in herdr: herdr's.)
-  const viaConvo = !!convo.bind && (convo.bind.agent === 'claude' || convo.bind.agent === 'devin' ? !herdr || convo.bind.pane === row?.a.pane_id : (convo.bind.agent === 'codex' || convo.bind.agent === 'agy') && !herdr)
+  // Codex/Agy/OpenCode in tmux likewise. Another agent in herdr: herdr's.)
+  const viaConvo = !!convo.bind && (convo.bind.agent === 'claude' || convo.bind.agent === 'devin' ? !herdr || convo.bind.pane === row?.a.pane_id : (convo.bind.agent === 'codex' || convo.bind.agent === 'agy' || convo.bind.agent === 'opencode') && !herdr)
   // What the log says it asks: the agent's last row, where that is a
   // question of Claude Code's or a plan not come back (anything after it,
   // a message of the person's above all: none).
@@ -3776,7 +3779,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // made out, its terminal here as it is — not its screen as words.)
       const b = convo.bind
       if (to && !to.live && b && (b.agent === 'opencode' || b.agent === 'agy' || b.agent === 'devin') && (!herdr || b.pane === row?.a.pane_id)) {
-        to = { ...to, live: { sid, press: () => ({ pane: b.pane, pid: b.pid, start: b.start, session: b.session }) } }
+        to = { ...to, live: { sid, allowPty: herdr, press: () => ({ pane: b.pane, pid: b.pid, start: b.start, session: b.session }) } }
       }
       // (The host it runs on, for the card's offer of Claude Code's question hook
       // there — terminal/askHook.tsx: only for one whose log is read, so found
