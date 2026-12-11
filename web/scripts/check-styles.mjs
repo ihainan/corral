@@ -229,3 +229,30 @@ if (segFailures.length) {
   process.exit(1)
 }
 console.log('styles: .seg modifiers with flex: none / 0 0 auto set width: auto')
+
+// Layout boxes that hold focusable controls clip with `overflow: clip`, never
+// `hidden`: a hidden box is still scrolled by the browser when focus or
+// scrollIntoView lands past its edge, and with no scrollbar nothing brings it
+// back — the status bar's first mark pushed out (11-23); the whole agent pane
+// slid up under the tab bar, the Files panel's head and tools out of sight (12-11).
+const CLIPPED = ['.agent-pane-view', '.agent-group-slot', '.convo-side', '.wb-status-left']
+const sheets = ['app.css', 'terminal.css'].map((f) => ({ f, css: readFileSync(join(web, 'src/styles', f), 'utf8') }))
+const hiddenBoxes = []
+for (const sel of CLIPPED) {
+  const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // The rule whose whole selector is this class (its base rule): its body must not say overflow: hidden.
+  const re = new RegExp('(^|\\n)\\s*' + esc + '\\s*\\{([^}]*)\\}', 'g')
+  let found = false
+  for (const { f, css } of sheets) {
+    for (const m of css.matchAll(re)) {
+      found = true
+      if (/overflow(-[xy])?\s*:\s*hidden/.test(m[2])) hiddenBoxes.push(`${f}: ${sel} uses overflow: hidden — use overflow: clip`)
+    }
+  }
+  if (!found) hiddenBoxes.push(`${sel}: base rule not found (renamed? update CLIPPED in check-styles.mjs)`)
+}
+if (hiddenBoxes.length) {
+  console.error(hiddenBoxes.join('\n'))
+  process.exit(1)
+}
+console.log('styles: layout boxes holding controls clip, not hide')
