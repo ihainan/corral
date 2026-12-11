@@ -20,8 +20,9 @@ const i18n = await loadTs('../src/i18n.ts')
 const order = await loadTs('../src/terminal/agentOrder.ts')
 const side = await loadTs('../src/terminal/sideState.ts')
 
-const { rowTasks } = order
+const { rowTasks, showWhenParentCollapsed } = order
 const {
+  collapsedParentCounts,
   isActiveSubagentRow,
   liveRowCmds,
   parentChildCounts,
@@ -551,6 +552,121 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
   assert.ok(convoSrc.includes('{sub.count > 0 && <span>{sub.count}</span>}'), 'accessible fold pill must omit number when count is 0')
   assert.ok(cssSrc.includes('.convo-list-kids.is-icon-only'), 'terminal.css must style icon-only flat fold pill')
   assert.ok(cssSrc.includes('.convo-list-subpill.is-icon-only'), 'terminal.css must style icon-only accessible fold pill')
+}
+
+// 8. Collapsed parent pill count, dot, and toggle labels match ONLY hidden items
+//    (never contradicting exposed working/done/blocked/current subagent rows)
+{
+  const makeChild = (partial) => ({ where: '', status: 'idle', current: false, onPick: () => {}, ...partial })
+
+  // 8a. 1 working + 1 done exposed, 2 idle hidden, 0 bg tasks -> count=0, no dot, "Expand 2 idle subagents"
+  {
+    const kids = [
+      makeChild({ key: 'w1', status: 'working' }),
+      makeChild({ key: 'd1', status: 'done' }),
+      makeChild({ key: 'i1', status: 'idle' }),
+      makeChild({ key: 'i2', status: 'idle' }),
+    ]
+    const hidden = kids.filter((k) => !showWhenParentCollapsed(k))
+    assert.deepEqual(hidden.map((k) => k.key), ['i1', 'i2'])
+    const { counts, dot } = collapsedParentCounts({}, hidden, [])
+    assert.equal(counts.count, 0)
+    assert.equal(counts.idleSubagentCount, 2)
+    assert.equal(dot, '')
+    i18n.setLang('zh-CN')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: '展开 2 个空闲子智能体',
+      title: '展开 2 个空闲子智能体',
+    })
+    i18n.setLang('en')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: 'Expand 2 idle subagents',
+      title: 'Expand 2 idle subagents',
+    })
+  }
+
+  // 8b. 1 blocked + 1 working exposed, 1 idle + 2 running cmds + 1 ended cmd hidden -> count=2, working dot (NOT blocked!)
+  {
+    const kids = [
+      makeChild({ key: 'b1', status: 'blocked', liveStatus: 'blocked' }),
+      makeChild({ key: 'w1', status: 'working' }),
+      makeChild({ key: 'i1', status: 'idle' }),
+    ]
+    const hiddenTasks = [
+      { kind: 'cmd', id: 'c1', name: 'Watch 1', live: true },
+      { kind: 'cmd', id: 'c2', name: 'Watch 2', live: true },
+      { kind: 'cmd', id: 'e1', name: 'Ended 1', live: false, status: 'done', code: 0 },
+    ]
+    const hidden = kids.filter((k) => !showWhenParentCollapsed(k))
+    const { counts, dot } = collapsedParentCounts({ tasks: hiddenTasks }, hidden, hiddenTasks)
+    assert.equal(counts.count, 2, 'only the 2 hidden running cmds are counted')
+    assert.equal(dot, 'working', 'blocked child is already exposed, so dot reflects hidden working cmds')
+    i18n.setLang('zh-CN')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: '展开 2 条运行中的命令',
+      title: '后台命令 2',
+    })
+    i18n.setLang('en')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: 'Expand 2 running commands',
+      title: '2 background commands',
+    })
+  }
+
+  // 8c. All children exposed (2 working + 1 done, 0 idle, 0 bg tasks) -> count=0, no dot, generic toggle label (NEVER "0 sub")
+  {
+    const kids = [
+      makeChild({ key: 'w1', status: 'working' }),
+      makeChild({ key: 'w2', status: 'working' }),
+      makeChild({ key: 'd1', status: 'done' }),
+    ]
+    const hidden = kids.filter((k) => !showWhenParentCollapsed(k))
+    assert.deepEqual(hidden, [])
+    const { counts, dot } = collapsedParentCounts({}, hidden, [])
+    assert.equal(counts.count, 0)
+    assert.equal(dot, '')
+    i18n.setLang('zh-CN')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: '展开或折叠子智能体',
+      title: '展开或折叠子智能体',
+    })
+    i18n.setLang('en')
+    assert.deepEqual(parentToggleLabels(counts, true, i18n.t), {
+      ariaLabel: 'Toggle child agents',
+      title: 'Toggle child agents',
+    })
+  }
+
+  // 8d. 1 unseen failed (done + failed) exposed + 1 viewed failed (idle + failed) hidden -> label says 1 failed subagent (NOT 2)
+  {
+    const kids = [
+      makeChild({ key: 'f-unseen', status: 'done', failed: 'rate_limit' }),
+      makeChild({ key: 'f-seen', status: 'idle', failed: 'timeout' }),
+    ]
+    const hidden = kids.filter((k) => !showWhenParentCollapsed(k))
+    assert.deepEqual(hidden.map((k) => k.key), ['f-seen'])
+    const { counts, dot } = collapsedParentCounts({}, hidden, [])
+    assert.equal(counts.count, 0)
+    assert.equal(counts.failedSubagentCount, 1)
+    assert.equal(dot, '')
+    i18n.setLang('zh-CN')
+    assert.equal(parentToggleLabels(counts, true, i18n.t).ariaLabel, '展开 1 个失败的子智能体')
+    i18n.setLang('en')
+    assert.equal(parentToggleLabels(counts, true, i18n.t).ariaLabel, 'Expand 1 failed subagent')
+  }
+
+  // 8e. 1 working subagent exposed + 1 running CLI + 1 running cmd hidden -> count=2, dot='working'
+  {
+    const kids = [makeChild({ key: 'w1', status: 'working' })]
+    const hiddenTasks = [
+      { kind: 'agent', id: 'cli-1', name: 'Codex', agent: 'codex', live: true },
+      { kind: 'cmd', id: 'c1', name: 'Dev', live: true },
+    ]
+    const hidden = kids.filter((k) => !showWhenParentCollapsed(k))
+    const { counts, dot } = collapsedParentCounts({ tasks: hiddenTasks }, hidden, hiddenTasks)
+    assert.equal(counts.count, 2)
+    assert.equal(dot, 'working')
+  }
 }
 
 console.log('test-parent-chip-count: ok')

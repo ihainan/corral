@@ -13,7 +13,7 @@ export interface OrderOpts {
   pinFixed?: boolean
   nestChildren?: boolean
   // Optional collapsed parent keys: used by listOrder so Alt+Up/Down follows
-  // the exact visible projection (keeping current and live-blocked rows visible).
+  // the exact visible projection (keeping rows matched by showWhenParentCollapsed visible).
   collapsedParents?: Set<string> | string[]
   // Optional parent keys whose folded idle children are expanded (in memory for the current conversation).
   expandedIdleParents?: ReadonlySet<string> | readonly string[]
@@ -425,11 +425,12 @@ export function rowFailedOf(
   return (!r.lost && !r.reconnecting && r.bg !== 'stale' && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle/ended child row folding under an expanded parent: ALL idle/done/failed
-// non-current, non-split, non-pinned, non-working, non-blocked subagent
-// children and ALL ended (including failed, non-open) background tasks fold
-// immediately into one expandable row (keep 0 outside), surfacing failure
-// counts on the fold row.
+// Idle/ended child row folding under an expanded parent: ALL seen idle
+// (including viewed failed) non-current, non-split, non-pinned, non-working,
+// non-blocked subagent children and ALL ended (including failed, non-open)
+// background tasks fold immediately into one expandable row (keep 0 outside),
+// surfacing failure counts on the fold row. Unseen finished (`done`, including
+// unseen failed) subagent rows stay visible outside the fold until viewed.
 export const IDLE_CHILDREN_KEEP = 0
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
@@ -438,8 +439,23 @@ export function isFoldableIdleChild(r: ConvoListRow): boolean {
   if (r.current || r.inSplit || pinned(r)) return false
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
   if (working(r) || hasRunningBgWork(r)) return false
-  const st = groupStatus(r)
-  return st === 'idle' || st === 'done'
+  return groupStatus(r) === 'idle'
+}
+
+// Children kept visible beneath a collapsed parent: current, in-split,
+// waiting for the user (live-blocked), actively working (matching the parent
+// working-indicator predicate), or finished-and-unseen (`done`, including
+// unseen failed turns). Seen idle children stay hidden until expanded.
+export function showWhenParentCollapsed(r: ConvoListRow): boolean {
+  return (
+    r.current ||
+    !!r.inSplit ||
+    isLiveBlocked(r) ||
+    r.status === 'working' ||
+    !!r.cmds ||
+    hasRunningBgWork(r) ||
+    isDone(r)
+  )
 }
 
 const rowFoldRecency = (r: ConvoListRow): number =>
@@ -1275,7 +1291,7 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
       const r = list[i]
       if (seen.has(r.key)) continue
       if (r.nestDepth === 1) {
-        if (collapsed && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !r.current && !r.inSplit && !isLiveBlocked(r)) {
+        if (collapsed && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !showWhenParentCollapsed(r)) {
           continue
         }
         seen.add(r.key)
@@ -1294,7 +1310,7 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
       if (isParentCollapsed) {
         for (const k of kids) {
           if (seen.has(k.key)) continue
-          if (!k.current && !k.inSplit && !isLiveBlocked(k)) continue
+          if (!showWhenParentCollapsed(k)) continue
           seen.add(k.key)
           out.push({ kind: 'row', key: k.key, row: k })
         }
@@ -1322,7 +1338,7 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
 
 // The agents in their visible order on the list (for the list, the switcher and
 // Alt+Up/Down alike), deduplicated by key and respecting collapsedParents and
-// folded idle children while always keeping current and live-blocked rows reachable.
+// folded idle children while always keeping rows matching showWhenParentCollapsed reachable.
 export function listOrder(rows: ConvoListRow[], opts?: OrderOpts): ConvoListRow[] {
   const out: ConvoListRow[] = []
   for (const entry of visibleNavEntries(rows, opts)) {

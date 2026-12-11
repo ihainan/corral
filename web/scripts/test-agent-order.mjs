@@ -12,12 +12,14 @@ const mod = await import(`data:text/javascript;base64,${Buffer.from(outputText).
 const {
   buildAgentGroups,
   isChildCompleted,
+  isFoldableChildEntry,
   isFoldableIdleChild,
   listOrder,
   normalizeProjectPath,
   projectLabels,
   reorderPinned,
   rowFailedOf,
+  showWhenParentCollapsed,
   splitIdleChildEntries,
   splitIdleChildren,
   visibleNavEntries,
@@ -144,12 +146,17 @@ assert.equal(labels.get('~'), '~')
   assert.equal(nested[0].rows[3].viaParentTitle, 'Worker 1')
   assert.deepEqual(nested[1].rows.map((r) => r.key), ['solo'])
 
-  // Collapsed parent hides non-current non-blocked children in listOrder,
-  // while keeping live-blocked (c3) and current (c2) children visible under p.
+  // Collapsed parent hides seen idle children in listOrder,
+  // while keeping live-blocked (c3), working (c1), and current (c2) children visible under p.
   const withCurrentKid = rows.map((r) => (r.key === 'c2' ? { ...r, current: true } : r))
   assert.deepEqual(
     listOrder(withCurrentKid, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
-    ['p', 'c3', 'c2', 'solo'],
+    ['p', 'c3', 'c1', 'c2', 'solo'],
+  )
+  // Without current on c2, idle c2 is hidden while blocked c3 and working c1 remain visible.
+  assert.deepEqual(
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
+    ['p', 'c3', 'c1', 'solo'],
   )
 
   // Opt-out (nestChildren: false) restores completely flat grouping.
@@ -467,6 +474,96 @@ assert.equal(labels.get('~'), '~')
     spClickC1.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
     ['c1'],
     'no folded siblings or ended commands may pop out when an idle child becomes current',
+  )
+}
+
+// 17. Scheme B+C: unseen done subagents stay unfolded/visible until viewed (idle);
+//     collapsed parents keep working, done, blocked, current, and inSplit children visible.
+{
+  const blockedKid = row({ key: 'k-blk', title: 'Blocked', status: 'blocked', liveStatus: 'blocked', parentKey: 'p', createdAt: 10 })
+  const workingKid = row({ key: 'k-wrk', title: 'Working', status: 'working', parentKey: 'p', createdAt: 20 })
+  const cmdsKid = row({ key: 'k-cmd', title: 'With Cmds', status: 'idle', cmds: { n: 1, list: [{ task: 't1', title: 'pnpm dev' }] }, parentKey: 'p', createdAt: 30 })
+  const bgKid = row({ key: 'k-bg', title: 'With Bg', status: 'idle', bg: 'running', parentKey: 'p', createdAt: 40 })
+  const doneKid = row({ key: 'k-done', title: 'Unseen Done', status: 'done', parentKey: 'p', createdAt: 50 })
+  const doneFailKid = row({ key: 'k-done-fail', title: 'Unseen Failed', status: 'done', failed: 'rate_limit', parentKey: 'p', createdAt: 60 })
+  const currentKid = row({ key: 'k-cur', title: 'Current Idle', status: 'idle', current: true, parentKey: 'p', createdAt: 70 })
+  const splitKid = row({ key: 'k-split', title: 'Split Idle', status: 'idle', inSplit: true, parentKey: 'p', createdAt: 80 })
+  const idleKid = row({ key: 'k-idle', title: 'Seen Idle', status: 'idle', parentKey: 'p', createdAt: 90 })
+  const idleFailKid = row({ key: 'k-idle-fail', title: 'Seen Failed', status: 'idle', failed: 'timeout', parentKey: 'p', createdAt: 100 })
+  const lostIdleKid = row({
+    key: 'k-lost-idle',
+    title: 'Lost Idle',
+    status: 'unknown',
+    lastStatus: 'idle',
+    lost: true,
+    tasks: [{ kind: 'cmd', id: 'stale-live', name: 'stale', live: true }],
+    parentKey: 'p',
+    createdAt: 110,
+  })
+
+  // showWhenParentCollapsed matches working/cmds/bg, done (normal & failed), blocked, current, inSplit; excludes idle & viewed-failed.
+  for (const k of [blockedKid, workingKid, cmdsKid, bgKid, doneKid, doneFailKid, currentKid, splitKid]) {
+    assert.equal(showWhenParentCollapsed(k), true, `${k.key} must stay visible when parent is collapsed`)
+    assert.equal(isFoldableIdleChild(k), false, `${k.key} must not fold when parent is expanded`)
+    assert.equal(isFoldableChildEntry({ kind: 'row', row: k }), false, `${k.key} entry must not fold`)
+  }
+  for (const k of [idleKid, idleFailKid, lostIdleKid]) {
+    assert.equal(showWhenParentCollapsed(k), false, `${k.key} must hide when parent is collapsed`)
+    assert.equal(isFoldableIdleChild(k), true, `${k.key} must fold when parent is expanded`)
+    assert.equal(isFoldableChildEntry({ kind: 'row', row: k }), true, `${k.key} entry must fold`)
+  }
+
+  const allRows = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    blockedKid,
+    workingKid,
+    cmdsKid,
+    bgKid,
+    doneKid,
+    doneFailKid,
+    currentKid,
+    splitKid,
+    idleKid,
+    idleFailKid,
+  ]
+
+  // Expanded parent: done & doneFail stay visible; idle & idleFail fold into idle-fold:2.
+  const expandedNav = visibleNavEntries(allRows, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(
+    expandedNav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
+    ['p', 'k-blk', 'k-wrk', 'k-cmd', 'k-bg', 'k-done', 'k-done-fail', 'k-cur', 'k-split', 'fold:2'],
+  )
+
+  // Collapsed parent: working/cmds/bg, done/doneFail, blocked, current, inSplit stay visible; idle & idleFail hidden (no idle-fold row).
+  const collapsedNav = visibleNavEntries(allRows, {
+    group: 'status',
+    sort: 'recent',
+    nestChildren: true,
+    collapsedParents: ['p'],
+  })
+  assert.deepEqual(
+    collapsedNav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
+    ['p', 'k-blk', 'k-wrk', 'k-cmd', 'k-bg', 'k-done', 'k-done-fail', 'k-cur', 'k-split'],
+  )
+
+  // Lifecycle: once k-done and k-done-fail are viewed, they become idle and return to folding / hiding.
+  const afterViewed = allRows.map((r) =>
+    r.key === 'k-done' || r.key === 'k-done-fail' ? { ...r, status: 'idle' } : r,
+  )
+  const expandedAfterView = visibleNavEntries(afterViewed, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(
+    expandedAfterView.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
+    ['p', 'k-blk', 'k-wrk', 'k-cmd', 'k-bg', 'k-cur', 'k-split', 'fold:4'],
+  )
+  const collapsedAfterView = visibleNavEntries(afterViewed, {
+    group: 'status',
+    sort: 'recent',
+    nestChildren: true,
+    collapsedParents: ['p'],
+  })
+  assert.deepEqual(
+    collapsedAfterView.map((e) => e.key),
+    ['p', 'k-blk', 'k-wrk', 'k-cmd', 'k-bg', 'k-cur', 'k-split'],
   )
 }
 
