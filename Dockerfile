@@ -28,16 +28,16 @@ RUN case "${RELEASE}" in ''|*[!0-9]*) echo "RELEASE build-arg must be a positive
  && /corrald/linux-${BUILDARCH}/corrald manifest --bind-dir /corrald > /corrald/manifest.json
 
 # Download and SHA-256 verify pinned official herdr binaries for one-click host installation.
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS herdr
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS herdr
 RUN apk add --no-cache curl ca-certificates
 COPY scripts/fetch-herdr.sh /tmp/fetch-herdr.sh
 RUN sh /tmp/fetch-herdr.sh --out /herdr
 
 # The image's user, time zones and data folder, made here too (files only).
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS root
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS root
 RUN apk add --no-cache tzdata && adduser -D -H -u 10001 corral && install -d -m 0700 -o corral -g corral /data
 
-FROM alpine:3.24
+FROM alpine:3.25
 COPY --from=root /etc/passwd /etc/group /etc/
 COPY --from=root /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=root --chown=10001:10001 /data /data
