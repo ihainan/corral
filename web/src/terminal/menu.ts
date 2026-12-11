@@ -4,7 +4,6 @@ import {
   isDecorativeLine,
   isPreviewCutLine,
   isScrollHint,
-  isSolidPureRule,
   isSolidRuleLine,
   isStatusFooterLine,
   isUnindentedSolidPureRule,

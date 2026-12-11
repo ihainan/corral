@@ -1588,7 +1588,7 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	return false
 }
 
-// containsBoundedPath is containsBoundedToken for a path in a sentence
+// containsBoundedPath reports a path in a sentence
 // ("Do you want to create notes.md?"): a path may itself hold ":", "(" and
 // the like, so only a space, a newline, a quote or the sentence's closing
 // "?" ends it.
@@ -1607,34 +1607,6 @@ func containsBoundedPath(haystack, needle string) bool {
 		right := end == len(haystack) || strings.ContainsRune(" \t\n`\"'", rune(haystack[end])) ||
 			(haystack[end] == '?' && strings.TrimSpace(haystack[end+1:]) == "")
 		if left && right {
-			return true
-		}
-		offset = pos + 1
-	}
-}
-
-func containsBoundedToken(haystack, needle string) bool {
-	if needle == "" || haystack == "" {
-		return false
-	}
-	isBound := func(b byte) bool {
-		switch b {
-		case ' ', '\t', '\n', '?', '!', ',', ';', ':', '(', ')', '[', ']', '`', '"', '\'':
-			return true
-		}
-		return false
-	}
-	offset := 0
-	for {
-		idx := strings.Index(haystack[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		leftOK := pos == 0 || isBound(haystack[pos-1])
-		end := pos + len(needle)
-		rightOK := end == len(haystack) || isBound(haystack[end])
-		if leftOK && rightOK {
 			return true
 		}
 		offset = pos + 1
@@ -1684,23 +1656,10 @@ func isReviewBulletLine(s string) bool {
 	return false
 }
 
-// reassembleReviewEntries groups wrapped lines of each question in a Claude
-// "Review your answers" summary so long questions wrapped across multiple rows
-// match without requiring the full question to fit on a single screen row.
-func reassembleReviewEntries(lines []string) []string {
-	groups := reviewEntryRows(lines)
-	entries := make([]string, 0, len(groups))
-	for _, g := range groups {
-		if joined := joinSmartWrapped(g); joined != "" {
-			entries = append(entries, joined)
-		}
-	}
-	return entries
-}
-
-// reviewEntryRows is reassembleReviewEntries before the rows are joined: each
-// question's screen rows, gutter and bullet removed, so a comparison can tell a
-// space dropped at a row break from one that is really missing.
+// reviewEntryRows groups the rows of each question in a Claude "Review your
+// answers" summary: each question's screen rows, gutter and bullet removed, so
+// a comparison can tell a space dropped at a row break from one that is
+// really missing.
 func reviewEntryRows(lines []string) [][]string {
 	var groups [][]string
 	var cur []string
@@ -1725,25 +1684,6 @@ func reviewEntryRows(lines []string) [][]string {
 	}
 	flush()
 	return groups
-}
-
-// truncatedQuestionMatches checks whether shownNorm represents an ellipsis-
-// truncated rendering ("…" or "...") of wantNorm.
-func truncatedQuestionMatches(shownNorm, wantNorm string) bool {
-	s := stripReviewBulletPrefix(shownNorm)
-	var prefix string
-	switch {
-	case strings.HasSuffix(s, "…"):
-		prefix = strings.TrimSpace(strings.TrimSuffix(s, "…"))
-	case strings.HasSuffix(s, "..."):
-		prefix = strings.TrimSpace(strings.TrimSuffix(s, "..."))
-	default:
-		return false
-	}
-	if len([]rune(prefix)) < 8 {
-		return false
-	}
-	return strings.HasPrefix(wantNorm, prefix)
 }
 
 // askSpaceKey collapses every run of white space (newlines included) to one

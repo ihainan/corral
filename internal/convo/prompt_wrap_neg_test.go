@@ -105,7 +105,7 @@ func TestUncertainWidthNeverWrapped(t *testing.T) {
 	if !boxWrapMatches(one, "echo 🇯🇵 ok") {
 		t.Fatal("on one row the value is compared as is")
 	}
-	zw := "echo a​" + strings.Repeat("b", 80)
+	zw := "echo a\u200b" + strings.Repeat("b", 80)
 	box = wrapBox{Lines: gutterRows(wrapRows(zw, 57, wrapKeep)), Cols: 60, Version: "2.1.345"}
 	if boxWrapMatches(box, zw) {
 		t.Fatal("a zero-width character's width differs between terminals")
