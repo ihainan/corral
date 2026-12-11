@@ -616,7 +616,9 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		clippedScreen := strings.Join([]string{
 			` │ for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";`,
 			` │ seen[q$x]=1; else seen[q$x]=; fi; done; echo done`,
-			`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
+			// The rule spans the screen, as Claude Code draws it; the command
+			// rows fit inside it, so each row is one line of the command.
+			`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
 			``,
 			` │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous`,
 			` │ removal. Read the command, and don't go ahead if you can't tell what it does.`,

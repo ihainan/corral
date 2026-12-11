@@ -205,6 +205,7 @@ type semScreenEntry struct {
 	toolName           string
 	toolInput          json.RawMessage
 	toolCWD            string
+	toolVersion        string // Claude Code version on the tool_use row
 	contentMismatch    bool
 	releasedSubagentID string
 	logPath            string

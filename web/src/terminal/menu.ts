@@ -4,7 +4,6 @@ import {
   isDecorativeLine,
   isPreviewCutLine,
   isScrollHint,
-  isSolidPureRule,
   isSolidRuleLine,
   isStatusFooterLine,
   isUnindentedSolidPureRule,
@@ -1369,6 +1368,7 @@ export function codexOptions(labels: string[]): { label: string; desc?: string }
 // all), none for a mark put on the one before (not one beside it), else one.
 function cols(ch: string): number {
   if (/[\p{Mn}\p{Me}]/u.test(ch)) return 0 // (not a spacing mark, Mc: that takes its column)
+  if (/[\u200b-\u200f\u2060\ufeff]/u.test(ch)) return 0 // (zero-width space, joiners, marks)
   const c = ch.codePointAt(0)!
   if (c >= 0x1f1e6 && c <= 0x1f1ff) return 1 // (a flag's two halves, two columns between them)
   if (/\p{Emoji_Presentation}/u.test(ch)) return 2
@@ -1422,19 +1422,36 @@ function ruleAbove(lines: string[], top: number): number {
 }
 
 // A key hint: "esc to cancel", "Tab to amend", "↑/↓ to navigate",
-// "shift+tab to cycle"; a footer line is made of these alone, joined by "·".
-const footerHint = /^(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+to(?:\s+[\w-]+)*$/i
+// "shift+tab to cycle", "Tab/Arrow keys to navigate", "ctrl+x r to report
+// unwanted prompt": a key, a "/" alternative and "keys", or a chord's second
+// key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
+// alone, joined by "·".
+const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
+const footerHint = new RegExp(String.raw`^${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?\s+to(?:\s+[\w-]+)*$`, 'i')
 
 // lastFooter finds the last footer line (a wrapped one's second line
 // included) and returns the line after it.
 function lastFooter(lines: string[]): { end: number } | -1 {
+  // A footer wraps only when its next word does not fit on the row, so a
+  // short line under a footer that has room to spare ("Working tree clean")
+  // is not more of it. The screen is as wide as its rules (drawn across it),
+  // or, with none, at least its widest line.
+  let widest = 0
+  let ruleCols = 0
+  for (const l of lines) {
+    const w = textCols(l.trimEnd())
+    widest = Math.max(widest, w)
+    if (/^─{8,}$/.test(l.trim())) ruleCols = Math.max(ruleCols, w)
+  }
+  if (ruleCols > 0) widest = ruleCols
   for (let i = lines.length - 1; i >= 0; i--) {
     const t = lines[i].trim()
     if (!t) continue
     const segs = t.split(/\s+·\s+/)
     if (segs.every((s) => footerHint.test(s)) && segs.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
-    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel": a footer wrapped on a narrow screen.
-    if (i > 0 && /^[\w-]+$/.test(t)) {
+    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", or "Esc to cancel · ctrl+x r to
+    // report" / "unwanted prompt": a footer wrapped on a narrow screen.
+    if (i > 0 && /^[\w-]+(?:\s+[\w-]+)*$/.test(t) && textCols(lines[i - 1].trimEnd()) + 1 + textCols(t.split(/\s+/)[0]) > widest) {
       const prev = lines[i - 1].trim().split(/\s+·\s+/)
       const joined = [...prev.slice(0, -1), prev[prev.length - 1] + ' ' + t]
       if (prev.length > 1 && joined.every((s) => footerHint.test(s)) && joined.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
@@ -1447,10 +1464,16 @@ function lastFooter(lines: string[]): { end: number } | -1 {
 // and the status lines under it from the bottom of a screen with no key hints,
 // so its "❯" is not taken for a menu cursor and the status bar never reaches the card.
 function withoutInputBox(lines: string[]): string[] {
+  let widest = 0
+  for (const l of lines) widest = Math.max(widest, textCols(l.trimEnd()))
+  const fullRule = (l: string) => isUnindentedSolidPureRule(l) && textCols(l.trimEnd()) >= widest
   let last = lines.length - 1
   while (last >= 0 && lines[last].trim() === '') last--
   for (let i = last; i >= 1 && last - i <= 12; i--) {
-    if (/^\s*❯/.test(lines[i]) && isSolidPureRule(lines[i - 1]) && lines.slice(i + 1, i + 4).some(isSolidPureRule)) {
+    // (Its rules start at the left edge and span the screen; a rule drawn in a
+    // command is indented or narrower, so a "❯" line between those is the
+    // command's text, not the input box.)
+    if (/^\s*❯/.test(lines[i]) && fullRule(lines[i - 1]) && lines.slice(i + 1, i + 4).some(fullRule)) {
       let cut = i - 1
       while (cut > 0 && lines[cut - 1].trim() === '') cut--
       return lines.slice(0, cut)
@@ -1460,8 +1483,23 @@ function withoutInputBox(lines: string[]): string[] {
 }
 
 // textCols: the columns a terminal draws a line of text in.
+// A character sequence a terminal draws as one emoji: two joined by a
+// zero-width joiner, or one ended by the emoji variation selector or a skin
+// tone. It takes two columns, not the sum of its parts. A joiner joins only
+// when an emoji follows it: "☀" and a stray joiner, or a joiner and an accent,
+// is still one column.
+const emojiCluster = /\u200d\p{Extended_Pictographic}|\ufe0f|[\u{1f3fb}-\u{1f3ff}]/u
+const graphemes: Intl.Segmenter | null = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
+
 export function textCols(s: string): number {
   let n = 0
+  if (graphemes && /[\u200d\ufe0f\u{1f3fb}-\u{1f3ff}]/u.test(s)) {
+    for (const { segment } of graphemes.segment(s)) {
+      if (emojiCluster.test(segment) && /\p{Extended_Pictographic}/u.test(segment)) n += 2
+      else for (const ch of segment) n += cols(ch)
+    }
+    return n
+  }
   for (const ch of s) n += cols(ch)
   return n
 }

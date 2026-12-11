@@ -16,7 +16,7 @@ const toUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('b
 
 const decorUrl = toUrl(ts.transpileModule(readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'screenDecor.ts'), 'utf8'), opts).outputText)
 const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts'), 'utf8').replace("'./screenDecor'", `'${decorUrl}'`)
-const { promptRegionLines, promptRegion } = await import(toUrl(ts.transpileModule(menuSrc, opts).outputText))
+const { promptRegionLines, promptRegion, textCols } = await import(toUrl(ts.transpileModule(menuSrc, opts).outputText))
 
 const HINT = /\besc to (?:cancel|interrupt|go back)\b|\benter to (?:select|confirm|submit)\b/i
 const RULE = /^─{10,}\s*$/
@@ -73,4 +73,48 @@ assert.ok(checked >= 60, `only ${checked} screens had a prompt`)
   assert.ok(promptRegion(screen).found, 'a prompt is found')
   assert.ok(!promptRegion('just some output\nmore output').found, 'no prompt on a plain screen')
 }
+
+// Footers Claude Code draws with keys of more than one word must still end the
+// prompt there, so the status bar under them stays out of the card.
+{
+  const f = files.find((n) => n.includes('2.1.345-90x40-bash-short'))
+  const lines = readFileSync(join(screensDir, f), 'utf8').replace(/\s+$/, '').split('\n')
+  const foot = lines.findIndex((l) => /esc to cancel/i.test(l))
+  for (const hint of ['Enter to select · Tab/Arrow keys to navigate · Esc to cancel', 'Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt']) {
+    const screen = [...lines.slice(0, foot), '  ' + hint].join('\n')
+    const cols = Math.max(...lines.map((l) => [...l].length))
+    assert.equal(promptRegionLines(screen + statusTail(cols)).at(-1), '  ' + hint, `footer ${JSON.stringify(hint)} must end the prompt`)
+  }
+  // On a narrow screen the footer wraps after a key of more than one word: its
+  // second row is still the footer. (At 44 columns "report" no longer fits.)
+  {
+    const nf = files.find((n) => n.includes('2.1.345-44x40-bash-short'))
+    const nl = readFileSync(join(screensDir, nf), 'utf8').replace(/\s+$/, '').split('\n')
+    const nfoot = nl.findIndex((l) => /esc to cancel/i.test(l))
+    const narrowTail = ['', '─'.repeat(44), '❯ ', '─'.repeat(44), '  ? for shortcuts'].join('\n')
+    const screen = [...nl.slice(0, nfoot), ' Esc to cancel · Tab to amend · ctrl+x r to', ' report unwanted prompt'].join('\n')
+    assert.equal(promptRegionLines(screen + '\n' + narrowTail).at(-1), ' report unwanted prompt', 'a wrapped multi-word footer keeps its second row')
+  }
+  // A whole footer with room to spare does not go on to the line under it.
+  {
+    const screen = [...lines.slice(0, foot), '  Enter to select · Esc to cancel', '  Working tree clean'].join('\n')
+    assert.equal(promptRegionLines(screen).at(-1), '  Enter to select · Esc to cancel', 'a status line under a whole footer is not more of it')
+  }
+  // With no footer on the screen, a "❯" line between rules drawn inside the
+  // command (indented, narrower) is the command's text, not the input box.
+  const noFoot = lines.slice(0, foot)
+  const box = noFoot.findIndex((l) => l.trim() === 'make deploy')
+  const fake = [...noFoot.slice(0, box + 1), ' ' + '─'.repeat(30), ' ❯ x', ' ' + '─'.repeat(30), ...noFoot.slice(box + 1)]
+  const got = promptRegionLines(fake.join('\n'))
+  assert.ok(got.includes(' ❯ x'), 'a "❯" between rules inside the command must stay in the card')
+  assert.equal(got.at(-1), noFoot.at(-1), 'the prompt without a footer keeps its last line')
+}
+
+// Emoji drawn as one character take two columns, however many code points.
+assert.equal(textCols('👨‍👩‍👧'), 2, 'a ZWJ family is two columns')
+assert.equal(textCols('👍🏽'), 2, 'a skin-toned emoji is two columns')
+assert.equal(textCols('❤️'), 2, 'an emoji with the variation selector is two columns')
+assert.equal(textCols('ab中'), 4, 'plain and CJK text unchanged')
+assert.equal(textCols('a☀\u200d'), 2, 'a joiner with nothing after it joins nothing')
+assert.equal(textCols('a☀\u200d\u0301'), 2, 'a joiner and an accent join no emoji')
 console.log(`prompt region: ${checked} screens ok`)
