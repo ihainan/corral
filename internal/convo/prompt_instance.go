@@ -1398,6 +1398,14 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 		bodySrc = sem.SubjectBody
 	}
 	bodyLines := rawCommandLines(bodySrc)
+	if len(sem.BoxLines) > 0 {
+		// The box as drawn, blank lines inside it kept: the subject body
+		// drops them, which would let "a\nb" stand for a box showing a, a
+		// blank line and b.
+		if bl := boxBodyLines(sem.BoxLines); boxHasBlankRow(bl) {
+			bodyLines = bl
+		}
+	}
 	if commandLinesEqualExact(bodyLines, wantLines) {
 		return true
 	}
@@ -1405,6 +1413,12 @@ func bashPromptMatchesCommand(wantCmd, wantDesc string, sem *PromptSemantic) boo
 	// clipped at the top. When both upper and lower dashed rules are visible,
 	// the entire command body is framed on screen and must match verbatim.
 	if sem.TopClipped && !sem.SubjectHasBothRules && commandLinesMatchClippedTail(bodyLines, wantLines) {
+		return true
+	}
+	// Claude Code word-wraps a long command inside its box with real line
+	// breaks; match the box as drawn, wraps allowed only where a line ran out
+	// of room (prompt_wrap.go).
+	if len(sem.BoxLines) > 0 && boxWrapMatches(wrapBox{Lines: sem.BoxLines, Cols: sem.ScreenCols, TopClipped: sem.TopClipped && !sem.SubjectHasBothRules}, wantCmd) {
 		return true
 	}
 	// When no dashed rules frame the command, Claude Code may show the tool's
@@ -1445,7 +1459,9 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 		candidates = append(candidates, cleanWant)
 	}
 	if cwd != "" && filepath.IsAbs(cleanWant) && filepath.IsAbs(cwd) {
-		if rel, err := filepath.Rel(filepath.Clean(cwd), cleanWant); err == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
+		if rel, err := filepath.Rel(filepath.Clean(cwd), cleanWant); err == nil && rel != "" && rel != "." {
+			// Claude Code shows a path relative to the working directory,
+			// with "../" for one outside it ("../outside/notes.md").
 			candidates = append(candidates, rel)
 		}
 	}
@@ -1471,6 +1487,19 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 				return true
 			}
 		}
+		// On a short screen (and on every screen before 2.1.340 or so) Claude
+		// Code keeps a long path on one line by cutting its start:
+		// "…ark/configuration-reference.md", sometimes inside the file name
+		// ("…e-notification-channels-edit.md"). Accept the
+		// visible tail only when it is long enough to say something and the
+		// path it stands for really is longer.
+		if tail, ok := strings.CutPrefix(t, "…"); ok && len([]rune(strings.TrimSpace(tail))) >= wrapClippedMinCover {
+			for _, c := range candidates {
+				if len(c) > len(tail) && strings.HasSuffix(c, tail) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	subjLines := sem.RawSubjectLines
@@ -1479,6 +1508,22 @@ func filePromptMatchesPath(wantPath, cwd string, sem *PromptSemantic) bool {
 	}
 	for _, rawLine := range subjLines {
 		if matchesCand(rawLine) {
+			return true
+		}
+	}
+	// A path wider than the box wraps across lines, usually inside a word
+	// ("…/direct⏎ory/…"), and Read shows it as "Read(<path>)".
+	// Only the Read prompt draws its path as "Read(<path>)".
+	isRead := strings.HasPrefix(strings.ToLower(strings.TrimSpace(sem.ToolName)), "read")
+	var wants []string
+	for _, c := range candidates {
+		wants = append(wants, c)
+		if isRead {
+			wants = append(wants, "Read("+c+")")
+		}
+	}
+	for _, ls := range promptValueLines(sem) {
+		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, wants) {
 			return true
 		}
 	}
@@ -1808,6 +1853,22 @@ func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) boo
 			if strings.TrimSpace(t[len(labelPrefix):]) == wantNorm {
 				return true
 			}
+		}
+	}
+	// A long value wraps across lines: a URL inside a word, a query at its
+	// spaces, shown as "url: <value>" or "Web Search(\"<value>\")".
+	v := strings.TrimSpace(want)
+	wants := []string{v}
+	if labelPrefix != "" {
+		wants = append(wants, labelPrefix+" "+v)
+	}
+	if labelPrefix == "query:" {
+		// The web search prompt draws its query as Web Search("<query>").
+		wants = append(wants, "Web Search(\""+v+"\")")
+	}
+	for _, ls := range promptValueLines(sem) {
+		if wrappedRunMatches(ls, sem.ScreenCols, wrapKindText, wants) {
+			return true
 		}
 	}
 	return false

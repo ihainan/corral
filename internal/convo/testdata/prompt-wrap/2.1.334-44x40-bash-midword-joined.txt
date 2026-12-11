@@ -1,0 +1,40 @@
+                                           
+❯ case bash-midword                         
+                                            
+● Running curl -fsS                         
+  https://example.com/api/v1/devices/AAAA… 
+  ⎿  $ curl -fsS https://example.com/api/v1/
+     devices/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/push?
+     title=%E6%B5%8B -o /dev/nu…
+                                            
+────────────────────────────────────────────
+ Bash command                               
+ Tip: auto mode handles these prompts for   
+ you — choose "switch to auto mode" below   
+ Run shell command                          
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ curl -fsS
+ │ https://example.com/api/v1/devices/AAAAA 
+ │ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+ │ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+ │ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 
+ │ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 
+ │ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 
+ │ AAAAAAAAAAAAAAA/push?title=%E6%B5%8B -o  
+ │ /dev/null && echo ok                     
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval             
+                                            
+ Do you want to proceed?                 
+ ❯ 1. Yes                                   
+   2. Yes, and don’t ask again for: curl *
+   3. Yes, and switch to auto mode · auto 
+      mode handles these prompts for you    
+   4. No                   
+
+ Esc to cancel · Tab to amend             

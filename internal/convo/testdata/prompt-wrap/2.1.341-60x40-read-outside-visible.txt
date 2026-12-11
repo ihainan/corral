@@ -1,0 +1,40 @@
+  ⎿  $ git commit -m 'feat: 推送通知 🚀 support ✅ done — em
+     dash, “curly quotes” and a combining é character, long
+     enough to wrap'
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case write-long-path
+
+● Write(…ashboard-notification-channels-推送渠道配置说明.md)
+  ⎿  Rejected writedocs/notifications/channels/bark/configur
+     to            ation-reference-for-the-dashboard-notific
+                   ation-channels-推送渠道配置说明.md
+      1 # Bark
+      2
+      3 BARK_URL=
+
+❯ case read-outside
+
+● Reading ~/mm1211m/outside/very/deeply/nested/directory/str
+  ucture/that/goes/on/for/a/while/configuration/notify-chann
+  els-bark-推送.env
+  ⎿  ~/mm1211m/outside/very/deeply/nested/directory/structur
+     e/that/goes/on/for/a/while/configuration/notify-channel
+     s-bark-推送.env
+
+────────────────────────────────────────────────────────────
+ Read file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/home/alice/mm1211m/outside/very/deeply/nested/direct
+ ory/structure/that/goes/on/for/a/while/configuration/notif
+ y-channels-bark-推送.env)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from
+      /home/alice/mm1211m/outside/very/deeply/nested/direct
+      ory/structure/that/goes/on/for/a/while/configuration
+      during this session
+   3. No
+
+ tab to amend · esc to cancel

@@ -1,0 +1,40 @@
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAA…
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case bash-desc-long
+
+  Did not run 1 call
+  ⎿  $ rsync -a --delete --exclude '.git'
+     --exclude 'node_modules' ./dist/
+     deploy@203.0.113.10:/var/www/dashboard/
+     releases/current/ && echo synced
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case edit-long-path
+
+● Update(…ard-notification-channels-edit.md)
+
+────────────────────────────────────────────
+ Edit file
+ │ docs/notifications/channels/bark/configu
+ │ ration-reference-for-the-dashboard-notif
+ │ ication-channels-edit.md
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  # Bark
+ 2 -BARK_URL=
+ 2 +BARK_URL=https://example.com/push
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to
+ configuration-reference-for-the-dashboard-
+ notification-channels-edit.md?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits
+      (auto-approve file edits and common
+      file commands) for this session
+      (shift+tab)
+   3. No
+
+ tab to amend · esc to cancel

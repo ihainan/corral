@@ -1,0 +1,40 @@
+     --exclude 'node_modules' ./dist/
+     deploy@203.0.113.10:/var/www/dashboard/
+     releases/current/ && echo synced
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case edit-long-path
+
+● Update(…ard-notification-channels-edit.md)
+  ⎿  Rejected     docs/notifications/channel
+     update to    s/bark/configuration-refer
+                  ence-for-the-dashboard-not
+                  ification-channels-edit.md
+      1  # Bark
+      2 -BARK_URL=
+      2 +BARK_URL=https://example.com
+        +/push
+
+❯ case write-outside-long
+
+● Write(~/mm1211m/outside/another…/notes.md)
+
+────────────────────────────────────────────
+ Create file
+ …/past/the/edge/of/a/phone/screen/notes.md
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 x
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create notes.md?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits
+      (auto-approve file edits and common
+      file commands) for this session; Yes,
+      and always allow access to
+      /home/alice/mm1211m/outside/another/v
+      ery/long/directory/name/that/keeps/go
+      ing/past/the/edge/of/a/phone/screen
+      for this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend

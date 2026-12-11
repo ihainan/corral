@@ -1,0 +1,1 @@
+{"tool": "Bash", "input": {"command": "find /srv/notify -name '*.env' -newer /srv/notify/last-run -exec grep -l BARK_API_URL {} + | xargs -r -n1 basename | sort -u", "description": "List notify env files changed since the last run that still contain a Bark URL"}, "cols": 90, "rows": 40, "version": "2.1.345"}

@@ -1,4 +1,4 @@
-import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { modalShown, useWhenGone } from '../shown'
 import { MessageCircleReply, RotateCw } from 'lucide-react'
 import { api, ApiError, errorText, type HerdrAgent } from '../api'
@@ -6,7 +6,8 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, question, splitAskedBlock } from './menu'
+import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, promptRegion, question, splitAskedBlock, textCols } from './menu'
+import { isSolidPureRule } from './screenDecor'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { readNoticeDialog } from './noticeDialog'
@@ -53,11 +54,17 @@ const shownLines = 40
 
 // A screen's lines, its dashed rules each kept to one line (cut where the
 // box ends, not wrapped into a stray row of dashes on a narrow screen).
+// screenColsOf: the widest line of a screen shown in a card, rules (drawn as lines) not counted;
+// the text is sized to fit it (app.css .reply-screen).
+function screenColsOf(lines: string[]): number {
+  return Math.max(20, ...lines.map((l) => (dashedRule.test(l) || isSolidPureRule(l) ? 0 : textCols(l.replace(/\s+$/, '')))))
+}
+
 function ScreenText({ lines }: { lines: string[] }) {
   return (
     <>
       {lines.map((l, i) =>
-        dashedRule.test(l) ? (
+        dashedRule.test(l) || isSolidPureRule(l) ? (
           <span key={i} className="reply-rule">
             {l}
           </span>
@@ -429,7 +436,11 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
   const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
-  const shown = screen ? (whole ? screen.text : screen.text.split('\n').slice(-shownLines).join('\n')) : ''
+  // (Only the prompt as the terminal draws it, without the input box and status bar under it.)
+  // (The whole prompt, however long: the box scrolls. Only a screen with no
+  // prompt found on it is cut to its last lines.)
+  const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
+  const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
   const q = asked ? asked.question : dv ? dv.title : screen ? question(screen.text) : ''
@@ -510,11 +521,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
-              <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
-                {screen ? (() => {
-                  const trimmed = trimPlainLines(shown.split('\n'))
-                  return trimmed.length ? <ScreenText lines={trimmed} /> : t('reply.blank')
-                })() : t('common.loading')}
+              <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading} style={{ '--cols': screenColsOf(dialogLines) } as CSSProperties}>
+                {screen ? (dialogLines.length ? <ScreenText lines={dialogLines} /> : t('reply.blank')) : t('common.loading')}
               </pre>
               <button type="button" className={'icon-btn reply-refresh' + (reading ? ' reading' : '')} onClick={() => void load()} disabled={busy || reading} aria-label={t('reply.refresh')} title={t('reply.refresh')}>
                 <RotateCw size={16} />
@@ -1174,8 +1182,11 @@ export function InlineReply({
   const logged = !!screen && !ocLiveOnly && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
   const needScreen = !!screen && (ocLiveOnly || (!block && !cx && !dv && !folds(screen) && !logged))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
-  const screenLines = screen ? screen.text.split('\n') : []
-  const linesShown = trimPlainLines(needScreen ? screenLines : screenLines.slice(-shownLines))
+  // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
+  const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
+  const linesShown = trimPlainLines(needScreen || screenRegion.found ? screenRegion.lines : screenRegion.lines.slice(-shownLines))
+  // (Its widest line, rules drawn as lines not counted: the text is sized to fit it where it can, else it scrolls sideways.)
+  const screenCols = screenColsOf(linesShown)
   const screenBox = (
     // (What is asked could not be told apart on the screen: the screen itself;
     // read again from a button over it that says so, not one over its words.)
@@ -1186,7 +1197,7 @@ export function InlineReply({
           {t('reply.refresh')}
         </button>
       </div>
-      <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
+      <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading} style={{ '--cols': screenCols } as CSSProperties}>
         {screen ? linesShown.join('').length ? <ScreenText lines={linesShown} /> : t('reply.blank') : t('common.loading')}
       </pre>
     </div>

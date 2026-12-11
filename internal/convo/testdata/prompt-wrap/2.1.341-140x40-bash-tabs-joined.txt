@@ -1,0 +1,40 @@
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/pu
+     sh?title=%E6%B5%8B -o /dev/nu…
+  ⎿  Interrupted · What should Claude do instead?                                                                                           
+                                                                                                                                     
+❯ case bash-multiline-indent                                                                                                                
+
+  Did not run 1 call                                                                                                                        
+  ⎿  $ python3 -I - <<'EOF'
+     src = "/srv/notify/.env"…
+  ⎿  Interrupted · What should Claude do instead?                                                                                           
+                                                                                                                                            
+❯ case bash-spaces-runs                                                                                                                     
+
+  Did not run 1 call                                                                                                                        
+  ⎿  $ echo 'two spaces three four five six seven eight nine ten' && awk '{print $1, $2}' /etc/hostname && echo 'end of the line with a run 
+     of spaces at the wrap point tail' > out.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case bash-tabs                                                                                                                            
+
+  Running printf 'a\tb\n' && echo 'tab here and another here'…
+  ⎿  $ printf 'a\tb\n' && echo 'tab here and another here' | cut -f2 && echo 'a fairly long tail so that this line wraps somewhere in the   
+     box at narrow widths' > out.txt
+                     
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                   
+ Run shell command                               
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ printf 'a\tb\n' && echo 'tab    here and another        here' | cut -f2 && echo 'a fairly long tail so that this line wraps somewhere in
+ │  the box at narrow widths' > out.txt                       
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                    
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /home/alice/mm1211m/work from this project                                                          
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you                                                                
+   4. No                     
+
+ tab to amend · esc to cancel                       

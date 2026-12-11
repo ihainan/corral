@@ -329,6 +329,10 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     CodexNotAsShown: class CodexNotAsShown extends Error {},
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
+    promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
+    screenColsOf: () => 80,
+    textCols: (t) => [...t].length,
+    isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     trimPlainLines: (ls) => {
       let s = 0
       while (s < ls.length && !ls[s].trim()) s++

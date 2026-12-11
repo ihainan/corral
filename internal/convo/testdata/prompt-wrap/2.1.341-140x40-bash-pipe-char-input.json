@@ -1,0 +1,1 @@
+{"tool": "Bash", "input": {"command": "printf '│ not a gutter │\\n' && echo '│ leading box char in the content' && grep -n '│' README.md | head -3 && echo 'long enough to wrap at sixty columns at least once' > out.txt"}, "cols": 140, "rows": 40, "version": "2.1.341"}

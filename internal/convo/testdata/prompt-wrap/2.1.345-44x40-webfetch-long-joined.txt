@@ -1,0 +1,40 @@
+                                           
+  Read 1 file                               
+  ⎿  Interrupted · What should Claude do in…
+                                            
+❯ case webfetch-long                        
+
+● Fetch(https://docs.example.com/notificatio
+       ns/bark/api/v2/reference/push-endpoin
+       ts?section=device-keys&lang=zh-CN&hig
+       hlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxx)                    
+                                           
+────────────────────────────────────────────
+ Fetch                                      
+ Claude wants to fetch content from         
+ docs.example.com                           
+                                            
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ url:                                     
+ │ https://docs.example.com/notifications/b 
+ │ ark/api/v2/reference/push-endpoints?sect 
+ │ ion=device-keys&lang=zh-CN&highlight=xxx 
+ │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 
+ │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 
+ │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx    
+ prompt: Summarize the push endpoint        
+ parameters                                 
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                            
+ Do you want to allow Claude to fetch this  
+ content?                                   
+ ❯ 1. Yes                                  
+   2. Yes, and don't ask again for          
+      docs.example.com                    
+   3. No, and tell Claude what to do        
+      differently            
+
+ enter to confirm · esc to cancel         

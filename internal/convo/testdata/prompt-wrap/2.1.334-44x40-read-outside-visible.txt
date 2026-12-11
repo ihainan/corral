@@ -1,0 +1,40 @@
+
+● Write(…ation-channels-推送渠道配置说明.md)
+  ⎿  Rejected    docs/notifications/channels
+     write to    /bark/configuration-referen
+                 ce-for-the-dashboard-notifi
+                 cation-channels-推送渠道配
+                 置说明.md
+      1 # Bark
+      2
+      3 BARK_URL=
+
+❯ case read-outside
+
+● Reading
+  ~/mm1211m/outside/very/deeply/nested/direc
+  tory/structure/that/goes/on/for/a/while/co
+  nfiguration/notify-channels-bark-推送.env
+  ⎿  ~/mm1211m/outside/very/deeply/nested/di
+     rectory/structure/that/goes/on/for/a/wh
+     ile/configuration/notify-channels-bark-
+     推送.env
+
+────────────────────────────────────────────
+ Read file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/home/alice/mm1211m/outside/very/deep
+ ly/nested/directory/structure/that/goes/on
+ /for/a/while/configuration/notify-channels
+ -bark-推送.env)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from
+      /home/alice/mm1211m/outside/very/deep
+      ly/nested/directory/structure/that/go
+      es/on/for/a/while/configuration
+      during this session
+   3. No
+
+ Esc to cancel · Tab to amend

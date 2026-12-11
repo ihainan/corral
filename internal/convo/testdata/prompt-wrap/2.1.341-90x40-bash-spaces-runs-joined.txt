@@ -1,0 +1,40 @@
+  Did not run 1 call                                                                      
+  ⎿  $ curl -fsS https://example.com/api/v1/devices/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAA/push?title=%E6%B5%8B -o /dev/nu…                  
+  ⎿  Interrupted · What should Claude do instead?                                         
+
+❯ case bash-multiline-indent                                                              
+                                                                                          
+  Did not run 1 call                                                          
+  ⎿  $ python3 -I - <<'EOF'
+     src = "/srv/notify/.env"…                                                            
+  ⎿  Interrupted · What should Claude do instead?                                         
+                                                                         
+❯ case bash-spaces-runs                                                                   
+                                                                                          
+● Running echo 'two spaces three four five s…                                             
+  ⎿  $ echo 'two spaces three four five six seven eight nine ten' && awk '{print $1, $2}' 
+     /etc/hostname && echo 'end of the line with a run of spaces at the wrap point tail' >
+     out.txt                                                                              
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                             
+ Run shell command         
+                                                                                          
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ echo 'two  spaces   three    four     five      six       seven        eight           
+ │  nine          ten' && awk '{print $1,    $2}' /etc/hostname && echo 'end of the line  
+ │  with a run of spaces at the wrap point                                        tail' >
+ │  out.txt                                                                               
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                                                                          
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and allow access to /etc and "echo 'end of the line with a run of spaces at 
+      the wrap point                                        tail'" commands             
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you              
+   4. No                     
+
+ tab to amend · esc to cancel                       

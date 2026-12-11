@@ -235,6 +235,10 @@ function loadInlineReplyRuntime(replyHooks, askHooks, { opts = [], onPaneRefresh
     CodexNotAsShown: class CodexNotAsShown extends Error {},
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
+    promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
+    screenColsOf: () => 80,
+    textCols: (t) => [...t].length,
+    isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     document: { visibilityState: 'visible', hidden: false },
     window: { setTimeout, clearTimeout },
   }
@@ -768,6 +772,10 @@ await run('replyDialogDisablesWhilePendingAndRecoversOnError', async () => {
     CodexNotAsShown: class CodexNotAsShown extends Error {},
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
+    promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
+    screenColsOf: () => 80,
+    textCols: (t) => [...t].length,
+    isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     document: { visibilityState: 'visible', hidden: false },
     window: { setTimeout, clearTimeout },
   }

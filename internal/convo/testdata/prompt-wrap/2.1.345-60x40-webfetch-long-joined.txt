@@ -1,0 +1,40 @@
+                                                            
+  ⎿  Rejected writedocs/notifications/channels/bark/configur
+     to            ation-reference-for-the-dashboard-notific
+                   ation-channels-推送渠道配置说明.md       
+      1 # Bark                                              
+      2                                          
+      3 BARK_URL=                                           
+                                                            
+❯ case read-outside                                         
+
+  Read 1 file 
+  ⎿  Interrupted · What should Claude do instead?           
+                                                            
+❯ case webfetch-long                                        
+
+● Fetch(https://docs.example.com/notifications/bark/api/v2/r
+       eference/push-endpoints?section=device-keys&lang=zh-C
+       N&highlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxx)                          
+                                                     
+────────────────────────────────────────────────────────────
+ Fetch                                                      
+ Claude wants to fetch content from docs.example.com        
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ url: https://docs.example.com/notifications/bark/api/v2/ 
+ │ reference/push-endpoints?section=device-keys&lang=zh-CN& 
+ │ highlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 
+ │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 
+ │ xxxxxxxxxxxxxxxxxx                                       
+ prompt: Summarize the push endpoint parameters             
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to allow Claude to fetch this content?        
+ ❯ 1. Yes                                                 
+   2. Yes, and don't ask again for docs.example.com         
+   3. No, and tell Claude what to do differently
+
+ enter to confirm · esc to cancel                   

@@ -1,0 +1,40 @@
+                   ation-channels-edit.md
+      1  # Bark
+      2 -BARK_URL=
+      2 +BARK_URL=https://example.com/push
+
+❯ case write-outside-long
+
+● Write(~/mm1211m/outside/another/very/long/direc…/notes.md)
+  ⎿  Rejected write~/mm1211m/outside/another/very/long/direc
+     to            tory/name/that/keeps/going/past/the/edge/
+                   of/a/phone/screen/notes.md
+      1 x
+
+❯ case glob-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Brewed for 0s · done 9:30 AM
+
+❯ case webfetch-short
+
+● Fetch(https://example.com/)
+
+────────────────────────────────────────────────────────────
+ Fetch
+ Claude wants to fetch content from example.com
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ url: https://example.com/
+ prompt: What is this page
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for example.com
+   3. No, and tell Claude what to do differently
+
+ enter to confirm · esc to cancel
