@@ -2647,6 +2647,12 @@ type convoState struct {
 	dvIdle       bool
 	dvWaitFail   bool
 	dvWaitFailAt time.Time
+	// (An OpenCode 2.5+ tmux pane: whether its live screen showed a permission/question prompt in place of its input box.)
+	ocWaitAt     time.Time
+	ocWaitFor    string
+	ocWait       bool
+	ocWaitFail   bool
+	ocWaitFailAt time.Time
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
 	agyDBAt     time.Time
 	agyDBMinIdx int
@@ -2886,6 +2892,7 @@ func revokeConvoStateLocked(st *convoState) string {
 	st.screenPID, st.screenStart, st.screenSID, st.screenLog = 0, 0, "", ""
 	st.screenNo, st.screenWeak, st.screenAt, st.screenFrom = false, false, time.Time{}, ""
 	st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail = time.Time{}, "", false, false
+	st.ocWaitAt, st.ocWaitFor, st.ocWait, st.ocWaitFail = time.Time{}, "", false, false
 	st.relocAfter.Store(time.Now().UnixNano())
 	return oldLog
 }
@@ -3587,6 +3594,18 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			postUnlock = append(postUnlock, func() {
 				s.mayMarkRoundInterrupted(sess.ID, paneID, roundAt, ev)
 			})
+		}
+	}
+	// OpenCode 2.5+ on plain tmux hosts writes running tool calls to session_part
+	// as soon as they start (including permission-gated shell commands and question
+	// prompts), with no herdr "blocked" state. Check the live pane screen via
+	// ocIdleInput when an unfinished tool is open in a busy 2.x turn; 1.x (non-V2)
+	// and 2.2.x (no open tool rows while waiting) stay unchanged.
+	if sess.CurrentPersistence() == "tmux" && st.agent == "opencode" && st.bind != nil && !st.sub {
+		if oc, ok := st.parser.(*convo.OpenCode); ok {
+			if w := ocWaitStatus(oc, st.status, func() bool { return s.ocWaits(ctx, sess, st) }); w != "" {
+				st.status = w
+			}
 		}
 	}
 	ans.Available, ans.Gen, ans.Rev, ans.Older, ans.More, ans.AgentStatus = true, st.gen, st.parser.Rev(), st.older, more, st.status
@@ -7453,6 +7472,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now")
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
+	ocScreen := front.agent == "opencode" && sess.CurrentPersistence() == "tmux" && what == "screen"
 	devinAnswer := front.agent == "devin" && (what == "screen" || what == "reply")
 	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
 	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
@@ -7462,7 +7482,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
 		return
 	}
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
@@ -8401,6 +8421,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		prevDone := done
 		done = func() {
 			s.devinPressed(sess, b.Pane)
+			prevDone()
+		}
+	}
+	if front.agent == "opencode" {
+		s.ocPressed(sess, b.Pane)
+		defer s.ocPressed(sess, b.Pane)
+		prevDone := done
+		done = func() {
+			s.ocPressed(sess, b.Pane)
 			prevDone()
 		}
 	}

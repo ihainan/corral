@@ -86,7 +86,7 @@ export interface ReplyTarget {
   // the conversation's only — see ownWords.ts.)
   fill?: (body: { digest: string; text: string }) => Promise<unknown>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
-  live?: { sid: string; press: () => Record<string, unknown> } // (Claude Code's in the conversation: its terminal can be shown here: PanelWindow)
+  live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
 
 export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
@@ -1114,7 +1114,9 @@ export function InlineReply({
   // the host, the hook that has it written at once may be offered — askHook.tsx.)
   const hookHint =
     target.host && asksFromScreen({ agent: target.agent, logAsks, screen: screen?.text, drawn: !!fromScreen || !!reviewId, version: agentVersion }) ? <AskHookHint hostId={target.host.id} hostName={target.host.name} /> : null
+  const ocLiveOnly = target.agent === 'opencode' && !!target.live
   const structured =
+    !ocLiveOnly &&
     !!screen &&
     (askAt >= 0 ||
       (state.kind === 'review' && target.agent === 'claude' && (logAsks || ((!call || call.done) && reviewAsDrawn(state)))) ||
@@ -1169,8 +1171,8 @@ export function InlineReply({
   // screen — what the log says it asks: its command or file, where the
   // screen does show that very one (its end found there). 11-05: a long
   // heredoc showed as a stretch of code from its middle, no telling what.)
-  const logged = !!screen && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
-  const needScreen = !!screen && !block && !cx && !dv && !folds(screen) && !logged
+  const logged = !!screen && !ocLiveOnly && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
+  const needScreen = !!screen && (ocLiveOnly || (!block && !cx && !dv && !folds(screen) && !logged))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   const screenLines = screen ? screen.text.split('\n') : []
   const linesShown = trimPlainLines(needScreen ? screenLines : screenLines.slice(-shownLines))
@@ -1208,7 +1210,7 @@ export function InlineReply({
     !failed &&
     sent === null &&
     opts.length === 0 &&
-    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate/i.test(screen.text)
+    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter submit|esc dismiss/i.test(screen.text)
   const [paintGaveUp, setPaintGaveUp] = useState(false)
   const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
@@ -1365,6 +1367,7 @@ export function InlineReply({
           key={target.key}
           sid={target.live.sid}
           agent={target.agent}
+          allowPty={target.live.allowPty}
           press={target.live.press}
           active={active}
           onSettled={() => void load()}

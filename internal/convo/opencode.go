@@ -240,6 +240,32 @@ func (c *OpenCode) Queued() []Queued   { return c.queue }
 func (c *OpenCode) Running() []Running { return nil }
 func (c *OpenCode) QueueSince(int64)   {}
 
+// IsV2 reports whether the session was read from OpenCode 2's session_v2 table
+// (as opposed to 1.x's session/message/part tables).
+func (c *OpenCode) IsV2() bool { return c.busySaid }
+
+// OpenTool returns the tool call OpenCode is held on: the last part of its
+// latest answer (entries reverted by /undo aside), where that is a call not
+// come back. Nil when anything follows it — words of its after the call mean
+// it went on (a call row left "running" a moment after it did, above all) —
+// or when the person spoke last or a notice (an interruption) closed it.
+func (c *OpenCode) OpenTool() *Tool {
+	for i := len(c.entries) - 1; i >= 0; i-- {
+		e := c.entries[i]
+		if e.Gone || e.Role != RoleAssistant && e.Role != RoleUser && e.Role != RoleNote {
+			continue
+		}
+		if e.Role != RoleAssistant || len(e.Parts) == 0 {
+			return nil // (the person's, or a notice: an interrupted turn's above all)
+		}
+		if p := e.Parts[len(e.Parts)-1]; p.Kind == KindTool && p.Tool != nil && !p.Tool.Done {
+			return p.Tool
+		}
+		return nil
+	}
+	return nil
+}
+
 // Status is "busy" while its last answer goes on, "idle" after it, "" when
 // nothing has said.
 func (c *OpenCode) Status() string {
@@ -732,6 +758,8 @@ func (c *OpenCode) tool(p ocPartData, at int64) *Tool {
 		t.Add, t.Del = editLines(name, b)
 	case "TodoWrite":
 		c.todos(b, at)
+	case "AskUserQuestion":
+		t.Asks = asksOf(b)
 	}
 	if md := st.Metadata; md != nil && (name == "Edit" || name == "MultiEdit" || name == "Write") {
 		diff := md.Diff

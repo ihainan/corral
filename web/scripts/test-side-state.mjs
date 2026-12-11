@@ -410,4 +410,59 @@ function makeRow(partial) {
   )
 }
 
+// OpenCode 2.5+ on tmux: answerable waiting status ('permission prompt' / 'input needed')
+// reconciles to blocked even while the tmux summary row still reports working.
+{
+  const workingSince = 1700000100000
+  for (const wf of ['permission prompt', 'input needed']) {
+    const rec = reconcileAgentStatus({
+      herdrStatus: 'working',
+      herdrRawStatus: 'working',
+      herdrSince: workingSince,
+      convoLive: true,
+      convoAgent: 'opencode',
+      convoStatus: 'waiting',
+      convoWaitingFor: wf,
+      convoWorkingSince: workingSince,
+    })
+    assert.equal(rec.sideStatus, 'blocked', `opencode waitingFor=${wf} should reconcile sideStatus to blocked`)
+    assert.equal(rec.viewStatus, 'blocked', `opencode waitingFor=${wf} should reconcile viewStatus to blocked`)
+  }
+  const busyRec = reconcileAgentStatus({
+    herdrStatus: 'working',
+    herdrRawStatus: 'working',
+    herdrSince: workingSince,
+    convoLive: true,
+    convoAgent: 'opencode',
+    convoStatus: 'busy',
+    convoWorkingSince: workingSince,
+  })
+  assert.equal(busyRec.sideStatus, 'working')
+  assert.equal(busyRec.viewStatus, 'working')
+}
+
+// tmux, OpenCode/Agy/Devin: the scan's row still blocked a moment after the
+// question is answered — the conversation's idle/busy wins; herdr's own blocked
+// and Codex's/Claude Code's (the scan's own reading) are left alone.
+{
+  const since = 1700000200000
+  const base = { herdrStatus: 'blocked', herdrRawStatus: 'blocked', herdrSince: since, convoLive: true, convoWorkingSince: since + 5 }
+  for (const agent of ['opencode', 'agy', 'devin']) {
+    const idle = reconcileAgentStatus({ ...base, convoAgent: agent, convoStatus: 'idle', tmux: true })
+    assert.equal(idle.sideStatus, 'idle', `${agent} tmux answered → idle`)
+    assert.equal(idle.viewStatus, 'idle')
+    const busy = reconcileAgentStatus({ ...base, convoAgent: agent, convoStatus: 'busy', tmux: true })
+    assert.equal(busy.sideStatus, 'working', `${agent} tmux answered, went on → working`)
+    assert.equal(busy.since, since + 5)
+    const herdr = reconcileAgentStatus({ ...base, convoAgent: agent, convoStatus: 'idle' })
+    assert.equal(herdr.sideStatus, 'blocked', `${agent} herdr blocked kept`)
+    const still = reconcileAgentStatus({ ...base, convoAgent: agent, convoStatus: 'waiting', convoWaitingFor: 'permission prompt', tmux: true })
+    assert.equal(still.sideStatus, 'blocked', `${agent} tmux still waiting`)
+  }
+  for (const agent of ['codex', 'claude']) {
+    const r = reconcileAgentStatus({ ...base, convoAgent: agent, convoStatus: 'idle', tmux: true })
+    assert.equal(r.sideStatus, 'blocked', `${agent} tmux blocked kept (its own reading)`)
+  }
+}
+
 console.log('sideState: all tests passed')

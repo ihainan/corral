@@ -22,6 +22,7 @@ export interface ReconcileStatusInput {
   convoWorkingSince?: number // latest non-mid user turn ts or convo.changedAt
   convoExited?: boolean // trailing entry in live conversation is an explicit exit (/exit, /quit, Goodbye!)
   convoExitedAt?: number
+  tmux?: boolean // the row is a plain tmux pane's (the scan's), not herdr's
 }
 
 export interface ReconcileStatusResult {
@@ -152,11 +153,21 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
   const ownCC = (input.convoAgent ?? 'claude') === 'claude'
   const ownAgy = input.convoAgent === 'agy'
   const ownDevin = input.convoAgent === 'devin'
-  const asks = (ownCC || ownAgy || ownDevin) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
+  const ownOC = input.convoAgent === 'opencode'
+  const asks = (ownCC || ownAgy || ownDevin || ownOC) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
 
   if (asks && herdrSide !== 'unknown') {
     const since = input.herdrRawStatus === 'blocked' ? input.herdrSince : (input.convoWorkingSince ?? input.herdrSince)
     return { sideStatus: 'blocked', viewStatus: 'blocked', bg: input.bg, since, dialog: false }
+  }
+
+  // (On tmux the scan knows OpenCode's, Agy's and Devin's waiting only from the
+  // conversation, and takes it up a scan later: the conversation saying it no
+  // longer waits wins over the row's blocked — not an answered question's
+  // "answer it first" left on the composer a second or more.)
+  if (input.tmux && (ownOC || ownAgy || ownDevin) && herdrSide === 'blocked' && (input.convoStatus === 'idle' || input.convoStatus === 'busy')) {
+    const now: AgentStatus = input.convoStatus === 'busy' ? 'working' : 'idle'
+    return { sideStatus: now, viewStatus: now, bg: input.bg, since: now === 'working' ? (input.convoWorkingSince ?? input.herdrSince) : input.herdrSince, dialog: false }
   }
 
   if (input.convoStatus === 'busy' && herdrSide !== 'blocked' && herdrSide !== 'unknown') {

@@ -1,11 +1,18 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/term"
 )
 
 // OpenCode 2's input, as its screen shows it: at the screen's foot a box,
@@ -163,3 +170,70 @@ END {
   if (top == e) exit
   for (i = top; i <= e; i++) print a[i]
 }'`
+
+// ocScreenAsks reports whether an OpenCode 2 pane's screen currently shows a
+// permission prompt or question in place of its input box (the bottom edge
+// "╹▀▀" missing and an ocAsking marker present in the foot).
+func ocScreenAsks(screen string) bool {
+	return errors.Is(ocIdleInput(ocStripScreen(screen)), errOcAsks)
+}
+
+// ocWaitStatus returns the "waiting:..." conversation status for an OpenCode 2
+// session on a plain tmux host when it has an unfinished tool in the current
+// turn (OpenCode 2.5+) and screenAsks reports its live screen showing a prompt
+// in place of the input box. screenAsks is only called when a tool is open.
+// Returns "" when waiting is not indicated (1.x, 2.2.x without open tools,
+// idle turns, or a normal running command whose input box is still visible).
+func ocWaitStatus(oc *convo.OpenCode, status string, screenAsks func() bool) string {
+	if oc == nil || !oc.IsV2() || (status != "busy" && status != "") {
+		return ""
+	}
+	open := oc.OpenTool()
+	if open == nil || !screenAsks() {
+		return ""
+	}
+	if open.Name == "AskUserQuestion" {
+		return "waiting:input needed"
+	}
+	return "waiting:permission prompt"
+}
+
+// ocWaits checks whether an OpenCode 2 tmux pane currently shows a permission
+// prompt or question in place of its input box. Cached on st for convoTitleTTL
+// (2s) with convoTitleBackoff (10s) on read failure, and invalidated
+// immediately on any send/interrupt/panel press via ocPressed. (Under st.mu.)
+func (s *Server) ocWaits(ctx context.Context, sess *term.Session, st *convoState) bool {
+	b := st.bind
+	who := strings.Join([]string{b.Pane, strconv.FormatInt(b.PID, 10), strconv.FormatInt(b.Start, 10), b.Session}, "\x00")
+	pressed, _ := s.ocPressedMap.Load(s.convoReplyKey(sess, b.Pane))
+	at, _ := pressed.(time.Time)
+	if waits, ok := st.ocWaitKept(who, at, time.Now()); ok {
+		return waits
+	}
+	began := time.Now()
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(rctx, sess.Client(), convoScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+	waits := err == nil && ocScreenAsks(string(res.Out))
+	st.ocWaitAt, st.ocWaitFor, st.ocWait, st.ocWaitFail, st.ocWaitFailAt = began, who, waits, err != nil, time.Now()
+	return waits
+}
+
+// ocPressed marks keys or text sent to an OpenCode pane so the next poll
+// re-reads the screen immediately rather than reusing a cached wait state.
+func (s *Server) ocPressed(sess *term.Session, pane string) {
+	s.ocPressedMap.Store(s.convoReplyKey(sess, pane), time.Now())
+}
+
+// ocWaitKept returns the cached screen wait state for who if still fresh and
+// recorded after the last key/text press.
+func (st *convoState) ocWaitKept(who string, pressed, now time.Time) (waits, ok bool) {
+	fresh := now.Sub(st.ocWaitAt) < convoTitleTTL
+	if st.ocWaitFail {
+		fresh = now.Sub(st.ocWaitFailAt) < convoTitleBackoff
+	}
+	if st.ocWaitFor != who || !fresh || !st.ocWaitAt.After(pressed) {
+		return false, false
+	}
+	return st.ocWait, true
+}

@@ -99,6 +99,7 @@ type Server struct {
 	cxPressed                sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap            sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
 	dvPressedMap             sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to a Devin pane (its screen wait check before, stale)
+	ocPressedMap             sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to an OpenCode pane (its screen wait check before, stale)
 	agyPanes                 sync.Map                                                                  // sessID+"\x00"+pane → bool: herdr panes Corral bound to agy (fallback when herdr omits hp.Agent)
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open

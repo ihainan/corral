@@ -18,6 +18,8 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- OpenCode 2.5+ on plain `tmux` hosts: a command waiting for your approval now shows as "Waiting for approval" instead of "Running", a question it asks now appears in the thread with its options, and the live terminal opens in the card so you can answer there. A long-running command with OpenCode's input box still on screen keeps showing as running; OpenCode 1.x and 2.2.x behave as before.
+- Plain `tmux` hosts, every agent: after you answer a question or approval, the sidebar and the composer leave "waiting for you" within about a second, instead of up to five seconds later; a message sent in that gap is no longer refused with "answer its question first". The same holds the other way, when an agent starts waiting.
 - Claude Code context compaction on its own (idle auto-compaction or a manual `/compact`) no longer sends a completion alert or marks the agent "Done, not seen"; the agent stays idle. The check is fail-safe: a round is silenced only when every log row after the previous turn is a known compaction row, so any reply, image, queued message, or unrecognized row keeps the alert. One compaction never silences two rounds, auto-compaction inside a turn with a real reply still alerts once at turn end, and a failed compaction is reported as an error ("Stopped on an error: compacting the context failed"). This applies to both `herdr` and `tmux`, and to the sidebar state even when push alerts are turned off.
 
 ## [0.4.1] - 2026-12-09
