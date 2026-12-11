@@ -106,6 +106,16 @@ type PromptSemantic struct {
 	RawReviewSummary    []string            `json:"-"` // raw review summary lines (from soft-wrap-joined screen when available)
 	ReviewEntries       []PromptReviewEntry `json:"-"` // parsed compact review entries ("Header: Answer") when present
 	TopClipped          bool                `json:"-"` // true when prompt header was clipped above the visible pane ("↑ N more lines")
+	// BoxLines are the lines of the box Claude Code draws the command in,
+	// between its dashed rules (or above the only one when the top scrolled
+	// off), exactly as drawn: gutter, indentation and blank lines kept, so
+	// box-wrapped commands can be matched (prompt_wrap.go).
+	BoxLines []string `json:"-"`
+	// SubjectScreenLines are the subject lines as drawn (RawSubjectLines with
+	// their margin kept), so a wrapped path's row width can be told.
+	SubjectScreenLines []string `json:"-"`
+	// ScreenCols is the terminal width, taken from the prompt's rules; 0 when unknown.
+	ScreenCols int `json:"-"`
 }
 
 var (
@@ -152,9 +162,13 @@ func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*Promp
 	if joinedScreen != "" && joinedScreen != rawScreen {
 		if jSem, jok := ParseClaudePromptSemantic(joinedScreen); jok && jSem.Kind == sem.Kind {
 			sem.RawSubjectLines = jSem.RawSubjectLines
+			sem.SubjectScreenLines = jSem.SubjectScreenLines
 			sem.RawSubjectBody = jSem.RawSubjectBody
 			sem.RawQuestion = jSem.RawQuestion
 			sem.RawReviewSummary = jSem.RawReviewSummary
+			if len(jSem.BoxLines) > 0 {
+				sem.BoxLines = jSem.BoxLines
+			}
 			if len(jSem.ReviewEntries) > 0 {
 				sem.ReviewEntries = jSem.ReviewEntries
 			}
@@ -1322,11 +1336,14 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 
 	var subjLines []string
 	var rawSubjLines []string
+	var subjScreen []string
 	var rawSubj []string
 	var dashIndices []int
+	var dashLines []int // indexes into cleanHeader, for BoxLines
 	for i := subjectStart; i < subjectEnd; i++ {
 		l := cleanHeader[i]
 		if !boundsIsIndented(l) && IsDashedRule(l) {
+			dashLines = append(dashLines, i)
 			dashIndices = append(dashIndices, len(rawSubj))
 			rawSubj = append(rawSubj, l)
 			continue
@@ -1341,6 +1358,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			subjLines = append(subjLines, t)
 			rawLine := strings.TrimRight(l, " \t")
 			rawSubjLines = append(rawSubjLines, strings.TrimLeft(rawLine, " \t"))
+			subjScreen = append(subjScreen, rawLine)
 			rawSubj = append(rawSubj, rawLine)
 		}
 	}
@@ -1353,6 +1371,25 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 	subject := strings.Join(subjLines, "\n")
 	subjectBody, subjectHasRules := extractPromptSubjectBody(rawSubj, dashIndices, subjLines, topClipped)
 	rawSubjectBody, _ := extractRawPromptSubjectBody(rawSubj, dashIndices, topClipped)
+	var boxLines []string
+	boxFrom, boxTo := -1, -1
+	if len(dashLines) >= 2 {
+		boxFrom, boxTo = dashLines[0]+1, dashLines[len(dashLines)-1]
+	} else if topClipped && len(dashLines) == 1 {
+		boxFrom, boxTo = subjectStart, dashLines[0]
+	}
+	for i := boxFrom; i >= 0 && i < boxTo; i++ {
+		if IsDashedRule(cleanHeader[i]) || semTipLineRe.MatchString(cleanHeader[i]) {
+			continue
+		}
+		// (As drawn: cleanHeader strips "│ … │" borders, which a command line
+		// that starts and ends with "│" also looks like.)
+		l := cleanHeader[i]
+		if i < len(headerLines) {
+			l = headerLines[i]
+		}
+		boxLines = append(boxLines, l)
+	}
 
 	opts, checked := buildPromptOptions(blk, false, beside)
 	return &PromptSemantic{
@@ -1365,7 +1402,10 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		SubjectHasRules:     subjectHasRules,
 		SubjectHasBothRules: len(dashIndices) >= 2,
 		RawSubjectLines:     rawSubjLines,
+		SubjectScreenLines:  subjScreen,
 		RawSubjectBody:      rawSubjectBody,
+		BoxLines:            boxLines,
+		ScreenCols:          promptScreenCols(headerLines),
 		Question:            question,
 		RawQuestion:         rawQuestion,
 		HasCountdown:        hasCountdown,
@@ -1739,4 +1779,19 @@ func extractRawPromptSubjectBody(rawSubj []string, dashIndices []int, topClipped
 	}
 
 	return strings.Join(dedent(filterPermNoteLines(rawSubj)), "\n"), false
+}
+
+// promptScreenCols is the terminal width as the prompt's rules show it (they
+// run edge to edge); 0 when no rule is visible.
+func promptScreenCols(lines []string) int {
+	cols := 0
+	for _, l := range lines {
+		t := strings.TrimRight(l, " \t")
+		if IsRuleLine(t) || IsDashedRule(t) {
+			if w := devinDisplayWidth(t); w > cols {
+				cols = w
+			}
+		}
+	}
+	return cols
 }

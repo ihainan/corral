@@ -1,0 +1,40 @@
+                                            
+  Did not run 1 call                        
+  ⎿  $ echo start                           
+     echo middle line that is long enough to
+     wrap in the narrow terminal width box 
+     drawn by claude code…                  
+  ⎿  Interrupted · What should Claude do in…
+                                            
+❯ case bash-pipe-char                       
+                                            
+● Running printf '│ not a gutter │\n' &&
+  echo '│ leading bo…                       
+  ⎿  $ printf '│ not a gutter │\n' && echo  
+     '│ leading box char in the content' && 
+     grep -n '│' README.md | head -3 && echo
+     'long enough to wrap at sixty columns  
+     at least once' > out.txt               
+                                            
+────────────────────────────────────────────
+ Bash command                               
+ Run shell command                         
+                                            
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ printf '│ not a gutter │\n' && echo '│ 
+ │  leading box char in the content' &&     
+ │  grep -n '│' README.md | head -3 && echo 
+ │  'long enough to wrap at sixty columns   
+ │  at least once' > out.txt                
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                            
+ Do you want to proceed?                    
+ ❯ 1. Yes                                   
+   2. Yes, and always allow access to       
+      /home/alice/mm1211m/work from this
+      project                               
+   3. Yes, and switch to auto mode · auto 
+      mode handles these prompts for you    
+   4. No                     
+
+ tab to amend · esc to cancel             

@@ -1290,11 +1290,14 @@ details.adv > .form { margin-top: 16px; }
 /* Answering an agent */
 .reply-dialog { max-width: 640px; }
 .reply-sub { margin-top: -8px; overflow-wrap: anywhere; }
-.reply-screen-wrap { position: relative; }
+/* The prompt as the terminal draws it: never re-wrapped to the card's width (that breaks Claude Code's own
+   wrapping and boxes into a jumble); the text shrinks to fit its widest line, down to 10px, then scrolls sideways. */
+.reply-screen-wrap { position: relative; container-type: inline-size; }
 .reply-screen {
   margin: 0; max-height: min(42vh, 360px); overflow: auto; padding: 10px 40px 10px 12px; background: var(--bg-subtle);
   border-radius: var(--r); font: 12px/1.45 var(--font-mono); font-variant-ligatures: none; font-kerning: none; letter-spacing: 0;
-  text-spacing-trim: space-all; text-autospace: no-autospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg);
+  font-size: clamp(10px, calc((100cqi - 56px) / (var(--cols, 80) * 0.61)), 12px);
+  text-spacing-trim: space-all; text-autospace: no-autospace; white-space: pre; overflow-wrap: normal; color: var(--fg);
 }
 .reply-refresh { position: absolute; top: 4px; right: 4px; }
 .reply-refresh.reading svg { animation: spin 0.9s linear infinite; }

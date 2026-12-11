@@ -1,0 +1,40 @@
+  ⎿  $ echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAA…                              
+  ⎿  Interrupted · What should Claude do instead?           
+                              
+❯ case bash-desc-long                                       
+
+  Did not run 1 call                                        
+  ⎿  $ rsync -a --delete --exclude '.git' --exclude 
+     'node_modules' ./dist/ deploy@203.0.113.10:/var/www/das
+     hboard/releases/current/ && echo synced                
+  ⎿  Interrupted · What should Claude do instead?           
+                                                            
+❯ case edit-long-path                                       
+                                                            
+● Update(…e-for-the-dashboard-notification-channels-edit.md)
+                                                            
+────────────────────────────────────────────────────────────
+ Edit file                                                  
+ │ docs/notifications/channels/bark/configuration-reference 
+ │ -for-the-dashboard-notification-channels-edit.md         
+                                                            
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  # Bark                                                  
+ 2 -BARK_URL=                                               
+ 2 +BARK_URL=https://example.com/push                       
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to configuration-reference-f
+ or-the-dashboard-notification-channels-edit.md?            
+ ❯ 1. Yes                                                  
+   2. Yes, and switch to accept edits (auto-approve file 
+      edits and common file commands) for this session    
+      (shift+tab)                                           
+   3. No                                        
+
+ tab to amend · esc to cancel                       

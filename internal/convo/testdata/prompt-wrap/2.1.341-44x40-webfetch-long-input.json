@@ -1,0 +1,1 @@
+{"tool": "WebFetch", "input": {"url": "https://docs.example.com/notifications/bark/api/v2/reference/push-endpoints?section=device-keys&lang=zh-CN&highlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "prompt": "Summarize the push endpoint parameters"}, "cols": 44, "rows": 40, "version": "2.1.341"}

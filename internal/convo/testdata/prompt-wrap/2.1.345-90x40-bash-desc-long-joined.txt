@@ -1,0 +1,40 @@
+  Did not run 1 call                                                                   
+  ⎿  $ echo '这是一段很长的中文说明，用来测试宽字符在终端边界处的换行情况，包括全角标点：
+     逗号、句号。以及「引号」和《书名号》，一直写到足够长为止，确保在窄屏上至少换行两次' >
+     out.txt
+  ⎿  Interrupted · What should Claude do instead?                                         
+
+❯ case bash-midword-multi                                                                 
+
+  Did not run 1 call                             
+  ⎿  $ echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA…
+  ⎿  Interrupted · What should Claude do instead?                                         
+
+❯ case bash-desc-long                                                                     
+
+  Syncing the built dashboard to the release directory on the web server, deleting files
+  that no longer exist locally and skipping git metadata                                  
+  ⎿  $ rsync -a --delete --exclude '.git' --exclude 'node_modules' ./dist/ 
+     deploy@203.0.113.10:/var/www/dashboard/releases/current/ && echo synced
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                             
+ │ Sync the built dashboard to the release directory on the web server, deleting files    
+ │ that no longer exist locally and skipping git metadata                                
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ rsync -a --delete --exclude '.git' --exclude 'node_modules' ./dist/                    
+ │  deploy@203.0.113.10:/var/www/dashboard/releases/current/ && echo synced               
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?                                                                  
+ ❯ 1. Yes                                         
+   2. Yes, and don’t ask again for: rsync -a --delete --exclude '.git' --exclude
+      'node_modules' ./dist/ deploy@203.0.113.10:/var/www/dashboard/releases/current/    
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you              
+   4. No                                        
+
+ tab to amend · esc to cancel                       

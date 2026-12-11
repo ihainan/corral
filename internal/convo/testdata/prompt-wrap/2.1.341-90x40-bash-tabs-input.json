@@ -1,0 +1,1 @@
+{"tool": "Bash", "input": {"command": "printf 'a\\tb\\n' && echo 'tab\there and another\there' | cut -f2 && echo 'a fairly long tail so that this line wraps somewhere in the box at narrow widths' > out.txt"}, "cols": 90, "rows": 40, "version": "2.1.341"}

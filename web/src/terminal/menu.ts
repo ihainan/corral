@@ -4,6 +4,7 @@ import {
   isDecorativeLine,
   isPreviewCutLine,
   isScrollHint,
+  isSolidPureRule,
   isSolidRuleLine,
   isStatusFooterLine,
   isUnindentedSolidPureRule,
@@ -1376,4 +1377,91 @@ function cols(ch: string): number {
     (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x20000 && c <= 0x3fffd)
     ? 2
     : 1
+}
+
+// The lines of the question an agent is asking, as its screen draws them: from
+// the rule over the prompt to its key hints, without the conversation above it
+// or the input box and status bar under it. Shown in an answer card when the
+// prompt could not be told apart: the person reads the prompt, not the whole
+// pane. With no menu found, only Claude Code's input box and status bar at the
+// bottom are dropped.
+export function promptRegionLines(text: string): string[] {
+  return promptRegion(text).lines
+}
+
+// promptRegion is promptRegionLines, and whether a prompt was found in the
+// screen at all (when not, lines is the whole screen).
+export function promptRegion(text: string): { lines: string[]; found: boolean } {
+  const all = text.split('\n')
+  // The prompt ends at its key hints: the last such line on the screen, so a
+  // hint-like line in a command or an option above it does not end it early,
+  // and what is under it (the input box, the status bar) is dropped without
+  // reading it, so a "❯" or a rule there cannot be taken for the prompt's.
+  const f = lastFooter(all)
+  if (f === -1) {
+    const lines = withoutInputBox(all)
+    const { top } = menuAt(lines)
+    if (top < 0) return { lines, found: false }
+    return { lines: lines.slice(ruleAbove(lines, top)), found: true }
+  }
+  const lines = all.slice(0, f.end)
+  const { top } = menuAt(lines)
+  return { lines: lines.slice(top >= 0 ? ruleAbove(lines, top) : Math.max(0, f.end - 1 - 40)), found: top >= 0 }
+}
+
+// ruleAbove is where a prompt whose menu starts at top begins: the rule above
+// it drawn across the whole screen (a rule inside a command is drawn inside
+// its box, so it is narrower), or the top of the screen when that scrolled off.
+function ruleAbove(lines: string[], top: number): number {
+  let widest = 0
+  for (const l of lines) widest = Math.max(widest, textCols(l.trimEnd()))
+  for (let i = top - 1; i >= 0 && top - i <= 200; i--) {
+    if (isUnindentedSolidPureRule(lines[i]) && textCols(lines[i].trimEnd()) >= widest) return i
+  }
+  return 0
+}
+
+// A key hint: "esc to cancel", "Tab to amend", "↑/↓ to navigate",
+// "shift+tab to cycle"; a footer line is made of these alone, joined by "·".
+const footerHint = /^(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+to(?:\s+[\w-]+)*$/i
+
+// lastFooter finds the last footer line (a wrapped one's second line
+// included) and returns the line after it.
+function lastFooter(lines: string[]): { end: number } | -1 {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i].trim()
+    if (!t) continue
+    const segs = t.split(/\s+·\s+/)
+    if (segs.every((s) => footerHint.test(s)) && segs.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
+    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel": a footer wrapped on a narrow screen.
+    if (i > 0 && /^[\w-]+$/.test(t)) {
+      const prev = lines[i - 1].trim().split(/\s+·\s+/)
+      const joined = [...prev.slice(0, -1), prev[prev.length - 1] + ' ' + t]
+      if (prev.length > 1 && joined.every((s) => footerHint.test(s)) && joined.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
+    }
+  }
+  return -1
+}
+
+// withoutInputBox drops Claude Code's input box (a "❯" line between two rules)
+// and the status lines under it from the bottom of a screen with no key hints,
+// so its "❯" is not taken for a menu cursor and the status bar never reaches the card.
+function withoutInputBox(lines: string[]): string[] {
+  let last = lines.length - 1
+  while (last >= 0 && lines[last].trim() === '') last--
+  for (let i = last; i >= 1 && last - i <= 12; i--) {
+    if (/^\s*❯/.test(lines[i]) && isSolidPureRule(lines[i - 1]) && lines.slice(i + 1, i + 4).some(isSolidPureRule)) {
+      let cut = i - 1
+      while (cut > 0 && lines[cut - 1].trim() === '') cut--
+      return lines.slice(0, cut)
+    }
+  }
+  return lines
+}
+
+// textCols: the columns a terminal draws a line of text in.
+export function textCols(s: string): number {
+  let n = 0
+  for (const ch of s) n += cols(ch)
+  return n
 }

@@ -1,0 +1,40 @@
+                     
+❯ case bash-multiline-indent                                
+
+● Running python3 -I - <<'EOF' src = "/srv/notify/.env" for 
+  l…                                                        
+  ⎿  $ python3 -I - <<'EOF'                                 
+     src = "/srv/notify/.env"                               
+     for line in open(src, encoding="utf-8"):               
+     if line.startswith("BARK_API_URL="):                   
+     val = line.split("=", 1)[1].strip().strip("\"'") #     
+     strip the quotes but keep every other character of the 
+     device key and the path, long enough to wrap…          
+
+────────────────────────────────────────────────────────────
+ Bash command                                               
+ Run shell command                                          
+                                                            
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ python3 -I - <<'EOF'                                     
+ │ src = "/srv/notify/.env"                                 
+ │ for line in open(src, encoding="utf-8"):                 
+ │     if line.startswith("BARK_API_URL="):
+ │         val = line.split("=", 1)[1].strip().strip("\"'") 
+ │   # strip the quotes but keep every other character of
+ │  the device key and the path, long enough to wrap        
+ │         break                                            
+ │                                                          
+ │     # a blank line above and an indented comment line    
+ │ print(len(val))                                          
+ │ EOF                                                      
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                                            
+ Do you want to proceed?                                    
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: python3 *
+   3. Yes, and switch to auto mode · auto mode handles    
+      these prompts for you                                 
+   4. No                     
+
+ tab to amend · esc to cancel                       

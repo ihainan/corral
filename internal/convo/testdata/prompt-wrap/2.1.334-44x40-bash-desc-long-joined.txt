@@ -1,0 +1,40 @@
+
+❯ case bash-desc-long                       
+                                            
+● Syncing the built dashboard to the release
+  directory on the web server, deleting    
+  files that no longer exist locally and
+  skipping git metadata
+  ⎿  $ rsync -a --delete --exclude '.git'   
+     --exclude 'node_modules' ./dist/       
+     deploy@203.0.113.10:/var/www/dashboard/
+     releases/current/ && echo synced       
+
+────────────────────────────────────────────
+ Bash command                               
+ Tip: auto mode handles these prompts for   
+ you — choose "switch to auto mode" below   
+ │ Sync the built dashboard to the release  
+ │ directory on the web server, deleting    
+ │ files that no longer exist locally and   
+ │ skipping git metadata                    
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ rsync -a --delete --exclude '.git'       
+ │ --exclude 'node_modules' ./dist/         
+ │ deploy@203.0.113.10:/var/www/dashboard/r 
+ │ eleases/current/ && echo synced
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval             
+                                            
+ Do you want to proceed?                    
+ ❯ 1. Yes                                   
+   2. Yes, and don’t ask again for: rsync   
+      -a --delete --exclude '.git'          
+      --exclude 'node_modules' ./dist/      
+      deploy@203.0.113.10:/var/www/dashboar
+      d/releases/current/
+   3. Yes, and switch to auto mode · auto 
+      mode handles these prompts for you    
+   4. No                  
+
+ Esc to cancel · Tab to amend             

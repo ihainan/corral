@@ -1,0 +1,40 @@
+
+✻ Crunched for 0s · done 9:48 AM
+
+❯ case ask-long
+
+● Declined to answer Claude's questions:
+  ⎿  · 要把 Bark 推送地址写进 .env 吗？写进去以后 config.yaml 的 notifications 里 bark
+     频道会读取 BARK_URL，这一项的值与 notify/.env 的 BARK_API_URL 相同，包含设备
+     key，泄露后别人可以给你的手机推消息。 (写进 .env / 先不写)
+
+❯ case bash-short
+
+  Did not run 1 call
+  ⎿  $ make deploy
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case bash-cjk-long
+
+  Running echo '这是一段很长的中文说明，用来测试宽字符在终…
+  ⎿  $ echo '这是一段很长的中文说明，用来测试宽字符在终端边界处的换行情况，包括全角标点：
+     逗号、句号。以及「引号」和《书名号》，一直写到足够长为止，确保在窄屏上至少换行两次' >
+     out.txt
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Run shell command
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ echo '这是一段很长的中文说明，用来测试宽字符在终端边界处的换行情况，包括全角标点：逗号
+ │ 、句号。以及「引号」和《书名号》，一直写到足够长为止，确保在窄屏上至少换行两次' >
+ │  out.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /home/alice/mm1211m/work from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · esc to cancel

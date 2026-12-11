@@ -1,0 +1,40 @@
+  ⎿  $ python3 -I - <<'EOF'                 
+     src = "/srv/notify/.env"…              
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case bash-spaces-runs                     
+
+● Running echo 'two spaces three four five  
+  s…                                        
+  ⎿  $ echo 'two spaces three four five six 
+     seven eight nine ten' && awk '{print   
+     $1, $2}' /etc/hostname && echo 'end of 
+     the line with a run of spaces at the   
+     wrap point tail' > out.txt             
+                                            
+────────────────────────────────────────────
+ Bash command                               
+ Tip: auto mode handles these prompts for   
+ you — choose "switch to auto mode" below   
+ Run shell command
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ echo 'two  spaces   three    four        
+ │ five      six       seven        eight
+ │       nine          ten' && awk '{print  
+ │ $1,    $2}' /etc/hostname && echo 'end
+ │ of the line with a run of spaces at the  
+ │ wrap point                               
+ │          tail' > out.txt                 
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?                    
+ ❯ 1. Yes                                 
+   2. Yes, and allow access to /etc and     
+      "echo 'end of the line with a run of  
+      spaces at the wrap point              
+                                tail'"
+      commands                              
+   3. Yes, and switch to auto mode · auto 
+      mode handles these prompts for you    
+   4. No                     
+
+ Esc to cancel · Tab to amend             

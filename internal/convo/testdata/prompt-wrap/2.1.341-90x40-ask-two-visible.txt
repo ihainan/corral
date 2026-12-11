@@ -1,0 +1,40 @@
+  ⎿  Rejected update docs/notifications/channels/bark/configuration-reference-for-the-dash
+     to              board-notification-channels-edit.md
+      1  # Bark
+      2 -BARK_URL=
+      2 +BARK_URL=https://example.com/push
+
+❯ case write-outside-long
+
+● Write(~/mm1211m/outside/another/very/long/directory/name/that/keeps/going/pas…/notes.md)
+  ⎿  Rejected write ~/mm1211m/outside/another/very/long/directory/name/that/keeps/going/pa
+     to             st/the/edge/of/a/phone/screen/notes.md
+      1 x
+
+❯ case glob-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Baked for 0s · done 9:49 AM
+
+❯ case webfetch-short
+
+● Fetch(https://example.com/)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case ask-two
+
+──────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Channel   When   Submit
+
+  │ 通知要发到哪个渠道？如果选 Bark，需要先在手机上安装 Bark 并复制设备
+  │ key，这一步之后还可以在设置页修改。
+  ❯ 1. Bark
+       推送到 iPhone
+    2. 邮件
+       发到登记的邮箱
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

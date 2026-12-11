@@ -222,6 +222,10 @@ async function runInlineRefusalScenario(errToThrow) {
     CodexNotAsShown: class extends Error {},
     MaybeAnswered: class extends Error {},
     keepShown: (s) => s,
+    promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
+    screenColsOf: () => 80,
+    textCols: (t) => [...t].length,
+    isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     document: { visibilityState: 'visible', hidden: false, activeElement: null },
     window: { setTimeout, clearTimeout },
   }
