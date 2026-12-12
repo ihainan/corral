@@ -626,8 +626,9 @@ function makeListRow(overrides = {}) {
   assert.ok(convoSrc.includes('{g.headerCount}'), 'group headers must render g.headerCount')
   assert.ok(convoSrc.includes('sliceFoldedGroup('), 'long group folding must use sliceFoldedGroup')
 
-  // Item 2: AgentsChat PhoneList uses shared isTodoRow
-  assert.ok(agentsChatSrc.includes('rows.filter((r) => isTodoRow(r, liveKeys))'), 'PhoneList filter must use isTodoRow')
+  // Item 2 & C05: AgentsChat PhoneList uses shared waiting/unseen predicates from agentOrder
+  assert.ok(agentsChatSrc.includes('rows.filter((r) => isWaitingForUserRow(r))'), 'PhoneList waiting filter must use isWaitingForUserRow')
+  assert.ok(agentsChatSrc.includes('rows.filter((r) => isUnseenDoneRow(r, liveKeys))'), 'PhoneList unseen filter must use isUnseenDoneRow')
 
   // Item 4: Global WaitingTitleSync in App.tsx, removed from AgentsChat & TerminalTabs
   assert.ok(appSrc.includes('<WaitingTitleSync />'), 'App.tsx must mount WaitingTitleSync')

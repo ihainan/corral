@@ -11,6 +11,12 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 )
 
+// agentSessionWarning reports a per-agent non-fatal read issue during history search.
+type agentSessionWarning struct {
+	Kind string `json:"kind"`
+	Code string `json:"code"`
+}
+
 // agentOldSession is one resumable conversation returned by
 // GET /api/sessions/{id}/agent-sessions across all folders and agent kinds.
 type agentOldSession struct {
@@ -54,7 +60,7 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		var dirOK bool
 		d, dirOK = agentDir(d)
 		if !dirOK {
-			writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
+			writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
 			return
 		}
 		if _, dup := seenDirs[d]; !dup {
@@ -78,15 +84,32 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "host_error", "the host's session list could not be read")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": parseAgentSessions(out)})
+	sessions, errCode, warnings, parseErr := parseAgentSessionsResult(out)
+	if errCode == "no_python3" {
+		writeError(w, http.StatusUnprocessableEntity, "no_python3", "python3 is not installed on this host")
+		return
+	}
+	if parseErr != nil {
+		writeError(w, http.StatusBadGateway, "parse_failed", "the host's session list could not be parsed")
+		return
+	}
+	resp := map[string]any{"sessions": sessions}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func agentSessionsSearchCommand(q, kind, dir string) string {
-	return `command -v python3 >/dev/null 2>&1 || exit 0
+	return `command -v python3 >/dev/null 2>&1 || { printf '{"error":"no_python3"}\n'; exit 0; }
 exec python3 -I -c ` + sshx.QuoteShell(agentSessionsSearchScript) + ` ` + sshx.QuoteShell(q) + ` ` + sshx.QuoteShell(kind) + ` ` + sshx.QuoteShell(dir)
 }
 
-const agentSessionsSearchScript = `import datetime, glob, json, os, re, sqlite3, sys, urllib.parse
+const agentSessionsSearchScript = `import datetime, glob, json, os, re, sys, urllib.parse
+try:
+    import sqlite3
+except Exception:
+    sqlite3 = None
 
 query = (sys.argv[1] or '').strip().lower()
 tokens = [t for t in query.split() if t]
@@ -145,6 +168,13 @@ def parse_iso_ms(s):
         return 0
 
 results = []
+warnings = []
+def add_warning(kind_name, code):
+    for item in warnings:
+        if item['kind'] == kind_name and item['code'] == code:
+            return
+    warnings.append({'kind': kind_name, 'code': code})
+
 uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 # 1. Claude Code (~/.claude/projects/*/*.jsonl)
@@ -242,127 +272,143 @@ if want_kind in ('', 'codex'):
     db = os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex')
     db_path = os.path.join(db, 'state_5.sqlite')
     if os.path.isfile(db_path):
-        try:
-            con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
-            rows = con.execute(
-                """SELECT id, cwd, title, first_user_message, updated_at
-                   FROM threads
-                   WHERE COALESCE(archived, 0) = 0
-                   ORDER BY updated_at DESC LIMIT 400"""
-            )
-            for sid, cwd, title, first, upd in rows:
-                d = norm_dir(cwd)
-                if not sid or not d or not dir_ok(d):
-                    continue
-                t = clean(title, 120)
-                f = clean(first, 200)
-                if not match_query('codex', d, t, f, sid):
-                    continue
-                ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
-                results.append({'id': sid, 'kind': 'codex', 'dir': d, 'ms': ms, 'title': t, 'first': f})
-            con.close()
-        except sqlite3.Error:
-            pass
+        if sqlite3 is None:
+            add_warning('codex', 'sqlite3_missing')
+        else:
+            try:
+                con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
+                rows = con.execute(
+                    """SELECT id, cwd, title, first_user_message, updated_at
+                       FROM threads
+                       WHERE COALESCE(archived, 0) = 0
+                       ORDER BY updated_at DESC LIMIT 400"""
+                )
+                for sid, cwd, title, first, upd in rows:
+                    d = norm_dir(cwd)
+                    if not sid or not d or not dir_ok(d):
+                        continue
+                    t = clean(title, 120)
+                    f = clean(first, 200)
+                    if not match_query('codex', d, t, f, sid):
+                        continue
+                    ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
+                    results.append({'id': sid, 'kind': 'codex', 'dir': d, 'ms': ms, 'title': t, 'first': f})
+                con.close()
+            except sqlite3.Error:
+                add_warning('codex', 'db_error')
 
 # 3. Antigravity CLI (~/.gemini/antigravity-cli/conversation_summaries.db)
 if want_kind in ('', 'agy'):
     db_path = os.path.expanduser('~/.gemini/antigravity-cli/conversation_summaries.db')
     if os.path.isfile(db_path):
-        try:
-            con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
-            rows = con.execute(
-                """SELECT conversation_id, title, preview, last_modified_time, workspace_uris
-                   FROM conversation_summaries
-                   WHERE COALESCE(parent_conversation_id, '') = ''
-                     AND COALESCE(nesting_depth, 0) = 0
-                     AND COALESCE(killed, 0) = 0
-                     AND (COALESCE(app_data_dir, '') = '' OR app_data_dir = 'antigravity-cli')
-                   ORDER BY last_modified_time DESC LIMIT 400"""
-            )
-            for sid, title, preview, mod, uris_raw in rows:
-                try:
-                    uris = json.loads(uris_raw) if uris_raw else []
-                except Exception:
-                    uris = []
-                dirs = [norm_dir(u) for u in uris if isinstance(u, str) and norm_dir(u)]
-                if not dirs:
-                    continue
-                if want_dirs:
-                    matched = next((u for u in dirs if u in want_dirs), None)
-                    if not matched:
+        if sqlite3 is None:
+            add_warning('agy', 'sqlite3_missing')
+        else:
+            try:
+                con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
+                rows = con.execute(
+                    """SELECT conversation_id, title, preview, last_modified_time, workspace_uris
+                       FROM conversation_summaries
+                       WHERE COALESCE(parent_conversation_id, '') = ''
+                         AND COALESCE(nesting_depth, 0) = 0
+                         AND COALESCE(killed, 0) = 0
+                         AND (COALESCE(app_data_dir, '') = '' OR app_data_dir = 'antigravity-cli')
+                       ORDER BY last_modified_time DESC LIMIT 400"""
+                )
+                for sid, title, preview, mod, uris_raw in rows:
+                    try:
+                        uris = json.loads(uris_raw) if uris_raw else []
+                    except Exception:
+                        uris = []
+                    dirs = [norm_dir(u) for u in uris if isinstance(u, str) and norm_dir(u)]
+                    if not dirs:
                         continue
-                    d = matched
-                else:
-                    d = dirs[0]
-                t = clean(title, 120)
-                f = clean(preview, 200)
-                if not match_query('agy', d, t, f, sid):
-                    continue
-                results.append({'id': sid, 'kind': 'agy', 'dir': d, 'ms': parse_iso_ms(mod), 'title': t, 'first': f})
-            con.close()
-        except sqlite3.Error:
-            pass
+                    if want_dirs:
+                        matched = next((u for u in dirs if u in want_dirs), None)
+                        if not matched:
+                            continue
+                        d = matched
+                    else:
+                        d = dirs[0]
+                    t = clean(title, 120)
+                    f = clean(preview, 200)
+                    if not match_query('agy', d, t, f, sid):
+                        continue
+                    results.append({'id': sid, 'kind': 'agy', 'dir': d, 'ms': parse_iso_ms(mod), 'title': t, 'first': f})
+                con.close()
+            except sqlite3.Error:
+                add_warning('agy', 'db_error')
 
 # 4. Devin CLI (~/.local/share/devin/cli/sessions.db): its sessions, the
 # first message of each from its prompt history.
 if want_kind in ('', 'devin'):
     db_path = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'devin', 'cli', 'sessions.db')
     if os.path.isfile(db_path):
-        try:
-            con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
-            rows = con.execute(
-                """SELECT id, working_directory, title, last_activity_at,
-                          (SELECT content FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id LIMIT 1)
-                   FROM sessions s
-                   WHERE COALESCE(hidden, 0) = 0
-                   ORDER BY last_activity_at DESC LIMIT 300"""
-            )
-            for sid, cwd, title, act, first in rows:
-                d = norm_dir(cwd)
-                if not sid or not d or not dir_ok(d):
-                    continue
-                t = clean(title, 120)
-                f = clean(first, 200)
-                if not (t or f):
-                    continue
-                if not match_query('devin', d, t, f, sid):
-                    continue
-                ms = int(act * 1000) if isinstance(act, (int, float)) and act < 1e12 else int(act or 0)
-                results.append({'id': sid, 'kind': 'devin', 'dir': d, 'ms': ms, 'title': t, 'first': f})
-            con.close()
-        except sqlite3.Error:
-            pass
+        if sqlite3 is None:
+            add_warning('devin', 'sqlite3_missing')
+        else:
+            try:
+                con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
+                rows = con.execute(
+                    """SELECT id, working_directory, title, last_activity_at,
+                              (SELECT content FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id LIMIT 1)
+                       FROM sessions s
+                       WHERE COALESCE(hidden, 0) = 0
+                       ORDER BY last_activity_at DESC LIMIT 300"""
+                )
+                for sid, cwd, title, act, first in rows:
+                    d = norm_dir(cwd)
+                    if not sid or not d or not dir_ok(d):
+                        continue
+                    t = clean(title, 120)
+                    f = clean(first, 200)
+                    if not (t or f):
+                        continue
+                    if not match_query('devin', d, t, f, sid):
+                        continue
+                    ms = int(act * 1000) if isinstance(act, (int, float)) and act < 1e12 else int(act or 0)
+                    results.append({'id': sid, 'kind': 'devin', 'dir': d, 'ms': ms, 'title': t, 'first': f})
+                con.close()
+            except sqlite3.Error:
+                add_warning('devin', 'db_error')
 
 # 5. OpenCode (~/.local/share/opencode/opencode.db)
 if want_kind in ('', 'opencode'):
     db_path = os.path.expanduser('~/.local/share/opencode/opencode.db')
     if os.path.isfile(db_path):
-        try:
-            con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
-            seen_oc = set()
-            for tbl in ('session_v2', 'session'):
-                try:
-                    rows = con.execute(
-                        'SELECT id, directory, title, time_updated FROM ' + tbl +
-                        ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 300'
-                    )
-                except sqlite3.OperationalError:
-                    continue
-                for sid, cwd, title, upd in rows:
-                    if not sid or sid in seen_oc:
+        if sqlite3 is None:
+            add_warning('opencode', 'sqlite3_missing')
+        else:
+            try:
+                con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
+                seen_oc = set()
+                oc_ok = False
+                for tbl in ('session_v2', 'session'):
+                    try:
+                        rows = con.execute(
+                            'SELECT id, directory, title, time_updated FROM ' + tbl +
+                            ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 300'
+                        )
+                    except sqlite3.OperationalError:
                         continue
-                    seen_oc.add(sid)
-                    d = norm_dir(cwd)
-                    if not d or not dir_ok(d):
-                        continue
-                    t = clean(title, 120)
-                    if not match_query('opencode', d, t, '', sid):
-                        continue
-                    ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
-                    results.append({'id': sid, 'kind': 'opencode', 'dir': d, 'ms': ms, 'title': t, 'first': ''})
-            con.close()
-        except sqlite3.Error:
-            pass
+                    oc_ok = True
+                    for sid, cwd, title, upd in rows:
+                        if not sid or sid in seen_oc:
+                            continue
+                        seen_oc.add(sid)
+                        d = norm_dir(cwd)
+                        if not d or not dir_ok(d):
+                            continue
+                        t = clean(title, 120)
+                        if not match_query('opencode', d, t, '', sid):
+                            continue
+                        ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
+                        results.append({'id': sid, 'kind': 'opencode', 'dir': d, 'ms': ms, 'title': t, 'first': ''})
+                con.close()
+                if not oc_ok:
+                    add_warning('opencode', 'db_error')
+            except sqlite3.Error:
+                add_warning('opencode', 'db_error')
 
 # 6. pi (~/.pi/agent/sessions, or PI_CODING_AGENT_SESSION_DIR / PI_CODING_AGENT_DIR / settings.json sessionDir)
 if want_kind in ('', 'pi'):
@@ -524,17 +570,15 @@ if want_kind in ('', 'pi'):
             results.append({'id': sid, 'kind': 'pi', 'dir': cwd, 'ms': int(mtime * 1000), 'title': title, 'first': first})
 
 results.sort(key=lambda r: r.get('ms', 0), reverse=True)
-sys.stdout.write(json.dumps(results[:80], ensure_ascii=False))
+sys.stdout.write(json.dumps({'sessions': results[:80], 'warnings': warnings}, ensure_ascii=False))
 `
 
-func parseAgentSessions(out []byte) []agentOldSession {
-	var rows []struct {
-		ID, Kind, Dir, Title, First string
-		MS                          int64
-	}
-	if json.Unmarshal(out, &rows) != nil {
-		return []agentOldSession{}
-	}
+type rawAgentOldSession struct {
+	ID, Kind, Dir, Title, First string
+	MS                          int64
+}
+
+func filterAgentOldSessions(rows []rawAgentOldSession) []agentOldSession {
 	res := make([]agentOldSession, 0, len(rows))
 	for _, r := range rows {
 		if !isSearchAgentKind(r.Kind) {
@@ -565,4 +609,51 @@ func parseAgentSessions(out []byte) []agentOldSession {
 		})
 	}
 	return res
+}
+
+func parseAgentSessionsResult(out []byte) ([]agentOldSession, string, []agentSessionWarning, error) {
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return nil, "", nil, errors.New("empty session search output")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var env struct {
+			Error    string                `json:"error"`
+			Sessions []rawAgentOldSession  `json:"sessions"`
+			Warnings []agentSessionWarning `json:"warnings"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+			return nil, "", nil, err
+		}
+		if env.Error == "no_python3" {
+			return nil, "no_python3", nil, nil
+		}
+		if env.Error != "" {
+			return nil, env.Error, nil, errors.New(env.Error)
+		}
+		var warnings []agentSessionWarning
+		for _, w := range env.Warnings {
+			if !isSearchAgentKind(w.Kind) {
+				continue
+			}
+			if w.Code != "db_error" && w.Code != "sqlite3_missing" {
+				continue
+			}
+			warnings = append(warnings, w)
+		}
+		return filterAgentOldSessions(env.Sessions), "", warnings, nil
+	}
+	var rows []rawAgentOldSession
+	if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+		return nil, "", nil, err
+	}
+	return filterAgentOldSessions(rows), "", nil, nil
+}
+
+func parseAgentSessions(out []byte) []agentOldSession {
+	sessions, _, _, err := parseAgentSessionsResult(out)
+	if err != nil || sessions == nil {
+		return []agentOldSession{}
+	}
+	return sessions
 }

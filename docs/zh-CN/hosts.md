@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:dd93361e8cef -->
+<!-- i18n-source: docs/hosts.md sha256:1c06827bed44 -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -31,7 +31,7 @@
 Corral 在 Linux 目标主机上以隔离模式（`python3 -I`）调用 Python 标准库 `sqlite3` 模块的只读模式（`?mode=ro`），支撑多项智能体工作台能力：
 
 - **OpenCode 与 Devin CLI 对话**：用于查询其 SQLite 会话数据库。若主机缺少 `python3`，Corral 会报告 `no_reader`，无法渲染 OpenCode 或 Devin 对话。
-- **会话列表、元数据与搜索**：用于列出和搜索 Codex、Antigravity CLI、OpenCode 与 Devin 的历史对话；读取 Antigravity 窗格标题与数据库报错；读取 Devin 模型与额度缓存；读取 OpenCode 默认模型配置；以及检查 Codex 窗格元数据。
+- **会话列表、元数据与搜索**：用于列出和搜索 Codex、Antigravity CLI、OpenCode 与 Devin 的历史对话；读取 Antigravity 窗格标题与数据库报错；读取 Devin 模型与额度缓存；读取 OpenCode 默认模型配置；以及检查 Codex 窗格元数据。若主机缺少 `python3`，历史搜索会返回 `no_python3` 并展示安装命令而非显示空列表；SQLite 读库失败或缺少 `sqlite3` 模块时也会按智能体给出明确警告。
 - **Claude Code、Codex、Antigravity CLI 与 Pi 日志**：主对话日志为 JSONL 文件，通过 SFTP/exec（或 `corrald`）读取。建议在所有运行编程智能体的 Linux 主机上安装 `python3`（在单独拆包的发行版上还需安装 `python3-sqlite3`）。
 
 ### 可选主机辅助进程（`corrald`）
