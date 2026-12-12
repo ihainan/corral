@@ -627,34 +627,21 @@ func (h *herdrSockets) snapshotsOfWithLineage(owner int64) []snapshotWithLineage
 }
 
 type locatedAt struct {
-	sid string
-	at  time.Time
+	sid     string
+	at      time.Time
+	pid     int64
+	start   int64
+	agent   string
+	log     string
+	termID  string
+	history []string
+	taskSID string
 }
 
 // setLocated notes what a pane was found to run (sid, "" none) by a look
 // begun at: one begun before the one noted says less, and is not taken.
 func (h *herdrSockets) setLocated(id, pane, sid string, at time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.path[id]; !ok {
-		return // (not watched: nothing reads it)
-	}
-	if h.located == nil {
-		h.located = map[string]map[string]locatedAt{}
-	}
-	m := h.located[id]
-	if m == nil {
-		m = map[string]locatedAt{}
-		h.located[id] = m
-	}
-	was, had := m[pane]
-	if had && at.Before(was.at) {
-		return
-	}
-	if !had && len(m) >= 256 {
-		return
-	}
-	m[pane] = locatedAt{sid, at}
+	h.setLocatedProc(id, pane, 0, 0, "", sid, "", "", at)
 }
 
 func (h *herdrSockets) locatedOf(id, pane string) string {
@@ -682,8 +669,12 @@ func (s *Server) recordHerdrLocatedSIDs(sess *term.Session, socket string, procs
 		seenPanes[p.herdrPane] = struct{}{}
 	}
 	for pane := range seenPanes {
-		if primary := pickConvoProc(procs, "herdr", pane, socket, "", "", s.herdrSocks.sid(sess.ID, pane)); primary != nil && (primary.agent == "claude" || primary.agent == "agy") && convoUUID.MatchString(primary.sid) {
-			s.locatedEverywhere(sess, pane, primary.sid, scanAt)
+		if primary := pickConvoProc(procs, "herdr", pane, socket, "", "", s.herdrWantSID(sess, pane)); primary != nil && (primary.agent == "claude" || primary.agent == "agy") && convoUUID.MatchString(primary.sid) {
+			termID := ""
+			if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+				termID = hp.TerminalID
+			}
+			s.locatedProcEverywhere(sess, pane, primary.pid, primary.start, primary.agent, primary.sid, primary.log, termID, scanAt)
 		}
 	}
 }
@@ -1063,6 +1054,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return err
 	})
+	rounds.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setRounds(sess.ID, rounds)
 	bg := newBgProber(func(ctx context.Context, sids []string, tail int) (map[string]bgRecord, error) {
 		out, err := sshx.Output(ctx, sess.Client(), bgTailCommand(sids, tail), len(sids)*(tail+256))
@@ -1072,8 +1066,14 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return parseBgTails(out), nil
 	})
+	bg.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setBg(sess.ID, bg)
 	chimes := newChimeCounts()
+	chimes.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setChimes(sess.ID, chimes)
 	waitKinds := newWaitKindTracker()
 	s.herdrSocks.setWaitKinds(sess.ID, waitKinds)
@@ -1121,6 +1121,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		if budgetCut {
 			return nil, nil, nil, false, errScanBudget
 		}
+		s.noteCmdScanAliases(sess, got)
 		return got, parseBgSubScan(string(out)), parseBgIDs(string(out)), whole, nil
 	}
 	cmds := newCmdSubProber(nil)
@@ -1319,6 +1320,23 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
 			sum := summarize(name, snap, times, false)
+			// Prefer /proc-located session ID over lagging herdr agent_session
+			// for Claude Code / agy panes so rounds, bg/cmd decorators, and
+			// frontend state all follow /branch and /clear immediately.
+			for i := range sum.Workspaces {
+				for j := range sum.Workspaces[i].Agents {
+					a := &sum.Workspaces[i].Agents[j]
+					if isTrackedProcAgent(a.Agent) {
+						hp, ok := snapPane(snap, a.PaneID)
+						if !ok {
+							hp = herdr.Pane{ID: a.PaneID, Agent: a.Agent, TerminalID: a.TerminalID}
+						}
+						if info := s.paneClaudeSession(sess, hp); info.Current != "" {
+							a.Session = info.Current
+						}
+					}
+				}
+			}
 			sum.FGInputSeq = snap.InputSeq
 			rounds.number(&sum, false)
 			titles.track(&sum)
@@ -1331,9 +1349,22 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					} else if isOpenCodeAgent(a.Agent) {
 						hasOpenCode = true
 					}
-					sid := s.bgSession(sess, a.PaneID, a.Session)
+					hp, ok := snapPane(snap, a.PaneID)
+					if !ok {
+						hp = herdr.Pane{ID: a.PaneID, Agent: a.Agent, TerminalID: a.TerminalID}
+					}
+					info := s.paneClaudeSession(sess, hp)
+					sid := info.Current
+					if sid == "" {
+						sid = s.bgSession(sess, a.PaneID, a.Session)
+					}
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
-					cmds.consider(a.PaneID, a.Agent, a.Status, s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid))
+					cmdSID := s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid)
+					if isTrackedProcAgent(a.Agent) {
+						cmds.considerProc(a.PaneID, a.Agent, a.Status, cmdSID, info.all(), info.PID, info.Start)
+					} else {
+						cmds.consider(a.PaneID, a.Agent, a.Status, cmdSID)
+					}
 				}
 			}
 			if hasDevin {
@@ -1356,11 +1387,24 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				s.herdrSocks.setView(sess.ID, snap)
 			}
 			times.changed(tr.Pane.ID, tr.To)
-			rounds.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
+			trInfo := s.paneClaudeSession(sess, tr.Pane)
+			trSID := trInfo.Current
+			if trSID == "" {
+				trSID = agentSession(tr.Pane)
+			}
+			rounds.changed(tr.Pane.ID, tr.To, trSID)
 			r, _ := rounds.current(tr.Pane.ID)
-			sid := s.bgSession(sess, tr.Pane.ID, r.session)
+			sid := trInfo.Current
+			if sid == "" {
+				sid = s.bgSession(sess, tr.Pane.ID, r.session)
+			}
 			bg.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, sid, r.n)
-			cmds.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, s.cmdSession(sess, tr.Pane.ID, tr.Pane.Agent, tr.Pane.Title, sid))
+			cmdSID := s.cmdSession(sess, tr.Pane.ID, tr.Pane.Agent, tr.Pane.Title, sid)
+			if isTrackedProcAgent(tr.Pane.Agent) {
+				cmds.considerProc(tr.Pane.ID, tr.Pane.Agent, tr.To, cmdSID, trInfo.all(), trInfo.PID, trInfo.Start)
+			} else {
+				cmds.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, cmdSID)
+			}
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
 			}
@@ -2436,17 +2480,33 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				})
 				return
 			}
-			if agentKind == "claude" && strings.TrimSpace(liveSem.AgentType) == "" {
-				if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
-					if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-						if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem)) {
-							recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
-							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-								"detail":     "prompt_content_mismatch",
-								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-							})
-							return
-						}
+			if agentKind == "claude" && strings.TrimSpace(liveSem.AgentType) == "" && !isEscOnly {
+				logPath, conflict := s.resolveClaudeLogForPane(sess, sess.ID, hp)
+				if conflict != "" {
+					recordRefusal("pre_submit", conflict, 0, []byte(fullShown))
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "Cannot verify the command to approve because the Claude Code session or process in this pane changed. Check and answer in the terminal.", map[string]any{
+						"detail":     conflict,
+						"message_zh": "该窗格的 Claude Code 会话或进程已变化，无法核对要批准的命令，请到终端查看并回复",
+					})
+					return
+				}
+				if logPath != "" {
+					raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath)
+					if !ok {
+						recordRefusal("pre_submit", "log_unreadable", 0, []byte(fullShown))
+						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "Cannot read the current Claude Code session log to verify the command. Check and answer in the terminal.", map[string]any{
+							"detail":     "log_unreadable",
+							"message_zh": "无法读取当前 Claude Code 会话日志以核对命令，请到终端查看并回复",
+						})
+						return
+					}
+					if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem)) {
+						recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
+						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
+							"detail":     "prompt_content_mismatch",
+							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+						})
+						return
 					}
 				}
 			}

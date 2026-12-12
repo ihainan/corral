@@ -1878,6 +1878,11 @@ func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane, roun
 	}
 	paneAgent := canonicalAgentKind(pane.Agent)
 	paneSID := strings.TrimSpace(agentSession(pane))
+	if paneAgent == "claude" || paneAgent == "agy" {
+		if info := s.paneClaudeSessionByID(sessionID, pane); info.Current != "" {
+			paneSID = info.Current
+		}
+	}
 	if paneAgent == "" || paneSID == "" {
 		return ""
 	}
@@ -2095,10 +2100,7 @@ func (s *Server) bgRunningSummary(sess *term.Session, pane herdr.Pane, round int
 		cp = s.herdrSocks.cmdsOf(sess.ID)
 	}
 	if cp != nil {
-		sid := agentSession(pane)
-		if sid == "" {
-			sid = s.bgSession(sess, pane.ID, "")
-		}
+		sid := s.bgSession(sess, pane.ID, agentSession(pane))
 		cmds, cliSubs := cp.runningTaskCounts(pane.ID, sid)
 		if cmds+cliSubs > 0 {
 			running = true
@@ -2502,23 +2504,6 @@ func (s *Server) readClaudeLogTailForAlert(ctx context.Context, sess *term.Sessi
 	return s.readClaudeInstanceLogTail(ctx, sess, logPath)
 }
 
-func (s *Server) claudeLogPathForPane(sessionID string, pane herdr.Pane) string {
-	if s == nil {
-		return ""
-	}
-	st := s.convos.peek(sessionID + "\x00" + pane.ID)
-	if st == nil {
-		return ""
-	}
-	st.mu.Lock()
-	logPath, sid := st.log, st.sid
-	st.mu.Unlock()
-	if paneSID := agentSession(pane); paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
-		return ""
-	}
-	return strings.TrimSpace(logPath)
-}
-
 func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Session, pane herdr.Pane, screenText string) (convo.ClaudeInstanceMatch, string, string, *convo.PromptSemantic) {
 	if s == nil || sess == nil || pane.Agent != "claude" {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, "", "", nil
@@ -2535,7 +2520,10 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 		}
 		return match, "", relID, sem
 	}
-	logPath := s.claudeLogPathForPane(sess.ID, pane)
+	logPath, conflict := s.resolveClaudeLogForPane(sess, sess.ID, pane)
+	if conflict != "" || logPath == "" {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, "", "", sem
+	}
 	if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
 		return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName), logPath, "", sem
 	}

@@ -602,10 +602,17 @@ func oneLineSaid(t string) string {
 // for an Antigravity CLI pane from in-memory conversation state or the
 // periodic locate scan recorded on lineageTracker (zero extra SSH).
 func (s *Server) agyLogOfPane(sess *term.Session, pane herdr.Pane) (logPath, sid string) {
+	info := s.paneClaudeSession(sess, pane)
 	check := func(l, id string) (string, string, bool) {
 		cl, ok := cleanRemotePath(l)
 		if !ok || !convoLogOf("agy", cl, id) {
 			return "", "", false
+		}
+		if info.HasLocated {
+			if !strings.EqualFold(info.Current, id) {
+				return "", "", false
+			}
+			return cl, id, true
 		}
 		if as := pane.AgentSession; as != nil && as.Value != "" && !strings.Contains(as.Value, id) {
 			return "", "", false

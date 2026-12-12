@@ -298,9 +298,16 @@ func (s *Server) existingConvoTitle(sessionID string, pane herdr.Pane) string {
 			sid, reason = st.sid, st.reason
 			st.mu.Unlock()
 			if title != "" && reason == "" {
-				// Avoid showing a previous conversation's title if herdr already
-				// reports a different session UUID in this pane.
-				if paneSID := agentSession(pane); paneSID == "" || sid == "" || strings.EqualFold(paneSID, sid) || strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
+				// Avoid showing a previous conversation's title if the pane's
+				// resolved active session (located > herdr for Claude/agy)
+				// disagrees with the cached conversation's session.
+				paneSID := agentSession(pane)
+				if isTrackedProcAgent(pane.Agent) {
+					if info := s.paneClaudeSessionByID(sessionID, pane); info.Current != "" {
+						paneSID = info.Current
+					}
+				}
+				if paneSID == "" || sid == "" || strings.EqualFold(paneSID, sid) || strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
 					return title
 				}
 			}
@@ -1378,7 +1385,13 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 	if len(entries) == 0 {
 		return waitAsk{}, false
 	}
-	if paneSID := agentSession(pane); paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
+	paneSID := agentSession(pane)
+	if isTrackedProcAgent(pane.Agent) {
+		if info := s.paneClaudeSessionByID(sessionID, pane); info.Current != "" {
+			paneSID = info.Current
+		}
+	}
+	if paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
 		return waitAsk{}, false
 	}
 	for i := len(entries) - 1; i >= 0; i-- {

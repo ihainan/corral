@@ -4214,7 +4214,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			if fout, fat, flooked, fshared, ferr := s.runConvoScan(ctx, sess, proto.AgentLocateParams{Mode: "herdr", ShellPID: plan.shellPID, PIDs: plan.pids}, convoLocatePidsCommand(plan.shellPID, plan.pids), after); ferr == nil {
 				fl := parseConvoLocate(string(fout))
 				outcome := "pids_miss"
-				if _, ok := fastLocateAccept(fl, pane, socket, s.herdrSocks.sid(sess.ID, pane)); ok {
+				if _, ok := fastLocateAccept(fl, pane, socket, s.herdrWantSID(sess, pane)); ok {
 					out, at, looked, l, fastHit = fout, fat, flooked, fl, true
 					scanMode = "fast"
 					if fshared {
@@ -4421,7 +4421,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		}
 		var p *convoProc
 		if !(sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing) {
-			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrSocks.sid(sess.ID, pane))
+			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrWantSID(sess, pane))
 		}
 		claudeActiveMiss := false
 		missReason := convoNoAgent
@@ -4470,7 +4470,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 						} else {
 							s.convoClaimed.seeAliveOn(hostKey, l, aliveCodex(l), l.now())
 							s.recordLocatedProcs(sess, l, true, "", looked)
-							p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+							p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrWantSID(sess, pane))
 							if p != nil {
 								rescanOutcome = "recovered"
 							}
@@ -4650,7 +4650,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		if agent == "claude" || agent == "agy" {
 			found = sid // (else none there now, or another: not that one's)
 		}
-		s.locatedEverywhere(sess, pane, found, looked)
+		if found != "" && st.bind != nil {
+			s.locatedProcEverywhere(sess, pane, st.bind.PID, st.bind.Start, agent, found, log, st.bind.TerminalID, looked)
+		} else {
+			s.locatedEverywhere(sess, pane, found, looked)
+		}
 		s.noteAgyPane(sess.ID, pane, agent == "agy")
 	}
 	// (No python3 to read OpenCode's with, found reading: said a minute,
@@ -7223,7 +7227,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			pi := s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane)
 			plan = planHerdrFastLocate(pi, b.Pane, hp, hasPane)
 		}
-		wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
+		wantSID := s.herdrWantSID(sess, b.Pane)
 		var l convoLocated
 		if sess.CurrentPersistence() == "tmux" {
 			s.ensureTmuxTarget(ctx, sess)
@@ -8987,23 +8991,66 @@ func (s *Server) serveSubagentFromRoot(w http.ResponseWriter, r *http.Request, s
 	home := strings.TrimSuffix(root, ".jsonl") // (the session's own folder, beside its log)
 	dir := home + "/subagents"
 	file := dir + "/agent-" + agent + ".jsonl"
+	// Build candidate session folders: the current session first, then any
+	// earlier same-process session aliases (from /branch or /clear) in the
+	// same project directory so subagents started before a branch/clear stay
+	// readable.
+	homes := []string{home}
+	if _, paneID, hasPane := strings.Cut(key, "\x00"); hasPane && paneID != "" && !strings.ContainsRune(paneID, '\x00') && sess != nil && sess.CurrentPersistence() == "herdr" {
+		hp, _ := s.herdrSocks.paneOf(sess.ID, paneID)
+		if hp.ID == "" {
+			hp = herdr.Pane{ID: paneID, Agent: "claude"}
+		}
+		info := s.paneClaudeSession(sess, hp)
+		projDir := path.Dir(root)
+		for _, alias := range info.all() {
+			if !convoUUID.MatchString(alias) || strings.EqualFold(alias, mainSID) {
+				continue
+			}
+			cand := projDir + "/" + strings.ToLower(alias)
+			if !slices.Contains(homes, cand) {
+				homes = append(homes, cand)
+			}
+		}
+	}
 	// (The session's folder, its subagents' and the log: none a link (to
 	// another session's, or out of them), the log a plain file (not a pipe
 	// a read would wait on). Looked at, then opened: between the two, only
 	// the account itself could change them, which can read all it reaches
 	// in its terminal anyway; this keeps a log from being taken for
 	// another, not a boundary.)
+	chosenFile := file
+	chosenRoot := root
 	err := s.withSFTPPriority(r.Context(), sess, older, convoReadLimit, func(c *sftplite.Client) error {
-		for _, p := range []string{home, dir, file} {
-			fi, err := c.Lstat(p)
-			if err != nil {
-				return err
+		var firstErr error
+		for i, h := range homes {
+			d := h + "/subagents"
+			f := d + "/agent-" + agent + ".jsonl"
+			var checkErr error
+			for _, p := range []string{h, d, f} {
+				fi, err := c.Lstat(p)
+				if err != nil {
+					checkErr = err
+					break
+				}
+				if fi.Mode()&fs.ModeSymlink != 0 || (p == f && !fi.Mode().IsRegular()) || (p != f && !fi.IsDir()) {
+					checkErr = errSubagentFile
+					break
+				}
 			}
-			if fi.Mode()&fs.ModeSymlink != 0 || (p == file && !fi.Mode().IsRegular()) || (p != file && !fi.IsDir()) {
-				return errSubagentFile
+			if checkErr == nil {
+				chosenFile = f
+				chosenRoot = h + ".jsonl"
+				return nil
+			}
+			if i == 0 {
+				firstErr = checkErr
+			}
+			if !errors.Is(checkErr, fs.ErrNotExist) {
+				return checkErr
 			}
 		}
-		return nil
+		return firstErr
 	})
 	if errors.Is(err, errSubagentFile) {
 		writeError(w, http.StatusForbidden, "not_allowed", "not a subagent's log")
@@ -9013,7 +9060,7 @@ func (s *Server) serveSubagentFromRoot(w http.ResponseWriter, r *http.Request, s
 		writeFileError(w, err)
 		return
 	}
-	s.subagentAnswer(w, r, sess, key+"\x00"+root+"\x00"+agent, "claude", file, agent, gen, rev, older, true)
+	s.subagentAnswer(w, r, sess, key+"\x00"+chosenRoot+"\x00"+agent, "claude", chosenFile, agent, gen, rev, older, true)
 }
 
 // checkBgCLILog verifies that a background CLI subagent's session log and its

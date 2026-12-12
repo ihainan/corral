@@ -301,6 +301,14 @@ type bgCmd struct {
 	// must not participate in synthetic upgrade matching.
 	matchCmd string
 	matchCut bool
+	// Process ownership discovered by cmdScanCommand (unexported, never sent):
+	// attributes Claude Code background tasks and Monitors to their owning
+	// Claude process (pid + start ticks) even after /branch or /clear changes
+	// the process's active session ID while task dirs stay on startup SID A.
+	ownerPID   int64
+	ownerStart int64
+	ownerSID   string
+	sessionKey string
 }
 
 type cmdProber struct {
@@ -354,9 +362,70 @@ type cmdProber struct {
 
 type cmdPane struct {
 	session string
+	aliases []string  // all lowercase session IDs observed for this same process (includes session)
+	pid     int64     // located OS process PID (0 if unknown)
+	start   int64     // located OS process start ticks (0 if unknown)
 	mark    string    // (a read conversation's: what it left running, as read)
 	from    time.Time // when it came to done or idle: what a look begun before found is not told of it
 	told    time.Time // when it was last considered (see forget)
+}
+
+func (e cmdPane) allSessions() []string {
+	var out []string
+	if e.session != "" {
+		out = append(out, strings.ToLower(e.session))
+	}
+	for _, a := range e.aliases {
+		al := strings.ToLower(strings.TrimSpace(a))
+		if al != "" && !slices.Contains(out, al) {
+			out = append(out, al)
+		}
+	}
+	return out
+}
+
+func (e cmdPane) matchesSession(session string) bool {
+	if session == "" {
+		return true
+	}
+	sl := strings.ToLower(strings.TrimSpace(session))
+	if strings.EqualFold(e.session, sl) {
+		return true
+	}
+	for _, a := range e.aliases {
+		if strings.EqualFold(a, sl) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e cmdPane) watchedGroup() string {
+	all := e.allSessions()
+	if len(all) == 0 {
+		return ""
+	}
+	if len(all) > maxPaneSIDHistory+2 {
+		all = all[:maxPaneSIDHistory+2]
+	}
+	return strings.Join(all, ",")
+}
+
+func normalizeAliasList(primary string, aliases []string) []string {
+	var out []string
+	if primary != "" && convoUUID.MatchString(primary) {
+		out = append(out, strings.ToLower(primary))
+	}
+	for _, a := range aliases {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if convoUUID.MatchString(a) && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	if len(out) > maxPaneSIDHistory+2 {
+		out = out[:maxPaneSIDHistory+2]
+	}
+	return out
 }
 
 func newCmdProber(scan func(context.Context) (map[string][]bgCmd, bool, error)) *cmdProber {
@@ -520,19 +589,49 @@ func (p *cmdProber) setSocket(socket string) {
 
 // consider: pane's agent is in status, of agent session session.
 func (p *cmdProber) consider(pane, agent, status, session string) {
+	p.considerProc(pane, agent, status, session, nil, 0, 0)
+}
+
+// considerProc records pane's agent status together with its current session,
+// same-process session aliases, and located (pid, start) so background tasks,
+// Monitors, and subagents stay attached across /branch and /clear.
+func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []string, pid, start int64) {
 	p.mu.Lock()
 	now := p.nowLocked()
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
 	if status == herdr.StatusWorking && strings.Contains(strings.ToLower(agent), "claude") && convoUUID.MatchString(session) {
 		delete(p.ended, pane)
 		session = strings.ToLower(session)
-		if was, ok := p.working[pane]; ok && was.session == session {
-			was.told = now
-			p.working[pane] = was
-			p.mu.Unlock()
-			return
+		normAliases := normalizeAliasList(session, aliases)
+		if was, ok := p.working[pane]; ok {
+			sameProc := pid > 0 && start > 0 && was.pid == pid && was.start == start
+			sameSess := was.session == session && (pid == 0 || was.pid == 0 || sameProc)
+			if sameProc || sameSess {
+				changed := was.session != session || !slices.Equal(was.aliases, normAliases) || (pid > 0 && (was.pid != pid || was.start != start))
+				was.session = session
+				if sameProc {
+					// Preserve any previously known aliases of this same process.
+					was.aliases = normalizeAliasList(session, append(was.aliases, normAliases...))
+				} else {
+					was.aliases = normAliases
+				}
+				if pid > 0 && start > 0 {
+					was.pid, was.start = pid, start
+				}
+				was.told = now
+				p.working[pane] = was
+				if changed {
+					p.soon = now.Add(p.soonBy)
+					wakeFn := p.wakeFn
+					p.mu.Unlock()
+					p.signalWakeUnlocked(wakeFn)
+					return
+				}
+				p.mu.Unlock()
+				return
+			}
 		}
-		p.working[pane] = cmdPane{session: session, from: now, told: now}
+		p.working[pane] = cmdPane{session: session, aliases: normAliases, pid: pid, start: start, from: now, told: now}
 		p.soon = now.Add(p.soonBy)
 		wakeFn := p.wakeFn
 		p.mu.Unlock()
@@ -546,13 +645,35 @@ func (p *cmdProber) consider(pane, agent, status, session string) {
 		return
 	}
 	session = strings.ToLower(session)
-	if was, ok := p.ended[pane]; ok && was.session == session {
-		was.told = now
-		p.ended[pane] = was
-		p.mu.Unlock()
-		return
+	normAliases := normalizeAliasList(session, aliases)
+	if was, ok := p.ended[pane]; ok {
+		sameProc := pid > 0 && start > 0 && was.pid == pid && was.start == start
+		sameSess := was.session == session && (pid == 0 || was.pid == 0 || sameProc)
+		if sameProc || sameSess {
+			changed := was.session != session || !slices.Equal(was.aliases, normAliases) || (pid > 0 && (was.pid != pid || was.start != start))
+			was.session = session
+			if sameProc {
+				was.aliases = normalizeAliasList(session, append(was.aliases, normAliases...))
+			} else {
+				was.aliases = normAliases
+			}
+			if pid > 0 && start > 0 {
+				was.pid, was.start = pid, start
+			}
+			was.told = now
+			p.ended[pane] = was
+			if changed {
+				p.soon = now.Add(p.soonBy)
+				wakeFn := p.wakeFn
+				p.mu.Unlock()
+				p.signalWakeUnlocked(wakeFn)
+				return
+			}
+			p.mu.Unlock()
+			return
+		}
 	}
-	p.ended[pane] = cmdPane{session: session, from: now, told: now}
+	p.ended[pane] = cmdPane{session: session, aliases: normAliases, pid: pid, start: start, from: now, told: now}
 	p.soon = now.Add(p.soonBy)
 	wakeFn := p.wakeFn
 	p.mu.Unlock()
@@ -654,8 +775,8 @@ func (p *cmdProber) decorate(sum *herdrSummary) {
 				}
 			}
 			var nativeSubs []bgAgent
-			if sess := p.paneSessionLocked(a.PaneID, a.Session); sess != "" {
-				nativeSubs = subsShown(p.subs[sess], a.Status, a.Bg, a.BgN)
+			if e, ok := p.paneEntryLocked(a.PaneID, a.Session); ok {
+				nativeSubs = subsShown(p.subsForPaneLocked(e, p.subs, p.cmds), a.Status, a.Bg, a.BgN)
 			}
 			if len(nativeSubs) > 0 || len(cliSubs) > 0 {
 				if len(cliSubs) > maxCmdsShown {
@@ -731,15 +852,136 @@ func (p *cmdProber) envPaneLinks(socket string) []envPaneLink {
 	return out
 }
 
+func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) []bgCmd {
+	if len(allCmds) == 0 {
+		return nil
+	}
+	var out []bgCmd
+	addCmd := func(c bgCmd) {
+		if idx := slices.IndexFunc(out, func(o bgCmd) bool { return o.Task == c.Task }); idx >= 0 {
+			if out[idx].Desc == "" && c.Desc != "" {
+				out[idx].Desc = c.Desc
+			}
+			for _, cli := range c.clis {
+				if !slices.Contains(out[idx].clis, cli) {
+					out[idx].clis = append(out[idx].clis, cli)
+				}
+			}
+			return
+		}
+		if len(c.clis) > 0 {
+			c.clis = append([]bgCLI(nil), c.clis...)
+		}
+		out = append(out, c)
+	}
+	hasProc := e.pid > 0 && e.start > 0
+	if hasProc {
+		for _, list := range allCmds {
+			for _, c := range list {
+				if c.ownerPID == e.pid && c.ownerStart == e.start {
+					addCmd(c)
+				}
+			}
+		}
+	}
+	allSess := e.allSessions()
+	for _, sid := range allSess {
+		for _, c := range allCmds[sid] {
+			if hasProc && c.ownerPID > 0 && c.ownerStart > 0 && (c.ownerPID != e.pid || c.ownerStart != e.start) {
+				continue
+			}
+			addCmd(c)
+		}
+	}
+	if !hasProc && len(allSess) > 0 {
+		for _, list := range allCmds {
+			for _, c := range list {
+				if c.ownerSID != "" && slices.Contains(allSess, strings.ToLower(c.ownerSID)) {
+					addCmd(c)
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(a, b bgCmd) int {
+		if a.Since == b.Since {
+			return 0
+		}
+		if a.Since < b.Since {
+			return -1
+		}
+		return 1
+	})
+	return out
+}
+
+func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, allCmds map[string][]bgCmd) []bgAgent {
+	if len(allSubs) == 0 {
+		return nil
+	}
+	sids := e.allSessions()
+	// Also include task-dir session keys of commands directly owned by this
+	// process so subagents in the startup session dir stay visible even after
+	// a gateway restart before locate observed the startup SID.
+	if e.pid > 0 && e.start > 0 {
+		for sk, list := range allCmds {
+			if !convoUUID.MatchString(sk) || slices.Contains(sids, sk) {
+				continue
+			}
+			for _, c := range list {
+				if c.ownerPID == e.pid && c.ownerStart == e.start {
+					sids = append(sids, sk)
+					break
+				}
+			}
+		}
+	}
+	var out []bgAgent
+	for _, sid := range sids {
+		for _, a := range allSubs[sid] {
+			if !slices.ContainsFunc(out, func(o bgAgent) bool { return o.ID == a.ID }) {
+				out = append(out, a)
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(a, b bgAgent) int {
+		if a.Since == b.Since {
+			return 0
+		}
+		if b.Since < a.Since {
+			return -1
+		}
+		return 1
+	})
+	return out
+}
+
+func (p *cmdProber) isBgCmdLocked(e cmdPane, c bgCmd) bool {
+	if c.quiet {
+		return true
+	}
+	for _, sid := range e.allSessions() {
+		if p.bgIDs[sid][c.Task] {
+			return true
+		}
+	}
+	if c.sessionKey != "" && p.bgIDs[c.sessionKey][c.Task] {
+		return true
+	}
+	if c.ownerSID != "" && p.bgIDs[strings.ToLower(c.ownerSID)][c.Task] {
+		return true
+	}
+	return false
+}
+
 func (p *cmdProber) activeCmdsLocked(pane, session string) []bgCmd {
 	if c := p.ofLocked(pane, session); len(c) > 0 {
 		return c
 	}
 	// (At work: those it set going in the background only — not what it runs in front now.)
-	if e, ok := p.working[pane]; ok && (session == "" || strings.ToLower(session) == e.session) && !p.at.Before(e.from) {
+	if e, ok := p.working[pane]; ok && e.matchesSession(session) && !p.at.Before(e.from) {
 		var quiet []bgCmd
-		for _, c := range p.cmds[e.session] {
-			if c.quiet || p.bgIDs[e.session][c.Task] {
+		for _, c := range p.cmdsForPaneInLocked(e, p.cmds) {
+			if p.isBgCmdLocked(e, c) {
 				quiet = append(quiet, c)
 			}
 		}
@@ -761,18 +1003,17 @@ func (p *cmdProber) runningTaskCounts(pane, session string) (cmds, cliSubs int) 
 	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
 		return 0, 0
 	}
-	sid := p.paneSessionLocked(pane, session)
-	if sid == "" && session != "" {
-		sid = strings.ToLower(session)
+	e, ok := p.paneEntryLocked(pane, session)
+	if !ok {
+		if session == "" {
+			return 0, 0
+		}
+		e = cmdPane{session: strings.ToLower(session)}
 	}
-	if sid == "" {
-		return 0, 0
-	}
-	bgIDs := p.bgIDs[sid]
 	var explicitBg []bgCmd
 	var cliOnly []bgCmd
-	for _, c := range p.cmds[sid] {
-		if c.quiet || bgIDs[c.Task] {
+	for _, c := range p.cmdsForPaneInLocked(e, p.cmds) {
+		if p.isBgCmdLocked(e, c) {
 			explicitBg = append(explicitBg, c)
 		} else if len(c.clis) > 0 {
 			cliOnly = append(cliOnly, c)
@@ -879,28 +1120,23 @@ func (p *cmdProber) of(pane, session string) []bgCmd {
 	return p.ofLocked(pane, session)
 }
 
-// paneSessionLocked: the agent session pane's Claude Code is watched for (at
-// work, or done or idle); "" else. Unlike ofLocked (commands), subagents are
-// already filtered to background-only by their meta and gated by subsShown, so
-// transitioning between working and done/idle for the same session keeps them
-// visible without a 5s gap.
-func (p *cmdProber) paneSessionLocked(pane, session string) string {
+func (p *cmdProber) paneEntryLocked(pane, session string) (cmdPane, bool) {
 	e, ok := p.working[pane]
 	if !ok {
 		e, ok = p.ended[pane]
 	}
-	if !ok || (session != "" && strings.ToLower(session) != e.session) {
-		return ""
+	if !ok || !e.matchesSession(session) {
+		return cmdPane{}, false
 	}
-	return e.session
+	return e, true
 }
 
 func (p *cmdProber) ofLocked(pane, session string) []bgCmd {
 	e, ok := p.ended[pane]
-	if !ok || (session != "" && strings.ToLower(session) != e.session) || p.at.Before(e.from) {
+	if !ok || !e.matchesSession(session) || p.at.Before(e.from) {
 		return nil // (a look begun before its turn was over: what it ran in front then, maybe)
 	}
-	return p.cmds[e.session]
+	return p.cmdsForPaneInLocked(e, p.cmds)
 }
 
 func (p *cmdProber) prepareScanLocked(began time.Time) (due bool, working, standing []string) {
@@ -918,13 +1154,15 @@ func (p *cmdProber) prepareScanLocked(began time.Time) (due bool, working, stand
 	}
 	due = len(p.ended) > 0 || len(p.read) > 0 || len(p.working) > 0
 	for _, e := range p.working {
-		if !slices.Contains(working, e.session) {
-			working = append(working, e.session)
+		g := e.watchedGroup()
+		if g != "" && !slices.Contains(working, g) {
+			working = append(working, g)
 		}
 	}
 	for _, e := range p.ended {
-		if !slices.Contains(standing, e.session) && !slices.Contains(working, e.session) {
-			standing = append(standing, e.session)
+		g := e.watchedGroup()
+		if g != "" && !slices.Contains(standing, g) && !slices.Contains(working, g) {
+			standing = append(standing, g)
 		}
 	}
 	if !p.soon.After(began) {
@@ -939,23 +1177,30 @@ func mergeWatchedSessions(working, standing []string) []string {
 	}
 	out := make([]string, 0, len(working)+len(standing))
 	seenW := make(map[string]struct{}, len(working))
-	for _, s := range working {
-		if _, dup := seenW[s]; dup {
+	seenPrimaryW := make(map[string]struct{}, len(working))
+	for _, g := range working {
+		if _, dup := seenW[g]; dup {
 			continue
 		}
-		seenW[s] = struct{}{}
-		out = append(out, "w:"+s)
+		seenW[g] = struct{}{}
+		for _, part := range strings.Split(g, ",") {
+			if part != "" {
+				seenPrimaryW[part] = struct{}{}
+			}
+		}
+		out = append(out, "w:"+g)
 	}
 	seenS := make(map[string]struct{}, len(standing))
-	for _, s := range standing {
-		if _, inW := seenW[s]; inW {
+	for _, g := range standing {
+		prim, _, _ := strings.Cut(g, ",")
+		if _, inW := seenPrimaryW[prim]; inW {
 			continue
 		}
-		if _, dup := seenS[s]; dup {
+		if _, dup := seenS[g]; dup {
 			continue
 		}
-		seenS[s] = struct{}{}
-		out = append(out, "s:"+s)
+		seenS[g] = struct{}{}
+		out = append(out, "s:"+g)
 	}
 	return out
 }
@@ -1081,12 +1326,12 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 			// (Or the same, but now told of a pane it was not before: one
 			// come to done or idle after the last look began.)
 			for _, e := range p.ended {
-				if p.at.Before(e.from) && !began.Before(e.from) && (len(found[e.session]) > 0 || len(subs[e.session]) > 0) {
+				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, subs, found)) > 0) {
 					changed = true
 				}
 			}
 			for _, e := range p.working {
-				if p.at.Before(e.from) && !began.Before(e.from) && (len(found[e.session]) > 0 || len(subs[e.session]) > 0) {
+				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, subs, found)) > 0) {
 					changed = true
 				}
 			}
@@ -1689,7 +1934,7 @@ func sameIDs(a, b map[string]map[string]bool) bool {
 }
 
 func sameBgCmd(a, b bgCmd) bool {
-	return a.Task == b.Task && a.Title == b.Title && a.Since == b.Since && a.Out == b.Out && a.Desc == b.Desc && a.quiet == b.quiet && a.matchCmd == b.matchCmd && a.matchCut == b.matchCut && slices.Equal(a.clis, b.clis)
+	return a.Task == b.Task && a.Title == b.Title && a.Since == b.Since && a.Out == b.Out && a.Desc == b.Desc && a.quiet == b.quiet && a.matchCmd == b.matchCmd && a.matchCut == b.matchCut && a.ownerPID == b.ownerPID && a.ownerStart == b.ownerStart && a.ownerSID == b.ownerSID && a.sessionKey == b.sessionKey && slices.Equal(a.clis, b.clis)
 }
 
 func sameCmds(a, b map[string][]bgCmd) bool {
@@ -2040,35 +2285,91 @@ scan_detached_clis() {
     fi
   done
 }
-# Priority 1: plain background commands (cmd / anc / bgid / desc).
+# Priority 1: plain background commands (cmd / anc / owner / cown / bgid / desc).
 seen=
 pairs=
 _sc_cmd_pids=
+_ow_emitted=" "
+_ow_sids=" "
+_ow_pairs=" "
+_sc_emit_owner() {
+  _ow_p=$1
+  [ -n "$_ow_p" ] || return 0
+  case $_ow_emitted in *" $_ow_p "*) return 0;; esac
+  _ow_emitted="$_ow_emitted$_ow_p "
+  [ -O "/proc/$_ow_p" ] || return 0
+  _ow_st=$(sed 's/^.*) //' "/proc/$_ow_p/stat" 2>/dev/null | cut -d' ' -f20)
+  case $_ow_st in ''|*[!0-9]*) return 0;; esac
+  _ow_env=$(tr '\0\n' '\n\001' <"/proc/$_ow_p/environ" 2>/dev/null)
+  _ow_cfg=$(printf '%s\n' "$_ow_env" | sed -n 's/^CLAUDE_CONFIG_DIR=//p' | head -n 1)
+  [ -n "$_ow_cfg" ] || _ow_cfg=$HOME/.claude
+  _ow_cfg=${_ow_cfg%/}
+  _ow_sid=
+  _ow_sf="$_ow_cfg/sessions/$_ow_p.json"
+  if [ -f "$_ow_sf" ]; then
+    _ow_raw=$(head -c 65536 "$_ow_sf" 2>/dev/null | tr -d '\n')
+    _ow_ps=$(printf '%s' "$_ow_raw" | grep -oE '"procStart"[ ]*:[ ]*"?[0-9]+"?' | head -n 1 | grep -oE '[0-9]+')
+    if [ "$_ow_ps" = "$_ow_st" ]; then
+      _ow_sid=$(printf '%s' "$_ow_raw" | grep -oE '"sessionId"[ ]*:[ ]*"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"' | head -n 1 | cut -d'"' -f4 | tr 'A-F' 'a-f')
+    fi
+  fi
+  _ow_hp=$(printf '%s\n' "$_ow_env" | sed -n 's/^HERDR_PANE_ID=//p' | head -n 1 | tr '\t\r\n' '   ')
+  _ow_hs=$(printf '%s\n' "$_ow_env" | sed -n 's/^HERDR_SOCKET_PATH=//p' | head -n 1 | tr '\t\r\n' '   ')
+  _sc_emit "$(printf 'owner\t%s\t%s\t%s\t%s\t%s' "$_ow_p" "$_ow_st" "$_ow_sid" "$_ow_hp" "$_ow_hs")" || true
+  if [ -n "$_ow_sid" ]; then
+    _ow_sids="$_ow_sids$_ow_p:$_ow_sid "
+  fi
+}
+_sc_owner_sid() {
+  _os_out=
+  _os_key=" $1:"
+  case $_ow_sids in
+  *"$_os_key"*)
+    _os_rest=${_ow_sids#*"$_os_key"}
+    _os_out=${_os_rest%% *} ;;
+  esac
+}
 if command -v pgrep >/dev/null 2>&1; then
   claudes=$( { pgrep -x claude; pgrep -f '[c]laude-code/cli'; pgrep -x codex; pgrep -x agy; } 2>/dev/null | sort -u | grep -vx "$$")
-  kids=$(for c in $claudes; do
+  kpairs=$(for c in $claudes; do
     [ -O "/proc/$c" ] || continue
     # (Read twice: a child ending while the list is read may leave others out of that reading.)
-    { cat /proc/"$c"/task/*/children && cat /proc/"$c"/task/*/children; } 2>/dev/null || pgrep -P "$c" 2>/dev/null
-  done | tr ' ' '\n' | sort -u)
+    for _ck in $( { cat /proc/"$c"/task/*/children && cat /proc/"$c"/task/*/children; } 2>/dev/null || pgrep -P "$c" 2>/dev/null ); do
+      case $_ck in ''|*[!0-9]*) continue;; esac
+      printf '%s:%s\n' "$_ck" "$c"
+    done
+  done | awk -F: '!seen[$1]++')
 else
   claudes=" $(for d in /proc/[0-9]*; do
     [ -O "$d" ] || continue
     case "$(head -c 16 "$d/comm" 2>/dev/null) $(tr '\0' ' ' <"$d/cmdline" 2>/dev/null)" in claude\ *|codex\ *|agy\ *|*claude-code"/cli"*) printf '%s ' "${d#/proc/}";; esac
   done)"
-  kids=$(for d in /proc/[0-9]*; do case $claudes in *" $(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f2) "*) echo "${d#/proc/}";; esac; done)
+  kpairs=$(for d in /proc/[0-9]*; do
+    _pp=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f2)
+    case $claudes in *" $_pp "*) printf '%s:%s\n' "${d#/proc/}" "$_pp";; esac
+  done)
 fi
 n=0
-for k in $kids; do
+for kp in $kpairs; do
+  k=${kp%%:*}
+  _kown=${kp#*:}
+  [ "$_kown" != "$kp" ] || _kown=
   l=$(readlink "/proc/$k/fd/1" 2>/dev/null) || continue
+  _is_claude_cmd=0
   case $l in
-  */tasks/*.output|*/tasks/*.output" (deleted)") ;;
+  */tasks/*.output|*/tasks/*.output" (deleted)") _is_claude_cmd=1;;
   *)
     case $(tr '\0\n' '  ' <"/proc/$k/cmdline" 2>/dev/null) in
     *"&& eval '"*"pwd -P >| "*)
       s=$(tr '\n\0' ' \n' <"/proc/$k/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_SESSION_ID=\([0-9a-fA-F-]*\)$/\1/p' | head -n 1)
+      if [ -z "$s" ] && [ -n "$_kown" ]; then
+        _sc_emit_owner "$_kown"
+        _sc_owner_sid "$_kown"
+        s=$_os_out
+      fi
       [ -n "$s" ] || continue
-      l="monitor:$s";;
+      l="monitor:$s"
+      _is_claude_cmd=1;;
     *)
       # (A command a Codex or Antigravity CLI runs in the background.)
       e=$(tr '\n\0' ' \n' <"/proc/$k/environ" 2>/dev/null)
@@ -2093,13 +2394,28 @@ for k in $kids; do
   monitor:*) t=$(tr '\0\n\t' '   ' <"/proc/$k/cmdline" 2>/dev/null | awk -v "m=&& eval '" '` + cmdEvalAwk + `' | head -c ` + strconv.Itoa(maxBgCmdMatchBytes+1) + `);;
   *) t=$(tr '\0\n\t' '   ' <"/proc/$k/cmdline" 2>/dev/null | awk -v "m=&& eval '" '` + cmdEvalAwk + `' | head -c 400);;
   esac
+  if [ "$_is_claude_cmd" = 1 ] && [ -n "$_kown" ]; then
+    _sc_emit_owner "$_kown"
+  fi
   _sc_line=$(printf 'cmd\t%s\t%s\t%s\t%s' "$k" "$st" "$(printf '%s' "$l" | tr '\t\n' '  ')" "$t")
   if ! _sc_emit "$_sc_line"; then
     _sc_mark_budget
     break
   fi
+  if [ "$_is_claude_cmd" = 1 ] && [ -n "$_kown" ]; then
+    _sc_emit "$(printf 'cown\t%s\t%s' "$k" "$_kown")" || true
+  fi
   _sc_cmd_pids="$_sc_cmd_pids $k"
-  case $l in */tasks/*.output*) x=${l##*/tasks/}; seen="$seen ${x%%.output*}"; y=${l%/tasks/*}; pairs="$pairs ${y##*/}/${x%%.output*}";; esac
+  case $l in
+  */tasks/*.output*)
+    x=${l##*/tasks/}; seen="$seen ${x%%.output*}"; y=${l%/tasks/*}
+    _ps_s=${y##*/}
+    case $_ps_s in *[A-F]*) _ps_s=$(printf '%s' "$_ps_s" | tr 'A-F' 'a-f');; esac
+    pairs="$pairs $_ps_s/${x%%.output*}/$_kown"
+    if [ -n "$_kown" ]; then
+      case $_ow_pairs in *" $_kown:$_ps_s "*) ;; *) _ow_pairs="$_ow_pairs$_kown:$_ps_s ";; esac
+    fi ;;
+  esac
   case $l in
   codex:*)
     # (Its parents, a few up: a command in Codex's sandbox is told by
@@ -2114,84 +2430,160 @@ for k in $kids; do
   esac
 done
 # (Of a session at work, which of the commands found running its log says it set going in the
-# background — only sessions actually present in $pairs; intentionally filters per session so
-# one session's task ID does not cross-emit for another; tail 256 KiB first, falling back to
-# the full log if any active task of that session is not in the tail.)
+# background — only watched groups matching $pairs (by session alias or owning Claude PID's
+# current sessionId); reads current log first then merges alias/task-dir logs of the same
+# process; tail 256 KiB first, falling back to full log if any active task is missing.)
 for a in "$@"; do
   case $a in w:*) ;; *) continue;; esac
   [ -n "$pairs" ] || break
-  s=${a#w:}
+  _sc_g=${a#w:}
+  _sc_prim=${_sc_g%%,*}
+  _sc_grp=" $(printf '%s' "$_sc_g" | tr ',' ' ') "
   _sc_need=
+  _sc_extra=
   for _sc_p in $pairs; do
     _sc_ps=${_sc_p%%/*}
-    case $_sc_ps in *[A-F]*) _sc_ps=$(printf '%s' "$_sc_ps" | tr 'A-F' 'a-f');; esac
-    [ "$_sc_ps" = "$s" ] || continue
-    _sc_pid=${_sc_p#*/}
+    _sc_rest=${_sc_p#*/}
+    _sc_pid=${_sc_rest%%/*}
+    _sc_po=${_sc_rest#*/}
+    [ "$_sc_po" != "$_sc_rest" ] || _sc_po=
+    _sc_match=0
+    case $_sc_grp in *" $_sc_ps "*) _sc_match=1;; esac
+    if [ "$_sc_match" = 0 ] && [ -n "$_sc_po" ]; then
+      _sc_owner_sid "$_sc_po"
+      if [ -n "$_os_out" ]; then
+        case $_sc_grp in *" $_os_out "*) _sc_match=1;; esac
+      fi
+    fi
+    [ "$_sc_match" = 1 ] || continue
     case $_sc_pid in *[!A-Za-z0-9_-]*|"") continue;; esac
     case " $_sc_need " in *" $_sc_pid "*) ;; *) _sc_need="$_sc_need $_sc_pid";; esac
+    case $_sc_grp in *" $_sc_ps "*) ;; *)
+      case " $_sc_extra " in *" $_sc_ps "*) ;; *) _sc_extra="$_sc_extra $_sc_ps";; esac ;;
+    esac
   done
   [ -n "$_sc_need" ] || continue
-  _sole_claude_log "$s"
-  f=$_best
-  [ -f "$f" ] || continue
-  _sc_ids=$(tail -c 262144 "$f" 2>/dev/null | grep -o '"backgroundTaskId":"[A-Za-z0-9_-]*"' | sed 's/^"backgroundTaskId":"//; s/"$//' | sort -u)
-  _sc_miss=0
-  for _sc_nid in $_sc_need; do
-    case "$_bt_nl$_sc_ids$_bt_nl" in *"$_bt_nl$_sc_nid$_bt_nl"*) ;; *) _sc_miss=1; break;; esac
+  _sc_rem_need="$_sc_need"
+  _sc_done_logs=" "
+  for _sc_ls in $_sc_grp $_sc_extra; do
+    [ -n "$_sc_rem_need" ] || break
+    case $_sc_done_logs in *" $_sc_ls "*) continue;; esac
+    _sc_done_logs="$_sc_done_logs$_sc_ls "
+    _sole_claude_log "$_sc_ls"
+    f=$_best
+    [ -f "$f" ] || continue
+    _sc_ids=$(tail -c 262144 "$f" 2>/dev/null | grep -o '"backgroundTaskId":"[A-Za-z0-9_-]*"' | sed 's/^"backgroundTaskId":"//; s/"$//' | sort -u)
+    _sc_miss=0
+    for _sc_nid in $_sc_rem_need; do
+      case "$_bt_nl$_sc_ids$_bt_nl" in *"$_bt_nl$_sc_nid$_bt_nl"*) ;; *) _sc_miss=1; break;; esac
+    done
+    if [ "$_sc_miss" = 1 ]; then
+      _sc_ids=$(grep -o '"backgroundTaskId":"[A-Za-z0-9_-]*"' "$f" | sed 's/^"backgroundTaskId":"//; s/"$//' | sort -u)
+    fi
+    _sc_next_need=
+    for _sc_nid in $_sc_rem_need; do
+      case "$_bt_nl$_sc_ids$_bt_nl" in
+      *"$_bt_nl$_sc_nid$_bt_nl"*)
+        _sc_emit "$(printf 'bgid\t%s\t%s' "$_sc_prim" "$_sc_nid")" || true ;;
+      *)
+        _sc_next_need="$_sc_next_need $_sc_nid" ;;
+      esac
+    done
+    _sc_rem_need=$_sc_next_need
   done
-  if [ "$_sc_miss" = 1 ]; then
-    _sc_ids=$(grep -o '"backgroundTaskId":"[A-Za-z0-9_-]*"' "$f" | sed 's/^"backgroundTaskId":"//; s/"$//' | sort -u)
-  fi
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    case " $_sc_need " in *" $id "*) _sc_emit "$(printf 'bgid\t%s\t%s' "$s" "$id")" || break;; esac
-  done <<CORRAL_BGIDS
-$_sc_ids
-CORRAL_BGIDS
 done
 # (Of each command a Claude Code's task file tells, what the agent said it does — its call's
-# "description", as the agent's own page shows it: the call is the one whose result names the
-# task, read up to the next call's id — one with none does not take the next one's. At most 16,
-# full-file first match to preserve exact semantics across the whole log.)
+# "description", as the agent's own page shows it: searches the owning process's current log
+# first, then the task-dir session log and any watched aliases of the same group. At most 16.)
 i=0; told=
 for p in $pairs; do
   [ "$i" -lt 16 ] || break
-  case " $told " in *" $p "*) continue;; esac
-  told="$told $p"
-  s=${p%%/*}; id=${p#*/}
+  s=${p%%/*}; _pr=${p#*/}; id=${_pr%%/*}; _po=${_pr#*/}
+  [ "$_po" != "$_pr" ] || _po=
+  _pk="$s/$id"
+  case " $told " in *" $_pk "*) continue;; esac
+  told="$told $_pk"
   case $s in *[!0-9a-fA-F-]*|"") continue;; esac
   case $id in *[!A-Za-z0-9_-]*|"") continue;; esac
-  _sole_claude_log "$s"
-  f=$_best
-  [ -f "$f" ] || continue
-  i=$((i + 1))
-  tu=$(grep -m 1 -F "\"backgroundTaskId\":\"$id\"" "$f" | grep -o '"tool_use_id":"[A-Za-z0-9_-]*"' | head -n 1 | cut -d'"' -f4)
-  [ -n "$tu" ] || continue
-  w=$(grep -m 1 -F "\"id\":\"$tu\"" "$f" | sed "s/^.*\"id\":\"$tu\"//; s/\"id\":\".*//; s/\"type\":\"tool_use\".*//" | grep -oE '"description":"([^"\\]|\\.)*"' | head -n 1 | head -c 600)
-  [ -n "$w" ] && { _sc_emit "$(printf 'desc\t%s\t%s\t{%s}' "$s" "$id" "$w")" || true; }
+  _sc_cands=
+  if [ -n "$_po" ]; then
+    _sc_owner_sid "$_po"
+    [ -n "$_os_out" ] && _sc_cands="$_os_out"
+  fi
+  case " $_sc_cands " in *" $s "*) ;; *) _sc_cands="$_sc_cands $s";; esac
+  for a in "$@"; do
+    _ag=" $(printf '%s' "${a#?:}" | tr ',' ' ') "
+    _ag_hit=0
+    case $_ag in *" $s "*) _ag_hit=1;; esac
+    if [ "$_ag_hit" = 0 ] && [ -n "$_os_out" ]; then
+      case $_ag in *" $_os_out "*) _ag_hit=1;; esac
+    fi
+    if [ "$_ag_hit" = 1 ]; then
+      for _as in $_ag; do
+        case " $_sc_cands " in *" $_as "*) ;; *) _sc_cands="$_sc_cands $_as";; esac
+      done
+    fi
+  done
+  _found_desc=0
+  _did_any_log=0
+  for _cs in $_sc_cands; do
+    _sole_claude_log "$_cs"
+    f=$_best
+    [ -f "$f" ] || continue
+    _did_any_log=1
+    tu=$(grep -m 1 -F "\"backgroundTaskId\":\"$id\"" "$f" | grep -o '"tool_use_id":"[A-Za-z0-9_-]*"' | head -n 1 | cut -d'"' -f4)
+    [ -n "$tu" ] || continue
+    w=$(grep -m 1 -F "\"id\":\"$tu\"" "$f" | sed "s/^.*\"id\":\"$tu\"//; s/\"id\":\".*//; s/\"type\":\"tool_use\".*//" | grep -oE '"description":"([^"\\]|\\.)*"' | head -n 1 | head -c 600)
+    if [ -n "$w" ]; then
+      _sc_emit "$(printf 'desc\t%s\t%s\t{%s}' "$s" "$id" "$w")" || true
+      _found_desc=1
+      break
+    fi
+  done
+  [ "$_did_any_log" = 1 ] && i=$((i + 1))
 done
 # Priority 2: native background subagents — bounded newest-first streaming
 # (never buffer find output in a shell variable; drop description before
 # marking budget cut; mark budget cut if any required sub/cli line is dropped
-# or any candidate cap is hit), followed in the same consumer shell by
-# Priority 3 (CLI lines) so _sc_rem and _sc_bcut carry over.
+# or any candidate cap is hit), scanning every session dir in each watched
+# group plus any task-dir SID discovered via process ownership, followed in
+# the same consumer shell by Priority 3 (CLI lines) so _sc_rem and _sc_bcut
+# carry over.
 {
+  _sc_sub_seen=" "
   for a in "$@"; do
-    s=${a#?:}
-    _sole_claude_log "$s"
-    [ "$_lfound" -eq 1 ] || continue
-    for d in "${_best%.jsonl}/subagents"; do
-      [ -d "$d" ] || continue
-      _sc_find_sub "$d" |
-        awk -v s="$s" -v maxn=` + strconv.Itoa(subCandPerSession) + ` -v maxb=` + strconv.Itoa(subCandBytesPerSession) + ` '{
-          b += length($0) + 1
-          if ($0 == "UNSORTED_CAP" || NR > maxn || b > maxb) {
-            print "CAP\t"
-            exit
-          }
-          print s "\t" $0
-        }'
-      break
+    _sg=" $(printf '%s' "${a#?:}" | tr ',' ' ') "
+    _slist=$_sg
+    for _ow_entry in $_ow_sids; do
+      _oe_p=${_ow_entry%%:*}
+      _oe_s=${_ow_entry#*:}
+      case $_sg in *" $_oe_s "*)
+        for _op_entry in $_ow_pairs; do
+          case $_op_entry in "$_oe_p":*)
+            _op_s=${_op_entry#*:}
+            case " $_slist " in *" $_op_s "*) ;; *) _slist="$_slist $_op_s";; esac ;;
+          esac
+        done ;;
+      esac
+    done
+    for s in $_slist; do
+      case $_sc_sub_seen in *" $s "*) continue;; esac
+      _sc_sub_seen="$_sc_sub_seen$s "
+      _sole_claude_log "$s"
+      [ "$_lfound" -eq 1 ] || continue
+      for d in "${_best%.jsonl}/subagents"; do
+        [ -d "$d" ] || continue
+        _sc_find_sub "$d" |
+          awk -v s="$s" -v maxn=` + strconv.Itoa(subCandPerSession) + ` -v maxb=` + strconv.Itoa(subCandBytesPerSession) + ` '{
+            b += length($0) + 1
+            if ($0 == "UNSORTED_CAP" || NR > maxn || b > maxb) {
+              print "CAP\t"
+              exit
+            }
+            print s "\t" $0
+          }'
+        break
+      done
     done
   done
 } | {
@@ -2245,13 +2637,39 @@ exit 0`
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral"
 	n := 0
 	for _, a := range watched {
-		if n >= maxWatchedScanned || (!strings.HasPrefix(a, "w:") && !strings.HasPrefix(a, "s:")) || !convoUUID.MatchString(a[2:]) {
-			continue
+		if n >= maxWatchedScanned {
+			break
 		}
-		cmd += " " + sshx.QuoteShell(a[:2]+strings.ToLower(a[2:]))
-		n++
+		if clean, ok := cleanWatchedArg(a); ok {
+			cmd += " " + sshx.QuoteShell(clean)
+			n++
+		}
 	}
 	return cmd
+}
+
+func cleanWatchedArg(a string) (string, bool) {
+	if !strings.HasPrefix(a, "w:") && !strings.HasPrefix(a, "s:") {
+		return "", false
+	}
+	prefix := a[:2]
+	var parts []string
+	for _, part := range strings.Split(a[2:], ",") {
+		if !convoUUID.MatchString(part) {
+			return "", false
+		}
+		low := strings.ToLower(part)
+		if !slices.Contains(parts, low) {
+			parts = append(parts, low)
+			if len(parts) >= maxPaneSIDHistory+2 {
+				break
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return prefix + strings.Join(parts, ","), true
 }
 
 // subsScanned: of a session, how many subagents out its look tells at most;
@@ -2362,11 +2780,18 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 		herdrSocket string
 		argv        string
 	}
+	type ownerInfo struct {
+		pid   int64
+		start int64
+		sid   string
+	}
 	var all, wrappers []found
 	var rawCLIs []rawCLI
 	var rawEnvCLIs []rawEnvCLI
 	anc := map[string][]string{} // (a Codex's command's process → its parents, nearest first)
 	desc := map[string]string{}  // (session + " " + task → what the agent said it does)
+	owners := map[string]ownerInfo{}
+	cmdOwner := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.SplitN(line, "\t", 5)
 		switch {
@@ -2375,6 +2800,21 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 		case line == "budget":
 			whole = false
 			budgetCut = true
+		case strings.HasPrefix(line, "owner\t"):
+			of := strings.SplitN(line, "\t", 6)
+			if len(of) >= 4 && cmdPID.MatchString(of[1]) {
+				opid, perr := strconv.ParseInt(of[1], 10, 64)
+				ost, serr := strconv.ParseInt(of[2], 10, 64)
+				if perr == nil && serr == nil && opid > 0 && ost > 0 {
+					osid := strings.ToLower(strings.TrimSpace(of[3]))
+					if !convoUUID.MatchString(osid) {
+						osid = ""
+					}
+					owners[of[1]] = ownerInfo{pid: opid, start: ost, sid: osid}
+				}
+			}
+		case len(f) == 3 && f[0] == "cown" && cmdPID.MatchString(f[1]) && cmdPID.MatchString(f[2]):
+			cmdOwner[f[1]] = f[2]
 		case len(f) == 3 && f[0] == "anc" && cmdPID.MatchString(f[1]):
 			for _, a := range strings.Split(f[2], ",") {
 				if cmdPID.MatchString(a) {
@@ -2512,16 +2952,28 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 	got := map[string][]bgCmd{}
 	seenSessionCLI := map[string]bool{}
 	for _, c := range all {
+		var ow ownerInfo
+		if ownPIDStr, ok := cmdOwner[c.pid]; ok {
+			ow = owners[ownPIDStr]
+		}
 		var attached []bgCLI
 		for _, cli := range clisByPID[c.pid] {
-			if strings.EqualFold(cli.Session, c.session) {
+			if strings.EqualFold(cli.Session, c.session) || (ow.sid != "" && strings.EqualFold(cli.Session, ow.sid)) {
 				continue // never alias the parent session onto itself
 			}
 			attached = append(attached, cli)
 			seenSessionCLI[c.session+"\x00"+cli.Agent+"\x00"+cli.Session] = true
+			if ow.sid != "" {
+				seenSessionCLI[ow.sid+"\x00"+cli.Agent+"\x00"+cli.Session] = true
+			}
 		}
 		if idx := slices.IndexFunc(got[c.session], func(o bgCmd) bool { return o.Task == c.cmd.Task }); idx >= 0 {
 			// Merge any CLI subagents discovered on sibling/child processes of the same task.
+			if got[c.session][idx].ownerPID == 0 && ow.pid > 0 {
+				got[c.session][idx].ownerPID = ow.pid
+				got[c.session][idx].ownerStart = ow.start
+				got[c.session][idx].ownerSID = ow.sid
+			}
 			for _, cli := range attached {
 				if !slices.Contains(got[c.session][idx].clis, cli) {
 					got[c.session][idx].clis = append(got[c.session][idx].clis, cli)
@@ -2534,6 +2986,10 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 		}
 		c.cmd.Desc = desc[c.session+" "+c.cmd.Task]
 		c.cmd.clis = attached
+		c.cmd.ownerPID = ow.pid
+		c.cmd.ownerStart = ow.start
+		c.cmd.ownerSID = ow.sid
+		c.cmd.sessionKey = c.session
 		got[c.session] = append(got[c.session], c.cmd)
 	}
 	// Attach detached / reparented / redirected CLI subagents identified via

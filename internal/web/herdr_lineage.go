@@ -36,6 +36,7 @@ type livePaneInfo struct {
 	WorkspaceID string
 	TerminalID  string
 	Session     string
+	Aliases     []string
 	Agent       string
 	Status      string
 	Tokens      map[string]string
@@ -266,7 +267,15 @@ func (t *lineageTracker) OnSnapshot(ctx context.Context, snap *herdr.Snapshot) {
 		if p.TerminalID != "" {
 			cur.TerminalID = sanitizeTermID(p.TerminalID)
 		}
-		if s := agentSession(p); s != "" {
+		if t.srv != nil && isTrackedProcAgent(p.Agent) {
+			info := t.srv.paneClaudeSession(t.sess, p)
+			if info.Current != "" {
+				cur.Session = info.Current
+			}
+			if all := info.all(); len(all) > 0 {
+				cur.Aliases = all
+			}
+		} else if s := agentSession(p); s != "" {
 			cur.Session = s
 		}
 		if p.Agent != "" {
@@ -341,7 +350,7 @@ func (t *lineageTracker) OnSnapshot(ctx context.Context, snap *herdr.Snapshot) {
 		if !hasChild {
 			continue
 		}
-		if !sameOccupant(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session) {
+		if !sameOccupantWithAliases(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session, childLive.Aliases) {
 			continue
 		}
 		needUpgrade := (r.ChildTermID == "" && childLive.TerminalID != "") ||
@@ -349,7 +358,7 @@ func (t *lineageTracker) OnSnapshot(ctx context.Context, snap *herdr.Snapshot) {
 		parentTerm := r.ParentTermID
 		parentSess := r.ParentSession
 		if pLive, hasParent := live[r.ParentPane]; hasParent {
-			parentCompatible := sameOccupant(r.ParentTermID, r.ParentSession, pLive.TerminalID, pLive.Session)
+			parentCompatible := sameOccupantWithAliases(r.ParentTermID, r.ParentSession, pLive.TerminalID, pLive.Session, pLive.Aliases)
 			if parentCompatible {
 				if parentTerm == "" && pLive.TerminalID != "" {
 					parentTerm = pLive.TerminalID
@@ -403,14 +412,14 @@ func (t *lineageTracker) OnSnapshot(ctx context.Context, snap *herdr.Snapshot) {
 			continue
 		}
 		// Symmetric occupant session check: stale token from a previous occupant must not re-bind.
-		if childSessTok != "" && p.Session != "" && childSessTok != p.Session {
+		if childSessTok != "" && !paneSessionMatches(p.Session, p.Aliases, childSessTok) {
 			continue
 		}
 		if pLive, hasParent := live[parentPane]; hasParent {
 			if parentTerm != "" && pLive.TerminalID != "" && parentTerm != pLive.TerminalID {
 				continue
 			}
-			if parentSess != "" && pLive.Session != "" && parentSess != pLive.Session {
+			if parentSess != "" && !paneSessionMatches(pLive.Session, pLive.Aliases, parentSess) {
 				continue
 			}
 			if parentTerm == "" {
@@ -473,7 +482,7 @@ func (t *lineageTracker) OnSnapshot(ctx context.Context, snap *herdr.Snapshot) {
 	}
 	for pane, kl := range t.paneLogs {
 		p, ok := live[pane]
-		if !ok || p.Agent == "" || (kl.termID != "" && p.TerminalID != "" && kl.termID != p.TerminalID) || (kl.session != "" && p.Session != "" && kl.session != p.Session) {
+		if !ok || p.Agent == "" || (kl.termID != "" && p.TerminalID != "" && kl.termID != p.TerminalID) || (kl.session != "" && !paneSessionMatches(p.Session, p.Aliases, kl.session)) {
 			delete(t.paneLogs, pane)
 		}
 	}
@@ -684,7 +693,7 @@ func (t *lineageTracker) RecordToolLog(ctx context.Context, parentPane, expected
 		if expectedParentTerm != "" && pLive.TerminalID != "" && expectedParentTerm != pLive.TerminalID {
 			return
 		}
-		if expectedParentSession != "" && pLive.Session != "" && expectedParentSession != pLive.Session {
+		if expectedParentSession != "" && !paneSessionMatches(pLive.Session, pLive.Aliases, expectedParentSession) {
 			return
 		}
 	}
@@ -803,7 +812,7 @@ func resolveLineageEdges(rows []store.AgentLineage, live map[string]livePaneInfo
 			continue
 		}
 		// Child identity match.
-		if !sameOccupant(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session) {
+		if !sameOccupantWithAliases(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session, childLive.Aliases) {
 			continue
 		}
 		// Require the parent pane to still be a live agent; keep the persisted
@@ -813,7 +822,7 @@ func resolveLineageEdges(rows []store.AgentLineage, live map[string]livePaneInfo
 			continue
 		}
 		// Symmetric parent identity match (when parent pane is live).
-		if parentLive, hasParent := live[r.ParentPane]; hasParent && !sameOccupant(r.ParentTermID, r.ParentSession, parentLive.TerminalID, parentLive.Session) {
+		if parentLive, hasParent := live[r.ParentPane]; hasParent && !sameOccupantWithAliases(r.ParentTermID, r.ParentSession, parentLive.TerminalID, parentLive.Session, parentLive.Aliases) {
 			continue
 		}
 		byChild[r.ChildPane] = lineageEdge{
@@ -1001,7 +1010,8 @@ func (t *lineageTracker) sameWorkspaceParents(snapIdx *herdrSnapIndex) map[strin
 		if !hasChild || child.AgentStatus == herdr.StatusGone {
 			continue
 		}
-		if !sameOccupant(r.ChildTermID, r.ChildSession, child.TerminalID, agentSession(child)) {
+		childInfo := t.resolveLivePaneSession(child)
+		if !sameOccupantWithAliases(r.ChildTermID, r.ChildSession, child.TerminalID, childInfo.Current, childInfo.all()) {
 			continue
 		}
 		if !snapIdx.agentPanes[r.ParentPane] {
@@ -1011,7 +1021,8 @@ func (t *lineageTracker) sameWorkspaceParents(snapIdx *herdrSnapIndex) map[strin
 		if !hasParent || parent.AgentStatus == herdr.StatusGone {
 			continue
 		}
-		if !sameOccupant(r.ParentTermID, r.ParentSession, parent.TerminalID, agentSession(parent)) {
+		parentInfo := t.resolveLivePaneSession(parent)
+		if !sameOccupantWithAliases(r.ParentTermID, r.ParentSession, parent.TerminalID, parentInfo.Current, parentInfo.all()) {
 			continue
 		}
 		byChild[r.ChildPane] = r.ParentPane
@@ -1067,7 +1078,7 @@ func (t *lineageTracker) RecordEnvLink(ctx context.Context, childPane, parentSes
 	var match *livePaneInfo
 	ambiguous := false
 	for _, p := range t.live {
-		if p.PaneID == childPane || p.Agent == "" || !strings.EqualFold(p.Session, parentSession) {
+		if p.PaneID == childPane || p.Agent == "" || !paneSessionExactMatches(p.Session, p.Aliases, parentSession) {
 			continue
 		}
 		if match != nil {
@@ -1133,7 +1144,7 @@ func (t *lineageTracker) selectProbeCandidatesLocked(newSet map[string]bool) (ca
 		if kl.termID != "" && info.TerminalID != "" && kl.termID != info.TerminalID {
 			continue
 		}
-		if kl.session != "" && info.Session != "" && kl.session != info.Session {
+		if kl.session != "" && !paneSessionMatches(info.Session, info.Aliases, kl.session) {
 			continue
 		}
 		sess := info.Session
@@ -1392,16 +1403,50 @@ func (t *lineageTracker) probeCandidateParents(ctx context.Context, newPanes []s
 	}
 }
 
-// sameOccupant says a live pane is still held by the process an edge was
-// recorded for. Its terminal decides where the edge and the pane both know
-// one: an agent in it may begin a new conversation — Antigravity does, a new
-// session id for each brief it is sent — and is still the same child (or
-// parent). Only where a terminal id is missing does the agent session decide.
-func sameOccupant(rowTerm, rowSess, liveTerm, liveSess string) bool {
+// sameOccupantWithAliases says a live pane is still held by the process an
+// edge was recorded for. Its terminal decides where the edge and the pane both
+// know one: an agent in it may begin a new conversation — Antigravity does, a
+// new session id for each brief it is sent — and is still the same child (or
+// parent). Only where a terminal id is missing does the agent session decide,
+// and then any session ID observed for the same live process (pid + start,
+// e.g. across Claude Code /branch or /clear) still matches the recorded edge.
+func sameOccupantWithAliases(rowTerm, rowSess, liveTerm, liveSess string, liveAliases []string) bool {
 	if rowTerm != "" && liveTerm != "" {
 		return rowTerm == liveTerm
 	}
-	return rowSess == "" || liveSess == "" || rowSess == liveSess
+	return paneSessionMatches(liveSess, liveAliases, rowSess)
+}
+
+func paneSessionMatches(liveSess string, liveAliases []string, want string) bool {
+	if want == "" || (liveSess == "" && len(liveAliases) == 0) {
+		return true
+	}
+	return paneSessionExactMatches(liveSess, liveAliases, want)
+}
+
+func paneSessionExactMatches(liveSess string, liveAliases []string, want string) bool {
+	if want == "" {
+		return false
+	}
+	if liveSess != "" && strings.EqualFold(liveSess, want) {
+		return true
+	}
+	for _, a := range liveAliases {
+		if a != "" && strings.EqualFold(a, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *lineageTracker) resolveLivePaneSession(p herdr.Pane) claudeSessionInfo {
+	if t != nil && t.srv != nil && isTrackedProcAgent(p.Agent) {
+		return t.srv.paneClaudeSession(t.sess, p)
+	}
+	if s := agentSession(p); s != "" {
+		return claudeSessionInfo{Current: s, Aliases: []string{s}}
+	}
+	return claudeSessionInfo{}
 }
 
 func clipLineageSession(s string) string {
@@ -1500,7 +1545,7 @@ func (s *Server) apiHerdrLineage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "occupant_changed", "the target pane's terminal changed; refresh and try again")
 		return
 	}
-	if b.ChildSession != "" && childLive.Session != "" && b.ChildSession != childLive.Session {
+	if b.ChildSession != "" && !paneSessionMatches(childLive.Session, childLive.Aliases, b.ChildSession) {
 		writeError(w, http.StatusConflict, "occupant_changed", "the target pane's agent session changed; refresh and try again")
 		return
 	}
@@ -1529,7 +1574,7 @@ func (s *Server) apiHerdrLineage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "occupant_changed", "the parent pane's terminal changed; refresh and try again")
 			return
 		}
-		if b.ParentSession != "" && parentLive.Session != "" && b.ParentSession != parentLive.Session {
+		if b.ParentSession != "" && !paneSessionMatches(parentLive.Session, parentLive.Aliases, b.ParentSession) {
 			writeError(w, http.StatusConflict, "occupant_changed", "the parent pane's agent session changed; refresh and try again")
 			return
 		}
