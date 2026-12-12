@@ -1305,3 +1305,217 @@ func TestInstallKeyGenerateDefersKeyCreationUntilFingerprintConfirmed(t *testing
 		}
 	})
 }
+
+// Review fix #1: POST /api/hosts/install-key must enforce first-use host key
+// fingerprint confirmation server-side whenever the target has no pinned
+// fingerprint, regardless of whether verify_first_use is omitted or false, for
+// both generate_key_name and credential_id paths. No password may be sent and
+// no key may be generated before confirmation.
+func TestInstallKeyEnforcesFirstUseFingerprint(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	ak := filepath.Join(home, ".ssh", "authorized_keys")
+	srv.AcceptKeysFrom(ak)
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+	wantFP := ssh.FingerprintSHA256(srv.HostKey)
+
+	// Seed one existing key for the credential_id path and to confirm no extra keys are created.
+	kr := alice.do("POST", "/api/credentials", map[string]any{
+		"name": "existing-key",
+		"mode": "generate",
+	})
+	mustStatus(t, kr, http.StatusCreated, "seed key")
+	credID := int64(kr.json()["id"].(float64))
+
+	credCount := func(t *testing.T) int {
+		t.Helper()
+		r := alice.do("GET", "/api/credentials", nil)
+		mustStatus(t, r, http.StatusOK, "list credentials")
+		var rows []map[string]any
+		if err := json.Unmarshal(r.Body, &rows); err != nil {
+			t.Fatalf("decode credentials: %v", err)
+		}
+		return len(rows)
+	}
+
+	// Also create a pinned host whose port is changed in the form (moved endpoint => unpinned).
+	cr := alice.do("POST", "/api/hosts", map[string]any{
+		"name":     "pinned-box",
+		"address":  "127.0.0.1",
+		"port":     srv.Addr.Port,
+		"username": "alice",
+		"auth":     "password",
+		"password": "alice-pass",
+	})
+	mustStatus(t, cr, http.StatusCreated, "create pinned-box")
+	pinnedHostID := int64(cr.json()["id"].(float64))
+	if err := h.store.PinHostKey(t.Context(), h.userID(alice), pinnedHostID, &store.HostKey{
+		KeyType:     srv.HostKey.Type(),
+		KeyData:     srv.HostKey.Marshal(),
+		Fingerprint: wantFP,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherHome := t.TempDir()
+	otherSrv := h.sshServer(otherHome)
+	otherSrv.AcceptKeysFrom(filepath.Join(otherHome, ".ssh", "authorized_keys"))
+	otherSrv.HandleExec(testutil.ShellExec(otherHome, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+	otherFP := ssh.FingerprintSHA256(otherSrv.HostKey)
+
+	type modeCase struct {
+		name  string
+		extra map[string]any
+	}
+	modes := []modeCase{
+		{name: "generate_key_name", extra: map[string]any{"credential_id": nil, "generate_key_name": "new-box key"}},
+		{name: "credential_id", extra: map[string]any{"credential_id": credID}},
+	}
+	verifyVariants := []struct {
+		name string
+		set  bool
+		val  bool
+	}{
+		{name: "verify_first_use omitted", set: false},
+		{name: "verify_first_use=false", set: true, val: false},
+	}
+
+	for _, mode := range modes {
+		for _, v := range verifyVariants {
+			t.Run(mode.name+"/"+v.name, func(t *testing.T) {
+				beforeAttempts := srv.Attempts()
+				beforeCreds := credCount(t)
+				body := map[string]any{
+					"name":             "fresh-box",
+					"address":          "127.0.0.1",
+					"port":             srv.Addr.Port,
+					"username":         "alice",
+					"auth":             "key",
+					"install_password": "alice-pass",
+				}
+				for k, val := range mode.extra {
+					body[k] = val
+				}
+				if v.set {
+					body["verify_first_use"] = v.val
+				}
+				r := alice.do("POST", "/api/hosts/install-key", body)
+				mustStatus(t, r, http.StatusOK, "first-use install-key")
+				got := r.json()
+				if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "unknown" || got["fingerprint"] != wantFP {
+					t.Fatalf("expected ok=false hostkey/unknown fp=%s, got %s", wantFP, r.Body)
+				}
+				if got["credential"] != nil {
+					t.Fatalf("must not create or return credential before fingerprint confirmation, got %s", r.Body)
+				}
+				if srv.Attempts() != beforeAttempts {
+					t.Fatalf("password was sent before fingerprint confirmation (%d attempts)", srv.Attempts()-beforeAttempts)
+				}
+				if credCount(t) != beforeCreds {
+					t.Fatalf("key was generated before fingerprint confirmation (count %d -> %d)", beforeCreds, credCount(t))
+				}
+			})
+		}
+	}
+
+	// Moved endpoint on an existing pinned host must also require first-use confirmation
+	// when verify_first_use is omitted or false.
+	for _, v := range verifyVariants {
+		t.Run("moved_endpoint/"+v.name, func(t *testing.T) {
+			beforeAttempts := otherSrv.Attempts()
+			beforeCreds := credCount(t)
+			body := map[string]any{
+				"id":                pinnedHostID,
+				"name":              "pinned-box",
+				"address":           "127.0.0.1",
+				"port":              otherSrv.Addr.Port,
+				"username":          "alice",
+				"auth":              "key",
+				"credential_id":     nil,
+				"generate_key_name": "moved key",
+				"install_password":  "alice-pass",
+			}
+			if v.set {
+				body["verify_first_use"] = v.val
+			}
+			r := alice.do("POST", "/api/hosts/install-key", body)
+			mustStatus(t, r, http.StatusOK, "moved endpoint install-key")
+			got := r.json()
+			if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "unknown" || got["fingerprint"] != otherFP {
+				t.Fatalf("expected ok=false hostkey/unknown fp=%s, got %s", otherFP, r.Body)
+			}
+			if otherSrv.Attempts() != beforeAttempts {
+				t.Fatalf("password was sent to moved endpoint before fingerprint confirmation (%d attempts)", otherSrv.Attempts()-beforeAttempts)
+			}
+			if credCount(t) != beforeCreds {
+				t.Fatalf("key was generated on moved endpoint before fingerprint confirmation")
+			}
+		})
+	}
+
+	// After confirming with accept_fingerprint (even with verify_first_use=false or omitted),
+	// both paths send the password and succeed.
+	t.Run("confirmed accept_fingerprint succeeds with verify_first_use=false", func(t *testing.T) {
+		beforeAttempts := srv.Attempts()
+		r := alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":               "fresh-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      credID,
+			"install_password":   "alice-pass",
+			"verify_first_use":   false,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "confirmed credential_id install-key")
+		if got := r.json(); got["ok"] != true || got["installed"] != "added" {
+			t.Fatalf("expected ok=true installed=added, got %s", r.Body)
+		}
+		if srv.Attempts() <= beforeAttempts {
+			t.Fatalf("expected password auth attempt after confirmation")
+		}
+
+		beforeCreds := credCount(t)
+		r = alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":               "fresh-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      nil,
+			"generate_key_name":  "confirmed gen key",
+			"install_password":   "alice-pass",
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "confirmed generate_key_name install-key")
+		if got := r.json(); got["ok"] != true || got["installed"] != "added" || got["credential"] == nil {
+			t.Fatalf("expected ok=true installed=added with credential, got %s", r.Body)
+		}
+		if credCount(t) != beforeCreds+1 {
+			t.Fatalf("expected credential count %d, got %d", beforeCreds+1, credCount(t))
+		}
+	})
+
+	// Sanity check: POST /api/hosts/test behavior is unchanged when verify_first_use is omitted or false.
+	t.Run("host test endpoint unchanged", func(t *testing.T) {
+		for _, v := range verifyVariants {
+			body := map[string]any{
+				"address":  "127.0.0.1",
+				"port":     srv.Addr.Port,
+				"username": "alice",
+				"auth":     "password",
+				"password": "alice-pass",
+			}
+			if v.set {
+				body["verify_first_use"] = v.val
+			}
+			r := alice.do("POST", "/api/hosts/test", body)
+			mustStatus(t, r, http.StatusOK, "host test")
+			if r.json()["ok"] != true {
+				t.Fatalf("expected /api/hosts/test to remain unchanged (%s), got %s", v.name, r.Body)
+			}
+		}
+	})
+}

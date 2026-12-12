@@ -330,13 +330,18 @@ func (c *recentTestCapsCache) take(bind recentTestCapsBinding) *store.HostCapabi
 	return e.caps
 }
 
+type hostCheckTargetOptions struct {
+	allowDeferredKey bool
+	requireFirstUse  bool
+}
+
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
 // builds it: its credential (or the password typed; editing, the one
 // stored where none is typed), its jump host, and the decision on its key —
 // the one on record where the host is edited and its address, port and jump
 // host are as they were; else none (shown, not pinned). A problem with the
 // form is written as save would write it, and ok is false.
-func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody, allowDeferredKey bool) (t sshx.Target, _ *store.Host, initialPinned *store.HostKey, initialEndpointSame bool, ok bool) {
+func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody, opts hostCheckTargetOptions) (t sshx.Target, _ *store.Host, initialPinned *store.HostKey, initialEndpointSame bool, ok bool) {
 	u := currentUser(r)
 	var h *store.Host
 	if b.ID != 0 {
@@ -353,7 +358,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			b.TmuxSocket = &cur
 		}
 	}
-	if err := s.validateHostWithOptions(ctx, u, b.ID, &b.hostBody, allowDeferredKey); err != nil {
+	if err := s.validateHostWithOptions(ctx, u, b.ID, &b.hostBody, opts.allowDeferredKey); err != nil {
 		if !writeFieldError(w, err) {
 			s.internalError(w, r, err)
 		}
@@ -364,7 +369,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 	case store.AuthAsk:
 		t.ProbeOnly = true
 	case store.AuthKey:
-		if allowDeferredKey && b.CredentialID == nil {
+		if opts.allowDeferredKey && b.CredentialID == nil {
 			break
 		}
 		_, sec, err := s.openCredential(ctx, u.ID, *b.CredentialID)
@@ -426,7 +431,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		}
 	}
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
-	verifyFirstUse := b.VerifyFirstUse
+	verifyFirstUse := b.VerifyFirstUse || opts.requireFirstUse
 	// (Decided in the handshake, before any credential is sent, as a connection's is.)
 	t.Verify = func(seen *sshx.Pinned) error {
 		if pinned != nil {
@@ -546,7 +551,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b, false)
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b, hostCheckTargetOptions{})
 	if !ok {
 		return
 	}
@@ -891,7 +896,10 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody, wantGen)
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody, hostCheckTargetOptions{
+		allowDeferredKey: wantGen,
+		requireFirstUse:  true,
+	})
 	if !ok {
 		return
 	}
@@ -1264,17 +1272,17 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 	first := res.SeenKey
 	prev := keyed.Verify
 	keyed.Verify = func(seen *sshx.Pinned) error {
-		if prev != nil {
-			if err := prev(seen); err != nil {
-				return err
-			}
-		}
 		if first == nil || !bytes.Equal(first.KeyData, seen.KeyData) {
 			exp := ""
 			if first != nil {
 				exp = first.Fingerprint
 			}
 			return &sshx.HostKeyChangedError{Expected: exp, Got: seen.Fingerprint}
+		}
+		if prev != nil {
+			if err := prev(seen); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

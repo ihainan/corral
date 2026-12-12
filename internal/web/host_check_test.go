@@ -174,7 +174,8 @@ func TestHostInstallKey(t *testing.T) {
 	mustStatus(t, r, 201, "key")
 	keyID := r.json()["id"]
 	pub := r.json()["public_key"].(string)
-	form := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": keyID, "password": "", "install_password": "alice-pass"})
+	fp := ssh.FingerprintSHA256(srv.HostKey)
+	form := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": keyID, "password": "", "install_password": "alice-pass", "accept_fingerprint": fp})
 	install := func(f map[string]any) map[string]any {
 		t.Helper()
 		r := a.do("POST", "/api/hosts/install-key", f)
@@ -203,7 +204,7 @@ func TestHostInstallKey(t *testing.T) {
 		t.Errorf("changed on a second install: %q", b2)
 	}
 	// A wrong password: said on the install's password, nothing run.
-	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": keyID, "password": "", "install_password": "nope"})
+	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": keyID, "password": "", "install_password": "nope", "accept_fingerprint": fp})
 	if got = install(f); got["stage"] != "auth" || got["field"] != "install_password" {
 		t.Errorf("wrong password: %v", got)
 	}
@@ -443,6 +444,7 @@ func TestHostCheckRealSSHD(t *testing.T) {
 	if j := r.json(); j["ok"] != true || j["login_tested"] != true {
 		t.Fatalf("good password: %s", r.Body)
 	}
+	sshdFP := r.json()["fingerprint"]
 	r = a.do("POST", "/api/hosts/test", form(map[string]any{"password": "not-" + pass}))
 	if j := r.json(); j["stage"] != "auth" || j["reason"] != "refused" {
 		t.Errorf("bad password: %s", r.Body)
@@ -456,6 +458,7 @@ func TestHostCheckRealSSHD(t *testing.T) {
 		t.Fatalf("the key signed in before it was put there: %s", r.Body)
 	}
 	kf["install_password"] = pass
+	kf["accept_fingerprint"] = sshdFP
 	r = a.do("POST", "/api/hosts/install-key", kf)
 	if j := r.json(); j["ok"] != true || j["installed"] != "added" {
 		t.Fatalf("install: %s", r.Body)
@@ -544,7 +547,7 @@ func TestHostInstallKeyVerifiesTheSameMachine(t *testing.T) {
 	})
 	r := a.do("POST", "/api/credentials", map[string]any{"name": "laptop", "mode": "generate"})
 	mustStatus(t, r, 201, "key")
-	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": r.json()["id"], "password": "", "install_password": "alice-pass"})
+	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": r.json()["id"], "password": "", "install_password": "alice-pass", "accept_fingerprint": ssh.FingerprintSHA256(srv.HostKey)})
 	r = a.do("POST", "/api/hosts/install-key", f)
 	mustStatus(t, r, 200, "install")
 	if j := r.json(); j["ok"] == true || j["stage"] != "verify:hostkey" {
@@ -637,7 +640,7 @@ func TestHostInstallKeyPresentButRefused(t *testing.T) {
 	os.MkdirAll(filepath.Join(home, ".ssh"), 0o700)
 	line := "ssh-rsa NOTAKEY note ssh-ed25519 " + blob + "\n"
 	os.WriteFile(ak, []byte(line), 0o600)
-	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": r.json()["id"], "password": "", "install_password": "alice-pass"})
+	f := checkForm(srv.Addr.Port, map[string]any{"auth": "key", "credential_id": r.json()["id"], "password": "", "install_password": "alice-pass", "accept_fingerprint": ssh.FingerprintSHA256(srv.HostKey)})
 	r = a.do("POST", "/api/hosts/install-key", f)
 	mustStatus(t, r, 200, "install")
 	if j := r.json(); j["ok"] == true || j["stage"] != "install" || j["reason"] != "present_but_refused" || j["installed"] != "present" {
@@ -721,14 +724,15 @@ func TestHostInstallKeySwitchToKey(t *testing.T) {
 
 	switchReq := func(pw string, ver int64) map[string]any {
 		return checkForm(srv.Addr.Port, map[string]any{
-			"id":               hostID,
-			"name":             "devbox",
-			"auth":             "key",
-			"credential_id":    keyID,
-			"password":         "",
-			"install_password": pw,
-			"switch_to_key":    true,
-			"version":          ver,
+			"id":                 hostID,
+			"name":               "devbox",
+			"auth":               "key",
+			"credential_id":      keyID,
+			"password":           "",
+			"install_password":   pw,
+			"switch_to_key":      true,
+			"version":            ver,
+			"accept_fingerprint": ssh.FingerprintSHA256(srv.HostKey),
 		})
 	}
 
@@ -846,6 +850,7 @@ func TestConcurrentDeleteCredentialDuringSwitchToKey(t *testing.T) {
 		sw := a.do("POST", "/api/hosts/install-key", checkForm(srv.Addr.Port, map[string]any{
 			"id": hostID, "name": "devbox", "auth": "key", "credential_id": keyID,
 			"password": "", "install_password": "alice-pass", "switch_to_key": true, "version": hostVer,
+			"accept_fingerprint": ssh.FingerprintSHA256(srv.HostKey),
 		}))
 		mustStatus(t, sw, 200, "switch to key")
 		if j := sw.json(); j["ok"] != true || j["switched"] != true {
@@ -910,6 +915,7 @@ func TestConcurrentDeleteCredentialDuringSwitchToKey(t *testing.T) {
 		sw := a.do("POST", "/api/hosts/install-key", checkForm(srv.Addr.Port, map[string]any{
 			"id": hostID, "name": "devbox", "auth": "key", "credential_id": keyID,
 			"password": "", "install_password": "alice-pass", "switch_to_key": true, "version": hostVer,
+			"accept_fingerprint": ssh.FingerprintSHA256(srv.HostKey),
 		}))
 		if sw.Status != 422 || sw.code() != "invalid_field" {
 			t.Fatalf("switch after key deleted = %d %s, want 422 invalid_field", sw.Status, sw.Body)
