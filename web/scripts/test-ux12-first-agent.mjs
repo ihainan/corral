@@ -110,6 +110,14 @@ const agentOrder = await loadTS('../src/terminal/agentOrder.ts')
   assert.equal(policy.computeHostDefaultDir(sess20, store), '/work/tmux-proj')
   assert.equal(policy.computeHostDefaultDir(sess30, store), '~/')
 
+  // C08 fallback: legacy corral.newAgentDirs is used when a host has no entry yet in corral.newAgentDirsByHost.
+  store.set(policy.LEGACY_RECENT_DIRS_KEY, JSON.stringify(['/legacy/repo-1', '/legacy/repo-2']))
+  assert.deepEqual(policy.readRecentDirsForHost(store, 30), ['/legacy/repo-1', '/legacy/repo-2'])
+  assert.deepEqual(policy.readRecentDirsForHost(store, 10), ['/srv/host10-app'])
+  assert.equal(policy.computeHostDefaultDir(sess30, store), '/legacy/repo-1')
+  policy.writeRecentDirForHost(store, 30, '/srv/host30-fresh')
+  assert.deepEqual(policy.readRecentDirsForHost(store, 30), ['/srv/host30-fresh'])
+
   // C09 path format check
   for (const ok of ['~', '~/', '~/repo', '/srv/app', '/']) {
     assert.equal(policy.isValidAgentDir(ok), true, `should accept ${ok}`)
@@ -141,6 +149,82 @@ const agentOrder = await loadTS('../src/terminal/agentOrder.ts')
   assert.equal(policy.findArrivingEntry([bareTmuxEntry], arriving), undefined)
   // Once agent pane row appears under agentKey, findArrivingEntry matches it!
   assert.equal(policy.findArrivingEntry([paneEntry], arriving), paneEntry)
+
+  // C17 socket-safe & Corral-ID-first pane matching:
+  const sockASess = { id: 's-sock-a', host_id: 7, persistence: 'tmux', mux_session: 'shared', tmux_socket: '/tmp/sock-a' }
+  const sockBSess = { id: 's-sock-b', host_id: 7, persistence: 'tmux', mux_session: 'shared', tmux_socket: '/tmp/sock-b' }
+  const sockAPane = { key: '7|tmux|/tmp/sock-a|$1|%1', s: sockASess, pane: '%1' }
+  const sockBPane = { key: '7|tmux|/tmp/sock-b|$1|%1', s: sockBSess, pane: '%1' }
+  const arrivingSockB = { s: sockBSess, pane: '', key: '7|tmux|shared', until: Date.now() + 30000 }
+  // When only socket A's pane is in entries, arriving socket B MUST NOT match it!
+  assert.equal(policy.findArrivingEntry([sockAPane], arrivingSockB), undefined)
+  // Even when socket A appears first, exact Corral session ID matches socket B!
+  assert.equal(policy.findArrivingEntry([sockAPane, sockBPane], arrivingSockB), sockBPane)
+
+  // Multi-entry Map support in resolveProvisionalEntry (second launch does not overwrite first):
+  const arrivingMap = new Map([
+    ['req-1', { reqId: 'req-1', s: { id: 's1', host_id: 1, persistence: 'herdr' }, pane: 'w1:p1', key: 'k1', until: Date.now() + 30000 }],
+    ['req-2', { reqId: 'req-2', s: { id: 's2', host_id: 1, persistence: 'herdr' }, pane: 'w2:p1', key: 'k2', until: Date.now() + 30000 }],
+  ])
+  assert.equal(policy.resolveProvisionalEntry({ s: 's1', pane: 'w1:p1', key: 'k1' }, undefined, arrivingMap)?.key, 'k1')
+  assert.equal(policy.resolveProvisionalEntry({ s: 's2', pane: 'w2:p1', key: 'k2' }, undefined, arrivingMap)?.key, 'k2')
+
+  // C16: started() focus guard (forStarted=true) prevents hijacking if user switched conversation or went back to list during request:
+  assert.equal(
+    policy.shouldAutoFocusArriving({
+      arrivingKey: 'new-key',
+      focusedKey: 'conv-a',
+      onPhoneList: false,
+      originFocusedKey: 'conv-a',
+      originOnPhoneList: false,
+      forStarted: true,
+    }),
+    true,
+  )
+  assert.equal(
+    policy.shouldAutoFocusArriving({
+      arrivingKey: 'new-key',
+      focusedKey: 'conv-b',
+      onPhoneList: false,
+      originFocusedKey: 'conv-a',
+      originOnPhoneList: false,
+      forStarted: true,
+    }),
+    false,
+  )
+  assert.equal(
+    policy.shouldAutoFocusArriving({
+      arrivingKey: 'new-key',
+      focusedKey: 'conv-a',
+      onPhoneList: true,
+      originFocusedKey: 'conv-a',
+      originOnPhoneList: false,
+      forStarted: true,
+    }),
+    false,
+  )
+  assert.equal(
+    policy.shouldAutoFocusArriving({
+      arrivingKey: 'new-key',
+      focusedKey: null,
+      onPhoneList: true,
+      originFocusedKey: null,
+      originOnPhoneList: true,
+      forStarted: true,
+    }),
+    true,
+  )
+  assert.equal(
+    policy.shouldAutoFocusArriving({
+      arrivingKey: 'new-key',
+      focusedKey: 'conv-b',
+      onPhoneList: false,
+      originFocusedKey: null,
+      originOnPhoneList: true,
+      forStarted: true,
+    }),
+    false,
+  )
 
   // C16: auto-focus only when user is still on the arriving provisional tab (or parent for split).
   assert.equal(
@@ -191,6 +275,30 @@ const agentOrder = await loadTS('../src/terminal/agentOrder.ts')
   assert.equal(running.get('herdr-conv-1')?.pane, 'w1:p1')
   assert.equal(running.get('tmux-conv-2')?.pane, '%9')
   assert.equal(running.has('other-host-conv'), false)
+
+  // OpenCode running-by-dir detection when tmux pane has empty or all-zero session ID:
+  const ocTmuxEmpty = {
+    id: 'st-oc1',
+    host_id: 1,
+    persistence: 'tmux',
+    meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%3', agent: 'opencode', cwd: '/srv/oc-app/', session: '' }] }] },
+  }
+  const ocTmuxZero = {
+    id: 'st-oc2',
+    host_id: 1,
+    persistence: 'tmux',
+    meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%4', agent: 'OpenCode', cwd: '/srv/oc-zero', session: policy.ZERO_SESSION_ID }] }] },
+  }
+  const exactWithZero = policy.collectRunningAgentSessions([ocTmuxEmpty, ocTmuxZero], 1)
+  assert.equal(exactWithZero.has(policy.ZERO_SESSION_ID), false, 'all-zero session ID must not be indexed as exact running ID')
+  const ocDirs = policy.collectRunningOpenCodeDirs([ocTmuxEmpty, ocTmuxZero], 1)
+  assert.equal(ocDirs.get('/srv/oc-app')?.pane, '%3')
+  assert.equal(ocDirs.get('/srv/oc-zero')?.pane, '%4')
+  const mPossible = policy.matchRunningAgentSession({ id: 'ses_abc', kind: 'opencode', dir: '/srv/oc-app' }, exactWithZero, ocDirs)
+  assert.equal(mPossible?.match, 'possible')
+  assert.equal(mPossible?.pane, '%3')
+  const mOtherKind = policy.matchRunningAgentSession({ id: '11111111-1111-4111-8111-111111111111', kind: 'claude', dir: '/srv/oc-app' }, exactWithZero, ocDirs)
+  assert.equal(mOtherKind, undefined, 'OpenCode dir fallback must not match non-opencode history')
 }
 
 // ============================================================================
@@ -232,7 +340,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
-    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {}));\n',
+    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {}));\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
@@ -252,7 +360,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -707,12 +815,296 @@ function mount(initialProps, apiHandler) {
   dlg.unmount()
 }
 
+// --- Test 7: Review rework behavioral tests (items 3, 4, 6, 9) ---
+{
+  memStorage.clear()
+  policy.writeRecentDirForHost(globalThis.__uxLocal, 61, '/srv/host-a')
+  policy.writeRecentDirForHost(globalThis.__uxLocal, 62, '/srv/host-b')
+  const sA = {
+    id: 's-61',
+    host_id: 61,
+    host_name: 'host-a',
+    state: 'running',
+    persistence: 'herdr',
+    meta: { t: 'herdr', workspaces: [] },
+  }
+  const sB = {
+    id: 's-62',
+    host_id: 62,
+    host_name: 'host-b',
+    state: 'running',
+    persistence: 'herdr',
+    meta: { t: 'herdr', workspaces: [] },
+  }
+
+  // (a) Item 3: unsaved input includes modified dir, preset model, worktree, fork; onGuardedClose opens Confirm;
+  //     and herdr transitioning to reconnecting still enforces the same discard confirm!
+  {
+    let closed = false
+    const props = { sessions: [sA], onDone: () => {}, onOpen: () => {}, onClose: () => (closed = true) }
+    const dlg = mount(props, async (_m, p) => {
+      if (p === '/api/hosts') return []
+      if (p.includes('/agent-models')) return { models: [{ value: 'opus', label: 'Opus' }], source: 'detected', can_refresh: false }
+      return { sessions: [] }
+    })
+    await flush()
+    dlg.render()
+
+    // Clean initial state -> guard is false.
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
+
+    // 1. Modified dir -> guard=true & onGuardedClose opens Confirm!
+    findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.id === 'new-agent-dir-input').props.onChange({ target: { value: '/srv/custom-dir' } })
+    dlg.render()
+    const dlgAfterDir = findEl(dlg.getTree(), (n) => n.props?.role === 'dialog')
+    assert.equal(dlgAfterDir.props['data-guard'], true, 'editing directory must enable close guard')
+    assert.equal(typeof dlgAfterDir.props.onGuardedClose, 'function', 'Dialog must wire onGuardedClose')
+    dlgAfterDir.props.onGuardedClose()
+    dlg.render()
+    assert.equal(closed, false)
+    assert.ok(findEl(dlg.getTree(), (n) => n.props?.['data-confirm'] === true), 'onGuardedClose must open Confirm')
+    findEl(dlg.getTree(), (n) => n.props?.['data-confirm'] === true).props.onClose()
+    dlg.render()
+
+    // Reset dir back -> guard=false again.
+    findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.id === 'new-agent-dir-input').props.onChange({ target: { value: '/srv/host-a' } })
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
+
+    // 2. Selecting preset model -> guard=true.
+    const opusItem = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']().find((it) => it.label === 'Opus')
+    opusItem.onSelect()
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'preset model selection must enable close guard')
+    const defaultItem = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']().find((it) => it.label === 'newAgent.modelDefault')
+    defaultItem.onSelect()
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
+
+    // 3. Checking worktree -> guard=true.
+    const wtCb = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
+    wtCb.props.onChange({ target: { checked: true } })
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'checking worktree must enable close guard')
+
+    // 4. Sole herdr session enters reconnecting while user has unsaved input -> waiting dialog STILL guards & confirms!
+    const sAReconnecting = { ...sA, state: 'reconnecting', meta: { t: 'herdr', lost: true, workspaces: [] } }
+    dlg.render({ ...props, sessions: [sAReconnecting] })
+    assert.ok(textOf(dlg.getTree()).includes('newAgent.herdrReconnecting'))
+    const waitDlg = findEl(dlg.getTree(), (n) => n.props?.role === 'dialog')
+    assert.equal(waitDlg.props['data-guard'], true, 'reconnecting wait dialog must preserve close guard')
+    waitDlg.props.onGuardedClose()
+    dlg.render()
+    assert.equal(closed, false)
+    assert.ok(findEl(dlg.getTree(), (n) => n.props?.['data-confirm'] === true), 'reconnecting wait dialog must show Confirm on close')
+    dlg.unmount()
+  }
+
+  // (b) Item 4: switching host resets fork, worktree, worktreeBranch, picked, dir; KEEPS first & label!
+  {
+    const dlg = mount(
+      { sessions: [sA, sB], onDone: () => {}, onOpen: () => {}, onClose: () => {} },
+      async (_m, p) => {
+        if (p === '/api/hosts') return []
+        if (p.includes('/agent-models')) return { models: [], source: 'none', can_refresh: false }
+        if (p.includes('/agent-sessions')) {
+          return {
+            sessions: [
+              { id: '11111111-1111-4111-8111-111111111111', kind: 'claude', dir: '/srv/host-a', modified: Date.now(), title: 'Host A conv' },
+            ],
+          }
+        }
+        return {}
+      },
+    )
+    await flush()
+    dlg.render()
+
+    // Enter label, worktree, worktreeBranch, first message on host A.
+    const labelInput = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.maxLength === 40)
+    labelInput.props.onChange({ target: { value: 'My Task Name' } })
+    const wtCb = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
+    wtCb.props.onChange({ target: { checked: true } })
+    dlg.render()
+    const wtBranch = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.maxLength === 120)
+    wtBranch.props.onChange({ target: { value: 'feat/host-a' } })
+    const ta = findEl(dlg.getTree(), (n) => n.type === 'textarea')
+    ta.props.onChange({ target: { value: 'Keep this first prompt' } })
+    dlg.render()
+
+    // Switch to Resume tab, pick a conversation, and check fork!
+    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.resume').props.onClick()
+    dlg.render()
+    await flush()
+    dlg.render()
+    const row = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
+    row.props.onClick()
+    dlg.render()
+    const cbs = findAll(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
+    const forkCb = cbs[cbs.length - 1]
+    forkCb.props.onChange({ target: { checked: true } })
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'checking fork must enable close guard')
+
+    // Switch host select to host B (s-62)!
+    findEl(dlg.getTree(), (n) => n.type === 'select').props.onChange({ target: { value: 's-62' } })
+    dlg.render()
+    await flush()
+    dlg.render()
+
+    // Picked must be cleared (fork checkbox hidden until user picks again).
+    assert.equal(findAll(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option' && n.props?.['aria-selected'] === true).length, 0)
+    // Pick a session on host B -> fork must be UNCHECKED!
+    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option').props.onClick()
+    dlg.render()
+    const cbsAfter = findAll(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
+    assert.equal(cbsAfter[cbsAfter.length - 1].props.checked, false, 'fork must reset when switching host')
+
+    // Switch back to New tab: worktree unchecked, dir reset to host B, label & first PRESERVED!
+    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.new').props.onClick()
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.id === 'new-agent-dir-input').props.value, '/srv/host-b')
+    assert.equal(findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox').props.checked, false, 'worktree must reset when switching host')
+    assert.equal(findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.maxLength === 40).props.value, 'My Task Name', 'label must be preserved across host switch')
+    assert.equal(findEl(dlg.getTree(), (n) => n.type === 'textarea').props.value, 'Keep this first prompt', 'first message must be preserved across host switch')
+    dlg.unmount()
+  }
+
+  // (c) Item 6: transient search failure (ssh_channels_busy) preserves existing pool & picked selection!
+  {
+    let failNext = false
+    let returnNew = false
+    const dlg = mount(
+      { sessions: [sA], onDone: () => {}, onOpen: () => {}, onClose: () => {} },
+      async (_m, p) => {
+        if (p === '/api/hosts') return []
+        if (p.includes('/agent-models')) return { models: [], source: 'none', can_refresh: false }
+        if (p.includes('/agent-sessions')) {
+          if (failNext) throw new FakeApiError('ssh_channels_busy', 'busy')
+          if (returnNew) {
+            return {
+              sessions: [
+                { id: '33333333-3333-4333-8333-333333333333', kind: 'claude', dir: '/srv/host-a', modified: Date.now(), title: 'Refreshed conv' },
+              ],
+            }
+          }
+          return {
+            sessions: [
+              { id: '11111111-1111-4111-8111-111111111111', kind: 'claude', dir: '/srv/host-a', modified: Date.now(), title: 'Kept conv' },
+            ],
+          }
+        }
+        return {}
+      },
+    )
+    await flush()
+    dlg.render()
+    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.resume').props.onClick()
+    dlg.render()
+    await flush()
+    dlg.render()
+
+    // Select the first conversation.
+    const row1 = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
+    row1.props.onClick()
+    dlg.render()
+    assert.equal(findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option').props['aria-selected'], true)
+
+    // Trigger refresh that fails with ssh_channels_busy -> list & selection MUST stay intact while error banner shows!
+    failNext = true
+    findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n).includes('newAgent.scopeAll')).props.onClick()
+    dlg.render()
+    await flush()
+    dlg.render()
+    assert.ok(textOf(dlg.getTree()).includes('newAgent.searchFailed'), 'transient failure must show error notice')
+    const keptRow = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
+    assert.ok(keptRow && textOf(keptRow).includes('Kept conv'), 'transient failure must preserve existing search results')
+    assert.equal(keptRow.props['aria-selected'], true, 'transient failure must preserve selected conversation')
+
+    // Click Retry and succeed -> list updates to new results!
+    failNext = false
+    returnNew = true
+    findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'common.retry').props.onClick()
+    dlg.render()
+    await flush()
+    dlg.render()
+    const newRow = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
+    assert.ok(newRow && textOf(newRow).includes('Refreshed conv'), 'successful refresh must update list')
+    dlg.unmount()
+  }
+
+  // (d) Item 9: OpenCode tmux pane with empty session ID flags same-dir history as maybeRunning & opens existing pane!
+  {
+    let opened = null
+    const ocTmux = {
+      id: 's-oc-tmux',
+      host_id: 71,
+      host_name: 'oc-box',
+      state: 'running',
+      persistence: 'tmux',
+      mux_session: 'oc-work',
+      meta: {
+        t: 'tmux',
+        workspaces: [{ agents: [{ pane_id: '%5', agent: 'opencode', cwd: '/srv/oc-repo', session: '' }] }],
+      },
+    }
+    const dlg = mount(
+      {
+        sessions: [ocTmux],
+        onDone: () => {
+          throw new Error('must not start a second OpenCode process when one is already running in the same dir')
+        },
+        onOpen: (s, pane) => {
+          opened = { sid: s.id, pane }
+        },
+        onClose: () => {},
+      },
+      async (_m, p) => {
+        if (p === '/api/hosts') return []
+        if (p.includes('/agent-models')) return { models: [], source: 'none', can_refresh: false }
+        if (p.includes('/agent-sessions')) {
+          return {
+            sessions: [
+              { id: 'ses_e79a6b922ffefvqldnQZeW0t7K', kind: 'opencode', dir: '/srv/oc-repo', modified: Date.now(), title: 'OpenCode active task' },
+            ],
+          }
+        }
+        return {}
+      },
+    )
+    await flush()
+    dlg.render()
+    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.resume').props.onClick()
+    dlg.render()
+    await flush()
+    dlg.render()
+
+    const ocRow = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
+    assert.ok(ocRow, 'same-dir OpenCode history should stay visible with maybeRunning badge')
+    assert.ok(textOf(ocRow).includes('newAgent.maybeRunning'), 'must label same-dir OpenCode as maybeRunning')
+    ocRow.props.onClick()
+    dlg.render()
+    assert.ok(textOf(dlg.getTree()).includes('newAgent.maybeRunningHint'), 'selecting maybeRunning OpenCode must show hint')
+    const submitBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
+    assert.ok(textOf(submitBtn).includes('newAgent.openRunning'), 'submit button must offer jumping to running pane')
+    await findEl(dlg.getTree(), (n) => n.type === 'form').props.onSubmit({ preventDefault: () => {} })
+    assert.deepEqual(opened, { sid: 's-oc-tmux', pane: '%5' }, 'submitting maybeRunning OpenCode must switch to existing tmux pane')
+    dlg.unmount()
+  }
+}
+
 // ============================================================================
 // Static wiring & i18n checks (C01, C02, C04, C05, C16, C17, C59, C61)
 // ============================================================================
 {
   const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const uiSrc = readSrc('../src/components/ui.tsx')
   const i18nSrc = readSrc('../src/i18n.ts')
+
+  // Item 3: Dialog onGuardedClose wired to Esc, backdrop, and spring-back sheet drag
+  assert.match(uiSrc, /onGuardedClose\?: \(\) => void/)
+  assert.match(uiSrc, /if \(props\.guard\) \{\s*props\.onGuardedClose\?\.\(\)/)
+  assert.match(uiSrc, /if \(springRef\.current\) \{\s*back\(\)\s*closeRef\.current\(\)/)
 
   // C01 & C02 wiring
   assert.match(chatSrc, /pickHerdrReadyHosts/)
@@ -728,15 +1120,20 @@ function mount(initialProps, apiHandler) {
   assert.match(chatSrc, /agents\.unseenCount/)
   assert.match(chatSrc, /agents\.unseenAria/)
 
-  // C16 & C17 arriving matching, draft migration & non-hijacking toast
-  assert.match(chatSrc, /findArrivingEntry\(entries, arriving\)/)
+  // C16 & C17 arriving Map, started() focus guard, ForkDialog origin, draft migration & non-hijacking toast
+  assert.match(chatSrc, /useState<Map<string, ArrivingAgentState<SessionInfo>>>\(\(\) => new Map\(\)\)/)
+  assert.match(chatSrc, /forStarted: true/)
+  assert.match(chatSrc, /originFocusedKey: f\.key/)
+  assert.match(chatSrc, /findArrivingEntry\(entries, item\)/)
   assert.match(chatSrc, /shouldAutoFocusArriving\(/)
   assert.match(chatSrc, /newAgent\.arrivedToast/)
   assert.match(chatSrc, /newAgent\.arrivedGo/)
 
-  // C59 & C61 accurate zh + en copy
+  // C59, C61 & Item 9 accurate zh + en copy
   assert.match(i18nSrc, /'newAgent\.open': '已在运行，选中后点下方按钮切过去'/)
   assert.match(i18nSrc, /'newAgent\.open': 'Running · select to switch'/)
+  assert.match(i18nSrc, /'newAgent\.maybeRunning': '可能正在运行'/)
+  assert.match(i18nSrc, /'newAgent\.maybeRunning': 'May be running'/)
   assert.match(i18nSrc, /'newAgent\.searchPlaceholder': '搜索标题、首条消息、目录、智能体或对话 ID'/)
   assert.match(i18nSrc, /'newAgent\.searchPlaceholder': 'Search title, first message, folder, agent, or ID…'/)
 }

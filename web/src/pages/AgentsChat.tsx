@@ -691,8 +691,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     return out
   }, [sessions, gone])
-  // A newly started agent (before herdr's summary / sessions poll includes it).
-  const [arriving, setArriving] = useState<ArrivingAgentState<SessionInfo> | null>(null)
+  const entriesRef = useRef(entries)
+  entriesRef.current = entries
+  // Newly started agents (before herdr's summary / sessions poll includes them),
+  // keyed by per-launch request ID so concurrent launches never overwrite each other.
+  const arrivingSeq = useRef(0)
+  const [arriving, setArriving] = useState<Map<string, ArrivingAgentState<SessionInfo>>>(() => new Map())
   // The one shown: the one picked while it is there (a session without a
   // pane, from an older address: the agent herdr has in front there, else
   // its first), else the first (one waiting for an answer comes first).
@@ -1018,7 +1022,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
-    setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
+    setArriving((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Map(prev)
+      for (const [reqId, item] of prev) {
+        if (closedKeys.has(item.key) && !item.tabClosed) {
+          next.set(reqId, { ...item, tabClosed: true })
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
     const prevFront = getFocusedTab(ws)
     const res = closeTabsInWorkspace(ws, ids)
     if (!res.changed) return
@@ -1043,7 +1058,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // tab) and keep the sidebar scroll position intact.
   const handleAgentClosedRef = useRef<(key: string) => void>(() => {})
   const handleAgentClosed = (key: string) => {
-    setArriving((a) => (a && a.key === key ? null : a))
+    setArriving((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Map(prev)
+      for (const [reqId, item] of prev) {
+        if (item.key === key) {
+          next.delete(reqId)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
     setGone((g) => new Set(g).add(key))
     if (stack) {
       if (lastCur.current?.key === key) toList()
@@ -1243,88 +1269,172 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // An alert tapped while a dialog was up here: held, said over the page, gone to when asked.
   const [held, setHeld] = useState(() => !!heldOpen())
   useEffect(() => onHeldOpen(() => setHeld(!!heldOpen())), [])
-  // Switch immediately to a newly started agent (in a provisional tab until
-  // herdr's summary catches up) and poll sessions every 1s while arriving.
-  const started = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => {
+  // Capture focus snapshot when NewAgentDialog opens so started() can detect
+  // if the user navigated to another conversation or back to the phone list
+  // while the launch/resume/fork request was in flight.
+  const newAgentOriginRef = useRef<{ focusedKey: string | null; onPhoneList: boolean }>({ focusedKey: null, onPhoneList: false })
+  const prevNewAgentOpenRef = useRef(false)
+  const isNewAgentOpenNow = !!newAgent
+  if (isNewAgentOpenNow && !prevNewAgentOpenRef.current) {
+    newAgentOriginRef.current = {
+      focusedKey: stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null),
+      onPhoneList: stack && screenRef.current === 'list',
+    }
+  }
+  prevNewAgentOpenRef.current = isNewAgentOpenNow
+  // Switch to a newly started agent only if the user has not navigated away
+  // during the request; otherwise show a non-intrusive toast with "Switch to it".
+  // Always keep arriving state (keyed per request) until the real pane appears so
+  // first-message drafts migrate reliably even across concurrent starts or closed tabs.
+  const startedRef = useRef<(s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void>(() => {})
+  startedRef.current = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => {
     setNewAgent(false)
     const key = s.persistence === 'tmux' ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row)
     if (first) keepDraft('agents ' + key, first)
+    const focusedKeyNow = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
+    const onPhoneListNow = stack && screenRef.current === 'list'
+    const originFocusedKey = meta?.originFocusedKey !== undefined ? meta.originFocusedKey : newAgentOriginRef.current.focusedKey
+    const originOnPhoneList = meta?.originOnPhoneList !== undefined ? meta.originOnPhoneList : newAgentOriginRef.current.onPhoneList
     const openInSplit = canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
+    const parentKey = openInSplit ? cur?.key : undefined
+    const autoFocusAtStart = shouldAutoFocusArriving({
+      arrivingKey: key,
+      openInSplit,
+      parentKey,
+      focusedKey: focusedKeyNow,
+      onPhoneList: onPhoneListNow,
+      originFocusedKey,
+      originOnPhoneList,
+      forStarted: true,
+    })
+    const reqId = `${key}#${++arrivingSeq.current}`
     const nextArriving: ArrivingAgentState<SessionInfo> = {
+      reqId,
       s,
       pane,
       key,
       until: Date.now() + 30000,
-      openInSplit,
-      parentKey: openInSplit ? cur?.key : undefined,
+      openInSplit: autoFocusAtStart ? openInSplit : false,
+      parentKey: autoFocusAtStart ? parentKey : undefined,
       kind: meta?.kind,
       label: meta?.label,
       dir: meta?.dir,
+      notified: !autoFocusAtStart,
     }
-    setArriving(nextArriving)
-    if (!openInSplit) {
-      const existing = entries.find((x) => x.key === key)
+    setArriving((prev) => {
+      const next = new Map(prev)
+      next.set(reqId, nextArriving)
+      return next
+    })
+    const existing = entries.find((x) => x.key === key)
+    if (!autoFocusAtStart) {
+      const startedName =
+        meta?.label ||
+        existing?.row?.ws ||
+        (existing?.row ? paneName(existing.row.a, existing.s.meta?.t === 'tmux' ? existing.s.meta.host_short : undefined) : '') ||
+        existing?.row?.a.agent ||
+        meta?.kind ||
+        s.host_name
+      toast(t('newAgent.arrivedToast', { name: startedName }), false, {
+        label: t('newAgent.arrivedGo'),
+        run: () => {
+          const live = findArrivingEntry(entriesRef.current, nextArriving) ?? entriesRef.current.find((x) => x.key === key)
+          choose(live ?? { key, s, pane: pane || undefined }, 'tab')
+        },
+      })
+    } else if (!openInSplit) {
       choose(existing ?? { key, s, pane: pane || undefined }, 'tab')
     }
     // Poll immediately and continue polling every 1s in the arriving effect until found.
     readSessionsNow()
   }
+  const started = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) =>
+    startedRef.current(s, pane, first, parent, meta)
   useEffect(() => {
-    if (!arriving) return
-    const e = findArrivingEntry(entries, arriving)
-    if (e) {
-      if (e.key !== arriving.key) {
-        const oldBase = 'agents ' + arriving.key
-        const oldPane = e.pane ? oldBase + ' ' + e.pane : ''
-        const newBase = 'agents ' + e.key
-        const newPane = e.pane ? newBase + ' ' + e.pane : ''
-        const carried = getDraft(oldBase) || (oldPane ? getDraft(oldPane) : '')
-        if (carried && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
-          keepDraft(newBase, carried)
-          if (getDraft(oldBase)) keepDraft(oldBase, '')
-          if (oldPane && getDraft(oldPane)) keepDraft(oldPane, '')
-        }
-        const upgraded = mapWorkspaceTabs(workspaceRef.current, (tab) =>
-          tab.key === arriving.key ? { ...tab, key: e.key, s: e.s.id, pane: e.pane } : tab,
-        )
-        if (upgraded.changed) putWorkspace(upgraded.state)
-      }
-      const focusedKey = stack ? (pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
-      const autoFocus = shouldAutoFocusArriving({
-        arrivingKey: arriving.key,
-        openInSplit: arriving.openInSplit,
-        parentKey: arriving.parentKey,
-        focusedKey,
-        onPhoneList: stack && screen === 'list',
+    if (arriving.size === 0) return
+    const matched: { reqId: string; item: ArrivingAgentState<SessionInfo>; entry: Entry }[] = []
+    for (const [reqId, item] of arriving) {
+      const e = findArrivingEntry(entries, item)
+      if (e) matched.push({ reqId, item, entry: e })
+    }
+    if (matched.length > 0) {
+      const focusedKey = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
+      const onPhoneList = stack && screenRef.current === 'list'
+      const matchedIds = new Set(matched.map((m) => m.reqId))
+      setArriving((prev) => {
+        const next = new Map(prev)
+        for (const id of matchedIds) next.delete(id)
+        return next
       })
-      const asSplit = arriving.openInSplit && canSplit && cur && cur.key !== e.key
-      const arrivedName =
-        arriving.label ||
-        e.row?.ws ||
-        (e.row ? paneName(e.row.a, e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined) : '') ||
-        e.row?.a.agent ||
-        arriving.kind ||
-        e.s.host_name
-      setArriving(null)
-      if (!autoFocus) {
-        toast(t('newAgent.arrivedToast', { name: arrivedName }), false, {
-          label: t('newAgent.arrivedGo'),
-          run: () => choose(e, 'tab'),
-        })
-        return
-      }
-      if (asSplit) {
-        openSplit(e)
-      } else if (cur?.key !== e.key || e.key !== arriving.key) {
-        choose(e, 'tab')
+      for (const { item, entry: e } of matched) {
+        if (e.key !== item.key) {
+          const oldBase = 'agents ' + item.key
+          const oldPane = e.pane ? oldBase + ' ' + e.pane : ''
+          const newBase = 'agents ' + e.key
+          const newPane = e.pane ? newBase + ' ' + e.pane : ''
+          const carried = getDraft(oldBase) || (oldPane ? getDraft(oldPane) : '')
+          if (carried && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
+            keepDraft(newBase, carried)
+            if (getDraft(oldBase)) keepDraft(oldBase, '')
+            if (oldPane && getDraft(oldPane)) keepDraft(oldPane, '')
+          }
+          const upgraded = mapWorkspaceTabs(workspaceRef.current, (tab) =>
+            tab.key === item.key ? { ...tab, key: e.key, s: e.s.id, pane: e.pane } : tab,
+          )
+          if (upgraded.changed) putWorkspace(upgraded.state)
+        }
+        const autoFocus =
+          !item.tabClosed &&
+          shouldAutoFocusArriving({
+            arrivingKey: item.key,
+            openInSplit: item.openInSplit,
+            parentKey: item.parentKey,
+            focusedKey,
+            onPhoneList,
+          })
+        const asSplit = item.openInSplit && canSplit && cur && cur.key !== e.key
+        const arrivedName =
+          item.label ||
+          e.row?.ws ||
+          (e.row ? paneName(e.row.a, e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined) : '') ||
+          e.row?.a.agent ||
+          item.kind ||
+          e.s.host_name
+        if (!autoFocus) {
+          if (!item.notified && !item.tabClosed) {
+            toast(t('newAgent.arrivedToast', { name: arrivedName }), false, {
+              label: t('newAgent.arrivedGo'),
+              run: () => choose(e, 'tab'),
+            })
+          }
+          continue
+        }
+        if (asSplit) {
+          openSplit(e)
+        } else if (cur?.key !== e.key || e.key !== item.key) {
+          choose(e, 'tab')
+        }
       }
       return
     }
     // (Not there in time: said so, with a way to look again or to its terminal — not dropped without a word.)
-    if (arriving.late) return
+    const hasPending = [...arriving.values()].some((item) => !item.late)
+    if (!hasPending) return
     const tm = setTimeout(() => {
       readSessionsNow()
-      setArriving((a) => (a && Date.now() > a.until ? { ...a, late: true } : a ? { ...a } : a))
+      const now = Date.now()
+      setArriving((prev) => {
+        if (prev.size === 0) return prev
+        const next = new Map(prev)
+        for (const [reqId, item] of prev) {
+          if (item.late) continue
+          if (now > item.until) {
+            if (item.tabClosed) next.delete(reqId)
+            else next.set(reqId, { ...item, late: true })
+          }
+        }
+        return next
+      })
     }, 1000)
     return () => clearTimeout(tm)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1635,7 +1745,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const buildTabView = (x: AgentTab): TabView => {
     const e = entries.find((en) => en.key === x.key)
     const r = e?.row
-    const isArrivingTab = !e && !!arriving && arriving.key === x.key
+    const arrivingForTab = !e ? [...arriving.values()].find((a) => a.key === x.key) : undefined
+    const isArrivingTab = !!arrivingForTab
     let title = x.title ?? ''
     if (e && r) {
       const kept = keptConvoState(e.s.id, e.pane)
@@ -1664,7 +1775,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
       title = (keptFresh && (kept.title || kept.bind?.title)) || x.title || `${e.s.host_name} · ${sessionWhich(e.s, sessions ?? [])}` // (a tmux agent out of front: no title in the list, so as last shown)
     }
-    else if (isArrivingTab) title = arriving.label || dirName(arriving.dir) || (arriving.kind ? agentMark(arriving.kind)?.name ?? arriving.kind : '') || title
+    else if (arrivingForTab) title = arrivingForTab.label || dirName(arrivingForTab.dir) || (arrivingForTab.kind ? agentMark(arrivingForTab.kind)?.name ?? arrivingForTab.kind : '') || title
     const inFront = x.id === front
     const rawLive = e && liveMarks[x.key] ? liveMarks[x.key] : null
     const rowInfo = r
@@ -1736,7 +1847,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return {
       tab: x,
       title: title || t('nav.agents'),
-      program: r?.a.agent ?? (isArrivingTab ? arriving.kind : undefined) ?? x.program,
+      program: r?.a.agent ?? (arrivingForTab ? arrivingForTab.kind : undefined) ?? x.program,
       status,
       mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
       bgNote: tabDisplay.bgNote,
@@ -2690,7 +2801,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onStarted={started}
         onClosed={handleAgentClosed}
         liveAgentsRef={liveAgentsRef}
-        starting={arriving && arriving.key === gEntry.key ? arriving : undefined}
+        starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
         lead={
           stack ? (
             <button type="button" className="icon-btn agents-chat-back" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -2775,26 +2886,62 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </p>
       )}
       {/* (A new agent on its way: said over the page wherever the person is, until it shows in the list.) */}
-      {arriving && (
-        <p className={'agents-chat-stale' + (arriving.late ? ' is-warn' : '')} role="status">
-          {arriving.late ? (
-            <>
-              {t('newAgent.late')}
-              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving((a) => a && { ...a, late: false, until: Date.now() + 30000 })}>
-                {t('newAgent.again')}
-              </button>
-              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => navigate(buildTerminalUrlFromChat(arriving.s.id, { pane: arriving.pane, isHerdr: arriving.s.persistence === 'herdr', returnTo: '/agents' }))}>
-                {t('convo.showTerminal')}
-              </button>
-              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving(null)}>
-                {t('common.close')}
-              </button>
-            </>
-          ) : (
-            t('newAgent.arriving')
-          )}
-        </p>
-      )}
+      {[...arriving.entries()]
+        .filter(([, item]) => !item.tabClosed)
+        .map(([reqId, item]) => (
+          <p key={reqId} className={'agents-chat-stale' + (item.late ? ' is-warn' : '')} role="status">
+            {item.late ? (
+              <>
+                {t('newAgent.late')}
+                <button
+                  type="button"
+                  className="link-btn agents-chat-stale-act"
+                  onClick={() =>
+                    setArriving((prev) => {
+                      const curItem = prev.get(reqId)
+                      if (!curItem) return prev
+                      const next = new Map(prev)
+                      next.set(reqId, { ...curItem, late: false, until: Date.now() + 30000 })
+                      return next
+                    })
+                  }
+                >
+                  {t('newAgent.again')}
+                </button>
+                <button
+                  type="button"
+                  className="link-btn agents-chat-stale-act"
+                  onClick={() =>
+                    navigate(
+                      buildTerminalUrlFromChat(item.s.id, {
+                        pane: item.pane,
+                        isHerdr: item.s.persistence === 'herdr',
+                        returnTo: '/agents',
+                      }),
+                    )
+                  }
+                >
+                  {t('convo.showTerminal')}
+                </button>
+                <button
+                  type="button"
+                  className="link-btn agents-chat-stale-act"
+                  onClick={() =>
+                    setArriving((prev) => {
+                      const next = new Map(prev)
+                      next.delete(reqId)
+                      return next
+                    })
+                  }
+                >
+                  {t('common.close')}
+                </button>
+              </>
+            ) : (
+              t('newAgent.arriving')
+            )}
+          </p>
+        ))}
     </>
   )
 
@@ -7207,7 +7354,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         onDone={(pane, first, opened, rewound, named, rw) => {
           const f = forking
           setForking(null)
-          onStarted(opened ?? f.s, pane, first)
+          onStarted(opened ?? f.s, pane, first, undefined, {
+            kind: f.kind,
+            dir: f.dir,
+            originFocusedKey: f.key,
+            originOnPhoneList: false,
+          })
           // (A Codex's copy is told by its name: one not given it may not be shown here.)
           if (f.kind === 'codex' && named === false && rewound !== false) toast(t('fork.notNamed'), true)
           // (As counted when it was sent, not when the dialog opened — review fork5-3.)

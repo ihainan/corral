@@ -225,9 +225,10 @@ assert.match(i18nTs, /'agents\.onlyMineAria': '只看等你处理的智能体（
 assert.match(newAgentTsx, /const sessId = sess\?\.id/)
 assert.match(newAgentTsx, /const sessHostId = sess\?\.host_id/)
 assert.match(newAgentTsx, /\}, \[sessId, sessHostId, kind, noneInstalled, modelRetryTick\]\)/)
-// - Closing a newly started provisional tab cancels `arriving` so polling never re-opens it.
-assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && closedKeys\.has\(a\.key\) \? null : a\)\)/)
-assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && a\.key === key \? null : a\)\)/)
+// - Closing a newly started provisional tab marks it `tabClosed` (never re-opens on poll, keeps draft for migration),
+//   while explicitly closing the agent removes its arriving record.
+assert.match(agentsChatTsx, /closedKeys\.has\(item\.key\) && !item\.tabClosed/)
+assert.match(agentsChatTsx, /if \(item\.key === key\) \{\s*next\.delete\(reqId\)/)
 // - Stuck OpenCode picker reports explicit error instead of claiming exit.
 assert.match(sendTs, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
 assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
@@ -301,7 +302,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')

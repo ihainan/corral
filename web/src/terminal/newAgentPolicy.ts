@@ -99,10 +99,24 @@ export function pickDefaultAgentKind(
 
 export const LAST_KIND_BY_HOST_KEY = 'corral.newAgentKindByHost'
 export const RECENT_DIRS_BY_HOST_KEY = 'corral.newAgentDirsByHost'
+export const LEGACY_RECENT_DIRS_KEY = 'corral.newAgentDirs'
 
 export interface KeyValueStore {
   get(key: string): string | null
   set(key: string, value: string): void
+}
+
+export function parseLegacyRecentDirs(raw: string | null): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .slice(0, 10)
+  } catch {
+    return []
+  }
 }
 
 export function parseRecentDirsByHost(raw: string | null): Record<string, string[]> {
@@ -125,7 +139,9 @@ export function parseRecentDirsByHost(raw: string | null): Record<string, string
 export function readRecentDirsForHost(store: KeyValueStore, hostId: number | undefined): string[] {
   if (!hostId || hostId <= 0) return []
   const map = parseRecentDirsByHost(store.get(RECENT_DIRS_BY_HOST_KEY))
-  return map[String(hostId)] ?? []
+  const perHost = map[String(hostId)]
+  if (perHost && perHost.length > 0) return perHost
+  return parseLegacyRecentDirs(store.get(LEGACY_RECENT_DIRS_KEY))
 }
 
 export function writeRecentDirForHost(store: KeyValueStore, hostId: number | undefined, dir: string): void {
@@ -143,6 +159,7 @@ export function writeRecentDirForHost(store: KeyValueStore, hostId: number | und
 
 export interface MuxAgentLike {
   pane_id: string
+  agent?: string
   cwd?: string
   session?: string
 }
@@ -242,6 +259,19 @@ export function classifyNewAgentSessions<S extends MuxSessionLike>(
   return { ready, pendingState: hasLoading ? 'loading' : 'reconnecting' }
 }
 
+export const ZERO_SESSION_ID = '00000000-0000-0000-0000-000000000000'
+
+export function isUnknownSessionId(sid?: string): boolean {
+  const s = (sid ?? '').trim()
+  return !s || s === ZERO_SESSION_ID
+}
+
+export function normalizeMatchDir(dir?: string): string {
+  const s = (dir ?? '').trim()
+  if (!s) return ''
+  return s.replace(/\/+$/, '') || '/'
+}
+
 // Collects running agent conversation IDs across BOTH herdr and tmux sessions
 // so Resume -> "Ended only" never misses an active tmux conversation.
 export function collectRunningAgentSessions<S extends MuxSessionLike>(
@@ -254,13 +284,53 @@ export function collectRunningAgentSessions<S extends MuxSessionLike>(
     if (!isReadyMuxMeta(s)) continue
     for (const w of s.meta?.workspaces ?? []) {
       for (const a of w.agents ?? []) {
-        if (a.session && !out.has(a.session)) {
+        if (a.session && !isUnknownSessionId(a.session) && !out.has(a.session)) {
           out.set(a.session, { s, pane: a.pane_id })
         }
       }
     }
   }
   return out
+}
+
+// Collects working directories of running OpenCode panes whose active
+// conversation ID is empty or all-zeros (typical for tmux OpenCode panes).
+export function collectRunningOpenCodeDirs<S extends MuxSessionLike>(
+  sessions: readonly S[],
+  hostId?: number,
+): Map<string, { s: S; pane: string }> {
+  const out = new Map<string, { s: S; pane: string }>()
+  for (const s of sessions) {
+    if (hostId && hostId > 0 && s.host_id !== hostId) continue
+    if (!isReadyMuxMeta(s)) continue
+    for (const w of s.meta?.workspaces ?? []) {
+      for (const a of w.agents ?? []) {
+        if (!/opencode/i.test(a.agent ?? '')) continue
+        if (!isUnknownSessionId(a.session)) continue
+        const dir = normalizeMatchDir(a.cwd)
+        if (dir && !out.has(dir)) {
+          out.set(dir, { s, pane: a.pane_id })
+        }
+      }
+    }
+  }
+  return out
+}
+
+export type RunningSessionMatch<S> = { s: S; pane: string; match: 'exact' | 'possible' }
+
+export function matchRunningAgentSession<S extends MuxSessionLike>(
+  item: { id: string; kind: string; dir: string },
+  exactRunning: ReadonlyMap<string, { s: S; pane: string }>,
+  openCodeDirs: ReadonlyMap<string, { s: S; pane: string }>,
+): RunningSessionMatch<S> | undefined {
+  const exact = exactRunning.get(item.id)
+  if (exact) return { ...exact, match: 'exact' }
+  if (item.kind === 'opencode') {
+    const dirHit = openCodeDirs.get(normalizeMatchDir(item.dir))
+    if (dirHit) return { ...dirHit, match: 'possible' }
+  }
+  return undefined
 }
 
 export function parseLastKindByHost(raw: string | null): Record<string, StartableAgentKind> {
@@ -403,6 +473,8 @@ export interface NewAgentStartMeta {
   kind: StartableAgentKind
   label?: string
   dir?: string
+  originFocusedKey?: string | null
+  originOnPhoneList?: boolean
 }
 
 export interface ProvisionalSessionRef {
@@ -410,6 +482,13 @@ export interface ProvisionalSessionRef {
   host_id?: number
   persistence?: string
   mux_session?: string
+  tmux_session_id?: string
+  tmux_socket?: string
+  meta?: {
+    t?: string
+    session_id?: string
+    socket_path?: string
+  } | null
 }
 
 export interface ProvisionalPick {
@@ -425,6 +504,7 @@ export interface ProvisionalEntryLike<S extends ProvisionalSessionRef = Provisio
 }
 
 export interface ArrivingAgentState<S extends ProvisionalSessionRef = ProvisionalSessionRef> {
+  reqId?: string
   s: S
   pane: string
   key: string
@@ -435,42 +515,75 @@ export interface ArrivingAgentState<S extends ProvisionalSessionRef = Provisiona
   kind?: StartableAgentKind
   label?: string
   dir?: string
+  notified?: boolean
+  tabClosed?: boolean
+}
+
+function tmuxSocketMatch(a: ProvisionalSessionRef, b: ProvisionalSessionRef): boolean {
+  if (a.tmux_socket !== undefined || b.tmux_socket !== undefined) {
+    if ((a.tmux_socket ?? '') !== (b.tmux_socket ?? '')) return false
+  }
+  const aPath = a.meta?.t === 'tmux' ? a.meta.socket_path : undefined
+  const bPath = b.meta?.t === 'tmux' ? b.meta.socket_path : undefined
+  if (aPath && bPath && aPath !== bPath) return false
+  return true
+}
+
+function tmuxSessionIdOf(s: ProvisionalSessionRef): string {
+  return s.tmux_session_id || (s.meta?.t === 'tmux' ? (s.meta.session_id ?? '') : '')
 }
 
 // Finds the real list entry corresponding to a newly started agent.
 // For tmux launches, `started()` initially keys the provisional entry by
 // `tmuxKey(s)` (no pane), while `listAgents()` upgrades the session into an
 // agent pane row keyed by `agentKey(s, pane_id)` once the agent is detected.
+// Exact Corral session ID match is always preferred before falling back to
+// same-host, same-socket tmux identity so same-named sessions on different
+// sockets never cross-match.
 export function findArrivingEntry<
   S extends ProvisionalSessionRef,
   E extends ProvisionalEntryLike<S>,
 >(entries: readonly E[], arriving: ArrivingAgentState<S>): E | undefined {
   if (arriving.s.persistence === 'tmux' && !arriving.pane) {
-    const paneMatch = entries.find(
-      (e) =>
-        !!e.pane &&
-        (e.s.id === arriving.s.id ||
-          (e.s.persistence === 'tmux' &&
-            e.s.host_id === arriving.s.host_id &&
-            !!arriving.s.mux_session &&
-            e.s.mux_session === arriving.s.mux_session)),
-    )
-    if (paneMatch) return paneMatch
-    return undefined
+    const byId = entries.find((e) => !!e.pane && e.s.id === arriving.s.id)
+    if (byId) return byId
+    const wantTmuxId = tmuxSessionIdOf(arriving.s)
+    return entries.find((e) => {
+      if (!e.pane || e.s.persistence !== 'tmux' || e.s.host_id !== arriving.s.host_id) return false
+      if (!tmuxSocketMatch(e.s, arriving.s)) return false
+      const candTmuxId = tmuxSessionIdOf(e.s)
+      if (wantTmuxId && candTmuxId) return candTmuxId === wantTmuxId
+      return !!arriving.s.mux_session && e.s.mux_session === arriving.s.mux_session
+    })
   }
   return entries.find((e) => e.key === arriving.key)
 }
 
-// Decides whether an arriving agent that just appeared in the list should be
-// auto-selected, or whether the user already manually navigated away and should
-// receive a non-intrusive toast instead of losing their current view.
+// Decides whether an arriving agent should be auto-focused, or whether the
+// user already manually navigated away (to another conversation or back to the
+// phone list) and should receive a non-intrusive toast instead.
+// When `forStarted` is true, compares current focus against the user's focus
+// snapshot captured when the launch/resume/fork request started.
 export function shouldAutoFocusArriving(opts: {
   arrivingKey: string
   openInSplit?: boolean
   parentKey?: string
   focusedKey?: string | null
   onPhoneList?: boolean
+  originFocusedKey?: string | null
+  originOnPhoneList?: boolean
+  forStarted?: boolean
 }): boolean {
+  if (opts.forStarted) {
+    if (opts.originOnPhoneList) {
+      return !!opts.onPhoneList
+    }
+    if (opts.onPhoneList) return false
+    if (opts.openInSplit) {
+      return !!opts.parentKey && opts.focusedKey === opts.parentKey
+    }
+    return (opts.focusedKey ?? null) === (opts.originFocusedKey ?? null)
+  }
   if (opts.onPhoneList) return false
   if (opts.openInSplit) {
     return !!opts.parentKey && opts.focusedKey === opts.parentKey
@@ -484,16 +597,31 @@ export function shouldAutoFocusArriving(opts: {
 export function resolveProvisionalEntry<S extends ProvisionalSessionRef>(
   pick: ProvisionalPick | null,
   picked: ProvisionalEntryLike<S> | undefined,
-  arriving: ArrivingAgentState<S> | null,
+  arriving:
+    | ArrivingAgentState<S>
+    | ReadonlyMap<string, ArrivingAgentState<S>>
+    | readonly ArrivingAgentState<S>[]
+    | null,
 ): ProvisionalEntryLike<S> | undefined {
-  if (picked || !pick || !arriving || arriving.openInSplit) return undefined
-  const paneMatches = (pick.pane ?? '') === (arriving.pane ?? '')
-  const sessionMatches = pick.s === arriving.s.id
-  const keyMatches = !!pick.key && pick.key === arriving.key
-  if (!((sessionMatches && paneMatches) || keyMatches)) return undefined
-  return {
-    key: arriving.key,
-    s: arriving.s,
-    pane: arriving.pane || undefined,
+  if (picked || !pick || !arriving) return undefined
+  const list: readonly ArrivingAgentState<S>[] =
+    arriving instanceof Map
+      ? [...arriving.values()]
+      : Array.isArray(arriving)
+        ? arriving
+        : [arriving]
+  for (const item of list) {
+    if (item.openInSplit) continue
+    const paneMatches = (pick.pane ?? '') === (item.pane ?? '')
+    const sessionMatches = pick.s === item.s.id
+    const keyMatches = !!pick.key && pick.key === item.key
+    if ((sessionMatches && paneMatches) || keyMatches) {
+      return {
+        key: item.key,
+        s: item.s,
+        pane: item.pane || undefined,
+      }
+    }
   }
+  return undefined
 }

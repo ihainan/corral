@@ -20,12 +20,14 @@ import {
   agentSupportsStartupModel,
   classifyNewAgentSessions,
   collectRunningAgentSessions,
+  collectRunningOpenCodeDirs,
   computeHostDefaultDir,
   computeHostDirs,
   isBadFolderFormatError,
   isReadyHerdrMeta,
   isValidAgentDir,
   isValidStartupModel,
+  matchRunningAgentSession,
   modelRefreshErrorKey,
   pickDefaultAgentKind,
   readLastKindForHost,
@@ -245,17 +247,30 @@ export function NewAgentDialog({
   const dirs = useMemo(() => computeHostDirs(sess, local, parent?.dir), [sess, parent?.dir])
 
   const [tab, setTab] = useState<TabMode>('new')
-  const [dir, setDir] = useState(() => computeHostDefaultDir(sess, local, parent?.dir))
+  const [defaultDir, setDefaultDir] = useState(() => computeHostDefaultDir(sess, local, parent?.dir))
+  const [dir, setDir] = useState(() => defaultDir)
   const lastDirHostId = useRef<number | null>(sess?.host_id ?? null)
   useEffect(() => {
     if (parent) return
     const hostId = sess?.host_id ?? null
     if (hostId === null || hostId <= 0) return
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
-      setDir(computeHostDefaultDir(sess, local))
+      const nextDefault = computeHostDefaultDir(sess, local)
+      setDefaultDir(nextDefault)
+      setDir(nextDefault)
       setScopeDirCount(1)
+      setFork(false)
+      setWorktree(false)
+      setWorktreeBranch('')
+      setPicked(null)
+      setPool(null)
+      setPoolError(null)
+      setPoolWarnings([])
+      setError('')
     } else if (lastDirHostId.current === null && dir === '~/') {
-      setDir(computeHostDefaultDir(sess, local))
+      const nextDefault = computeHostDefaultDir(sess, local)
+      setDefaultDir(nextDefault)
+      setDir(nextDefault)
     }
     lastDirHostId.current = hostId
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -462,6 +477,13 @@ export function NewAgentDialog({
     () => collectRunningAgentSessions(sessions, sess?.host_id),
     [sessions, sess?.host_id],
   )
+  // Running OpenCode panes whose active conversation ID is empty/all-zeros
+  // (typical for tmux panes), indexed by normalized working directory so
+  // same-folder OpenCode history is flagged as possibly running.
+  const runningOpenCodeDirs = useMemo(
+    () => collectRunningOpenCodeDirs(sessions, sess?.host_id),
+    [sessions, sess?.host_id],
+  )
 
   // Running agents on the selected host from already-loaded session summaries
   // (no extra host calls), used to annotate active worktrees in the picker.
@@ -486,13 +508,12 @@ export function NewAgentDialog({
 
   // Load / search closed sessions whenever the Resume tab is open or filters change.
   useEffect(() => {
-    if (tab !== 'resume' || !sess) return
+    if (tab !== 'resume' || !sessId) return
     const n = ++asked.current
     const delay = searchQ.trim() ? 240 : 0
     const timer = window.setTimeout(async () => {
       setPoolBusy(true)
       setPoolError(null)
-      setPoolWarnings([])
       setError('')
       try {
         const params = new URLSearchParams()
@@ -501,11 +522,10 @@ export function NewAgentDialog({
         if (scope === 'folder' && dir.trim()) {
           if (!isValidAgentDir(dir.trim())) {
             setScopeDirCount(1)
-            setPool([])
             setPoolError({ kind: 'failed', text: t('worktree.err.badFolder') })
             return
           }
-          const wtRes = await fetchHostWorktrees(sess.id, sess.host_id, dir.trim()).catch(() => null)
+          const wtRes = await fetchHostWorktrees(sessId, sessHostId, dir.trim()).catch(() => null)
           if (n !== asked.current) return
           const scopeDirs = computeScopeDirs(dir.trim(), wtRes)
           setScopeDirCount(scopeDirs.length)
@@ -518,7 +538,7 @@ export function NewAgentDialog({
         const qs = params.toString()
         const r = await api<{ sessions: OldSession[]; warnings?: { kind: string; code: string }[] }>(
           'GET',
-          `/api/sessions/${sess.id}/agent-sessions${qs ? '?' + qs : ''}`,
+          `/api/sessions/${sessId}/agent-sessions${qs ? '?' + qs : ''}`,
         )
         if (n === asked.current) {
           setPool(r.sessions ?? [])
@@ -526,7 +546,6 @@ export function NewAgentDialog({
         }
       } catch (e) {
         if (n === asked.current) {
-          setPool([])
           if (e instanceof ApiError && e.code === 'no_python3') {
             setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
           } else if (e instanceof ApiError && e.code === 'bad_folder') {
@@ -542,7 +561,7 @@ export function NewAgentDialog({
       }
     }, delay)
     return () => window.clearTimeout(timer)
-  }, [tab, sess, searchQ, kindFilter, scope, dir, poolRetryTick])
+  }, [tab, sessId, sessHostId, searchQ, kindFilter, scope, dir, poolRetryTick])
 
   useEffect(() => {
     if (tab === 'resume') {
@@ -585,51 +604,102 @@ export function NewAgentDialog({
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
 
+  const hasUnsavedInput = !!(
+    first.trim() ||
+    label.trim() ||
+    worktree ||
+    worktreeBranch.trim() ||
+    fork ||
+    dir.trim() !== defaultDir.trim() ||
+    (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== ''))
+  )
+  const close = () => {
+    if (busy) return
+    if (hasUnsavedInput) {
+      setConfirmDiscard(true)
+      return
+    }
+    onClose()
+  }
+  const discardConfirmNode = confirmDiscard ? (
+    <Confirm
+      title={t('newAgent.discardTitle')}
+      body={t('newAgent.discardBody')}
+      confirm={t('newAgent.discardConfirm')}
+      danger
+      onConfirm={() => {
+        setConfirmDiscard(false)
+        onClose()
+      }}
+      onClose={() => setConfirmDiscard(false)}
+    />
+  ) : null
+
   if (requestedHostMissing && !sess) {
     const hostPending = hostLockCheck?.pendingState ?? 'none'
     return (
-      <Dialog title={t('newAgent.title')} onClose={onClose} icon={<Bot size={18} />}>
-        <p className="lead">
-          {hostPending === 'loading'
-            ? t('newAgent.loadingSessions')
-            : hostPending === 'reconnecting'
-              ? t('newAgent.herdrReconnecting')
-              : t('newAgent.hostNoSession', { name: initialHostName || String(hostLock) })}
-        </p>
-        <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            {t('common.close')}
-          </button>
-          {herdrs.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setHostLock(undefined)
-                setSid(herdrs[0]?.id ?? '')
-              }}
-            >
-              {t('newAgent.chooseOtherHost')}
+      <>
+        <Dialog title={t('newAgent.title')} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={<Bot size={18} />}>
+          <p className="lead">
+            {hostPending === 'loading'
+              ? t('newAgent.loadingSessions')
+              : hostPending === 'reconnecting'
+                ? t('newAgent.herdrReconnecting')
+                : t('newAgent.hostNoSession', { name: initialHostName || String(hostLock) })}
+          </p>
+          <div className="dialog-actions">
+            <button type="button" className="btn" onClick={close}>
+              {t('common.close')}
             </button>
-          )}
-        </div>
-      </Dialog>
+            {herdrs.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setHostLock(undefined)
+                  setSid(herdrs[0]?.id ?? '')
+                  setFork(false)
+                  setWorktree(false)
+                  setWorktreeBranch('')
+                  setPicked(null)
+                  setPool(null)
+                  setPoolError(null)
+                  setPoolWarnings([])
+                  setError('')
+                }}
+              >
+                {t('newAgent.chooseOtherHost')}
+              </button>
+            )}
+          </div>
+        </Dialog>
+        {discardConfirmNode}
+      </>
     )
   }
 
   if (!herdrs.length) {
     if (sessionPendingState !== 'none') {
       return (
-        <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={onClose} icon={parent ? <GitFork size={18} /> : <Bot size={18} />}>
-          <p className="lead">
-            {t(sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
-          </p>
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={onClose}>
-              {t('common.close')}
-            </button>
-          </div>
-        </Dialog>
+        <>
+          <Dialog
+            title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
+            onClose={close}
+            guard={hasUnsavedInput}
+            onGuardedClose={close}
+            icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
+          >
+            <p className="lead">
+              {t(sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={close}>
+                {t('common.close')}
+              </button>
+            </div>
+          </Dialog>
+          {discardConfirmNode}
+        </>
       )
     }
     if (inlineInstallHost) {
@@ -650,51 +720,60 @@ export function NewAgentDialog({
     const installableHosts = availHosts.filter((h) => h.capabilities?.herdr !== 'installed')
     const chosenHost = installableHosts.find((h) => h.id === installHostId) ?? installableHosts[0] ?? null
     return (
-      <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={onClose} icon={parent ? <GitFork size={18} /> : <Bot size={18} />}>
-        <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
-        {!parent && installableHosts.length > 0 && (
-          <div className="new-agent-herdr-box">
-            <p className="hint">{t('newAgent.installHerdrLead')}</p>
-            {installableHosts.length > 1 && (
-              <label className="field">
-                <span>{t('herdrInstall.selectHost')}</span>
-                <select
-                  className="select"
-                  value={chosenHost?.id ?? ''}
-                  onChange={(e) => setInstallHostId(Number(e.target.value))}
-                >
-                  {installableHosts.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.name} ({h.username}@{h.address})
-                    </option>
-                  ))}
-                </select>
-              </label>
+      <>
+        <Dialog
+          title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
+          onClose={close}
+          guard={hasUnsavedInput}
+          onGuardedClose={close}
+          icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
+        >
+          <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
+          {!parent && installableHosts.length > 0 && (
+            <div className="new-agent-herdr-box">
+              <p className="hint">{t('newAgent.installHerdrLead')}</p>
+              {installableHosts.length > 1 && (
+                <label className="field">
+                  <span>{t('herdrInstall.selectHost')}</span>
+                  <select
+                    className="select"
+                    value={chosenHost?.id ?? ''}
+                    onChange={(e) => setInstallHostId(Number(e.target.value))}
+                  >
+                    {installableHosts.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.name} ({h.username}@{h.address})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
+          <div className="dialog-actions">
+            <button type="button" className="btn" onClick={close}>
+              {t('common.close')}
+            </button>
+            {!parent && chosenHost && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  if (onInstallHerdr) {
+                    onInstallHerdr(chosenHost)
+                  } else {
+                    setInlineInstallHost(chosenHost)
+                  }
+                }}
+              >
+                <Download size={15} aria-hidden="true" />
+                {t('herdrInstall.btn')}
+              </button>
             )}
           </div>
-        )}
-        <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            {t('common.close')}
-          </button>
-          {!parent && chosenHost && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                if (onInstallHerdr) {
-                  onInstallHerdr(chosenHost)
-                } else {
-                  setInlineInstallHost(chosenHost)
-                }
-              }}
-            >
-              <Download size={15} aria-hidden="true" />
-              {t('herdrInstall.btn')}
-            </button>
-          )}
-        </div>
-      </Dialog>
+        </Dialog>
+        {discardConfirmNode}
+      </>
     )
   }
 
@@ -704,7 +783,7 @@ export function NewAgentDialog({
     if (tab === 'resume' && !target) return
     if (tab === 'new' && noneInstalled) return
     if (target) {
-      const open = running.get(target.id)
+      const open = matchRunningAgentSession(target, running, runningOpenCodeDirs)
       if (open && !(fork && (target.kind === 'claude' || target.kind === 'codex'))) {
         onOpen(open.s, open.pane)
         return
@@ -838,20 +917,11 @@ export function NewAgentDialog({
       setPicked(visibleOlds[next])
     } else if (e.key === 'Enter' && picked) {
       e.preventDefault()
-      if (canResumeOldSession(picked.kind, !!running.get(picked.id))) void startSession(picked)
+      if (canResumeOldSession(picked.kind, !!matchRunningAgentSession(picked, running, runningOpenCodeDirs))) void startSession(picked)
     }
   }
 
-  const hasUnsavedInput = !!(first.trim() || label.trim() || worktreeBranch.trim() || (modelChoice === CUSTOM_MODEL && customModel.trim()))
-  const close = () => {
-    if (busy) return
-    if (hasUnsavedInput) {
-      setConfirmDiscard(true)
-      return
-    }
-    onClose()
-  }
-  const pickedRunning = picked ? running.get(picked.id) : undefined
+  const pickedRunning = picked ? matchRunningAgentSession(picked, running, runningOpenCodeDirs) : undefined
   const pickedPiReadOnly = tab === 'resume' && !!picked && !canResumeOldSession(picked.kind, !!pickedRunning)
 
   const dirField = (
@@ -1250,9 +1320,21 @@ export function NewAgentDialog({
     </label>
   )
 
+  const searchErrorBox = poolError ? (
+    <div className={'new-agent-search-err' + (visibleOlds.length > 0 ? ' is-banner' : '')} role="alert">
+      <p>{poolError.text}</p>
+      {poolError.kind === 'no_python3' && (
+        <code className="new-agent-install-cmd">sudo apt install python3 / sudo dnf install python3 / brew install python3</code>
+      )}
+      <button type="button" className="btn btn-sm" onClick={() => setPoolRetryTick((x) => x + 1)}>
+        {t('common.retry')}
+      </button>
+    </div>
+  ) : null
+
   return (
     <>
-      <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" guard={hasUnsavedInput} icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
+      <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" guard={hasUnsavedInput} onGuardedClose={close} icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
       <form className="new-agent" onSubmit={submit}>
         {parent && (
           <p className="new-agent-parent">
@@ -1287,10 +1369,19 @@ export function NewAgentDialog({
                 aria-invalid={sessionGone || undefined}
                 onChange={(e) => {
                   asked.current++
-                  setSid(e.target.value)
+                  const nextId = e.target.value
+                  const nextSess = herdrs.find((s) => s.id === nextId)
+                  setSid(nextId)
                   setPool(null)
+                  setPoolError(null)
+                  setPoolWarnings([])
                   setPicked(null)
                   setError('')
+                  if (nextSess && sess && nextSess.host_id !== sess.host_id) {
+                    setFork(false)
+                    setWorktree(false)
+                    setWorktreeBranch('')
+                  }
                 }}
               >
                 {sessionGone && (
@@ -1418,26 +1509,19 @@ export function NewAgentDialog({
                 ))}
               </div>
             )}
+            {poolError && visibleOlds.length > 0 && searchErrorBox}
             <div className="new-agent-olds is-search" role="listbox" aria-label={t('newAgent.tab.resume')}>
               {poolBusy && pool === null ? (
                 <p className="hint new-agent-empty">{t('common.loading')}</p>
-              ) : poolError ? (
-                <div className="new-agent-search-err" role="alert">
-                  <p>{poolError.text}</p>
-                  {poolError.kind === 'no_python3' && (
-                    <code className="new-agent-install-cmd">sudo apt install python3 / sudo dnf install python3 / brew install python3</code>
-                  )}
-                  <button type="button" className="btn btn-sm" onClick={() => setPoolRetryTick((x) => x + 1)}>
-                    {t('common.retry')}
-                  </button>
-                </div>
+              ) : visibleOlds.length === 0 && poolError ? (
+                searchErrorBox
               ) : visibleOlds.length === 0 ? (
                 <p className="hint new-agent-empty">
                   {t(searchQ.trim() ? 'newAgent.noMatch' : poolWarnings.length > 0 ? 'newAgent.searchNoClosedWithWarn' : 'newAgent.noClosed')}
                 </p>
               ) : (
                 visibleOlds.map((o) => {
-                  const open = running.get(o.id)
+                  const open = matchRunningAgentSession(o, running, runningOpenCodeDirs)
                   const selected = picked?.id === o.id && picked?.kind === o.kind
                   const title = o.title || o.first || o.id.slice(0, 8)
                   const snippet = o.title && o.first && o.first !== o.title ? o.first : ''
@@ -1460,7 +1544,11 @@ export function NewAgentDialog({
                         <span className="new-agent-res-top">
                           <span className="new-agent-oldtitle">{title}</span>
                           <span className="new-agent-oldwhen">
-                            {open ? t(fork && (o.kind === 'claude' || o.kind === 'codex') ? 'newAgent.running' : 'newAgent.open') : relativeTime(o.modified)}
+                            {open
+                              ? open.match === 'possible'
+                                ? t('newAgent.maybeRunning')
+                                : t(fork && (o.kind === 'claude' || o.kind === 'codex') ? 'newAgent.running' : 'newAgent.open')
+                              : relativeTime(o.modified)}
                           </span>
                         </span>
                         {/* (Its second line: how it began, its folder at the end — doc UI item 17, 11-26.) */}
@@ -1476,6 +1564,11 @@ export function NewAgentDialog({
                 })
               )}
             </div>
+            {pickedRunning?.match === 'possible' && (
+              <p className="hint" role="status">
+                {t('newAgent.maybeRunningHint')}
+              </p>
+            )}
             {pickedPiReadOnly && <p className="hint">{t('newAgent.piReadOnly')}</p>}
             {picked && canFork && (
               <div className="field">
@@ -1542,19 +1635,7 @@ export function NewAgentDialog({
           returnFocus={() => wtPickerBtn.current}
         />
       )}
-      {confirmDiscard && (
-        <Confirm
-          title={t('newAgent.discardTitle')}
-          body={t('newAgent.discardBody')}
-          confirm={t('newAgent.discardConfirm')}
-          danger
-          onConfirm={() => {
-            setConfirmDiscard(false)
-            onClose()
-          }}
-          onClose={() => setConfirmDiscard(false)}
-        />
-      )}
+      {discardConfirmNode}
     </>
   )
 }

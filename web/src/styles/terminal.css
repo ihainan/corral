@@ -4311,6 +4311,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px;
   color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
+.new-agent-search-err.is-banner {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-subtle));
+}
 .new-agent-search-err p { margin: 0; color: var(--danger); }
 .new-agent-install-cmd {
   display: block; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--r-sm);
