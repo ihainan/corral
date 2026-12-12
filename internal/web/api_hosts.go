@@ -536,6 +536,11 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	if caps := s.recentTestCaps.take(u.ID, created); caps != nil {
+		if updated, cerr := s.store.SaveHostCapabilitiesIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.Username, created.JumpHostID, created.TmuxSocket, caps); cerr == nil && updated {
+			created.Capabilities = caps
+		}
+	}
 	s.audit(r, "host.create", hostTarget(created), nil)
 	s.enrichHosts(r.Context(), u.ID, created)
 	writeJSON(w, http.StatusCreated, created)

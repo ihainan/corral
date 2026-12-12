@@ -1,6 +1,7 @@
 import { useEffect, useState, type SyntheticEvent } from 'react'
 import { Check, ChevronRight, Copy, Download, KeyRound, Layers, PlugZap, Plus, RotateCw, Settings2, Stethoscope, Terminal } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type HostDiagnostics } from '../api'
+import { useSession } from '../app'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
@@ -28,10 +29,14 @@ export interface AccessTierContext {
   auth?: 'password' | 'key' | 'ask'
   credentialUnreadable?: boolean
   tmux?: string
+  tmuxVersion?: string
   herdr?: string
+  herdrVersion?: string
   os?: string
+  procStat?: string
   distro?: string
   corraldRunning?: boolean
+  corraldAdminDisabled?: boolean
   sessionPersistence?: 'none' | 'tmux' | 'herdr'
   isPlainSession?: boolean
   installHintsMuted?: boolean
@@ -181,15 +186,22 @@ export function AccessTierDetails({
   onInstallHerdr?: () => void
   onMuted?: () => void
 }) {
+  const { boot } = useSession()
   const [copied, setCopied] = useState<'tmux' | null>(null)
   const [muting, setMuting] = useState(false)
+  const corraldAdminDisabled = ctx.corraldAdminDisabled ?? !!boot?.corrald_admin_disabled
   const items = tierMissingItems({
     level: ctx.level,
     auth: ctx.auth,
     credential_unreadable: ctx.credentialUnreadable,
+    os: ctx.os,
+    proc_stat: ctx.procStat,
     tmux: ctx.tmux,
+    tmux_version: ctx.tmuxVersion,
     herdr: ctx.herdr,
+    herdr_version: ctx.herdrVersion,
     corrald_running: ctx.corraldRunning,
+    corrald_admin_disabled: corraldAdminDisabled,
     sessionPersistence: ctx.sessionPersistence,
     isPlainSession: ctx.isPlainSession,
   })
@@ -202,12 +214,12 @@ export function AccessTierDetails({
     }
   }
 
-  const goHostSettings = () => {
+  const goHostSettings = (tab?: 'tools') => {
     onActionDone?.()
-    if (onHostEdit) {
+    if (onHostEdit && !tab) {
       onHostEdit()
     } else if (ctx.hostId) {
-      navigate(`/hosts/${ctx.hostId}/edit`)
+      navigate(tab ? `/hosts/${ctx.hostId}/edit?tab=${tab}` : `/hosts/${ctx.hostId}/edit`)
     }
   }
 
@@ -252,15 +264,21 @@ export function AccessTierDetails({
   return (
     <div className="access-tier-detail">
       <p className="access-tier-lead">
-        {t(ctx.level === 'standard' ? 'access.detail.nextFull' : 'access.detail.nextStandard')}
+        {items.length === 0 && corraldAdminDisabled
+          ? t('corrald.adminDisabled')
+          : t(ctx.level === 'standard' ? 'access.detail.nextFull' : 'access.detail.nextStandard')}
       </p>
       <ul className="access-tier-list">
         {items.map((item) => (
           <li key={item.id} className="access-tier-item">
-            <p className="access-tier-desc">{t(item.descKey)}</p>
+            <p className="access-tier-desc">
+              {item.id === 'non_linux' && ctx.os
+                ? t('access.missing.nonLinux', { os: ctx.os })
+                : t(item.descKey)}
+            </p>
             {(item.action === 'install_herdr' || item.action === 'install_mux') && (
               <div className="access-tier-cmds">
-                {onInstallHerdr && (
+                {onInstallHerdr && boot?.herdr_install !== false && (
                   <div className="access-tier-acts">
                     <button
                       type="button"
@@ -271,7 +289,7 @@ export function AccessTierDetails({
                       }}
                     >
                       <Download size={15} aria-hidden="true" />
-                      {t('herdrInstall.btn')}
+                      {item.id === 'herdr_broken' ? t('herdrInstall.reinstallBtn') : t('herdrInstall.btn')}
                     </button>
                   </div>
                 )}
@@ -338,7 +356,11 @@ export function AccessTierDetails({
             )}
             {(item.action === 'edit_auth' || item.action === 'reenter_cred' || item.action === 'enable_corrald') && ctx.hostId && (
               <div className="access-tier-acts">
-                <button type="button" className="btn" onClick={goHostSettings}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => goHostSettings(item.action === 'enable_corrald' ? 'tools' : undefined)}
+                >
                   <Settings2 size={15} aria-hidden="true" />
                   {t(
                     item.action === 'reenter_cred'
@@ -376,15 +398,17 @@ export function AccessTierDetails({
   )
 }
 
-function capChipStatus(state: string | undefined): 'ok' | 'missing' | 'unknown' {
-  if (state === 'installed') return 'ok'
+function capChipStatus(state: string | undefined, version?: string): 'ok' | 'missing' | 'unknown' {
+  if (state === 'broken') return 'missing'
+  if (state === 'installed') return version === '' ? 'missing' : 'ok'
   if (state === 'missing') return 'missing'
   return 'unknown'
 }
 
 function capValueText(state: string | undefined, version: string | undefined): string {
+  if (state === 'broken') return t('hostCaps.broken')
   if (state === 'installed') {
-    return version ? version : t('hostCaps.installedNoVer')
+    return version ? version : t('hostCaps.broken')
   }
   if (state === 'missing') return t('hostCaps.missing')
   return t('hostCaps.unknown')
@@ -402,6 +426,8 @@ export function HostCapabilitiesSection({
   hostId,
   hostName,
   hostTarget,
+  savedHostVersion,
+  unsavedConnChanges = false,
   editing,
   auth,
   credentialUnreadable,
@@ -412,14 +438,19 @@ export function HostCapabilitiesSection({
   installHintsMuted,
   onInstallHintsMutedChange,
   checking,
+  hasActiveSession = false,
   hasRunningAgents,
   onRecheck,
+  onOpenTerminal,
+  onOpenHerdr,
   onSwitchToKey,
   onCapsChange,
 }: {
   hostId?: number
   hostName: string
   hostTarget?: string
+  savedHostVersion?: number
+  unsavedConnChanges?: boolean
   editing: boolean
   auth: 'password' | 'key' | 'ask'
   credentialUnreadable?: boolean
@@ -430,11 +461,15 @@ export function HostCapabilitiesSection({
   installHintsMuted: boolean
   onInstallHintsMutedChange: (muted: boolean) => void
   checking: boolean
+  hasActiveSession?: boolean
   hasRunningAgents?: boolean
   onRecheck: () => void
+  onOpenTerminal?: () => void
+  onOpenHerdr?: () => void
   onSwitchToKey?: () => void
   onCapsChange?: (caps: HostCapabilities, host?: Host) => void
 }) {
+  const { boot } = useSession()
   const toast = useToast()
   const prefs = usePrefs()
   const [savingMute, setSavingMute] = useState(false)
@@ -501,7 +536,17 @@ export function HostCapabilitiesSection({
           ? t('access.tier.basic')
           : t('access.tier.unknown')
   const herdrRunning = herdrJob?.state === 'running'
-  const showHerdrAction = editing && hostId !== undefined && (herdrRunning || shouldOfferHerdrInstall(caps))
+  const diagHerdrInstallStatus = diagnostics?.items?.find((it) => it.feature === 'herdr_install')?.status
+  const herdrGatewayAvailable = herdrJob !== null ? herdrJob.available : boot?.herdr_install !== false
+  const herdrBroken = caps?.herdr === 'broken' || (caps?.herdr === 'installed' && !caps?.herdr_version)
+  const showHerdrAction =
+    editing &&
+    hostId !== undefined &&
+    (herdrRunning ||
+      shouldOfferHerdrInstall(caps, {
+        gatewayAvailable: herdrGatewayAvailable,
+        diagHerdrInstallStatus,
+      }))
   const tmuxCmd = tmuxInstallCommand(caps?.os, caps?.distro)
   const copyTmux = async () => {
     if (await copyText(tmuxCmd)) {
@@ -543,14 +588,49 @@ export function HostCapabilitiesSection({
           </span>
         </div>
         {auth === 'ask' ? (
-          onSwitchToKey ? (
-            <button type="button" className="btn host-caps-recheck" onClick={onSwitchToKey} disabled={checking}>
-              <KeyRound size={16} aria-hidden="true" />
-              {t('host.switchKeyBtn')}
-            </button>
-          ) : null
+          <div className="host-caps-head-acts">
+            {hasActiveSession ? (
+              <button
+                type="button"
+                className="btn host-caps-recheck"
+                onClick={onRecheck}
+                disabled={checking || unsavedConnChanges}
+              >
+                <PlugZap size={16} aria-hidden="true" />
+                {checking ? t('hostCaps.checking') : caps?.checked_at ? t('hostCaps.checkNow') : t('hostCaps.checkFirst')}
+              </button>
+            ) : (
+              onOpenTerminal && (
+                <button
+                  type="button"
+                  className="btn host-caps-recheck"
+                  onClick={onOpenTerminal}
+                  disabled={checking || unsavedConnChanges}
+                >
+                  <Terminal size={16} aria-hidden="true" />
+                  {t('hostCaps.openTerminalToCheck')}
+                </button>
+              )
+            )}
+            {onSwitchToKey && (
+              <button
+                type="button"
+                className="btn host-caps-recheck"
+                onClick={onSwitchToKey}
+                disabled={checking || unsavedConnChanges}
+              >
+                <KeyRound size={16} aria-hidden="true" />
+                {t('host.switchKeyBtn')}
+              </button>
+            )}
+          </div>
         ) : (
-          <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
+          <button
+            type="button"
+            className="btn host-caps-recheck"
+            onClick={onRecheck}
+            disabled={checking || unsavedConnChanges}
+          >
             <PlugZap size={16} aria-hidden="true" />
             {checking ? t('hostCaps.checking') : caps?.checked_at ? t('hostCaps.checkNow') : t('hostCaps.checkFirst')}
           </button>
@@ -565,7 +645,7 @@ export function HostCapabilitiesSection({
 
         <div className="host-caps-row is-chips">
           <div className="host-cap-chips">
-            <span className={'host-cap-chip is-' + capChipStatus(caps?.herdr)}>
+            <span className={'host-cap-chip is-' + capChipStatus(caps?.herdr, caps?.herdr_version ?? '')}>
               <span className="host-cap-dot" aria-hidden="true" />
               <span className="host-cap-name">herdr</span>
               <span className="host-cap-val">{capValueText(caps?.herdr, caps?.herdr_version)}</span>
@@ -635,9 +715,11 @@ export function HostCapabilitiesSection({
                 <span className="host-caps-herdr-title">
                   {herdrRunning
                     ? t('herdrInstall.runningBanner', { step: t(herdrStepLabelKey(herdrJob?.step)) })
-                    : caps?.herdr === 'installed'
-                      ? t('herdrInstall.upgradeBtn')
-                      : t('herdrInstall.btn')}
+                    : herdrBroken
+                      ? t('herdrInstall.reinstallBtn')
+                      : caps?.herdr === 'installed'
+                        ? t('herdrInstall.upgradeBtn')
+                        : t('herdrInstall.btn')}
                 </span>
                 <span className="host-caps-herdr-sub">
                   {t('herdrInstall.factPath')} · {t('herdrInstall.factNoRoot')}
@@ -646,14 +728,17 @@ export function HostCapabilitiesSection({
               <button
                 type="button"
                 className={'btn host-caps-herdr-btn' + (herdrRunning ? '' : ' btn-primary')}
+                disabled={unsavedConnChanges}
                 onClick={() => setHerdrInstallOpen(true)}
               >
                 <Download size={15} aria-hidden="true" />
                 {herdrRunning
                   ? t('herdrInstall.viewProgress')
-                  : caps?.herdr === 'installed'
-                    ? t('herdrInstall.upgradeBtn')
-                    : t('herdrInstall.btn')}
+                  : herdrBroken
+                    ? t('herdrInstall.reinstallBtn')
+                    : caps?.herdr === 'installed'
+                      ? t('herdrInstall.upgradeBtn')
+                      : t('herdrInstall.btn')}
               </button>
             </div>
           </div>
@@ -712,15 +797,18 @@ export function HostCapabilitiesSection({
           hostId={hostId}
           hostName={hostName}
           embedded
+          disabled={unsavedConnChanges}
           onRunningChange={onCorraldRunningChange}
         />
       )}
-      {herdrInstallOpen && editing && hostId !== undefined && (
+      {herdrInstallOpen && editing && hostId !== undefined && !unsavedConnChanges && (
         <HerdrInstallDialog
           hostId={hostId}
           hostName={hostName}
           auth={auth}
           hostTarget={hostTarget}
+          expectedVersion={savedHostVersion}
+          onOpenHerdr={onOpenHerdr}
           onInstalled={(st) => {
             setHerdrJob(st)
             if (st.capabilities) {

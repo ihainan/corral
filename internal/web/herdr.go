@@ -169,9 +169,10 @@ type herdrSummary struct {
 	FGInputSeq uint64 `json:"fg_input_seq,omitempty"`
 	// Lost: the gateway lost herdr after this summary; it is what was so
 	// then, not now, until the next one. LostAt is when the current disconnect
-	// began (unix ms).
-	Lost   bool  `json:"lost,omitempty"`
-	LostAt int64 `json:"lost_at,omitempty"`
+	// began (unix ms). LostReason optionally identifies why (e.g. "streamlocal_prohibited").
+	Lost       bool   `json:"lost,omitempty"`
+	LostAt     int64  `json:"lost_at,omitempty"`
+	LostReason string `json:"lost_reason,omitempty"`
 	// Keys: the bindings of herdr.KeyNames the host's config.toml sets
 	// (read when the watch began), for the shortcut panel's keys; until
 	// read, or if it could not be, KeysUnknown (none are pressed then).
@@ -1562,12 +1563,21 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		rounds.lostHerdr()
 		snap := w.Latest()
+		var sum herdrSummary
 		if snap == nil {
-			return
+			sum = herdrSummary{
+				T:          "herdr",
+				Session:    name,
+				Workspaces: []herdrWorkspace{},
+				Lost:       true,
+				LostReason: w.LostReason(),
+			}
+		} else {
+			sum = summarize(name, snap, times, true)
+			rounds.number(&sum, true)
+			sum.Lost = true
+			sum.LostReason = w.LostReason()
 		}
-		sum := summarize(name, snap, times, true)
-		rounds.number(&sum, true)
-		sum.Lost = true
 		if at := w.LostAt(); !at.IsZero() {
 			sum.LostAt = at.UnixMilli()
 		}

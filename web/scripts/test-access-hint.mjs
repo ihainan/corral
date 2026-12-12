@@ -391,8 +391,9 @@ function memoryStore(initial = {}) {
   // Install commands helper.
   assert.equal(HERDR_INSTALL_CMD, 'curl -fsSL https://herdr.dev/install.sh | sh')
   assert.equal(tmuxInstallCommand('Darwin'), 'brew install tmux')
-  assert.equal(tmuxInstallCommand('Linux'), 'sudo apt install tmux')
-  assert.equal(tmuxInstallCommand(''), 'sudo apt install tmux')
+  assert.equal(tmuxInstallCommand('Linux', 'ubuntu'), 'sudo apt install tmux')
+  assert.match(tmuxInstallCommand('Linux'), /apt install tmux[\s\S]*dnf install tmux[\s\S]*apk add tmux/)
+  assert.match(tmuxInstallCommand(''), /apt install tmux[\s\S]*dnf install tmux[\s\S]*apk add tmux/)
 
   // Global (ask/never) and per-host mute gating for plain hint and picker herdr suggestion.
   clearPlainHintMemory()
@@ -499,7 +500,7 @@ function memoryStore(initial = {}) {
   assert.equal(readEntry(zhBlock, 'host.credentialUnreadable'), '已保存的密码或密钥无法解密，请重新输入')
   assert.equal(
     readEntry(zhBlock, 'picker.herdrSuggest'),
-    '安装 herdr：同时运行多个智能体，在对话里直接回答提问，推送可快捷回复。',
+    '安装 herdr：支持跨窗格的子智能体树、单窗格实时终端与读屏推送快捷回复。',
   )
   for (const key of [
     'access.missing.unreadableCred',
@@ -771,7 +772,7 @@ function memoryStore(initial = {}) {
   }
   assert.equal(
     readEntry(zhBlock, 'access.missing.askUncheckedCaps'),
-    '这台主机每次连接都要输入密码，Corral 无法自行检查装了什么；改为保存密钥后可以检查。',
+    '这台主机每次连接都要输入密码，无法在后台自动检查；可以先打开一个终端会话再重新检查，或改用密钥登录。',
   )
   for (const key of [
     'access.missing.plainSessionHerdr',

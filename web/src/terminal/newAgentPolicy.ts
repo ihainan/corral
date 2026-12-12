@@ -11,22 +11,39 @@ export const STARTABLE_AGENT_KINDS: readonly StartableAgentKind[] = [
   'devin',
 ]
 
-export type AgentCapMap = Partial<Record<string, 'installed' | 'missing' | 'unknown'>> | null | undefined
+export type AgentCapMap = Partial<Record<string, 'installed' | 'missing' | 'broken' | 'unknown'>> | null | undefined
 
 export function isStartableAgentKind(v: unknown): v is StartableAgentKind {
   return v === 'claude' || v === 'codex' || v === 'opencode' || v === 'agy' || v === 'devin'
 }
+
+export interface AgentInstallGuide {
+  kind: StartableAgentKind
+  cmd: string
+}
+
+// Official server-side installation commands shown when no startable coding
+// agents are detected on the remote host (B37).
+export const AGENT_INSTALL_GUIDES: readonly AgentInstallGuide[] = [
+  { kind: 'claude', cmd: 'npm install -g @anthropic-ai/claude-code' },
+  { kind: 'codex', cmd: 'npm install -g @openai/codex' },
+  { kind: 'opencode', cmd: 'curl -fsSL https://opencode.ai/install | bash' },
+  { kind: 'devin', cmd: 'curl -fsSL https://cli.devin.ai/install.sh | bash' },
+]
 
 // Filters startable agent kinds by a host's capability probe result.
 // - Unknown/missing probe data (old cache, unchecked host, or all 'unknown')
 //   falls back to showing all five kinds (`known: false`).
 // - When detection ran (`known: true`), only 'installed' kinds are returned.
 //   If none are installed, `kinds` is empty so the dialog shows an install hint.
+// - `piInstalled` tracks whether Pi (read-only / terminal-launched) is installed
+//   so a Pi-only host does not falsely claim Pi was not found (B38).
 export function resolveHostAgentKinds(agents: AgentCapMap): {
   kinds: StartableAgentKind[]
   known: boolean
+  piInstalled: boolean
 } {
-  if (!agents) return { kinds: [...STARTABLE_AGENT_KINDS], known: false }
+  if (!agents) return { kinds: [...STARTABLE_AGENT_KINDS], known: false, piInstalled: false }
   let anyKnown = false
   const installed: StartableAgentKind[] = []
   for (const k of STARTABLE_AGENT_KINDS) {
@@ -38,8 +55,12 @@ export function resolveHostAgentKinds(agents: AgentCapMap): {
       anyKnown = true
     }
   }
-  if (!anyKnown) return { kinds: [...STARTABLE_AGENT_KINDS], known: false }
-  return { kinds: installed, known: true }
+  const piInstalled = agents.pi === 'installed'
+  if (piInstalled || agents.pi === 'missing') {
+    anyKnown = true
+  }
+  if (!anyKnown) return { kinds: [...STARTABLE_AGENT_KINDS], known: false, piInstalled: false }
+  return { kinds: installed, known: true, piInstalled }
 }
 
 // Picks the default agent kind for a host:

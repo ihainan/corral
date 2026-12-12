@@ -107,6 +107,8 @@ export type HostCheck = {
   stage?: string
   reason?: string
   field?: string
+  probe_status?: 'ok' | 'partial' | 'failed'
+  probe_reason?: string
   fingerprint?: string
   expected?: string
   login_tested: boolean
@@ -116,6 +118,54 @@ export type HostCheck = {
   diagnostics?: HostDiagnostics
   jump_host_id?: number
   jump_host_name?: string
+}
+
+export interface SavedHostConnSnapshot {
+  address: string
+  port: string
+  username: string
+  auth: 'password' | 'key' | 'ask'
+  credentialId: number | null
+  jumpId: number | null
+  tmuxSocket?: string
+}
+
+// Reports whether the host edit form has unsaved connection changes compared
+// with the saved host record in the database. Used to prevent Tools-tab remote
+// write actions (herdr install, corrald, hooks) from targeting the old host A
+// while the form displays unsaved host B (B21).
+export function hasUnsavedHostConnectionChanges(
+  saved: SavedHostConnSnapshot | null | undefined,
+  current: SavedHostConnSnapshot & { password?: string },
+): boolean {
+  if (!saved) return false
+  const normPort = (p: string) => (p.trim() === '' ? '22' : p.trim())
+  const normAddr = (a: string) => a.trim().replace(/^\[|\]$/g, '')
+  if (normAddr(saved.address) !== normAddr(current.address)) return true
+  if (normPort(saved.port) !== normPort(current.port)) return true
+  if (saved.username.trim() !== current.username.trim()) return true
+  if (saved.auth !== current.auth) return true
+  if (saved.credentialId !== current.credentialId) return true
+  if (saved.jumpId !== current.jumpId) return true
+  if ((saved.tmuxSocket ?? '').trim() !== (current.tmuxSocket ?? '').trim()) return true
+  if (current.auth === 'password' && !!current.password) return true
+  return false
+}
+
+// Secondary status text for a connection check whose SSH login succeeded but
+// whose remote environment probe timed out, failed, or only completed partially (B23).
+export function probeStatusText(c: HostCheck): string | null {
+  if (!c.ok || !c.login_tested) return null
+  if (c.probe_status === 'failed') {
+    if (c.probe_reason === 'timeout') return t('host.check.probeFailedTimeout')
+    if (c.probe_reason === 'busy') return t('host.check.probeFailedBusy')
+    return t('host.check.probeFailed')
+  }
+  if (c.probe_status === 'partial') {
+    if (c.probe_reason === 'timeout') return t('host.check.probePartialTimeout')
+    return t('host.check.probePartial')
+  }
+  return null
 }
 
 // A check's finding in words. auth: how the form signs in (a refusal is of

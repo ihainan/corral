@@ -55,13 +55,16 @@ function safeT(key: string, params?: Record<string, string | number>): string {
 function featureIcon(feature: string) {
   switch (feature) {
     case 'agents_convo':
+    case 'agent_clis':
       return <Bot size={16} aria-hidden="true" />
     case 'tmux_panes':
       return <Columns2 size={16} aria-hidden="true" />
     case 'herdr_workbench':
       return <Layers size={16} aria-hidden="true" />
     case 'sqlite_convo':
+    case 'sftp':
       return <Database size={16} aria-hidden="true" />
+    case 'streamlocal':
     case 'corrald_push':
       return <Zap size={16} aria-hidden="true" />
     case 'herdr_install':
@@ -79,8 +82,9 @@ function formatProcVal(v: string | undefined): string {
   return t('hostDiag.status.unknown')
 }
 
-function formatCapVal(state: string | undefined, ver?: string): string {
-  if (state === 'installed') return ver ? ver : t('hostCaps.installedNoVer')
+function formatCapVal(state: string | undefined, ver?: string, checkBroken = false): string {
+  if (state === 'broken') return t('hostCaps.broken')
+  if (state === 'installed') return ver ? ver : checkBroken ? t('hostCaps.broken') : t('hostCaps.installedNoVer')
   if (state === 'missing') return t('hostCaps.missing')
   if (state === 'unknown') return t('hostCaps.unknown')
   return t('hostDiag.status.unknown')
@@ -179,7 +183,7 @@ export function HostDiagnosticsPanel({
                 {probing ? t('hostDiag.checking') : t('hostDiag.checkAgain')}
               </button>
             )}
-            <AppLink className="btn host-diag-edit-btn" href={`/hosts/${host.id}/edit`}>
+            <AppLink className="btn host-diag-edit-btn" href={`/hosts/${host.id}/edit?tab=tools`}>
               <Settings2 size={15} aria-hidden="true" />
               {t('hostDiag.hostSettings')}
             </AppLink>
@@ -274,7 +278,7 @@ export function HostDiagnosticsPanel({
               )}
               <div className="host-diag-env-row">
                 <dt>herdr</dt>
-                <dd>{formatCapVal(caps?.herdr, caps?.herdr_version)}</dd>
+                <dd>{formatCapVal(caps?.herdr, caps?.herdr_version, true)}</dd>
               </div>
               <div className="host-diag-env-row">
                 <dt>{t('hostCaps.agents')}</dt>

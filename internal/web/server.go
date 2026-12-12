@@ -103,6 +103,7 @@ type Server struct {
 	agyPanes                 sync.Map                                                                  // sessID+"\x00"+pane → bool: herdr panes Corral bound to agy (fallback when herdr omits hp.Agent)
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
+	recentTestCaps           recentTestCapsCache                                                       // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots                                                                 // opens connecting or asking a host, per user
 	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
 	rec                      *recState                                                                 // recordings being made, and their pruning

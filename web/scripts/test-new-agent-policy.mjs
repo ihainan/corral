@@ -42,10 +42,11 @@ for (const agents of [
   assert.deepEqual(resolveHostAgentKinds(agents), {
     kinds: [...STARTABLE_AGENT_KINDS],
     known: false,
+    piInstalled: false,
   })
 }
 
-// - Known detection filters strictly to installed kinds in canonical order (pi excluded).
+// - Known detection filters strictly to installed kinds in canonical order (pi reported separately via piInstalled).
 assert.deepEqual(
   resolveHostAgentKinds({
     devin: 'installed',
@@ -55,7 +56,20 @@ assert.deepEqual(
     agy: 'missing',
     pi: 'installed',
   }),
-  { kinds: ['codex', 'devin'], known: true },
+  { kinds: ['codex', 'devin'], known: true, piInstalled: true },
+)
+
+// - Pi-only host: kinds is empty, known is true, piInstalled is true (B38).
+assert.deepEqual(
+  resolveHostAgentKinds({
+    claude: 'missing',
+    codex: 'missing',
+    opencode: 'missing',
+    agy: 'missing',
+    devin: 'missing',
+    pi: 'installed',
+  }),
+  { kinds: [], known: true, piInstalled: true },
 )
 
 // - None installed -> empty kinds with known: true (UI renders explanation instead of empty list).
@@ -68,7 +82,7 @@ assert.deepEqual(
     devin: 'missing',
     pi: 'missing',
   }),
-  { kinds: [], known: true },
+  { kinds: [], known: true, piInstalled: false },
 )
 
 // 2. Default kind selection rules:

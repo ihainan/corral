@@ -320,6 +320,28 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return running, token, true
 	}
 	noMux := false
+	if choice != nil && choice.Kind == openAutoNew {
+		probeStartedAt := time.Now()
+		hc := probeHost(ctx, client, h.TmuxSocket)
+		if ctx.Err() != nil {
+			client.Close()
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+			return
+		}
+		if !hc.Unknown && !hc.Herdr {
+			s.clearStaleSucceededHerdrInstall(u.ID, h.ID, probeStartedAt)
+		}
+		switch {
+		case hc.Herdr:
+			choice = &openChoice{Kind: openHerdrNew}
+		case hc.Tmux:
+			choice = &openChoice{Kind: openTmuxNew}
+			sessionCfg = withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
+		default:
+			choice = &openChoice{Kind: openShell}
+			noMux = !hc.Unknown
+		}
+	}
 	if choice == nil {
 		// What the host has. Nothing to choose from: a plain shell.
 		probeStartedAt := time.Now()

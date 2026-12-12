@@ -232,29 +232,44 @@ export function summarizeHostDeleteImpact(
 }
 
 export function newSessionChoiceForHost(h: Host): OpenChoice {
-  if (h.persistence === 'herdr') {
-    if (h.capabilities?.herdr !== 'missing') return { kind: 'herdr_new' }
-    if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
-    return { kind: 'shell' }
-  }
-  if (h.persistence === 'tmux') {
-    if (h.capabilities?.tmux !== 'missing') return { kind: 'tmux_new' }
-    if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
-    return { kind: 'shell' }
-  }
   if (h.persistence === 'none') {
     return { kind: 'shell' }
   }
-  if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
-  if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
+  const caps = h.capabilities
+  const herdrKnown = caps?.herdr === 'installed' || caps?.herdr === 'missing' || caps?.herdr === 'broken'
+  const tmuxKnown = caps?.tmux === 'installed' || caps?.tmux === 'missing'
+  const herdrUsable = caps?.herdr === 'installed'
+  const tmuxUsable = caps?.tmux === 'installed'
+
+  // When capabilities are not yet checked (unknown), do not guess "tmux" for
+  // a potentially herdr-only host — show generic "New session" and probe on open (B20).
+  if (!herdrKnown && !tmuxKnown) {
+    return { kind: 'auto_new' }
+  }
+  if (h.persistence === 'herdr') {
+    if (herdrUsable) return { kind: 'herdr_new' }
+    if (tmuxUsable) return { kind: 'tmux_new' }
+    if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
+    return { kind: 'shell' }
+  }
+  if (h.persistence === 'tmux') {
+    if (tmuxUsable) return { kind: 'tmux_new' }
+    if (herdrUsable) return { kind: 'herdr_new' }
+    if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
+    return { kind: 'shell' }
+  }
+  if (herdrUsable) return { kind: 'herdr_new' }
+  if (tmuxUsable) return { kind: 'tmux_new' }
+  if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
   return { kind: 'shell' }
 }
 
 export function newSessionLabelKey(
   choice: OpenChoice,
-): 'hosts.newHerdrSession' | 'hosts.newTmuxSession' | 'hosts.newPlainSession' {
+): 'hosts.newHerdrSession' | 'hosts.newTmuxSession' | 'hosts.newPlainSession' | 'hosts.newSession' {
   if (choice.kind === 'herdr_new' || choice.kind === 'herdr') return 'hosts.newHerdrSession'
   if (choice.kind === 'tmux_new' || choice.kind === 'tmux') return 'hosts.newTmuxSession'
+  if (choice.kind === 'auto_new') return 'hosts.newSession'
   return 'hosts.newPlainSession'
 }
 

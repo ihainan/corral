@@ -25,6 +25,7 @@ export function convoNoneCopy(
   if (reason === 'no_log') return { key: isPi ? 'convo.piNoLog' : 'convo.noLog' }
   if (reason === 'unsupported') return { key: 'convo.unsupported' }
   if (reason === 'no_reader') return { key: 'convo.noReader' }
+  if (reason === 'no_sqlite3') return { key: 'convo.noSqlite3' }
   if (reason === 'locating') return { key: 'convo.locating' }
   if (reason === 'not_found') return { key: 'convo.notFound' }
   if (agent?.other) return { key: 'convo.otherAgent', params: { agent: agent.other } }

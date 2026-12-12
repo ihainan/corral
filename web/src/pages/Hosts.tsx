@@ -360,10 +360,14 @@ export function HostsPage() {
     auth: h.auth,
     credentialUnreadable: h.credential_unreadable,
     tmux: h.capabilities?.tmux,
+    tmuxVersion: h.capabilities?.tmux_version,
     herdr: h.capabilities?.herdr,
+    herdrVersion: h.capabilities?.herdr_version,
     os: h.capabilities?.os,
+    procStat: h.capabilities?.proc_stat,
     distro: h.capabilities?.distro,
     corraldRunning: h.corrald_running,
+    corraldAdminDisabled: !!boot.corrald_admin_disabled,
     installHintsMuted: h.install_hints_muted,
   })
   const applyHostUpdate = (hostId: number, updated?: Host) => {

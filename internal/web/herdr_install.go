@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ var herdrInstallTimeout = 3 * time.Minute
 type herdrInstallStatus struct {
 	Available        bool                    `json:"available"`
 	BundledVersion   string                  `json:"bundled_version,omitempty"`
+	Target           string                  `json:"target,omitempty"` // actual saved SSH target (user@address[:port])
 	State            string                  `json:"state"`
 	Step             string                  `json:"step,omitempty"`
 	OpID             string                  `json:"op_id,omitempty"`
@@ -141,9 +143,24 @@ func (s *Server) SetHerdrDist(d *herdr.Dist) {
 	s.herdrDist = d
 }
 
-func (s *Server) herdrInstallBaseStatus() herdrInstallStatus {
+func formatHerdrHostTarget(h *store.Host) string {
+	if h == nil || h.Address == "" {
+		return ""
+	}
+	base := h.Address
+	if h.Port != 0 && h.Port != 22 {
+		base += ":" + strconv.Itoa(h.Port)
+	}
+	if h.Username != "" {
+		return h.Username + "@" + base
+	}
+	return base
+}
+
+func (s *Server) herdrInstallBaseStatus(h *store.Host) herdrInstallStatus {
 	st := herdrInstallStatus{
 		Available: s.herdrDist != nil,
+		Target:    formatHerdrHostTarget(h),
 		State:     herdrInstallIdle,
 	}
 	if s.herdrDist != nil {
@@ -179,11 +196,12 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 	if j != nil {
 		st = j.status
 		st.Available = s.herdrDist != nil
+		st.Target = formatHerdrHostTarget(h)
 		if s.herdrDist != nil {
 			st.BundledVersion = s.herdrDist.Version
 		}
 	} else {
-		st = s.herdrInstallBaseStatus()
+		st = s.herdrInstallBaseStatus(h)
 	}
 	s.herdrInstall.mu.Unlock()
 
@@ -194,6 +212,7 @@ type installHerdrBody struct {
 	Password          string `json:"password,omitempty"`
 	AcceptFingerprint string `json:"accept_fingerprint,omitempty"`
 	Replace           bool   `json:"replace,omitempty"`
+	ExpectedVersion   *int64 `json:"expected_version,omitempty"`
 }
 
 // POST /api/hosts/{id}/install-herdr
@@ -208,6 +227,10 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "the request could not be read")
 			return
 		}
+	}
+	if b.ExpectedVersion != nil && *b.ExpectedVersion != h.Version {
+		writeHostChanged(w)
+		return
 	}
 	dist := s.herdrDist
 	if dist == nil {
@@ -268,6 +291,7 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 	initial := herdrInstallStatus{
 		Available:      true,
 		BundledVersion: dist.Version,
+		Target:         formatHerdrHostTarget(h),
 		State:          herdrInstallRunning,
 		Step:           "connecting",
 		OpID:           opID,

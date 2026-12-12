@@ -209,6 +209,8 @@ export type CorraldFailureKind =
   | 'unsupported_arch'
   | 'home_readonly'
   | 'no_space'
+  | 'sftp_unavailable'
+  | 'streamlocal_unavailable'
   | 'checksum_mismatch'
   | 'checksum_unverifiable'
   | 'start_failed'
@@ -416,6 +418,10 @@ export function corraldFailureKind(code: string | undefined): CorraldFailureKind
       return 'home_readonly'
     case 'no_space':
       return 'no_space'
+    case 'sftp_unavailable':
+      return 'sftp_unavailable'
+    case 'streamlocal_unavailable':
+      return 'streamlocal_unavailable'
     case 'checksum_mismatch':
       return 'checksum_mismatch'
     case 'checksum_unverifiable':

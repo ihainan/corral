@@ -117,7 +117,12 @@ done
 //	tail  <sid> <n>          the last n rows
 //	since <sid> <tip> <n>    the rows after node tip, else (reset) the last n
 //	older <sid> <floor> <n>  the n rows before node floor
-const dvQueryScript = `import sqlite3, json, os, re, sys
+const dvQueryScript = `import sys
+try:
+    import sqlite3
+except ImportError:
+    sys.stdout.write('{"k":"nosqlite"}\n'); sys.exit(0)
+import json, os, re
 from urllib.parse import quote
 db, mode, sid = sys.argv[1], sys.argv[2], sys.argv[3]
 BUDGET = 6 << 20
@@ -383,7 +388,12 @@ exec python3 -I -c ` + sshx.QuoteShell(dvQueryScript) + ` "$@"`
 // complete is true ONLY when the backward chain walk either found a user
 // message or cleanly reached root without missing nodes, cycles, unreadable
 // rows, or unfollowable summarized_from pointers.
-const dvTurnQueryScript = `import sqlite3, json, os, sys
+const dvTurnQueryScript = `import sys
+try:
+    import sqlite3
+except ImportError:
+    sys.stdout.write('{"ok":false}\n'); sys.exit(0)
+import json, os
 from urllib.parse import quote
 db, sid = sys.argv[1], sys.argv[2]
 if not db:
@@ -582,7 +592,11 @@ func (s *Server) dvReadCtx(parentCtx context.Context, sess *term.Session, st *co
 	s.readDevinQuotaPassive(sess)
 	rows, tip, reset, ok := dvRows(out)
 	if !ok {
-		st.reason, st.noReaderAt = convoNoReader, time.Now()
+		if rows.errCode == convoNoSQLite {
+			st.reason, st.noReaderAt = convoNoSQLite, time.Now()
+		} else {
+			st.reason, st.noReaderAt = convoNoReader, time.Now()
+		}
 		return nil
 	}
 	if rows.errCode != "" {
@@ -662,6 +676,9 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 		}
 		switch x.K {
 		case "nopy":
+			return r, 0, false, false
+		case "nosqlite":
+			r.errCode = convoNoSQLite
 			return r, 0, false, false
 		case "err":
 			code := strings.TrimSpace(x.Code)
