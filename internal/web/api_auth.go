@@ -85,6 +85,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		"user":                   nil,
 		"local_login":            s.cfg.LocalLogin,
 		"herdr_install":          s.herdrDist != nil,
+		"corrald_admin_disabled": s.corraldAdminDisabled(),
 		"personal_access_tokens": s.sysSettings.PersonalAccessTokens(),
 	}
 	if s.herdrDist != nil {

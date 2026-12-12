@@ -2405,12 +2405,12 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 			}
 
 			var (
-				mu          sync.Mutex
-				readCalls   int
-				usageHits   atomic.Int32
-				fetchedAt   = now.Add(-tc.initialAge)
-				curConfig   = makeConfig("uuid-claude-c49", 40, fetchedAt)
-				authStatus  = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"c49@example.com","subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}`
+				mu         sync.Mutex
+				readCalls  int
+				usageHits  atomic.Int32
+				fetchedAt  = now.Add(-tc.initialAge)
+				curConfig  = makeConfig("uuid-claude-c49", 40, fetchedAt)
+				authStatus = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"c49@example.com","subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}`
 			)
 
 			h.srv.agyQuota.nowFn = func() time.Time { return now }

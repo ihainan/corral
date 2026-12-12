@@ -560,17 +560,17 @@ func appendInt64(b []byte, v int64) []byte {
 // A17: Host diagnostics note reflects custom tmux socket when configured.
 func TestUX12_A17_HostDiagCustomTmuxSocketNote(t *testing.T) {
 	baseCaps := &store.HostCapabilities{
-		OS:           "Linux",
-		Arch:         "amd64",
-		ProcStat:     store.ProcReadable,
-		ProcEnviron:  store.ProcReadable,
-		Tmux:         store.CapInstalled,
-		TmuxVersion:  "tmux 3.4",
-		TmuxSessions: store.TriNo,
-		Python3:      store.CapInstalled,
+		OS:             "Linux",
+		Arch:           "amd64",
+		ProcStat:       store.ProcReadable,
+		ProcEnviron:    store.ProcReadable,
+		Tmux:           store.CapInstalled,
+		TmuxVersion:    "tmux 3.4",
+		TmuxSessions:   store.TriNo,
+		Python3:        store.CapInstalled,
 		Python3SQLite3: store.CapInstalled,
-		InContainer:  store.TriNo,
-		IsWSL:        store.TriNo,
+		InContainer:    store.TriNo,
+		IsWSL:          store.TriNo,
 	}
 
 	cases := []struct {

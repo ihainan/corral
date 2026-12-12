@@ -186,16 +186,18 @@ const appCss = readSrc('../src/styles/app.css')
   assert.equal(i18nMod.t('host.switchKeyBtn'), 'Install public key with password')
 }
 
-// 025: Agent CLIs wording mentions PATH and Pi; running agents suppress orange warning dot
+// 025 + B38: Agent CLIs wording mentions PATH; Pi-only note explains terminal launch; running agents suppress orange warning dot
 {
   i18nMod.setLang('zh-CN')
   assert.equal(i18nMod.t('hostCaps.agents'), '智能体命令行')
   assert.match(i18nMod.t('hostCaps.agentsNone'), /PATH/)
-  assert.match(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.doesNotMatch(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.match(i18nMod.t('newAgent.piOnlyInstalled'), /Pi/)
   i18nMod.setLang('en')
   assert.equal(i18nMod.t('hostCaps.agents'), 'Agent CLIs')
   assert.match(i18nMod.t('hostCaps.agentsNone'), /PATH/)
-  assert.match(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.doesNotMatch(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.match(i18nMod.t('newAgent.piOnlyInstalled'), /Pi/)
   assert.match(badgeSrc, /installed\.length > 0 \? 'ok' : hasRunningAgents \? 'info' : 'missing'/)
 }
 

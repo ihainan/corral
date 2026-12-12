@@ -131,7 +131,7 @@ export function hasCachedCapabilities(caps: HostCapabilities | null | undefined)
   if (caps.checked_at && caps.checked_at > 0) return true
   if (caps.os || caps.arch || caps.machine || caps.proc_stat || caps.python3) return true
   if (caps.tmux === 'installed' || caps.tmux === 'missing') return true
-  if (caps.herdr === 'installed' || caps.herdr === 'missing') return true
+  if (caps.herdr === 'installed' || caps.herdr === 'missing' || caps.herdr === 'broken') return true
   if (caps.agents && Object.keys(caps.agents).length > 0) return true
   return false
 }
@@ -270,10 +270,10 @@ export function pickConvoUnsupportedDiagHint(
   persistence: SessionInfo['persistence'],
   host: Pick<Host, 'id' | 'name' | 'diagnostics'> | null | undefined,
 ): ConvoDiagHint | null {
-  if (!host || (reason !== 'unsupported' && reason !== 'no_reader')) return null
+  if (!host || (reason !== 'unsupported' && reason !== 'no_reader' && reason !== 'no_sqlite3')) return null
   const diag = host.diagnostics
 
-  if (reason === 'no_reader') {
+  if (reason === 'no_reader' || reason === 'no_sqlite3') {
     const sqliteItem = diag?.items?.find((it) => it.feature === 'sqlite_convo')
     if (sqliteItem && sqliteItem.status !== 'available' && sqliteItem.reason_code) {
       return {
@@ -282,6 +282,14 @@ export function pickConvoUnsupportedDiagHint(
         textKind: 'reason',
         code: sqliteItem.reason_code,
         params: sqliteItem.params,
+      }
+    }
+    if (reason === 'no_sqlite3') {
+      return {
+        hostId: host.id,
+        hostName: host.name,
+        textKind: 'reason',
+        code: 'python3_no_sqlite3',
       }
     }
     if (diag?.primary_issue) {

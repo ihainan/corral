@@ -25,7 +25,7 @@ func TestUX12TmuxFocusPaneEndpoint(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		focusCmd string
-		replyOut = "ok\n"
+		replyOut        = "ok\n"
 		replyRC  uint32 = 0
 	)
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {

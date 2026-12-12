@@ -22,6 +22,11 @@ const (
 	CapUnknown   = "unknown"
 	CapMissing   = "missing"
 	CapInstalled = "installed"
+	CapBroken    = "broken"
+
+	ProtoUnknown     = "unknown"
+	ProtoAvailable   = "available"
+	ProtoUnavailable = "unavailable"
 
 	ProcUnknown    = "unknown"
 	ProcReadable   = "readable"
@@ -65,9 +70,24 @@ type HostCapabilities struct {
 	Python3SQLite3 string            `json:"python3_sqlite3,omitempty"`
 	InContainer    string            `json:"in_container,omitempty"`
 	IsWSL          string            `json:"is_wsl,omitempty"`
+	SFTP           string            `json:"sftp,omitempty"`
+	StreamLocal    string            `json:"streamlocal,omitempty"`
 	Agents         map[string]string `json:"agents,omitempty"`
 	AgentVersions  map[string]string `json:"agent_versions,omitempty"`
 	CheckedAt      int64             `json:"checked_at,omitempty"`
+}
+
+// HostReadinessItem summarizes one of the six canonical user-facing readiness
+// dimensions (terminal, files, persistence, agent_detect, convo_read,
+// live_updates) so host diagnostics, onboarding checklists, and empty states
+// share a single structured source of truth.
+type HostReadinessItem struct {
+	ID         string            `json:"id"`
+	Status     string            `json:"status"`
+	ReasonCode string            `json:"reason_code,omitempty"`
+	NextAction string            `json:"next_action,omitempty"`
+	Command    string            `json:"command,omitempty"`
+	Params     map[string]string `json:"params,omitempty"`
 }
 
 // HostDiagIssue identifies a structured diagnostic reason or environment note
@@ -91,12 +111,13 @@ type HostDiagItem struct {
 // HostDiagnostics holds server-evaluated capability diagnostics computed from
 // cached or live HostCapabilities plus local corrald/herdr state.
 type HostDiagnostics struct {
-	CheckedAt    int64           `json:"checked_at,omitempty"`
-	NeedsProbe   bool            `json:"needs_probe,omitempty"`
-	CorraldState string          `json:"corrald_state"`
-	PrimaryIssue *HostDiagIssue  `json:"primary_issue,omitempty"`
-	Notes        []HostDiagIssue `json:"notes,omitempty"`
-	Items        []HostDiagItem  `json:"items"`
+	CheckedAt    int64               `json:"checked_at,omitempty"`
+	NeedsProbe   bool                `json:"needs_probe,omitempty"`
+	CorraldState string              `json:"corrald_state"`
+	PrimaryIssue *HostDiagIssue      `json:"primary_issue,omitempty"`
+	Notes        []HostDiagIssue     `json:"notes,omitempty"`
+	Items        []HostDiagItem      `json:"items"`
+	Readiness    []HostReadinessItem `json:"readiness,omitempty"`
 }
 
 type Host struct {

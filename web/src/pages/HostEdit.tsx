@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, errorText, isActiveSessionState, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { checkText, clearFieldErrors, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, addressSplitToastKey, type HostCheck } from './pageText'
+import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
@@ -40,7 +41,10 @@ export function HostEditPage({ id }: { id?: number }) {
   const [tmuxSocket, setTmuxSocket] = useState('')
   const [hosts, setHosts] = useState<Host[] | null>(null) // null until loaded
   const [hostsFailed, setHostsFailed] = useState(false)
+  const [hasActiveSession, setHasActiveSession] = useState(false)
   const [hasRunningAgents, setHasRunningAgents] = useState(false)
+  const [savedHost, setSavedHost] = useState<Host | null>(null)
+  const hostConnect = useConnect((s) => navigate('/t/' + s.id))
   const [tab, setTab] = useState<'connection' | 'tools'>(() => {
     if (!editing || typeof window === 'undefined') return 'connection'
     const p = new URLSearchParams(window.location.search)
@@ -71,7 +75,7 @@ export function HostEditPage({ id }: { id?: number }) {
   // The connection as it was loaded: Save checks it first where it is new or
   // any of it changed (address, port, user, how it signs in, its key or
   // password, its jump host).
-  const orig = useRef<{ address: string; port: string; username: string; auth: Auth; credentialId: number | null; jumpId: number | null } | null>(null)
+  const orig = useRef<SavedHostConnSnapshot | null>(null)
   // The last check: running ('checking'), what it found, and whether it was
   // Save's (then "Save anyway" is offered where it did not get through).
   const [checking, setChecking] = useState(false)
@@ -135,7 +139,8 @@ export function HostEditPage({ id }: { id?: number }) {
     setCorraldRunning(!!h.corrald_running)
     const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
     setInstallHintsMuted(muted)
-    orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
+    setSavedHost(h)
+    orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null, tmuxSocket: h.tmux_socket ?? '' }
     setLoaded(true)
   }, [])
 
@@ -169,6 +174,7 @@ export function HostEditPage({ id }: { id?: number }) {
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
         const running = list.filter((s) => s.host_id === id && isActiveSessionState(s.state))
+        setHasActiveSession(running.length > 0)
         setHasRunningAgents(running.some((s) => sessionHasAgents(s, sessionAgents(s))))
       })
       .catch(() => {})
@@ -301,7 +307,7 @@ export function HostEditPage({ id }: { id?: number }) {
     }
     if (!c.ok && c.field) {
       setErrors({ [c.field]: checkText(c, auth, false) })
-      requestAnimationFrame(() => focusField(c.field!))
+      if (tab === 'connection') requestAnimationFrame(() => focusField(c.field!))
     }
   }
   // (null: the form changed while it ran — its answer is not of this form.)
@@ -336,9 +342,9 @@ export function HostEditPage({ id }: { id?: number }) {
     return o.address !== body.address || o.port !== String(body.port) || o.username !== body.username || o.auth !== body.auth || o.credentialId !== body.credential_id || o.jumpId !== body.jump_host_id || (auth === 'password' && password !== '')
   }
 
-  const save = async (body: ReturnType<typeof formBody>, hostKeyToken?: string) => {
+  const save = async (body: ReturnType<typeof formBody>, opts?: { hostKeyToken?: string; skipAutoProbe?: boolean }) => {
     setBusy(true)
-    const tok = hostKeyToken ?? trustedHostKey?.token
+    const tok = opts?.hostKeyToken ?? trustedHostKey?.token
     const payload = tok ? { ...body, host_key_token: tok } : body
     try {
       if (editing) {
@@ -349,6 +355,9 @@ export function HostEditPage({ id }: { id?: number }) {
         const created = await api<Host>('POST', '/api/hosts', payload)
         rememberJustAddedHost(created)
         if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
+        if (!created.capabilities && created.auth !== 'ask' && !opts?.skipAutoProbe) {
+          void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
+        }
       }
       setGeneratedKeyIds([])
       setInstalledKeyTargets({})
@@ -369,7 +378,7 @@ export function HostEditPage({ id }: { id?: number }) {
     // If the user already ran a passing Test for these exact connection fields,
     // save directly using the verified host_key_token from that Test.
     if (check?.c.ok) {
-      await save(body, check.c.host_key_token || trustedHostKey?.token)
+      await save(body, { hostKeyToken: check.c.host_key_token || trustedHostKey?.token })
       return
     }
     setCheck(null)
@@ -384,7 +393,7 @@ export function HostEditPage({ id }: { id?: number }) {
       }
       if (!c) return // (changed meanwhile: neither said nor saved — Save again checks what it is now)
       if (!c.ok) return showCheck(c, true, body)
-      await save(body, c.host_key_token || trustedHostKey?.token)
+      await save(body, { hostKeyToken: c.host_key_token || trustedHostKey?.token })
       return
     }
     await save(body)
@@ -404,7 +413,6 @@ export function HostEditPage({ id }: { id?: number }) {
       showRefusal(err)
     }
   }
-
   // Verify and pin an untrusted jump host directly without leaving the form (B17).
   const verifyJumpHost = async (jh: Host, opts?: { acceptFingerprint?: string; keepCorrald?: boolean }) => {
     if (trustingJump) return
@@ -457,6 +465,45 @@ export function HostEditPage({ id }: { id?: number }) {
       setTrustingJump(false)
     }
   }
+  const probeSavedHost = async () => {
+    if (!editing || id === undefined || busy || checking || generating) return
+    setChecking(true)
+    setErrors({})
+    setCheck(null)
+    try {
+      const r = await api<HostCheck & { host?: Host }>('POST', `/api/hosts/${id}/probe`, undefined, { timeoutMs: 60000 })
+      if (r.host) {
+        setSavedHost(r.host)
+        if (r.host.capabilities) setCapabilities(r.host.capabilities)
+        if (r.host.diagnostics) setDiagnostics(r.host.diagnostics)
+      }
+      showCheck(r, false, formBody({ address, username, port }))
+    } catch (err) {
+      showRefusal(err)
+    } finally {
+      setChecking(false)
+    }
+  }
+  const hasUnsavedConnChanges =
+    editing &&
+    hasUnsavedHostConnectionChanges(orig.current, {
+      address,
+      port,
+      username,
+      auth,
+      credentialId,
+      jumpId,
+      tmuxSocket,
+      password,
+    })
+  const savedTarget = savedHost
+    ? `${savedHost.username}@${savedHost.address}${savedHost.port && savedHost.port !== 22 ? ':' + savedHost.port : ''}`
+    : orig.current
+      ? `${orig.current.username}@${orig.current.address}${orig.current.port && orig.current.port !== '22' ? ':' + orig.current.port : ''}`
+      : username && address
+        ? `${username}@${address}`
+        : undefined
+  const savedAuth = savedHost?.auth ?? orig.current?.auth ?? auth
   // Auto-run capability check (?check=1) or open the switch-to-key dialog (?switchKey=1) once on load.
   const autoChecked = useRef(false)
   const testOnlyRef = useRef(testOnly)
@@ -494,7 +541,7 @@ export function HostEditPage({ id }: { id?: number }) {
     const body = formBody(a)
     setCheck(null)
     setErrors({})
-    void save(body)
+    void save(body, { skipAutoProbe: true })
   }
   // A field of the connection changed after a check: what it found is not of this.
   const checkedOf = useRef('')
@@ -1022,13 +1069,44 @@ export function HostEditPage({ id }: { id?: number }) {
       {((editing && tab === 'tools' && loaded) || (!editing && capabilities !== null)) && (
         <div className="host-tools-panel">
           {editing && <p className="hint host-tools-note">{t('host.toolsImmediateHint')}</p>}
-          {editing && check && !check.c.ok && <CheckNote c={check.c} auth={auth} busy={busy} />}
+          {hasUnsavedConnChanges && (
+            <div className="host-check is-bad" role="alert">
+              <TriangleAlert size={18} aria-hidden="true" />
+              <div className="host-check-text">
+                <p>{t('host.toolsUnsavedWarning', { target: savedTarget ?? '' })}</p>
+                <div className="host-check-acts">
+                  <button type="button" className="btn btn-primary" onClick={() => setTab('connection')}>
+                    {t('host.toolsGoSave')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {editing && check && (!check.c.ok || !!probeStatusText(check.c)) && (
+            <CheckNote
+              c={check.c}
+              auth={savedAuth}
+              busy={busy}
+              inlineReason
+              onFixField={
+                check.c.field
+                  ? () => {
+                      const f = check.c.field!
+                      setTab('connection')
+                      requestAnimationFrame(() => focusField(f))
+                    }
+                  : undefined
+              }
+            />
+          )}
           <HostCapabilitiesSection
             hostId={id}
-            hostName={name}
-            hostTarget={username && address ? `${username}@${address}` : undefined}
+            hostName={savedHost?.name || name}
+            hostTarget={savedTarget}
+            savedHostVersion={version}
+            unsavedConnChanges={hasUnsavedConnChanges}
             editing={editing}
-            auth={auth}
+            auth={savedAuth}
             credentialUnreadable={credentialUnreadable}
             caps={capabilities}
             diagnostics={diagnostics}
@@ -1037,17 +1115,23 @@ export function HostEditPage({ id }: { id?: number }) {
             installHintsMuted={installHintsMuted}
             onInstallHintsMutedChange={setInstallHintsMuted}
             checking={checking}
+            hasActiveSession={hasActiveSession}
             hasRunningAgents={hasRunningAgents}
-            onRecheck={() => void testOnly()}
+            onRecheck={() => void (savedAuth === 'ask' ? probeSavedHost() : testOnly())}
+            onOpenTerminal={savedHost ? () => hostConnect.connect(savedHost) : undefined}
+            onOpenHerdr={savedHost ? () => hostConnect.connect(savedHost, { kind: 'herdr_new' }) : undefined}
             onSwitchToKey={openSwitchToKey}
             onCapsChange={(nextCaps, nextHost) => {
               setCapabilities(nextCaps)
-              if (nextHost?.diagnostics) setDiagnostics(nextHost.diagnostics)
-              if (nextHost) setCorraldRunning(!!nextHost.corrald_running)
+              if (nextHost) {
+                setSavedHost(nextHost)
+                if (nextHost.diagnostics) setDiagnostics(nextHost.diagnostics)
+                setCorraldRunning(!!nextHost.corrald_running)
+              }
             }}
           />
-          {editing && loaded && <AskHookRow hostId={id} hostName={name} />}
-          {editing && loaded && <BellHookRow hostId={id} hostName={name} />}
+          {editing && loaded && !hasUnsavedConnChanges && <AskHookRow hostId={id} hostName={savedHost?.name || name} />}
+          {editing && loaded && !hasUnsavedConnChanges && <BellHookRow hostId={id} hostName={savedHost?.name || name} />}
         </div>
       )}
       {hostKeyPrompt && (
@@ -1099,7 +1183,7 @@ export function HostEditPage({ id }: { id?: number }) {
                   setTrustedHostKey({ fingerprint: c.fingerprint, token: c.host_key_token })
                 }
                 if (p.forSave) {
-                  await save(p.body, c.host_key_token)
+                  await save(p.body, { hostKeyToken: c.host_key_token })
                 } else {
                   showCheck(c, false, p.body)
                 }
@@ -1110,6 +1194,7 @@ export function HostEditPage({ id }: { id?: number }) {
           }}
         />
       )}
+      {hostConnect.dialogs}
       {leavePrompt && (
         <Dialog
           title={installedUnusedKeys.length > 0 ? t('host.unusedKeyInstalledTitle') : t('host.unusedKeyTitle')}
@@ -1166,6 +1251,8 @@ function CheckNote({
   onReviewHostKey,
   onTrustJumpHost,
   trustingJump,
+  onFixField,
+  inlineReason = false,
   busy,
 }: {
   c: HostCheck
@@ -1174,19 +1261,31 @@ function CheckNote({
   onReviewHostKey?: () => void
   onTrustJumpHost?: () => void
   trustingJump?: boolean
+  onFixField?: () => void
+  inlineReason?: boolean
   busy: boolean
 }) {
+  const probeWarn = probeStatusText(c)
+  const isBad = !c.ok || !!probeWarn
   return (
-    <div className={'host-check' + (c.ok ? ' is-ok' : ' is-bad')} role={c.ok ? 'status' : 'alert'}>
-      {c.ok ? <CheckCircle2 size={18} aria-hidden="true" /> : <TriangleAlert size={18} aria-hidden="true" />}
+    <div className={'host-check' + (isBad ? ' is-bad' : ' is-ok')} role={isBad ? 'alert' : 'status'}>
+      {isBad ? <TriangleAlert size={18} aria-hidden="true" /> : <CheckCircle2 size={18} aria-hidden="true" />}
       <div className="host-check-text">
-        {/* (A reason on a field: said there; here, that it is, and what more there is to it.) */}
-        <p>{c.ok || !c.field ? checkText(c, auth) : t('host.check.seeField')}</p>
-        {!c.ok && c.field && c.stage === 'hostkey' && c.expected && <p className="host-check-fp">{t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })}</p>}
+        {/* (A reason on a field: shown inline on Tools tab where connection fields are hidden; on Connection tab, point to the field.) */}
+        <p>{c.ok || !c.field || inlineReason ? checkText(c, auth) : t('host.check.seeField')}</p>
+        {probeWarn && <p className="hint">{probeWarn}</p>}
+        {!c.ok && c.field && !inlineReason && c.stage === 'hostkey' && c.expected && <p className="host-check-fp">{t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })}</p>}
         {!c.ok && c.stage === 'hostkey' && onReviewHostKey && (
           <div className="host-check-acts">
             <button type="button" className="btn" onClick={onReviewHostKey} disabled={busy}>
               {t('hostkey.reviewBtn')}
+            </button>
+          </div>
+        )}
+        {!c.ok && inlineReason && onFixField && (
+          <div className="host-check-acts">
+            <button type="button" className="btn" onClick={onFixField} disabled={busy}>
+              {t('host.check.goToConnection')}
             </button>
           </div>
         )}

@@ -34,6 +34,9 @@ const (
 	// A new herdr session, named by the gateway. herdr has no way to start
 	// only a new one: a session of that name made meanwhile is attached.
 	openHerdrNew = "herdr_new"
+	// Probe host and create a new session using whatever multiplexer is
+	// available (herdr preferred, then tmux, else plain shell).
+	openAutoNew = "auto_new"
 )
 
 type openChoice struct {
@@ -46,7 +49,7 @@ type openChoice struct {
 
 func (c *openChoice) valid() bool {
 	switch c.Kind {
-	case openShell:
+	case openShell, openAutoNew:
 		return c.Name == "" && c.SessionID == "" && c.TmuxSocket == nil && c.ListedSocket == nil
 	case openTmuxNew:
 		if c.ListedSocket != nil && !isValidTmuxSocket(*c.ListedSocket) {
@@ -463,7 +466,7 @@ const probeTimeout = 6 * time.Second
 // validated and shell-quoted.
 func tmuxListCommandForSocket(sock string) string {
 	sock = sanitizeTmuxSocketArg(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("tmux") +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$1"; ` +
 		tmuxCmdHelperSh + `; ` +
@@ -586,17 +589,25 @@ func tmuxSessions(ctx context.Context, c *ssh.Client, sock string) (installed bo
 // returned in full and paginated client-side with search + "Show more".
 const maxListed = 100
 
-// probeHost asks the host what it has.
+// probeHost asks the host what it has. tmux and herdr are probed independently
+// so a tmux error (e.g. a stale socket returning Connection refused) never hides
+// a working herdr installation or its sessions.
 func probeHost(ctx context.Context, c *ssh.Client, tmuxSocket string) hostChoices {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	out := hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}}
-	var err error
-	if out.Tmux, out.TmuxList, err = tmuxSessions(ctx, c, tmuxSocket); err != nil {
-		return hostChoices{TmuxSocket: tmuxSocket, TmuxList: []tmuxSession{}, HerdrList: []herdrChoice{}, Unknown: true}
+	tmuxInstalled, tmuxList, tmuxErr := tmuxSessions(ctx, c, tmuxSocket)
+	if tmuxErr != nil {
+		out.Unknown = true
+	} else {
+		out.Tmux = tmuxInstalled
+		if tmuxList != nil {
+			out.TmuxList = tmuxList
+		}
 	}
-	if out.TmuxList == nil {
-		out.TmuxList = []tmuxSession{}
+	if ctx.Err() != nil {
+		out.Unknown = true
+		return out
 	}
 	list, err := herdr.Discover(ctx, c)
 	switch {

@@ -104,6 +104,7 @@ type Server struct {
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
 	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
+	recentTestCaps           recentTestCapsCache                                                       // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots                                                                 // opens connecting or asking a host, per user
 	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
 	rec                      *recState                                                                 // recordings being made, and their pruning
@@ -172,12 +173,12 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores            restorer         // sessions open before the restart, being opened again (restore.go)
-	reconnects          reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
+	restores   restorer         // sessions open before the restart, being opened again (restore.go)
+	reconnects reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
 
-	ssoFailureMu   sync.Mutex
-	ssoLastFailure *ssoFailureView // latest single sign-on failure for admin troubleshooting (in memory only)
-	loginRevokeMu       sync.RWMutex     // orders last-login revocation against Reattach installation
+	ssoFailureMu        sync.Mutex
+	ssoLastFailure      *ssoFailureView // latest single sign-on failure for admin troubleshooting (in memory only)
+	loginRevokeMu       sync.RWMutex    // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
 	corrald             *gw.Manager

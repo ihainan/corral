@@ -1032,6 +1032,8 @@ func classifySFTPErr(err error) string {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "refused sftp subsystem"), strings.Contains(msg, "sftp subsystem"):
+		return "sftp_unavailable"
 	case strings.Contains(msg, "no space"), strings.Contains(msg, "enospc"), strings.Contains(msg, "quota"):
 		return "no_space"
 	case strings.Contains(msg, "unsafe"), strings.Contains(msg, "symlink"), strings.Contains(msg, "permission denied"), strings.Contains(msg, "read-only"), strings.Contains(msg, "erofs"):

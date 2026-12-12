@@ -181,22 +181,24 @@ type hostCheckBody struct {
 // first connect). LoginTested: signing in was tried (not for a host whose
 // password is asked each time); Open: such a host let it in with nothing.
 type hostCheck struct {
-	OK             bool                    `json:"ok"`
-	Stage          string                  `json:"stage,omitempty"`
-	Reason         string                  `json:"reason,omitempty"`
-	Field          string                  `json:"field,omitempty"`
-	Fingerprint    string                  `json:"fingerprint,omitempty"`
-	Expected       string                  `json:"expected,omitempty"`
-	HostKeyToken   string                  `json:"host_key_token,omitempty"`
-	CorraldEnabled bool                    `json:"corrald_enabled,omitempty"`
-	SharedAccount  bool                    `json:"shared_account,omitempty"`
-	LoginTested    bool                    `json:"login_tested"`
-	Open           bool                    `json:"open,omitempty"`
-	Installed      string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
-	Switched       bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
-	Host           *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
-	Capabilities   *store.HostCapabilities `json:"capabilities,omitempty"`
-	Diagnostics    *store.HostDiagnostics  `json:"diagnostics,omitempty"`
+	OK              bool                    `json:"ok"`
+	Stage           string                  `json:"stage,omitempty"`
+	Reason          string                  `json:"reason,omitempty"`
+	Field           string                  `json:"field,omitempty"`
+	ProbeStatus     string                  `json:"probe_status,omitempty"` // "ok", "partial", "failed"
+	ProbeReason     string                  `json:"probe_reason,omitempty"` // "timeout", "busy", "incomplete", "exec_failed"
+	Fingerprint     string                  `json:"fingerprint,omitempty"`
+	Expected        string                  `json:"expected,omitempty"`
+	HostKeyToken    string                  `json:"host_key_token,omitempty"`
+	CorraldEnabled  bool                    `json:"corrald_enabled,omitempty"`
+	SharedAccount   bool                    `json:"shared_account,omitempty"`
+	LoginTested     bool                    `json:"login_tested"`
+	Open            bool                    `json:"open,omitempty"`
+	Installed       string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
+	Switched        bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
+	Host            *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
+	Capabilities    *store.HostCapabilities `json:"capabilities,omitempty"`
+	Diagnostics     *store.HostDiagnostics  `json:"diagnostics,omitempty"`
 	JumpHostID      int64                   `json:"jump_host_id,omitempty"`
 	JumpHostName    string                  `json:"jump_host_name,omitempty"`
 	JumpHop         string                  `json:"jump_hop,omitempty"`
@@ -207,6 +209,91 @@ type hostCheck struct {
 	jumpPort        int
 	jumpFingerprint string
 	probeStartedAt  time.Time
+}
+
+// recentTestCapsKey uniquely binds a server-verified capability check from
+// POST /api/hosts/test (before the host exists in SQLite) to the exact host
+// endpoint and auth mode being created so apiCreateHost can persist it without
+// trusting client-supplied capability JSON or leaking results across hosts.
+type recentTestCapsKey struct {
+	OwnerID    int64
+	Address    string
+	Port       int
+	Username   string
+	Auth       string
+	JumpHostID int64
+	TmuxSocket string
+}
+
+type recentTestCapsEntry struct {
+	caps      *store.HostCapabilities
+	expiresAt time.Time
+}
+
+type recentTestCapsCache struct {
+	mu      sync.Mutex
+	entries map[recentTestCapsKey]recentTestCapsEntry
+}
+
+const recentTestCapsTTL = 2 * time.Minute
+
+func makeRecentTestCapsKey(ownerID int64, h *store.Host) recentTestCapsKey {
+	var jumpID int64
+	if h.JumpHostID != nil {
+		jumpID = *h.JumpHostID
+	}
+	return recentTestCapsKey{
+		OwnerID:    ownerID,
+		Address:    h.Address,
+		Port:       h.Port,
+		Username:   h.Username,
+		Auth:       h.Auth,
+		JumpHostID: jumpID,
+		TmuxSocket: h.TmuxSocket,
+	}
+}
+
+func (c *recentTestCapsCache) put(ownerID int64, h *store.Host, caps *store.HostCapabilities) {
+	if c == nil || h == nil || caps == nil || isUncheckedCaps(caps) {
+		return
+	}
+	now := time.Now()
+	key := makeRecentTestCapsKey(ownerID, h)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[recentTestCapsKey]recentTestCapsEntry{}
+	}
+	for k, e := range c.entries {
+		if now.After(e.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) >= 256 {
+		// Bound memory under bursty tests.
+		c.entries = map[recentTestCapsKey]recentTestCapsEntry{}
+	}
+	cp := *caps
+	c.entries[key] = recentTestCapsEntry{caps: &cp, expiresAt: now.Add(recentTestCapsTTL)}
+}
+
+func (c *recentTestCapsCache) take(ownerID int64, h *store.Host) *store.HostCapabilities {
+	if c == nil || h == nil {
+		return nil
+	}
+	now := time.Now()
+	key := makeRecentTestCapsKey(ownerID, h)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return nil
+	}
+	delete(c.entries, key)
+	if now.After(e.expiresAt) {
+		return nil
+	}
+	return e.caps
 }
 
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
@@ -357,6 +444,7 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	}
 	res, err := sshx.Dial(ctx, s.guard, t)
 	var caps *store.HostCapabilities
+	var probeStatus, probeReason string
 	var probeStartedAt time.Time
 	if res != nil && res.Client != nil {
 		if err == nil && !t.ProbeOnly {
@@ -366,7 +454,10 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 			// probe started before a herdr install succeeded cannot later wipe
 			// the succeeded install state.
 			probeStartedAt = time.Now()
-			caps = probeHostCapabilities(ctx, res.Client, probeStartedAt.Unix(), form.TmuxSocket)
+			pr := probeHostCapabilitiesWithStatus(ctx, res.Client, probeStartedAt.Unix(), form.TmuxSocket)
+			caps = pr.Caps
+			probeStatus = pr.Status
+			probeReason = pr.Reason
 		}
 		res.Client.Close()
 	}
@@ -379,7 +470,7 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	switch {
 	case err == nil:
 		// (Probing a host whose password is asked each time, and let in with none: said.)
-		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, seenKey: seenKey, jumpAddress: jumpAddr, jumpPort: jumpPort, jumpFingerprint: jumpFP, probeStartedAt: probeStartedAt}, nil
+		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, ProbeStatus: probeStatus, ProbeReason: probeReason, seenKey: seenKey, jumpAddress: jumpAddr, jumpPort: jumpPort, jumpFingerprint: jumpFP, probeStartedAt: probeStartedAt}, nil
 	case errors.Is(err, sshx.ErrProbed):
 		return hostCheck{OK: true, Fingerprint: seen, seenKey: seenKey, jumpAddress: jumpAddr, jumpPort: jumpPort, jumpFingerprint: jumpFP}, nil
 	}
@@ -548,7 +639,11 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
 		if b.ID != 0 {
-			s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
+			if c.ProbeStatus != "failed" {
+				s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
+			}
+		} else if c.ProbeStatus == "ok" || c.ProbeStatus == "partial" {
+			s.recentTestCaps.put(u.ID, form, c.Capabilities)
 		}
 		var cs store.CorraldHostSummary
 		var hasRow bool
@@ -560,6 +655,8 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		formWithCaps := *form
 		formWithCaps.Capabilities = c.Capabilities
 		c.Diagnostics = s.buildHostDiagnostics(&formWithCaps, cs, hasRow)
+	} else if c.OK && c.ProbeStatus == "failed" {
+		c.Capabilities = nil
 	}
 	s.audit(r, "host.test", hostTarget(form), checkDetail(b.ID, c))
 	writeJSON(w, http.StatusOK, c)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -343,23 +344,30 @@ func notOffered(err error) bool {
 	return bytes.Contains([]byte(err.Error()), []byte("attempted methods [none]"))
 }
 
-// isPasswordPrompt reports whether a single keyboard-interactive question looks
-// like a login password prompt.
-func isPasswordPrompt(q string) bool {
-	s := strings.ToLower(q)
-	return strings.Contains(s, "password") || strings.Contains(s, "passphrase") || strings.Contains(s, "密码")
+// verificationCodeWordRE matches ASCII verification-code / MFA challenge terms
+// on word boundaries so substrings like "pin" inside "typing" do not match.
+var verificationCodeWordRE = regexp.MustCompile(`(?i)\b(?:code|otp|token|pin|verification|one-time|2fa|mfa|duo|yubikey)\b`)
+
+// isVerificationCodePrompt reports whether a single keyboard-interactive
+// question looks like a verification-code / MFA prompt rather than a password.
+func isVerificationCodePrompt(q string) bool {
+	return verificationCodeWordRE.MatchString(q) ||
+		strings.Contains(q, "验证码") ||
+		strings.Contains(q, "动态口令")
 }
 
 // isInteractiveChallenge reports whether a non-empty keyboard-interactive round
 // should be aborted instead of answered with the password. Only a first-round,
-// single, non-echoed password-like prompt is answered; multiple questions,
-// echoed prompts, non-password prompts (e.g. PIN / verification code), and any
-// second or later round are refused regardless of instruction or name text.
+// single, non-echoed prompt that does not look like a verification code is
+// answered (so localized password prompts such as "Passwort:", "Mot de passe :",
+// or "パスワード:" continue to work); verification-code prompts, multiple
+// questions, echoed prompts, and any second or later round are refused
+// regardless of instruction or name text.
 func isInteractiveChallenge(_ string, questions []string, echos []bool, passwordSent bool) bool {
 	if passwordSent || len(questions) != 1 || len(echos) != 1 || echos[0] {
 		return true
 	}
-	return !isPasswordPrompt(questions[0])
+	return isVerificationCodePrompt(questions[0])
 }
 
 // keepalive probes the server and closes the client when it stops answering, so

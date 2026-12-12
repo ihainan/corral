@@ -5,6 +5,7 @@ export const HERDR_MIN_VERSION = '0.9.5'
 
 export type HerdrInstallView =
   | 'loading'
+  | 'load_error'
   | 'unavailable'
   | 'confirm'
   | 'running'
@@ -17,6 +18,7 @@ export type HerdrInstallView =
 export interface HerdrInstallStatusLike {
   available: boolean
   bundled_version?: string
+  target?: string
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string
@@ -39,7 +41,7 @@ export function classifyHerdrInstallView(
   status: HerdrInstallStatusLike | null,
   opts?: { forceConfirm?: boolean; loadFailed?: boolean },
 ): HerdrInstallView {
-  if (!status) return opts?.loadFailed ? 'error' : 'loading'
+  if (!status) return opts?.loadFailed ? 'load_error' : 'loading'
   if (status.state === 'running') return 'running'
   if (status.state === 'succeeded') return 'succeeded'
   if (!status.available) return 'unavailable'
@@ -52,6 +54,13 @@ export function classifyHerdrInstallView(
     return 'error'
   }
   return 'confirm'
+}
+
+// Show an inline progress-polling warning after 3 consecutive failed status
+// polls while an installation is running so transient network hiccups do not
+// flash, while sustained failures are clearly surfaced (B46).
+export function shouldShowHerdrPollWarning(consecutiveFailures: number): boolean {
+  return consecutiveFailures >= 3
 }
 
 export type HerdrStepKey =
@@ -105,10 +114,13 @@ export type HerdrErrorKey =
   | 'herdrInstall.err.credentialUnreadable'
   | 'herdrInstall.err.targetForbidden'
   | 'herdrInstall.err.jumpFailed'
+  | 'herdrInstall.err.sftpUnavailable'
   | 'herdrInstall.err.generic'
 
 export function herdrErrorKey(code?: string): HerdrErrorKey {
   switch (code) {
+    case 'sftp_unavailable':
+      return 'herdrInstall.err.sftpUnavailable'
     case 'herdr_unavailable':
       return 'herdrInstall.err.unavailable'
     case 'unknown_platform':
@@ -169,10 +181,15 @@ export function isHerdrVersionSupported(raw?: string, min = HERDR_MIN_VERSION): 
   return true
 }
 
-export function shouldOfferHerdrInstall(caps?: { herdr?: string; herdr_version?: string } | null): boolean {
+export function shouldOfferHerdrInstall(
+  caps?: { herdr?: string; herdr_version?: string } | null,
+  opts?: { gatewayAvailable?: boolean; diagHerdrInstallStatus?: string } | null,
+): boolean {
   if (!caps) return false
-  if (caps.herdr === 'missing') return true
-  if (caps.herdr === 'installed' && caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
+  if (opts?.gatewayAvailable === false) return false
+  if (opts?.diagHerdrInstallStatus === 'not_configured') return false
+  if (caps.herdr === 'missing' || caps.herdr === 'broken') return true
+  if (caps.herdr === 'installed' && (!caps.herdr_version || !isHerdrVersionSupported(caps.herdr_version))) return true
   return false
 }
 

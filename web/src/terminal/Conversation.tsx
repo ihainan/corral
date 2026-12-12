@@ -2061,7 +2061,7 @@ export function ConversationView({
           <p role={convo.reason === 'locating' ? 'status' : undefined}>
             {t(noneCopy.key, noneCopy.params)}
           </p>
-          {(convo.reason === 'unsupported' || convo.reason === 'no_reader') && diagHint && (
+          {(convo.reason === 'unsupported' || convo.reason === 'no_reader' || convo.reason === 'no_sqlite3') && diagHint && (
             <p className="convo-diag-hint">
               {diagReasonText && <span>{t('hostDiag.convoReasonLine', { reason: diagReasonText })}</span>}
               <AppLink className="convo-diag-link" href={hostDiagnosticsHref(diagHint.hostId)}>

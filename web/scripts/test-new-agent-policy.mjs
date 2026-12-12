@@ -44,10 +44,11 @@ for (const agents of [
     kinds: [...STARTABLE_AGENT_KINDS],
     known: false,
     unknownKinds: [],
+    piInstalled: false,
   })
 }
 
-// - Known detection excludes confirmed 'missing' kinds (pi excluded) while keeping 'installed' and 'unknown'.
+// - Known detection excludes confirmed 'missing' kinds (pi reported separately via piInstalled) while keeping 'installed' and 'unknown'.
 assert.deepEqual(
   resolveHostAgentKinds({
     devin: 'installed',
@@ -57,7 +58,20 @@ assert.deepEqual(
     agy: 'missing',
     pi: 'installed',
   }),
-  { kinds: ['codex', 'devin'], known: true, unknownKinds: [] },
+  { kinds: ['codex', 'devin'], known: true, unknownKinds: [], piInstalled: true },
+)
+
+// - Pi-only host: kinds is empty, known is true, unknownKinds is empty, piInstalled is true (B38).
+assert.deepEqual(
+  resolveHostAgentKinds({
+    claude: 'missing',
+    codex: 'missing',
+    opencode: 'missing',
+    agy: 'missing',
+    devin: 'missing',
+    pi: 'installed',
+  }),
+  { kinds: [], known: true, unknownKinds: [], piInstalled: true },
 )
 
 // - Partial detection keeps 'unknown'/omitted kinds selectable and flags them in unknownKinds (C10).
@@ -68,7 +82,7 @@ assert.deepEqual(
     devin: 'missing',
     claude: 'unknown',
   }),
-  { kinds: ['claude', 'codex', 'agy'], known: true, unknownKinds: ['claude', 'agy'] },
+  { kinds: ['claude', 'codex', 'agy'], known: true, unknownKinds: ['claude', 'agy'], piInstalled: false },
 )
 // Default picks confirmed-installed kind over unchecked kind when no per-host history exists.
 assert.equal(pickDefaultAgentKind(['claude', 'codex', 'agy'], null, ['claude', 'agy']), 'codex')
@@ -83,7 +97,7 @@ assert.deepEqual(
     devin: 'missing',
     pi: 'missing',
   }),
-  { kinds: [], known: true, unknownKinds: [] },
+  { kinds: [], known: true, unknownKinds: [], piInstalled: false },
 )
 
 // 2. Default kind selection rules:
@@ -273,10 +287,10 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
 {
   const patchedNewAgent = newAgentTsx
     .replace(/^import \{[^}]+\} from 'react'\r?\n/m, 'const { useEffect, useMemo, useRef, useState } = globalThis.__naReact;\n')
-    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n')
+    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, errorText = (e) => String(e);\n')
     .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
-    .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, Dialog = ({ children }) => children, Menu = ({ button }) => button(false, () => {});\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => children, Menu = ({ button }) => button(false, () => {});\n')
     .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
     .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
@@ -287,7 +301,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isValidAgentDir, isValidStartupModel, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')

@@ -4653,10 +4653,10 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		s.locatedEverywhere(sess, pane, found, looked)
 		s.noteAgyPane(sess.ID, pane, agent == "agy")
 	}
-	// (No python3 to read OpenCode's with, found reading: said a minute,
-	// then tried again.)
-	if reason == "" && (agent == "opencode" || agent == "devin") && st.reason == convoNoReader && sid == st.sid && log == st.log && time.Since(st.noReaderAt) < time.Minute {
-		reason = convoNoReader
+	// (No python3 or sqlite3 module to read OpenCode/Devin's DB with, found reading:
+	// said a minute, then tried again.)
+	if reason == "" && (agent == "opencode" || agent == "devin") && (st.reason == convoNoReader || st.reason == convoNoSQLite) && sid == st.sid && log == st.log && time.Since(st.noReaderAt) < time.Minute {
+		reason = st.reason
 	}
 	// (A weak binding checked: where the scan finds the same process at no
 	// conversation it can tell, nothing changes — what was shown stays,

@@ -151,26 +151,69 @@ export interface PlainHintSession {
 
 export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
 export type InstallHintsMode = 'ask' | 'never'
-export type CapState = 'installed' | 'missing' | 'unknown'
+export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'
 
 export const HERDR_INSTALL_CMD = 'curl -fsSL https://herdr.dev/install.sh | sh'
 
+export const TMUX_MULTI_DISTRO_CMD =
+  'sudo apt install tmux  # Debian/Ubuntu\nsudo dnf install tmux  # RHEL/Fedora\napk add tmux           # Alpine'
+
 export function tmuxInstallCommand(os?: string, distro?: string): string {
   if (os && /darwin|mac/i.test(os)) return 'brew install tmux'
+  if (os && /freebsd/i.test(os)) return 'sudo pkg install tmux'
   const d = (distro ?? '').toLowerCase()
+  if (/\b(debian|ubuntu|pop|linuxmint|raspbian|kali)\b/.test(d)) return 'sudo apt install tmux'
   if (/\b(alpine)\b/.test(d)) return 'sudo apk add tmux'
   if (/\b(arch|manjaro|endeavouros|garuda)\b/.test(d)) return 'sudo pacman -S tmux'
   if (/\b(fedora|rhel|centos|rocky|almalinux|alma|ol|amzn)\b/.test(d)) return 'sudo dnf install tmux'
   if (/\b(opensuse|suse|sles)\b/.test(d)) return 'sudo zypper install tmux'
-  return 'sudo apt install tmux'
+  return TMUX_MULTI_DISTRO_CMD
+}
+
+export function isNonLinuxOS(os?: string): boolean {
+  const s = (os ?? '').trim().toLowerCase()
+  if (!s) return false
+  return !s.includes('linux')
+}
+
+export function isTmuxVersionAtLeast3(ver?: string): boolean | null {
+  if (!ver) return null
+  const m = /(\d+)\.(\d+)/.exec(ver)
+  if (!m) return null
+  const maj = Number(m[1])
+  const min = Number(m[2])
+  if (!Number.isFinite(maj) || !Number.isFinite(min)) return null
+  return maj > 3 || (maj === 3 && min >= 0)
 }
 
 export interface HostTierInput {
   auth?: 'password' | 'key' | 'ask'
   credential_unreadable?: boolean
-  capabilities?: { tmux?: string; herdr?: string } | null
+  capabilities?: {
+    tmux?: string
+    tmux_version?: string
+    herdr?: string
+    herdr_version?: string
+    os?: string
+    proc_stat?: string
+  } | null
   corrald_running?: boolean
   experience_level?: ExperienceLevel
+}
+
+function capsHerdrUsable(caps: NonNullable<HostTierInput['capabilities']>): boolean {
+  if (caps.herdr === 'broken') return false
+  if (caps.herdr !== 'installed') return false
+  if (caps.herdr_version) return true
+  // Legacy picker/capability object with only tmux/herdr flags (no OS/proc_stat)
+  return !caps.os && !caps.proc_stat
+}
+
+function capsTmuxUsable(caps: NonNullable<HostTierInput['capabilities']>): boolean {
+  if (caps.tmux !== 'installed') return false
+  const ok3 = isTmuxVersionAtLeast3(caps.tmux_version)
+  if (ok3 === false) return false
+  return true
 }
 
 // Compute the highest experience tier a host can reach. Mirrors Go's
@@ -180,9 +223,16 @@ export function hostExperienceLevel(h: HostTierInput | null | undefined): Experi
   if (h.auth === 'ask' || h.credential_unreadable) return 'basic'
   const caps = h.capabilities
   if (!caps) return h.experience_level ?? ''
-  if (caps.herdr === 'installed' && h.corrald_running) return 'full'
-  if (caps.herdr === 'installed' || caps.tmux === 'installed') return 'standard'
-  if (caps.tmux === 'missing' && caps.herdr === 'missing') return 'basic'
+  if (isNonLinuxOS(caps.os) || caps.proc_stat === 'missing' || caps.proc_stat === 'unreadable') {
+    return 'basic'
+  }
+  const herdrOK = capsHerdrUsable(caps)
+  if (herdrOK && h.corrald_running) return 'full'
+  const tmuxOK = capsTmuxUsable(caps)
+  if (herdrOK || tmuxOK) return 'standard'
+  const herdrNo = caps.herdr === 'missing' || caps.herdr === 'broken' || (caps.herdr === 'installed' && !herdrOK)
+  const tmuxNo = caps.tmux === 'missing' || (caps.tmux === 'installed' && !tmuxOK)
+  if (herdrNo && tmuxNo) return 'basic'
   return ''
 }
 
@@ -256,11 +306,16 @@ export type TierMissingAction =
   | 'check_host'
   | 'reopen_herdr'
   | 'reopen_mux'
+  | 'none'
 
 export type TierMissingDescKey =
   | 'access.missing.unreadableCred'
   | 'access.missing.askAuth'
   | 'access.missing.askUncheckedCaps'
+  | 'access.missing.nonLinux'
+  | 'access.missing.procUnreadable'
+  | 'access.missing.tmuxTooOld'
+  | 'access.missing.herdrBroken'
   | 'access.missing.noMux'
   | 'access.missing.plainSession'
   | 'access.missing.plainSessionHerdr'
@@ -280,9 +335,14 @@ export interface TierMissingInput {
   level: ExperienceLevel
   auth?: 'password' | 'key' | 'ask'
   credential_unreadable?: boolean
+  os?: string
+  proc_stat?: string
   tmux?: string
+  tmux_version?: string
   herdr?: string
+  herdr_version?: string
   corrald_running?: boolean
+  corrald_admin_disabled?: boolean
   sessionPersistence?: 'none' | 'tmux' | 'herdr'
   isPlainSession?: boolean
 }
@@ -291,11 +351,15 @@ export interface TierMissingInput {
 // shared across Hosts list, OpenPicker, and Terminal (both badge and banner).
 // Never treats unknown/unchecked capabilities as missing; never suggests
 // installing a multiplexer when one is already installed and the current
-// session simply opened in a lower mode.
+// session simply opened in a lower mode; never suggests enabling corrald when
+// globally disabled by the administrator.
 export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   if (ctx.level === 'full' || ctx.level === '') return []
   const items: TierMissingItem[] = []
   const isPlain = ctx.isPlainSession || ctx.sessionPersistence === 'none'
+  const herdrBroken = ctx.herdr === 'broken' || (ctx.herdr === 'installed' && !ctx.herdr_version && (!!ctx.os || !!ctx.proc_stat))
+  const herdrUsable = ctx.herdr === 'installed' && !herdrBroken
+  const tmuxTooOld = ctx.tmux === 'installed' && isTmuxVersionAtLeast3(ctx.tmux_version) === false
 
   if (ctx.credential_unreadable) {
     items.push({ id: 'unreadable', descKey: 'access.missing.unreadableCred', action: 'reenter_cred' })
@@ -304,39 +368,77 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   }
 
   if (ctx.level === 'basic') {
+    if (isNonLinuxOS(ctx.os)) {
+      items.push({ id: 'non_linux', descKey: 'access.missing.nonLinux', action: 'none' })
+      return items
+    }
+    if (ctx.proc_stat === 'missing' || ctx.proc_stat === 'unreadable') {
+      items.push({ id: 'proc_unreadable', descKey: 'access.missing.procUnreadable', action: 'none' })
+      return items
+    }
     if (isPlain) {
-      if (ctx.herdr === 'installed') {
+      if (herdrUsable) {
         items.push({ id: 'plain_session_herdr', descKey: 'access.missing.plainSessionHerdr', action: 'reopen_herdr' })
-      } else if (ctx.tmux === 'installed') {
+      } else if (ctx.tmux === 'installed' && !tmuxTooOld) {
         items.push({ id: 'plain_session_mux', descKey: 'access.missing.plainSessionMux', action: 'reopen_mux' })
+      } else if (herdrBroken && ctx.tmux !== 'installed') {
+        items.push({ id: 'herdr_broken', descKey: 'access.missing.herdrBroken', action: 'install_herdr' })
+      } else if (tmuxTooOld && !herdrUsable) {
+        items.push({ id: 'tmux_too_old', descKey: 'access.missing.tmuxTooOld', action: 'install_mux' })
       } else if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
       } else if (ctx.auth !== 'ask') {
         items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
       }
     } else {
-      if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
+      if (herdrBroken && ctx.tmux !== 'installed') {
+        items.push({ id: 'herdr_broken', descKey: 'access.missing.herdrBroken', action: 'install_herdr' })
+      } else if (tmuxTooOld && !herdrUsable) {
+        items.push({ id: 'tmux_too_old', descKey: 'access.missing.tmuxTooOld', action: 'install_mux' })
+      } else if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
-      } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed' && ctx.auth !== 'ask') {
+      } else if (!herdrUsable && ctx.tmux !== 'installed' && ctx.auth !== 'ask') {
         items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
       }
     }
   }
 
   if (ctx.level === 'standard') {
-    if (ctx.sessionPersistence === 'tmux' && ctx.herdr === 'installed') {
+    if (ctx.sessionPersistence === 'tmux' && herdrUsable) {
       items.push({ id: 'tmux_on_herdr_host', descKey: 'access.missing.tmuxOnHerdrHost', action: 'reopen_herdr' })
+    } else if (herdrBroken) {
+      items.push({ id: 'herdr_broken', descKey: 'access.missing.herdrBroken', action: 'install_herdr' })
     } else if (ctx.herdr === 'missing') {
       items.push({ id: 'no_herdr', descKey: 'access.missing.noHerdr', action: 'install_herdr' })
-    } else if (ctx.herdr !== 'installed') {
+    } else if (!herdrUsable) {
       items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
     }
-    if (!ctx.corrald_running) {
+    if (!ctx.corrald_running && !ctx.corrald_admin_disabled) {
       items.push({ id: 'no_corrald', descKey: 'access.missing.noCorrald', action: 'enable_corrald' })
     }
   }
 
   return items
+}
+
+// Reports whether an AgentsChat "plain_only" empty state should offer
+// installing herdr/tmux as the primary action instead of "Reopen in tmux or herdr"
+// (which would just open another plain shell when neither tool is installed — B35).
+export function plainOnlyNeedsMuxInstall(
+  sessions: readonly Pick<PlainHintSession, 'host_id' | 'persistence' | 'no_mux'>[] | null | undefined,
+  hosts: readonly { id: number; capabilities?: { tmux?: string; herdr?: string } | null }[] | null | undefined,
+): boolean {
+  if (!sessions || sessions.length === 0) return false
+  const byId = new Map<number, { tmux?: string; herdr?: string } | null>()
+  for (const h of hosts ?? []) byId.set(h.id, h.capabilities ?? null)
+  return sessions.every((s) => {
+    if (s.no_mux) return true
+    const caps = byId.get(s.host_id)
+    if (!caps) return false
+    const noTmux = caps.tmux === 'missing'
+    const noHerdr = caps.herdr === 'missing' || caps.herdr === 'broken'
+    return noTmux && noHerdr
+  })
 }
 
 // Server-authoritative install suggestion gating:

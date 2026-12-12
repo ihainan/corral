@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:20116680f60a -->
+<!-- i18n-source: docs/configuration.md sha256:cc07f8b0d436 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考

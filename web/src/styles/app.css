@@ -3609,6 +3609,7 @@ details.adv > .form { margin-top: 16px; }
 .host-caps-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
 .host-caps-head h3 { margin: 0; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; }
 .host-caps-checked { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere; }
+.host-caps-head-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .host-caps-recheck { flex: none; }
 .host-caps-group {
   background: var(--bg-subtle); border: 1px solid var(--line-strong); border-radius: var(--r);

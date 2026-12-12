@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Bot, Check, ChevronDown, Download, Folder, GitFork, History, RotateCw, Search, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { formatShortDate, t } from '../i18n'
-import { Confirm, Dialog, Menu, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, Menu, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
@@ -14,6 +14,7 @@ import { WorktreePickerDialog } from './WorktreePickerDialog'
 import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
 import { computeScopeDirs, type RunningAgentRef } from './worktreeLogic'
 import {
+  AGENT_INSTALL_GUIDES,
   agentModelFlightKey,
   AgentModelFlightTracker,
   agentSupportsStartupModel,
@@ -205,12 +206,39 @@ export function NewAgentDialog({
   )
   const sess = herdrs.find((s) => s.id === sid)
   const currentHost = useMemo(() => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : null), [availHosts, sess])
-  const { kinds: visibleKinds, known: kindsKnown, unknownKinds } = useMemo(
+  const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
     () => resolveHostAgentKinds(currentHost?.capabilities?.agents),
     [currentHost?.capabilities?.agents],
   )
   const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
   const noneInstalled = kindsKnown && visibleKinds.length === 0
+  const [recheckingAgents, setRecheckingAgents] = useState(false)
+  const [recheckErr, setRecheckErr] = useState('')
+  const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
+  const recheckHostAgents = async () => {
+    if (!sess || recheckingAgents) return
+    setRecheckingAgents(true)
+    setRecheckErr('')
+    try {
+      const r = await api<{ ok: boolean; host?: Host }>('POST', `/api/hosts/${sess.host_id}/probe`, undefined, { timeoutMs: 60000 })
+      if (r.host) {
+        setAvailHosts((prev) => prev.map((h) => (h.id === r.host!.id ? r.host! : h)))
+      } else {
+        const fresh = await api<Host>('GET', `/api/hosts/${sess.host_id}`)
+        setAvailHosts((prev) => prev.map((h) => (h.id === fresh.id ? fresh : h)))
+      }
+    } catch (e) {
+      setRecheckErr(errorText(e))
+    } finally {
+      setRecheckingAgents(false)
+    }
+  }
+  const copyGuideCmd = async (kindKey: string, cmd: string) => {
+    if (await copyText(cmd)) {
+      setCopiedGuide(kindKey)
+      window.setTimeout(() => setCopiedGuide((cur) => (cur === kindKey ? null : cur)), 1500)
+    }
+  }
   const requestedHostMissing = !parent && !!hostLock && !herdrs.some((s) => s.host_id === hostLock)
   const sessionGone = !parent && !sess && herdrs.length > 0 && !requestedHostMissing
   // (Folders the agents on this host work in, then the ones started on this host lately.)
@@ -763,6 +791,8 @@ export function NewAgentDialog({
       }
       if (err instanceof ApiError && err.code === 'bad_folder') {
         setError(t(isBadFolderFormatError(useDir, err) ? 'worktree.err.badFolder' : 'newAgent.badFolder'))
+      } else if (err instanceof ApiError && err.code === 'sftp_unavailable') {
+        setError(t('newAgent.sftpUnavailable'))
       }
       else if (err instanceof ApiError && err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
       else if (err instanceof ApiError && err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
@@ -888,9 +918,44 @@ export function NewAgentDialog({
     <div className="field">
       <span>{t('newAgent.kind')}</span>
       {noneInstalled ? (
-        <p className="new-agent-none-box" role="status">
-          {t('newAgent.noneInstalled')}
-        </p>
+        <div className="new-agent-none-box" role="status">
+          <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
+          <p className="hint">{t('newAgent.installOnServerHint')}</p>
+          <div className="access-tier-cmds">
+            {AGENT_INSTALL_GUIDES.map((g) => (
+              <div key={g.kind} className="access-tier-cmd">
+                <span className="access-tier-cmd-label">{t(`newAgent.kind.${g.kind}`)}</span>
+                <div className="access-tier-cmd-box">
+                  <code>{g.cmd}</code>
+                  <button
+                    type="button"
+                    className="btn access-tier-copy"
+                    aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
+                    onClick={() => void copyGuideCmd(g.kind, g.cmd)}
+                  >
+                    {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {recheckErr && (
+            <p className="err" role="alert">
+              {recheckErr}
+            </p>
+          )}
+          <div className="access-tier-acts">
+            <button
+              type="button"
+              className="btn"
+              disabled={recheckingAgents || !sess}
+              onClick={() => void recheckHostAgents()}
+            >
+              <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
+              {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
+            </button>
+          </div>
+        </div>
       ) : (
         <div
           className="new-agent-kinds"

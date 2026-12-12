@@ -8,7 +8,7 @@ import { resolveComposerSendTips, resolveComposerStopPlacement } from '../termin
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
-import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds } from '../terminal/accessHint'
+import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
@@ -2499,7 +2499,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   {t('newAgent.title')}
                 </button>
               )}
-              {emptyKind === 'plain_only' && (
+              {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
                 <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
                   {t('agents.reopenMux')}
                 </button>
@@ -2517,7 +2517,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               {!canNew && (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) && installHerdrTarget && (
                 <button
                   type="button"
-                  className={emptyKind === 'plain_only' ? 'btn' : 'btn btn-primary'}
+                  className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
                   onClick={() => setInstallHerdrHost(installHerdrTarget)}
                 >
                   {t('agents.installHerdr')}
@@ -2527,8 +2527,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 type="button"
                 className={
                   canNew ||
-                  emptyKind === 'plain_only' ||
-                  (emptyKind === 'none' && (herdrReadyHosts.length > 0 || !!installHerdrTarget))
+                  (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
+                  (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
+                  ((emptyKind === 'plain_only' || herdrReadyHosts.length === 0) && !!installHerdrTarget)
                     ? 'btn btn-ghost'
                     : 'btn btn-primary'
                 }
@@ -3569,7 +3570,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     }
   }, [cur.s.state, convo])
   const [diagHost, setDiagHost] = useState<Host | null>(null)
-  const wantConvoDiag = active && convo.status === 'none' && (convo.reason === 'unsupported' || convo.reason === 'no_reader') && cur.s.host_id > 0
+  const wantConvoDiag = active && convo.status === 'none' && (convo.reason === 'unsupported' || convo.reason === 'no_reader' || convo.reason === 'no_sqlite3') && cur.s.host_id > 0
   useEffect(() => {
     if (!wantConvoDiag) return
     if (diagHost && diagHost.id === cur.s.host_id) return

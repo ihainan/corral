@@ -1085,7 +1085,7 @@ func TmuxCommandWithSocket(name, sessionID, sock string) string {
 func tmuxStartCommand(name, sessionID, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("tmux") +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; tid="$4"; ` +
 		tmuxExecHelperSh +
@@ -1132,7 +1132,7 @@ func TmuxAttachCommandWithSocket(name, sessionID, sock string) string {
 func tmuxAttachStartCommand(name, sessionID, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("tmux") +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; tid="$3"; ` +
 		tmuxExecHelperSh +
@@ -1158,7 +1158,7 @@ func TmuxAttachByIDCommand(sessionID, serverPID, socketPath, tmuxSocket string) 
 		serverPID = ""
 	}
 	tmuxSocket = sanitizeTmuxSocket(tmuxSocket)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("tmux") +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$4"; ` +
 		tmuxExecHelperSh +
@@ -1182,7 +1182,7 @@ func TmuxAttachByIDCommand(sessionID, serverPID, socketPath, tmuxSocket string) 
 // (herdr's attach starts a session that is not running: the caller looked
 // for it first.)
 func HerdrAttachCommand(name string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("herdr") +
 		`command -v herdr >/dev/null 2>&1 || exit 127; if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
@@ -1192,7 +1192,7 @@ func HerdrAttachCommand(name string) string {
 // exec'ing herdr bound to HERDR_SOCKET_PATH. If the original instance exited
 // between discovery and attach, it exits 11 instead of starting a new session.
 func HerdrAttachByIdentityCommand(name, socketPath, sessionDir string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("herdr") +
 		`command -v herdr >/dev/null 2>&1 || exit 127; ` +
 		`[ -n "$2" ] && [ -S "$2" ] || exit 11; ` +
 		`if [ -n "$3" ]; then [ -d "$3" ] || exit 11; fi; ` +
@@ -1214,7 +1214,7 @@ func TmuxNewCommandWithSocket(name, sock string) string {
 
 func tmuxNewStartCommand(name, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("tmux") +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; ` +
 		tmuxExecHelperSh +
@@ -1233,7 +1233,7 @@ func tmuxNewStartCommand(name, nonce, sock string) string {
 func HerdrCommand(name string) string { return herdrStartCommand(name, "") }
 
 func herdrStartCommand(name, nonce string) string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginPathFallbackSh("herdr") +
 		`if command -v herdr >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
 		`if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi; ` +

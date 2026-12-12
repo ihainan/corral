@@ -42,12 +42,14 @@ export interface Bootstrap {
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
   herdr_install?: boolean // gateway bundles herdr binaries for one-click install
   herdr_version?: string // bundled herdr version (e.g. "0.9.5")
+  corrald_admin_disabled?: boolean // administrator globally disabled the corrald helper daemon
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
   personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
 }
 
-export type CapState = 'installed' | 'missing' | 'unknown'
+export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'
+export type ProtoState = 'available' | 'unavailable' | 'unknown'
 export type ProcState = 'readable' | 'unreadable' | 'missing' | 'unknown'
 export type TriState = 'yes' | 'no' | 'unknown'
 export type DiagStatus =
@@ -61,11 +63,21 @@ export type DiagStatus =
 export type CorraldDiagState = 'running' | 'stopped' | 'not_installed' | 'unsupported'
 export type DiagFeature =
   | 'agents_convo'
+  | 'agent_clis'
   | 'tmux_panes'
   | 'herdr_workbench'
   | 'sqlite_convo'
+  | 'sftp'
+  | 'streamlocal'
   | 'corrald_push'
   | 'herdr_install'
+export type ReadinessId =
+  | 'terminal'
+  | 'files'
+  | 'persistence'
+  | 'agent_detect'
+  | 'convo_read'
+  | 'live_updates'
 export type AgentCapKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin' | 'pi'
 export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
 
@@ -86,9 +98,20 @@ export interface HostCapabilities {
   python3_sqlite3?: CapState
   in_container?: TriState
   is_wsl?: TriState
+  sftp?: ProtoState
+  streamlocal?: ProtoState
   agents?: Partial<Record<AgentCapKind, CapState>>
   agent_versions?: Partial<Record<AgentCapKind, string>>
   checked_at?: number
+}
+
+export interface HostReadinessItem {
+  id: ReadinessId | string
+  status: DiagStatus
+  reason_code?: string
+  next_action?: string
+  command?: string
+  params?: Record<string, string>
 }
 
 export interface HostDiagIssue {
@@ -112,11 +135,13 @@ export interface HostDiagnostics {
   primary_issue?: HostDiagIssue
   notes?: HostDiagIssue[]
   items: HostDiagItem[]
+  readiness?: HostReadinessItem[]
 }
 
 export interface HerdrInstallStatus {
   available: boolean
   bundled_version?: string
+  target?: string
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string
@@ -223,7 +248,7 @@ export interface SessionPreview {
 
 // What to open on a host (see the picker).
 export interface OpenChoice {
-  kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new'
+  kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new' | 'auto_new'
   name?: string
   session_id?: string
   tmux_socket?: string
@@ -819,6 +844,7 @@ export interface HerdrSummary {
   fg_input_seq?: number
   lost?: boolean // the gateway lost herdr after this: it is what was so then
   lost_at?: number // (unix ms) when the current disconnect began
+  lost_reason?: string // optional reason (e.g. "streamlocal_prohibited")
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
   keys_unknown?: boolean // not read (yet, or it failed): the panel presses none of herdr's keys
 }

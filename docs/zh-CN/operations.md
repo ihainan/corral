@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:235979614e0c -->
+<!-- i18n-source: docs/operations.md sha256:623f1ebe5676 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南

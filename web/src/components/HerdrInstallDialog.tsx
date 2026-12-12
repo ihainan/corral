@@ -12,6 +12,7 @@ import {
   herdrErrorKey,
   herdrStepIndex,
   herdrStepLabelKey,
+  shouldShowHerdrPollWarning,
   submitHerdrInstallRequest,
 } from '../terminal/herdrInstallLogic'
 
@@ -20,6 +21,7 @@ export interface HerdrInstallDialogProps {
   hostName: string
   auth?: 'password' | 'key' | 'ask'
   hostTarget?: string
+  expectedVersion?: number
   onInstalled?: (status: HerdrInstallStatus) => void
   onOpenHerdr?: () => void
   onClose: () => void
@@ -34,12 +36,15 @@ export function HerdrInstallDialog({
   hostName,
   auth,
   hostTarget,
+  expectedVersion,
   onInstalled,
   onOpenHerdr,
   onClose,
 }: HerdrInstallDialogProps) {
   const [status, setStatus] = useState<HerdrInstallStatus | null>(null)
   const [loadErr, setLoadErr] = useState('')
+  const [pollFailCount, setPollFailCount] = useState(0)
+  const [reloadingStatus, setReloadingStatus] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [forceConfirm, setForceConfirm] = useState(false)
   const [needPassword, setNeedPassword] = useState(auth === 'ask')
@@ -72,18 +77,26 @@ export function HerdrInstallDialog({
     onInstalledRef.current?.(next)
   }, [])
 
-  const fetchStatus = useCallback(async () => {
-    try {
-      const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
-      if (!mountedRef.current) return
-      setLoadErr('')
-      setStatus(st)
-      notifyIfSucceeded(st)
-    } catch (e) {
-      if (!mountedRef.current) return
-      setLoadErr(errorText(e))
-    }
-  }, [hostId, notifyIfSucceeded])
+  const fetchStatus = useCallback(
+    async (opts?: { manual?: boolean }) => {
+      if (opts?.manual) setReloadingStatus(true)
+      try {
+        const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+        if (!mountedRef.current) return
+        setLoadErr('')
+        setPollFailCount(0)
+        setStatus(st)
+        notifyIfSucceeded(st)
+      } catch (e) {
+        if (!mountedRef.current) return
+        setLoadErr(errorText(e))
+        setPollFailCount((n) => n + 1)
+      } finally {
+        if (opts?.manual && mountedRef.current) setReloadingStatus(false)
+      }
+    },
+    [hostId, notifyIfSucceeded],
+  )
 
   // Load current status on mount so returning mid-install or after completion
   // immediately displays live progress or the final result.
@@ -91,6 +104,7 @@ export function HerdrInstallDialog({
     notifiedOpRef.current = ''
     setStatus(null)
     setLoadErr('')
+    setPollFailCount(0)
     setForceConfirm(false)
     setPassword('')
     setPasswordErr('')
@@ -125,7 +139,11 @@ export function HerdrInstallDialog({
         verifyFirstUse: true,
         keepCorrald: opts?.keepCorrald,
         clearPassword: () => setPassword(''),
-        post: (body) => api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body),
+        post: (body) =>
+          api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, {
+            ...body,
+            ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+          }),
       })
       if (!mountedRef.current) return
       if (next.error === 'host_key_changed') setKeepCorrald(true)
@@ -168,7 +186,9 @@ export function HerdrInstallDialog({
     }
   }
 
+  const effectiveTarget = status?.target || hostTarget
   const view = classifyHerdrInstallView(status, { forceConfirm, loadFailed: !!loadErr })
+  const showPollWarn = view === 'running' && shouldShowHerdrPollWarning(pollFailCount)
   const bundledVersion = status?.bundled_version || HERDR_MIN_VERSION
   const stepInfo = herdrStepIndex(status?.step)
   const stepText = t('herdrInstall.stepCounter', {
@@ -193,7 +213,7 @@ export function HerdrInstallDialog({
               ? t('herdrInstall.unavailableTitle')
               : view === 'hostkey'
                 ? t(isFirstHostKey ? 'hostkey.firstTitle' : 'hostkey.title')
-                : view === 'error'
+                : view === 'error' || view === 'load_error'
                   ? t('herdrInstall.failedTitle')
                   : t('herdrInstall.title')
 
@@ -204,7 +224,7 @@ export function HerdrInstallDialog({
       <ShieldCheck size={18} />
     ) : view === 'conflict' || view === 'hostkey' ? (
       <ShieldAlert size={18} />
-    ) : view === 'error' || view === 'unsupported' || view === 'unavailable' ? (
+    ) : view === 'error' || view === 'load_error' || view === 'unsupported' || view === 'unavailable' ? (
       <TriangleAlert size={18} />
     ) : view === 'running' ? (
       <Loader2 size={18} className="herdr-install-spin" />
@@ -215,15 +235,15 @@ export function HerdrInstallDialog({
   const tone =
     view === 'conflict' || (view === 'hostkey' && !isFirstHostKey) || view === 'unsupported' || view === 'unavailable'
       ? 'warn'
-      : view === 'error'
+      : view === 'error' || view === 'load_error'
         ? 'danger'
         : undefined
 
   const passwordSection = needPassword ? (
     <div className="herdr-install-pw">
       <p className="hint">
-        {hostTarget
-          ? t('connect.passwordBody', { target: hostTarget })
+        {effectiveTarget
+          ? t('connect.passwordBody', { target: effectiveTarget })
           : t('herdrInstall.askPasswordHint')}
       </p>
       <Field label={t('host.password')} htmlFor="herdr-install-pw" error={passwordErr}>
@@ -279,13 +299,34 @@ export function HerdrInstallDialog({
     >
       <Dialog
         title={title}
-        sub={hostName}
+        sub={effectiveTarget ? `${hostName} (${effectiveTarget})` : hostName}
         icon={icon}
         tone={tone}
         onClose={onClose}
         className="herdr-install-dialog"
       >
         {view === 'loading' && <p className="loading">{t('common.loading')}</p>}
+
+        {view === 'load_error' && (
+          <>
+            <p className="lead herdr-install-err-body" role="alert">
+              {loadErr || t('herdrInstall.loadStatusFailed')}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={reloadingStatus}>
+                {t('common.close')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={reloadingStatus}
+                onClick={() => void fetchStatus({ manual: true })}
+              >
+                {reloadingStatus ? t('common.loading') : t('herdrInstall.reloadStatus')}
+              </button>
+            </div>
+          </>
+        )}
 
         {view === 'unavailable' && (
           <>
@@ -337,6 +378,11 @@ export function HerdrInstallDialog({
                   style={{ width: `${Math.round((stepInfo.current / stepInfo.total) * 100)}%` }}
                 />
               </div>
+              {showPollWarn && (
+                <p className="herdr-install-err-body" role="alert">
+                  {t('herdrInstall.pollFailed')}
+                </p>
+              )}
               <p className="hint">{t('herdrInstall.backgroundNote')}</p>
             </div>
             <div className="dialog-actions">

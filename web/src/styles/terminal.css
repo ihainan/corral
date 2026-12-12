@@ -4309,7 +4309,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-none-box {
   margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r);
   background: var(--bg-subtle); color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  display: flex; flex-direction: column; gap: 8px;
 }
+.new-agent-none-box > p { margin: 0; }
 .new-agent-err {
   margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);
