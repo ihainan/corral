@@ -2805,6 +2805,20 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	}
 	roundBeforePress := s.paneRound(sess.ID, pane)
+	errHerdrAlertGone := errors.New("herdr alert gone")
+	// verifyFinalHerdrInstance re-verifies the bound notification instance (via
+	// still, which checks alert currency, herdr snapshot state_change_seq, and
+	// Claude pending tool_use ID) or the initially-seen Claude tool_use ID on
+	// the final live screen right before pressing Enter or a digit key.
+	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull string) error {
+		if still != nil && !still(pctx, reReader, afterFull) {
+			return errHerdrAlertGone
+		}
+		// Every final submit re-locates the foreground Claude process and
+		// re-checks the pending instance: a screen-only check would let the
+		// keys answer the next identical prompt (a new tool_use id).
+		return s.reverifyClaudeBeforeFinalSubmit(pctx, sess, socket, pane, afterFull, verifiedClaude, true)
+	}
 	if text != "" {
 		// Re-read the live screen right before sending text + Enter and verify
 		// the prompt subject / semantic state / screen digest did not change
@@ -2875,7 +2889,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		// convo.PressMenuEnterFor verifier (never allowing an empty target):
 		// send arrow keys first (if any), pause briefly for repaint, dial the
 		// Enter connection BEFORE the final check, re-read the live screen, and
-		// verify prompt subject + highlighted option + Claude instance before
+		// verify prompt subject + highlighted option + pending instance before
 		// pressing Enter.
 		moved := len(keys) > 1
 		if moved {
@@ -2917,14 +2931,12 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					if verifiedClaude.required && (moved || verifiedClaude.relSubagentID != "") {
-						if verr := s.reverifyClaudeBeforeFinalSubmit(pctx, sess, socket, pane, afterFull, verifiedClaude, moved); verr != nil {
-							if moved && enterTyper != nil {
-								enterTyper.Close()
-								enterTyper = nil
-							}
-							return "", verr
+					if verr := verifyFinalHerdrInstance(pctx, reReader, afterFull); verr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
 						}
+						return "", verr
 					}
 					return afterFull, nil
 				},
@@ -2939,6 +2951,18 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			)
 			if moved && enterTyper != nil {
 				enterTyper.Close()
+			}
+			if errors.Is(err, errHerdrAlertGone) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "alert_gone", sentN, []byte(fullShown))
+				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+				return
 			}
 			if errors.Is(err, errClaudeFinalVerifyFailed) {
 				sentN := 0
@@ -2982,8 +3006,8 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	} else if convo.IsMenuDigitKeys(keys) {
 		// Re-read the live screen right before pressing a single digit key and
-		// verify the prompt subject, cursor state, printed digit option, and
-		// released-subagent instance still match fullShown/menuWant.
+		// verify the prompt subject, cursor state, printed digit option and the
+		// pending (or released-subagent) instance still match fullShown/menuWant.
 		err = convo.PressMenuDigitFor(
 			ctx,
 			agentKind,
@@ -3000,10 +3024,8 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				if rerr != nil {
 					return "", convo.ErrMenuUnreadable
 				}
-				if verifiedClaude.required && verifiedClaude.relSubagentID != "" {
-					if verr := s.reverifyClaudeBeforeFinalSubmit(pctx, sess, socket, pane, afterFull, verifiedClaude, false); verr != nil {
-						return "", verr
-					}
+				if verr := verifyFinalHerdrInstance(pctx, reReader, afterFull); verr != nil {
+					return "", verr
 				}
 				return afterFull, nil
 			},
@@ -3011,6 +3033,14 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				return typer.SendKeys(pctx, pane, keys)
 			},
 		)
+		if errors.Is(err, errHerdrAlertGone) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
+			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
 		if errors.Is(err, errClaudeFinalVerifyFailed) {
 			recordRefusal("before_key", "instance_changed", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{

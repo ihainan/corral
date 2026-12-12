@@ -98,6 +98,12 @@ const (
 	// as 2.1.340 auto-mode parse-check / countdown dialogs in short panes) so
 	// gateways route TopClipped prompts over sem: only when supported.
 	FeatureReplySemanticGateClipped = "reply_semantic_gate_clipped"
+	// FeatureReplyMenuVerify indicates the daemon enforces the updated host-side
+	// final menu verification: re-reading and verifying prompt subject, option
+	// label, and checkbox state before sending single-digit or Enter menu
+	// replies, re-reading before Claude multi-select digit toggles, and parsing
+	// scrolled/gapped Claude menus.
+	FeatureReplyMenuVerify = "reply_menu_verify"
 	// FeaturePermissionHook indicates the daemon supports structured Claude Code
 	// PermissionRequest hooks (`corrald hook permission-request`,
 	// permission.register / permission.list / permission.decide, and
@@ -120,7 +126,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

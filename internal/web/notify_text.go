@@ -923,37 +923,81 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		break
 	}
 
+	hasAskDescCue := false
+	for i := end; i < len(lines); i++ {
+		low := strings.ToLower(lines[i])
+		if strings.Contains(low, "to navigate") || strings.Contains(low, "space to toggle") {
+			hasAskDescCue = true
+			break
+		}
+	}
 	var menu []waitChoice
+	var pendingCont []string
 	marked, start := 0, end
+	isContLine := func(l string) bool {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.Contains(l, "❯") || convo.IsRuleLine(l) || convo.IsBoxLine(l) || isHintOrStatus(agent, l) || convo.IsStatusFooterLine(l) {
+			return false
+		}
+		return true
+	}
 	for i := end - 1; i >= 0; i-- {
 		m := waitMenuLine.FindStringSubmatch(lines[i])
 		if m == nil {
-			// Allow deeply-indented AskUserQuestion option descriptions strictly
-			// sandwiched between sequential numbered options (e.g. option 1 desc
-			// above option 2).
-			if len(menu) > 0 {
-				nextNum, _ := strconv.Atoi(menu[0].key)
-				if nextNum > 1 && strings.HasPrefix(lines[i], "    ") && !strings.Contains(lines[i], "❯") &&
-					!convo.IsRuleLine(lines[i]) && !convo.IsBoxLine(lines[i]) && !isHintOrStatus(agent, lines[i]) {
+			if isContLine(lines[i]) {
+				indented := strings.HasPrefix(lines[i], "   ") || strings.HasPrefix(lines[i], "\t")
+				if len(menu) > 0 {
+					nextNum, _ := strconv.Atoi(menu[0].key)
+					if nextNum > 1 {
+						hasPrevOpt := false
+						for j := i - 1; j >= 0 && i-j <= 6; j-- {
+							if pm := waitMenuLine.FindStringSubmatch(lines[j]); pm != nil {
+								pn, _ := strconv.Atoi(pm[2])
+								hasPrevOpt = pn == nextNum-1
+								break
+							}
+							if !isContLine(lines[j]) {
+								break
+							}
+							if indented && !(strings.HasPrefix(lines[j], "   ") || strings.HasPrefix(lines[j], "\t")) {
+								break
+							}
+							if !indented && (hasAskDescCue || strings.HasSuffix(strings.TrimSpace(lines[j]), "?") || strings.HasSuffix(strings.TrimSpace(lines[j]), "？")) {
+								break
+							}
+						}
+						if hasPrevOpt && (indented || (!hasAskDescCue && !strings.HasSuffix(strings.TrimSpace(lines[i]), "?") && !strings.HasSuffix(strings.TrimSpace(lines[i]), "？"))) {
+							pendingCont = append([]string{strings.TrimSpace(lines[i])}, pendingCont...)
+							continue
+						}
+					}
+				} else if indented {
+					// Continuation/description lines immediately below the last option.
 					hasPrevOpt := false
 					for j := i - 1; j >= 0 && i-j <= 6; j-- {
-						if pm := waitMenuLine.FindStringSubmatch(lines[j]); pm != nil {
-							pn, _ := strconv.Atoi(pm[2])
-							hasPrevOpt = pn == nextNum-1
+						if waitMenuLine.MatchString(lines[j]) {
+							hasPrevOpt = true
 							break
 						}
-						if !strings.HasPrefix(lines[j], "    ") || strings.Contains(lines[j], "❯") {
+						if !isContLine(lines[j]) || !(strings.HasPrefix(lines[j], "   ") || strings.HasPrefix(lines[j], "\t")) {
 							break
 						}
 					}
 					if hasPrevOpt {
+						pendingCont = append([]string{strings.TrimSpace(lines[i])}, pendingCont...)
 						continue
 					}
 				}
 			}
 			break
 		}
-		menu = append([]waitChoice{{key: m[2], label: m[3]}}, menu...)
+		lbl := m[3]
+		if len(pendingCont) > 0 && !hasAskDescCue {
+			parts := append([]string{lbl}, pendingCont...)
+			lbl = strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+		}
+		pendingCont = nil
+		menu = append([]waitChoice{{key: m[2], label: lbl}}, menu...)
 		if m[1] != "" {
 			marked++
 		}
@@ -982,6 +1026,23 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		// No selectable menu: do NOT echo the last 3 lines. Strip input box /
 		// status bars and only accept a trailing genuine question sentence.
 		return fallbackQuestionOnly(agent, lines)
+	}
+
+	// Reconcile parsed menu labels against convo.ParseChoiceMenuFor so wrapped
+	// option labels (including agent-specific hyphen/soft-wrap joins) match the
+	// exact canonical option text verified by ResolveMenuDigitTarget.
+	if pm, ok := convo.ParseChoiceMenuFor(agent, plain); ok && pm.Kind == "numbered" {
+		byNum := make(map[string]string, len(pm.Options))
+		for _, o := range pm.Options {
+			if o.Number > 0 && !o.IsSubmit {
+				byNum[strconv.Itoa(o.Number)] = o.Label
+			}
+		}
+		for i := range menu {
+			if fullLbl, found := byNum[menu[i].key]; found && strings.TrimSpace(fullLbl) != "" {
+				menu[i].label = fullLbl
+			}
+		}
 	}
 
 	hasUpScroll := false

@@ -20,8 +20,6 @@
   "cursor": 1,
   "skip": [
     "menu_ts",
-    "menu_enter",
-    "prompt_semantic",
     "convo_panel_go",
     "convo_panel_awk",
     "screen_helpers",
@@ -29,8 +27,6 @@
   ],
   "skip_reasons": {
     "menu_ts": "partial scrolled menu with gap between option 2 and 5. Chat about this is handled exclusively by askScreen.ts against the session log",
-    "menu_enter": "partial scrolled menu with gap between option 2 and 5. Chat about this is rejected by menu_enter (requires complete 1..N menu)",
-    "prompt_semantic": "partial scrolled question without tab bar/question header and with option gap 2->5 is intentionally rejected by prompt_semantic",
     "convo_panel_go": "askDialogBounds requires visible tab bar and complete 1..N options without scroll-arrow prefix (↓ 2.); scrolled screens safely hash full viewport",
     "convo_panel_awk": "steadyAwk mirrors askDialogBounds and hashes full viewport on scrolled partial screens",
     "screen_helpers": "corrald screen_helpers mirrors askDialogBounds and hashes full viewport on scrolled partial screens",

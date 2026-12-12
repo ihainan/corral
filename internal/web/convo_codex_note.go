@@ -94,13 +94,17 @@ func codexPlanPrompt(screen string) bool {
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
-	for i := end - 1; i >= 0 && end-i <= 12; i-- {
+	for i := end - 1; i >= 0 && end-i <= 24; i-- {
 		if !codexMenuChoice.MatchString(lines[i]) {
 			continue
 		}
 		top := i // (the menu's first choice: the marked one may be any)
-		for top > 0 && codexMenuNext.MatchString(lines[top-1]) {
-			top--
+		for {
+			prev := codexPrevMenuOption(lines, top)
+			if prev < 0 {
+				break
+			}
+			top = prev
 		}
 		for j := top - 1; j >= 0 && top-j <= 3; j-- {
 			if strings.TrimSpace(lines[j]) == "Implement this plan?" {

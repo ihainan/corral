@@ -1031,7 +1031,7 @@ func TestReplyMenuTargetForScreenDigitReviewFixes(t *testing.T) {
 		t.Fatalf("numeric-prefix match = (%q, %q, %v), want (1. 2. Canary, \"\", true)", got, code, ok)
 	}
 
-	// 2. Scrolled Claude multi-select slice (Item 5): visible 2..4 + Next allowed for digit, rejected for Enter.
+	// 2. Scrolled Claude multi-select slice (Review3 #4): visible 2..4 + Next allowed for both digit and Enter.
 	multiBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -1043,8 +1043,8 @@ func TestReplyMenuTargetForScreenDigitReviewFixes(t *testing.T) {
 	if got, code, _, ok := replyMenuTargetForScreen("claude", scrolled, scrollDig, []string{"2"}, "Export"); !ok || code != "" || got != "2. [ ] Export" {
 		t.Fatalf("scrolled claude digit 2 = (%q, %q, %v), want (2. [ ] Export, \"\", true)", got, code, ok)
 	}
-	if _, code, _, ok := replyMenuTargetForScreen("claude", scrolled, scrollDig, []string{"enter"}, "Export"); ok || code != "menu_unreadable" {
-		t.Fatalf("scrolled claude enter must stay strict = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	if got, code, _, ok := replyMenuTargetForScreen("claude", scrolled, scrollDig, []string{"enter"}, "[ ] Export"); !ok || code != "" || got != "2. [ ] Export" {
+		t.Fatalf("scrolled claude enter = (%q, %q, %v), want (2. [ ] Export, \"\", true)", got, code, ok)
 	}
 
 	// 3. Antigravity soft-wrapped option label (Item 6): ignores whitespace split across rows.

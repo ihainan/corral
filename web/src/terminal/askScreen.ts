@@ -16,6 +16,7 @@ import {
   isPreviewCutLine,
   isRuleLine,
   isScrollHint,
+  isStatusFooterLine,
   stripBar,
 } from './screenDecor'
 
@@ -789,8 +790,80 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
   const asks = lines.findLastIndex((l) => /Would you like to proceed\?|Claude wants to exit plan mode/.test(l))
   if (asks >= 0 && !lines.slice(asks + 1).some((l) => /\?\s*$/.test(l)) && lines.slice(0, asks + 1).some((l) => /Ready to code\?|Exit plan mode\?/.test(l))) {
     const after = lines.slice(asks + 1)
-    const opts = options(after)
-    const last = after.findLastIndex((l) => optionLine.test(besideAt(l)))
+    const opts: ScreenOption[] = []
+    let last = -1
+    let lastHead = 0
+    let inCont = false
+    const claudePlanHeadRe = /^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+(?:\[[ ✔]\]\s+)?/
+    for (let i = 0; i < after.length; i++) {
+      const left = besideAt(after[i])
+      const m = optionLine.exec(left)
+      if (m) {
+        opts.push({ n: Number(m[2]), label: m[4], cursor: !!m[1], ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}) })
+        last = i
+        lastHead = claudePlanHeadRe.exec(left)?.[0].length ?? 3
+        inCont = true
+        continue
+      }
+      if (!inCont || opts.length === 0) continue
+      if (
+        isBlankLine(left) ||
+        isRuleLine(left) ||
+        isBoxLine(left) ||
+        isScrollHint(left) ||
+        isAskKeyHintLine(left) ||
+        isStatusFooterLine(left) ||
+        isPreviewCutLine(left) ||
+        left.includes('❯')
+      ) {
+        inCont = false
+        continue
+      }
+      const part = left.trim()
+      if (!part) {
+        inCont = false
+        continue
+      }
+      if (i + 1 < after.length) {
+        const nextTrim = besideAt(after[i + 1]).trim()
+        if (nextTrim && (isAskKeyHintLine(`${part} ${nextTrim}`) || isAskKeyHintLine(`${part}${nextTrim}`))) {
+          inCont = false
+          continue
+        }
+      }
+      const lead = /^\s*/.exec(left)?.[0].length ?? 0
+      const minIndent = Math.min(3, lastHead)
+      let betweenNext = false
+      if (lead < minIndent) {
+        const wantNext = opts[opts.length - 1].n + 1
+        for (let j = i + 1; j < after.length; j++) {
+          const nj = besideAt(after[j])
+          if (
+            isBlankLine(nj) ||
+            isRuleLine(nj) ||
+            isBoxLine(nj) ||
+            isScrollHint(nj) ||
+            isAskKeyHintLine(nj) ||
+            isStatusFooterLine(nj) ||
+            isPreviewCutLine(nj)
+          ) {
+            break
+          }
+          const nm = optionLine.exec(nj)
+          if (nm) {
+            betweenNext = Number(nm[2]) === wantNext
+            break
+          }
+        }
+      }
+      if (lead >= minIndent || betweenNext) {
+        const cur = opts[opts.length - 1]
+        cur.label = `${cur.label} ${part}`.replace(/\s+/g, ' ').trim()
+        last = i
+        continue
+      }
+      inCont = false
+    }
     const tail = checkDecorativeTail(after.slice(last + 1))
     if (whole(opts) && tail.ok) return { screen: { kind: 'plan', options: opts } }
     if (!whole(opts)) {

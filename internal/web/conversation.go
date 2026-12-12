@@ -7725,6 +7725,10 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			semAvailable = false
 			sshForceFallback = true
 		}
+		if semAvailable && (convo.IsMenuDigitKeys(b.Keys) || (hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.Scrolled)) && !s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify) {
+			semAvailable = false
+			sshForceFallback = true
+		}
 		if semAvailable {
 			if semEntry, hasSem := cachedSemEntry, hadSemCache; hasSem && semEntry.sem != nil {
 				useSem = true
@@ -7954,6 +7958,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				return logMatch.ID, true
 			}
 			var cachedSem *convo.PromptSemantic
+			var verifiedLiveSem *convo.PromptSemantic
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
@@ -8031,6 +8036,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						if !ok {
 							return
 						}
+						verifiedLiveSem = liveSem
 						verifiedLiveContentHash = liveSem.ContentHash
 						if resolvedID != "" {
 							semInstanceID = resolvedID
@@ -8078,60 +8084,77 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				return
 			}
 			if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && verifiedInstance {
-				expectedInstID := semInstanceID
-				expectedContentHash := verifiedLiveContentHash
-				expectedCachedSem := cachedSem
-				expectedLogPath := fallbackLogPath
-				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
-					finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
-					if !parsed {
-						if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
-							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-						}
-						return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
+				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
+					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
+					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
+				if canUpgradeToSem {
+					semExpected = verifiedLiveSem
+					semLogPath = fallbackLogPath
+					semPromptKind = string(verifiedLiveSem.Kind)
+					semPromptTool = verifiedLiveSem.ToolName
+					replyPromptStruct = verifiedLiveSem
+					replyPromptRegion = verifiedLiveSem.RegionText
+					gate = "sem:" + verifiedLiveSem.ContentHash + ":" + verifiedLiveSem.StateHash + ":" + hex.EncodeToString([]byte(semInstanceID))
+					if keysHasEnter(b.Keys) && menuWant != "" {
+						gate += ":" + hex.EncodeToString([]byte(menuWant))
 					}
-					checkSem := finalSem
-					if expectedCachedSem != nil && expectedCachedSem.ContentHash == finalSem.ContentHash {
-						checkSem = expectedCachedSem
-					}
-					if strings.TrimSpace(checkSem.AgentType) != "" {
-						match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, checkSem)
-						if match.Status != convo.InstanceOK {
-							detail := "instance_not_found"
-							if match.Status == convo.InstanceAmbiguous {
-								detail = "multiple_candidates"
+					replyGateForLog = "sem"
+				} else {
+					expectedInstID := semInstanceID
+					expectedContentHash := verifiedLiveContentHash
+					expectedCachedSem := cachedSem
+					expectedLogPath := fallbackLogPath
+					sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
+						finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
+						if !parsed {
+							if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
+								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
 							}
-							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
 						}
-						if expectedInstID != "" && match.ID != expectedInstID {
-							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+						checkSem := finalSem
+						if expectedCachedSem != nil && expectedCachedSem.ContentHash == finalSem.ContentHash {
+							checkSem = expectedCachedSem
 						}
-					} else {
-						logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, checkSem, expectedInstID)
-						if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
-							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-						}
-						if mismatch {
-							return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
-						}
-						if logMatch.Status == convo.InstanceAnswered {
-							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-						}
-						if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
-							detail := "instance_not_found"
-							switch logMatch.Status {
-							case convo.InstanceAmbiguous:
-								detail = "multiple_candidates"
-							case convo.InstanceLogUnreadable:
-								detail = "log_unreadable"
+						if strings.TrimSpace(checkSem.AgentType) != "" {
+							match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, checkSem)
+							if match.Status != convo.InstanceOK {
+								detail := "instance_not_found"
+								if match.Status == convo.InstanceAmbiguous {
+									detail = "multiple_candidates"
+								}
+								return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
 							}
-							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							if expectedInstID != "" && match.ID != expectedInstID {
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+						} else {
+							logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, checkSem, expectedInstID)
+							if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+							if mismatch {
+								return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
+							}
+							if logMatch.Status == convo.InstanceAnswered {
+								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							}
+							if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
+								detail := "instance_not_found"
+								switch logMatch.Status {
+								case convo.InstanceAmbiguous:
+									detail = "multiple_candidates"
+								case convo.InstanceLogUnreadable:
+									detail = "log_unreadable"
+								}
+								return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							}
 						}
+						if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
+							return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
+						}
+						return nil
 					}
-					if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
-						return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
-					}
-					return nil
 				}
 			}
 		}

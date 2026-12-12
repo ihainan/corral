@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -1156,5 +1157,156 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	mustStatus(t, r, 200, "agy pane widened reflow between reads")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "2" {
 		t.Fatalf("agy reflow typed = %v, want single key 2", got)
+	}
+}
+
+func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
+	// Review3 #8: Widening an agy pane causes herdr's 60-line capture to expose
+	// an extra line of earlier output above the prompt header; both single-digit
+	// and Enter replies MUST still succeed.
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-direct",
+		"ory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	wideWithOld := strings.Join([]string{
+		"Built 14 targets in 2.3s.",
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-directory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+
+	for _, tc := range []struct {
+		name   string
+		keys   []string
+		choice string
+	}{
+		{"digit", []string{"2"}, "Always allow /work/long-directory/bin/tool"},
+		{"enter", []string{"enter"}, "Allow once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			hd := newFakeHerdr(t)
+			hd.setScreen(narrow)
+			base, id := herdrReplyEnv(t, h, admin, hd)
+			h.srv.herdrSocks.setServer(id, "k-agy-oldout-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
+				return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
+			}, nil)
+
+			digNarrow, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+			var reads atomic.Int32
+			hd.mu.Lock()
+			hd.onRead = func(string) string {
+				if reads.Add(1) == 1 {
+					return narrow
+				}
+				return wideWithOld
+			}
+			hd.mu.Unlock()
+
+			r := admin.do("POST", base+"reply", map[string]any{
+				"digest": digNarrow,
+				"keys":   tc.keys,
+				"choice": tc.choice,
+			})
+			mustStatus(t, r, 200, "agy pane widened exposing old output above prompt")
+			if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != tc.keys[0] {
+				t.Fatalf("agy %s typed = %v, want key %s", tc.name, got, tc.keys[0])
+			}
+		})
+	}
+}
+
+func TestHerdrAlertQuickReplyRefusesSwappedIdenticalInstanceOnFinalRead(t *testing.T) {
+	// Review3 #1: First `pwd` approval (toolu_pwd_1) passes the initial still()
+	// check; before the final pre-key re-read it is answered in the terminal and
+	// replaced by an identical-looking second `pwd` approval (toolu_pwd_2).
+	// The final pre-key check MUST re-verify the bound instance ID and refuse 410.
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────",
+		"Bash command",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	hd.setScreen(pwdScreen)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	h.srv.herdrSocks.setServer(id, "k-pwd-inst", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked}}}, time.Now()
+	}, nil)
+
+	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	tag := waitTagPrefix(id) + "w1-p1"
+
+	var logMu sync.Mutex
+	curLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_pwd_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	var logReads atomic.Int32
+	notifyTimingMu.Lock()
+	prevLogHook := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		n := logReads.Add(1)
+		logMu.Lock()
+		defer logMu.Unlock()
+		// After the initial still() check (call 1), simulate terminal answering
+		// toolu_pwd_1 and Claude showing an identical second `pwd` approval toolu_pwd_2.
+		if n == 2 {
+			curLog += `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_pwd_1","content":"/work"}]}}` + "\n" +
+				`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_pwd_2","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		}
+		return []byte(curLog), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = prevLogHook
+		notifyTimingMu.Unlock()
+	})
+
+	w1 := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag:        tag,
+		wait:       w1,
+		user:       me,
+		session:    id,
+		pane:       "w1:p1",
+		agent:      "claude",
+		digest:     dig,
+		token:      "tok-pwd-final-swap",
+		keys:       map[string]bool{"1": true, "2": true},
+		choices:    map[string]string{"1": "Yes", "2": "No"},
+		instanceID: "toolu_pwd_1",
+		promptKind: string(convo.PromptKindClaudePermission),
+		promptTool: "Bash command",
+		logPath:    "/tmp/claude-pwd.jsonl",
+	}, func() bool { return true })
+
+	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-pwd-final-swap", "key": "1"})
+	mustStatus(t, r, 410, "swapped identical pwd instance on final read must return 410 alert_gone")
+	if got := hd.typed(); len(got) != 0 {
+		t.Fatalf("swapped identical pwd instance must not type keys, got %v", got)
+	}
+	if logReads.Load() < 2 {
+		t.Fatalf("expected at least 2 instance log checks (initial + final), got %d", logReads.Load())
 	}
 }

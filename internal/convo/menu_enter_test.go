@@ -1079,12 +1079,13 @@ func TestResolveMenuDigitTargetScrolledSlice(t *testing.T) {
 		t.Fatalf("scrolled digit 5 Next err = %v, want ErrMenuUnreadable", err)
 	}
 
-	// Strict "starts at 1" protection is preserved for ParseChoiceMenuFor and Enter path.
-	if m, ok := ParseChoiceMenuFor("claude", scrolled); ok {
-		t.Fatalf("ParseChoiceMenuFor must still reject scrolled slice not starting at 1, got %+v", m)
+	// Review3 #4: Scrolled slice with real menu features (checkboxes, scroll hint,
+	// Next, footer) is ALSO accepted by ParseChoiceMenuFor and ResolveMenuEnterTarget.
+	if m, ok := ParseChoiceMenuFor("claude", scrolled); !ok || len(m.Options) != 4 {
+		t.Fatalf("ParseChoiceMenuFor on scrolled slice with menu features = (%+v, %v), want 4 options", m, ok)
 	}
-	if _, err := ResolveMenuEnterTarget("claude", scrolled, []string{"enter"}, "Export"); !errors.Is(err, ErrMenuUnreadable) {
-		t.Fatalf("ResolveMenuEnterTarget on scrolled slice err = %v, want ErrMenuUnreadable", err)
+	if got, err := ResolveMenuEnterTarget("claude", scrolled, []string{"enter"}, "[ ] Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("ResolveMenuEnterTarget on scrolled slice = (%q, %v), want (2. [ ] Export, nil)", got, err)
 	}
 
 	// Earlier stale numbered output above the scrolled menu must NOT be mistaken for the menu.
@@ -1562,5 +1563,323 @@ func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
 		func(context.Context) error { sent++; return nil },
 	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
 		t.Fatalf("PressMenuDigitFor ambiguous reflow = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+}
+
+func TestClaudePlanWrappedLabelChoiceVerification(t *testing.T) {
+	narrowPlan := strings.Join([]string{
+		"Ready to code?",
+		"",
+		"Would you like to proceed?",
+		"❯ 1. Yes, clear context and",
+		"     auto-accept edits",
+		"  2. Yes, auto-accept edits",
+		"  3. Yes, manually approve edits",
+		"  4. Tell Claude what to",
+		"     change",
+		"",
+		"ctrl+g to edit in Vim · /work/demo/plan.md",
+	}, "\n")
+	fullChoice := "Yes, clear context and auto-accept edits"
+	firstLineOnly := "Yes, clear context and"
+
+	if got, err := ResolveMenuDigitTarget("claude", narrowPlan, []string{"1"}, fullChoice); err != nil || got != "1. "+fullChoice {
+		t.Fatalf("ResolveMenuDigitTarget full wrapped label = (%q, %v)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", narrowPlan, []string{"1"}, firstLineOnly); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuDigitTarget first-line-only err = %v, want ErrMenuUnreadable", err)
+	}
+	sem, ok := ParseClaudePromptSemantic(narrowPlan)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic failed on narrow wrapped Claude plan")
+	}
+	if got, err := ResolveSemanticDigitTarget(sem, []string{"1"}, fullChoice); err != nil || got != "1. "+fullChoice {
+		t.Fatalf("ResolveSemanticDigitTarget full wrapped label = (%q, %v)", got, err)
+	}
+	if _, err := ResolveSemanticDigitTarget(sem, []string{"1"}, firstLineOnly); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveSemanticDigitTarget first-line-only err = %v, want ErrMenuUnreadable", err)
+	}
+}
+
+func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-direct",
+		"ory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	wideWithOldOutput := strings.Join([]string{
+		"Built 14 targets in 2.3s.",
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-directory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+
+	wantDigit, err := ResolveMenuDigitTarget("agy", narrow, []string{"2"}, "Always allow /work/long-directory/bin/tool")
+	if err != nil {
+		t.Fatalf("ResolveMenuDigitTarget narrow err = %v", err)
+	}
+	sent := 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"agy",
+		narrow,
+		[]string{"2"},
+		wantDigit,
+		func(context.Context) (string, error) { return wideWithOldOutput, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuDigitFor agy widened+oldOutput = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"agy",
+		narrow,
+		"1. Allow once",
+		false,
+		func(context.Context) (string, error) { return wideWithOldOutput, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor agy widened+oldOutput = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+
+	// Changing the actual command inside the prompt MUST still be refused.
+	wideChangedCmd := strings.Replace(wideWithOldOutput, "--check", "--force", 1)
+	sent = 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"agy",
+		narrow,
+		[]string{"2"},
+		wantDigit,
+		func(context.Context) (string, error) { return wideChangedCmd, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor agy changed command = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// Ruled agy prompt with extra old output above the rule also succeeds.
+	ruledNarrow := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Run this command?",
+		"   /work/demo/scripts/run-",
+		"   checks.sh",
+		"",
+		" › 1. Yes, run",
+		"      command",
+		"   2. No, cancel",
+		"",
+		"esc to cancel",
+	}, "\n")
+	ruledWide := strings.Join([]string{
+		"Previous step output line 1",
+		"Previous step output line 2",
+		"────────────────────────────────────────────────────────────",
+		" Run this command?",
+		"   /work/demo/scripts/run-checks.sh",
+		"",
+		" › 1. Yes, run command",
+		"   2. No, cancel",
+		"",
+		"esc to cancel",
+	}, "\n")
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"agy",
+		ruledNarrow,
+		"1. Yes, run command",
+		false,
+		func(context.Context) (string, error) { return ruledWide, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor ruled agy widened+oldOutput = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+}
+
+func TestScrolledMultiSelectEnterAndGappedSingleSelect(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	// 1. Scrolled Claude multi-select (showing 2..4) with cursor on Next -> Enter accepted by both parsers.
+	rawBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrolledNext := strings.Replace(
+		string(rawBytes),
+		"  ❯ 1. [✔] Search\n           Full-text search\n    2. ",
+		"  ↑ 2. ",
+		1,
+	)
+	scrolledNext = strings.Replace(scrolledNext, "       Next", "  ❯    Next", 1)
+	scrolledNext = strings.Replace(scrolledNext, "  ↑/↓ to navigate", "  ↑ 1 more line\n  ↑/↓ to navigate", 1)
+
+	if got, err := ResolveMenuEnterTarget("claude", scrolledNext, []string{"enter"}, ""); err != nil || got != "Next" {
+		t.Fatalf("ResolveMenuEnterTarget scrolled Next = (%q, %v), want (Next, nil)", got, err)
+	}
+	sent := 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		scrolledNext,
+		"Next",
+		false,
+		func(context.Context) (string, error) { return scrolledNext, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor scrolled Next = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	semNext, ok := ParseClaudePromptSemantic(scrolledNext)
+	if !ok || !semNext.Scrolled {
+		t.Fatalf("ParseClaudePromptSemantic scrolled Next = (ok=%v, sem=%+v), want ok+Scrolled", ok, semNext)
+	}
+	if got, err := ResolveSemanticEnterTarget(semNext, []string{"enter"}, ""); err != nil || got != "Next" {
+		t.Fatalf("ResolveSemanticEnterTarget scrolled Next = (%q, %v), want (Next, nil)", got, err)
+	}
+	multiLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_multi_1","name":"AskUserQuestion","input":{"questions":[{"header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"Local"},{"label":"Postgres","description":"Server"}]},{"header":"Features","question":"Which features should be on at launch?","multiSelect":true,"options":[{"label":"Search","description":"Full-text search"},{"label":"Export","description":"CSV and JSON export"},{"label":"Webhooks","description":"Call out on changes"}]}]}}]}}` + "\n"
+	if m, mismatch := VerifyClaudePromptAgainstLog([]byte(multiLog), semNext); m.Status != InstanceOK || mismatch {
+		t.Fatalf("VerifyClaudePromptAgainstLog scrolled Next = (status=%q, mismatch=%v), want (ok, false)", m.Status, mismatch)
+	}
+
+	// 2. Narrow gapped single-select (1, 2, 5. Chat about this) fixture.
+	gapBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "ask-narrow-scrolled-partial.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapScreen := string(gapBytes)
+	if got, err := ResolveMenuEnterTarget("claude", gapScreen, []string{"enter"}, "接口 + 缓存兜底 (Recommended)"); err != nil || got != "1. 接口 + 缓存兜底 (Recommended)" {
+		t.Fatalf("ResolveMenuEnterTarget gapped single-select = (%q, %v)", got, err)
+	}
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		gapScreen,
+		"1. 接口 + 缓存兜底 (Recommended)",
+		false,
+		func(context.Context) (string, error) { return gapScreen, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor gapped single-select = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	semGap, ok := ParseClaudePromptSemantic(gapScreen)
+	if !ok || semGap.Kind != PromptKindClaudeAsk || !semGap.Scrolled {
+		t.Fatalf("ParseClaudePromptSemantic gapped single-select = (ok=%v, sem=%+v), want claude_ask+Scrolled", ok, semGap)
+	}
+	if got, err := ResolveSemanticEnterTarget(semGap, []string{"enter"}, "接口 + 缓存兜底 (Recommended)"); err != nil || got != "1. 接口 + 缓存兜底 (Recommended)" {
+		t.Fatalf("ResolveSemanticEnterTarget gapped single-select = (%q, %v)", got, err)
+	}
+	gapLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_gap_1","name":"AskUserQuestion","input":{"questions":[{"header":"Mode","question":"Choose quota mode?","options":[{"label":"接口 + 缓存兜底 (Recommended)","description":"主机上运行一段固定脚本，请求额度接口，每分钟最多一次，请求失败时退回读缓存，并标明数据时间。"},{"label":"只读缓存","description":"只读缓存并显示更新时间"},{"label":"先不改","description":"这批先按现状上线"}]}]}}]}}` + "\n"
+	if m, mismatch := VerifyClaudePromptAgainstLog([]byte(gapLog), semGap); m.Status != InstanceOK || mismatch {
+		t.Fatalf("VerifyClaudePromptAgainstLog gapped single-select = (status=%q, mismatch=%v), want (ok, false)", m.Status, mismatch)
+	}
+
+	// 3. Mid-menu gap NOT before "Chat about this" MUST still be rejected by both parsers.
+	badGap := "Which option?\n❯ 1. Alpha\n  2. Beta\n  4. Gamma\n  ↑ 1 more line\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+	if _, ok := ParseChoiceMenuFor("claude", badGap); ok {
+		t.Fatal("ParseChoiceMenuFor must reject arbitrary mid-menu gap 1,2,4")
+	}
+	if _, ok := ParseClaudePromptSemantic(badGap); ok {
+		t.Fatal("ParseClaudePromptSemantic must reject arbitrary mid-menu gap 1,2,4")
+	}
+}
+
+func TestPressMenuEnterForRefusesMultiselectCheckboxChange(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	rawBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cursor is already on Next; Export is unchecked ([ ]).
+	onNextBefore := strings.Replace(string(rawBytes), "  ❯ 1. [✔] Search", "    1. [✔] Search", 1)
+	onNextBefore = strings.Replace(onNextBefore, "       Next", "  ❯    Next", 1)
+	// Another terminal checks Export ([✔]) and puts cursor back on Next.
+	onNextAfter := strings.Replace(onNextBefore, "2. [ ] Export", "2. [✔] Export", 1)
+
+	semBefore, ok1 := ParseClaudePromptSemantic(onNextBefore)
+	semAfter, ok2 := ParseClaudePromptSemantic(onNextAfter)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both multi-select screens to parse semantically: ok1=%v ok2=%v", ok1, ok2)
+	}
+	if semBefore.ContentHash != semAfter.ContentHash || semBefore.StateHash == semAfter.StateHash {
+		t.Fatalf("precondition failed: ContentHash eq=%v StateHash eq=%v", semBefore.ContentHash == semAfter.ContentHash, semBefore.StateHash == semAfter.StateHash)
+	}
+
+	// moved=false (direct Enter on Next): MUST refuse ErrMenuChanged.
+	sent := 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		onNextBefore,
+		"Next",
+		false,
+		func(context.Context) (string, error) { return onNextAfter, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuEnterFor(moved=false) checkbox changed = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// moved=true (arrow down to Next then Enter): checkbox change MUST ALSO refuse ErrMenuChanged.
+	onOpt4Before := strings.Replace(string(rawBytes), "  ❯ 1. [✔] Search", "    1. [✔] Search", 1)
+	onOpt4Before = strings.Replace(onOpt4Before, "    4. [ ] Type something else", "  ❯ 4. [ ] Type something else", 1)
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		onOpt4Before,
+		"Next",
+		true,
+		func(context.Context) (string, error) { return onNextAfter, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuEnterFor(moved=true) checkbox changed = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// Unchanged checkboxes (moved=false and moved=true) MUST succeed.
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		onNextBefore,
+		"Next",
+		false,
+		func(context.Context) (string, error) { return onNextBefore, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor(moved=false) unchanged = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		onOpt4Before,
+		"Next",
+		true,
+		func(context.Context) (string, error) { return onNextBefore, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor(moved=true) unchanged = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
 }

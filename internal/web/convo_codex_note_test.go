@@ -66,6 +66,53 @@ func TestCodexPlanPrompt(t *testing.T) {
 	}
 }
 
+func TestCodexPlanPromptWrappedDescriptions(t *testing.T) {
+	// Review3 #5: option 1 description wraps onto two continuation lines while
+	// cursor is on the last option (which also wraps); codexPlanPrompt must
+	// backtrack past continuation lines to find "Implement this plan?".
+	wrappedLastMarked := strings.Join([]string{
+		"• Proposed Plan",
+		"  1. Update parser",
+		"",
+		"  Implement this plan?",
+		"  1. Yes, implement this plan  Switch to Default",
+		"                               and start coding",
+		"                               right away.",
+		"› 2. No, stay in Plan mode     Continue planning",
+		"                               with the model.",
+		"",
+		"  enter select · esc back",
+	}, "\n")
+	if !codexPlanPrompt(wrappedLastMarked) {
+		t.Fatal("codexPlanPrompt returned false for wrapped Implement this plan? with cursor on last option")
+	}
+	lines := strings.Split(wrappedLastMarked, "\n")
+	if !codexMenu(lines, 7, len(lines)) {
+		t.Fatal("codexMenu returned false for wrapped Codex plan menu with cursor on option 2")
+	}
+
+	// Cursor on option 1 with wrapped continuation lines before option 2.
+	wrappedFirstMarked := strings.Replace(
+		strings.Replace(wrappedLastMarked, "  1. Yes,", "› 1. Yes,", 1),
+		"› 2. No,",
+		"  2. No,",
+		1,
+	)
+	if !codexPlanPrompt(wrappedFirstMarked) {
+		t.Fatal("codexPlanPrompt returned false for wrapped Implement this plan? with cursor on first option")
+	}
+	linesFirst := strings.Split(wrappedFirstMarked, "\n")
+	if !codexMenu(linesFirst, 4, len(linesFirst)) {
+		t.Fatal("codexMenu returned false for wrapped Codex plan menu with cursor on option 1")
+	}
+
+	// Wrapped numbered draft WITHOUT "enter select · esc back" must still return false.
+	wrappedDraft := strings.Replace(wrappedLastMarked, "  enter select · esc back", "  GPT-6.1-Sol medium · ~/p", 1)
+	if codexPlanPrompt(wrappedDraft) {
+		t.Fatal("codexPlanPrompt must return false when menu keys footer is absent")
+	}
+}
+
 // Its goal as its footer says it (0.167, real lines).
 func TestCodexGoalOnScreen(t *testing.T) {
 	for screen, want := range map[string]string{

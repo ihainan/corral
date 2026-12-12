@@ -2439,23 +2439,42 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		first, last := w.menu[0], w.menu[len(w.menu)-1]
 		firstZh, lastZh := translateChoiceZh(first.label), translateChoiceZh(last.label)
 		// A button shows its whole, unmasked choice, or there is none.
+		// Also verify each button's full choice label passes digit verification
+		// against rawScreen so a truncated/wrapped option that cannot assemble
+		// its complete label never produces a button that would be refused.
 		if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax &&
 			maskSecrets(first.label) == first.label && maskSecrets(last.label) == last.label &&
 			maskSecrets(firstZh) == firstZh && maskSecrets(lastZh) == lastZh {
-			al.digest, al.token, al.keys, al.choices = digest, randomToken(), map[string]bool{}, map[string]string{}
-			for _, item := range []struct {
+			type quickItem struct {
 				c  waitChoice
 				zh string
-			}{{first, firstZh}, {last, lastZh}} {
-				note.Actions = append(note.Actions, notify.Action{
-					Action:  item.c.key,
-					Title:   item.c.label,
-					TitleZh: item.zh,
-				})
-				al.keys[item.c.key] = true
-				al.choices[item.c.key] = item.c.label
 			}
-			note.Answer = al.token
+			var valid []quickItem
+			for _, item := range []quickItem{{first, firstZh}, {last, lastZh}} {
+				lbl := strings.TrimSpace(item.c.label)
+				if lbl == "" || strings.HasSuffix(lbl, "…") {
+					continue
+				}
+				if rawScreen != "" {
+					if _, err := convo.ResolveMenuDigitTarget(tr.Pane.Agent, rawScreen, []string{item.c.key}, item.c.label); err != nil {
+						continue
+					}
+				}
+				valid = append(valid, item)
+			}
+			if len(valid) > 0 {
+				al.digest, al.token, al.keys, al.choices = digest, randomToken(), map[string]bool{}, map[string]string{}
+				for _, item := range valid {
+					note.Actions = append(note.Actions, notify.Action{
+						Action:  item.c.key,
+						Title:   item.c.label,
+						TitleZh: item.zh,
+					})
+					al.keys[item.c.key] = true
+					al.choices[item.c.key] = item.c.label
+				}
+				note.Answer = al.token
+			}
 		}
 	}
 	s.waitAlerts.send(al, func() bool {
@@ -2697,7 +2716,7 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 				// herdr closes each request connection after one response, and
 				// reader was already used by paneScreenFullFor, so dial a fresh
 				// connection for the live snapshot check.
-				snapCli, derr := herdr.DialWait(checkCtx, sess.Client(), socket, 2*time.Second)
+				snapCli, derr := herdrDialWaitFn(checkCtx, sess.Client(), socket, 2*time.Second)
 				if derr != nil {
 					return false
 				}
