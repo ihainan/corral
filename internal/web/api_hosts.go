@@ -315,6 +315,10 @@ func (e *fieldError) Error() string { return e.field + ": " + e.msg }
 // validateHost checks a host's form; hostID is the host being edited (0 when
 // creating).
 func (s *Server) validateHost(ctx context.Context, owner *store.User, hostID int64, b *hostBody) error {
+	return s.validateHostWithOptions(ctx, owner, hostID, b, false)
+}
+
+func (s *Server) validateHostWithOptions(ctx context.Context, owner *store.User, hostID int64, b *hostBody, allowDeferredKey bool) error {
 	b.Name = strings.TrimSpace(b.Name)
 	b.Address = strings.TrimSpace(b.Address)
 	b.Username = strings.TrimSpace(b.Username)
@@ -342,6 +346,9 @@ func (s *Server) validateHost(ctx context.Context, owner *store.User, hostID int
 	switch b.Auth {
 	case store.AuthPassword, store.AuthAsk:
 	case store.AuthKey:
+		if allowDeferredKey && b.CredentialID == nil {
+			break
+		}
 		if b.CredentialID == nil {
 			return &fieldError{"credential_id", "choose a key"}
 		}
@@ -995,6 +1002,26 @@ func (s *Server) apiListCredentials(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// generateEd25519Key creates a fresh Ed25519 keypair in memory with the
+// standard "corral:<username>" comment, ready to persist or install.
+func generateEd25519Key(username string) (sec secret, pubLine, fingerprint string, err error) {
+	pk, sk, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return secret{}, "", "", err
+	}
+	block, err := ssh.MarshalPrivateKey(sk, "corral:"+username)
+	if err != nil {
+		return secret{}, "", "", err
+	}
+	sec.PrivateKey = string(pem.EncodeToMemory(block))
+	pub, err := ssh.NewPublicKey(pk)
+	if err != nil {
+		return secret{}, "", "", err
+	}
+	pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " corral:" + username
+	return sec, pubLine, ssh.FingerprintSHA256(pub), nil
+}
+
 func (s *Server) apiCreateCredential(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var b struct {
@@ -1013,21 +1040,15 @@ func (s *Server) apiCreateCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var sec secret
-	var pub ssh.PublicKey
+	var pubLine, fp string
 	switch b.Mode {
 	case "generate":
-		pk, sk, err := ed25519.GenerateKey(rand.Reader)
+		var err error
+		sec, pubLine, fp, err = generateEd25519Key(u.Username)
 		if err != nil {
 			s.internalError(w, r, err)
 			return
 		}
-		block, err := ssh.MarshalPrivateKey(sk, "corral:"+u.Username)
-		if err != nil {
-			s.internalError(w, r, err)
-			return
-		}
-		sec.PrivateKey = string(pem.EncodeToMemory(block))
-		pub, _ = ssh.NewPublicKey(pk)
 	case "import":
 		var signer ssh.Signer
 		var err error
@@ -1057,18 +1078,19 @@ func (s *Server) apiCreateCredential(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sec.PrivateKey, sec.Passphrase = b.PrivateKey, b.Passphrase
-		pub = signer.PublicKey()
+		pub := signer.PublicKey()
+		pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " corral:" + u.Username
+		fp = ssh.FingerprintSHA256(pub)
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "mode must be generate or import")
 		return
 	}
-	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " corral:" + u.Username
 	id, err := s.saveCredential(r.Context(), u.ID, b.Name, store.CredPrivateKey, pubLine, sec)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	s.audit(r, "credential.create", b.Name, map[string]any{"mode": b.Mode, "fingerprint": ssh.FingerprintSHA256(pub)})
+	s.audit(r, "credential.create", b.Name, map[string]any{"mode": b.Mode, "fingerprint": fp})
 	writeJSON(w, http.StatusCreated, credentialView{ID: id, Name: b.Name, Kind: store.CredPrivateKey, PublicKey: pubLine, Fingerprint: keyFingerprint(pubLine)})
 }
 
