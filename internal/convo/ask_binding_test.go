@@ -2,6 +2,8 @@ package convo
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -267,5 +269,298 @@ func TestAskActiveTabAndIntraLineSpaceBinding(t *testing.T) {
 	}
 	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
 		t.Fatal("plain multi-tab showing genuine Q2 must match")
+	}
+}
+
+// Regression for review #8 (example 2): Go and TS must share the exact Bun
+// character width table so 40-col wrapped emoji, CJK, and combining-mark
+// option labels pass consistently without false rejections.
+func TestAskWideEmojiCJKCombiningWrapOptionMatch(t *testing.T) {
+	rule40 := strings.Repeat("─", 40)
+	makeCall := func(label, desc string) json.RawMessage {
+		b, err := json.Marshal(map[string]any{
+			"questions": []map[string]any{{
+				"header":      "Check",
+				"question":    "Pick an option?",
+				"multiSelect": false,
+				"options": []map[string]any{
+					{"label": label, "description": desc},
+					{"label": "Cancel", "description": "Skip"},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	makeScreen := func(optRow1, optRow2, descRow string) string {
+		return strings.Join([]string{
+			rule40,
+			"  Ask · Check",
+			"",
+			"  Pick an option?",
+			"  ❯ 1. " + optRow1,
+			"       " + optRow2,
+			"       " + descRow,
+			"    2. Cancel",
+			"       Skip",
+			"    3. Type something else",
+			"",
+			"  enter to select · esc to cancel",
+		}, "\n")
+	}
+
+	// (1) 40 cols: 16 ✅ (each width 2). Prefix "  ❯ 1. " = 7 cols; 15*2=30 -> col 37,
+	// next ✅ (+2=39) wraps onto row 2 at col 7.
+	emoji15 := strings.Repeat("✅", 15)
+	emojiScreen := makeScreen(emoji15, "✅", "All checks green")
+	sem, ok := ParseClaudePromptSemantic(emojiScreen)
+	if !ok {
+		t.Fatal("failed to parse 40-col emoji option screen")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall(emoji15+"✅", "All checks green"), "", sem) {
+		t.Fatal("40-col 16-emoji wrapped option label must match")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall(emoji15, "✅ All checks green"), "", sem) {
+		t.Fatal("shifted boundary on 16-emoji label must be rejected")
+	}
+
+	// (2) 40 cols: 16 CJK chars (15 on row 1, 1 on row 2).
+	cjk15 := strings.Repeat("中", 15)
+	cjkScreen := makeScreen(cjk15, "文", "中文说明")
+	sem, ok = ParseClaudePromptSemantic(cjkScreen)
+	if !ok {
+		t.Fatal("failed to parse 40-col CJK option screen")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall(cjk15+"文", "中文说明"), "", sem) {
+		t.Fatal("40-col CJK wrapped option label must match")
+	}
+
+	// (3) 40 cols: combining marks (e + U+0301 is 1 column each; 31 on row 1 -> col 38, 1 on row 2).
+	comb31 := strings.Repeat("e\u0301", 31)
+	combScreen := makeScreen(comb31, "e\u0301", "Combining accents")
+	sem, ok = ParseClaudePromptSemantic(combScreen)
+	if !ok {
+		t.Fatal("failed to parse 40-col combining-mark option screen")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall(comb31+"e\u0301", "Combining accents"), "", sem) {
+		t.Fatal("40-col combining-mark wrapped option label must match")
+	}
+	// Short combining label (10 cols) wrapped prematurely onto row 2 must be rejected.
+	shortCombScreen := makeScreen(strings.Repeat("e\u0301", 10), "e\u0301", "Combining accents")
+	sem, ok = ParseClaudePromptSemantic(shortCombScreen)
+	if !ok {
+		t.Fatal("failed to parse short combining-mark screen")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall(strings.Repeat("e\u0301", 11), "Combining accents"), "", sem) {
+		t.Fatal("prematurely wrapped combining-mark label must be rejected")
+	}
+}
+
+// Regression for review #6: tab headers must check intra-line spaces verbatim
+// (no folding) and Go must verify multiSelect parity with screen checkboxes.
+func TestAskHeaderIntraLineSpacesAndMultiSelect(t *testing.T) {
+	makeCall := func(header string, multi bool) json.RawMessage {
+		b, err := json.Marshal(map[string]any{
+			"questions": []map[string]any{{
+				"header":      header,
+				"question":    "Proceed with QA?",
+				"multiSelect": multi,
+				"options": []map[string]any{
+					{"label": "Yes", "description": "Run now"},
+					{"label": "No", "description": "Wait"},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// (1) New single-tab header "Ask · QA  验收" (two spaces) must NOT match "QA 验收".
+	singleTwoSpace := strings.Join([]string{
+		"────────────────────────────────────────────────",
+		"  Ask · QA  验收",
+		"",
+		"  Proceed with QA?",
+		"  ❯ 1. Yes",
+		"       Run now",
+		"    2. No",
+		"       Wait",
+		"    3. Type something else",
+		"",
+		"  enter to select · esc to cancel",
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(singleTwoSpace)
+	if !ok {
+		t.Fatal("failed to parse singleTwoSpace")
+	}
+	if len(sem.Tabs) != 1 || sem.Tabs[0].Label != "QA  验收" {
+		t.Fatalf("expected raw tab label 'QA  验收', got %+v", sem.Tabs)
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA  验收", false), "", sem) {
+		t.Fatal("exact two-space header 'QA  验收' must match")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA 验收", false), "", sem) {
+		t.Fatal("'Ask · QA  验收' must NOT match single-space header 'QA 验收'")
+	}
+
+	// (2) Single-select screen must reject multiSelect=true.
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA  验收", true), "", sem) {
+		t.Fatal("single-select screen must reject multiSelect=true")
+	}
+
+	// (3) Legacy single-tab header "☐ QA  验收" must NOT match "QA 验收".
+	legacyTwoSpace := strings.Replace(singleTwoSpace, "  Ask · QA  验收", "  ☐ QA  验收", 1)
+	semLeg, ok := ParseClaudePromptSemantic(legacyTwoSpace)
+	if !ok {
+		t.Fatal("failed to parse legacyTwoSpace")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA  验收", false), "", semLeg) {
+		t.Fatal("legacy two-space header must match verbatim")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA 验收", false), "", semLeg) {
+		t.Fatal("legacy '☐ QA  验收' must NOT match 'QA 验收'")
+	}
+
+	// (4) Multi-select screen with checkboxes must accept multiSelect=true and reject multiSelect=false.
+	multiScreen := strings.Join([]string{
+		"────────────────────────────────────────────────",
+		"  Ask · QA 验收",
+		"",
+		"  Proceed with QA?",
+		"  ❯ 1. [ ] Yes",
+		"           Run now",
+		"    2. [ ] No",
+		"           Wait",
+		"    3. Type something else",
+		"    Submit",
+		"",
+		"  space to toggle · enter to submit · esc to cancel",
+	}, "\n")
+	semMulti, ok := ParseClaudePromptSemantic(multiScreen)
+	if !ok {
+		t.Fatal("failed to parse multiScreen")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA 验收", true), "", semMulti) {
+		t.Fatal("multi-select screen must match multiSelect=true")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeCall("QA 验收", false), "", semMulti) {
+		t.Fatal("multi-select screen with checkboxes must reject multiSelect=false")
+	}
+
+	// (5) Real testdata fixtures: flipping multiSelect must be rejected.
+	for _, tc := range []struct {
+		tag       string
+		origMulti bool
+	}{
+		{"2.1.345-40x40-ask-mixed-a", false},
+		{"2.1.345-40x40-ask-mixed-b", true},
+	} {
+		inBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-wrap", tc.tag+"-input.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		visBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-wrap", tc.tag+"-visible.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c wrapMatrixCase
+		if err := json.Unmarshal(inBytes, &c); err != nil {
+			t.Fatal(err)
+		}
+		fSem, ok := ParseClaudePromptSemantic(string(visBytes))
+		if !ok {
+			t.Fatalf("%s: failed to parse", tc.tag)
+		}
+		if !ClaudeToolInputMatchesPromptVersion(c.Tool, c.Input, "", c.Version, fSem) {
+			t.Fatalf("%s: genuine input must match", tc.tag)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(c.Input, &raw); err != nil {
+			t.Fatal(err)
+		}
+		qs := raw["questions"].([]any)
+		q0 := qs[0].(map[string]any)
+		q0["multiSelect"] = !tc.origMulti
+		flipped, _ := json.Marshal(raw)
+		if ClaudeToolInputMatchesPromptVersion(c.Tool, flipped, "", c.Version, fSem) {
+			t.Fatalf("%s: flipping multiSelect (%v -> %v) must be rejected", tc.tag, tc.origMulti, !tc.origMulti)
+		}
+	}
+}
+
+// Regression for review #1: PromptSemantic.ContentHash must preserve intra-line
+// whitespace in questions, headers, and options while ignoring wrap-break diffs.
+func TestPromptSemanticContentHashPreservesIntraLineSpaces(t *testing.T) {
+	makeAsk := func(header, qLines, opt1, desc1 string) string {
+		return strings.Join([]string{
+			"────────────────────────────────────────────────",
+			header,
+			"",
+			qLines,
+			"  ❯ 1. " + opt1,
+			"       " + desc1,
+			"    2. Beta",
+			"       Second choice",
+			"    3. Type something else",
+			"",
+			"  enter to select · esc to cancel",
+		}, "\n")
+	}
+
+	base, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use a part?", "Alpha one", "First choice"))
+	if !ok {
+		t.Fatal("failed to parse base")
+	}
+	// Intra-line space change in question MUST change ContentHash.
+	qSpace, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use  a part?", "Alpha one", "First choice"))
+	if !ok {
+		t.Fatal("failed to parse qSpace")
+	}
+	if base.ContentHash == qSpace.ContentHash {
+		t.Fatal("ContentHash must change when question intra-line spaces change ('Use a part?' vs 'Use  a part?')")
+	}
+	// Wrap break in question MUST keep the same ContentHash.
+	qWrap, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use a\n  part?", "Alpha one", "First choice"))
+	if !ok {
+		t.Fatal("failed to parse qWrap")
+	}
+	if base.ContentHash != qWrap.ContentHash {
+		t.Fatal("ContentHash should ignore row-wrap break in question ('Use a part?' vs 'Use a\\npart?')")
+	}
+	// Intra-line space change in option label MUST change ContentHash.
+	optLblSpace, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use a part?", "Alpha  one", "First choice"))
+	if !ok {
+		t.Fatal("failed to parse optLblSpace")
+	}
+	if base.ContentHash == optLblSpace.ContentHash {
+		t.Fatal("ContentHash must change when option label intra-line spaces change")
+	}
+	// Intra-line space change in option description MUST change ContentHash.
+	optDescSpace, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use a part?", "Alpha one", "First  choice"))
+	if !ok {
+		t.Fatal("failed to parse optDescSpace")
+	}
+	if base.ContentHash == optDescSpace.ContentHash {
+		t.Fatal("ContentHash must change when option description intra-line spaces change")
+	}
+	// Wrap break in option description MUST keep the same ContentHash.
+	optDescWrap, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA 验收", "  Use a part?", "Alpha one", "First\n       choice"))
+	if !ok {
+		t.Fatal("failed to parse optDescWrap")
+	}
+	if base.ContentHash != optDescWrap.ContentHash {
+		t.Fatal("ContentHash should ignore row-wrap break in option description")
+	}
+	// Intra-line space change in tab header MUST change ContentHash.
+	hdrSpace, ok := ParseClaudePromptSemantic(makeAsk("  Ask · QA  验收", "  Use a part?", "Alpha one", "First choice"))
+	if !ok {
+		t.Fatal("failed to parse hdrSpace")
+	}
+	if base.ContentHash == hdrSpace.ContentHash {
+		t.Fatal("ContentHash must change when tab header intra-line spaces change")
 	}
 }

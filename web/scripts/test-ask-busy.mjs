@@ -15,7 +15,12 @@ function toDataUrl(tsSource) {
 }
 
 const screenDecorUrl = toDataUrl(readSrc('../src/terminal/screenDecor.ts'))
-const askScreenUrl = toDataUrl(readSrc('../src/terminal/askScreen.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)))
+const wrapWidthUrl = toDataUrl(readSrc('../src/terminal/wrapWidth.ts'))
+const askScreenUrl = toDataUrl(
+  readSrc('../src/terminal/askScreen.ts')
+    .replace("'./screenDecor'", JSON.stringify(screenDecorUrl))
+    .replace("'./wrapWidth'", JSON.stringify(wrapWidthUrl)),
+)
 const menuUrl = toDataUrl(readSrc('../src/terminal/menu.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)))
 const askGuardSrc = readSrc('../src/terminal/askGuard.ts')
   .replace("'./askScreen'", JSON.stringify(askScreenUrl))

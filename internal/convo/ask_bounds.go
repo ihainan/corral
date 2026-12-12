@@ -125,12 +125,15 @@ func boundsWrappedLegacyTabStartEndingAt(lines []string, endIdx int) int {
 
 // WrappedAskTabBarStartEndingAt returns the start index of a wrapped
 // AskUserQuestion tab bar (2.1.340+ or legacy) whose Submit line is at endIdx,
-// or -1 if none.
+// or -1 if none. Delegates to parseAskTabBarBlock so notification parsing and
+// semantic parsing agree on every single-line vs wrapped tab bar boundary.
 func WrappedAskTabBarStartEndingAt(lines []string, endIdx int) int {
-	if st := WrappedNewTabStartEndingAt(lines, endIdx); st >= 0 {
-		return st
+	for st := max(0, endIdx-maxWrappedAskTabLines+1); st < endIdx; st++ {
+		if _, _, e, _, wrapped, _, ok := parseAskTabBarBlock(lines, st); ok && wrapped && e == endIdx {
+			return st
+		}
 	}
-	return boundsWrappedLegacyTabStartEndingAt(lines, endIdx)
+	return -1
 }
 
 // IsOverlineChrome reports whether plain[i] is an overline top-edge chrome row

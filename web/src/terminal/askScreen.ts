@@ -18,6 +18,7 @@ import {
   isScrollHint,
   stripBar,
 } from './screenDecor'
+import { displayWidth, wrapWidth } from './wrapWidth'
 
 export interface ScreenOption {
   n: number // its number, the key that moves to it (or picks it)
@@ -287,48 +288,12 @@ const besideAt = (s: string) => {
   return m ? s.slice(0, m.index) : s
 }
 
-function runeDisplayWidth(ch: string): number {
-  const cp = ch.codePointAt(0) ?? 0
-  if (cp === 0 || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff) return 0
-  if (/\p{Mn}|\p{Me}/u.test(ch)) return 0
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    cp === 0x2329 ||
-    cp === 0x232a ||
-    (cp >= 0x2e80 && cp <= 0x303e) ||
-    (cp >= 0x3040 && cp <= 0xa4cf) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe19) ||
-    (cp >= 0xfe30 && cp <= 0xfe6f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) ||
-    (cp >= 0x20000 && cp <= 0x3fffd)
-  ) {
-    return 2
-  }
-  return 1
-}
-
-function displayWidth(s: string): number {
-  let col = 0
-  for (const ch of s) {
-    if (ch === '\t') {
-      col += 8 - (col % 8)
-    } else {
-      col += runeDisplayWidth(ch)
-    }
-  }
-  return col
-}
-
 function screenColsFromLines(lines: string[]): number {
   let cols = 0
   for (const l of lines) {
     const t = l.trimEnd()
     if (isRuleLine(t)) {
-      const w = displayWidth(t)
+      const w = wrapWidth(t)
       if (w > cols) cols = w
     }
   }
@@ -1307,7 +1272,7 @@ export function askQuestionMatches(s: Extract<AskScreen, { kind: 'question' }>, 
   if (!res.truncated) return true
   if (s.screenCols && s.screenCols > 0 && s.questionScreenRows?.length) {
     const drawn = s.questionScreenRows[s.questionScreenRows.length - 1].trimEnd()
-    return displayWidth(drawn) >= s.screenCols - ASK_CUT_SLACK
+    return wrapWidth(drawn) >= s.screenCols - ASK_CUT_SLACK
   }
   return true
 }
@@ -1327,9 +1292,9 @@ function askWrapBreaksFull(rows: string[], indents: number[], breaks: AskRowBrea
   if (effCols <= 0 || !breaks.length || indents.length !== rows.length) return true
   for (const b of breaks) {
     if (b.hasNewline || b.rowIdx < 0 || b.rowIdx >= rows.length || !b.nextWord) continue
-    const rw = indents[b.rowIdx] + displayWidth(rows[b.rowIdx])
+    const rw = indents[b.rowIdx] + wrapWidth(rows[b.rowIdx])
     const gap = b.hadSpace ? 1 : 0
-    const fit = rw + gap + displayWidth(b.nextWord)
+    const fit = rw + gap + wrapWidth(b.nextWord)
     if (fit < effCols - ASK_WRAP_SLACK) return false
   }
   return true
@@ -1367,7 +1332,7 @@ export function askOptionMatches(
   let effCols = cfg.screenCols ?? 0
   if (effCols <= 0 && hasIndents) {
     for (let i = 0; i < rows.length; i++) {
-      const w = indents[i] + displayWidth(rows[i])
+      const w = indents[i] + wrapWidth(rows[i])
       if (w > effCols) effCols = w
     }
   }

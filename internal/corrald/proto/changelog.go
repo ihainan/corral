@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-12",
+		Zh: []string{
+			"收紧卡片回答 Claude Code 提问（AskUserQuestion）与审批时的屏幕核对：两次读屏间哪怕只是题目或选项的行内空格个数变化，内容哈希也会立刻察觉并拒绝发送按键；题签的行内空格按原样核对，同时校验调用的单选/多选属性与屏幕复选框一致；切换题签后的后续按键也会对照最新画面重新核验。",
+		},
+		En: []string{
+			"Tightened screen verification when answering Claude Code questions (AskUserQuestion) and approvals from cards: content hashes now preserve intra-line whitespace so even an intra-line space change between screen reads is caught before pressing Enter, question tab headers require exact intra-line spacing, single-select vs. multi-select checkboxes must match the pending call, and follow-up keys after switching tabs re-verify against the live tab.",
+		},
+	},
+	{
 		Version: "2026-12-11",
 		Zh: []string{
 			"在卡片上回答 Claude Code 的审批时，长命令、长路径、网址、搜索词或问题被 Claude Code 在提示框内自动折行，不再被误判为与智能体要执行的内容不一致而拒绝。现在会按绘制该提示的 Claude Code 版本重新排版预期内容，与屏幕逐行一致才放行；内容哪怕只差一个字符仍会拒绝。",

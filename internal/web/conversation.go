@@ -7920,13 +7920,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				return logMatch.ID, true
 			}
-			var cachedSem *convo.PromptSemantic
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
 			if front.agent == "claude" && !b.Fill {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
-					cachedSem = semEntry.sem
 					if fallbackLogPath == "" {
 						fallbackLogPath = semEntry.logPath
 					}
@@ -7989,11 +7987,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				if front.agent == "claude" && !b.Fill {
 					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
-						checkSem := liveSem
-						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
-							checkSem = cachedSem
-						}
-						resolvedID, ok := verifyClaudeFallback(checkSem, fallbackLogPath, false, res.Out)
+						resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
 						if !ok {
 							return
 						}
@@ -8041,7 +8035,6 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			if front.agent == "claude" && !b.Fill && keysHasEnter(b.Keys) && verifiedInstance {
 				expectedInstID := semInstanceID
 				expectedContentHash := verifiedLiveContentHash
-				expectedCachedSem := cachedSem
 				expectedLogPath := fallbackLogPath
 				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
 					finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
@@ -8051,12 +8044,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						}
 						return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
 					}
-					checkSem := finalSem
-					if expectedCachedSem != nil && expectedCachedSem.ContentHash == finalSem.ContentHash {
-						checkSem = expectedCachedSem
-					}
-					if strings.TrimSpace(checkSem.AgentType) != "" {
-						match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, checkSem)
+					if strings.TrimSpace(finalSem.AgentType) != "" {
+						match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, finalSem)
 						if match.Status != convo.InstanceOK {
 							detail := "instance_not_found"
 							if match.Status == convo.InstanceAmbiguous {
@@ -8068,7 +8057,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 						}
 					} else {
-						logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, checkSem, expectedInstID)
+						logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, finalSem, expectedInstID)
 						if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
 							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 						}

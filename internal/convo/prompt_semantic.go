@@ -974,10 +974,10 @@ func stripTrailingTabCheck(s string) (label string, answered bool) {
 	t := strings.TrimSpace(s)
 	for _, suf := range []string{" ✔", " ✓", "\t✔", "\t✓"} {
 		if strings.HasSuffix(t, suf) {
-			return normMenuText(strings.TrimSuffix(t, suf)), true
+			return strings.TrimSpace(strings.TrimSuffix(t, suf)), true
 		}
 	}
-	return normMenuText(t), false
+	return t, false
 }
 
 func parseAskTabBar(line string) (tabs []PromptTab, hasSubmit bool, ok bool) {
@@ -1050,7 +1050,7 @@ func parseAskTabBar(line string) (tabs []PromptTab, hasSubmit bool, ok bool) {
 		if i+1 < len(locs) {
 			end = locs[i+1][0]
 		}
-		label := normMenuText(s[loc[1]:end])
+		label := strings.TrimSpace(s[loc[1]:end])
 		if label == "" {
 			continue
 		}
@@ -1077,7 +1077,7 @@ func parseCompactReviewHeaderAnswer(s string) (header, answer string, ok bool) {
 	if t[idx+1] != ' ' && t[idx+1] != '\t' {
 		return "", "", false
 	}
-	h := normMenuText(t[:idx])
+	h := strings.TrimSpace(t[:idx])
 	a := normMenuText(t[idx+1:])
 	if h == "" || a == "" || len([]rune(h)) > 48 {
 		return "", "", false
@@ -1131,6 +1131,31 @@ func joinSmartWrapped(lines []string) string {
 	var out string
 	for _, raw := range lines {
 		part := normMenuText(raw)
+		if part == "" {
+			continue
+		}
+		if out == "" {
+			out = part
+			continue
+		}
+		lastRune := []rune(out)[len([]rune(out))-1]
+		firstRune := []rune(part)[0]
+		if isCJK(lastRune) || isCJK(firstRune) {
+			out += part
+		} else {
+			out = menuJoinWrapped(out, part)
+		}
+	}
+	return out
+}
+
+// joinSmartWrappedPreserveSpaces joins wrapped screen rows across line breaks
+// (identical break handling to joinSmartWrapped) while preserving intra-line
+// whitespace verbatim so ContentHash detects intra-line spacing changes.
+func joinSmartWrappedPreserveSpaces(lines []string) string {
+	var out string
+	for _, raw := range lines {
+		part := strings.TrimSpace(raw)
 		if part == "" {
 			continue
 		}
@@ -1938,12 +1963,12 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 		var label, desc, scope, targetText string
 		var optRows []string
 		var optIndents []int
+		optRows = append([]string{strings.TrimSpace(r.label)}, r.extra...)
+		for j := range optRows {
+			optRows[j] = strings.TrimSpace(optRows[j])
+		}
 		if isAsk {
 			label = normMenuText(r.label)
-			optRows = append([]string{strings.TrimSpace(r.label)}, r.extra...)
-			for j := range optRows {
-				optRows[j] = strings.TrimSpace(optRows[j])
-			}
 			if len(r.extraIndents) == len(r.extra) {
 				optIndents = append([]int{r.labelIndent}, r.extraIndents...)
 			}
@@ -2036,12 +2061,49 @@ func computePromptHashes(p *PromptSemantic) {
 		tabLabels = append(tabLabels, t.Label)
 		tabAnswered = append(tabAnswered, t.Answered)
 	}
+	hashQuestion := p.Question
+	if len(p.QuestionLines) > 0 {
+		hashQuestion = joinSmartWrappedPreserveSpaces(p.QuestionLines)
+	} else if p.RawQuestion != "" {
+		hashQuestion = p.RawQuestion
+	}
+	hashSubject := p.Subject
+	if len(p.RawSubjectLines) > 0 {
+		hashSubject = strings.Join(p.RawSubjectLines, "\n")
+	}
+	hashReview := p.ReviewSummary
+	if len(p.RawReviewSummary) > 0 {
+		hashReview = make([]string, 0, len(p.RawReviewSummary))
+		for _, l := range p.RawReviewSummary {
+			if t := strings.TrimSpace(l); t != "" {
+				hashReview = append(hashReview, t)
+			}
+		}
+	}
 	cOpts := make([]contentOption, len(p.Options))
 	for i, o := range p.Options {
+		lbl, desc := o.Label, o.Description
+		if !o.IsSubmit && len(o.Rows) > 0 {
+			if p.Kind == PromptKindClaudeAsk {
+				if o.Beside {
+					lbl = joinSmartWrappedPreserveSpaces(o.Rows)
+					desc = ""
+				} else {
+					lbl = strings.TrimSpace(o.Rows[0])
+					if len(o.Rows) > 1 {
+						desc = joinSmartWrappedPreserveSpaces(o.Rows[1:])
+					} else {
+						desc = ""
+					}
+				}
+			} else {
+				lbl = joinSmartWrappedPreserveSpaces(o.Rows)
+			}
+		}
 		cOpts[i] = contentOption{
 			Number:      o.Number,
-			Label:       o.Label,
-			Description: o.Description,
+			Label:       lbl,
+			Description: desc,
 			Scope:       o.Scope,
 			Checkbox:    o.Checkbox,
 			IsSubmit:    o.IsSubmit,
@@ -2054,9 +2116,9 @@ func computePromptHashes(p *PromptSemantic) {
 		HasSubmitTab:  p.HasSubmitTab,
 		ToolName:      p.ToolName,
 		AgentType:     p.AgentType,
-		Subject:       p.Subject,
-		Question:      p.Question,
-		ReviewSummary: p.ReviewSummary,
+		Subject:       hashSubject,
+		Question:      hashQuestion,
+		ReviewSummary: hashReview,
 		HasCountdown:  p.HasCountdown,
 		Options:       cOpts,
 	})

@@ -928,3 +928,66 @@ func TestAskDialogBoundsAndSteadyAwkPromptWrapSingleMultiAndNarrow(t *testing.T)
 		t.Fatalf("expected >= 20 ask prompt-wrap screens, checked %d", checked)
 	}
 }
+
+// Regression for review #7: notify_text waitQuestionFor must preserve leading
+// "Submit" and "✔ Submit" question lines on the exact ask_tabwrap_test.go inputs
+// while still skipping genuine >=2-tab wrapped legacy and 2.1.340+ tab bars.
+func TestNotifyTextSubmitQuestionAndLoneLegacyTabParity(t *testing.T) {
+	body := strings.Join([]string{
+		"  ❯ 1. 立即执行",
+		"       马上提交变更",
+		"    2. 暂缓执行",
+		"       等待下个窗口",
+		"    3. Type something else",
+		"",
+		"  enter to select · esc to cancel",
+	}, "\n")
+	cases := []struct {
+		name  string
+		head  string
+		wantQ string
+	}{
+		{
+			name:  "single_line_bar_then_submit_question",
+			head:  "────────────────────────────────────────────────\n  Ask  部署区域   通知渠道   Submit\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "wrapped_bar_then_submit_question",
+			head:  "────────────────────────────────────────\n  Ask  部署区域   通知渠道\n   Submit\n  Submit the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "new_lone_tab_submit",
+			head:  "────────────────────────────────────────\n  Ask · 部署区域\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "legacy_lone_tab_submit",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "legacy_lone_tab_tick_submit",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域\n  ✔ Submit\n  the deployment plan now?",
+			wantQ: "✔ Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "wrapped_legacy_two_tab_bar_skipped",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域  ☐ 通知渠道\n  ✔ Submit\n  the deployment plan now?",
+			wantQ: "the deployment plan now? (2 options)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scr := tc.head + "\n" + body
+			w := waitQuestionFor("claude", scr)
+			if w.kind != waitKindQuestion {
+				t.Fatalf("waitQuestionFor.kind = %q, want question (got %+v)", w.kind, w)
+			}
+			if w.question != tc.wantQ {
+				t.Fatalf("waitQuestionFor.question = %q, want %q", w.question, tc.wantQ)
+			}
+		})
+	}
+}

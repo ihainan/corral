@@ -668,8 +668,9 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 }
 
 type askToolQuestion struct {
-	Header   string
-	Question string
+	Header      string
+	Question    string
+	MultiSelect bool
 	// Options are the question's choices, in order; nil when the tool_use gave
 	// none.
 	Options []askToolOption
@@ -683,9 +684,10 @@ type askToolOption struct {
 func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 	var in struct {
 		Questions []struct {
-			Header   string `json:"header"`
-			Question string `json:"question"`
-			Options  []struct {
+			Header      string `json:"header"`
+			Question    string `json:"question"`
+			MultiSelect bool   `json:"multiSelect"`
+			Options     []struct {
 				Label       string `json:"label"`
 				Description string `json:"description"`
 			} `json:"options"`
@@ -704,7 +706,7 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 		for _, o := range q.Options {
 			labels = append(labels, askToolOption{Label: o.Label, Description: o.Description})
 		}
-		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, Options: labels})
+		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, MultiSelect: q.MultiSelect, Options: labels})
 	}
 	return out
 }
@@ -1874,6 +1876,27 @@ func askRowsMatch(rows []string, want string) bool {
 	return ok
 }
 
+func askHeaderMatches(got, want string) bool {
+	g := strings.TrimSpace(got)
+	w := strings.TrimSpace(want)
+	if g == "" || w == "" {
+		return false
+	}
+	return g == w
+}
+
+func askScreenHasCheckbox(sem *PromptSemantic) bool {
+	if sem == nil {
+		return false
+	}
+	for _, o := range sem.Options {
+		if o.Checkbox {
+			return true
+		}
+	}
+	return false
+}
+
 func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bool {
 	if len(qs) == 0 || sem == nil {
 		return false
@@ -1883,7 +1906,7 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 		if len(sem.Tabs) > 1 || sem.HasSubmitTab {
 			allHaveHeader := true
 			for _, q := range qs {
-				if normMenuText(q.Header) == "" {
+				if strings.TrimSpace(q.Header) == "" {
 					allHaveHeader = false
 					break
 				}
@@ -1900,12 +1923,13 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 					return false
 				}
 				for i, q := range qs {
-					if normMenuText(sem.Tabs[i].Label) != normMenuText(q.Header) {
+					if !askHeaderMatches(sem.Tabs[i].Label, q.Header) {
 						return false
 					}
 				}
 			}
 		}
+		screenMulti := askScreenHasCheckbox(sem)
 		// The page shows one question at a time. It must be one of this tool_use's
 		// questions, and the choices under it must be that same question's: a page
 		// showing question 2's text over question 1's options is not this prompt.
@@ -1917,16 +1941,22 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 				return false
 			}
 			q := qs[sem.ActiveTab]
-			if sem.ActiveTab < len(sem.Tabs) && normMenuText(sem.Tabs[sem.ActiveTab].Label) != "" && normMenuText(q.Header) != "" {
-				if normMenuText(sem.Tabs[sem.ActiveTab].Label) != normMenuText(q.Header) {
+			if q.MultiSelect != screenMulti {
+				return false
+			}
+			if sem.ActiveTab < len(sem.Tabs) && strings.TrimSpace(sem.Tabs[sem.ActiveTab].Label) != "" && strings.TrimSpace(q.Header) != "" {
+				if !askHeaderMatches(sem.Tabs[sem.ActiveTab].Label, q.Header) {
 					return false
 				}
 			}
 			return askQuestionShown(sem, q.Question) && askOptionsShown(sem, q.Options)
 		}
 		for _, q := range qs {
-			if len(sem.Tabs) == 1 && normMenuText(sem.Tabs[0].Label) != "" && normMenuText(q.Header) != "" {
-				if normMenuText(sem.Tabs[0].Label) != normMenuText(q.Header) {
+			if q.MultiSelect != screenMulti {
+				continue
+			}
+			if len(sem.Tabs) == 1 && strings.TrimSpace(sem.Tabs[0].Label) != "" && strings.TrimSpace(q.Header) != "" {
+				if !askHeaderMatches(sem.Tabs[0].Label, q.Header) {
 					continue
 				}
 			}
@@ -1947,14 +1977,14 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 				return false
 			}
 			for i, q := range qs {
-				hdr := normMenuText(q.Header)
+				hdr := strings.TrimSpace(q.Header)
 				if hdr == "" {
 					return false
 				}
-				if normMenuText(sem.Tabs[i].Label) != hdr {
+				if !askHeaderMatches(sem.Tabs[i].Label, hdr) {
 					return false
 				}
-				if normMenuText(sem.ReviewEntries[i].Header) != hdr {
+				if !askHeaderMatches(sem.ReviewEntries[i].Header, hdr) {
 					return false
 				}
 				ans := normMenuText(sem.ReviewEntries[i].Answer)

@@ -687,4 +687,54 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 			t.Fatalf("new corrald clipped reply gate = %q, want sem:...", gotGate)
 		}
 	})
+
+	t.Run("no_corrald_ask_intra_line_space_change_before_final_read_refuses_prompt_changed", func(t *testing.T) {
+		makeAsk := func(q string) string {
+			return strings.Join([]string{
+				"────────────────────────────────────────────────",
+				"  Ask · First",
+				"",
+				"  " + q,
+				"  ❯ 1. Alpha",
+				"       First choice",
+				"    2. Beta",
+				"       Second choice",
+				"    3. Type something else",
+				"",
+				"  enter to select · esc to cancel",
+			}, "\n")
+		}
+		screen1 := makeAsk("Use a part?")
+		screen2 := makeAsk("Use  a part?")
+		askLog := `{"type":"assistant","cwd":"/repo","message":{"content":[{"type":"tool_use","id":"toolu_ask_space_1","name":"AskUserQuestion","input":{"questions":[{"header":"First","question":"Use a part?","multiSelect":false,"options":[{"label":"Alpha","description":"First choice"},{"label":"Beta","description":"Second choice"}]}]}}]}}` + "\n"
+
+		f := newSSHFallbackReplyFixture(t, false, screen1, askLog)
+		digest, instID, _ := f.readScreen(t)
+		if instID != "toolu_ask_space_1" {
+			t.Fatalf("screen instance_id = %q, want toolu_ask_space_1", instID)
+		}
+		var liveReads atomic.Int32
+		f.mu.Lock()
+		f.liveScreenFn = func() string {
+			// 1st live capture is conversation.go's initial target check;
+			// 2nd live capture is PressMenuEnterFor's final read right before Enter.
+			if liveReads.Add(1) == 1 {
+				return screen1
+			}
+			return screen2
+		}
+		f.mu.Unlock()
+
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusConflict || resp["error"] != "prompt_content_mismatch" {
+			t.Fatalf("intra-line space change before final read = (%d, %+v), want 409/prompt_content_mismatch", st, resp)
+		}
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0 (Enter blocked)", f.sshSendCalls.Load())
+		}
+	})
 }

@@ -44,11 +44,11 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
   if (s.tabs.length > 0) {
     const allHaveHeader = asks.every((a) => !!a.header?.trim())
     if (s.tabWrapped && !allHaveHeader) return -1
-    if (s.tabs.length !== asks.length || s.tabs.some((tab, i) => !!asks[i].header && !sameWords(tab.label, asks[i].header!))) return -1
+    if (s.tabs.length !== asks.length || s.tabs.some((tab, i) => !!asks[i].header && tab.label.trim() !== asks[i].header!.trim())) return -1
   }
   if (s.tabs.length === 0 && (!s.partial || !!s.question) && !s.arrowTab && asks.length !== 1) return -1
   const matchesAsk = (a: ConvoAsk) => {
-    if (s.tabs.length === 0 && s.header && a.header && !sameWords(s.header, a.header)) return false
+    if (s.tabs.length === 0 && s.header && a.header && s.header.trim() !== a.header.trim()) return false
     if (!!a.multi !== s.multi) return false
     if ((!s.partial || !!s.question) && !askQuestionMatches(s, a.question)) return false
     if (s.own !== undefined && s.own !== a.options.length + 1) return false
@@ -71,7 +71,7 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
   })
   if (matches.length !== 1) return -1
   // (Two questions alike: which one this is cannot be told.)
-  if (s.question && asks.filter((a) => (!s.header || !a.header || sameWords(s.header, a.header)) && askQuestionMatches(s, a.question)).length !== 1) return -1
+  if (s.question && asks.filter((a) => (!s.header || !a.header || s.header.trim() === a.header.trim()) && askQuestionMatches(s, a.question)).length !== 1) return -1
   return matches[0]
 }
 
@@ -110,7 +110,7 @@ const sameQ = (x: AskScreen, q: Q, log?: AskLog): x is Q =>
       x.multi === q.multi &&
       x.beside === q.beside &&
       x.tabs.length === q.tabs.length &&
-      x.tabs.every((tab, i) => sameWords(tab.label, q.tabs[i].label)) &&
+      x.tabs.every((tab, i) => tab.label.trim() === q.tabs[i].label.trim()) &&
       x.options.length === q.options.length &&
       x.options.every((o, i) => o.n === q.options[i].n && sameWords(o.label, q.options[i].label) && sameWords(o.desc ?? '', q.options[i].desc ?? '')))
 // (Descriptions too: two questions of the same words and first lines are

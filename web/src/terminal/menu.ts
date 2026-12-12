@@ -250,45 +250,115 @@ const describes = /to navigate|to switch|space to toggle|enter to (?:select|subm
 const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$/i
 
 // AskUserQuestion tab bar patterns (single-line and wrapped, matching
-// askScreen.ts and internal/convo/ask_bounds.go) so question() stops before
-// the tab header even when no blank line separates the tab bar from the question.
-const askTabLineRe =
-  /^\s*(?:(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s+)?[✔✓]\s+Submit(?:\s+→)?|[☐☒]\s+\S.*|Ask\s+·\s+\S.*|Ask[ \t]{2,}\S.*?[ \t]{2,}Submit)\s*$/
-const askNewTabStartRe = /^[ \t]*Ask[ \t]{2,}(?!·)\S/
+// askScreen.ts and internal/convo/prompt_semantic.go parseAskTabBarBlock) so
+// question() stops before the tab header without swallowing a question that
+// starts with "Submit" or "✔ Submit".
+const askNewMultiTabRe = /^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$/
+const askNewLoneTabRe = /^[ \t]*Ask[ \t]+·[ \t]+\S.*$/
+const askLegacyMultiTabRe = /^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
+const askLegacyArrowTabRe = /^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$/
+const askLegacyLoneTabRe = /^\s*[☐☒]\s+\S.*$/
+const askNewTabStartRe = /^[ \t]*Ask[ \t]{2,}\S/
 const askNewTabSubmitEndRe = /^[ \t]*(?:\S.*?[ \t]{2,})?Submit[ \t]*$/
 const askLegacyTabStartRe = /^[ \t]*(?:←[ \t]+)?[☐☒☑✔✓][ \t]+\S/
 const askLegacyTabContRe = /^[ \t]*[☐☒☑✔✓][ \t]+\S/
 const askLegacyTabSubmitEndRe = /^[ \t]*(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)?[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 
-function isAskTabBoundaryAt(lines: string[], idx: number): boolean {
-  if (idx < 0 || idx >= lines.length) return false
-  const l = lines[idx]
-  if (askTabLineRe.test(l)) return true
-  if (askNewTabSubmitEndRe.test(l)) {
-    for (let st = Math.max(0, idx - 4); st < idx; st++) {
-      if (!askNewTabStartRe.test(lines[st])) continue
-      let ok = true
-      for (let k = st + 1; k < idx; k++) {
-        if (!lines[k].trim() || lines[k].includes('❯') || /^\s*│/.test(lines[k]) || isRuleLine(lines[k]) || menuLine.test(lines[k])) {
-          ok = false
-          break
+function isSingleLineAskTabBar(l: string): boolean {
+  return (
+    askNewMultiTabRe.test(l) ||
+    askNewLoneTabRe.test(l) ||
+    askLegacyMultiTabRe.test(l) ||
+    askLegacyArrowTabRe.test(l) ||
+    askLegacyLoneTabRe.test(l)
+  )
+}
+
+function isWrappedAskTabCont(l: string): boolean {
+  if (isDecorativeLine(l) || l.includes('❯') || /^\s*│/.test(l) || menuLine.test(l)) return false
+  if (/^\s*(?:(?:\d{1,2}\.\s+)?Chat about this|Review your answers)\s*$/i.test(l)) return false
+  return true
+}
+
+function countNewAskTabSegment(s: string): number {
+  const t = s.trim()
+  if (!t) return 0
+  const parts = t.split(/[ \t]{2,}/)
+  let n = 0
+  for (const part of parts) {
+    const trimmed = part.trim().replace(/[ \t]+[✔✓]$/, '').trim()
+    if (!trimmed || trimmed === '✔' || trimmed === '✓' || [...trimmed].length > 48) return -1
+    n++
+  }
+  return n > 0 ? n : -1
+}
+
+function countLegacyAskTabs(joined: string): number {
+  let s = joined.trim()
+  s = s.replace(/^←\s*/, '').replace(/\s*→$/, '').trim()
+  s = s.replace(/\s*[✔✓]\s+Submit$/, '').trim()
+  const re = /\s{2,}[☐☒☑]/.test(s)
+    ? /([☐☒☑])\s+(\S.*?)(?=\s{2,}[☐☒☑]|\s*$)/g
+    : /([☐☒☑])\s+(\S.*?)(?=\s+[☐☒☑]|\s*$)/g
+  let n = 0
+  for (const m of s.matchAll(re)) {
+    if (m[2].trim()) n++
+  }
+  return n
+}
+
+function wrappedAskTabEndFrom(lines: string[], start: number, endLimit: number): number {
+  if (start < 0 || start >= endLimit) return -1
+  const first = lines[start]
+  // Complete single-line bars never extend onto a following line.
+  if (askNewMultiTabRe.test(first) || askNewLoneTabRe.test(first) || askLegacyMultiTabRe.test(first) || askLegacyArrowTabRe.test(first)) {
+    return -1
+  }
+  const lim = Math.min(endLimit, start + 5)
+  if (askNewTabStartRe.test(first) && !askNewLoneTabRe.test(first)) {
+    const restFirst = first.trim().replace(/^Ask/, '').trim()
+    if (restFirst && !restFirst.startsWith('·')) {
+      let total = countNewAskTabSegment(restFirst)
+      if (total > 0) {
+        for (let k = start + 1; k < lim; k++) {
+          if (!isWrappedAskTabCont(lines[k])) break
+          const cand = lines[k]
+          if (askNewTabSubmitEndRe.test(cand)) {
+            const t = cand.trim()
+            const tail = t === 'Submit' ? '' : t.replace(/[ \t]{2,}Submit$/, '').trim()
+            const tailCount = countNewAskTabSegment(tail)
+            if (tailCount >= 0 && total + tailCount >= 2) return k
+            break
+          }
+          const midCount = countNewAskTabSegment(cand)
+          if (midCount <= 0) break
+          total += midCount
         }
       }
-      if (ok) return true
     }
   }
-  if (askLegacyTabSubmitEndRe.test(l)) {
-    for (let st = Math.max(0, idx - 4); st < idx; st++) {
-      if (!askLegacyTabStartRe.test(lines[st])) continue
-      let ok = true
-      for (let k = st + 1; k < idx; k++) {
-        if (!askLegacyTabContRe.test(lines[k])) {
-          ok = false
-          break
-        }
+  if (askLegacyTabStartRe.test(first)) {
+    const parts = [first.trim()]
+    for (let k = start + 1; k < lim; k++) {
+      if (!isWrappedAskTabCont(lines[k])) break
+      const cand = lines[k]
+      if (askLegacyTabSubmitEndRe.test(cand)) {
+        const joined = [...parts, cand.trim()].join('  ')
+        if (countLegacyAskTabs(joined) >= 2) return k
+        break
       }
-      if (ok) return true
+      if (!askLegacyTabContRe.test(cand)) break
+      parts.push(cand.trim())
     }
+  }
+  return -1
+}
+
+function isAskTabBoundaryAt(lines: string[], idx: number): boolean {
+  if (idx < 0 || idx >= lines.length) return false
+  if (isSingleLineAskTabBar(lines[idx])) return true
+  for (let st = Math.max(0, idx - 4); st < idx; st++) {
+    if (wrappedAskTabEndFrom(lines, st, idx + 1) === idx) return true
   }
   return false
 }
