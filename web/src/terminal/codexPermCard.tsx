@@ -31,8 +31,11 @@ import {
   buildApprovalField,
   buildQuestionActionView,
   createQuestionDrafts,
+  findInvalidQuestionCustomDraft,
   findNextUnansweredQuestion,
   getQuestionDraft,
+  MAX_OWN_ANSWER_RUNES,
+  MAX_SECRET_ANSWER_RUNES,
   questionTabLabel,
   setQuestionDraft,
   updateQuestionCustomDraft,
@@ -447,6 +450,12 @@ export function CodexPermissionCard({
       if (controlsDisabled) return
       const clean = text.trim()
       if (!clean) return
+      const maxRunes = curQ.isSecret ? MAX_SECRET_ANSWER_RUNES : MAX_OWN_ANSWER_RUNES
+      if ([...clean].length > maxRunes) {
+        setError(t('own.tooLong'))
+        return
+      }
+      setError('')
       advanceOrSubmit(setQuestionDraft(drafts, safeIdx, { selected: [], text: clean }))
     }
 
@@ -526,6 +535,7 @@ export function CodexPermissionCard({
                 autoComplete="off"
                 onChange={(e) => {
                   const val = e.target.value
+                  setError('')
                   setSecretDrafts((prev) => ({ ...prev, [safeIdx]: val }))
                   if (multiQuestion) {
                     setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, val, false))
@@ -534,10 +544,17 @@ export function CodexPermissionCard({
                 }}
               />
               <div className="convo-ask-amend-acts">
-                <button type="submit" className="btn btn-primary" disabled={controlsDisabled || !curSecretText.trim()}>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={controlsDisabled || !curSecretText.trim() || [...curSecretText.trim()].length > MAX_SECRET_ANSWER_RUNES}
+                >
                   {multiQuestion ? t('own.useThis') : t('permHook.submitAnswers')}
                 </button>
               </div>
+              {[...curSecretText.trim()].length > MAX_SECRET_ANSWER_RUNES && (
+                <p className="convo-ask-hint is-warn">{t('own.tooLong')}</p>
+              )}
             </form>
           ) : (
             (curQ.isOther || curQ.options.length === 0) && (
@@ -551,7 +568,10 @@ export function CodexPermissionCard({
                 onTyped={onAct}
                 onChange={
                   multiQuestion
-                    ? (v) => setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, false))
+                    ? (v) => {
+                        setError('')
+                        setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, false))
+                      }
                     : undefined
                 }
                 onGo={submitOwn}
@@ -574,6 +594,13 @@ export function CodexPermissionCard({
                   return
                 }
                 if (allReady) {
+                  const invalid = findInvalidQuestionCustomDraft(questions, drafts)
+                  if (invalid) {
+                    onAct?.()
+                    setTab(invalid.index)
+                    setError(t('own.tooLong'))
+                    return
+                  }
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildCodexQuestionAnswersPayload(questions, drafts),

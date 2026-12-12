@@ -91,6 +91,44 @@ export function hasUnhandledDictation(state: DictationState): boolean {
   return state.phase === 'interrupted' || state.phase === 'pending' || (state.phase === 'error' && canRetryError(state))
 }
 
+export type DictationEscapeAction = 'none' | 'cancel' | 'dismiss_notice' | 'confirm_discard'
+
+// What pressing Escape should do in each phase:
+// - starting / recording -> cancel capture immediately
+// - notice -> dismiss notice
+// - transcribing / interrupted / pending / retryable error with audio -> open two-step confirmation in DictationBar
+// - idle / non-retryable error -> do not intercept Escape
+export function decideDictationEscapeAction(state: DictationState): DictationEscapeAction {
+  switch (state.phase) {
+    case 'starting':
+    case 'recording':
+      return 'cancel'
+    case 'notice':
+      return 'dismiss_notice'
+    case 'transcribing':
+    case 'interrupted':
+    case 'pending':
+      return 'confirm_discard'
+    case 'error':
+      return canRetryError(state) ? 'confirm_discard' : 'none'
+    case 'idle':
+    default:
+      return 'none'
+  }
+}
+
+// Whether dictation currently holds unsaved audio or an uninserted transcript
+// that should trigger the leave guard and view-unmount confirmation.
+export function hasUnsavedDictation(state: DictationState): boolean {
+  return (
+    state.phase === 'recording' ||
+    state.phase === 'transcribing' ||
+    state.phase === 'interrupted' ||
+    state.phase === 'pending' ||
+    (state.phase === 'error' && canRetryError(state))
+  )
+}
+
 export function isNearLimit(elapsedMs: number, maxSeconds: number): boolean {
   if (maxSeconds <= 0) return false
   const remainingSec = maxSeconds - elapsedMs / 1000

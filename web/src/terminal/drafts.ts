@@ -1,5 +1,5 @@
 import { registerDraftCheck } from '../leaveGuard'
-import { local as localStore, session as tabStore } from '../storage'
+import { AUTH_EVENT, local as localStore, session as tabStore, storageUser } from '../storage'
 import { expandLabelsNormalized } from './sendText'
 
 // The composer's memory: unsent drafts by conversation/session are persisted in
@@ -100,12 +100,25 @@ const inUse = (l: string) => {
 // small); past a few the oldest no draft or history entry holds goes.
 // host: the host it was put on (a label taken to another host's composer
 // is not sent there).
+function makeTabTag(): string {
+  const buf = new Uint8Array(4)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(buf)
+    const v = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0
+    return v.toString(36).padStart(6, '0').slice(-6)
+  }
+  return Math.random().toString(36).slice(2, 8).padEnd(6, '0')
+}
+const tabTag = makeTabTag()
+
 export type Attached = { label: string; send: string; path: string; name: string; image: boolean; host: number; size?: number } // (size: as it went up, where known)
 const ATTACHED_MAX = 200
 const attached = new Map<string, Attached>()
 let attachN = 0
-export function keepAttached(a: Omit<Attached, 'label'>, label: (n: number) => string): Attached {
-  const one = { ...a, label: label(++attachN) }
+export function keepAttached(a: Omit<Attached, 'label'>, label: (n: string | number) => string): Attached {
+  let l = label(`${++attachN}-${tabTag}`)
+  while (attached.has(l)) l = label(`${++attachN}-${tabTag}`)
+  const one = { ...a, label: l }
   attached.set(one.label, one)
   for (const old of attached.keys()) {
     if (attached.size <= ATTACHED_MAX) break
@@ -148,8 +161,9 @@ export function pastesIn(s: string): { label: string; text: string }[] {
   }
   return at.sort((x, y) => x[0] - y[0]).map(([, p]) => p)
 }
-export function keepPaste(text: string, label: (n: number) => string): string {
-  const l = label(++pasteN)
+export function keepPaste(text: string, label: (n: string | number) => string): string {
+  let l = label(`${++pasteN}-${tabTag}`)
+  while (pastes.has(l)) l = label(`${++pasteN}-${tabTag}`)
   pastes.set(l, text)
   for (const old of pastes.keys()) {
     if (pastes.size <= PASTES_MAX) break
@@ -227,6 +241,34 @@ const DRAFT_STORE = 'corral.composerDrafts'
 const STORE_MAX = 2_000_000 // characters; past it the pastes are not kept
 let owner: number | null = null
 let saveTimer: ReturnType<typeof setTimeout> | undefined
+let authDisarmed = false
+let savedAuthEvent: string | null = null
+let sawStorageUser = false
+
+function readRawAuthEvent(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(AUTH_EVENT) : null
+  } catch {
+    return null
+  }
+}
+
+function disarmForAuthChange() {
+  clearTimeout(saveTimer)
+  saveTimer = undefined
+  authDisarmed = true
+  owner = null
+  sawStorageUser = false
+  drafts.clear()
+  touchedDrafts.clear()
+  replies.clear()
+  pastes.clear()
+  attached.clear()
+  shown.clear()
+  historyBySession.clear()
+  sent = {}
+  draftsChanged()
+}
 
 type SavedDraftsPayload = {
   uid?: number
@@ -248,7 +290,7 @@ function readSaved(raw: string | null): SavedDraftsPayload | null {
 }
 
 export function draftsFor(uid: number | null) {
-  if (uid === owner) return
+  if (uid === owner && !authDisarmed) return
   clearTimeout(saveTimer)
   saveTimer = undefined
   drafts.clear()
@@ -260,6 +302,9 @@ export function draftsFor(uid: number | null) {
   historyBySession.clear()
   sent = {}
   owner = uid
+  authDisarmed = false
+  savedAuthEvent = uid === null ? null : readRawAuthEvent()
+  sawStorageUser = uid !== null && storageUser() === uid
   const savedLocal = readSaved(localStore.get(DRAFT_STORE))
   const savedTab = readSaved(tabStore.get(STORE))
   if (uid === null) {
@@ -290,7 +335,12 @@ export function draftsFor(uid: number | null) {
   }
   if (tabValid && savedTab) {
     // Migrate any legacy tab-only drafts not already present in localStorage.
-    for (const [k, v] of Object.entries(savedTab.drafts ?? {})) if (typeof v === 'string' && v && !drafts.has(k)) drafts.set(k, v)
+    for (const [k, v] of Object.entries(savedTab.drafts ?? {})) {
+      if (typeof v === 'string' && v && !drafts.has(k)) {
+        drafts.set(k, v)
+        touchedDrafts.add(k)
+      }
+    }
     restoreAttachments(savedTab)
     for (const [k, v] of Object.entries(savedTab.sent ?? {})) if (Array.isArray(v) && v.length) sent[k] = v
     for (const [k, v] of Object.entries(savedTab.history ?? {})) {
@@ -309,11 +359,21 @@ function textUsesLabel(texts: Iterable<string>, label: string): boolean {
 
 function save() {
   saveTimer = undefined
-  if (owner === null) return
+  if (owner === null || authDisarmed) return
+  const curUid = storageUser()
+  if ((curUid !== null && curUid !== owner) || (sawStorageUser && curUid !== owner)) {
+    disarmForAuthChange()
+    return
+  }
+  if (readRawAuthEvent() !== savedAuthEvent) {
+    disarmForAuthChange()
+    return
+  }
 
-  // 1. Persist unsent drafts in user-scoped localStorage, merging untouched keys
-  //    from other open tabs of the same account so tabs don't clobber each other.
-  if (drafts.size > 0 || touchedDrafts.size > 0) {
+  // 1. Persist unsent drafts in user-scoped localStorage, applying ONLY keys
+  //    modified or cleared by this tab on top of the latest stored drafts so
+  //    concurrent edits/clears/sends in other tabs are never overwritten.
+  if (touchedDrafts.size > 0) {
     const existingLocal = readSaved(localStore.get(DRAFT_STORE))
     const mergedDrafts: Record<string, string> = {}
     const mergedPastes = new Map<string, string>()
@@ -322,7 +382,7 @@ function save() {
     let nextAttachN = attachN
     if (existingLocal && existingLocal.uid === owner) {
       for (const [k, v] of Object.entries(existingLocal.drafts ?? {})) {
-        if (typeof v === 'string' && v && !touchedDrafts.has(k)) mergedDrafts[k] = v
+        if (typeof v === 'string' && v) mergedDrafts[k] = v
       }
       for (const p of existingLocal.pastes ?? []) {
         if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') mergedPastes.set(p[0], p[1])
@@ -334,9 +394,12 @@ function save() {
       if (Number.isInteger(existingLocal.n)) nextPasteN = Math.max(nextPasteN, existingLocal.n as number)
       if (Number.isInteger(existingLocal.fn)) nextAttachN = Math.max(nextAttachN, existingLocal.fn as number)
     }
-    for (const [k, v] of drafts) {
+    for (const k of touchedDrafts) {
+      const v = drafts.get(k)
       if (v) mergedDrafts[k] = v
+      else delete mergedDrafts[k]
     }
+    touchedDrafts.clear()
     for (const [l, v] of pastes) mergedPastes.set(l, v)
     for (const [l, a] of attached) mergedFiles.set(l, a)
     const draftValues = Object.values(mergedDrafts)
@@ -344,7 +407,8 @@ function save() {
       localStore.remove(DRAFT_STORE)
     } else {
       const heldPastes = [...mergedPastes].filter(([l]) => textUsesLabel(draftValues, l))
-      const heldFiles = [...mergedFiles.values()].filter((a) => textUsesLabel(draftValues, a.label))
+      const fileSearchTexts = [...draftValues, ...heldPastes.map(([, v]) => v)]
+      const heldFiles = [...mergedFiles.values()].filter((a) => textUsesLabel(fileSearchTexts, a.label))
       const keepLocal = { uid: owner, drafts: mergedDrafts, files: heldFiles, fn: nextAttachN, n: nextPasteN }
       let localOut = JSON.stringify({ ...keepLocal, pastes: heldPastes })
       if (localOut.length > STORE_MAX) localOut = JSON.stringify({ ...keepLocal, pastes: [] })
@@ -352,33 +416,47 @@ function save() {
     }
   }
 
-  // 2. Keep sensitive sent command history and pending sends in tab sessionStorage only.
+  // 2. Keep sensitive sent command history and pending sends in tab sessionStorage only,
+  //    together with any long pastes and attachments they reference so terminal history
+  //    resend after reload expands back to the original text and file paths.
   if (Object.keys(sent).length === 0 && historyBySession.size === 0) {
     tabStore.remove(STORE)
     return
   }
-  const sentTexts: string[] = []
-  for (const list of Object.values(sent))
+  const tabTexts: string[] = []
+  for (const list of historyBySession.values()) {
+    for (const h of list) tabTexts.push(h)
+  }
+  for (const list of Object.values(sent)) {
     for (const item of list) {
       const m = item as { text?: string; shown?: string }
-      if (m.text) sentTexts.push(m.text)
-      if (m.shown) sentTexts.push(m.shown)
+      if (m.text) tabTexts.push(m.text)
+      if (m.shown) tabTexts.push(m.shown)
     }
-  const sentFiles = [...attached.values()].filter((a) => textUsesLabel(sentTexts, a.label))
+  }
+  const tabPastes = [...pastes].filter(([l]) => textUsesLabel(tabTexts, l))
+  const tabFileTexts = [...tabTexts, ...tabPastes.map(([, v]) => v)]
+  const tabFiles = [...attached.values()].filter((a) => textUsesLabel(tabFileTexts, a.label))
   const history = Object.fromEntries(historyBySession)
-  const keepTab = { uid: owner, files: sentFiles, fn: attachN }
-  let out = JSON.stringify({ ...keepTab, sent, history })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, history })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab })
+  const keepTab = { uid: owner, files: tabFiles, fn: attachN, n: pasteN }
+  // (Too much for it: what was sent goes first, then the pastes, then history; never the files.)
+  let out = JSON.stringify({ ...keepTab, pastes: tabPastes, sent, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: tabPastes, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: [], history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: [] })
   tabStore.set(STORE, out)
 }
 // (A moment after typing stops, and at once as the page goes or is hidden.)
 function saveSoon() {
+  if (owner === null || authDisarmed) return
   clearTimeout(saveTimer)
   saveTimer = setTimeout(save, 400)
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key === AUTH_EVENT || e.key === null) disarmForAuthChange()
+  })
 }
 export function hasAnyDraft(): boolean {
   for (const v of drafts.values()) if (v.trim()) return true

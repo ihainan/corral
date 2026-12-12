@@ -31,7 +31,7 @@ export function labelName(name: string): string {
 // (11-13: a file's label is its number alone, its name on its card — "[文件 4]"; one of
 // before, with its name, still known in a draft kept since. A picture's, "[图片 3]", as
 // the pasted picture's was: words typed so are no file lost.)
-export const ATTACH_LABEL = /\[(?:图片|文件|Attached (?:image|file)) #\d+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+\]/g
+export const ATTACH_LABEL = /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+(?:-[0-9a-z]+)?\]/g
 
 
 // (A picture pasted is named "image.png" by the browser, every one alike:

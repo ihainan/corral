@@ -9,6 +9,7 @@
 
 export const USER_STORAGE_PREFIX = 'corral.u.'
 export const ALERTS_CACHE_NAME = 'corral-alerts'
+export const AUTH_EVENT = 'corral.authEvent'
 const PREFS_LAST_KEY = 'corral.prefs.last'
 const PREFS_USER_PREFIX = 'corral.prefs.'
 const SPEECH_NOTICE_PREFIX = 'corral.speech.orgNotice.'

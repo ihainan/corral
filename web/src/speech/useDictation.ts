@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ApiError } from '../api'
+import { registerDraftCheck } from '../leaveGuard'
 import { useSpeechConfig, transcribeAudio, type SpeechConfig } from './api'
 import {
   CaptureError,
@@ -14,9 +15,11 @@ import {
 } from './capture'
 import {
   canRetryError,
+  decideDictationEscapeAction,
   decideMicToggleAction,
   dictationReducer,
   hasUnhandledDictation,
+  hasUnsavedDictation,
   INITIAL_DICTATION_STATE,
   insertAtCursor,
   isDictationActive,
@@ -29,6 +32,13 @@ import {
   type DraftAnchor,
 } from './logic'
 import { MIN_DURATION_MS, samplesToDurationMs, TARGET_SAMPLE_RATE } from './wav'
+
+const unsavedDictationChecks = new Set<() => boolean>()
+
+export function hasActiveUnsavedDictation(): boolean {
+  for (const check of unsavedDictationChecks) if (check()) return true
+  return false
+}
 
 export interface UseDictationOptions {
   target: DictationTarget
@@ -77,6 +87,14 @@ export interface DictationController {
   replacePrompt: boolean
   /** Explicitly discard the unhandled recording/transcript and start a new recording synchronously. */
   replaceAndRecord: () => void
+  /** True when the dictation bar is showing two-step discard/cancel confirmation. */
+  confirmDiscard: boolean
+  /** Open the two-step discard/cancel confirmation in DictationBar. */
+  requestDiscard: () => void
+  /** Close the two-step discard/cancel confirmation without discarding. */
+  cancelDiscard: () => void
+  /** Handle Escape according to current phase; returns true when Escape was consumed. */
+  handleEscape: () => boolean
   /** Dismiss pending, interrupted, error, or inserted banner. */
   dismiss: () => void
 }
@@ -92,12 +110,26 @@ export function useDictation(opts: UseDictationOptions): DictationController {
 
   const [state, dispatch] = useReducer(dictationReducer, INITIAL_DICTATION_STATE)
   const [replacePrompt, setReplacePrompt] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   const stateRef = useRef(state)
   stateRef.current = state
 
   useEffect(() => {
     if (!hasUnhandledDictation(state)) setReplacePrompt(false)
-  }, [state])
+    setConfirmDiscard(false)
+  }, [state.phase, state.phase === 'pending' ? state.text : ''])
+
+  // Register unsaved dictation (recording/transcribing/interrupted/pending/retryable error)
+  // with the app's leave guard so leaving or closing the page warns before dropping audio.
+  useEffect(() => {
+    const check = () => hasUnsavedDictation(stateRef.current)
+    unsavedDictationChecks.add(check)
+    const offDraft = registerDraftCheck(check)
+    return () => {
+      unsavedDictationChecks.delete(check)
+      offDraft()
+    }
+  }, [])
 
   // Always read latest props from async callbacks without stale closures.
   const latest = useRef({ config, userId, draftKey, draft, setDraft, onBeforeInsert, onToast })
@@ -516,22 +548,48 @@ export function useDictation(opts: UseDictationOptions): DictationController {
 
   const dismiss = useCallback(() => {
     clearHintTimer()
+    setConfirmDiscard(false)
     dispatch({ type: 'DISMISS' })
   }, [])
 
-  // Cancel active capture (starting/recording) on Escape; never silently discard in-flight transcription.
+  const requestDiscard = useCallback(() => {
+    setConfirmDiscard(true)
+  }, [])
+
+  const cancelDiscard = useCallback(() => {
+    setConfirmDiscard(false)
+  }, [])
+
+  const handleEscape = useCallback((): boolean => {
+    const action = decideDictationEscapeAction(stateRef.current)
+    if (action === 'none') return false
+    if (action === 'cancel') {
+      cancel()
+      return true
+    }
+    if (action === 'dismiss_notice') {
+      dismiss()
+      return true
+    }
+    setConfirmDiscard((open) => !open)
+    return true
+  }, [cancel, dismiss])
+
+  // Handle Escape according to dictation phase: starting/recording cancels
+  // immediately; transcribing/interrupted/pending/retryable-error opens two-step
+  // confirmation in DictationBar so audio/transcripts are never silently dropped.
   useEffect(() => {
-    if (state.phase !== 'starting' && state.phase !== 'recording') return
+    if (decideDictationEscapeAction(state) === 'none') return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+      if (!handleEscape()) return
       e.preventDefault()
       e.stopPropagation()
-      cancel()
     }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  }, [state.phase, cancel])
+  }, [state, handleEscape])
 
   // Cleanup on unmount: always stop tracks, close AudioContext, abort in-flight request.
   useEffect(() => {
@@ -569,6 +627,10 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     focusComposer,
     replacePrompt,
     replaceAndRecord,
+    confirmDiscard,
+    requestDiscard,
+    cancelDiscard,
+    handleEscape,
     dismiss,
   }
 }
