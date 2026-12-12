@@ -57,6 +57,40 @@ export function isDictationActive(state: DictationState): boolean {
   return state.phase === 'starting' || state.phase === 'recording' || state.phase === 'transcribing'
 }
 
+export type MicToggleAction = 'finish' | 'cancel' | 'dismiss_notice' | 'noop' | 'confirm_replace' | 'start'
+
+// What pressing the mic button or shortcut should do in each phase:
+// - recording -> finish capture and transcribe
+// - starting -> cancel mic startup
+// - transcribing -> noop (never silently discard audio on clicking the spinner; cancel uses the bar with confirmation)
+// - notice -> dismiss notice
+// - interrupted / pending / retryable error with audio -> prompt before discarding the unhandled recording/result
+// - idle / non-retryable error -> start a new recording
+export function decideMicToggleAction(state: DictationState): MicToggleAction {
+  switch (state.phase) {
+    case 'recording':
+      return 'finish'
+    case 'starting':
+      return 'cancel'
+    case 'transcribing':
+      return 'noop'
+    case 'notice':
+      return 'dismiss_notice'
+    case 'interrupted':
+    case 'pending':
+      return 'confirm_replace'
+    case 'error':
+      return canRetryError(state) ? 'confirm_replace' : 'start'
+    case 'idle':
+    default:
+      return 'start'
+  }
+}
+
+export function hasUnhandledDictation(state: DictationState): boolean {
+  return state.phase === 'interrupted' || state.phase === 'pending' || (state.phase === 'error' && canRetryError(state))
+}
+
 export function isNearLimit(elapsedMs: number, maxSeconds: number): boolean {
   if (maxSeconds <= 0) return false
   const remainingSec = maxSeconds - elapsedMs / 1000

@@ -24,6 +24,7 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.newAgentDirs',
   'corral.newAgentLastSession',
   'corral.newAgentKindByHost',
+  'corral.composerDrafts',
   'corral.composerOpen',
   'corral.termViews',
   'corral.convo.sideOpen',

@@ -108,3 +108,45 @@ export function onOpenRequest(f: () => void): () => void {
     listeners.delete(f)
   }
 }
+
+export type AlertAnswerErrorI18nKey =
+  | 'push.answerErr.gone'
+  | 'push.answerErr.sessionEnded'
+  | 'push.answerErr.reconnecting'
+  | 'push.answerErr.changed'
+  | 'push.answerErr.unauthorized'
+  | 'push.answerErr.failed'
+
+export function alertAnswerErrorKey(code: string | null | undefined): AlertAnswerErrorI18nKey | null {
+  if (!code) return null
+  switch (code) {
+    case 'alert_gone':
+    case 'already_resolved':
+      return 'push.answerErr.gone'
+    case 'session_ended':
+      return 'push.answerErr.sessionEnded'
+    case 'session_reconnecting':
+      return 'push.answerErr.reconnecting'
+    case 'changed':
+    case 'screen_changed':
+      return 'push.answerErr.changed'
+    case 'unauthenticated':
+    case 'unauthorized':
+      return 'push.answerErr.unauthorized'
+    default:
+      return 'push.answerErr.failed'
+  }
+}
+
+// Reads and removes ?answer_err=<code> added by the service worker when a
+// notification quick-approval action failed, returning the matching i18n key.
+export function consumeAlertAnswerError(): AlertAnswerErrorI18nKey | null {
+  if (typeof location === 'undefined') return null
+  const q = new URLSearchParams(location.search)
+  const code = q.get('answer_err')
+  if (!code) return null
+  q.delete('answer_err')
+  const qs = q.toString()
+  history.replaceState(history.state, '', location.pathname + (qs ? `?${qs}` : '') + location.hash)
+  return alertAnswerErrorKey(code)
+}

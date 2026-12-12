@@ -1,7 +1,7 @@
 // React hook managing the end-to-end voice dictation lifecycle for a composer
 // (shared by AgentsChat and Terminal).
 
-import { useCallback, useEffect, useReducer, useRef } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ApiError } from '../api'
 import { useSpeechConfig, transcribeAudio, type SpeechConfig } from './api'
 import {
@@ -14,7 +14,9 @@ import {
 } from './capture'
 import {
   canRetryError,
+  decideMicToggleAction,
   dictationReducer,
+  hasUnhandledDictation,
   INITIAL_DICTATION_STATE,
   insertAtCursor,
   isDictationActive,
@@ -71,6 +73,10 @@ export interface DictationController {
   undoInsert: () => void
   /** Focus the textarea (for "Continue editing" on touch devices inside a tap gesture). */
   focusComposer: () => void
+  /** True when user tapped mic while an interrupted recording or pending transcript is still unhandled. */
+  replacePrompt: boolean
+  /** Explicitly discard the unhandled recording/transcript and start a new recording synchronously. */
+  replaceAndRecord: () => void
   /** Dismiss pending, interrupted, error, or inserted banner. */
   dismiss: () => void
 }
@@ -85,8 +91,13 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   const visible = enabled && config.available && (typeof window === 'undefined' ? false : window.isSecureContext)
 
   const [state, dispatch] = useReducer(dictationReducer, INITIAL_DICTATION_STATE)
+  const [replacePrompt, setReplacePrompt] = useState(false)
   const stateRef = useRef(state)
   stateRef.current = state
+
+  useEffect(() => {
+    if (!hasUnhandledDictation(state)) setReplacePrompt(false)
+  }, [state])
 
   // Always read latest props from async callbacks without stale closures.
   const latest = useRef({ config, userId, draftKey, draft, setDraft, onBeforeInsert, onToast })
@@ -355,21 +366,8 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     dispatch({ type: 'CANCEL' })
   }, [])
 
-  const toggle = useCallback(() => {
-    const cur = stateRef.current
-    if (cur.phase === 'recording') {
-      finishCaptureNow()
-      return
-    }
-    if (cur.phase === 'starting' || cur.phase === 'transcribing') {
-      cancel()
-      return
-    }
-    if (cur.phase === 'notice') {
-      dispatch({ type: 'DISMISS' })
-      return
-    }
-
+  const startNewCapture = useCallback(() => {
+    setReplacePrompt(false)
     const cfg = latest.current.config
     if (!cfg.available) {
       dispatch({ type: 'FAIL', error: mapSpeechError('speech_not_configured'), audio: null })
@@ -384,7 +382,36 @@ export function useDictation(opts: UseDictationOptions): DictationController {
 
     // Synchronous call inside click/keydown!
     beginCaptureSync(anchor)
-  }, [beginCaptureSync, cancel, captureAnchor, finishCaptureNow])
+  }, [beginCaptureSync, captureAnchor])
+
+  const toggle = useCallback(() => {
+    const cur = stateRef.current
+    const action = decideMicToggleAction(cur)
+    if (action === 'finish') {
+      finishCaptureNow()
+      return
+    }
+    if (action === 'cancel') {
+      cancel()
+      return
+    }
+    if (action === 'dismiss_notice') {
+      dispatch({ type: 'DISMISS' })
+      return
+    }
+    if (action === 'noop') {
+      return
+    }
+    if (action === 'confirm_replace') {
+      setReplacePrompt(true)
+      return
+    }
+    startNewCapture()
+  }, [cancel, finishCaptureNow, startNewCapture])
+
+  const replaceAndRecord = useCallback(() => {
+    startNewCapture()
+  }, [startNewCapture])
 
   const confirmNotice = useCallback(() => {
     const cur = stateRef.current
@@ -492,9 +519,9 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     dispatch({ type: 'DISMISS' })
   }, [])
 
-  // Cancel active dictation on Escape even if focus moved off the textarea (e.g. mic button).
+  // Cancel active capture (starting/recording) on Escape; never silently discard in-flight transcription.
   useEffect(() => {
-    if (!isDictationActive(state)) return
+    if (state.phase !== 'starting' && state.phase !== 'recording') return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
@@ -540,6 +567,8 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     copyPending,
     undoInsert,
     focusComposer,
+    replacePrompt,
+    replaceAndRecord,
     dismiss,
   }
 }

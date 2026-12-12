@@ -764,6 +764,25 @@ export function setQuestionDraft(
   return copy
 }
 
+// Live-sync edits in a custom answer box back into question drafts so modifying
+// a previously confirmed custom answer never submits stale text on tab switch or submit.
+export function updateQuestionCustomDraft(
+  drafts: QuestionDrafts,
+  index: number,
+  rawText: string,
+  multiSelect: boolean,
+): Map<number, QuestionAnswerDraft> {
+  const cur = getQuestionDraft(drafts, index)
+  const trimmed = rawText.trim()
+  if (multiSelect) {
+    return setQuestionDraft(drafts, index, { ...cur, text: rawText })
+  }
+  if (trimmed) {
+    return setQuestionDraft(drafts, index, { selected: [], text: rawText })
+  }
+  return setQuestionDraft(drafts, index, { selected: cur.selected, text: '' })
+}
+
 export function isQuestionAnswered(q: StructuredAskQuestion, draft: QuestionAnswerDraft | undefined): boolean {
   if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.selected)) return false
   const text = draft.text.trim()

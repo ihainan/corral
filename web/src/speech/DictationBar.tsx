@@ -31,9 +31,11 @@ export function DictationBar({ dictation, isTouch }: DictationBarProps) {
   const { state } = dictation
   const reducedMotion = useReducedMotion()
   const [copied, setCopied] = useState(false)
+  const [confirmCancelTranscribe, setConfirmCancelTranscribe] = useState(false)
 
   useEffect(() => {
     setCopied(false)
+    if (state.phase !== 'transcribing') setConfirmCancelTranscribe(false)
   }, [state.phase, state.phase === 'pending' ? state.text : ''])
 
   const liveAnnouncement = (() => {
@@ -142,15 +144,43 @@ export function DictationBar({ dictation, isTouch }: DictationBarProps) {
         })()}
 
         {state.phase === 'transcribing' && (
-          <div className="speech-row">
+          <div className="speech-row is-wrap">
             <span className="speech-status">
               <Loader2 size={15} className="speech-spin" aria-hidden="true" />
-              <span className="speech-label">{t('speech.transcribing')}</span>
+              <span className="speech-label">
+                {confirmCancelTranscribe ? t('speech.cancelTranscribeWarn') : t('speech.transcribing')}
+              </span>
             </span>
             <div className="speech-actions">
-              <button type="button" className="speech-act is-ghost" onClick={dictation.cancel}>
-                {t('speech.cancel')}
-              </button>
+              {confirmCancelTranscribe ? (
+                <>
+                  <button
+                    type="button"
+                    className="speech-act is-ghost"
+                    onClick={() => setConfirmCancelTranscribe(false)}
+                  >
+                    {t('speech.keepTranscribing')}
+                  </button>
+                  <button
+                    type="button"
+                    className="speech-act is-primary"
+                    onClick={() => {
+                      setConfirmCancelTranscribe(false)
+                      dictation.cancel()
+                    }}
+                  >
+                    {t('speech.confirmCancelTranscribe')}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="speech-act is-ghost"
+                  onClick={() => setConfirmCancelTranscribe(true)}
+                >
+                  {t('speech.cancel')}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -216,6 +246,20 @@ export function DictationBar({ dictation, isTouch }: DictationBarProps) {
               )}
               <button type="button" className="speech-act is-ghost" onClick={dictation.dismiss}>
                 {t('common.close')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {dictation.replacePrompt && (state.phase === 'interrupted' || state.phase === 'pending' || (state.phase === 'error' && canRetryError(state))) && (
+          <div className="speech-row is-wrap" role="alert" data-speech-replace-warn="">
+            <span className="speech-status is-multiline">
+              <AlertCircle size={15} className="speech-ic-warn" aria-hidden="true" />
+              <span className="speech-label">{t('speech.replaceWarn')}</span>
+            </span>
+            <div className="speech-actions">
+              <button type="button" className="speech-act is-ghost" onClick={dictation.replaceAndRecord}>
+                {t('speech.replaceRecord')}
               </button>
             </div>
           </div>
