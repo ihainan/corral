@@ -13,7 +13,9 @@ Corral does not require software to be pre-installed on target hosts for basic S
 - **OpenSSH (`sshd`)**: Standard SSH server reachable from the gateway (directly or via a single-hop jump host).
 - **SFTP subsystem**: Required for the file browser, drag-and-drop and pasted file uploads, reading agent JSONL logs when `corrald` is not active, one-click `herdr` installation, and `corrald` installation. Enabled by default in standard OpenSSH installations.
 - **Channel limits (`MaxSessions`)**: Corral caps concurrent SSH `"session"` channels per connection at `CORRAL_SSH_MAX_SESSIONS` (default `9`, leaving 1 slot below OpenSSH's default `MaxSessions 10`). Forwarded channels (`direct-tcpip` and `direct-streamlocal@openssh.com`) do not count against this limit.
-- **Jump hosts**: A host used as a jump host must have a saved credential (not *ask each time*), cannot itself use a jump host, and must allow TCP forwarding (`AllowTcpForwarding yes` in `sshd_config`).
+- **Jump hosts**: A host used as a jump host must have a saved credential (not *ask each time*), a verified (pinned) host key fingerprint, cannot itself use a jump host, and must allow TCP forwarding (`AllowTcpForwarding yes` in `sshd_config`). You can verify and pin a host's fingerprint directly when testing/saving the host or from the jump host selector.
+- **Host key verification**: Before sending credentials to an untrusted host for the first time (during host connection test/save, session open, key installation, or one-click `herdr` installation), Corral pauses the SSH handshake and asks you to verify the host key fingerprint. A verified fingerprint from a passing connection test is pinned immediately when the host is saved.
+- **Interactive SSH authentication (MFA / OTP / forced password change)**: Corral supports public-key authentication, saved or prompted passwords, and standard single-prompt `keyboard-interactive` password authentication. Multi-factor SSH prompts (such as verification codes, OTP/TOTP, Duo challenges) and forced password changes during SSH login are not supported; use SSH key authentication or complete forced password changes in a standard SSH client first.
 
 ### Operating System and `/proc`
 
@@ -112,6 +114,7 @@ Using a newer release than the ones tested:
 
 - **Coding agents inside a second-hop SSH session**: If you run `ssh other-host` inside a `herdr` or `tmux` pane and launch a coding agent on `other-host`, the agent process and its session logs live on `other-host`, not in the connected host's `/proc`. Corral cannot discover the agent or read its conversation. To use the Agents workbench on `other-host`, add `other-host` in Corral using Corral's single-hop jump host setting instead.
 - **Coding agents inside `docker exec` or containers**: Agents launched inside containers via `docker exec`, `podman exec`, or `kubectl exec` run in isolated PID and filesystem namespaces whose `/proc` entries, pane TTYs, and log paths cannot be correlated with the host's multiplexer panes.
+- **SSH multi-factor / interactive verification prompts**: Hosts requiring an SSH `keyboard-interactive` verification code (OTP/2FA/Duo) or a forced password change during login are not supported and will fail with an explicit message rather than retrying the password. Use SSH key authentication or finish the password change over a standard SSH client first.
 - **Agent workbench on non-Linux hosts**: macOS and BSD hosts lack Linux `/proc` (`/proc/self/stat`) and are limited to terminal, multiplexer attach, SFTP file browser, and port forwarding features.
 
 ## Host diagnostics

@@ -6,12 +6,13 @@ import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { checkText, clearFieldErrors, hostFormErrors, type HostCheck } from './pageText'
-import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, sessionHasAgents } from './hostsLogic'
+import { checkText, clearFieldErrors, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, addressSplitToastKey, type HostCheck } from './pageText'
+import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
+import { HostKeyConfirmBody, HostKeyDialog } from '../components/HostKeyDialog'
 import { ImportDialog } from './Keys'
 
 type Auth = Host['auth']
@@ -46,7 +47,9 @@ export function HostEditPage({ id }: { id?: number }) {
     return p.get('tab') === 'tools' || p.get('check') === '1' ? 'tools' : 'connection'
   })
   const [generatedKeyIds, setGeneratedKeyIds] = useState<number[]>([])
+  const [installedKeyTargets, setInstalledKeyTargets] = useState<Record<number, string>>({})
   const [leavePrompt, setLeavePrompt] = useState(false)
+  const [leaveDeleteError, setLeaveDeleteError] = useState('')
   const [leavingBusy, setLeavingBusy] = useState(false)
   const [busy, setBusy] = useState(false)
   // Each field at fault with its message (several at once: ux1101 PG-01);
@@ -72,8 +75,33 @@ export function HostEditPage({ id }: { id?: number }) {
   // The last check: running ('checking'), what it found, and whether it was
   // Save's (then "Save anyway" is offered where it did not get through).
   const [checking, setChecking] = useState(false)
-  // (body: the form it was of — "Save anyway" saves that; a field changed since, it is no more.)
+  // (body: the form it was of — a field changed since, it is no more.)
   const [check, setCheck] = useState<{ c: HostCheck; forSave: boolean; body: Record<string, unknown> } | null>(null)
+  // Verified fingerprint & server-issued token from Test / Install-key for the
+  // current connection fields so Save pins the exact key the user confirmed.
+  const [trustedHostKey, setTrustedHostKey] = useState<{ fingerprint: string; token: string } | null>(null)
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<
+    | {
+        kind: 'host'
+        mode: 'first' | 'changed'
+        fingerprint: string
+        expected?: string
+        corraldEnabled?: boolean
+        forSave: boolean
+        body: ReturnType<typeof formBody>
+      }
+    | {
+        kind: 'jump'
+        jumpHost: Host
+        mode: 'first' | 'changed'
+        fingerprint: string
+        expected?: string
+        corraldEnabled?: boolean
+      }
+    | null
+  >(null)
+  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [trustingJump, setTrustingJump] = useState(false)
   // (Counted on at each change of the connection's fields, however made — a
   // key generated or imported meanwhile too: a check's answer of an older
   // count is of another form, dropped, and nothing saved on it.)
@@ -120,7 +148,17 @@ export function HostEditPage({ id }: { id?: number }) {
   useEffect(() => {
     loadKeys()
     loadHosts()
-    if (!editing) return
+    if (!editing) {
+      if (typeof window !== 'undefined') {
+        const keyParam = new URLSearchParams(window.location.search).get('key')
+        const parsedKey = keyParam ? Number(keyParam) : NaN
+        if (Number.isInteger(parsedKey) && parsedKey > 0) {
+          setAuth('key')
+          setCredentialId(parsedKey)
+        }
+      }
+      return
+    }
     const hintSeq = installHintSyncSeq()
     api<Host>('GET', '/api/hosts/' + id)
       .then((h) => fill(h, hintSeq))
@@ -174,19 +212,24 @@ export function HostEditPage({ id }: { id?: number }) {
   // the form's.)
   const [importing, setImporting] = useState(false)
 
-  // "alice@10.0.0.5:2222" pasted into the address fills user name and port too.
-  // Runs on blur and again on submit, since Enter submits without a blur.
+  // "alice@10.0.0.5:2222" or "ssh://alice@10.0.0.5:2222" pasted into the address
+  // fills user name and port too. Runs on blur and again on submit, since Enter submits without a blur.
   // (forCheck: split as a check of it starts — the split values are the form it is of, not a change after it.)
   const splitAddress = (forCheck = false) => {
-    const m = address.trim().match(/^(?:([^@\s]+)@)?(\[[0-9a-fA-F:]+\]|[^:\s]+)(?::(\d{1,5}))?$/)
-    if (!m || (!m[1] && !m[3])) return { address, username, port }
-    const out = { address: m[2].replace(/^\[|\]$/g, ''), username: m[1] ?? username, port: m[3] ?? port }
+    const parsed = parseHostAddressInput(address)
+    if (!parsed.changed) return { address, username, port }
+    const out = {
+      address: parsed.address,
+      username: parsed.username ?? username,
+      port: parsed.port ?? port,
+    }
     setAddress(out.address)
     setUsername(out.username)
     setPort(out.port)
     clearErr('address', 'username', 'port')
     if (forCheck) checkedOf.current = JSON.stringify([out.address, out.port, out.username, auth, password, credentialId, jumpId])
-    toast(t('host.addressSplit'))
+    const toastKey = addressSplitToastKey(parsed)
+    if (toastKey) toast(t(toastKey))
     return out
   }
   const [advOpen, setAdvOpen] = useState(false)
@@ -230,7 +273,7 @@ export function HostEditPage({ id }: { id?: number }) {
   }
   // A check's finding on the form: its reason on the field it belongs to;
   // all of it in the box by the buttons.
-  const showCheck = (c: HostCheck, forSave: boolean, body: Record<string, unknown>) => {
+  const showCheck = (c: HostCheck, forSave: boolean, body: ReturnType<typeof formBody>) => {
     setCheck({ c, forSave, body })
     if (c.ok && c.capabilities) {
       setCapabilities(c.capabilities)
@@ -238,17 +281,50 @@ export function HostEditPage({ id }: { id?: number }) {
     if (c.ok && c.diagnostics) {
       setDiagnostics(c.diagnostics)
     }
+    if (c.ok && c.shared_account) {
+      setSharedAccount(true)
+    }
+    if (c.ok && c.fingerprint && c.host_key_token) {
+      setTrustedHostKey({ fingerprint: c.fingerprint, token: c.host_key_token })
+    }
+    if (!c.ok && c.stage === 'hostkey' && (c.reason === 'unknown' || c.reason === 'changed') && c.fingerprint) {
+      setKeepCorrald(true)
+      setHostKeyPrompt({
+        kind: 'host',
+        mode: c.reason === 'unknown' ? 'first' : 'changed',
+        fingerprint: c.fingerprint,
+        expected: c.expected,
+        corraldEnabled: c.corrald_enabled,
+        forSave,
+        body,
+      })
+    }
     if (!c.ok && c.field) {
       setErrors({ [c.field]: checkText(c, auth, false) })
       requestAnimationFrame(() => focusField(c.field!))
     }
   }
   // (null: the form changed while it ran — its answer is not of this form.)
-  const runCheck = async (body: ReturnType<typeof formBody>) => {
+  const runCheck = async (
+    body: ReturnType<typeof formBody>,
+    opts?: { acceptFingerprint?: string; keepCorrald?: boolean },
+  ) => {
     setChecking(true)
     const rev = formRev.current
+    const acceptFP = opts?.acceptFingerprint ?? trustedHostKey?.fingerprint
     try {
-      const c = await api<HostCheck>('POST', '/api/hosts/test', { ...body, id: editing ? id : 0 }, { timeoutMs: 60000 })
+      const c = await api<HostCheck>(
+        'POST',
+        '/api/hosts/test',
+        {
+          ...body,
+          id: editing ? id : 0,
+          verify_first_use: true,
+          ...(acceptFP ? { accept_fingerprint: acceptFP } : {}),
+          ...(opts?.keepCorrald !== undefined ? { keep_corrald: opts.keepCorrald } : {}),
+        },
+        { timeoutMs: 60000 },
+      )
       return rev === formRev.current ? c : null
     } finally {
       setChecking(false)
@@ -260,17 +336,22 @@ export function HostEditPage({ id }: { id?: number }) {
     return o.address !== body.address || o.port !== String(body.port) || o.username !== body.username || o.auth !== body.auth || o.credentialId !== body.credential_id || o.jumpId !== body.jump_host_id || (auth === 'password' && password !== '')
   }
 
-  const save = async (body: ReturnType<typeof formBody>) => {
+  const save = async (body: ReturnType<typeof formBody>, hostKeyToken?: string) => {
     setBusy(true)
+    const tok = hostKeyToken ?? trustedHostKey?.token
+    const payload = tok ? { ...body, host_key_token: tok } : body
     try {
       if (editing) {
-        await api('PUT', '/api/hosts/' + id, { ...body, version })
-        toast(t('hosts.savedToast', { name: name.trim() || String(body.address) }))
+        const updated = await api<Host>('PUT', '/api/hosts/' + id, { ...payload, version })
+        const displayName = name.trim() || String(body.address)
+        toast(t(tok && !updated.host_key_trusted ? 'hosts.savedHostKeyNotPinnedToast' : 'hosts.savedToast', { name: displayName }))
       } else {
-        const created = await api<Host>('POST', '/api/hosts', body)
+        const created = await api<Host>('POST', '/api/hosts', payload)
         rememberJustAddedHost(created)
+        if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
       }
       setGeneratedKeyIds([])
+      setInstalledKeyTargets({})
       navigate('/')
     } catch (err) {
       showRefusal(err)
@@ -284,8 +365,14 @@ export function HostEditPage({ id }: { id?: number }) {
     const a = splitAddress(true)
     if (!checkFields(a)) return
     setErrors({})
-    setCheck(null)
     const body = formBody(a)
+    // If the user already ran a passing Test for these exact connection fields,
+    // save directly using the verified host_key_token from that Test.
+    if (check?.c.ok) {
+      await save(body, check.c.host_key_token || trustedHostKey?.token)
+      return
+    }
+    setCheck(null)
     // (A new host, or its connection changed: connected to first. Only the name or its own settings: saved.)
     if (connChanged(body)) {
       let c: HostCheck | null
@@ -297,6 +384,8 @@ export function HostEditPage({ id }: { id?: number }) {
       }
       if (!c) return // (changed meanwhile: neither said nor saved — Save again checks what it is now)
       if (!c.ok) return showCheck(c, true, body)
+      await save(body, c.host_key_token || trustedHostKey?.token)
+      return
     }
     await save(body)
   }
@@ -313,6 +402,59 @@ export function HostEditPage({ id }: { id?: number }) {
       if (c) showCheck(c, false, body)
     } catch (err) {
       showRefusal(err)
+    }
+  }
+
+  // Verify and pin an untrusted jump host directly without leaving the form (B17).
+  const verifyJumpHost = async (jh: Host, opts?: { acceptFingerprint?: string; keepCorrald?: boolean }) => {
+    if (trustingJump) return
+    setTrustingJump(true)
+    try {
+      const r = await api<HostCheck>(
+        'POST',
+        '/api/hosts/test',
+        {
+          id: jh.id,
+          name: jh.name,
+          address: jh.address,
+          port: jh.port,
+          username: jh.username,
+          auth: jh.auth,
+          credential_id: jh.auth === 'key' ? jh.credential_id : null,
+          jump_host_id: jh.jump_host_id,
+          tmux_socket: jh.tmux_socket ?? '',
+          verify_first_use: true,
+          ...(opts?.acceptFingerprint ? { accept_fingerprint: opts.acceptFingerprint, pin_host_key: true } : {}),
+          ...(opts?.keepCorrald !== undefined ? { keep_corrald: opts.keepCorrald } : {}),
+        },
+        { timeoutMs: 60000 },
+      )
+      if (!r.ok && r.stage === 'hostkey' && (r.reason === 'unknown' || r.reason === 'changed') && r.fingerprint) {
+        setKeepCorrald(true)
+        setHostKeyPrompt({
+          kind: 'jump',
+          jumpHost: jh,
+          mode: r.reason === 'unknown' ? 'first' : 'changed',
+          fingerprint: r.fingerprint,
+          expected: r.expected,
+          corraldEnabled: r.corrald_enabled,
+        })
+        return
+      }
+      setHostKeyPrompt(null)
+      if (r.ok) {
+        setHosts((prev) => prev?.map((x) => (x.id === jh.id ? { ...x, host_key_trusted: true } : x)) ?? prev)
+        setCheck(null)
+        clearErr('jump_host_id')
+        toast(t('host.check.jump.trustedToast', { name: jh.name }))
+      } else {
+        toast(checkText(r, jh.auth), true)
+      }
+    } catch (err) {
+      setHostKeyPrompt(null)
+      toast(errorText(err), true)
+    } finally {
+      setTrustingJump(false)
     }
   }
   // Auto-run capability check (?check=1) or open the switch-to-key dialog (?switchKey=1) once on load.
@@ -343,11 +485,13 @@ export function HostEditPage({ id }: { id?: number }) {
       setTab('tools')
     }
   }, [editing, loaded, auth, credentialUnreadable])
-  // (What was checked, as it was: the form cannot change meanwhile — it is held while a check runs, and a change after drops the check.)
+  // Use the current form values (including name and tmux_socket edited after
+  // the failed check) rather than a stale snapshot from check time (B03).
   const saveAnyway = () => {
     if (busy || checking || !check) return
-    // (The connection as it was checked; the name, which is no part of a check, as it is now.)
-    const body = { ...(check.body as ReturnType<typeof formBody>), name }
+    const a = splitAddress()
+    if (!checkFields(a)) return
+    const body = formBody(a)
     setCheck(null)
     setErrors({})
     void save(body)
@@ -358,6 +502,7 @@ export function HostEditPage({ id }: { id?: number }) {
     const now = JSON.stringify([address, port, username, auth, password, credentialId, jumpId])
     if (checkedOf.current && now !== checkedOf.current) {
       setCheck(null)
+      setTrustedHostKey(null)
       formRev.current++
     }
     checkedOf.current = now
@@ -388,13 +533,17 @@ export function HostEditPage({ id }: { id?: number }) {
   const jumpChoices = (hosts ?? []).filter((h) => h.id === jumpId || (h.id !== id && !h.jump_host_id && h.auth !== 'ask'))
   // The chosen one, when it is not (yet) among them: still shown as chosen.
   const jumpMissing = jumpId !== null && !jumpChoices.some((h) => h.id === jumpId)
+  const selectedJump = jumpId !== null ? jumpChoices.find((h) => h.id === jumpId) : undefined
   const selectedKey = keys.find((k) => k.id === credentialId)
   const duplicateName = hasDuplicateHostName(name, address, hosts, id)
   const unusedGeneratedKeys = keys.filter(
     (k) => generatedKeyIds.includes(k.id) && k.id !== orig.current?.credentialId,
   )
+  const installedUnusedKeys = unusedGeneratedKeys.filter((k) => !!installedKeyTargets[k.id])
+  const installedUnusedTargets = [...new Set(installedUnusedKeys.map((k) => installedKeyTargets[k.id]))]
   const requestLeave = () => {
     if (unusedGeneratedKeys.length > 0) {
+      setLeaveDeleteError('')
       setLeavePrompt(true)
       return
     }
@@ -403,9 +552,34 @@ export function HostEditPage({ id }: { id?: number }) {
   const deleteUnusedAndLeave = async () => {
     if (leavingBusy) return
     setLeavingBusy(true)
-    await Promise.allSettled(unusedGeneratedKeys.map((k) => api('DELETE', '/api/credentials/' + k.id)))
-    setGeneratedKeyIds([])
+    setLeaveDeleteError('')
+    const results = await Promise.allSettled(unusedGeneratedKeys.map((k) => api('DELETE', '/api/credentials/' + k.id)))
+    const failed: { key: KeyCred; reason: string }[] = []
+    const succeededIds = new Set<number>()
+    results.forEach((res, i) => {
+      const k = unusedGeneratedKeys[i]
+      if (res.status === 'fulfilled') {
+        succeededIds.add(k.id)
+      } else {
+        failed.push({ key: k, reason: errorText(res.reason) })
+      }
+    })
+    if (succeededIds.size > 0) {
+      setKeys((ks) => ks.filter((k) => !succeededIds.has(k.id)))
+      setGeneratedKeyIds((ids) => ids.filter((kid) => !succeededIds.has(kid)))
+    }
     setLeavingBusy(false)
+    if (failed.length > 0) {
+      const msg = t('host.unusedKeyDeleteFailed', {
+        names: formatList(failed.map((f) => f.key.name)),
+        reason: failed[0].reason,
+      })
+      setLeaveDeleteError(msg)
+      toast(msg, true)
+      return
+    }
+    setGeneratedKeyIds([])
+    setInstalledKeyTargets({})
     setLeavePrompt(false)
     navigate('/')
   }
@@ -443,6 +617,7 @@ export function HostEditPage({ id }: { id?: number }) {
       )}
       {(!editing || tab === 'connection') && (
       <form className="form" onSubmit={submit} noValidate>
+        {!editing && <p className="hint">{t('host.newIntro')}</p>}
         {/* (Held while a check runs: what is saved after it is what was checked.) */}
         <fieldset className="form-hold" disabled={checking}>
         <div className="row2">
@@ -479,7 +654,12 @@ export function HostEditPage({ id }: { id?: number }) {
             {fe('port')}
           </p>
         )}
-        <Field label={t('host.username')} htmlFor="h-user" error={fe('username')} hint={editing && sharedAccount ? t('host.sharedAccountNotice') : undefined}>
+        <Field
+          label={t('host.username')}
+          htmlFor="h-user"
+          error={fe('username')}
+          hint={sharedAccount ? t('host.sharedAccountNotice') : !editing ? t('host.usernameSharedHint') : undefined}
+        >
           <input id="h-user" className="input" value={username} onChange={(e) => { setUsername(e.target.value); clearErr('username') }} autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('username')} />
           <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
             {HOST_USERNAME_PRESETS.map((u) => {
@@ -586,7 +766,7 @@ export function HostEditPage({ id }: { id?: number }) {
               <select id="h-key" className="select" value={credentialId ?? ''} onChange={(e) => { setCredentialId(e.target.value ? Number(e.target.value) : null); clearErr('credential_id') }} aria-invalid={!!fe('credential_id')}>
                 <option value="">—</option>
                 {keys.map((k) => (
-                  <option key={k.id} value={k.id}>{k.name}</option>
+                  <option key={k.id} value={k.id}>{formatKeyOptionLabel(k, keys)}</option>
                 ))}
               </select>
             ) : keysFailed ? (
@@ -599,7 +779,7 @@ export function HostEditPage({ id }: { id?: number }) {
               {!selectedKey && (
                 <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
                   <Upload size={16} />
-                  {t('host.installKeyNew')}
+                  {keys.length === 0 ? t('host.installKeyNewRecommended') : t('host.installKeyNew')}
                 </button>
               )}
               <button type="button" id="h-key-new" className="btn" onClick={generateKey} disabled={generating}>
@@ -653,13 +833,29 @@ export function HostEditPage({ id }: { id?: number }) {
                     neverConnectedLabel: t('hosts.neverConnected'),
                   })
                   const target = `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`
+                  const parts = [target]
+                  if (disambig) parts.push(disambig)
+                  if (!h.host_key_trusted) parts.push(t('host.jumpUntrustedTag'))
                   return (
                     <option key={h.id} value={h.id}>
-                      {t('host.jumpOption', { name: h.name, target: disambig ? `${target} · ${disambig}` : target })}
+                      {t('host.jumpOption', { name: h.name, target: parts.join(' · ') })}
                     </option>
                   )
                 })}
               </select>
+              {selectedJump && !selectedJump.host_key_trusted && (
+                <div className="host-check-acts">
+                  <span className="hint">{t('host.jumpUntrustedHint')}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={trustingJump || busy || checking}
+                    onClick={() => void verifyJumpHost(selectedJump)}
+                  >
+                    {trustingJump ? t('host.connecting') : t('host.check.jump.trustBtn', { name: selectedJump.name })}
+                  </button>
+                </div>
+              )}
               {hostsFailed && (
                 <p className="err" role="alert">
                   {t('host.jumpLoadFailed')}{' '}
@@ -692,7 +888,39 @@ export function HostEditPage({ id }: { id?: number }) {
         </fieldset>
 
         {errors[''] && <p className="err" role="alert">{errors['']}</p>}
-        {check && <CheckNote c={check.c} auth={auth} onSaveAnyway={check.forSave && !check.c.ok ? saveAnyway : undefined} busy={busy} />}
+        {check && (
+          <CheckNote
+            c={check.c}
+            auth={auth}
+            onSaveAnyway={check.forSave && !check.c.ok && check.c.stage !== 'hostkey' ? saveAnyway : undefined}
+            onReviewHostKey={
+              !check.c.ok && check.c.stage === 'hostkey' && (check.c.reason === 'unknown' || check.c.reason === 'changed') && check.c.fingerprint
+                ? () => {
+                    setKeepCorrald(true)
+                    setHostKeyPrompt({
+                      kind: 'host',
+                      mode: check.c.reason === 'unknown' ? 'first' : 'changed',
+                      fingerprint: check.c.fingerprint!,
+                      expected: check.c.expected,
+                      corraldEnabled: check.c.corrald_enabled,
+                      forSave: check.forSave,
+                      body: check.body as ReturnType<typeof formBody>,
+                    })
+                  }
+                : undefined
+            }
+            onTrustJumpHost={
+              !check.c.ok && check.c.stage === 'jump' && check.c.reason === 'jump_not_trusted' && check.c.jump_host_id
+                ? () => {
+                    const jh = (hosts ?? []).find((x) => x.id === check.c.jump_host_id)
+                    if (jh) void verifyJumpHost(jh)
+                  }
+                : undefined
+            }
+            trustingJump={trustingJump}
+            busy={busy}
+          />
+        )}
         {stale && (
           <div>
             <button type="button" className="btn" onClick={reopen} disabled={busy}>{t('host.reopen')}</button>
@@ -726,12 +954,18 @@ export function HostEditPage({ id }: { id?: number }) {
       {installing && selectedKey && (
         <InstallKeyDialog
           body={() => ({ ...formBody({ address, username, port }), id: editing ? id : 0 })}
+          hostName={name.trim() || address.trim()}
           user={username}
           address={address}
           onClose={() => setInstalling(false)}
-          onDone={() => {
+          onDone={(r) => {
             setCheck(null)
             setErrors({})
+            if (r.fingerprint && r.host_key_token) {
+              setTrustedHostKey({ fingerprint: r.fingerprint, token: r.host_key_token })
+            }
+            const target = `${username}@${address}`
+            setInstalledKeyTargets((prev) => ({ ...prev, [selectedKey.id]: target }))
           }}
         />
       )}
@@ -762,6 +996,10 @@ export function HostEditPage({ id }: { id?: number }) {
             setErrors({})
             setStale(false)
             formRev.current++
+            if (r.fingerprint && r.host_key_token) {
+              setTrustedHostKey({ fingerprint: r.fingerprint, token: r.host_key_token })
+            }
+            setInstalledKeyTargets((prev) => ({ ...prev, [keyId]: `${username}@${address}` }))
             if (editing && r.switched && r.host) {
               fill(r.host)
               toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
@@ -812,16 +1050,82 @@ export function HostEditPage({ id }: { id?: number }) {
           {editing && loaded && <BellHookRow hostId={id} hostName={name} />}
         </div>
       )}
+      {hostKeyPrompt && (
+        <HostKeyDialog
+          mode={hostKeyPrompt.mode}
+          hostName={
+            hostKeyPrompt.kind === 'jump'
+              ? hostKeyPrompt.jumpHost.name
+              : name.trim() || hostKeyPrompt.body.address || address.trim()
+          }
+          expected={hostKeyPrompt.expected}
+          got={hostKeyPrompt.fingerprint}
+          corraldEnabled={hostKeyPrompt.corraldEnabled}
+          keepCorrald={keepCorrald}
+          onKeepCorraldChange={setKeepCorrald}
+          busy={checking || trustingJump}
+          confirmLabel={
+            hostKeyPrompt.kind === 'jump'
+              ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustJump' : 'hostkey.trustTest')
+              : hostKeyPrompt.mode === 'first'
+                ? t(hostKeyPrompt.forSave ? 'hostkey.firstTrustSave' : 'hostkey.firstTrustContinue')
+                : t(hostKeyPrompt.forSave ? 'hostkey.trustSave' : 'hostkey.trustTest')
+          }
+          onCancel={() => setHostKeyPrompt(null)}
+          onConfirm={() => {
+            const p = hostKeyPrompt
+            if (p.kind === 'jump') {
+              void verifyJumpHost(p.jumpHost, {
+                acceptFingerprint: p.fingerprint,
+                keepCorrald: p.corraldEnabled ? keepCorrald : undefined,
+              })
+              return
+            }
+            setHostKeyPrompt(null)
+            void (async () => {
+              setErrors({})
+              setCheck(null)
+              try {
+                const c = await runCheck(p.body, {
+                  acceptFingerprint: p.fingerprint,
+                  keepCorrald: p.corraldEnabled ? keepCorrald : undefined,
+                })
+                if (!c) return
+                if (!c.ok) {
+                  showCheck(c, p.forSave, p.body)
+                  return
+                }
+                if (c.fingerprint && c.host_key_token) {
+                  setTrustedHostKey({ fingerprint: c.fingerprint, token: c.host_key_token })
+                }
+                if (p.forSave) {
+                  await save(p.body, c.host_key_token)
+                } else {
+                  showCheck(c, false, p.body)
+                }
+              } catch (err) {
+                showRefusal(err)
+              }
+            })()
+          }}
+        />
+      )}
       {leavePrompt && (
         <Dialog
-          title={t('host.unusedKeyTitle')}
+          title={installedUnusedKeys.length > 0 ? t('host.unusedKeyInstalledTitle') : t('host.unusedKeyTitle')}
           onClose={() => !leavingBusy && setLeavePrompt(false)}
           busy={leavingBusy}
           icon={<KeyRound size={18} />}
         >
           <p className="lead">
-            {t('host.unusedKeyBody', { names: formatList(unusedGeneratedKeys.map((k) => k.name)) })}
+            {installedUnusedKeys.length > 0
+              ? t('host.unusedKeyInstalledBody', {
+                  names: formatList(unusedGeneratedKeys.map((k) => k.name)),
+                  targets: formatList(installedUnusedTargets),
+                })
+              : t('host.unusedKeyBody', { names: formatList(unusedGeneratedKeys.map((k) => k.name)) })}
           </p>
+          {leaveDeleteError && <p className="err" role="alert">{leaveDeleteError}</p>}
           <div className="dialog-actions">
             <button type="button" className="btn" onClick={() => setLeavePrompt(false)} disabled={leavingBusy}>
               {t('common.cancel')}
@@ -855,7 +1159,23 @@ export function HostEditPage({ id }: { id?: number }) {
 // What a check found, by the buttons: got through (and how far — a host
 // asked for its password each time is reached, not signed in to), or why
 // not; Save's failed, "Save anyway" beside it (a machine may only be off).
-function CheckNote({ c, auth, onSaveAnyway, busy }: { c: HostCheck; auth: Auth; onSaveAnyway?: () => void; busy: boolean }) {
+function CheckNote({
+  c,
+  auth,
+  onSaveAnyway,
+  onReviewHostKey,
+  onTrustJumpHost,
+  trustingJump,
+  busy,
+}: {
+  c: HostCheck
+  auth: Auth
+  onSaveAnyway?: () => void
+  onReviewHostKey?: () => void
+  onTrustJumpHost?: () => void
+  trustingJump?: boolean
+  busy: boolean
+}) {
   return (
     <div className={'host-check' + (c.ok ? ' is-ok' : ' is-bad')} role={c.ok ? 'status' : 'alert'}>
       {c.ok ? <CheckCircle2 size={18} aria-hidden="true" /> : <TriangleAlert size={18} aria-hidden="true" />}
@@ -863,11 +1183,27 @@ function CheckNote({ c, auth, onSaveAnyway, busy }: { c: HostCheck; auth: Auth; 
         {/* (A reason on a field: said there; here, that it is, and what more there is to it.) */}
         <p>{c.ok || !c.field ? checkText(c, auth) : t('host.check.seeField')}</p>
         {!c.ok && c.field && c.stage === 'hostkey' && c.expected && <p className="host-check-fp">{t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })}</p>}
+        {!c.ok && c.stage === 'hostkey' && onReviewHostKey && (
+          <div className="host-check-acts">
+            <button type="button" className="btn" onClick={onReviewHostKey} disabled={busy}>
+              {t('hostkey.reviewBtn')}
+            </button>
+          </div>
+        )}
         {!c.ok && c.stage === 'jump' && c.reason === 'credential_unreadable' && c.jump_host_id && (
           <div className="host-check-acts">
             <AppLink className="btn" href={`/hosts/${c.jump_host_id}/edit`}>
               {t('host.check.jump.editBtn', { name: c.jump_host_name || `#${c.jump_host_id}` })}
             </AppLink>
+          </div>
+        )}
+        {!c.ok && c.stage === 'jump' && c.reason === 'jump_not_trusted' && onTrustJumpHost && (
+          <div className="host-check-acts">
+            <button type="button" className="btn" onClick={onTrustJumpHost} disabled={busy || trustingJump}>
+              {trustingJump
+                ? t('host.connecting')
+                : t('host.check.jump.trustBtn', { name: c.jump_host_name || `#${c.jump_host_id}` })}
+            </button>
           </div>
         )}
         {c.ok && c.fingerprint && <p className="host-check-fp">{t('host.check.fingerprint', { fp: c.fingerprint })}</p>}
@@ -888,23 +1224,49 @@ function CheckNote({ c, auth, onSaveAnyway, busy }: { c: HostCheck; auth: Auth; 
 // The form's key put on the host: signed in with the password typed here,
 // this once (not kept, nor sent anywhere else), the key added to its
 // ~/.ssh/authorized_keys, then signed in with the key to see it take.
-function InstallKeyDialog({ body, user, address, onClose, onDone }: { body: () => Record<string, unknown>; user: string; address: string; onClose: () => void; onDone: () => void }) {
+function InstallKeyDialog({
+  body,
+  hostName,
+  user,
+  address,
+  onClose,
+  onDone,
+}: {
+  body: () => Record<string, unknown>
+  hostName: string
+  user: string
+  address: string
+  onClose: () => void
+  onDone: (r: HostCheck) => void
+}) {
   const [pw, setPw] = useState('')
   const [going, setGoing] = useState(false)
   const [res, setRes] = useState<HostCheck | null>(null)
   const [err, setErr] = useState('')
-  const go = async (e: FormEvent) => {
-    e.preventDefault()
+  const [keepCorrald, setKeepCorrald] = useState(true)
+  const run = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
     if (going || !pw) return
     setGoing(true)
     setErr('')
     setRes(null)
     try {
-      const r = await api<HostCheck>('POST', '/api/hosts/install-key', { ...body(), install_password: pw }, { timeoutMs: 90000 })
+      const r = await api<HostCheck>(
+        'POST',
+        '/api/hosts/install-key',
+        {
+          ...body(),
+          install_password: pw,
+          verify_first_use: true,
+          ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
+          ...(keepCorraldOpt !== undefined ? { keep_corrald: keepCorraldOpt } : {}),
+        },
+        { timeoutMs: 90000 },
+      )
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
       setRes(r)
       if (r.ok) {
         setPw('')
-        onDone()
+        onDone(r)
       }
     } catch (x) {
       setErr(x instanceof ApiError && x.code === 'invalid_field' ? fieldMessage(x.field, x.message) : errorText(x))
@@ -912,35 +1274,62 @@ function InstallKeyDialog({ body, user, address, onClose, onDone }: { body: () =
       setGoing(false)
     }
   }
+  const go = async (e: FormEvent) => {
+    e.preventDefault()
+    await run()
+  }
+  const hostKeyPrompt = res && !res.ok && res.stage === 'hostkey' && (res.reason === 'unknown' || res.reason === 'changed') && res.fingerprint
   return (
-    <Dialog title={t('host.install.title')} onClose={onClose} busy={going} icon={<Upload size={18} />} sub={t('host.install.sub', { target: (user || '?') + '@' + (address || '?') })}>
-      <form className="form" onSubmit={go} noValidate>
-        {!res?.ok && (
-          <Field label={t('host.install.password')} htmlFor="h-install-pass" hint={t('host.install.passwordHint')} error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}>
-            <input id="h-install-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
-          </Field>
-        )}
-        {res && (res.ok || res.field !== 'install_password') && (
-          <div className={'host-check' + (res.ok ? ' is-ok' : ' is-bad')} role={res.ok ? 'status' : 'alert'}>
-            {res.ok ? <CheckCircle2 size={18} aria-hidden="true" /> : <TriangleAlert size={18} aria-hidden="true" />}
-            <div className="host-check-text">
-              <p>{checkText(res, 'key')}</p>
-            </div>
-          </div>
-        )}
-        {err && <p className="err" role="alert">{err}</p>}
-        <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onClose} disabled={going}>
-            {t(res?.ok || res?.reason === 'present_but_refused' ? 'common.close' : 'common.cancel')}
-          </button>
-          {/* (There already, its sign-in refused: trying again does the same — the line is to be seen to on the host.) */}
-          {!res?.ok && res?.reason !== 'present_but_refused' && (
-            <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
-              {going ? t('host.connecting') : t('host.install.go')}
-            </button>
+    <Dialog
+      title={hostKeyPrompt ? t(res.reason === 'unknown' ? 'hostkey.firstTitle' : 'hostkey.title') : t('host.install.title')}
+      onClose={onClose}
+      busy={going}
+      icon={<Upload size={18} />}
+      sub={hostKeyPrompt ? undefined : t('host.install.sub', { target: (user || '?') + '@' + (address || '?') })}
+    >
+      {hostKeyPrompt ? (
+        <HostKeyConfirmBody
+          mode={res.reason === 'unknown' ? 'first' : 'changed'}
+          hostName={hostName || address || '?'}
+          expected={res.expected}
+          got={res.fingerprint!}
+          corraldEnabled={res.corrald_enabled}
+          keepCorrald={keepCorrald}
+          onKeepCorraldChange={setKeepCorrald}
+          busy={going}
+          confirmLabel={t(res.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
+          onCancel={() => setRes(null)}
+          onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? keepCorrald : undefined)}
+        />
+      ) : (
+        <form className="form" onSubmit={go} noValidate>
+          {!res?.ok && (
+            <Field label={t('host.install.password')} htmlFor="h-install-pass" hint={t('host.install.passwordHint')} error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}>
+              <input id="h-install-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
+            </Field>
           )}
-        </div>
-      </form>
+          {res && (res.ok || res.field !== 'install_password') && (
+            <div className={'host-check' + (res.ok ? ' is-ok' : ' is-bad')} role={res.ok ? 'status' : 'alert'}>
+              {res.ok ? <CheckCircle2 size={18} aria-hidden="true" /> : <TriangleAlert size={18} aria-hidden="true" />}
+              <div className="host-check-text">
+                <p>{checkText(res, 'key')}</p>
+              </div>
+            </div>
+          )}
+          {err && <p className="err" role="alert">{err}</p>}
+          <div className="dialog-actions">
+            <button type="button" className="btn" onClick={onClose} disabled={going}>
+              {t(res?.ok || res?.reason === 'present_but_refused' ? 'common.close' : 'common.cancel')}
+            </button>
+            {/* (There already, its sign-in refused: trying again does the same — the line is to be seen to on the host.) */}
+            {!res?.ok && res?.reason !== 'present_but_refused' && (
+              <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
+                {going ? t('host.connecting') : t('host.install.go')}
+              </button>
+            )}
+          </div>
+        </form>
+      )}
     </Dialog>
   )
 }
@@ -981,11 +1370,11 @@ function SwitchToKeyDialog({
   const [going, setGoing] = useState(false)
   const [res, setRes] = useState<SwitchKeyCheck | null>(null)
   const [err, setErr] = useState('')
+  const [keepCorrald, setKeepCorrald] = useState(true)
   // Reuse a key generated inside this dialog if the user retries after a wrong password.
   const generatedKeyId = useRef<number | null>(null)
 
-  const go = async (e: FormEvent) => {
-    e.preventDefault()
+  const run = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
     if (going || !pw) return
     setGoing(true)
     setErr('')
@@ -1004,12 +1393,24 @@ function SwitchToKeyDialog({
       } else {
         useKeyId = Number(choice)
       }
-      const r = await api<SwitchKeyCheck>('POST', '/api/hosts/install-key', { ...body(useKeyId), install_password: pw }, { timeoutMs: 90000 })
+      const r = await api<SwitchKeyCheck>(
+        'POST',
+        '/api/hosts/install-key',
+        {
+          ...body(useKeyId),
+          install_password: pw,
+          verify_first_use: true,
+          ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
+          ...(keepCorraldOpt !== undefined ? { keep_corrald: keepCorraldOpt } : {}),
+        },
+        { timeoutMs: 90000 },
+      )
       if (r.ok) {
         setPw('')
         onSwitched(useKeyId, r)
         return
       }
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
       setRes(r)
     } catch (x) {
       if (editing && x instanceof ApiError && x.code === 'host_changed') {
@@ -1022,58 +1423,83 @@ function SwitchToKeyDialog({
     }
   }
 
+  const go = async (e: FormEvent) => {
+    e.preventDefault()
+    await run()
+  }
+
+  const hostKeyPrompt = res && !res.ok && res.stage === 'hostkey' && (res.reason === 'unknown' || res.reason === 'changed') && res.fingerprint
+
   return (
     <Dialog title={t('host.switchKey.title')} onClose={onClose} busy={going} hideTitle className="dlg switch-key-dialog">
       <DialogHead
-        title={t('host.switchKey.title')}
-        sub={t('host.switchKey.sub', { target: (user || '?') + '@' + (address || '?') })}
+        title={hostKeyPrompt ? t(res.reason === 'unknown' ? 'hostkey.firstTitle' : 'hostkey.title') : t('host.switchKey.title')}
+        sub={hostKeyPrompt ? undefined : t('host.switchKey.sub', { target: (user || '?') + '@' + (address || '?') })}
         icon={<KeyRound size={18} />}
         tile
         onClose={() => {
           if (!going) onClose()
         }}
       />
-      <form className="dlg-form" onSubmit={go} noValidate>
+      {hostKeyPrompt ? (
         <div className="dlg-body">
-          {keys.length > 0 ? (
-            <Field label={t('host.key')} htmlFor="h-switch-key">
-              <select id="h-switch-key" className="select" value={choice} onChange={(e) => setChoice(e.target.value)} disabled={going}>
-                <option value="new">{t('host.switchKey.newKey')}</option>
-                {keys.map((k) => (
-                  <option key={k.id} value={String(k.id)}>{k.name}</option>
-                ))}
-              </select>
+          <HostKeyConfirmBody
+            mode={res.reason === 'unknown' ? 'first' : 'changed'}
+            hostName={hostName.trim() || address || '?'}
+            expected={res.expected}
+            got={res.fingerprint!}
+            corraldEnabled={res.corrald_enabled}
+            keepCorrald={keepCorrald}
+            onKeepCorraldChange={setKeepCorrald}
+            busy={going}
+            confirmLabel={t(res.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
+            onCancel={() => setRes(null)}
+            onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? keepCorrald : undefined)}
+          />
+        </div>
+      ) : (
+        <form className="dlg-form" onSubmit={go} noValidate>
+          <div className="dlg-body">
+            {keys.length > 0 ? (
+              <Field label={t('host.key')} htmlFor="h-switch-key">
+                <select id="h-switch-key" className="select" value={choice} onChange={(e) => setChoice(e.target.value)} disabled={going}>
+                  <option value="new">{t('host.switchKey.newKey')}</option>
+                  {keys.map((k) => (
+                    <option key={k.id} value={String(k.id)}>{formatKeyOptionLabel(k, keys)}</option>
+                  ))}
+                </select>
+              </Field>
+            ) : (
+              <p className="hint switch-key-hint">{t('host.switchKey.autoGenHint')}</p>
+            )}
+            <Field
+              label={t('host.install.password')}
+              htmlFor="h-switch-pass"
+              hint={t('host.install.passwordHint')}
+              error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}
+            >
+              <input id="h-switch-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
             </Field>
-          ) : (
-            <p className="hint switch-key-hint">{t('host.switchKey.autoGenHint')}</p>
-          )}
-          <Field
-            label={t('host.install.password')}
-            htmlFor="h-switch-pass"
-            hint={t('host.install.passwordHint')}
-            error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}
-          >
-            <input id="h-switch-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
-          </Field>
-          {res && !res.ok && res.field !== 'install_password' && (
-            <div className="host-check is-bad" role="alert">
-              <TriangleAlert size={18} aria-hidden="true" />
-              <div className="host-check-text">
-                <p>{checkText(res, 'key')}</p>
+            {res && !res.ok && res.field !== 'install_password' && (
+              <div className="host-check is-bad" role="alert">
+                <TriangleAlert size={18} aria-hidden="true" />
+                <div className="host-check-text">
+                  <p>{checkText(res, 'key')}</p>
+                </div>
               </div>
-            </div>
-          )}
-          {err && <p className="err" role="alert">{err}</p>}
-        </div>
-        <div className="dlg-foot">
-          <button type="button" className="btn" onClick={onClose} disabled={going}>
-            {t('common.cancel')}
-          </button>
-          <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
-            {going ? t('host.switchKey.going') : t('host.switchKey.go')}
-          </button>
-        </div>
-      </form>
+            )}
+            {err && <p className="err" role="alert">{err}</p>}
+          </div>
+          <div className="dlg-foot">
+            <button type="button" className="btn" onClick={onClose} disabled={going}>
+              {t('common.cancel')}
+            </button>
+            <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
+              {going ? t('host.switchKey.going') : t('host.switchKey.go')}
+            </button>
+          </div>
+        </form>
+      )}
     </Dialog>
   )
 }

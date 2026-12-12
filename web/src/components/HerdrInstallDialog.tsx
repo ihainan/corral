@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type SyntheticEvent } from 'react'
-import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert, TriangleAlert } from 'lucide-react'
+import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, type HerdrInstallStatus } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, Field } from './ui'
+import { HostKeyConfirmBody } from './HostKeyDialog'
 import { HERDR_INSTALL_CMD } from '../terminal/accessHint'
 import {
   classifyHerdrInstallView,
@@ -44,6 +45,7 @@ export function HerdrInstallDialog({
   const [needPassword, setNeedPassword] = useState(auth === 'ask')
   const [password, setPassword] = useState('')
   const [passwordErr, setPasswordErr] = useState('')
+  const [keepCorrald, setKeepCorrald] = useState(true)
   const [copiedManual, setCopiedManual] = useState(false)
 
   const mountedRef = useRef(true)
@@ -104,7 +106,7 @@ export function HerdrInstallDialog({
     return () => window.clearInterval(timer)
   }, [status?.state, fetchStatus])
 
-  const startInstall = async (opts?: { replace?: boolean; acceptFingerprint?: string; pw?: string }) => {
+  const startInstall = async (opts?: { replace?: boolean; acceptFingerprint?: string; keepCorrald?: boolean; pw?: string }) => {
     if (submitting) return
     const usePassword = opts?.pw !== undefined ? opts.pw : password
     if (needPassword && !usePassword) {
@@ -120,10 +122,13 @@ export function HerdrInstallDialog({
         password: usePassword,
         replace: opts?.replace,
         acceptFingerprint: opts?.acceptFingerprint,
+        verifyFirstUse: true,
+        keepCorrald: opts?.keepCorrald,
         clearPassword: () => setPassword(''),
         post: (body) => api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body),
       })
       if (!mountedRef.current) return
+      if (next.error === 'host_key_changed') setKeepCorrald(true)
       setStatus(next)
       notifyIfSucceeded(next)
     } catch (e) {
@@ -173,6 +178,8 @@ export function HerdrInstallDialog({
   })
   const platformText = formatHerdrPlatform(status)
 
+  const isFirstHostKey = view === 'hostkey' && status?.error === 'host_key_unknown'
+
   const title =
     view === 'running'
       ? t('herdrInstall.installing')
@@ -185,7 +192,7 @@ export function HerdrInstallDialog({
             : view === 'unavailable'
               ? t('herdrInstall.unavailableTitle')
               : view === 'hostkey'
-                ? t('hostkey.title')
+                ? t(isFirstHostKey ? 'hostkey.firstTitle' : 'hostkey.title')
                 : view === 'error'
                   ? t('herdrInstall.failedTitle')
                   : t('herdrInstall.title')
@@ -193,6 +200,8 @@ export function HerdrInstallDialog({
   const icon =
     view === 'succeeded' ? (
       <CheckCircle2 size={18} />
+    ) : isFirstHostKey ? (
+      <ShieldCheck size={18} />
     ) : view === 'conflict' || view === 'hostkey' ? (
       <ShieldAlert size={18} />
     ) : view === 'error' || view === 'unsupported' || view === 'unavailable' ? (
@@ -204,7 +213,7 @@ export function HerdrInstallDialog({
     )
 
   const tone =
-    view === 'conflict' || view === 'hostkey' || view === 'unsupported' || view === 'unavailable'
+    view === 'conflict' || (view === 'hostkey' && !isFirstHostKey) || view === 'unsupported' || view === 'unavailable'
       ? 'warn'
       : view === 'error'
         ? 'danger'
@@ -253,7 +262,7 @@ export function HerdrInstallDialog({
     </div>
   )
 
-  const submitForm = (e: FormEvent, opts?: { replace?: boolean; acceptFingerprint?: string }) => {
+  const submitForm = (e: FormEvent, opts?: { replace?: boolean; acceptFingerprint?: string; keepCorrald?: boolean }) => {
     e.preventDefault()
     void startInstall(opts)
   }
@@ -386,28 +395,29 @@ export function HerdrInstallDialog({
         {view === 'hostkey' && (
           <form
             className="herdr-install-form"
-            onSubmit={(e) => submitForm(e, { acceptFingerprint: status?.got })}
+            onSubmit={(e) =>
+              submitForm(e, {
+                acceptFingerprint: status?.got,
+                keepCorrald: !isFirstHostKey && status?.corrald_enabled ? keepCorrald : undefined,
+              })
+            }
           >
-            <p className="lead">{t('hostkey.body', { name: hostName })}</p>
-            <dl className="hostkey-compare">
-              <dt>{t('hostkey.expected')}</dt>
-              <dd className="mono">{status?.expected}</dd>
-              <dt>{t('hostkey.got')}</dt>
-              <dd className="mono">{status?.got}</dd>
-            </dl>
-            {passwordSection}
-            <div className="dialog-actions">
-              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
-                {t('common.cancel')}
-              </button>
-              <button
-                type="submit"
-                className="btn btn-danger"
-                disabled={submitting || (needPassword && !password)}
-              >
-                {t('hostkey.trust')}
-              </button>
-            </div>
+            <HostKeyConfirmBody
+              mode={isFirstHostKey ? 'first' : 'changed'}
+              hostName={hostName}
+              expected={status?.expected}
+              got={status?.got ?? ''}
+              corraldEnabled={status?.corrald_enabled}
+              keepCorrald={keepCorrald}
+              onKeepCorraldChange={setKeepCorrald}
+              busy={submitting}
+              confirmDisabled={needPassword && !password}
+              confirmLabel={t(isFirstHostKey ? 'hostkey.firstTrustInstall' : 'hostkey.trustInstall')}
+              extra={passwordSection}
+              onCancel={onClose}
+              onConfirm={() => {}}
+              submitType="submit"
+            />
           </form>
         )}
 

@@ -47,18 +47,24 @@ func parseInt(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
 // echo back the password it was sent.
 func failureReason(err error) string {
 	var ne net.Error
+	msg := err.Error()
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
 		return "timeout"
-	case strings.Contains(err.Error(), "connection refused"):
+	case strings.Contains(msg, "connection refused"):
 		return "refused"
-	case strings.Contains(err.Error(), "no such host") || strings.Contains(err.Error(), "cannot resolve"):
+	case strings.Contains(msg, "no such host") || strings.Contains(msg, "cannot resolve"):
 		return "dns"
-	case strings.Contains(err.Error(), "network is unreachable") || strings.Contains(err.Error(), "no route to host"):
+	case strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "no route to host"):
 		return "unreachable"
-	case strings.Contains(err.Error(), "cannot use private key"):
+	case strings.Contains(msg, "cannot use private key"):
 		return "bad_key"
-	case strings.Contains(err.Error(), "ssh: handshake failed"):
+	case strings.Contains(msg, "no common algorithm"):
+		return "handshake_algo"
+	case strings.Contains(msg, "ssh: handshake failed") &&
+		(strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe") || strings.Contains(msg, "ssh: disconnect")):
+		return "handshake_reset"
+	case strings.Contains(msg, "ssh: handshake failed"):
 		return "handshake"
 	default:
 		return "other"
@@ -118,9 +124,13 @@ type openBody struct {
 	Cols     int    `json:"cols"`
 	Rows     int    `json:"rows"`
 	Password string `json:"password"` // for hosts set to ask every time
-	// After a host key change: the fingerprint the user saw and accepted.
-	// The connection only goes ahead if the host presents exactly this key.
+	// After a host key change or first-use check: the fingerprint the user saw
+	// and accepted. The connection only goes ahead if the host presents exactly this key.
 	AcceptFingerprint string `json:"accept_fingerprint"`
+	// VerifyFirstUse asks the gateway to stop during the SSH handshake before
+	// sending credentials when no host key is pinned yet, returning
+	// host_key_unknown with the fingerprint for explicit user confirmation.
+	VerifyFirstUse bool `json:"verify_first_use,omitempty"`
 	// KeepCorrald controls whether an existing corrald authorization carries
 	// over to the newly accepted host key (nil or true = keep; false = rebind).
 	KeepCorrald *bool `json:"keep_corrald"`
@@ -660,11 +670,12 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	// authentication succeeds so failed logins cannot pin keys or probe
 	// shared_account status.
 	t.Verify = func(seen *sshx.Pinned) error {
-		return s.verifyHostKey(ctx, h, seen, b.AcceptFingerprint)
+		return s.verifyHostKeyWithFirstUse(ctx, h, seen, b.AcceptFingerprint, b.VerifyFirstUse)
 	}
 	dialed, err := sshx.Dial(ctx, s.guard, t)
 	if err != nil {
 		var hk *sshx.HostKeyChangedError
+		var hku *sshx.HostKeyUnknownError
 		switch {
 		case jumpProblem(err) != "":
 			// (Before the host key case: the jump host's key is not this host's.)
@@ -681,6 +692,8 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 				extra["corrald_enabled"] = true
 			}
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
+		case errors.As(err, &hku):
+			writeErrorExtra(w, http.StatusConflict, "host_key_unknown", "verify the host key fingerprint before connecting", map[string]any{"got": hku.Got, "key_type": hku.KeyType})
 		case errors.Is(err, netguard.ErrForbidden):
 			s.audit(r, "session.forbidden", hostTarget(h), nil)
 			if errors.Is(err, netguard.ErrForbiddenLoopback) {
@@ -690,6 +703,12 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 			} else {
 				writeError(w, http.StatusForbidden, "target_forbidden", "this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)")
 			}
+		case errors.Is(err, sshx.ErrInteractiveAuthRequired):
+			s.audit(r, "session.auth_failed", hostTarget(h), map[string]any{"reason": "interactive_required"})
+			writeError(w, http.StatusUnprocessableEntity, "auth_interactive_required", "this host requires interactive authentication (such as a verification code or password change), which is not supported")
+		case errors.Is(err, sshx.ErrAuthNotOffered):
+			s.audit(r, "session.auth_failed", hostTarget(h), map[string]any{"reason": "not_offered"})
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "auth_not_offered", "this host does not accept this authentication method", map[string]any{"auth": h.Auth})
 		case errors.Is(err, sshx.ErrAuthFailed):
 			s.audit(r, "session.auth_failed", hostTarget(h), nil)
 			writeError(w, http.StatusUnprocessableEntity, "auth_failed", "the host rejected the user name or credential")
@@ -714,6 +733,8 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 				extra["corrald_enabled"] = true
 			}
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
+		case errors.Is(err, errHostEndpointChanged):
+			writeError(w, http.StatusConflict, "host_changed", "this host was changed elsewhere; open it again")
 		case ctx.Err() != nil:
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		default:
@@ -726,17 +747,8 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if accepted {
 		s.audit(r, "hostkey.accept", hostTarget(h), map[string]any{"fingerprint": dialed.SeenKey.Fingerprint})
-		// Carry over corrald authorization on confirmed key rotation unless the user opted out.
 		keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
-		_ = s.store.UpdateCorraldFingerprint(ctx, h.ID, dialed.SeenKey.Fingerprint, keepCorrald)
-		if s.corrald != nil {
-			s.corrald.DetachHost(h.ID)
-		}
-		// Another machine key: nothing connected under the old one is reused.
-		_ = s.store.BumpConnVersion(ctx, u.ID, h.ID)
-		s.closeHostForwards(u.ID, h.ID)
-		s.forgetHostCode(u.ID, h.ID)
-		s.forgetThrough(ctx, u.ID, h.ID)
+		s.applyHostKeyRotation(ctx, u.ID, h.ID, dialed.SeenKey.Fingerprint, keepCorrald)
 		if nh, err := s.store.Host(ctx, u.ID, h.ID); err == nil {
 			cfg = hostConfig(nh)
 		}
@@ -753,16 +765,42 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	return dialed.Client, cfg, true
 }
 
-var errHostKeyRejected = errors.New("host key rejected")
+// applyHostKeyRotation runs the post-rotation cleanup shared by session open,
+// host connection test, and herdr install whenever a user explicitly accepts a
+// changed host key.
+func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64, newFingerprint string, keepCorrald bool) {
+	// Carry over corrald authorization on confirmed key rotation unless the user opted out.
+	_ = s.store.UpdateCorraldFingerprint(ctx, hostID, newFingerprint, keepCorrald)
+	if s.corrald != nil {
+		s.corrald.DetachHost(hostID)
+	}
+	// Another machine key: nothing connected under the old one is reused.
+	_ = s.store.BumpConnVersion(ctx, ownerID, hostID)
+	s.closeHostForwards(ownerID, hostID)
+	s.forgetHostCode(ownerID, hostID)
+	s.forgetThrough(ctx, ownerID, hostID)
+}
+
+var (
+	errHostKeyRejected     = errors.New("host key rejected")
+	errHostEndpointChanged = errors.New("host endpoint changed before host key could be saved")
+)
 
 // verifyHostKey checks, during the handshake before credentials are sent,
 // whether the presented key matches the pinned record (or the user's explicit
 // accept fingerprint). It never writes to the database; trustHostKey persists
 // the key only after SSH authentication succeeds.
 func (s *Server) verifyHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) error {
+	return s.verifyHostKeyWithFirstUse(ctx, h, seen, accept, false)
+}
+
+func (s *Server) verifyHostKeyWithFirstUse(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string, verifyFirstUse bool) error {
 	cur, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
+		if verifyFirstUse && (accept == "" || accept != seen.Fingerprint) {
+			return &sshx.HostKeyUnknownError{Got: seen.Fingerprint, KeyType: seen.KeyType}
+		}
 		return nil
 	case err != nil:
 		return err
@@ -784,27 +822,65 @@ func (s *Server) verifyHostKey(ctx context.Context, h *store.Host, seen *sshx.Pi
 // what we saw.
 func (s *Server) trustHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) (ok, replaced bool, err error) {
 	want := toHostKey(seen)
+	hostStillMatches := func() (bool, error) {
+		live, herr := s.store.Host(ctx, h.OwnerID, h.ID)
+		if herr != nil {
+			if errors.Is(herr, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, herr
+		}
+		return live.Address == h.Address && live.Port == h.Port && sameID(live.JumpHostID, h.JumpHostID), nil
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		cur, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			if err := s.store.PinHostKey(ctx, h.OwnerID, h.ID, want); err != nil && !errors.Is(err, store.ErrNotFound) {
-				return false, false, err
+			perr := s.store.PinHostKeyIfMatch(ctx, h.OwnerID, h.ID, h.Address, h.Port, h.JumpHostID, want)
+			if perr == nil {
+				return true, false, nil
 			}
-			continue // re-read: we or a concurrent request pinned something
+			if !errors.Is(perr, store.ErrNotFound) {
+				return false, false, perr
+			}
+			matches, merr := hostStillMatches()
+			if merr != nil {
+				return false, false, merr
+			}
+			if !matches {
+				return false, false, errHostEndpointChanged
+			}
+			continue // concurrent request pinned a key for the same endpoint
 		case err != nil:
 			return false, false, err
 		}
 		if bytes.Equal(cur.KeyData, want.KeyData) {
+			matches, merr := hostStillMatches()
+			if merr != nil {
+				return false, false, merr
+			}
+			if !matches {
+				return false, false, errHostEndpointChanged
+			}
 			return true, replaced, nil
 		}
 		if accept == "" || accept != want.Fingerprint {
 			return false, false, &sshx.HostKeyChangedError{Expected: cur.Fingerprint, Got: want.Fingerprint}
 		}
-		if err := s.store.ReplaceHostKey(ctx, h.OwnerID, h.ID, cur.Fingerprint, want); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return false, false, err
+		rerr := s.store.ReplaceHostKeyIfMatch(ctx, h.OwnerID, h.ID, h.Address, h.Port, h.JumpHostID, cur.Fingerprint, want)
+		if rerr == nil {
+			return true, true, nil
 		}
-		replaced = true
+		if !errors.Is(rerr, store.ErrNotFound) {
+			return false, false, rerr
+		}
+		matches, merr := hostStillMatches()
+		if merr != nil {
+			return false, false, merr
+		}
+		if !matches {
+			return false, false, errHostEndpointChanged
+		}
 	}
 	return false, false, errors.New("host key record kept changing")
 }

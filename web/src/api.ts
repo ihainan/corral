@@ -132,6 +132,7 @@ export interface HerdrInstallStatus {
   can_replace?: boolean
   expected?: string
   got?: string
+  corrald_enabled?: boolean
   host?: Host
   capabilities?: HostCapabilities
   updated_at?: number
@@ -158,6 +159,7 @@ export interface Host {
   capabilities?: HostCapabilities
   install_hints_muted?: boolean
   credential_unreadable?: boolean
+  host_key_trusted?: boolean
   corrald_running?: boolean
   experience_level?: ExperienceLevel
   diagnostics?: HostDiagnostics
@@ -519,8 +521,23 @@ export class ApiError extends Error {
     if (this.code === 'in_use') return t('error.in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_in_use') return t('error.jump_in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_failed') {
+      const hop = this.extra.hop
+      const base =
+        hop === 'jump'
+          ? t('error.jump_failed_jump')
+          : hop === 'target'
+            ? t('error.jump_failed_target')
+            : t('error.jump_failed')
       const why = 'reason.' + String(this.extra.reason ?? '')
-      return t('error.jump_failed') + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
+      return base + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
+    }
+    if (this.code === 'auth_not_offered') {
+      return t(this.extra.auth === 'key' ? 'error.auth_not_offered_key' : 'error.auth_not_offered_password')
+    }
+    if (this.code === 'invalid_field') {
+      if (this.extra.reason === 'wrong_passphrase') return t('keys.error.wrongPassphrase')
+      if (this.extra.reason === 'missing_passphrase') return t('keys.error.missingPassphrase')
+      if (this.extra.reason === 'invalid_private_key') return t('keys.error.invalidPrivateKey')
     }
     if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
       return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })

@@ -127,6 +127,7 @@ type Host struct {
 	InstallHintsMuted bool              `json:"install_hints_muted,omitempty"`
 	// Computed by the web layer (not stored in SQLite):
 	CredentialUnreadable bool             `json:"credential_unreadable,omitempty"`
+	HostKeyTrusted       bool             `json:"host_key_trusted,omitempty"`
 	CorraldRunning       bool             `json:"corrald_running,omitempty"`
 	ExperienceLevel      string           `json:"experience_level,omitempty"`
 	Diagnostics          *HostDiagnostics `json:"diagnostics,omitempty"`
@@ -416,6 +417,17 @@ func (s *Store) PinHostKey(ctx context.Context, ownerID, hostID int64, k *HostKe
 		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID))
 }
 
+// PinHostKeyIfMatch stores a key only if the host has none yet AND still has
+// the exact endpoint (address, port, jump_host_id) that was verified.
+func (s *Store) PinHostKeyIfMatch(ctx context.Context, ownerID, hostID int64, address string, port int, jumpHostID *int64, k *HostKey) error {
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`INSERT INTO host_keys (host_id, key_type, key_data, fingerprint, first_seen)
+		 SELECT id, ?, ?, ?, ? FROM hosts
+		 WHERE owner_id = ? AND id = ? AND address = ? AND port = ? AND jump_host_id IS ?
+		 ON CONFLICT(host_id) DO NOTHING`,
+		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, address, port, jumpHostID))
+}
+
 // ReplaceHostKey swaps the pinned key, but only if it is still the one the
 // user saw as "old" when accepting the change.
 func (s *Store) ReplaceHostKey(ctx context.Context, ownerID, hostID int64, oldFingerprint string, k *HostKey) error {
@@ -425,11 +437,77 @@ func (s *Store) ReplaceHostKey(ctx context.Context, ownerID, hostID int64, oldFi
 		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, oldFingerprint))
 }
 
+// ReplaceHostKeyIfMatch swaps the pinned key only if it is still oldFingerprint
+// AND the host still has the exact endpoint (address, port, jump_host_id) that
+// was verified.
+func (s *Store) ReplaceHostKeyIfMatch(ctx context.Context, ownerID, hostID int64, address string, port int, jumpHostID *int64, oldFingerprint string, k *HostKey) error {
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE host_keys SET key_type = ?, key_data = ?, fingerprint = ?, first_seen = ?
+		 WHERE host_id = (
+		   SELECT id FROM hosts
+		   WHERE owner_id = ? AND id = ? AND address = ? AND port = ? AND jump_host_id IS ?
+		 ) AND fingerprint = ?`,
+		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, address, port, jumpHostID, oldFingerprint))
+}
+
 // ForgetHostKey drops the pinned key so the next connection pins a new one.
 func (s *Store) ForgetHostKey(ctx context.Context, ownerID, hostID int64) error {
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM host_keys WHERE host_id = (SELECT id FROM hosts WHERE owner_id = ? AND id = ?)`, ownerID, hostID)
 	return err
+}
+
+// ListPinnedHostIDs returns the set of host IDs owned by ownerID that already
+// have a pinned SSH host key in host_keys.
+func (s *Store) ListPinnedHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT k.host_id
+		FROM host_keys k
+		JOIN hosts h ON h.id = k.host_id
+		WHERE h.owner_id = ?`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// HasSharedHostAccountByFingerprint reports whether any other Corral user on
+// this gateway binds the same (fingerprint, username) pair via pinned host keys
+// or active corrald bindings. Callers must only invoke this after verifying
+// authentication to the target host so unauthenticated probes cannot query it.
+func (s *Store) HasSharedHostAccountByFingerprint(ctx context.Context, ownerID int64, fingerprint, username string) (bool, error) {
+	if fingerprint == "" || username == "" {
+		return false, nil
+	}
+	if peers, perr := s.CorraldPeersByBinding(ctx, fingerprint, username); perr == nil {
+		for _, p := range peers {
+			if p.OwnerID != ownerID {
+				return true, nil
+			}
+		}
+	}
+	var other int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM hosts h
+		JOIN host_keys k ON k.host_id = h.id
+		WHERE h.owner_id != ? AND k.fingerprint = ? AND h.username = ?
+		LIMIT 1`, ownerID, fingerprint, username).Scan(&other)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // HasSharedHostAccount reports whether any other Corral user on this gateway
