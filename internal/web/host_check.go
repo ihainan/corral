@@ -205,8 +205,6 @@ type hostCheck struct {
 	JumpHostName    string                  `json:"jump_host_name,omitempty"`
 	JumpHop         string                  `json:"jump_hop,omitempty"`
 	seenKey         *sshx.Pinned
-	pinnedKey       *store.HostKey
-	endpointSame    bool
 	jumpAddress     string
 	jumpPort        int
 	jumpFingerprint string

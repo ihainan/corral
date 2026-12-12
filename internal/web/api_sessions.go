@@ -859,14 +859,10 @@ var (
 	errHostEndpointChanged = errors.New("host endpoint changed before host key could be saved")
 )
 
-// verifyHostKey checks, during the handshake before credentials are sent,
-// whether the presented key matches the pinned record (or the user's explicit
-// accept fingerprint). It never writes to the database; trustHostKey persists
-// the key only after SSH authentication succeeds.
-func (s *Server) verifyHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) error {
-	return s.verifyHostKeyWithFirstUse(ctx, h, seen, accept, false)
-}
-
+// verifyHostKeyWithFirstUse checks, during the handshake before credentials
+// are sent, whether the presented key matches the pinned record (or the user's
+// explicit accept fingerprint). It never writes to the database; trustHostKey
+// persists the key only after SSH authentication succeeds.
 func (s *Server) verifyHostKeyWithFirstUse(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string, verifyFirstUse bool) error {
 	cur, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
 	switch {
