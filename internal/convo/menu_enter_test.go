@@ -2387,3 +2387,170 @@ func TestParseChoiceMenuNarrowAskMultiSelectAndWrappedFooters(t *testing.T) {
 		t.Fatalf("wrapped permission footer: got ok=%v m=%+v", ok, mp)
 	}
 }
+
+func TestStartupTrustMenusClaude21346AndCodex0177(t *testing.T) {
+	prevPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	t.Cleanup(func() { MenuEnterRepaintPause = prevPause })
+
+	// 1. Claude Code 2.1.346 unnumbered cursor trust prompt ("No, exit" selected by default).
+	claudeTrust := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" Accessing workspace:",
+		"",
+		" /home/user/proj",
+		"",
+		" Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from",
+		" your team). If not, take a moment to review what's in this folder first.",
+		"",
+		" Claude Code'll be able to read, edit, and execute files here.",
+		"",
+		" Security guide",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	claudeTrustMoved := strings.Replace(
+		strings.Replace(claudeTrust, " ❯ No, exit", "   No, exit", 1),
+		"   Yes, I trust this folder", " ❯ Yes, I trust this folder", 1,
+	)
+	claudeTrustOtherPath := strings.Replace(claudeTrustMoved, "/home/user/proj", "/home/user/other", 1)
+
+	cm, ok := ParseChoiceMenuFor("claude", claudeTrust)
+	if !ok || cm.Kind != "cursor" || len(cm.Options) != 2 || cm.Selected != 0 ||
+		cm.Options[0].Label != "No, exit" || cm.Options[1].Label != "Yes, I trust this folder" {
+		t.Fatalf("Claude 2.1.346 ParseChoiceMenuFor = (ok=%v, %+v)", ok, cm)
+	}
+	wantYes, hasMenu, valid := MenuTargetForKeys(claudeTrust, []string{"down", "enter"})
+	if !hasMenu || !valid || wantYes != "Yes, I trust this folder" {
+		t.Fatalf("Claude 2.1.346 down+enter = (%q, %v, %v)", wantYes, hasMenu, valid)
+	}
+	// After moving cursor to "Yes, I trust this folder", PressMenuEnterFor sends Enter.
+	sent := 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTrust, wantYes, true,
+		func(context.Context) (string, error) { return claudeTrustMoved, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("Claude 2.1.346 moved->Yes = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	// Safety: if cursor stayed on "No, exit", PressMenuEnterFor MUST refuse and NEVER press Enter!
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTrust, wantYes, true,
+		func(context.Context) (string, error) { return claudeTrust, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Claude 2.1.346 stuck on No, exit must refuse: err=%v sent=%d", err, sent)
+	}
+	// Safety: if workspace path changed before Enter, PressMenuEnterFor MUST refuse!
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTrust, wantYes, true,
+		func(context.Context) (string, error) { return claudeTrustOtherPath, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Claude 2.1.346 changed path must refuse: err=%v sent=%d", err, sent)
+	}
+	// Safety (Review2 P2): consecutive spaces in workspace paths MUST NOT be
+	// collapsed — switching from "/home/user/my  project" to "/home/user/my project"
+	// after Down must refuse with ErrMenuChanged and NEVER send Enter.
+	claudeTwoSpace := strings.Replace(claudeTrust, "/home/user/proj", "/home/user/my  project", 1)
+	claudeTwoSpaceMoved := strings.Replace(claudeTrustMoved, "/home/user/proj", "/home/user/my  project", 1)
+	claudeOneSpaceMoved := strings.Replace(claudeTrustMoved, "/home/user/proj", "/home/user/my project", 1)
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTwoSpace, wantYes, true,
+		func(context.Context) (string, error) { return claudeOneSpaceMoved, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Claude 2.1.346 double-space -> single-space path MUST refuse: err=%v sent=%d", err, sent)
+	}
+	// Control: identical double-space path after Down still succeeds.
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTwoSpace, wantYes, true,
+		func(context.Context) (string, error) { return claudeTwoSpaceMoved, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("Claude 2.1.346 identical double-space path = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	if MenuPromptSameFor("claude", claudeTwoSpace, claudeOneSpaceMoved) {
+		t.Fatal("MenuPromptSameFor must not collapse consecutive spaces in workspace path")
+	}
+
+	// 2. Codex 0.177.3 trust prompt with wrapped paragraph and "^c quit" footer.
+	codex0177 := strings.Join([]string{
+		"",
+		"  Folder access",
+		"  /home/user/proj",
+		"",
+		"  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code",
+		"  automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.",
+		"",
+		"› 1. Trust and continue",
+		"  2. Back to Agent Command Center",
+		"",
+		"  enter continue · esc back · ^c quit",
+	}, "\n")
+	codex0177At2 := strings.Replace(
+		strings.Replace(codex0177, "› 1. Trust and continue", "  1. Trust and continue", 1),
+		"  2. Back to Agent Command Center", "› 2. Back to Agent Command Center", 1,
+	)
+	cxm, ok := ParseChoiceMenuFor("codex", codex0177)
+	if !ok || cxm.Kind != "numbered" || len(cxm.Options) != 2 || cxm.Selected != 0 ||
+		cxm.Options[0].Label != "Trust and continue" || cxm.Options[1].Label != "Back to Agent Command Center" {
+		t.Fatalf("Codex 0.177 ParseChoiceMenuFor = (ok=%v, %+v)", ok, cxm)
+	}
+	wantCx1, hasMenu, valid := MenuTargetForKeys(codex0177, []string{"enter"})
+	if !hasMenu || !valid || wantCx1 != "1. Trust and continue" {
+		t.Fatalf("Codex 0.177 enter = (%q, %v, %v)", wantCx1, hasMenu, valid)
+	}
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "codex", codex0177, wantCx1, false,
+		func(context.Context) (string, error) { return codex0177, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("Codex 0.177 enter->1 = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	wantCx2, hasMenu, valid := MenuTargetForKeys(codex0177, []string{"down", "enter"})
+	if !hasMenu || !valid || wantCx2 != "2. Back to Agent Command Center" {
+		t.Fatalf("Codex 0.177 down+enter = (%q, %v, %v)", wantCx2, hasMenu, valid)
+	}
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "codex", codex0177, wantCx2, true,
+		func(context.Context) (string, error) { return codex0177At2, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("Codex 0.177 moved->2 = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	// Codex model migration with "^c quit" / "esc skip" footer also parses.
+	codexMig := strings.Join([]string{
+		"  Codex just got an upgrade!",
+		"  Try the newest model for coding tasks.",
+		"",
+		"› 1. Try new model",
+		"  2. Use existing model",
+		"",
+		"  enter continue · esc skip · ^c quit",
+	}, "\n")
+	mm, ok := ParseChoiceMenuFor("codex", codexMig)
+	if !ok || len(mm.Options) != 2 || mm.Options[0].Label != "Try new model" || mm.Options[1].Label != "Use existing model" {
+		t.Fatalf("Codex migration ParseChoiceMenuFor = (ok=%v, %+v)", ok, mm)
+	}
+	// Codex consecutive-space workspace path distinction.
+	codexTwoSpace := strings.Replace(codex0177, "/home/user/proj", "/home/user/my  project", 1)
+	codexOneSpace := strings.Replace(codex0177, "/home/user/proj", "/home/user/my project", 1)
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "codex", codexTwoSpace, wantCx1, false,
+		func(context.Context) (string, error) { return codexOneSpace, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Codex 0.177 double-space -> single-space path MUST refuse: err=%v sent=%d", err, sent)
+	}
+}

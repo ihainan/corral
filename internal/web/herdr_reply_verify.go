@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -59,6 +60,7 @@ type herdrClaudeProbeResult struct {
 	btime             int64
 	hz                int64
 	fgClaude          *convoProc
+	fgClaudeNoSess    *convoProc
 	fgClaudeCount     int
 	paneClaudeCount   int
 	totalClaudeCount  int
@@ -84,6 +86,7 @@ type herdrReplyRefusal struct {
 type verifiedClaudeReply struct {
 	required      bool
 	verified      bool
+	nonToolMenu   bool
 	noProc        bool
 	instID        string
 	ambiguous     bool
@@ -334,41 +337,82 @@ if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -d "$CLAUDE_CONFIG_DIR/sessions" ]; then
   done
 fi
 _other_fg=
+_seen_fg_nosess=" "
+_check_claude_fg_nosess() {
+  _npid=$1 _ncomm=$2
+  case $_fg_pids in *" $_npid "*) return 0;; esac
+  case $_seen_fg_nosess in *" $_npid "*) return 0;; esac
+  _seen_fg_nosess="$_seen_fg_nosess$_npid "
+  if [ ! -r "/proc/$_npid/environ" ]; then
+    _unreadable_claude=1
+    _note_live_claude "$_npid"
+    return 0
+  fi
+  _nenv=$(tr '\0\n' '\n\001' <"/proc/$_npid/environ" 2>/dev/null)
+  if printf '%s\n' "$_nenv" | grep -qx 'CORRAL_SIDE_COPY=1'; then
+    return 0
+  fi
+  _note_live_claude "$_npid"
+  stat_of "$_npid" || return 0
+  [ "$fg" = 1 ] || return 0
+  _nhp=$(printf '%s\n' "$_nenv" | sed -n 's/^HERDR_PANE_ID=//p' | head -n 1)
+  _nhs=$(printf '%s\n' "$_nenv" | sed -n 's/^HERDR_SOCKET_PATH=//p' | head -n 1)
+  [ "$_nhp" = "$pane" ] && [ "$_nhs" = "$sock" ] || return 0
+  _nanc= _na=$_npid _ni=0 _nhas_herdr=0
+  while [ "$_ni" -lt 40 ]; do
+    ppid_of "$_na"; _na=$pp
+    case $_na in ''|0|1) break;; esac
+    read_all "/proc/$_na/comm" ''; _ncm=$x
+    case $_ncm in *[!A-Za-z0-9._+-]*) _ncm=$(printf '%s' "$_ncm" | head -c 32 | tr -c 'A-Za-z0-9._+-' _);; esac
+    [ "$_ncm" = herdr ] && _nhas_herdr=1
+    _nanc="$_nanc$_na:$_ncm,"
+    _ni=$((_ni + 1))
+  done
+  [ "$_nhas_herdr" = 1 ] || return 0
+  _nexe=$(readlink "/proc/$_npid/exe" 2>/dev/null | tr '\n\r' '  ')
+  [ -n "$_nexe" ] || return 0
+  _nargv=$(head -c 4096 "/proc/$_npid/cmdline" 2>/dev/null | tr '\0\n\r' '\001  ')
+  printf 'fgclaude\npid=%s\nstart=%s\ncomm=%s\nexe=%s\nargv=%s\nanc=%s\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s\0' "$_npid" "$st" "$_ncomm" "$_nexe" "$_nargv" "$_nanc" "$_nhp" "$_nhs"
+}
 for d in /proc/[0-9]*; do
   [ -O "$d" ] || continue
   pid=${d#/proc/}
   read_all "$d/comm" "$nl"
   while :; do case $x in *"$nl") x=${x%"$nl"};; *) break;; esac; done
-  case $x in
+  _comm=$x
+  case $_comm in
   claude)
-    case $_seen_claude in *" $pid "*) continue;; esac
+    case $_fg_pids in *" $pid "*) continue;; esac
     if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
-    claude_cfg_dir "$d"
-    if [ -f "$clcfg/sessions/$pid.json" ]; then
-      _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
-    elif ! tr '\0\n' '\n\001' <"$d/environ" 2>/dev/null | grep -qx 'CORRAL_SIDE_COPY=1'; then
-      _note_live_claude "$pid"
-    fi ;;
+    case $_seen_claude in *" $pid "*) ;; *)
+      claude_cfg_dir "$d"
+      if [ -f "$clcfg/sessions/$pid.json" ]; then
+        _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
+      fi ;;
+    esac
+    _check_claude_fg_nosess "$pid" "$_comm" ;;
   node|bun)
-    case $_seen_claude in *" $pid "*) continue;; esac
+    case $_fg_pids in *" $pid "*) continue;; esac
     grep -q 'claude' "$d/cmdline" 2>/dev/null || continue
     if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
-    claude_cfg_dir "$d"
-    if [ -f "$clcfg/sessions/$pid.json" ]; then
-      _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
-    elif ! tr '\0\n' '\n\001' <"$d/environ" 2>/dev/null | grep -qx 'CORRAL_SIDE_COPY=1'; then
-      _note_live_claude "$pid"
-    fi ;;
+    case $_seen_claude in *" $pid "*) ;; *)
+      claude_cfg_dir "$d"
+      if [ -f "$clcfg/sessions/$pid.json" ]; then
+        _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
+      fi ;;
+    esac
+    _check_claude_fg_nosess "$pid" "$_comm" ;;
   [0-9]*.[0-9]*)
-    case $_seen_claude in *" $pid "*) continue;; esac
+    case $_fg_pids in *" $pid "*) continue;; esac
     case $(readlink "$d/exe" 2>/dev/null) in */claude/*) ;; *) continue;; esac
     if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
-    claude_cfg_dir "$d"
-    if [ -f "$clcfg/sessions/$pid.json" ]; then
-      _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
-    elif ! tr '\0\n' '\n\001' <"$d/environ" 2>/dev/null | grep -qx 'CORRAL_SIDE_COPY=1'; then
-      _note_live_claude "$pid"
-    fi ;;
+    case $_seen_claude in *" $pid "*) ;; *)
+      claude_cfg_dir "$d"
+      if [ -f "$clcfg/sessions/$pid.json" ]; then
+        _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
+      fi ;;
+    esac
+    _check_claude_fg_nosess "$pid" "$_comm" ;;
   codex|agy|devin|opencode|pi)
     [ -z "$_other_fg" ] || continue
     stat_of "$pid" || continue
@@ -386,7 +430,7 @@ for d in /proc/[0-9]*; do
       [ "$x" = herdr ] && { _has_herdr=1; break; }
       i=$((i + 1))
     done
-    [ "$_has_herdr" = 1 ] && _other_fg=$x ;;
+    [ "$_has_herdr" = 1 ] && _other_fg=$_comm ;;
   esac
 done
 [ -n "$_other_fg" ] && printf 'otherfg=%s\0' "$_other_fg"
@@ -444,6 +488,7 @@ func parseHerdrClaudeProbe(out []byte, socket, pane, wantSID string, scanAt time
 	}
 
 	var procs []convoProc
+	var noSessProcs []convoProc
 	var pickedPID, pickedStart int64
 	var pickedLog string
 	for _, rawRec := range bytes.Split(metaBytes, []byte{0}) {
@@ -498,6 +543,10 @@ func parseHerdrClaudeProbe(out []byte, socket, pane, wantSID string, scanAt time
 		case strings.HasPrefix(rec, "proc\n"):
 			parsed := parseConvoLocate(strings.TrimPrefix(rec, "proc\n") + "\x00")
 			procs = append(procs, parsed.procs...)
+		case strings.HasPrefix(rec, "fgclaude\n"):
+			if p, ok := parseHerdrForegroundClaudeRecord(strings.TrimPrefix(rec, "fgclaude\n")); ok {
+				noSessProcs = append(noSessProcs, p)
+			}
 		}
 	}
 
@@ -550,7 +599,192 @@ func parseHerdrClaudeProbe(out []byte, socket, pane, wantSID string, scanAt time
 		res.logOK = false
 		res.logSize = 0
 	}
+	if len(noSessProcs) > 0 {
+		for i := range noSessProcs {
+			if noSessProcs[i].started == 0 && res.btime > 0 && res.hz > 0 && noSessProcs[i].start > 0 {
+				noSessProcs[i].started = res.btime*1000 + (noSessProcs[i].start*1000)/res.hz
+			}
+		}
+		if fgNoSess := pickConvoProc(noSessProcs, "herdr", pane, socket, "", "", ""); fgNoSess != nil && fgNoSess.agent == "claude" && fgNoSess.fg {
+			res.fgClaudeNoSess = fgNoSess
+		}
+	}
 	return res
+}
+
+func (p herdrClaudeProbeResult) foregroundClaudeProc() *convoProc {
+	if p.fgClaude != nil {
+		return p.fgClaude
+	}
+	return p.fgClaudeNoSess
+}
+
+var reClaudeVersionComm = regexp.MustCompile(`^[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$`)
+
+func isClaudeNodeScriptArgv(argv []string) bool {
+	script, _ := nodeScriptArg(argv)
+	if script == "" {
+		return false
+	}
+	sb := path.Base(script)
+	if sb == "claude" || sb == "claude-code" {
+		return true
+	}
+	if strings.Contains(script, "/@anthropic-ai/claude-code/") || strings.HasPrefix(script, "@anthropic-ai/claude-code/") {
+		return true
+	}
+	return strings.HasSuffix(script, "/claude-code/cli.js") ||
+		strings.HasSuffix(script, "/claude-code/cli.mjs") ||
+		strings.HasSuffix(script, "/claude-code/cli.cjs") ||
+		script == "claude-code/cli.js" ||
+		script == "claude-code/cli.mjs" ||
+		script == "claude-code/cli.cjs"
+}
+
+// isClaudeCLIProcess verifies that a /proc process (comm, readlink exe,
+// \x01-delimited argv) matches Claude Code using the same candidate rules as
+// convoLocateWith:
+//   - comm == "claude" (with non-empty exe; covers npm-installed Claude whose
+//     exe is .../node after setting process.title="claude", as well as native
+//     binaries and symlinks named claude)
+//   - comm == "node" || comm == "bun" executing a Claude Code CLI script
+//   - version-named comm (e.g. "2.1.346") whose exe is under */claude/*
+//
+// Never matches cat, less, shells, MainThread, or arbitrary node/bun scripts
+// that merely mention "claude" in arguments.
+func isClaudeCLIProcess(comm, exe, argvRaw string) bool {
+	comm = strings.TrimSpace(comm)
+	exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)")
+	if comm == "" || exe == "" {
+		return false
+	}
+	var argv []string
+	if argvRaw != "" {
+		argv = strings.Split(argvRaw, "\x01")
+		for len(argv) > 0 && argv[len(argv)-1] == "" {
+			argv = argv[:len(argv)-1]
+		}
+	}
+	switch {
+	case comm == "claude":
+		return true
+	case comm == "node" || comm == "bun":
+		return isClaudeNodeScriptArgv(argv)
+	case reClaudeVersionComm.MatchString(comm):
+		return strings.Contains(exe, "/claude/")
+	default:
+		return false
+	}
+}
+
+// isClaudeProcessEntry verifies a herdr pane.process_info entry on non-/proc
+// hosts (macOS/BSD). Fails closed when PID <= 0 or Argv is empty, and aligns
+// with the /proc Claude identity rules without adding shell-wrapper branches.
+func isClaudeProcessEntry(e herdr.ProcessEntry) bool {
+	if e.PID <= 0 || len(e.Argv) == 0 {
+		return false
+	}
+	name := strings.TrimSpace(e.Name)
+	a0 := strings.TrimSpace(e.Argv[0])
+	if a0 == "" {
+		return false
+	}
+	switch {
+	case name == "claude":
+		return true
+	case name == "node" || name == "bun":
+		return path.Base(a0) == "claude" || isClaudeNodeScriptArgv(e.Argv)
+	case reClaudeVersionComm.MatchString(name):
+		return path.Base(a0) == "claude" || strings.Contains(a0, "/claude/")
+	case name == "":
+		return path.Base(a0) == "claude"
+	default:
+		return false
+	}
+}
+
+func parseHerdrForegroundClaudeRecord(body string) (convoProc, bool) {
+	var p convoProc
+	var comm, exe, argvRaw string
+	for _, line := range strings.Split(body, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "pid":
+			p.pid, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		case "start":
+			p.start, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		case "comm":
+			comm = strings.TrimSpace(v)
+		case "exe":
+			exe = strings.TrimSpace(v)
+		case "argv":
+			argvRaw = v
+		case "anc":
+			for _, item := range strings.Split(v, ",") {
+				if item == "" {
+					continue
+				}
+				ps, cm, ok := strings.Cut(item, ":")
+				if !ok {
+					continue
+				}
+				apid, err := strconv.ParseInt(ps, 10, 64)
+				if err != nil || apid <= 0 {
+					continue
+				}
+				p.anc = append(p.anc, convoAnc{pid: apid, comm: cm})
+			}
+		case "HERDR_PANE_ID":
+			p.herdrPane = strings.TrimSpace(v)
+		case "HERDR_SOCKET_PATH":
+			p.herdrSocket = strings.TrimSpace(v)
+		}
+	}
+	if p.pid <= 0 || p.start <= 0 || p.herdrPane == "" || p.herdrSocket == "" {
+		return convoProc{}, false
+	}
+	if !isClaudeCLIProcess(comm, exe, argvRaw) {
+		return convoProc{}, false
+	}
+	p.fg = true
+	p.agent = "claude"
+	return p, true
+}
+
+func (s *Server) herdrPaneProcessInfoForReply(ctx context.Context, sess *term.Session, socket, pane string) *herdr.PaneProcessInfoResult {
+	if sess == nil || sess.Client() == nil || socket == "" || !herdrPane.MatchString(pane) {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cl, err := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+	if err != nil {
+		return nil
+	}
+	defer cl.Close()
+	pi, err := cl.PaneProcessInfo(pctx, pane)
+	if err != nil {
+		return nil
+	}
+	if pi.PaneID != "" && pi.PaneID != pane {
+		return nil
+	}
+	return pi
+}
+
+func findNoProcForegroundClaudePID(pi *herdr.PaneProcessInfoResult) (int64, bool) {
+	if pi == nil || len(pi.ForegroundProcesses) == 0 {
+		return 0, false
+	}
+	for _, e := range pi.ForegroundProcesses {
+		if isClaudeProcessEntry(e) {
+			return int64(e.PID), true
+		}
+	}
+	return 0, false
 }
 
 // herdrLogMtimeAfterProcStart verifies proof 8(a): herdrSID's log file mtime is
@@ -929,6 +1163,41 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 	if !v.required {
 		return nil
 	}
+	if v.nonToolMenu {
+		if !isClaudeNonToolMenu(afterFull) {
+			return errClaudeFinalVerifyFailed
+		}
+		if !checkLog {
+			return nil
+		}
+		if v.noProc {
+			pi := s.herdrPaneProcessInfoForReply(ctx, sess, socket, pane)
+			if pi == nil {
+				return errClaudeFinalVerifyFailed
+			}
+			for _, e := range pi.ForegroundProcesses {
+				if int64(e.PID) == v.pid && isClaudeProcessEntry(e) {
+					return nil
+				}
+			}
+			return errClaudeFinalVerifyFailed
+		}
+		probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", claudeInstanceTailBytes)
+		if !ok || probe.noProc {
+			return errClaudeFinalVerifyFailed
+		}
+		fg := probe.foregroundClaudeProc()
+		if fg == nil {
+			return errClaudeFinalVerifyFailed
+		}
+		if v.pid > 0 && v.start > 0 && (fg.pid != v.pid || fg.start != v.start) {
+			return errClaudeFinalVerifyFailed
+		}
+		if v.bootID != "" && probe.bootID != "" && probe.bootID != v.bootID {
+			return errClaudeFinalVerifyFailed
+		}
+		return nil
+	}
 	liveSem, ok := convo.ParseClaudePromptSemantic(afterFull)
 	if !ok {
 		return errClaudeFinalVerifyFailed
@@ -1050,16 +1319,20 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 }
 
 var (
-	reClaudeToolHeadLine  = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
-	reClaudeSubagentLine  = regexp.MustCompile(`(?i)\s+·\s+from the .+? agent$`)
-	reClaudePermCueLine   = regexp.MustCompile(`(?i)(?:^do you want to (?:proceed|make this edit|create|overwrite|run|allow)\b|^would you like to proceed\??$|^ready to code\??$|^exit plan mode\??$|claude code can['’]t be sure|claude code will automatically (?:deny|block)|^↑\s+[0-9]+\s+more\s+lines?$|\btab to amend\b)`)
-	reClaudeTrustHeadLine = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|the contents|the files|this project|this workspace)\b|quick safety check|is this a project you created or one you trust|信任此文件夹|信任这个项目)`)
-	reClaudeTrustOptLine  = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|this project|this workspace)\b|^no,\s*exit\b|^yes,\s*i trust\b|信任此文件夹|退出)`)
-	reClaudeExitHeadLine  = regexp.MustCompile(`(?i)^(?:are you sure you want to (?:exit|quit|leave)(?:\s+claude(?:\s+code)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$`)
-	reClaudeExitOptLine   = regexp.MustCompile(`(?i)^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b`)
-	reClaudeSlashMenuHead = regexp.MustCompile(`(?i)^(?:select model|switch model|choose model|select theme|choose the text style|select output style|resume session|select session|choose a session|settings|configuration|manage permissions|permissions|select effort|fast mode|choose how claude should\b)`)
-	reClaudePermOptScope  = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|allow all edits)\b`)
-	reClaudeOnboarding    = regexp.MustCompile(`(?i)^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b`)
+	reClaudeToolHeadLine   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	reClaudeSubagentLine   = regexp.MustCompile(`(?i)\s+·\s+from the .+? agent$`)
+	reClaudePermCueLine    = regexp.MustCompile(`(?i)(?:^do you want to (?:proceed|make this edit|create|overwrite|run|allow)\b|^would you like to proceed\??$|^ready to code\??$|^exit plan mode\??$|claude code can['’]t be sure|claude code will automatically (?:deny|block)|^↑\s+[0-9]+\s+more\s+lines?$|\btab to amend\b)`)
+	reClaudeTrustHeadLine  = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|the contents|the files|this project|this workspace)\b|quick safety check|is this a project you created or one you trust|信任此文件夹|信任这个项目)`)
+	reClaudeWorkspaceHead  = regexp.MustCompile(`(?i)^(?:accessing\s+workspace|folder\s+access):?$`)
+	reClaudeTrustChoiceOpt = regexp.MustCompile(`(?i)(?:\btrust\s+(?:this\s+folder|this\s+project|this\s+workspace|and\s+continue)\b|^yes,\s*i\s+trust\b|信任此文件夹)`)
+	reClaudeTrustAffirmOpt = regexp.MustCompile(`(?i)^(?:yes(?:,\s*(?:proceed|continue|trust\b.*))?|proceed|continue)$|^是(?:[，,]\s*(?:继续|信任.*))?$`)
+	reClaudeTrustExitOpt   = regexp.MustCompile(`(?i)(?:^(?:no,\s*)?(?:exit|quit)\b|不信任.*退出|退出)`)
+	reClaudeTrustFooter    = regexp.MustCompile(`(?i)(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc\s+(?:to\s+)?(?:cancel|back|skip|exit)|↑/?↓\s+(?:to\s+)?navigate)`)
+	reClaudeExitHeadLine   = regexp.MustCompile(`(?i)^(?:are you sure you want to (?:exit|quit|leave)(?:\s+claude(?:\s+code)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$`)
+	reClaudeExitOptLine    = regexp.MustCompile(`(?i)^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b`)
+	reClaudeSlashMenuHead  = regexp.MustCompile(`(?i)^(?:select model|switch model|choose model|select theme|choose the text style|select output style|resume session|select session|choose a session|settings|configuration|manage permissions|permissions|select effort|fast mode|choose how claude should\b)`)
+	reClaudePermOptScope   = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|allow all edits)\b`)
+	reClaudeOnboarding     = regexp.MustCompile(`(?i)^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b`)
 )
 
 // isClaudeNonToolMenu reports whether rawScreen shows an explicitly recognized
@@ -1108,7 +1381,11 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 	// own header above the menu (stopping at a solid horizontal rule, box top,
 	// or assistant/tool bullet so earlier scrollback cannot spoof a header).
 	firstOptIdx := -1
-	if len(menu.Options) > 0 {
+	if menu.Kind == "cursor" {
+		if menu.MenuTop > 0 && menu.MenuTop < len(rawLines) {
+			firstOptIdx = menu.MenuTop
+		}
+	} else if len(menu.Options) > 0 {
 		firstLbl := strings.TrimSpace(menu.Options[0].Label)
 		for i := len(rawLines) - 1; i >= 0; i-- {
 			l := strings.TrimSpace(strings.Trim(rawLines[i], "│|"))
@@ -1155,22 +1432,34 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 			return false
 		}
 	}
+	hasConfirmCancelFooter := false
 	for j := firstOptIdx; j < len(rawLines); j++ {
 		t := strings.TrimSpace(strings.Trim(rawLines[j], " \t│|"))
 		if reClaudePermCueLine.MatchString(t) {
 			return false
 		}
+		if reClaudeTrustFooter.MatchString(t) {
+			hasConfirmCancelFooter = true
+		}
 	}
 	var waitChoices []waitChoice
-	hasTrustOpt := false
+	hasTrustChoice := false
+	hasTrustAffirm := false
+	hasTrustExit := false
 	hasExitOpt := false
 	for i, opt := range menu.Options {
 		lbl := strings.TrimSpace(opt.Label)
 		if reClaudePermOptScope.MatchString(lbl) {
 			return false
 		}
-		if reClaudeTrustOptLine.MatchString(lbl) {
-			hasTrustOpt = true
+		if reClaudeTrustChoiceOpt.MatchString(lbl) {
+			hasTrustChoice = true
+		}
+		if reClaudeTrustAffirmOpt.MatchString(lbl) {
+			hasTrustAffirm = true
+		}
+		if reClaudeTrustExitOpt.MatchString(lbl) {
+			hasTrustExit = true
 		}
 		if reClaudeExitOptLine.MatchString(lbl) {
 			hasExitOpt = true
@@ -1179,11 +1468,29 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 	}
 
 	// Positive classification of known non-tool Claude Code menus:
-	// 1. Folder / workspace trust dialog.
-	for _, l := range hdrLines {
-		if reClaudeTrustHeadLine.MatchString(l) && hasTrustOpt {
-			return true
+	// 1. Folder / workspace trust dialog:
+	//    - With an explicit trust question header (e.g. legacy "Do you trust the
+	//      files in this folder?" + "1. Yes, proceed" / "2. No, exit", or
+	//      "Do you trust the contents of this project?"), either an explicit
+	//      trust option or a plain affirmative ("Yes, proceed" / "Yes") counts.
+	//    - With only a workspace header ("Accessing workspace:" / "Folder access"),
+	//      require explicit trust-folder wording on the affirmative choice.
+	hasExplicitTrustHeader := false
+	hasWorkspaceHeader := false
+	for i, l := range hdrLines {
+		if reClaudeTrustHeadLine.MatchString(l) {
+			hasExplicitTrustHeader = true
 		}
+		if i > 0 && reClaudeTrustHeadLine.MatchString(hdrLines[i-1]+" "+l) {
+			hasExplicitTrustHeader = true
+		}
+		if reClaudeWorkspaceHead.MatchString(l) {
+			hasWorkspaceHeader = true
+		}
+	}
+	trustOptOK := hasTrustChoice || (hasExplicitTrustHeader && hasTrustAffirm)
+	if (hasExplicitTrustHeader || hasWorkspaceHeader) && trustOptOK && hasTrustExit && hasConfirmCancelFooter && len(menu.Options) >= 2 && len(menu.Options) <= 4 {
+		return true
 	}
 	// 2. CLI update available prompt.
 	if isStartupUpdatePrompt(hdrLines, waitChoices) {

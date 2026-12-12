@@ -62,8 +62,8 @@ var (
 	menuNumberedRowRe   = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
 	menuScrolledRowRe   = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*(?:[❯›>▶→●◉])?|[❯›>▶→●◉]\s*[↑↓])\s*[1-9][.)]\s+`)
 	menuMoreLineRe      = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
-	menuKeyHintRe       = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])`)
-	menuHintOrBlankRe   = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
+	menuKeyHintRe       = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|quit|exit|dismiss|navigate|add|submit|interrupt)|[\s·•|])`)
+	menuHintOrBlankRe   = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
 	menuBetweenRuleRe   = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
 	menuCursorFootRe    = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
 	menuCursorRowRe     = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
@@ -76,7 +76,7 @@ var (
 	menuAnyNumPrefixRe  = regexp.MustCompile(`^[0-9]+[.)]\s+`)
 	menuBlinkingMarkRe  = regexp.MustCompile(`^([ \t]*)(?:●|⏺)`)
 	menuSpinnerLineRe   = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
-	menuCodexHintRe     = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select)\b`)
+	menuCodexHintRe     = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|\^c|ctrl\+[a-z]|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|select)\b`)
 	menuCodexCleanRe    = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
 	menuASCIIWordRe     = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
 
@@ -258,21 +258,21 @@ func devinApprovalSubject(ap *DevinApproval) string {
 		return ""
 	}
 	var parts []string
-	if k := normMenuText(ap.Kind); k != "" {
+	if k := strings.TrimSpace(ap.Kind); k != "" {
 		parts = append(parts, k)
 	}
-	if title := normMenuText(ap.Title); title != "" {
+	if title := strings.TrimSpace(ap.Title); title != "" {
 		parts = append(parts, title)
 	}
 	if body := strings.TrimSpace(ap.Body); body != "" {
 		for _, l := range strings.Split(body, "\n") {
-			if t := normMenuText(l); t != "" {
+			if t := strings.TrimSpace(l); t != "" {
 				parts = append(parts, t)
 			}
 		}
 	}
 	for _, l := range ap.Lines {
-		if t := normMenuText(l); t != "" {
+		if t := strings.TrimSpace(l); t != "" {
 			parts = append(parts, t)
 		}
 	}
@@ -287,6 +287,8 @@ var (
 		`|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b` +
 		`|(?:△\s*)?permission\s+required\b` +
 		`|do\s+you\s+trust\b` +
+		`|accessing\s+workspace:?$` +
+		`|folder\s+access:?$` +
 		`|update\s+available\b` +
 		`|ready\s+to\s+code\?$` +
 		`|exit\s+plan\s+mode\?$` +
@@ -410,7 +412,7 @@ func menuSubjectFromLines(lines []string) string {
 		}
 		clean := stripBoxBorders(l)
 		clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
-		if t := normMenuText(clean); t != "" {
+		if t := strings.TrimSpace(clean); t != "" {
 			out = append(out, t)
 		}
 	}

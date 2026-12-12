@@ -17,7 +17,7 @@ const screenDecorJs = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
 ).outputText
 const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(screenDecorJs).toString('base64')}`
-const { choices, codexAsk, footerSupportsDigitKeys, promptBlock, question } = await loadTS('../src/terminal/menu.ts', (s) =>
+const { asksQuestion, choices, codexAsk, escActionOf, footerSupportsDigitKeys, isNonToolStartupMenu, promptBlock, question, terminalOnlyStartupReason } = await loadTS('../src/terminal/menu.ts', (s) =>
   s.replace("'./screenDecor'", `'${screenDecorUrl}'`),
 )
 const { choiceText, lasting, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
@@ -210,3 +210,163 @@ assert.ok(!subBlock.lines.some((l) => /^\s*Tip:/.test(l)))
 const notHead = promptBlock(subScreen.replace('Bash command · from the general-purpose agent', 'rm -rf x · from the general-purpose agent'))
 assert.equal(notHead, null, 'a suffix after anything but a known head is not a head')
 console.log('subagent prompt head: ok')
+
+// 8. Claude Code 2.1.346 trust prompt (structural detection, wording-independent,
+//    verified down+enter navigation from default "No, exit", clean card, no free-text input).
+const claude21346 = fixture('claude-2.1.346-trust.txt')
+const claude21346Opts = choices(claude21346, 'claude')
+assert.deepEqual(
+  claude21346Opts.map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
+  [
+    { key: '1', label: 'No, exit', keys: ['enter'] },
+    { key: '2', label: 'Yes, I trust this folder', keys: ['down', 'enter'] },
+  ],
+)
+assert.equal(question(claude21346), 'Trust this folder?')
+assert.equal(questionText(question(claude21346)), '你信任这个文件夹吗？')
+const claude21346Block = promptBlock(claude21346)
+assert.ok(claude21346Block && claude21346Block.nonToolKind === 'trust', 'Claude 2.1.346 trust prompt must produce a structured trust promptBlock')
+assert.deepEqual(claude21346Block.lines, ['/home/user/proj'])
+assert.equal(claude21346Block.reason, "Claude Code'll be able to read, edit, and execute files here.")
+assert.equal(isNonToolStartupMenu(claude21346, 'claude'), true)
+assert.equal(escActionOf(claude21346), 'cancel')
+// Structural wording independence: replacing the safety-check sentence still parses cleanly.
+const claudeAltWording = claude21346.replace(
+  "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from\n your team). If not, take a moment to review what's in this folder first.",
+  'Workspace check: confirm you want to open this directory.',
+)
+assert.equal(questionText(question(claudeAltWording)), '你信任这个文件夹吗？')
+assert.equal(isNonToolStartupMenu(claudeAltWording, 'claude'), true)
+
+// 9. Codex 0.177.3 trust prompt (multi-line wrapped question + "^c quit" footer,
+//    complete body without dropping first sentence, Chinese options, Esc = "back").
+const codex0177 = fixture('codex-0.177-trust.txt')
+const codex0177Opts = choices(codex0177, 'codex')
+assert.deepEqual(
+  codex0177Opts.map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
+  [
+    { key: '1', label: 'Trust and continue', keys: ['enter'] },
+    { key: '2', label: 'Back to Agent Command Center', keys: ['down', 'enter'] },
+  ],
+)
+const cx177 = codexAsk(codex0177)
+assert.ok(cx177 && cx177.kind === 'trust', 'Codex 0.177.3 trust prompt must parse via codexAsk')
+assert.equal(questionText(cx177.question), '你信任这个文件夹吗？')
+assert.deepEqual(cx177.lines, ['/home/user/proj'])
+assert.ok(
+  cx177.reason?.startsWith('Codex can read, edit, and run files here, subject to your permission settings.'),
+  'Codex 0.177.3 body must start at the beginning of the sentence, never mid-sentence',
+)
+assert.ok(cx177.reason?.includes('Your trust decision will be saved.'))
+assert.equal(choiceText(codex0177Opts[0].label).text, '信任此文件夹并继续')
+assert.equal(choiceText(codex0177Opts[1].label).text, '返回智能体控制中心')
+assert.equal(escActionOf(codex0177), 'back')
+assert.equal(isNonToolStartupMenu(codex0177, 'codex'), true)
+
+// 10. Antigravity trust prompt variants: no-blank, narrow wrapped, and boxed -> title is ALWAYS the question itself.
+const agyNoBlank = fixture('agy-trust-noblank.txt')
+assert.equal(questionText(question(agyNoBlank)), '你信任这个项目的内容吗？')
+assert.equal(escActionOf(agyNoBlank), 'none')
+assert.equal(isNonToolStartupMenu(agyNoBlank, 'agy'), true)
+
+const agyNarrowWrapped = [
+  'Accessing workspace:',
+  '/home/user/proj',
+  'Do you trust the contents of this',
+  'project?',
+  'Antigravity CLI requires permission to',
+  'read, edit, and execute files here.',
+  '> Yes, I trust this folder',
+  '  No, exit',
+  '  ↑/↓ Navigate · enter Confirm',
+].join('\n')
+assert.equal(question(agyNarrowWrapped), 'Do you trust the contents of this project?')
+assert.equal(questionText(question(agyNarrowWrapped)), '你信任这个项目的内容吗？')
+assert.ok(promptBlock(agyNarrowWrapped)?.nonToolKind === 'trust')
+
+const agyBoxedFixture = readFileSync(fileURLToPath(new URL('../../internal/convo/testdata/menu-parity/agy-boxed-trust.txt', import.meta.url)), 'utf8')
+assert.equal(questionText(question(agyBoxedFixture)), '你信任这个项目的内容吗？')
+assert.ok(promptBlock(agyBoxedFixture)?.nonToolKind === 'trust')
+
+// 11. Free-text input policy: hidden for non-tool startup menus, KEPT for tool approvals & AskUserQuestion.
+assert.equal(isNonToolStartupMenu(codexUpScreen, 'codex'), true)
+assert.equal(isNonToolStartupMenu(claudeAppScreen, 'claude'), false, 'Claude tool approval must keep free-text / amend input')
+assert.equal(isNonToolStartupMenu(subScreen, 'claude'), false, 'Claude subagent approval must keep input')
+const claudeAskQ = [
+  '──────────────────────────────────────',
+  '☐ Layout',
+  'Which layout do you prefer?',
+  '❯ 1. Single column',
+  '  2. Two columns',
+  '  3. Type something.',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+assert.equal(isNonToolStartupMenu(claudeAskQ, 'claude'), false, 'AskUserQuestion must keep input')
+// 11b (Review2 P3 #6a): Claude AskUserQuestion asking "Do you trust this workspace?"
+// with "Type something." MUST NOT be treated as a non-tool startup trust card and
+// MUST keep the free-text input in ReplyDialog!
+const claudeAskTrustWithTab = [
+  '──────────────────────────────────────',
+  '☐ Scope',
+  'Do you trust this workspace?',
+  '❯ 1. Yes',
+  '  2. No',
+  '  3. Type something.',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+assert.equal(asksQuestion(claudeAskTrustWithTab), true)
+assert.equal(promptBlock(claudeAskTrustWithTab), null, 'AskUserQuestion asking trust with tab header must not produce trust promptBlock')
+assert.equal(isNonToolStartupMenu(claudeAskTrustWithTab, 'claude'), false, 'AskUserQuestion asking trust must keep free-text input')
+
+const claudeAskTrustNoTab = [
+  '──────────────────────────────────────',
+  'Do you trust this workspace?',
+  '❯ 1. Yes',
+  '  2. No',
+  '  3. Type something.',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+assert.equal(asksQuestion(claudeAskTrustNoTab), true)
+assert.equal(promptBlock(claudeAskTrustNoTab), null, 'AskUserQuestion asking trust without tab header must not produce trust promptBlock')
+assert.equal(isNonToolStartupMenu(claudeAskTrustNoTab, 'claude'), false, 'AskUserQuestion asking trust without tab header must keep free-text input')
+
+// 11c (Review2 P3 #6b): Codex plan confirmation whose plan body mentions
+// "Add a Sign in with GitHub button." or "Please sign in to continue." MUST NOT
+// have its "Implement this plan?" title replaced by a login heading.
+const codexPlanWithSignIn = [
+  '  Proposed Plan',
+  '  1. Add a Sign in with GitHub button.',
+  '  2. Wire the OAuth callback handler.',
+  '',
+  '  Implement this plan?',
+  '› 1. Yes, implement this plan',
+  '  2. No, stay in Plan mode',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+assert.equal(codexAsk(codexPlanWithSignIn), null, 'Codex plan confirmation with "Sign in with GitHub" in plan body must not parse as relogin')
+assert.equal(question(codexPlanWithSignIn), 'Implement this plan?')
+assert.equal(isNonToolStartupMenu(codexPlanWithSignIn, 'codex'), false, 'Codex plan confirmation must not be treated as non-tool startup menu')
+
+const codexPlanWithExplicitSignIn = [
+  '  Proposed Plan',
+  '  - Show a banner saying Please sign in to continue.',
+  '',
+  '  Implement this plan?',
+  '› 1. Yes, implement this plan',
+  '  2. No, stay in Plan mode',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+assert.equal(codexAsk(codexPlanWithExplicitSignIn), null, 'Codex plan confirmation with "Please sign in to continue" in plan body must not parse as relogin')
+assert.equal(question(codexPlanWithExplicitSignIn), 'Implement this plan?')
+assert.equal(isNonToolStartupMenu(codexPlanWithExplicitSignIn, 'codex'), false)
+const codexRun = [
+  'Would you like to run the following command?',
+  '  $ npm test',
+  '› 1. Yes, proceed (y)',
+  '  2. No, and tell Codex what to do differently (esc)',
+  'Press enter to confirm or esc to cancel',
+].join('\n')
+assert.equal(isNonToolStartupMenu(codexRun, 'codex'), false, 'Codex tool approval must keep input')
+assert.equal(terminalOnlyStartupReason('Please sign in to continue.\nOpen this link in your browser: https://example.com/oauth'), 'relogin')
+assert.equal(terminalOnlyStartupReason('Connect a provider\nEnter your API key to begin.'), 'setup')
+console.log('claude 2.1.346, codex 0.177, agy wrapped/boxed & non-tool input guards: ok')

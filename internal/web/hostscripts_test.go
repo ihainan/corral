@@ -62,6 +62,7 @@ func TestHostScriptsParse(t *testing.T) {
 		"fresh proc model claude":   freshProcModelCommand("claude", 123, 456),
 		"fresh proc model codex":    freshProcModelCommand("codex", 123, 456),
 		"fresh proc model agy":      freshProcModelCommand("agy", 123, 456),
+		"herdr reply probe":         herdrReplyClaudeProbeCommand("/tmp/herdr.sock", "w1:p1", "11111111-2222-4333-8444-555555555501", 4096),
 		"agent worktree batch":      agentWorktreeBatchCommand([]string{"/home/u/repo", "~/wt/a"}),
 	}
 	shells := []string{sh}

@@ -2756,13 +2756,20 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	//     one remote invocation; clears stale locate cache when no foreground
 	//     Claude process is found.
 	//   - Non-tool Claude menus (folder trust, login, update, exit, /model)
-	//     have no pending tool_use and pass via screen menu verification.
+	//     have no pending tool_use and do not require sessions/<pid>.json,
+	//     but MUST still confirm a live foreground Claude Code process by
+	//     process identity (/proc on Linux, or herdr pane.process_info on
+	//     non-/proc hosts; fail-closed otherwise) alongside screen menu
+	//     verification.
 	//   - Non-/proc hosts (macOS, BSD) fall back to verifying the pending
-	//     tool_use in the non-symlink project log for herdr's UUID session id.
+	//     tool_use in the non-symlink project log for herdr's UUID session id
+	//     (or herdr pane.process_info for non-tool menus), failing closed when
+	//     unverifiable.
 	//   - Fails closed with bilingual (EN + ZH) reasons when no verified
-	//     pending tool_use or released-subagent instance can be confirmed.
+	//     foreground Claude process or pending tool_use / released-subagent
+	//     instance can be confirmed.
 	var verifiedClaude verifiedClaudeReply
-	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") && isSubmitAction && !isNonToolMenu {
+	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") && isSubmitAction {
 		if hp.ID == "" {
 			hp.ID = pane
 		}
@@ -2794,6 +2801,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						}
 					}
 				}
+			} else if probe.fgClaudeNoSess != nil {
+				agentKind = "claude"
+				hp.Agent = "claude"
+				s.noteAgyPane(sess.ID, pane, false)
 			} else {
 				s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
 				if agentKind == "" && probe.otherFGAgent != "" {
@@ -2808,7 +2819,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		looksLikeClaude := semParsed || isClaudeLikePromptScreen(fullShown) || (probed && probe.claudeUnreadable)
+		looksLikeClaude := semParsed || isNonToolMenu || isClaudeLikePromptScreen(fullShown) || (probed && probe.claudeUnreadable)
 		needClaudeVerify := agentKind == "claude" || semParsed || (agentKind == "" && probed && looksLikeClaude)
 		if !needClaudeVerify && agentKind == "" && !probed {
 			recordRefusal("pre_submit", "agent_unverified", 0, []byte(fullShown))
@@ -2822,7 +2833,65 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			return
 		}
 
-		if needClaudeVerify {
+		if needClaudeVerify && isNonToolMenu {
+			if !probed {
+				recordRefusal("pre_submit", "locate_unreadable", 0, []byte(fullShown))
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "locate_unreadable",
+					msgEn:  "Cannot verify the live Claude Code process in this pane; check and answer in the terminal.",
+					msgZh:  "无法定位该窗格当前的 Claude Code 进程以核对提示，请到终端查看并回复",
+				})
+				return
+			}
+			if probe.noProc {
+				pi := s.herdrPaneProcessInfoForReply(ctx, sess, socket, pane)
+				fgPID, ok := findNoProcForegroundClaudePID(pi)
+				if !ok {
+					recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
+					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+						status: http.StatusConflict,
+						code:   "cannot_verify",
+						detail: "no_claude_process",
+						msgEn:  "No foreground Claude Code process was confirmed in this pane; check and answer in the terminal.",
+						msgZh:  "该窗格未确认到前台 Claude Code 进程，无法核对提示，请到终端查看并回复",
+					})
+					return
+				}
+				verifiedClaude = verifiedClaudeReply{
+					required:    true,
+					verified:    true,
+					nonToolMenu: true,
+					noProc:      true,
+					pid:         fgPID,
+					termID:      sanitizeTermID(hp.TerminalID),
+				}
+			} else {
+				fg := probe.foregroundClaudeProc()
+				if fg == nil {
+					recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
+					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+						status: http.StatusConflict,
+						code:   "cannot_verify",
+						detail: "no_claude_process",
+						msgEn:  "No foreground Claude Code process was found in this pane; check and answer in the terminal.",
+						msgZh:  "该窗格未检测到前台 Claude Code 进程，无法核对提示，请到终端查看并回复",
+					})
+					return
+				}
+				verifiedClaude = verifiedClaudeReply{
+					required:    true,
+					verified:    true,
+					nonToolMenu: true,
+					noProc:      false,
+					pid:         fg.pid,
+					start:       fg.start,
+					bootID:      probe.bootID,
+					termID:      sanitizeTermID(hp.TerminalID),
+				}
+			}
+		} else if needClaudeVerify {
 			if probed && !probe.noProc && probe.fgClaude == nil {
 				recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{

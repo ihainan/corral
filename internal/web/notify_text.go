@@ -778,15 +778,21 @@ var (
 	// Classification regexes.
 	// Relogin matches only explicit agent authentication/sign-in prompts, never
 	// bare "login" in file paths (e.g. src/login.ts) or shell commands (cat login.log).
-	reReloginText  = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
-	reConfirmText  = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
-	reUpdateHeader = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update available(?:\s*[·!:]\s*\S.*|\s*!)?$`)
-	reUpdateOpt    = regexp.MustCompile(`(?i)^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)`)
-	rePlanText     = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
-	reApproveText  = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
-	reApproveOpt   = regexp.MustCompile(`(?i)^(?:yes,? proceed|yes,? run command|yes,? and don['’]t ask again|yes,? and always allow|yes,? allow all edits|yes,? and switch to|no,? and tell (?:claude|codex) what to do differently|no,? cancel)\b`)
-	reCmdPrompt    = regexp.MustCompile(`(?i)\b(?:run (?:the following |this )?command|allow command|bash command|shell command|run command|execute command)\b`)
-	reReviewLine   = regexp.MustCompile(`(?i)^review your answers$`)
+	reReloginText     = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|^\s*sign\s+in\s+with\s+(?:chatgpt|openai|claude|anthropic|google|api\s+key|device\s+code|browser)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
+	reConfirmText     = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
+	reWorkspaceHead   = regexp.MustCompile(`(?i)^(?:accessing\s+workspace|folder\s+access):?$`)
+	reTrustChoiceOpt  = regexp.MustCompile(`(?i)(?:\btrust\s+(?:this\s+folder|this\s+project|this\s+workspace|and\s+continue)\b|^yes,\s*i\s+trust\b|信任此文件夹)`)
+	reExitChoiceOpt   = regexp.MustCompile(`(?i)(?:^(?:no,\s*)?(?:exit|quit)\b|^back\s+to\s+agent\s+command\s+center\b|不信任.*退出|退出)`)
+	reUpdateHeader    = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update available(?:\s*[·!:]\s*\S.*|\s*!)?$`)
+	reUpdateOpt       = regexp.MustCompile(`(?i)^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)`)
+	reMigrationHeader = regexp.MustCompile(`(?i)(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)`)
+	reMigrationOpt    = regexp.MustCompile(`(?i)^(?:try\s+new\s+model\b|use\s+existing\s+model\b|keep\s+current\s+model\b|switch\s+to\b)`)
+	reTrustFolderLine = regexp.MustCompile(`(?i)^(Trust this folder\?)(?:\s+.*)?$`)
+	rePlanText        = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
+	reApproveText     = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
+	reApproveOpt      = regexp.MustCompile(`(?i)^(?:yes,? proceed|yes,? run command|yes,? and don['’]t ask again|yes,? and always allow|yes,? allow all edits|yes,? and switch to|no,? and tell (?:claude|codex) what to do differently|no,? cancel)\b`)
+	reCmdPrompt       = regexp.MustCompile(`(?i)\b(?:run (?:the following |this )?command|allow command|bash command|shell command|run command|execute command)\b`)
+	reReviewLine      = regexp.MustCompile(`(?i)^review your answers$`)
 )
 
 // isHintOrStatus reports whether l is a blank line, border, key hint, empty
@@ -1117,7 +1123,14 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			top = false
 		}
 		if !top && !sawDashed {
-			if len(q) > 3 {
+			keepFull := false
+			for _, l := range q {
+				if reWorkspaceHead.MatchString(l) || reConfirmText.MatchString(l) || reUpdateHeader.MatchString(l) || reReloginText.MatchString(l) || reMigrationHeader.MatchString(l) {
+					keepFull = true
+					break
+				}
+			}
+			if !keepFull && len(q) > 3 {
 				q = q[len(q)-3:]
 			}
 		}
@@ -1164,22 +1177,52 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	return w
 }
 
-// cursorTrustWaitAsk detects unnumbered cursor-selected workspace/folder trust
-// prompts (e.g. Antigravity's "Do you trust the contents of this project?"
-// with "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm").
-var cursorTrustFooterRe = regexp.MustCompile(`(?i)^\s*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
-var cursorTrustRowRe = regexp.MustCompile(`^(\s*)([❯>]\s+)?(\S.*?)\s*$`)
+// cursorTrustWaitAsk detects unnumbered cursor-selected startup menus:
+// workspace/folder trust prompts (e.g. Claude Code 2.1.346's "Accessing
+// workspace:" + "❯ No, exit / Yes, I trust this folder" or Antigravity's
+// "Do you trust the contents of this project?" + "> Yes, I trust this folder /
+// No, exit"), as well as unnumbered login/update startup dialogs.
+var cursorTrustFooterRe = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
+var cursorTrustRowRe = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
+
+func hasTrustAndExitOptions(labels []string) bool {
+	hasTrust := false
+	hasExit := false
+	for _, lbl := range labels {
+		t := strings.TrimSpace(lbl)
+		if reTrustChoiceOpt.MatchString(t) {
+			hasTrust = true
+		}
+		if reExitChoiceOpt.MatchString(t) {
+			hasExit = true
+		}
+	}
+	return hasTrust && hasExit
+}
 
 func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
-	if end < 3 || !cursorTrustFooterRe.MatchString(lines[end-1]) {
+	footerIdx := -1
+	for i := end - 1; i >= 0 && end-1-i < 4; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		if cursorTrustFooterRe.MatchString(lines[i]) {
+			footerIdx = i
+			break
+		}
+		if !convo.IsDecorativeLine(lines[i]) && !waitBorder.MatchString(lines[i]) && !waitRuleLine.MatchString(lines[i]) {
+			break
+		}
+	}
+	if footerIdx < 2 {
 		return waitAsk{}, false
 	}
-	e := end - 1
-	for e > 0 && strings.TrimSpace(lines[e-1]) == "" {
+	e := footerIdx
+	for e > 0 && strings.Trim(lines[e-1], " \t│|") == "" {
 		e--
 	}
 	var rows []string
@@ -1191,14 +1234,14 @@ func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
 		if m == nil {
 			break
 		}
-		at := len(m[1]) + len(m[2])
+		at := len([]rune(m[1])) + len([]rune(m[2]))
 		if col < 0 {
 			col = at
 		}
-		if at != col || (m[2] == "" && len(m[1]) < 2) {
+		if at != col || (m[2] == "" && len([]rune(m[1])) < 2) {
 			break
 		}
-		rows = append([]string{m[3]}, rows...)
+		rows = append([]string{strings.TrimSpace(m[3])}, rows...)
 		if m[2] != "" {
 			marked++
 		}
@@ -1207,17 +1250,90 @@ func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
 	if len(rows) < 2 || len(rows) > 4 || marked != 1 {
 		return waitAsk{}, false
 	}
-	for i := top - 1; i >= 0 && top-i <= 10; i-- {
-		t := strings.TrimSpace(lines[i])
+
+	var hdr []string
+	for i := top - 1; i >= 0 && top-i <= 20; i-- {
+		raw := lines[i]
+		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "⎿ ") {
+			break
+		}
+		if !strings.HasPrefix(raw, "  ") && !strings.HasPrefix(raw, "\t") &&
+			(waitRuleLine.MatchString(raw) || convo.IsSolidRuleLine(raw) || convo.IsBoxTopLine(raw) || agyRule.MatchString(raw)) {
+			break
+		}
+		t := strings.TrimSpace(strings.Trim(raw, " \t│|╭╮╰╯─━╌┌┐└┘├┤"))
 		if t == "" {
 			continue
 		}
-		if reConfirmText.MatchString(t) {
-			zh := translateQuestionZh(t)
+		hdr = append([]string{t}, hdr...)
+	}
+	if len(hdr) == 0 {
+		return waitAsk{}, false
+	}
+
+	// Check single and wrapped-pair header lines for an explicit trust question.
+	for i := len(hdr) - 1; i >= 0; i-- {
+		if reConfirmText.MatchString(hdr[i]) {
+			q := hdr[i]
+			if m := reTrustFolderLine.FindStringSubmatch(q); m != nil {
+				q = m[1]
+			}
+			zh := translateQuestionZh(q)
 			return waitAsk{
 				kind:       waitKindConfirm,
-				question:   clipWords(t, waitQuestionMax),
+				question:   clipWords(q, waitQuestionMax),
 				questionZh: clipWords(zh, waitQuestionMax),
+			}, true
+		}
+		if i > 0 {
+			pair := hdr[i-1] + " " + hdr[i]
+			if reConfirmText.MatchString(pair) && (strings.HasSuffix(hdr[i], "?") || strings.HasSuffix(hdr[i], "？")) {
+				zh := translateQuestionZh(pair)
+				return waitAsk{
+					kind:       waitKindConfirm,
+					question:   clipWords(pair, waitQuestionMax),
+					questionZh: clipWords(zh, waitQuestionMax),
+				}, true
+			}
+		}
+	}
+
+	// Structural workspace trust dialog (e.g. Claude Code 2.1.346):
+	// "Accessing workspace:" header + both a trust-folder choice and an exit choice.
+	hasWorkspaceHead := false
+	for _, h := range hdr {
+		if reWorkspaceHead.MatchString(h) {
+			hasWorkspaceHead = true
+			break
+		}
+	}
+	if hasWorkspaceHead && hasTrustAndExitOptions(rows) {
+		return waitAsk{
+			kind:       waitKindConfirm,
+			question:   "Trust this folder?",
+			questionZh: "你信任这个文件夹吗？",
+		}, true
+	}
+
+	// Unnumbered cursor update / login prompts.
+	var menuChoices []waitChoice
+	for i, r := range rows {
+		menuChoices = append(menuChoices, waitChoice{key: strconv.Itoa(i + 1), label: r})
+	}
+	if isStartupUpdatePrompt(hdr, menuChoices) {
+		q := hdr[0]
+		return waitAsk{
+			kind:       waitKindConfirm,
+			question:   clipWords(q, waitQuestionMax),
+			questionZh: clipWords(translateQuestionZh(q), waitQuestionMax),
+		}, true
+	}
+	for _, h := range hdr {
+		if reReloginText.MatchString(h) {
+			return waitAsk{
+				kind:       waitKindRelogin,
+				question:   clipWords(h, waitQuestionMax),
+				questionZh: clipWords(translateQuestionZh(h), waitQuestionMax),
 			}, true
 		}
 	}
@@ -1286,6 +1402,27 @@ func isStartupUpdatePrompt(qLines []string, menu []waitChoice) bool {
 	return false
 }
 
+func isStartupMigrationPrompt(qLines []string, menu []waitChoice) bool {
+	if len(menu) < 2 {
+		return false
+	}
+	hasMigHead := false
+	for _, l := range qLines {
+		if reMigrationHeader.MatchString(strings.TrimSpace(l)) {
+			hasMigHead = true
+			break
+		}
+	}
+	hasMigOpt := false
+	for _, c := range menu {
+		if reMigrationOpt.MatchString(strings.TrimSpace(c.label)) {
+			hasMigOpt = true
+			break
+		}
+	}
+	return hasMigHead && hasMigOpt
+}
+
 func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	joined := strings.Join(qLines, " ")
 	var optLabels []string
@@ -1294,7 +1431,29 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	}
 	allText := joined + " " + strings.Join(optLabels, " ")
 
-	if isStartupUpdatePrompt(qLines, menu) {
+	if isStartupUpdatePrompt(qLines, menu) || isStartupMigrationPrompt(qLines, menu) {
+		return waitKindConfirm
+	}
+	// Check explicit trust dialogs with an exit option ("No, exit" / "Back to
+	// Agent Command Center") before generic approval cues so legacy trust body
+	// text like "With your permission Claude Code may execute files..." +
+	// "1. Yes, proceed / 2. No, exit" classifies as confirm, never approve.
+	hasExitOpt := false
+	for _, lbl := range optLabels {
+		if reExitChoiceOpt.MatchString(strings.TrimSpace(lbl)) {
+			hasExitOpt = true
+			break
+		}
+	}
+	hasToolApproveHeader := false
+	for _, l := range qLines {
+		t := strings.TrimSpace(l)
+		if askCommandHeaderRe.MatchString(t) || askEditHeaderRe.MatchString(t) || reCmdPrompt.MatchString(t) || reClaudePermCueLine.MatchString(t) {
+			hasToolApproveHeader = true
+			break
+		}
+	}
+	if reConfirmText.MatchString(joined) && hasExitOpt && !hasToolApproveHeader {
 		return waitKindConfirm
 	}
 	// Check explicit approval options/headers before trust confirmation text so
@@ -1312,6 +1471,11 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	}
 	if reConfirmText.MatchString(allText) {
 		return waitKindConfirm
+	}
+	for _, l := range qLines {
+		if reWorkspaceHead.MatchString(strings.TrimSpace(l)) && hasTrustAndExitOptions(optLabels) {
+			return waitKindConfirm
+		}
 	}
 	if rePlanText.MatchString(allText) {
 		return waitKindPlan
@@ -1378,6 +1542,26 @@ func formatWaitLines(kind waitKind, qLines []string, menu []waitChoice) (en, zh 
 	// Review page of AskUserQuestion: summarize cleanly.
 	if reReviewLine.MatchString(strings.TrimSpace(qLines[0])) {
 		return "Review your answers before submitting", "请确认并提交你的回答"
+	}
+	// Multi-line folder trust prompt (e.g. Codex 0.177's "Trust this folder? Codex can read...").
+	if kind == waitKindConfirm {
+		for _, l := range qLines {
+			t := strings.TrimSpace(l)
+			if m := reTrustFolderLine.FindStringSubmatch(t); m != nil {
+				return m[1], translateQuestionZh(m[1])
+			}
+		}
+		for _, l := range qLines {
+			if reWorkspaceHead.MatchString(strings.TrimSpace(l)) {
+				var optLabels []string
+				for _, c := range menu {
+					optLabels = append(optLabels, c.label)
+				}
+				if hasTrustAndExitOptions(optLabels) {
+					return "Trust this folder?", "你信任这个文件夹吗？"
+				}
+			}
+		}
 	}
 	// If the last line is a standard question (e.g. "Do you want to make this edit to main.go?")
 	// and preceding lines are just redundant headers ("Edit file", "main.go"), keep it concise.
