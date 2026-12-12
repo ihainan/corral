@@ -29,6 +29,10 @@ const settingsLogicUrl = loadTs('../src/pages/adminSettingsLogic.ts', {
 const settingsLogic = await import(settingsLogicUrl)
 const docLinksUrl = loadTs('../src/lib/docLinks.ts')
 const docLinks = await import(docLinksUrl)
+const translateLogicUrl = loadTs('../src/pages/translateSettingsLogic.ts', { '../i18n': i18nUrl })
+const translateLogic = await import(translateLogicUrl)
+const speechLogicUrl = loadTs('../src/pages/speechSettingsLogic.ts', { '../i18n': i18nUrl })
+const speechLogic = await import(speechLogicUrl)
 
 const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/Admin.tsx', import.meta.url)), 'utf8')
 const adminPhase2Src = readFileSync(fileURLToPath(new URL('../src/pages/AdminPhase2.tsx', import.meta.url)), 'utf8')
@@ -225,6 +229,63 @@ const readmeZh = readFileSync(fileURLToPath(new URL('../../README.zh-CN.md', imp
   })
   assert.equal(resNewKey.payload.api_key, 'sk-new')
   assert.equal(resNewKey.payload.clear_key, undefined)
+
+  // Personal translate test & models payloads propagate clear_key=true when clearing saved key.
+  const userTransTestClear = translateLogic.buildUserConnectionTestPayload(null, {
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.equal(userTransTestClear.clear_key, true)
+  assert.equal(userTransTestClear.api_key, undefined)
+
+  const userTransTestKeep = translateLogic.buildUserConnectionTestPayload(null, {
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+  })
+  assert.equal(userTransTestKeep.clear_key, undefined)
+  assert.equal(userTransTestKeep.api_key, undefined)
+
+  const userTransTestOverride = translateLogic.buildUserConnectionTestPayload(null, {
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: 'sk-override',
+    clearKey: true,
+  })
+  assert.equal(userTransTestOverride.api_key, 'sk-override')
+  assert.equal(userTransTestOverride.clear_key, undefined)
+
+  const userTransModelsClear = translateLogic.buildUserConnectionModelsPayload({
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.equal(userTransModelsClear.clear_key, true)
+  assert.equal(userTransModelsClear.api_key, undefined)
+
+  const userSpeechModelsClear = speechLogic.buildUserSpeechConnModelsPayload({
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.equal(userSpeechModelsClear.clear_key, true)
+  assert.equal(userSpeechModelsClear.api_key, undefined)
+
+  const userSpeechModelsOverride = speechLogic.buildUserSpeechConnModelsPayload({
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-speech-new',
+    clearKey: true,
+  })
+  assert.equal(userSpeechModelsOverride.api_key, 'sk-speech-new')
+  assert.equal(userSpeechModelsOverride.clear_key, undefined)
+
+  // Settings.tsx wires all personal test and fetch-models callbacks through the clear_key-aware helpers.
+  assert.ok(settingsSrc.includes('buildUserConnectionTestPayload(config, val)'))
+  assert.ok(settingsSrc.includes('buildUserConnectionModelsPayload(val)'))
+  assert.ok(settingsSrc.includes('buildUserSpeechConnTestPayload(val)'))
+  assert.ok(settingsSrc.includes('buildUserSpeechConnModelsPayload(val)'))
 }
 
 // A44 & A45: Invite note has maxLength=120, accurate visibility hint, and InvitesPanel shows used_by_username / used_at.

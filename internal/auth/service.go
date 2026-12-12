@@ -248,12 +248,16 @@ func (s *Service) CompleteSetup(ctx context.Context, token, username, displayNam
 	if err != nil {
 		return nil, err
 	}
-	u, err := s.store.CreateUser(ctx, username, displayName, hash, store.RoleAdmin)
+	uid, err := s.store.CreateFirstAdmin(ctx, username, displayName, hash)
+	if errors.Is(err, store.ErrAlreadySetup) {
+		s.setupHash = ""
+		return nil, ErrSetupDone
+	}
 	if err != nil {
 		return nil, err
 	}
 	s.setupHash = ""
-	return u, nil
+	return s.store.UserByID(ctx, uid)
 }
 
 // VerifySetupToken checks that initial setup is still pending and that token

@@ -85,6 +85,39 @@ func (s *Store) CreateUserWith(ctx context.Context, username, displayName, passw
 	return s.UserByID(ctx, id)
 }
 
+// CreateFirstAdmin atomically creates the first administrator account with a
+// password when no users exist yet. Returns ErrAlreadySetup if any user already
+// exists.
+func (s *Store) CreateFirstAdmin(ctx context.Context, username, displayName, passwordHash string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		return 0, ErrAlreadySetup
+	}
+	now := s.unix()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO users (username, display_name, password_hash, role, created_at, password_changed_at, must_change_password) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		username, displayName, passwordHash, RoleAdmin, now, now)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return 0, ErrUsernameTaken
+		}
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))
 }
