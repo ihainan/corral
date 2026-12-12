@@ -475,4 +475,60 @@ assert.equal(cx.formatCodexFilePath('src/normal.ts'), 'src/normal.ts', 'B4: norm
 assert.ok(cardSrc.includes('formatCodexFilePath('), 'B4: card must format file paths with formatCodexFilePath')
 assert.ok(cardSrc.includes("whiteSpace: 'pre-wrap'"), 'B4: card must preserve whitespace visually')
 
+// 14. Multi-question guidance & elicitation missing-field hints in CodexPermissionCard.
+assert.deepEqual(cx.invalidElicitationFieldLabels(simpleEl.fields, initVals), ['key', 'env'])
+assert.deepEqual(cx.invalidElicitationFieldLabels(simpleEl.fields, { ...initVals, key: 'PROJ-1', env: 'prod' }), [])
+assert.deepEqual(cx.invalidElicitationFieldLabels(simpleEl.fields, { ...initVals, key: 'PROJ-1', env: 'prod', points: '99' }), ['points'])
+
+i18n.setLang('zh-CN')
+const codexMultiQHtmlZh = renderToStaticMarkup(
+  React.createElement(CodexPermissionCard, {
+    sessionId: 's1',
+    pane: 'w1:p1',
+    request: {
+      id: 'cx-q-guide',
+      agent_kind: 'codex',
+      tool_name: 'codex.question',
+      tool_input: {
+        questions: [
+          { id: 'q1', header: '模式', question: '选哪个模式？', options: [{ label: '快速' }] },
+          { id: 'q2', header: '凭证', question: '输入凭证？', is_secret: true, is_other: true },
+        ],
+      },
+      created_at_ms: 1,
+      expires_at_ms: 0,
+    },
+  }),
+)
+assert.ok(codexMultiQHtmlZh.includes('下一题：凭证'), 'Codex multi-question card must show Next button pointing to next unanswered tab')
+assert.ok(codexMultiQHtmlZh.includes('已答 0/2，还差：模式、凭证'), 'Codex multi-question card must show progress text')
+assert.ok(codexMultiQHtmlZh.includes('is-todo'), 'Codex multi-question tabs must mark unanswered tabs with is-todo')
+assert.ok(codexMultiQHtmlZh.includes('未答'), 'Codex multi-question tabs must include sr-only unanswered label')
+
+const codexElicitHtmlZh = renderToStaticMarkup(
+  React.createElement(CodexPermissionCard, {
+    sessionId: 's1',
+    pane: 'w1:p1',
+    request: {
+      id: 'cx-elicit-guide',
+      agent_kind: 'codex',
+      tool_name: 'codex.elicitation',
+      tool_input: {
+        server_name: 'jira',
+        mode: 'form',
+        message: 'Enter ticket',
+        simple: true,
+        complex: false,
+        fields: [
+          { name: 'key', title: '单号', type: 'string', required: true },
+          { name: 'env', title: '环境', type: 'enum', required: true, options: [{ value: 'prod', label: 'Production' }] },
+        ],
+      },
+      created_at_ms: 1,
+      expires_at_ms: 0,
+    },
+  }),
+)
+assert.ok(codexElicitHtmlZh.includes('请先完成：单号、环境'), 'Codex elicitation card must explain why Allow is disabled')
+
 console.log('test-codex-perm: ok')

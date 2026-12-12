@@ -15,6 +15,7 @@ import {
   formatCodexFilePath,
   hasEdgeWhitespace,
   initialElicitationFormValues,
+  invalidElicitationFieldLabels,
   isCodexQuestionAnswered,
   parseCodexCommandRequest,
   parseCodexElicitationRequest,
@@ -25,8 +26,11 @@ import {
 } from './codexPermLogic'
 import {
   buildApprovalField,
+  buildQuestionActionView,
   createQuestionDrafts,
+  findNextUnansweredQuestion,
   getQuestionDraft,
+  questionTabLabel,
   setQuestionDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
@@ -361,21 +365,6 @@ export function CodexPermissionCard({
             )}
           </div>
         </div>
-        {fileChangeView.diffOmitted && (
-          <div className="convo-ask-more">
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm convo-ask-act"
-              disabled={controlsDisabled}
-              onClick={() => {
-                if (showTerminal) showTerminal()
-                else void releaseToTerminal()
-              }}
-            >
-              {viewInTerminalLabel}
-            </button>
-          </div>
-        )}
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
           {visibleDecisions.map((opt, idx) => (
             <button
@@ -392,6 +381,21 @@ export function CodexPermissionCard({
             </button>
           ))}
         </div>
+        {fileChangeView.diffOmitted && (
+          <div className="convo-ask-more">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-ask-act"
+              disabled={controlsDisabled}
+              onClick={() => {
+                if (showTerminal) showTerminal()
+                else void releaseToTerminal()
+              }}
+            >
+              {viewInTerminalLabel}
+            </button>
+          </div>
+        )}
       </div>
     )
   }
@@ -403,6 +407,7 @@ export function CodexPermissionCard({
     const curDraft = getQuestionDraft(drafts, safeIdx)
     const multiQuestion = questions.length > 1
     const allReady = areAllCodexQuestionsAnswered(questions, drafts)
+    const action = buildQuestionActionView(questions, safeIdx, (i) => isCodexQuestionAnswered(drafts.get(i)), t)
 
     const curSecretText = secretDrafts[safeIdx] ?? ''
     const advanceOrSubmit = (nextDrafts: Map<number, QuestionAnswerDraft>) => {
@@ -414,7 +419,9 @@ export function CodexPermissionCard({
         })
         return
       }
-      const nextUnanswered = questions.findIndex((_, i) => i > safeIdx && !isCodexQuestionAnswered(nextDrafts.get(i)))
+      const nextUnanswered = findNextUnansweredQuestion(questions.length, safeIdx, (i) =>
+        isCodexQuestionAnswered(nextDrafts.get(i)),
+      )
       if (nextUnanswered >= 0) {
         setTab(nextUnanswered)
       }
@@ -444,9 +451,9 @@ export function CodexPermissionCard({
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
               {questions.map((q, i) => {
                 const done = isCodexQuestionAnswered(drafts.get(i))
-                const tabTitle = q.header || t('ask.nth', { n: i + 1 })
+                const tabTitle = questionTabLabel(q, i, t)
                 return (
-                  <li key={q.id} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
+                  <li key={q.id} className={(i === safeIdx ? 'is-now ' : '') + (done ? 'is-done' : 'is-todo')} aria-current={i === safeIdx || undefined}>
                     <button
                       type="button"
                       className="link-btn"
@@ -456,7 +463,7 @@ export function CodexPermissionCard({
                       }}
                     >
                       {tabTitle}
-                      {done && <span className="sr-only">{' · ' + t('ask.answered')}</span>}
+                      <span className="sr-only">{' · ' + t(done ? 'ask.answered' : 'ask.unanswered')}</span>
                     </button>
                   </li>
                 )
@@ -514,7 +521,7 @@ export function CodexPermissionCard({
               />
               <div className="convo-ask-amend-acts">
                 <button type="submit" className="btn btn-primary" disabled={controlsDisabled || !curSecretText.trim()}>
-                  {multiQuestion ? t('ask.goOn') : t('permHook.submitAnswers')}
+                  {multiQuestion ? t('own.useThis') : t('permHook.submitAnswers')}
                 </button>
               </div>
             </form>
@@ -524,6 +531,7 @@ export function CodexPermissionCard({
                 key={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
                 keep={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
                 label={t('own.answer')}
+                goLabel={t('own.useThis')}
                 busy={controlsDisabled}
                 onTyped={onAct}
                 onGo={submitOwn}
@@ -536,9 +544,16 @@ export function CodexPermissionCard({
             <button
               type="button"
               className="btn btn-primary convo-ask-go"
-              disabled={controlsDisabled || !allReady}
+              title={action.kind === 'next' ? action.label : undefined}
+              disabled={controlsDisabled || action.disabledWhenIdle}
               onClick={() => {
-                if (!controlsDisabled && allReady) {
+                if (controlsDisabled) return
+                if (action.kind === 'next' && action.targetIndex >= 0) {
+                  onAct?.()
+                  setTab(action.targetIndex)
+                  return
+                }
+                if (allReady) {
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildCodexQuestionAnswersPayload(questions, drafts),
@@ -546,7 +561,7 @@ export function CodexPermissionCard({
                 }
               }}
             >
-              {t('permHook.submitAnswers')}
+              <span className="convo-ask-go-label">{action.label}</span>
             </button>
           )}
           <button
@@ -565,6 +580,11 @@ export function CodexPermissionCard({
           >
             {t('permHook.handleInTerminal')}
           </button>
+          {multiQuestion && action.hint && (
+            <span className={'convo-ask-progress' + (action.complete ? ' is-done' : '')} role="status">
+              {action.hint}
+            </span>
+          )}
         </div>
       </div>
     )
@@ -703,6 +723,7 @@ export function CodexPermissionCard({
     }
 
     const built = buildElicitationFormPayload(elicitationView.fields, formValues)
+    const invalidLabels = built.valid ? [] : invalidElicitationFieldLabels(elicitationView.fields, formValues)
     return (
       <div className="convo-ask is-new" role="group" aria-label={title} aria-busy={busy}>
         {error && (
@@ -830,6 +851,11 @@ export function CodexPermissionCard({
             >
               {t('permHook.handleInTerminal')}
             </button>
+            {!built.valid && invalidLabels.length > 0 && (
+              <span className="convo-ask-progress" role="status">
+                {t('permHook.codex.completeRequired', { missing: invalidLabels.join(t('ask.listSep')) })}
+              </span>
+            )}
           </div>
         </form>
       </div>

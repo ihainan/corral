@@ -2776,7 +2776,27 @@ button.gch-ut:hover { background: var(--term-hover); }
 /* The card over the composer, its own scroll where the screen is short */
 .convo-dock-ask { display: flex; flex-direction: column; max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-lg); }
 .convo-dock-ask > * { flex: none; }
-.convo-dock-ask.has-more:not(:focus-within):not(:has(.convo-ask-amend-acts, .convo-ask-live)) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
+.convo-dock-ask:has(:not(.ask-hook-hint) > .convo-ask-more) { scroll-padding-bottom: 72px; }
+.convo-dock-ask.has-more:not(:focus-within):not(:has(.convo-ask-amend-acts, .convo-ask-live, :not(.ask-hook-hint) > .convo-ask-more)) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
+/* Pin card footer actions inside the scrolling dock without affecting .ask-hook-hint .convo-ask-more;
+   hand .convo-ask's bottom padding over to the sticky footer instead of using a negative bottom margin. */
+.convo-dock-ask .convo-ask:has(> .convo-ask-more, :not(.ask-hook-hint) > .convo-ask-more) { padding-bottom: 0; }
+.convo-dock-ask :not(.ask-hook-hint) > .convo-ask-more {
+  position: sticky; bottom: 0; z-index: 3;
+  margin-inline: -16px; margin-bottom: 0; padding: 10px 16px 14px;
+  background: var(--term-bg); border-top: 1px solid var(--term-line);
+  border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
+  box-shadow: 0 -4px 10px -6px rgba(0, 0, 0, 0.1);
+}
+.term-root.dark .convo-dock-ask :not(.ask-hook-hint) > .convo-ask-more { box-shadow: 0 -4px 12px -6px rgba(0, 0, 0, 0.36); }
+.convo-dock-ask.has-more :not(.ask-hook-hint) > .convo-ask-more { box-shadow: 0 -8px 18px -6px rgba(0, 0, 0, 0.16); }
+.term-root.dark .convo-dock-ask.has-more :not(.ask-hook-hint) > .convo-ask-more { box-shadow: 0 -8px 20px -6px rgba(0, 0, 0, 0.52); }
+.convo-dock-ask .convo-ask-asked > .convo-ask-more { margin-top: 10px; }
+.convo-dock-ask .convo-ask-opts:has(+ .convo-ask-more) > :last-child { border-bottom: 0; }
+.convo-dock-ask .convo-ask-opts + .convo-ask-more { margin-top: -10px; }
+@media (forced-colors: active) {
+  .convo-dock-ask :not(.ask-hook-hint) > .convo-ask-more { background: Canvas; border-top-color: CanvasText; box-shadow: none; }
+}
 .convo-ask-live .convo-panelwin-keys { position: sticky; bottom: 0; z-index: 2; }
 /* Short of room (a phone's keyboard up): the question gives way, scrolled
    in itself, and the composer stays in view; the thread above has gone to
@@ -3893,21 +3913,30 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-ask-structured { display: flex; flex-direction: column; gap: 10px; }
 .convo-ask-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-ask-tabs li { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--term-line); }
-.convo-ask-tabs li > button { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.convo-ask-tabs li.is-now { color: var(--term-fg); border-color: var(--term-accent-text); }
-.convo-ask-tabs li.is-done::after { content: '✓'; flex: none; margin-left: 4px; }
+.convo-ask-tabs li > button { color: inherit; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: none; }
+.convo-ask-tabs li > button:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; border-radius: 999px; }
+@media (hover: hover) { .convo-ask-tabs li > button:hover { text-decoration: underline; } }
+.convo-ask-tabs li.is-done { color: var(--term-ok-text); border-color: color-mix(in srgb, var(--term-ok-text) 35%, transparent); background: color-mix(in srgb, var(--term-ok-text) 10%, transparent); }
+.convo-ask-tabs li.is-done::after { content: '✓'; flex: none; margin-left: 4px; color: var(--term-ok-text); font-weight: 600; }
+.convo-ask-tabs li.is-todo { color: var(--term-fg-2); border-style: dashed; border-color: var(--term-line-strong); }
+.convo-ask-tabs li.is-todo::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; background: var(--term-warn-text); }
+.convo-ask-tabs li.is-now { color: var(--term-fg); border-style: solid; border-color: var(--term-accent-text); background: var(--term-accent-soft); font-weight: 500; }
 .convo-ask-hint { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 .convo-ask-hint.is-warn { color: var(--term-warn-text); }
 .term-root .convo-ask-there { margin-left: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-opt.is-ticked { background: var(--term-accent-soft); }
-@media (forced-colors: active) { .convo-ask-key { border: 1px solid CanvasText; } }
+@media (forced-colors: active) { .convo-ask-key { border: 1px solid CanvasText; } .convo-ask-tabs li.is-todo::before { background: CanvasText; } }
 .convo-ask-opt-wrap { display: flex; flex-direction: column; gap: 4px; border-bottom: 1px solid var(--term-line); }
 .convo-ask-opt-wrap > .convo-ask-opt { border-bottom: 0; }
 .convo-ask-opt-wrap > :last-child:not(.convo-ask-opt) { margin-bottom: 8px; }
 .convo-ask-preview-btn { align-self: flex-start; margin-left: 20px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-preview { max-height: 240px; margin-inline: 16px; }
 /* (Its own width, not the card's: a flex column would otherwise stretch it edge to edge.) */
-.convo-ask-go { align-self: flex-start; }
+.convo-ask-go { align-self: flex-start; max-width: 100%; min-width: 0; }
+.convo-ask-go-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-ask-progress { flex: 1 0 180px; max-width: 100%; margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); }
+.convo-ask-progress.is-done { color: var(--term-ok-text); }
+.convo-ask-progress.is-err { color: var(--term-danger-text); }
 .convo-ask-answers { margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-answers dt { color: var(--term-fg-3); }
 .convo-ask-answers dd { margin: 0; color: var(--term-fg); }

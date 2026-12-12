@@ -603,12 +603,15 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
       )}
       {shown.tabs.length > 1 && call.asks!.length === shown.tabs.length && (
         <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
-          {call.asks!.map((a, i) => (
-            <li key={i} className={(i === index ? 'is-now' : '') + (shown.tabs[i]?.answered ? ' is-done' : '')} aria-current={i === index || undefined}>
-              {a.header || t('ask.nth', { n: i + 1 })}
-              {shown.tabs[i]?.answered && <span className="sr-only">{' · ' + t('ask.answered')}</span>}
-            </li>
-          ))}
+          {call.asks!.map((a, i) => {
+            const done = Boolean(shown.tabs[i]?.answered)
+            return (
+              <li key={i} className={(i === index ? 'is-now ' : '') + (done ? 'is-done' : 'is-todo')} aria-current={i === index || undefined}>
+                {a.header || t('ask.nth', { n: i + 1 })}
+                <span className="sr-only">{' · ' + t(done ? 'ask.answered' : 'ask.unanswered')}</span>
+              </li>
+            )
+          })}
         </ol>
       )}
       <div className="convo-ask-q">{ask.question}</div>
@@ -662,7 +665,7 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
       )}
       {(shown.own !== undefined || shown.partial) &&
         (!ask.multi && !shown.partial && shown.own !== undefined && target.fill ? (
-          <OwnBox label={t('own.answer')} keep={call.id ? `${target.key} ${call.id} ${index} own` : undefined} busy={busy} onTyped={onTyped} onGo={(text) => drive((now) => ownWords(target, now, questionOwn(shown.own!), text, alive))} />
+          <OwnBox label={t('own.answer')} goLabel={t('own.useThis')} keep={call.id ? `${target.key} ${call.id} ${index} own` : undefined} busy={busy} onTyped={onTyped} onGo={(text) => drive((now) => ownWords(target, now, questionOwn(shown.own!), text, alive))} />
         ) : (
           <p className="convo-ask-hint">
             {t('ask.ownInTerminal')}
@@ -704,15 +707,15 @@ function ToTerminal() {
 
 // A line of the person's own, into a row of the prompt that takes it.
 // keep: where what is typed is kept while it is not sent (see cardDrafts).
-export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: string; busy: boolean; onGo: (text: string) => void; onTyped?: () => void; hint?: string; keep?: string }) {
-  const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || '')
+export function OwnBox({ label, busy, onGo, onTyped, hint, keep, goLabel, defaultValue }: { label: string; busy: boolean; onGo: (text: string) => void; onTyped?: () => void; hint?: string; keep?: string; goLabel?: string; defaultValue?: string }) {
+  const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || defaultValue || '')
   const setText = (v: string) => (setTextNow(v), keepDraft(cardDrafts, keep, v))
   // (Another question in the same place: its own words, or none — not the last one's.)
   const was = useRef(keep)
   useEffect(() => {
     if (was.current === keep) return
     was.current = keep
-    setTextNow((keep && cardDrafts.get(keep)) || '')
+    setTextNow((keep && cardDrafts.get(keep)) || defaultValue || '')
   }, [keep])
   const clean = normalizeInlineText(text)
   const ok = ownOK(clean)
@@ -741,7 +744,7 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: stri
         }}
       />
       <button className="btn" disabled={busy || !ok}>
-        {t('own.go')}
+        {goLabel ?? t('own.go')}
       </button>
       {long && <p className="convo-ask-hint is-warn">{t('own.tooLong')}</p>}
       {hint && <p className="convo-ask-hint">{hint}</p>}

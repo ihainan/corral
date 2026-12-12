@@ -12,9 +12,11 @@ import { StructuredPlanCard } from './structuredPlanCard'
 import { parseStructuredPlanRequest, type ExitPlanApproveMode } from './structuredPlanLogic'
 import {
   areAllQuestionsAnswered,
+  buildQuestionActionView,
   buildQuestionAnswersPayload,
   classifyPermissionOutcome,
   createQuestionDrafts,
+  findNextUnansweredQuestion,
   formatPermissionCardHeading,
   formatToolApprovalView,
   getQuestionDraft,
@@ -22,6 +24,7 @@ import {
   isQuestionAnswered,
   isSubagentPermissionRequest,
   parseStructuredAskQuestions,
+  questionTabLabel,
   remainingSubagentSeconds,
   setQuestionDraft,
   type QuestionAnswerDraft,
@@ -245,6 +248,7 @@ export function StructuredPermissionCard({
     const curDraft = getQuestionDraft(drafts, safeIdx)
     const multiQuestion = questions.length > 1
     const allReady = areAllQuestionsAnswered(questions, drafts)
+    const action = buildQuestionActionView(questions, safeIdx, (i) => isQuestionAnswered(questions[i], drafts.get(i)), t)
 
     const updateDraft = (index: number, next: QuestionAnswerDraft) => {
       setDrafts((prev) => setQuestionDraft(prev, index, next))
@@ -261,7 +265,9 @@ export function StructuredPermissionCard({
         })
         return
       }
-      const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
+      const nextUnanswered = findNextUnansweredQuestion(questions.length, safeIdx, (i) =>
+        isQuestionAnswered(questions[i], nextDrafts.get(i)),
+      )
       if (nextUnanswered >= 0) {
         setTab(nextUnanswered)
         setPreview(-1)
@@ -292,7 +298,9 @@ export function StructuredPermissionCard({
         return
       }
       if (multiQuestion) {
-        const nextUnanswered = questions.findIndex((q, i) => i > safeIdx && !isQuestionAnswered(q, nextDrafts.get(i)))
+        const nextUnanswered = findNextUnansweredQuestion(questions.length, safeIdx, (i) =>
+          isQuestionAnswered(questions[i], nextDrafts.get(i)),
+        )
         if (nextUnanswered >= 0) {
           setTab(nextUnanswered)
           setPreview(-1)
@@ -316,18 +324,20 @@ export function StructuredPermissionCard({
             <ol className="convo-ask-tabs" aria-label={t('ask.questions')}>
               {questions.map((q, i) => {
                 const done = isQuestionAnswered(q, drafts.get(i))
+                const tabLabel = questionTabLabel(q, i, t)
                 return (
-                  <li key={i} className={(i === safeIdx ? 'is-now' : '') + (done ? ' is-done' : '')} aria-current={i === safeIdx || undefined}>
+                  <li key={i} className={(i === safeIdx ? 'is-now ' : '') + (done ? 'is-done' : 'is-todo')} aria-current={i === safeIdx || undefined}>
                     <button
                       type="button"
                       className="link-btn"
+                      title={tabLabel}
                       onClick={() => {
                         setTab(i)
                         setPreview(-1)
                       }}
                     >
-                      {q.header || t('ask.nth', { n: i + 1 })}
-                      {done && <span className="sr-only">{' · ' + t('ask.answered')}</span>}
+                      {tabLabel}
+                      <span className="sr-only">{' · ' + t(done ? 'ask.answered' : 'ask.unanswered')}</span>
                     </button>
                   </li>
                 )
@@ -368,7 +378,10 @@ export function StructuredPermissionCard({
             })}
           </div>
           <OwnBox
+            key={`${request.id}:${safeIdx}`}
+            defaultValue={curDraft.text}
             label={t('own.answer')}
+            goLabel={t('own.useThis')}
             busy={busy}
             onTyped={onAct}
             onGo={submitOwn}
@@ -379,9 +392,17 @@ export function StructuredPermissionCard({
             <button
               type="button"
               className="btn btn-primary convo-ask-go"
-              disabled={busy || !allReady}
+              title={action.kind === 'next' ? action.label : undefined}
+              disabled={busy || action.disabledWhenIdle}
               onClick={() => {
-                if (!busy && allReady) {
+                if (busy) return
+                if (action.kind === 'next' && action.targetIndex >= 0) {
+                  onAct?.()
+                  setTab(action.targetIndex)
+                  setPreview(-1)
+                  return
+                }
+                if (allReady) {
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildQuestionAnswersPayload(questions, drafts),
@@ -389,7 +410,7 @@ export function StructuredPermissionCard({
                 }
               }}
             >
-              {multiQuestion ? t('permHook.submitAnswers') : t('ask.goOn')}
+              <span className="convo-ask-go-label">{action.label}</span>
             </button>
           )}
           <button
@@ -400,6 +421,11 @@ export function StructuredPermissionCard({
           >
             {t('permHook.cancel')}
           </button>
+          {action.hint && (
+            <span className={'convo-ask-progress' + (action.complete ? ' is-done' : '')} role="status">
+              {action.hint}
+            </span>
+          )}
         </div>
       </div>
     )

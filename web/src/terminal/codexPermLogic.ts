@@ -485,3 +485,41 @@ export function buildElicitationFormPayload(
   }
   return { valid: true, payload }
 }
+
+export function invalidElicitationFieldLabels(
+  fields: readonly CodexElicitationField[],
+  rawValues: Readonly<Record<string, string | boolean | undefined>>,
+): string[] {
+  const bad: string[] = []
+  for (const f of fields) {
+    const label = f.title || f.name
+    const raw = rawValues[f.name]
+    if (f.type === 'boolean') continue
+    if (f.type === 'enum') {
+      if (typeof raw !== 'string') {
+        if (f.required) bad.push(label)
+        continue
+      }
+      const ok = f.options?.some((o) => o.value === raw) ?? false
+      if (!ok && !(raw === '' && !f.required)) bad.push(label)
+      continue
+    }
+    const text = typeof raw === 'string' ? raw.trim() : ''
+    if (!text) {
+      if (f.required) bad.push(label)
+      continue
+    }
+    if (f.type === 'number' || f.type === 'integer') {
+      const num = Number(text)
+      if (
+        !Number.isFinite(num) ||
+        (f.type === 'integer' && (!Number.isInteger(num) || !Number.isSafeInteger(num))) ||
+        (f.minimum !== undefined && num < f.minimum) ||
+        (f.maximum !== undefined && num > f.maximum)
+      ) {
+        bad.push(label)
+      }
+    }
+  }
+  return bad
+}
