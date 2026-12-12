@@ -25,7 +25,7 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
-		Version: "2026-12-12",
+		Version: "2026-12-13",
 		Zh: []string{
 			"在卡片上用数字键回答审批或选择题时，主机组件会核对这个数字对应的正是你点的那个选项；勾选多选题的选项前会重新读一次屏幕，确认光标仍在菜单上，避免数字被输入到文本框里。",
 			"主机辅助进程新增对菜单最终核对（数字键提交前重读、多选勾选状态校验以及滚动菜单识别）的能力声明；当网关先于主机组件升级时，需要这项核对的回复会自动走带完整校验的 SSH 路径而不会跳过最终检查，升级主机组件后即切换为本机核对。",
