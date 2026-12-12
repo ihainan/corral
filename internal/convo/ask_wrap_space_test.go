@@ -39,20 +39,25 @@ func TestAskWrappedAtSpacesMatchesItsQuestion(t *testing.T) {
 	}
 }
 
-func TestAskRowsMatchSpacesOnlyAtRowBreaks(t *testing.T) {
+func TestAskRowsMatchIgnoresWhitespaceAndWrap(t *testing.T) {
 	for _, c := range []struct {
 		rows []string
 		want string
 		ok   bool
 	}{
-		{[]string{"约 10-15", "分钟"}, "约 10-15 分钟", true},      // the break took the space
-		{[]string{"约 10-15", "分钟"}, "约 10-15分钟", true},       // break beside CJK, no space
-		{[]string{"a b\tc"}, "a b c", true},                  // runs of white space count once
-		{[]string{"Is it apart?"}, "Is it a part?", false},   // a space missing inside a row
-		{[]string{"Is it a part?"}, "Is it apart?", false},   // a space added inside a row
-		{[]string{"Is it a", "part?"}, "Is it apart?", true}, // a break inside a word
-		{[]string{"10-15"}, "10-25", false},
-		{[]string{"Which database"}, "Which database should we use?", false}, // a prefix is not the question
+		{[]string{"约 10-15", "分钟"}, "约 10-15 分钟", true},                             // the break took the space
+		{[]string{"约 10-15", "分钟"}, "约 10-15分钟", true},                              // break beside CJK, no space
+		{[]string{"a b\tc"}, "a b c", true},                                         // runs of white space ignored
+		{[]string{"Is it apart?"}, "Is it a part?", true},                           // white space differences ignored
+		{[]string{"Is it a part?"}, "Is it apart?", true},                           // white space differences ignored
+		{[]string{"Is it a", "part?"}, "Is it apart?", true},                        // a break inside a word
+		{[]string{"Use PostgreSQL or SQLite?"}, "Use PostgreSQL\nor SQLite?", true}, // line breaks ignored
+		{[]string{"10-15"}, "10-25", false},                                         // digit changed
+		{[]string{"Is it a part?"}, "Is it a part!", false},                         // punctuation changed
+		{[]string{"Is it a part?"}, "Is it a port?", false},                         // English letter changed
+		{[]string{"约 10-15 分钟。"}, "约 10-15 分钟？", false},                             // CJK punctuation changed
+		{[]string{"约 10-15 分钟"}, "约 10-15 秒钟", false},                               // CJK character changed
+		{[]string{"Which database"}, "Which database should we use?", false},        // a prefix is not the question
 		{[]string{"Which database sho…"}, "Which database should we use?", true},
 		{[]string{"Which…"}, "Which database should we use?", false}, // too short a cut
 		{[]string{"Which database"}, "Which database", true},

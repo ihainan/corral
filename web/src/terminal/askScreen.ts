@@ -53,8 +53,131 @@ const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(
 const loneTabLine = /^\s*[☐☒]\s+\S.*$/
 const newMultiTabLine = /^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$/
 const newLoneTabLine = /^[ \t]*Ask[ \t]+·[ \t]+\S.*$/
-const isMultiTabLine = (l: string) => multiTabLine.test(l) || submitTabLine.test(l) || newMultiTabLine.test(l)
-const isTabLine = (l: string) => isMultiTabLine(l) || loneTabLine.test(l) || newLoneTabLine.test(l)
+const newMultiTabStartLine = /^[ \t]*Ask[ \t]{2,}\S/
+const newTabSubmitEndLine = /^[ \t]*(?:\S.*?[ \t]{2,})?Submit[ \t]*$/
+const legacyMultiTabStartLine = /^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑|✔|✓)[ \t]+\S/
+const legacyTabContLine = /^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+\S/
+const legacyTabSubmitEndLine = /^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+\S.*?[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
+const reviewHeadLine = /^\s*Review your answers\s*$/
+const maxWrappedTabLines = 5
+
+interface TabBarMatch {
+  start: number
+  end: number
+  tabs: { label: string; answered: boolean }[]
+  isNewMulti: boolean
+  isMulti: boolean
+  wrapped: boolean
+}
+
+function isWrappedTabContLine(l: string): boolean {
+  if (isBlankLine(l) || l.includes('❯') || /^\s*│/.test(l)) return false
+  if (isRuleLine(l) || isBoxLine(l) || isScrollHint(l)) return false
+  if (optionLine.test(besideAt(l)) || chatLine.test(l) || reviewHeadLine.test(l) || isAskKeyHintLine(l)) return false
+  return true
+}
+
+function parseNewTabSegment(s: string): { label: string; answered: boolean }[] | null {
+  const t = s.trim()
+  if (!t) return []
+  const parts = t.split(/[ \t]{2,}/)
+  const out: { label: string; answered: boolean }[] = []
+  for (const part of parts) {
+    const tab = stripTrailingTabCheck(part)
+    if (!tab.label || tab.label === '✔' || tab.label === '✓' || [...tab.label].length > 48) return null
+    out.push(tab)
+  }
+  return out.length > 0 ? out : null
+}
+
+// Parse a single-line or multi-line wrapped AskUserQuestion tab bar starting at
+// lines[start] (matching internal/convo/prompt_semantic.go parseAskTabBarBlock).
+function parseTabBarBlock(lines: string[], start: number, endLimit = lines.length): TabBarMatch | null {
+  if (start < 0 || start >= endLimit) return null
+  const first = lines[start]
+
+  // (1) Complete single-line tab bars first so a complete bar never consumes
+  // a following question line (e.g. one starting with "Submit").
+  if (newMultiTabLine.test(first)) {
+    const tabs = parseTabs(first)
+    if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: true, isMulti: true, wrapped: false }
+  }
+  if (newLoneTabLine.test(first)) {
+    const tabs = parseTabs(first)
+    if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: false, isMulti: false, wrapped: false }
+  }
+  if (multiTabLine.test(first) || submitTabLine.test(first)) {
+    const tabs = parseTabs(first)
+    if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: false, isMulti: true, wrapped: false }
+  }
+
+  // (2) Wrapped 2.1.340+ multi-question tab bar ("Ask  <tabs>" + continuation
+  // lines ending with "Submit" or "<tabs>  Submit").
+  if (newMultiTabStartLine.test(first) && !newLoneTabLine.test(first)) {
+    const restFirst = first.trim().replace(/^Ask/, '').trim()
+    if (restFirst && !restFirst.startsWith('·')) {
+      const headTabs = parseNewTabSegment(restFirst)
+      if (headTabs && headTabs.length > 0) {
+        const collected = [...headTabs]
+        const lim = Math.min(endLimit, start + maxWrappedTabLines)
+        for (let k = start + 1; k < lim; k++) {
+          if (!isWrappedTabContLine(lines[k])) break
+          const cand = lines[k]
+          if (newTabSubmitEndLine.test(cand)) {
+            const t = cand.trim()
+            const tail = t === 'Submit' ? '' : t.replace(/[ \t]{2,}Submit$/, '').trim()
+            const tailTabs = parseNewTabSegment(tail)
+            if (tailTabs !== null) {
+              collected.push(...tailTabs)
+              if (collected.length >= 2) {
+                return { start, end: k, tabs: collected, isNewMulti: true, isMulti: true, wrapped: true }
+              }
+            }
+            break
+          }
+          const midTabs = parseNewTabSegment(cand)
+          if (!midTabs || midTabs.length === 0) break
+          collected.push(...midTabs)
+        }
+      }
+    }
+  }
+
+  // (3) Wrapped legacy multi-question tab bar ("[← ]☐/☒/☑ <tabs>" + icon-prefixed
+  // continuation lines ending with "[<icon tabs> ]✔ Submit [→]").
+  if (legacyMultiTabStartLine.test(first)) {
+    const parts = [first.trim()]
+    const lim = Math.min(endLimit, start + maxWrappedTabLines)
+    for (let k = start + 1; k < lim; k++) {
+      if (!isWrappedTabContLine(lines[k])) break
+      const cand = lines[k]
+      if (legacyTabSubmitEndLine.test(cand)) {
+        const joined = [...parts, cand.trim()].join('  ')
+        const tabs = parseTabs(joined)
+        if (tabs.length >= 2) {
+          return { start, end: k, tabs, isNewMulti: false, isMulti: true, wrapped: true }
+        }
+        break
+      }
+      if (!legacyTabContLine.test(cand)) break
+      parts.push(cand.trim())
+    }
+  }
+
+  // (4) Legacy single-question lone tab bar ("☐ <Header>").
+  if (loneTabLine.test(first)) {
+    const tabs = parseTabs(first)
+    if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: false, isMulti: false, wrapped: false }
+  }
+  return null
+}
+
+function hasTabBar(lines: string[]): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    if (parseTabBarBlock(lines, i, lines.length)) return true
+  }
+  return false
+}
 
 // The dialog's own tab bar, above the hint. Claude Code draws a rule right
 // over it, a lone question's "☐ Header" too (seen on 2.1.312 and 2.1.330),
@@ -67,20 +190,33 @@ const isTabLine = (l: string) => isMultiTabLine(l) || loneTabLine.test(l) || new
 // unless a dialog ends between it and the latest tab line (those, or a
 // choice): then that line, an earlier dialog's bar above it (review E, F, G,
 // H; 11-24).
-function findTabTop(lines: string[], hint: number): number {
+function findTabBar(lines: string[], hint: number): TabBarMatch | null {
   const ruled = (i: number) => {
     for (let j = i - 1; j >= 0; j--) if (!isBlankLine(lines[j])) return isRuleLine(lines[j]) || isBoxTopLine(lines[j])
     return false
   }
-  const latest = (ok: (l: string, i: number) => boolean) => lines.findLastIndex((l, i) => i < hint && ok(l, i))
-  const endsBetween = (a: number, b: number, choices: boolean) =>
-    lines.slice(a + 1, b).some((l) => isRuleLine(l) || isBoxTopLine(l) || /^\s*Review your answers\s*$/.test(l) || isAskKeyHintLine(l) || (choices && optionLine.test(besideAt(l))))
-  const under = latest((l, i) => isTabLine(l) && ruled(i))
-  const bar = latest((l) => multiTabLine.test(l) || newMultiTabLine.test(l))
-  if (under >= 0) return bar > under && endsBetween(under, bar, false) ? bar : under
-  const top = latest((l) => isTabLine(l))
-  if (bar < 0 || bar === top) return top
-  return endsBetween(bar, top, true) ? top : bar
+  const endsBetween = (aEnd: number, bStart: number, choices: boolean) =>
+    lines
+      .slice(aEnd + 1, bStart)
+      .some((l) => isRuleLine(l) || isBoxTopLine(l) || reviewHeadLine.test(l) || isAskKeyHintLine(l) || (choices && optionLine.test(besideAt(l))))
+  const bars: TabBarMatch[] = []
+  for (let i = 0; i < hint; i++) {
+    const m = parseTabBarBlock(lines, i, hint)
+    if (m) {
+      bars.push(m)
+      i = m.end
+    }
+  }
+  const latest = (ok: (b: TabBarMatch) => boolean): TabBarMatch | null => {
+    for (let k = bars.length - 1; k >= 0; k--) if (ok(bars[k])) return bars[k]
+    return null
+  }
+  const under = latest((b) => ruled(b.start))
+  const bar = latest((b) => b.isMulti && (multiTabLine.test(lines[b.start]) || b.isNewMulti || b.wrapped))
+  if (under) return bar && bar.start > under.end && endsBetween(under.end, bar.start, false) ? bar : under
+  const top = bars.at(-1) ?? null
+  if (!bar || !top || bar.start === top.start) return top
+  return endsBetween(bar.end, top.start, true) ? top : bar
 }
 const ownLabel = /^Type something(?:\s+else)?\.?$/i
 const cjk = /[\u3000-\u9fff\uff00-\uffef]/
@@ -206,8 +342,9 @@ function described(lines: string[]): ScreenOption[] {
 // None where the screen does not show where it began.
 export function askLead(text: string): string[] {
   const lines = lastLines(text)
-  const hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
-  const top = hint >= 0 ? findTabTop(lines, hint) : -1
+  const hint = findQuestionHint(lines)
+  const bar = hint >= 0 ? findTabBar(lines, hint) : null
+  const top = bar ? bar.start : -1
   if (hint < 0 || top < 0) return []
   // (The dialog's own rule over it, then the words; the person's message, ❯ or >, before them.)
   const over = lines.slice(0, top).findLastIndex((l) => isRuleLine(l) || isBoxTopLine(l))
@@ -256,9 +393,36 @@ export interface AskScreenFailure {
 const isQuestionHintAt = (lines: string[], i: number) => {
   const l = lines[i]
   if (!l || l.includes('❯')) return false
-  if (!/(?:Enter to (?:select|submit|confirm)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to navigate)/i.test(l)) return false
+  if (
+    !/(?:Enter to (?:select|submit|confirm)|Space to toggle|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to switch questions)/i.test(
+      l,
+    )
+  ) {
+    return false
+  }
   const win = l + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? '')
-  return /(?:Enter to (?:select|submit|confirm)|Space to toggle)/i.test(win) && /(?:to navigate|Space to toggle)/i.test(win)
+  return (
+    /(?:Space to toggle|Enter to (?:select|submit))/i.test(win) ||
+    (/Enter to confirm/i.test(win) && /(?:to navigate|to switch)/i.test(win))
+  )
+}
+
+function findQuestionHint(lines: string[]): number {
+  let hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
+  if (hint < 0) return -1
+  while (hint > 0 && isQuestionHintAt(lines, hint - 1)) hint--
+  // If a narrow screen broke the first segment mid-phrase (e.g. "↑/↓ to" / "navigate · space to toggle · esc to cancel"),
+  // walk hint back to the first line of the wrapped key-hint bar.
+  for (let back = 1; back <= 2 && hint - back >= 0; back++) {
+    const slice = lines.slice(hint - back, Math.min(lines.length, hint + 2))
+    if (slice.some((l) => !l.trim() || l.includes('❯') || optionLine.test(besideAt(l)))) break
+    const cur = lines.slice(hint - back, hint + 1).map((l) => l.trim())
+    if (isAskKeyHintLine(cur.join(' ')) || isAskKeyHintLine(cur.join(''))) {
+      hint -= back
+      break
+    }
+  }
+  return hint
 }
 
 function parseCompactReviewLine(l: string): { header: string; answer: string } | null {
@@ -284,7 +448,7 @@ function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'rev
   if (review >= 0) {
     const rest = lines.slice(review + 1)
     // (A tab bar after "Review your answers" belongs to a newer question drawn below an old review in scrollback.)
-    if (rest.some((l) => isTabLine(l))) return parseCompactReview(lines)
+    if (hasTabBar(rest)) return parseCompactReview(lines)
     const ready = rest.findIndex((l) => /Ready to submit your answers\?/.test(l))
     const firstOpt = rest.findIndex((l, i) => i > ready && optionLine.test(besideAt(l)))
     if (firstOpt < 0) return { screen: null, fail: { rule: 'review_no_options', lineIndex: review, lineText: lines[review] } }
@@ -392,10 +556,17 @@ function parseReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'rev
 }
 
 function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kind: 'review' }> | null; fail?: AskScreenFailure } {
-  const tabIdx = lines.findLastIndex((l) => newMultiTabLine.test(l))
-  if (tabIdx < 0) return { screen: null }
-  const rest = lines.slice(tabIdx + 1)
-  if (rest.some((l) => isTabLine(l))) return { screen: null }
+  let bar: TabBarMatch | null = null
+  for (let i = 0; i < lines.length; i++) {
+    const m = parseTabBarBlock(lines, i, lines.length)
+    if (m) {
+      if (m.isNewMulti) bar = m
+      i = m.end
+    }
+  }
+  if (!bar) return { screen: null }
+  const rest = lines.slice(bar.end + 1)
+  if (hasTabBar(rest)) return { screen: null }
   const firstOpt = rest.findIndex((l) => optionLine.test(besideAt(l)))
   if (firstOpt < 0) return { screen: null }
   if (rest.slice(0, firstOpt).some((l) => isRuleLine(l) || isBoxTopLine(l))) return { screen: null }
@@ -412,7 +583,7 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
       screen: null,
       fail: {
         rule: 'review_bad_tail',
-        lineIndex: tabIdx + 1 + firstOpt + last + 1 + failOff,
+        lineIndex: bar.end + 1 + firstOpt + last + 1 + failOff,
         lineText: tail.failLine ?? '',
       },
     }
@@ -445,10 +616,10 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
       prev.answer = joinWrapped(prev.answer, l)
       continue
     }
-    return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: tabIdx + 1 + sIdx, lineText: raw } }
+    return { screen: null, fail: { rule: 'review_non_summary_line', lineIndex: bar.end + 1 + sIdx, lineText: raw } }
   }
   if (!answers.length) {
-    return { screen: null, fail: { rule: 'review_empty_summary', lineIndex: tabIdx, lineText: lines[tabIdx] } }
+    return { screen: null, fail: { rule: 'review_empty_summary', lineIndex: bar.start, lineText: lines[bar.start] } }
   }
   const incomplete = answers.some((a) => /^Not answered$/i.test(a.answer.trim()))
   return { screen: { kind: 'review', answers, incomplete, compact: true, options: opts } }
@@ -464,8 +635,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
   let bestFail: AskScreenFailure | undefined = reviewed.fail
 
   // (The key hints, last: wrapped on a narrow screen, followed only by decorative chrome.)
-  let hint = lines.findLastIndex((_, i) => isQuestionHintAt(lines, i))
-  while (hint > 0 && isQuestionHintAt(lines, hint - 1)) hint--
+  const hint = findQuestionHint(lines)
   // A question: its tabs (or a lone one's header), the question, its choices
   // to the rule above "Chat about this", the key hints last. On a narrow pane
   // the dialog may scroll, clipping the header/question and/or some choices:
@@ -479,7 +649,9 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
         lineText: tail.failLine ?? lines[hint],
       }
     } else {
-      const top = findTabTop(lines, hint)
+      const bar = findTabBar(lines, hint)
+      const top = bar ? bar.start : -1
+      const tabEnd = bar ? bar.end : -1
       // Strip trailing footer chrome between the options and the key hint:
       // blank lines, scroll notes ("↑ 7 more lines"), box bottom borders,
       // non-cursor "Chat about this", and the divider rule directly above "Chat about this".
@@ -523,12 +695,12 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
         let optBlock: string[] | null = null
         let headLines: string[] = []
 
-        if (top >= 0) {
-          if (optEnd <= top) {
+        if (bar) {
+          if (optEnd <= tabEnd) {
             bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
           } else {
-            tabs = parseTabs(lines[top])
-            const body = lines.slice(top + 1, optEnd + 1)
+            tabs = bar.tabs
+            const body = lines.slice(tabEnd + 1, optEnd + 1)
             // Walk bottom-up from the key hint to locate the real contiguous
             // option block instead of grabbing an earlier quoted menu in the
             // question body.
@@ -550,7 +722,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                 wantNum = num
                 first = i
               } else {
-                nonContig = top + 1 + i
+                nonContig = tabEnd + 1 + i
                 break
               }
               if (wantNum === 1) break
@@ -560,7 +732,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             } else if (first <= 0) {
               bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
             } else {
-              const firstAbs = top + 1 + first
+              const firstAbs = tabEnd + 1 + first
               const earlierCursorInBody = body.slice(0, first).some((l) => {
                 const m = optionLine.exec(besideAt(l))
                 return !!m && !!m[1]
@@ -633,7 +805,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             opts = opts.slice(0, -1)
           }
           const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-          if (isSubmitMenu && (top < 0 || newMultiTabLine.test(lines[top]) || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) {
+          if (isSubmitMenu && (!bar || bar.isNewMulti || headLines.some((l) => reviewHeadLine.test(l)))) {
             bestFail = bestFail ?? { rule: 'ask_submit_menu_without_review', lineIndex: optEnd, lineText: lines[optEnd] }
           } else {
             const sub = optBlock.find((l) => /^\s*(❯\s*)?(Submit|Next)\s*$/.test(besideAt(l)))

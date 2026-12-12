@@ -6,24 +6,30 @@ import (
 )
 
 var (
-	boundsBlankLine    = regexp.MustCompile(`^[ \t]*$`)
-	boundsOverlinePure = regexp.MustCompile(`^ ?▔{8,}[ \t]*$`)
-	boundsOverlineBar  = regexp.MustCompile(`^ ?▔{2,}.*▔+[ \t]*$`)
-	boundsOverlineTail = regexp.MustCompile(`^ ?[^ \t].*[ \t]▔+[ \t]*$`)
-	boundsSolidRule    = regexp.MustCompile(`^[ \t]*[─━]{8,}[ \t]*$`)
-	boundsPromptTop    = regexp.MustCompile(`^[ \t]*❯(?:[ \t]|$)`)
-	boundsDialogTitle  = regexp.MustCompile(`^[ \t]*[A-Z][A-Za-z0-9 ,-]{2,}\?[ \t]*$`)
-	boundsMultiTab     = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
-	boundsLoneTab      = regexp.MustCompile(`^[ \t]*(?:☐|☒)[ \t]+[^ \t]`)
-	boundsNewMultiTab  = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}[^ \t].*[ \t]{2,}Submit[ \t]*$`)
-	boundsNewLoneTab   = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
-	boundsOptLine      = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
-	boundsSubmitLn     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
-	boundsChatLine     = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
-	boundsReviewHd     = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	boundsSpinnerLine  = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
-	boundsAgentRow     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
-	boundsAgentMain    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsBlankLine           = regexp.MustCompile(`^[ \t]*$`)
+	boundsOverlinePure        = regexp.MustCompile(`^ ?▔{8,}[ \t]*$`)
+	boundsOverlineBar         = regexp.MustCompile(`^ ?▔{2,}.*▔+[ \t]*$`)
+	boundsOverlineTail        = regexp.MustCompile(`^ ?[^ \t].*[ \t]▔+[ \t]*$`)
+	boundsSolidRule           = regexp.MustCompile(`^[ \t]*[─━]{8,}[ \t]*$`)
+	boundsPromptTop           = regexp.MustCompile(`^[ \t]*❯(?:[ \t]|$)`)
+	boundsDialogTitle         = regexp.MustCompile(`^[ \t]*[A-Z][A-Za-z0-9 ,-]{2,}\?[ \t]*$`)
+	boundsMultiTab            = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	boundsLoneTab             = regexp.MustCompile(`^[ \t]*(?:☐|☒)[ \t]+[^ \t]`)
+	boundsNewMultiTab         = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}[^ \t].*[ \t]{2,}Submit[ \t]*$`)
+	boundsNewMultiTabStart    = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}[^ \t]`)
+	boundsNewTabSubmitEnd     = regexp.MustCompile(`^[ \t]*(?:[^ \t].*[ \t]{2,})?Submit[ \t]*$`)
+	boundsLegacyMultiTabStart = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]`)
+	boundsLegacyTabCont       = regexp.MustCompile(`^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]`)
+	boundsLegacyTabSubmitEnd  = regexp.MustCompile(`^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	boundsGutter              = regexp.MustCompile(`^[ \t]*│`)
+	boundsNewLoneTab          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
+	boundsOptLine             = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
+	boundsSubmitLn            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
+	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
+	boundsReviewHd            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
+	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
+	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
+	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
 )
 
 func boundsIsIndented(s string) bool {
@@ -35,6 +41,96 @@ func boundsIsOverlineLine(s string) bool {
 		return false
 	}
 	return boundsOverlinePure.MatchString(s) || boundsOverlineBar.MatchString(s) || boundsOverlineTail.MatchString(s)
+}
+
+func boundsWrappedTabContOK(s string) bool {
+	if boundsBlankLine.MatchString(s) || strings.Contains(s, "❯") || boundsGutter.MatchString(s) {
+		return false
+	}
+	if IsRuleLine(s) || IsBoxLine(s) || IsScrollHint(s) || boundsOptLine.MatchString(s) || boundsChatLine.MatchString(s) || boundsReviewHd.MatchString(s) || IsAskKeyHintLine(s) {
+		return false
+	}
+	return true
+}
+
+func boundsIsNewMultiTabStart(s string) bool {
+	if !boundsNewMultiTabStart.MatchString(s) || boundsNewLoneTab.MatchString(s) || boundsNewMultiTab.MatchString(s) {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "Ask"))
+	return rest != "" && !strings.HasPrefix(rest, "·")
+}
+
+func boundsWrappedNewTabEnd(lines []string, start, endLimit int) int {
+	if start < 0 || start >= len(lines) || !boundsIsNewMultiTabStart(lines[start]) {
+		return -1
+	}
+	lim := min(endLimit, min(len(lines), start+5))
+	for k := start + 1; k < lim; k++ {
+		if !boundsWrappedTabContOK(lines[k]) {
+			return -1
+		}
+		if boundsNewTabSubmitEnd.MatchString(lines[k]) {
+			return k
+		}
+	}
+	return -1
+}
+
+func boundsWrappedLegacyTabEnd(lines []string, start, endLimit int) int {
+	if start < 0 || start >= len(lines) || !boundsLegacyMultiTabStart.MatchString(lines[start]) || boundsMultiTab.MatchString(lines[start]) {
+		return -1
+	}
+	lim := min(endLimit, min(len(lines), start+5))
+	for k := start + 1; k < lim; k++ {
+		if !boundsWrappedTabContOK(lines[k]) {
+			return -1
+		}
+		if boundsLegacyTabSubmitEnd.MatchString(lines[k]) {
+			return k
+		}
+		if !boundsLegacyTabCont.MatchString(lines[k]) {
+			return -1
+		}
+	}
+	return -1
+}
+
+func boundsWrappedTabEnd(lines []string, start, endLimit int) int {
+	if e := boundsWrappedNewTabEnd(lines, start, endLimit); e >= 0 {
+		return e
+	}
+	return boundsWrappedLegacyTabEnd(lines, start, endLimit)
+}
+
+// WrappedNewTabStartEndingAt returns the start index of a wrapped 2.1.340+
+// AskUserQuestion tab bar whose Submit line is at endIdx, or -1 if none.
+func WrappedNewTabStartEndingAt(lines []string, endIdx int) int {
+	for st := max(0, endIdx-4); st < endIdx; st++ {
+		if boundsWrappedNewTabEnd(lines, st, endIdx+1) == endIdx {
+			return st
+		}
+	}
+	return -1
+}
+
+func boundsWrappedLegacyTabStartEndingAt(lines []string, endIdx int) int {
+	for st := max(0, endIdx-4); st < endIdx; st++ {
+		if boundsWrappedLegacyTabEnd(lines, st, endIdx+1) == endIdx {
+			return st
+		}
+	}
+	return -1
+}
+
+// WrappedAskTabBarStartEndingAt returns the start index of a wrapped
+// AskUserQuestion tab bar (2.1.340+ or legacy) whose Submit line is at endIdx,
+// or -1 if none.
+func WrappedAskTabBarStartEndingAt(lines []string, endIdx int) int {
+	if st := WrappedNewTabStartEndingAt(lines, endIdx); st >= 0 {
+		return st
+	}
+	return boundsWrappedLegacyTabStartEndingAt(lines, endIdx)
 }
 
 // IsOverlineChrome reports whether plain[i] is an overline top-edge chrome row
@@ -60,6 +156,7 @@ func IsOverlineChrome(plain []string, i int) bool {
 			boundsLoneTab.MatchString(nxt) ||
 			boundsNewMultiTab.MatchString(nxt) ||
 			boundsNewLoneTab.MatchString(nxt) ||
+			boundsWrappedTabEnd(plain, j, len(plain)) >= 0 ||
 			boundsReviewHd.MatchString(nxt) ||
 			boundsDialogTitle.MatchString(nxt)
 	}
@@ -265,6 +362,8 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 				}
 				if boundsMultiTab.MatchString(lines[u]) {
 					top = u
+				} else if st := boundsWrappedLegacyTabStartEndingAt(lines, u); st >= 0 {
+					top = st
 				}
 				break
 			}
@@ -283,6 +382,10 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			}
 			if boundsNewMultiTab.MatchString(l) {
 				newTabIdx = j
+				break
+			}
+			if st := WrappedNewTabStartEndingAt(lines, j); st >= revLimit {
+				newTabIdx = st
 				break
 			}
 			if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) && strings.Contains(l, ": ") {
@@ -321,10 +424,19 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			nonBlankCount++
 		}
 	}
-	if (hitRule || tabLimit == 0) && firstNonBlank >= 0 && nonBlankCount >= 2 &&
-		(boundsMultiTab.MatchString(lines[firstNonBlank]) || boundsLoneTab.MatchString(lines[firstNonBlank]) ||
-			boundsNewMultiTab.MatchString(lines[firstNonBlank]) || boundsNewLoneTab.MatchString(lines[firstNonBlank])) {
-		return firstNonBlank, end, true
+	if (hitRule || tabLimit == 0) && firstNonBlank >= 0 && nonBlankCount >= 2 {
+		if boundsMultiTab.MatchString(lines[firstNonBlank]) || boundsLoneTab.MatchString(lines[firstNonBlank]) ||
+			boundsNewMultiTab.MatchString(lines[firstNonBlank]) || boundsNewLoneTab.MatchString(lines[firstNonBlank]) {
+			return firstNonBlank, end, true
+		}
+		if endIdx := boundsWrappedTabEnd(lines, firstNonBlank, firstOpt); endIdx >= 0 {
+			for j := endIdx + 1; j < firstOpt; j++ {
+				l := lines[j]
+				if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) {
+					return firstNonBlank, end, true
+				}
+			}
+		}
 	}
 	return 0, 0, false
 }

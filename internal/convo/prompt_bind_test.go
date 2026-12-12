@@ -33,7 +33,11 @@ func matrixMatches(t *testing.T, tag string, input any) bool {
 	default:
 		b, _ = json.Marshal(v)
 	}
-	return ClaudeToolInputMatchesPromptVersion(c.Tool, b, "/home/alice/mm1211m/work", c.Version, sem)
+	cwd := c.Cwd
+	if cwd == "" {
+		cwd = "/home/alice/mm1211m/work"
+	}
+	return ClaudeToolInputMatchesPromptVersion(c.Tool, b, cwd, c.Version, sem)
 }
 
 func TestFilePromptBoundToTheBoxPath(t *testing.T) {
@@ -112,10 +116,11 @@ func TestAskQuestionAndChoicesAsDrawn(t *testing.T) {
 			t.Fatalf("%s: own input does not match", tag)
 		}
 		for name, ch := range map[string][2]string{
-			"a space dropped where the row breaks": {"the notification", "thenotification"},
-			"the label's second row changed":       {"next to the user tables", "next to the audit tables"},
-			"more label after the shown rows":      {`next to the user tables"`, `next to the user tables later"`},
-			"the description changed":              {"One backup covers everything", "One backup covers all"},
+			"a punctuation mark changed":      {"history?", "history!"},
+			"a digit changed":                 {"2 MB", "3 MB"},
+			"the label's second row changed":  {"next to the user tables", "next to the audit tables"},
+			"more label after the shown rows": {`next to the user tables"`, `next to the user tables later"`},
+			"the description changed":         {"One backup covers everything", "One backup covers all"},
 		} {
 			if mut := strings.Replace(own, ch[0], ch[1], 1); mut != own && matrixMatches(t, tag, mut) {
 				t.Errorf("%s: %s still matches", tag, name)
@@ -124,11 +129,9 @@ func TestAskQuestionAndChoicesAsDrawn(t *testing.T) {
 	}
 }
 
-// A choice of the agent's own named like Claude Code's free-text entry is one
-// of its choices: only the entries Claude Code adds at the end are left out.
-// A line break in the question is drawn as one: a question shown on one row
-// is not the same words with a break in them.
-func TestAskQuestionLineBreakIsDrawn(t *testing.T) {
+// AskUserQuestion matches ignoring white space and wrap positions, while
+// keeping the truncation rules for questions cut with "…" / "...".
+func TestAskQuestionWhitespaceAndTruncation(t *testing.T) {
 	sem := &PromptSemantic{
 		ScreenCols:         90,
 		Question:           "Use PostgreSQL or SQLite?",
@@ -138,8 +141,11 @@ func TestAskQuestionLineBreakIsDrawn(t *testing.T) {
 	if !askQuestionShown(sem, "Use PostgreSQL or SQLite?") {
 		t.Fatal("the question as drawn must match")
 	}
-	if askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
-		t.Fatal("the question with a line break matches the one-row question")
+	if !askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
+		t.Fatal("line breaks in an AskUserQuestion must be ignored")
+	}
+	if askQuestionShown(sem, "Use PostgreSQL or SQLite!") {
+		t.Fatal("a changed punctuation mark must not match")
 	}
 	// A question cut short (its row full) matches by the part it shows.
 	sem = &PromptSemantic{

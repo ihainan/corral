@@ -138,35 +138,43 @@ type PromptSemantic struct {
 	HiddenAbove int `json:"-"`
 	// ScreenCols is the terminal width, taken from the prompt's rules; 0 when unknown.
 	ScreenCols int `json:"-"`
+	// TabWrapped is true when a multi-question AskUserQuestion tab bar wrapped
+	// across two or more screen lines.
+	TabWrapped bool `json:"-"`
 }
 
 var (
-	semInputCursorRe    = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
-	semReviewHdRe       = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
-	semMultiTabRe       = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
-	semArrowTabRe       = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
-	semLoneTabRe        = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
-	semNewMultiTabRe    = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$`)
-	semNewLoneTabRe     = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+\S.*$`)
-	semNewTabSplitRe    = regexp.MustCompile(`[ \t]{2,}`)
-	semTabIconTokenRe   = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
-	semOptLineRe        = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	semSubmitLineRe     = regexp.MustCompile(`^[\s│|]*(❯)?\s*(Submit|Next)\s*[│|]?\s*$`)
-	semChatLineRe       = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
-	semOwnTypeRe        = regexp.MustCompile(`(?i)^Type something(?:\s+else)?\.?$`)
-	semPermToolHeadRe   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
-	semSubagentSuffixRe = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
-	semGutterRe         = regexp.MustCompile(`^\s*│ ?`)
-	semPermNoteLineRe   = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)`)
-	semUpScrollHintRe   = regexp.MustCompile(`(?i)^↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?$`)
-	semAmendHintRe      = regexp.MustCompile(`(?i)\bTab to amend\b`)
-	semParseWarnCueRe   = regexp.MustCompile(`(?i)Claude(?:[ \t]+|[ \t]*\n[ \t]*)Code(?:[ \t]+|[ \t]*\n[ \t]*)can['’]t(?:[ \t]+|[ \t]*\n[ \t]*)be(?:[ \t]+|[ \t]*\n[ \t]*)sure\b`)
-	semPermOptYesRe     = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
-	semPermOptNoRe      = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
-	semTipLineRe        = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
-	semBoxSideRe        = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
-	semScopeClauseRe    = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
-	semHintLineRe       = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
+	semInputCursorRe         = regexp.MustCompile(`^[ \t]*❯(?:[ \t].*)?$`)
+	semReviewHdRe            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
+	semMultiTabRe            = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)+[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	semArrowTabRe            = regexp.MustCompile(`^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$`)
+	semLoneTabRe             = regexp.MustCompile(`^[ \t]*[☐☒☑][ \t]+\S.*$`)
+	semNewMultiTabRe         = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$`)
+	semNewMultiTabStartRe    = regexp.MustCompile(`^[ \t]*Ask[ \t]{2,}\S.*$`)
+	semNewTabSubmitEndRe     = regexp.MustCompile(`^[ \t]*(?:\S.*?[ \t]{2,})?Submit[ \t]*$`)
+	semLegacyMultiTabStartRe = regexp.MustCompile(`^[ \t]*(?:←[ \t]+)?[☐☒☑✔✓][ \t]+\S.*$`)
+	semLegacyTabContRe       = regexp.MustCompile(`^[ \t]*[☐☒☑✔✓][ \t]+\S.*$`)
+	semLegacyTabSubmitEndRe  = regexp.MustCompile(`^[ \t]*(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)?[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
+	semNewLoneTabRe          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+\S.*$`)
+	semNewTabSplitRe         = regexp.MustCompile(`[ \t]{2,}`)
+	semTabIconTokenRe        = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
+	semOptLineRe             = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	semSubmitLineRe          = regexp.MustCompile(`^[\s│|]*(❯)?\s*(Submit|Next)\s*[│|]?\s*$`)
+	semChatLineRe            = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
+	semOwnTypeRe             = regexp.MustCompile(`(?i)^Type something(?:\s+else)?\.?$`)
+	semPermToolHeadRe        = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	semSubagentSuffixRe      = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
+	semGutterRe              = regexp.MustCompile(`^\s*│ ?`)
+	semPermNoteLineRe        = regexp.MustCompile(`(?i)^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)`)
+	semUpScrollHintRe        = regexp.MustCompile(`(?i)^↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?$`)
+	semAmendHintRe           = regexp.MustCompile(`(?i)\bTab to amend\b`)
+	semParseWarnCueRe        = regexp.MustCompile(`(?i)Claude(?:[ \t]+|[ \t]*\n[ \t]*)Code(?:[ \t]+|[ \t]*\n[ \t]*)can['’]t(?:[ \t]+|[ \t]*\n[ \t]*)be(?:[ \t]+|[ \t]*\n[ \t]*)sure\b`)
+	semPermOptYesRe          = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
+	semPermOptNoRe           = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
+	semTipLineRe             = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
+	semBoxSideRe             = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
+	semScopeClauseRe         = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
+	semHintLineRe            = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
 )
 
 // ParseClaudePromptSemanticWithJoined parses an active Claude Code prompt from
@@ -724,7 +732,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			break
 		}
 		clean := stripBoxBorders(l)
-		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean)) {
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean)) {
 			break
 		}
 		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
@@ -746,7 +754,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			}
 			continue
 		}
-		if isAskTabBarLine(clean) || semReviewHdRe.MatchString(clean) {
+		if isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) {
 			sawAskOrReview = true
 		}
 	}
@@ -760,15 +768,168 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	return start
 }
 
+const maxWrappedAskTabLines = 5
+
 func isAskTabBarLine(l string) bool {
 	s := stripBoxBorders(l)
 	return semMultiTabRe.MatchString(s) || semArrowTabRe.MatchString(s) || semLoneTabRe.MatchString(s) ||
 		semNewMultiTabRe.MatchString(s) || semNewLoneTabRe.MatchString(s)
 }
 
-func isNewMultiTabBarLine(l string) bool {
-	s := stripBoxBorders(l)
-	return semNewMultiTabRe.MatchString(s)
+func isAskTabBarAt(lines []string, start, endLimit int) bool {
+	if start < 0 || start >= len(lines) {
+		return false
+	}
+	if endLimit > len(lines) {
+		endLimit = len(lines)
+	}
+	_, _, _, _, _, _, ok := parseAskTabBarBlock(lines[:endLimit], start)
+	return ok
+}
+
+func isWrappedAskTabContLine(raw string) bool {
+	s := stripBoxBorders(raw)
+	if IsBlankLine(s) || strings.Contains(s, "❯") || semGutterRe.MatchString(s) {
+		return false
+	}
+	if IsRuleLine(s) || IsBoxLine(s) || IsScrollHint(s) {
+		return false
+	}
+	if semOptLineRe.MatchString(s) || semChatLineRe.MatchString(s) || semReviewHdRe.MatchString(s) {
+		return false
+	}
+	if semHintLineRe.MatchString(s) || IsAskKeyHintLine(s) {
+		return false
+	}
+	return true
+}
+
+func parseNewAskTabSegment(s string) ([]PromptTab, bool) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil, true
+	}
+	parts := semNewTabSplitRe.Split(t, -1)
+	var out []PromptTab
+	for _, part := range parts {
+		label, answered := stripTrailingTabCheck(part)
+		if label == "" || label == "✔" || label == "✓" || len([]rune(label)) > 48 {
+			return nil, false
+		}
+		out = append(out, PromptTab{
+			Label:    label,
+			Answered: answered,
+		})
+	}
+	return out, len(out) > 0
+}
+
+// parseAskTabBarBlock parses a single-line or multi-line wrapped AskUserQuestion
+// tab bar starting at lines[start]. A wrapped tab bar spans consecutive non-blank
+// lines starting with "Ask  <tabs>" (2.1.340+) or legacy icon-prefixed tabs
+// ("[← ]☐/☒/☑/✔/✓ <tab>") and terminating with a strict Submit continuation line
+// ("Submit" / "<tabs>  Submit" for 2.1.340+, or "[<icon tabs> ]✔ Submit [→]" for
+// legacy), yielding at least 2 question tabs.
+func parseAskTabBarBlock(lines []string, start int) (tabs []PromptTab, hasSubmit bool, endIdx int, agentType string, wrapped bool, isNew bool, ok bool) {
+	if start < 0 || start >= len(lines) {
+		return nil, false, start, "", false, false, false
+	}
+	firstRaw := stripBoxBorders(lines[start])
+	baseFirst, agFirst, _ := splitSubagentRawSuffix(firstRaw)
+
+	// (1) Complete single-line tab bars: match before wrapped forms so a complete
+	// bar never consumes a following question line (e.g. one starting with "Submit").
+	if semNewMultiTabRe.MatchString(baseFirst) {
+		if t, hs, parsed := parseAskTabBar(baseFirst); parsed {
+			return t, hs, start, agFirst, false, true, true
+		}
+	}
+	if semNewLoneTabRe.MatchString(baseFirst) {
+		if t, hs, parsed := parseAskTabBar(baseFirst); parsed {
+			return t, hs, start, agFirst, false, true, true
+		}
+	}
+	if semMultiTabRe.MatchString(baseFirst) || semArrowTabRe.MatchString(baseFirst) {
+		if t, hs, parsed := parseAskTabBar(baseFirst); parsed {
+			return t, hs, start, agFirst, false, false, true
+		}
+	}
+
+	// (2) Wrapped 2.1.340+ multi-question tab bar.
+	if semNewMultiTabStartRe.MatchString(firstRaw) && !semNewLoneTabRe.MatchString(firstRaw) {
+		firstTrim := strings.TrimSpace(firstRaw)
+		restFirst := strings.TrimSpace(strings.TrimPrefix(firstTrim, "Ask"))
+		if restFirst != "" && !strings.HasPrefix(restFirst, "·") {
+			if headTabs, segOK := parseNewAskTabSegment(restFirst); segOK && len(headTabs) > 0 {
+				collected := append([]PromptTab(nil), headTabs...)
+				lim := start + maxWrappedAskTabLines
+				if lim > len(lines) {
+					lim = len(lines)
+				}
+				for k := start + 1; k < lim; k++ {
+					if !isWrappedAskTabContLine(lines[k]) {
+						break
+					}
+					cand := stripBoxBorders(lines[k])
+					base, ag, _ := splitSubagentRawSuffix(cand)
+					if semNewTabSubmitEndRe.MatchString(base) {
+						t := strings.TrimSpace(base)
+						tail := ""
+						if t != "Submit" {
+							tail = strings.TrimSpace(strings.TrimSuffix(t, "Submit"))
+						}
+						if tailTabs, tailOK := parseNewAskTabSegment(tail); tailOK {
+							collected = append(collected, tailTabs...)
+							if len(collected) >= 2 {
+								return collected, true, k, ag, true, true, true
+							}
+						}
+						break
+					}
+					midTabs, midOK := parseNewAskTabSegment(cand)
+					if !midOK || len(midTabs) == 0 {
+						break
+					}
+					collected = append(collected, midTabs...)
+				}
+			}
+		}
+	}
+
+	// (3) Wrapped legacy multi-question tab bar.
+	if semLegacyMultiTabStartRe.MatchString(firstRaw) {
+		parts := []string{strings.TrimSpace(firstRaw)}
+		lim := start + maxWrappedAskTabLines
+		if lim > len(lines) {
+			lim = len(lines)
+		}
+		for k := start + 1; k < lim; k++ {
+			if !isWrappedAskTabContLine(lines[k]) {
+				break
+			}
+			cand := stripBoxBorders(lines[k])
+			base, ag, _ := splitSubagentRawSuffix(cand)
+			if semLegacyTabSubmitEndRe.MatchString(base) {
+				joined := strings.Join(append(parts, strings.TrimSpace(base)), "  ")
+				if t, hs, parsed := parseAskTabBar(joined); parsed && hs && len(t) >= 2 {
+					return t, true, k, ag, true, false, true
+				}
+				break
+			}
+			if !semLegacyTabContRe.MatchString(cand) {
+				break
+			}
+			parts = append(parts, strings.TrimSpace(cand))
+		}
+	}
+
+	// (4) Legacy single-question lone tab bar ("☐ <Header>").
+	if semLoneTabRe.MatchString(baseFirst) {
+		if t, hs, parsed := parseAskTabBar(baseFirst); parsed {
+			return t, hs, start, agFirst, false, false, true
+		}
+	}
+	return nil, false, start, "", false, false, false
 }
 
 func stripTrailingTabCheck(s string) (label string, answered bool) {
@@ -1073,15 +1234,22 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			if !ruleAfterRev {
 				var tabs []PromptTab
 				var hasSubmit bool
+				var tabWrapped bool
 				regionStart := headerStart + revIdx
 				for i := revIdx - 1; i >= 0; i-- {
 					if IsBlankLine(cleanHeader[i]) || IsScrollHint(cleanHeader[i]) || IsBoxLine(cleanHeader[i]) {
 						continue
 					}
-					if isAskTabBarLine(cleanHeader[i]) {
-						if t, hs, ok := parseAskTabBar(cleanHeader[i]); ok {
-							tabs, hasSubmit = t, hs
-							regionStart = headerStart + i
+					if t, hs, endIdx, _, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader[:revIdx], i); parsed && endIdx == i {
+						tabs, hasSubmit, tabWrapped = t, hs, wrapped
+						regionStart = headerStart + i
+					} else {
+						for st := max(0, i-maxWrappedAskTabLines+1); st < i; st++ {
+							if t, hs, endIdx, _, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader[:revIdx], st); parsed && endIdx == i {
+								tabs, hasSubmit, tabWrapped = t, hs, wrapped
+								regionStart = headerStart + st
+								break
+							}
 						}
 					}
 					break
@@ -1103,6 +1271,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 					Kind:             PromptKindClaudeReview,
 					Tabs:             tabs,
 					HasSubmitTab:     hasSubmit,
+					TabWrapped:       tabWrapped,
 					Question:         "Review your answers",
 					ReviewSummary:    summary,
 					RawReviewSummary: rawSummary,
@@ -1117,34 +1286,31 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		}
 
 		// New 2.1.340+ compact review page: no "Review your answers" heading;
-		// starts with "Ask  <tabs>  Submit" followed by "<Header>:  <Answer>" rows.
+		// starts with "Ask  <tabs>  Submit" (possibly wrapped onto multiple lines)
+		// followed by "<Header>:  <Answer>" rows.
 		newTabIdx := -1
+		newTabEnd := -1
 		var revTabs []PromptTab
 		var revHasSubmit bool
+		var revTabWrapped bool
 		revAgentType := ""
-		for i, l := range cleanHeader {
-			if base, ag, ok := splitSubagentRawSuffix(l); ok && isNewMultiTabBarLine(base) {
-				if t, hs, parsed := parseAskTabBar(base); parsed && hs {
-					newTabIdx = i
-					revTabs, revHasSubmit, revAgentType = t, hs, ag
-				}
-			} else if isNewMultiTabBarLine(l) {
-				if t, hs, parsed := parseAskTabBar(l); parsed && hs {
-					newTabIdx = i
-					revTabs, revHasSubmit, revAgentType = t, hs, ""
-				}
+		for i := range cleanHeader {
+			if t, hs, endIdx, ag, wrapped, isNew, parsed := parseAskTabBarBlock(cleanHeader, i); parsed && isNew && hs {
+				newTabIdx = i
+				newTabEnd = endIdx
+				revTabs, revHasSubmit, revAgentType, revTabWrapped = t, hs, ag, wrapped
 			}
 		}
 		if newTabIdx >= 0 {
 			ruleAfterTab := false
-			for _, l := range cleanHeader[newTabIdx+1:] {
+			for _, l := range cleanHeader[newTabEnd+1:] {
 				if IsRuleLine(l) || IsBoxTopLine(l) {
 					ruleAfterTab = true
 					break
 				}
 			}
 			if !ruleAfterTab {
-				if entries, summary, rawSummary, ok := parseCompactReviewSummary(cleanHeader[newTabIdx+1:]); ok {
+				if entries, summary, rawSummary, ok := parseCompactReviewSummary(cleanHeader[newTabEnd+1:]); ok {
 					opts, checked := buildPromptOptions(blk, true, beside)
 					regionStart := headerStart + newTabIdx
 					return &PromptSemantic{
@@ -1152,6 +1318,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 						Kind:             PromptKindClaudeReview,
 						Tabs:             revTabs,
 						HasSubmitTab:     revHasSubmit,
+						TabWrapped:       revTabWrapped,
 						AgentType:        revAgentType,
 						Question:         "Review your answers",
 						ReviewSummary:    summary,
@@ -1174,24 +1341,20 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 
 	// (2) AskUserQuestion dialog: tab bar at top of header, OR checkboxes / Type something. / Chat about this.
 	tabIdx := -1
+	tabEnd := -1
 	var tabs []PromptTab
 	var hasSubmit bool
+	var tabWrapped bool
 	askAgentType := ""
 	for i, tabCand := range cleanHeader {
 		if IsBlankLine(tabCand) || IsScrollHint(tabCand) || IsBoxLine(tabCand) {
 			continue
 		}
-		if base, ag, ok := splitSubagentRawSuffix(tabCand); ok && isAskTabBarLine(base) {
-			if t, hs, parsed := parseAskTabBar(base); parsed {
-				tabIdx = i
-				tabs, hasSubmit = t, hs
-				askAgentType = ag
-			}
-		} else if isAskTabBarLine(tabCand) {
-			if t, hs, ok := parseAskTabBar(tabCand); ok {
-				tabIdx = i
-				tabs, hasSubmit = t, hs
-			}
+		if t, hs, endIdx, ag, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader, i); parsed {
+			tabIdx = i
+			tabEnd = endIdx
+			tabs, hasSubmit, tabWrapped = t, hs, wrapped
+			askAgentType = ag
 		}
 		break
 	}
@@ -1199,7 +1362,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 	if isAsk {
 		qStart := 0
 		if tabIdx >= 0 {
-			qStart = tabIdx + 1
+			qStart = tabEnd + 1
 		}
 		var qLines, qRows []string
 		for _, l := range cleanHeader[qStart:] {
@@ -1237,6 +1400,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			Kind:               PromptKindClaudeAsk,
 			Tabs:               tabs,
 			HasSubmitTab:       hasSubmit,
+			TabWrapped:         tabWrapped,
 			AgentType:          askAgentType,
 			Question:           question,
 			QuestionLines:      qLines,

@@ -63,3 +63,76 @@ func TestAskQuestionBoundToItsOwnOptions(t *testing.T) {
 		t.Fatal("no ask-two cases")
 	}
 }
+
+func TestAskMultiQuestionActivePageAndSingleCharRejections(t *testing.T) {
+	// Q2 on a multi-question card must match Q2's own text and options, and
+	// reject any single-character change (letter, digit, punctuation, CJK) or
+	// cross-question option swap.
+	multiIn := string(ask21341MultiInput(t))
+	q2Sem, ok := ParseClaudePromptSemantic(mustLoadAsk21341Fixture(t, "real-2.1.341-askmulti-q2-multi.txt"))
+	if !ok {
+		t.Fatal("failed to parse askmulti-q2-multi")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(multiIn), "", q2Sem) {
+		t.Fatal("Q2 page must match its own multi-question tool_use")
+	}
+	for name, ch := range map[string][2]string{
+		"Q2 English letter changed":     {"at launch?", "at lunch?"},
+		"Q2 punctuation changed":        {"at launch?", "at launch!"},
+		"Q2 option label changed":       {`"Export"`, `"Exports"`},
+		"Q2 option description changed": {"CSV and JSON export", "CSV and YAML export"},
+		"tab header changed":            {`"Features"`, `"Feature"`},
+	} {
+		mut := strings.Replace(multiIn, ch[0], ch[1], 1)
+		if mut == multiIn {
+			t.Fatalf("mutation %q had no effect", name)
+		}
+		if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", q2Sem) {
+			t.Errorf("%s: mutated input still matches Q2 page", name)
+		}
+	}
+
+	// CJK multi-question Q2 screen: single CJK char / punctuation mutation rejected.
+	longIn := string(ask21341LongAskInput(t))
+	longQ2Sem, ok := ParseClaudePromptSemantic(mustLoadAsk21341Fixture(t, "real-2.1.341-longask-q2.txt"))
+	if !ok {
+		t.Fatal("failed to parse longask-q2")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(longIn), "", longQ2Sem) {
+		t.Fatal("longask Q2 must match its own tool_use")
+	}
+	for name, ch := range map[string][2]string{
+		"CJK char changed":         {"推荐信号", "排序信号"},
+		"CJK punctuation changed":  {"推荐信号？", "推荐信号。"},
+		"CJK option label changed": {"加收藏", "加关注"},
+		"CJK option desc changed":  {"新增按钮", "新增入口"},
+	} {
+		mut := strings.Replace(longIn, ch[0], ch[1], 1)
+		if mut == longIn {
+			t.Fatalf("mutation %q had no effect", name)
+		}
+		if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", longQ2Sem) {
+			t.Errorf("%s: mutated input still matches longask Q2", name)
+		}
+	}
+
+	// Single-question card with header ("Ask · Port"): mismatched header or digit rejected.
+	ask1In := string(ask21341Ask1Input(t))
+	ask1Sem, ok := ParseClaudePromptSemantic(mustLoadAsk21341Fixture(t, "real-2.1.341-ask1-dialog.txt"))
+	if !ok {
+		t.Fatal("failed to parse ask1-dialog")
+	}
+	for name, ch := range map[string][2]string{
+		"single-tab header changed": {`"Port"`, `"Host"`},
+		"option digit changed":      {`"8080"`, `"8081"`},
+		"option desc punctuation":   {"Node's", "Nodes"},
+	} {
+		mut := strings.Replace(ask1In, ch[0], ch[1], 1)
+		if mut == ask1In {
+			t.Fatalf("mutation %q had no effect", name)
+		}
+		if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", ask1Sem) {
+			t.Errorf("%s: mutated input still matches ask1 page", name)
+		}
+	}
+}

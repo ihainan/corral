@@ -1947,6 +1947,179 @@ await run('claude-2.1.341-real-fixtures-and-interactions', async () => {
   assert.match(i18nSrc, /'ask\.reviewNotAnswered':\s*'Not answered'/, 'en ask.reviewNotAnswered missing')
 })
 
+// Narrow 2.1.345+ single-question multi-select ("space to toggle · esc to cancel"),
+// narrow single-select ("enter to select · esc to cancel" / "←/→ to switch · ..."),
+// wrapped 2-line tab bars (2.1.340+ and legacy), and compact review with wrapped tab bar.
+await run('narrowAskFootersAndWrappedTabBars', () => {
+  // (1) Single-question multi-select with │-wrapped question and "space to toggle · esc to cancel".
+  const singleMulti = [
+    '────────────────────────────────────────',
+    '  Ask · 混排',
+    '',
+    '  │ 要不要把 notify 的 Bark',
+    '  │ 地址写进 .env？',
+    '  ❯ 1. [ ] 写进 .env（推荐）',
+    '           与现有密钥放在一起',
+    '    2. [ ] Keep it out',
+    '           Only a comment',
+    '    3. [ ] Type something else',
+    '       Submit',
+    '',
+    '  space to toggle · esc to cancel',
+  ].join('\n')
+  const rSingleMulti = readAskScreen(singleMulti)
+  assert.equal(rSingleMulti.kind, 'question', `single-question multi-select must parse, got ${rSingleMulti.kind}`)
+  assert.equal(rSingleMulti.multi, true)
+  assert.equal(rSingleMulti.question, '要不要把 notify 的 Bark地址写进 .env？')
+  assert.deepEqual(
+    rSingleMulti.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, ticked: o.ticked })),
+    [
+      { n: 1, label: '写进 .env（推荐）', cursor: true, ticked: false },
+      { n: 2, label: 'Keep it out', cursor: false, ticked: false },
+      { n: 3, label: 'Type something else', cursor: false, ticked: false },
+    ],
+  )
+  assert.deepEqual(rSingleMulti.submit, { cursor: false })
+  assert.equal(rSingleMulti.own, 3)
+
+  // (2) Wrapped 2.1.340+ tab bar with Submit-only continuation line (with and without blank line).
+  const wrapSubmitOnly = [
+    '────────────────────────────────────────────',
+    '  Ask  目标环境   发布窗口   回滚方式',
+    '   Submit',
+    '',
+    '  本次演练先在哪个环境执行？',
+    '  ❯ 1. 开发集群',
+    '       先在开发环境验证流程',
+    '    2. 预发集群',
+    '       在预发环境做全量演练',
+    '    3. Type something else',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  for (const raw of [wrapSubmitOnly, wrapSubmitOnly.replace('   Submit\n\n', '   Submit\n')]) {
+    const r = readAskScreen(raw)
+    assert.equal(r.kind, 'question')
+    assert.deepEqual(
+      r.tabs.map((tb) => tb.label),
+      ['目标环境', '发布窗口', '回滚方式'],
+    )
+    assert.equal(r.question, '本次演练先在哪个环境执行？')
+    assert.equal(r.options.length, 3)
+  }
+
+  // (3) Wrapped 2.1.340+ tab bar with remaining header + Submit, │-wrapped question, and "←/→ to switch" footer.
+  const wrapHeaderAndSubmit = [
+    '─────────────────────────────────────────────────',
+    '  Ask  部署区域 ✔   日志级别   通知渠道',
+    '   QA 验收   Submit',
+    '',
+    '  │ 切换期间服务端采用什么日志级别？',
+    '  │ 这会影响磁盘占用和排障速度。',
+    '  ❯ 1. [ ] 保持 info',
+    '           只记录关键状态变更',
+    '    2. [ ] 临时 debug',
+    '           输出完整请求链路',
+    '    3. [ ] Type something else',
+    '       Next',
+    '',
+    '  ←/→ to switch · space to toggle · esc to cancel',
+  ].join('\n')
+  const rWrap4 = readAskScreen(wrapHeaderAndSubmit)
+  assert.equal(rWrap4.kind, 'question')
+  assert.equal(rWrap4.multi, true)
+  assert.deepEqual(rWrap4.tabs, [
+    { label: '部署区域', answered: true },
+    { label: '日志级别', answered: false },
+    { label: '通知渠道', answered: false },
+    { label: 'QA 验收', answered: false },
+  ])
+  assert.equal(rWrap4.question, '切换期间服务端采用什么日志级别？这会影响磁盘占用和排障速度。')
+  assert.deepEqual(rWrap4.submit, { cursor: false, label: 'Next' })
+
+  // (4) Wrapped legacy icon tab bar.
+  const wrapLegacy = [
+    '────────────────────────────────────────',
+    '←  ☒ 目标环境  ☐ 发布窗口',
+    '   ☐ 回滚方式  ✔ Submit  →',
+    '',
+    '本次演练需要覆盖哪些时段？',
+    '❯ 1. 工作日白天',
+    '  2. 工作日夜间',
+    '  3. Type something.',
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const rLeg = readAskScreen(wrapLegacy)
+  assert.equal(rLeg.kind, 'question')
+  assert.deepEqual(rLeg.tabs, [
+    { label: '目标环境', answered: true },
+    { label: '发布窗口', answered: false },
+    { label: '回滚方式', answered: false },
+  ])
+  assert.equal(rLeg.question, '本次演练需要覆盖哪些时段？')
+
+  // (5) Complete single-line tab bar followed by a genuine question starting with "Submit" must not swallow the question.
+  const submitQuestion = [
+    '────────────────────────────────────────────────────',
+    '  Ask  部署区域   通知渠道   Submit',
+    '  Submit the deployment plan now?',
+    '  ❯ 1. 立即执行',
+    '    2. 暂缓执行',
+    '    3. Type something else',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  const rSubQ = readAskScreen(submitQuestion)
+  assert.equal(rSubQ.kind, 'question')
+  assert.deepEqual(
+    rSubQ.tabs.map((tb) => tb.label),
+    ['部署区域', '通知渠道'],
+  )
+  assert.equal(rSubQ.question, 'Submit the deployment plan now?')
+
+  // (6) Compact Review page with wrapped 2-line tab bar.
+  const compactReviewWrapped = [
+    '────────────────────────────────────────────',
+    '  Ask  目标环境 ✔   发布窗口 ✔   回滚方式 ✔',
+    '   Submit',
+    '',
+    '  目标环境: 开发集群',
+    '  发布窗口: 工作日白天',
+    '  回滚方式: 自动回退',
+    '',
+    '  ❯ 1. Submit answers',
+    '    2. Cancel',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  const rCompRev = readAskScreen(compactReviewWrapped)
+  assert.equal(rCompRev.kind, 'review')
+  assert.equal(rCompRev.compact, true)
+  assert.equal(rCompRev.incomplete, false)
+  assert.deepEqual(rCompRev.answers, [
+    { question: '目标环境', answer: '开发集群' },
+    { question: '发布窗口', answer: '工作日白天' },
+    { question: '回滚方式', answer: '自动回退' },
+  ])
+
+  // (7) Permission prompt with "enter to confirm · esc to cancel" (e.g. WebFetch) must remain unknown to askScreen.
+  const webfetchPerm = [
+    '────────────────────────────────────────────',
+    ' Fetch',
+    '',
+    '   https://example.com/',
+    '',
+    ' Do you want to allow Claude to fetch this',
+    ' content?',
+    ' ❯ 1. Yes',
+    '   2. Yes, and don\'t ask again for example.com',
+    '   3. No',
+    '',
+    ' enter to confirm · esc to cancel',
+  ].join('\n')
+  assert.equal(readAskScreen(webfetchPerm).kind, 'unknown', 'WebFetch permission prompt must not parse as AskUserQuestion')
+})
+
 if (failures.length) {
   console.error(`askScreen: ${failures.length} test(s) failed:`)
   for (const f of failures) console.error(' -', f)
