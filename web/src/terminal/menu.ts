@@ -28,7 +28,7 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // its text does (a narrow pane, a phone's). A key hint ("Esc to cancel") is
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
-const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
+const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|quit|exit|dismiss|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
 const choiceHeadNum = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
 const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
@@ -994,8 +994,8 @@ function codexLinesWithFooter(text: string): { lines: string[]; footer: string }
 function codexLines(text: string): string[] | null {
   return codexLinesWithFooter(text)?.lines ?? null
 }
-// (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", "enter continue · esc skip", no "to", "·" between.)
-const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
+// (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", "enter continue · esc skip", 0.177's: "enter continue · esc back · ^c quit".)
+const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|\^c|ctrl\+[a-z]|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
 
 // The question asked over a menu on the screen: the line above it that
 // asks (ends in a question mark), else "".
@@ -1006,20 +1006,34 @@ const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:t
 // Another menu's question is its own line and what it goes on from wrapped
 // (not a permission's words above it).
 const trustQuestionRe = /^(?:Do you trust (?:the contents of this project|the files in this folder|this folder|this workspace)\?|Trust this folder\?)/i
+const trustChoiceOptRe = /\btrust\s+(?:this\s+folder|this\s+project|this\s+workspace|and\s+continue)\b|^yes,\s*i\s+trust\b|信任此文件夹/i
+const exitChoiceOptRe = /^(?:no,\s*)?(?:exit|quit)\b|^back\s+to\s+agent\s+command\s+center\b|不信任.*退出|退出/i
+const trustCapabilityLineRe = /(?:will be able to|['’]ll be able to|can read,\s*edit|requires permission to)/i
+const updateHeadRe = /^(?:[✨⚡⬆]\s*)?(Update available(?:\s*[·!:]\s*\S.*|\s*!)?)$/i
+const updateOptRe = /^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)/i
+const loginHeadRe = /(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|with\s+\S+|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期/i
+const exitHeadRe = /^(?:are you sure you want to (?:exit|quit|leave)(?:\s+\w+(?:\s+\w+)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$/i
+const exitConfirmOptRe = /^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b/i
+const onboardingHeadRe = /^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b/i
+const codexMigrationHeadRe = /(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)/i
+const codexMigrationOptRe = /^(?:try\s+new\s+model\b|use\s+existing\s+model\b|keep\s+current\s+model\b|switch\s+to\b)/i
+const terminalReloginRe = /(?:paste\s+(?:the\s+)?(?:auth(?:entication)?\s+)?code\s+here|open\s+this\s+(?:link|url)\s+in\s+your\s+browser|visit\s+https?:\/\/\S+|devin\s+auth\s+login|oauth|please\s+(?:sign|log)\s+in|sign\s+in\s+to\s+(?:continue|claude|codex|antigravity)|authentication\s+(?:expired|required|failed)|session\s+(?:has\s+)?expired|请重新登录|登录已失效)/i
+const terminalSetupRe = /(?:connect\s+a\s+provider|select\s+(?:a\s+)?provider|enter\s+your\s+api\s+key|configure\s+(?:your\s+)?api\s+key)/i
 
 export function question(text: string): string {
   const lines = text.split('\n')
-  const { top, asks } = menuAt(lines)
-  const strip = (l: string) => l.replace(/^[\s│|╭╮╰╯─━┌┐└┘]+|[\s│|╭╮╰╯─━┌┐└┘]+$/g, '')
+  const { out: opts, top, asks } = menuAt(lines)
+  const strip = (l: string) => l.replace(/^[\s│|╭╮╰╯─━┌┐└┘├┤]+|[\s│|╭╮╰╯─━┌┐└┘├┤]+$/g, '')
   for (let i = top - 1, n = 0; top > 0 && i >= 0 && n < 6; i--, n++) {
     const l = strip(lines[i])
     if (!l || (asks && /^[(（].*[)）]$/.test(l))) continue // (a question's "(Choose one)" under it)
     if (!/[?？]$/.test(l)) {
-      // Allow 1-2 explanation lines directly below a folder/project trust question
-      // (e.g. Antigravity's "Antigravity CLI requires permission to read, edit, and execute files here.").
-      for (let k = i - 1; k >= 0 && i - k <= 3; k--) {
+      // Allow explanation lines or wrapped/structural trust & startup headers above the menu.
+      const tb = trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+      if (tb?.question) return tb.question
+      for (let k = i - 1; k >= 0 && i - k <= 6; k--) {
         const above = strip(lines[k])
-        if (!above) break
+        if (!above) continue
         const tm = trustQuestionRe.exec(above)
         if (tm) return tm[0]
       }
@@ -1042,6 +1056,10 @@ export function question(text: string): string {
     const all = parts.reduce((a, b) => (cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b))
     if (cut) return '…' + (all.length <= 599 ? all : all.slice(-598))
     return all.length <= 600 ? all : '…' + all.slice(-599)
+  }
+  if (top > 0) {
+    const tb = trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+    if (tb?.question) return tb.question
   }
   return ''
 }
@@ -1080,6 +1098,8 @@ const commandGutterRe = /^(\s*)│ ?/
 const permNoteLineRe = /^(?:⚠|This command requires approval\b|Claude Code will automatically (?:deny|block) this request\b|Claude Code can['’]t be sure it read this command\b)/i
 const isUnindentedDashedRule = (l: string) => !/^(?:  |\t)/.test(l) && dashedRule.test(l)
 
+export type NonToolPromptKind = 'trust' | 'update' | 'relogin' | 'exit' | 'onboarding' | 'migration' | 'notice'
+
 export interface PromptBlock {
   head: string
   lines: string[]
@@ -1091,6 +1111,8 @@ export interface PromptBlock {
   agent?: string
   clipped?: boolean
   commandClipped?: boolean
+  question?: string
+  nonToolKind?: NonToolPromptKind
 }
 
 export interface AskedBlockParts {
@@ -1321,44 +1343,192 @@ function clippedClaudePermBlock(
   }
 }
 
-function trustPromptBlock(lines: string[], top: number): PromptBlock | null {
-  let qIdx = -1
-  for (let i = top - 1; i >= 0 && top - i <= 8; i--) {
-    const t = lines[i].trim()
-    if (!t) continue
-    if (trustQuestionRe.test(t)) {
-      qIdx = i
-      break
-    }
+function stripBoxLine(l: string): string {
+  return l.replace(/^[\s│|╭╮╰╯─━┌┐└┘├┤]+|[\s│|╭╮╰╯─━┌┐└┘├┤]+$/g, '')
+}
+
+function collectHeaderEntries(lines: string[], top: number, maxLines = 24): { idx: number; text: string; blank: boolean }[] {
+  const out: { idx: number; text: string; blank: boolean }[] = []
+  for (let i = top - 1; i >= 0 && top - i <= maxLines; i--) {
+    const raw = lines[i]
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(raw)) break
+    if (!/^(?:  |\t)/.test(raw) && isSolidRuleLine(raw)) break
+    if (/^\s*[╭┌][─━]+[╮┐]\s*$/.test(raw)) break
+    const text = stripBoxLine(raw)
+    out.unshift({ idx: i, text, blank: !text })
   }
-  if (qIdx < 0) return null
-  const reasonParts: string[] = []
-  for (let i = qIdx + 1; i < top; i++) {
-    const t = lines[i].trim()
-    if (t) reasonParts.push(t)
-  }
-  let headIdx = -1
+  while (out.length && out[0].blank) out.shift()
+  while (out.length && out[out.length - 1].blank) out.pop()
+  return out
+}
+
+function hasTrustAndExitChoices(opts: Choice[]): boolean {
+  if (opts.length < 2 || opts.length > 4) return false
+  const labels = opts.map((o) => o.rawLabel ?? o.label)
+  return labels.some((l) => trustChoiceOptRe.test(l)) && labels.some((l) => exitChoiceOptRe.test(l))
+}
+
+function trustPromptBlock(lines: string[], top: number, opts: Choice[] = []): PromptBlock | null {
+  const entries = collectHeaderEntries(lines, top, 24)
+  if (!entries.length) return null
+  // Reject any block containing tool-approval headers or cues.
+  if (entries.some((e) => !e.blank && (promptHead.test(e.text) || permQuestionRe.test(e.text)))) return null
+  const nonEmpty = entries.filter((e) => !e.blank)
+  if (!nonEmpty.length) return null
+
+  let headEntryIdx = -1
   let head = 'Accessing workspace'
-  for (let i = qIdx - 1; i >= 0 && qIdx - i <= 10; i--) {
-    const t = lines[i].trim()
-    if (trustWorkspaceHead.test(t)) {
-      headIdx = i
-      head = t.replace(/:$/, '')
-      break
-    }
-    if (isSolidRuleLine(lines[i])) {
-      headIdx = i
+  for (let i = 0; i < nonEmpty.length; i++) {
+    if (trustWorkspaceHead.test(nonEmpty[i].text)) {
+      headEntryIdx = i
+      head = nonEmpty[i].text.replace(/:$/, '')
       break
     }
   }
-  if (headIdx < 0) return null
-  const pathLines = lines
-    .slice(headIdx + 1, qIdx)
-    .map((l) => l.trim())
-    .filter(Boolean)
-  if (!pathLines.length) return null
-  const reason = reasonParts.join(' ')
-  return { head, lines: pathLines, promptBody: pathLines.join('\n'), ...(reason ? { reason } : {}) }
+
+  // Look for an explicit trust question (single line OR wrapped across two consecutive lines).
+  let qStart = -1
+  let qEnd = -1
+  let qText = ''
+  let qRest = ''
+  for (let i = 0; i < nonEmpty.length; i++) {
+    const m = trustQuestionRe.exec(nonEmpty[i].text)
+    if (m) {
+      qStart = i
+      qEnd = i
+      qText = m[0]
+      qRest = nonEmpty[i].text.slice(m[0].length).trim()
+      break
+    }
+    if (i + 1 < nonEmpty.length) {
+      const pair = `${nonEmpty[i].text} ${nonEmpty[i + 1].text}`
+      const pm = trustQuestionRe.exec(pair)
+      if (pm) {
+        qStart = i
+        qEnd = i + 1
+        qText = pm[0]
+        qRest = pair.slice(pm[0].length).trim()
+        break
+      }
+    }
+  }
+
+  if (qStart >= 0) {
+    const pathLines =
+      headEntryIdx >= 0 && headEntryIdx < qStart
+        ? nonEmpty.slice(headEntryIdx + 1, qStart).map((e) => e.text)
+        : []
+    const reasonParts: string[] = []
+    if (qRest) reasonParts.push(qRest)
+    for (let i = qEnd + 1; i < nonEmpty.length; i++) {
+      if (/^security guide$/i.test(nonEmpty[i].text)) continue
+      reasonParts.push(nonEmpty[i].text)
+    }
+    const reason = reasonParts.join(' ')
+    return {
+      head,
+      lines: pathLines,
+      promptBody: pathLines.join('\n'),
+      ...(reason ? { reason } : {}),
+      question: qText,
+      nonToolKind: 'trust',
+    }
+  }
+
+  // Structural workspace trust prompt (e.g. Claude Code 2.1.346:
+  // "Accessing workspace:" + path + safety explanation + "No, exit" / "Yes, I trust this folder").
+  if (headEntryIdx >= 0 && hasTrustAndExitChoices(opts)) {
+    const headRawIdx = nonEmpty[headEntryIdx].idx
+    const afterHead = entries.filter((e) => e.idx > headRawIdx)
+    const pathLines: string[] = []
+    let bodyStart = 0
+    // Skip blank lines directly beneath "Accessing workspace:".
+    while (bodyStart < afterHead.length && afterHead[bodyStart].blank) bodyStart++
+    while (bodyStart < afterHead.length && !afterHead[bodyStart].blank) {
+      const t = afterHead[bodyStart].text
+      if (pathLines.length > 0 && !/^(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)/.test(t)) break
+      pathLines.push(t)
+      bodyStart++
+    }
+    const bodyNonEmpty = afterHead
+      .slice(bodyStart)
+      .filter((e) => !e.blank && !/^security guide$/i.test(e.text))
+      .map((e) => e.text)
+    // Prefer a concise single capability sentence (e.g. "Claude Code'll be able to read, edit, and execute files here.").
+    let reason = bodyNonEmpty.find((l) => trustCapabilityLineRe.test(l)) ?? ''
+    if (!reason && bodyNonEmpty.length > 0) {
+      reason = bodyNonEmpty[0]
+    }
+    return {
+      head,
+      lines: pathLines,
+      promptBody: pathLines.join('\n'),
+      ...(reason ? { reason } : {}),
+      question: 'Trust this folder?',
+      nonToolKind: 'trust',
+    }
+  }
+
+  return null
+}
+
+function nonToolStartupBlock(lines: string[], top: number, opts: Choice[], asks: boolean): PromptBlock | null {
+  if (asks || opts.length < 2) return null
+  const entries = collectHeaderEntries(lines, top, 16)
+  const nonEmpty = entries.filter((e) => !e.blank).map((e) => e.text)
+  if (!nonEmpty.length) return null
+  if (nonEmpty.some((l) => promptHead.test(l) || permQuestionRe.test(l))) return null
+  const optLabels = opts.map((o) => o.rawLabel ?? o.label)
+  if (optLabels.some((l) => /\b(?:always allow|don['’]t ask again|allow all edits)\b/i.test(l))) return null
+
+  const first = nonEmpty[0]
+  const rest = nonEmpty.slice(1).join(' ')
+  if (updateHeadRe.test(first) && optLabels.some((l) => updateOptRe.test(l))) {
+    const m = updateHeadRe.exec(first)
+    return {
+      head: 'Update available',
+      lines: [],
+      promptBody: '',
+      ...(rest ? { reason: rest } : {}),
+      question: m ? m[1].trim() : first,
+      nonToolKind: 'update',
+    }
+  }
+  const loginLine = nonEmpty.find((l) => loginHeadRe.test(l))
+  if (loginLine) {
+    const extra = nonEmpty.filter((l) => l !== loginLine).join(' ')
+    return {
+      head: 'Sign in',
+      lines: [],
+      promptBody: '',
+      ...(extra ? { reason: extra } : {}),
+      question: loginLine,
+      nonToolKind: 'relogin',
+    }
+  }
+  const exitLine = nonEmpty.find((l) => exitHeadRe.test(l))
+  if (exitLine && optLabels.some((l) => exitConfirmOptRe.test(l))) {
+    const extra = nonEmpty.filter((l) => l !== exitLine).join(' ')
+    return {
+      head: 'Exit',
+      lines: [],
+      promptBody: '',
+      ...(extra ? { reason: extra } : {}),
+      question: exitLine,
+      nonToolKind: 'exit',
+    }
+  }
+  if (onboardingHeadRe.test(first)) {
+    return {
+      head: first,
+      lines: [],
+      promptBody: '',
+      ...(rest ? { reason: rest } : {}),
+      question: first,
+      nonToolKind: 'onboarding',
+    }
+  }
+  return null
 }
 
 export function promptBlock(text: string): PromptBlock | null {
@@ -1367,7 +1537,9 @@ export function promptBlock(text: string): PromptBlock | null {
   if (top < 0) return null
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
-  if (q < 1 || !/[?？]\s*$/.test(lines[q])) return trustPromptBlock(lines, top)
+  if (q < 1 || !/[?？]\s*$/.test(lines[q])) {
+    return trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+  }
   const isPermHeadLine = (raw: string): boolean => {
     if (/^(?:  |\t)/.test(raw)) return false
     const t = raw.trim()
@@ -1414,7 +1586,7 @@ export function promptBlock(text: string): PromptBlock | null {
     }
   }
   if (start < 0) {
-    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top)
+    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   let body = lines.slice(start, q).map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
@@ -1439,7 +1611,9 @@ export function promptBlock(text: string): PromptBlock | null {
       body[0] = body[0].trim().slice(0, m.index)
     }
   }
-  if (body.length < 2 || !promptHead.test(body[0].trim())) return null
+  if (body.length < 2 || !promptHead.test(body[0].trim())) {
+    return trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+  }
   const head = body[0].trim()
   const parts = extractPromptParts(body.slice(1), head, false)
   return {
@@ -1461,11 +1635,13 @@ export function promptBlock(text: string): PromptBlock | null {
 // request_user_input's ("Question i/n", its words). Looked for only within
 // the menu's own block: a line of the conversation above it ("• …", the
 // person's "› …") ends the search. Null: not told apart.
-export type CodexAsk = { kind: 'run' | 'edits' | 'trust' | 'update'; question: string; lines: string[]; reason?: string } | { kind: 'question'; question: string; index: number; total: number }
+export type CodexAsk =
+  | { kind: 'run' | 'edits' | 'trust' | 'update' | 'migration' | 'relogin' | 'notice'; question: string; lines: string[]; reason?: string }
+  | { kind: 'question'; question: string; index: number; total: number }
 export function codexAsk(text: string): CodexAsk | null {
   const lines = codexLines(text)
   if (!lines) return null
-  const { top } = menuAt(lines, true)
+  const { out: opts, top } = menuAt(lines, true)
   if (top < 0) return null
   const body = (from: number) => {
     const out = lines.slice(from, top).map((l) => l.replace(/\s+$/, ''))
@@ -1473,6 +1649,7 @@ export function codexAsk(text: string): CodexAsk | null {
     while (out.length && !out[out.length - 1].trim()) out.pop()
     return out.filter((l, i) => l.trim() || out[i - 1]?.trim()) // (one blank line between, at most)
   }
+  const optLabels = opts.map((o) => o.rawLabel ?? o.label)
   // (The topmost such line of the block: the same words further down are a
   // command's or a file's own, under its title.)
   let found: CodexAsk | null = null
@@ -1494,7 +1671,7 @@ export function codexAsk(text: string): CodexAsk | null {
       if (words) found = { kind: 'question', question: words, index: +q[1], total: +q[2] }
       continue
     }
-    // Codex 0.172 folder trust dialog:
+    // Codex 0.172 / 0.177 folder trust dialog (including wrapped "Trust this\nfolder?"):
     //   Folder access
     //   <path>
     //   Trust this folder? Codex can read, edit, and run files here…
@@ -1512,6 +1689,20 @@ export function codexAsk(text: string): CodexAsk | null {
       found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
       continue
     }
+    if (i > 0 && /^folder\?(?:\s+(.*))?$/i.test(l) && /^Trust this$/i.test(lines[i - 1].trim())) {
+      const tailMatch = /^folder\?(?:\s+(.*))?$/i.exec(l)
+      const after = [tailMatch?.[1]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+      const pathLines: string[] = []
+      for (let k = i - 2; k >= 0 && i - k <= 9; k--) {
+        const above = lines[k].trim()
+        if (!above) continue
+        if (/^Folder access:?$/i.test(above)) break
+        if (/^[•■›]\s/.test(lines[k])) break
+        pathLines.unshift(above)
+      }
+      found = { kind: 'trust', question: 'Trust this folder?', lines: pathLines, ...(after ? { reason: after } : {}) }
+      continue
+    }
     // Codex startup update dialog:
     //   Update available · 0.172.0 → 0.173.0
     //   › 1. Update now (runs `npm install -g @openai/codex`)
@@ -1521,9 +1712,65 @@ export function codexAsk(text: string): CodexAsk | null {
     if (up) {
       const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
       found = { kind: 'update', question: up[1].trim(), lines: extra }
+      continue
+    }
+    // Codex model migration / upgrade announcement prompt:
+    if (codexMigrationHeadRe.test(l) && optLabels.some((lbl) => codexMigrationOptRe.test(lbl))) {
+      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
+      found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
+      continue
+    }
+    // Codex login / authentication method picker:
+    if (loginHeadRe.test(l)) {
+      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
+      found = { kind: 'relogin', question: l, lines: [], ...(extra ? { reason: extra } : {}) }
     }
   }
   return found
+}
+
+// isNonToolStartupMenu reports whether text shows a non-tool startup/system
+// menu (folder trust, update, login, exit confirmation, onboarding, or model
+// migration) where a free-text input box is meaningless and could mis-trigger.
+// Tool approvals and AskUserQuestion ALWAYS return false.
+export function isNonToolStartupMenu(text: string, agent?: string): boolean {
+  if (!text || !text.trim()) return false
+  if (agent === 'codex') {
+    const cx = codexAsk(text)
+    if (cx) return cx.kind === 'trust' || cx.kind === 'update' || cx.kind === 'migration' || cx.kind === 'relogin' || cx.kind === 'notice'
+  }
+  const pb = promptBlock(text)
+  if (pb?.nonToolKind) return true
+  if (choices(text, agent).length === 0 && terminalOnlyStartupReason(text) !== null) return true
+  return false
+}
+
+// terminalOnlyStartupReason identifies non-menu startup screens (e.g. OAuth
+// browser login URL/code prompt or initial provider/API-key setup) that cannot
+// be answered with card buttons and require opening the terminal.
+export function terminalOnlyStartupReason(text: string): 'relogin' | 'setup' | null {
+  if (!text || !text.trim()) return null
+  if (terminalReloginRe.test(text)) return 'relogin'
+  if (terminalSetupRe.test(text)) return 'setup'
+  return null
+}
+
+// escActionOf infers the semantic action of the Esc key from the menu footer so
+// cards never mislabel "esc back" or "esc skip" as "Press Esc to refuse".
+export type EscAction = 'back' | 'skip' | 'cancel' | 'dismiss' | 'reject' | 'none'
+export function escActionOf(text: string): EscAction {
+  const lines = text
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => stripBoxLine(l))
+    .filter(Boolean)
+  const tail = lines.slice(-3).join(' ')
+  if (/\besc\s+(?:to\s+)?(?:go\s+)?back\b/i.test(tail)) return 'back'
+  if (/\besc\s+(?:to\s+)?skip\b/i.test(tail)) return 'skip'
+  if (/\besc\s+(?:to\s+)?dismiss\b/i.test(tail)) return 'dismiss'
+  if (/\besc\s+(?:to\s+)?(?:cancel|close|interrupt)\b/i.test(tail)) return 'cancel'
+  if (/(?:↑\/↓|↑↓)\s+navigate\s*·\s*enter\s+confirm\b/i.test(tail) && !/\besc\b/i.test(tail)) return 'none'
+  return 'reject'
 }
 
 // codexCursor: the choice a Codex question's cursor is on ("› 2. Blue"),

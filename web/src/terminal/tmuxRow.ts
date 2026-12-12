@@ -395,7 +395,7 @@ export function tmuxWaitTextFromScreen(
           : (cx.lines.find((l) => l.trim()) ?? '')
       if (raw.trim()) return fmt.waitApprove(clipDetail(raw))
     }
-    if (cx.kind === 'trust' || cx.kind === 'update') {
+    if (cx.kind === 'trust' || cx.kind === 'update' || cx.kind === 'migration' || cx.kind === 'relogin' || cx.kind === 'notice') {
       const q = clipDetail(fmt.questionText(cx.question))
       if (q) return q
     }
@@ -414,6 +414,10 @@ export function tmuxWaitTextFromScreen(
 
   const block = promptBlock(text)
   if (block) {
+    if (block.nonToolKind && block.question) {
+      const q = clipDetail(fmt.questionText(block.question))
+      if (q) return q
+    }
     const isBash = /^Bash command$/i.test(block.head)
     const line = firstPromptLine(block.lines, isBash)
     if (line) return fmt.waitApprove(clipDetail(line))

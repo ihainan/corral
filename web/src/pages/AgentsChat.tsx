@@ -67,6 +67,7 @@ import { answerable, asking, callOut, fetchConversationBind, keptConvoState, kep
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
+import { resolveComposerBlockState } from '../terminal/composerBlockState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
@@ -5731,22 +5732,52 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const keysSaid = !steers && fieldW >= 480 && matchMedia(KEYED_COMPOSER).matches // (as the buttons go: the same query — a touch laptop used with its trackpad too)
   const placeholder = suggestion ?? (to ? t(steers ? 'convo.toPlaceholderSteer' : keysSaid ? 'convo.toPlaceholderKeys' : 'convo.toPlaceholder') : t('term.composerPlaceholder'))
   useComposerFit(field, draft, placeholder, !!fieldEl)
+  // Track a newly-begun session refresh (when a fresh NO_SESSION bind hits
+  // agent_changed because the agent just opened its rollout/session file), so
+  // the composer immediately stays disabled with live status until bound.
+  const [begunRefreshBind, setBegunRefreshBind] = useState('')
+  const rowSessionId = row && !row.lost ? row.a.session : undefined
+  const rowWaitKind = row && !row.lost ? row.a.wait_kind : undefined
+  useEffect(() => {
+    if (begunRefreshBind && (convo.status === 'ready' || (convo.bind?.session && convo.bind.session !== NO_SESSION) || bindKey !== begunRefreshBind)) {
+      setBegunRefreshBind('')
+    }
+  }, [begunRefreshBind, convo.status, convo.bind?.session, bindKey])
+  useEffect(() => {
+    if (bound && convo.bind?.session === NO_SESSION && rowSessionId && rowSessionId !== NO_SESSION) {
+      convo.refresh()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bound, convo.bind?.session, rowSessionId])
   // Why it cannot send now, if it cannot.
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
-  const blockerMsg = activeBlocker ? t(composerBlockKey(activeBlocker.reason)) : null
+  const activeBlockerKey = activeBlocker ? composerBlockKey(activeBlocker.reason) : null
+  const blockerMsg = activeBlockerKey ? t(activeBlockerKey) : null
   const hostReconnecting = latestSession.state === 'reconnecting'
-  const blocked = hostReconnecting
-    ? t('agents.reconnectingSendBlocked')
-    : agent?.other
-      ? t('convo.otherAgent', { agent: agent.other })
-      : !bound
-        ? t(composerUnboundCopyKey(convo.status, convo.reason, agent))
-        : agent?.status === 'blocked'
-          ? t(waits ? 'agents.answerAbove' : 'agents.answerFirst') // (its card over the composer, or the terminal only)
-          : agent?.dialog
-            ? t('agents.dialogOpen') // (a message's Enter would go to it: the host refuses it too)
-            : blockerMsg
+  const unboundKey = composerUnboundCopyKey(convo.status, convo.reason, agent)
+  const composerBlock = resolveComposerBlockState({
+    hostReconnecting,
+    otherAgent: agent?.other,
+    exited: agent?.exited,
+    lost: agent?.lost,
+    starting: !!starting,
+    bound,
+    convoStatus: convo.status,
+    convoReason: convo.reason,
+    bindSession: convo.bind?.session,
+    rowSession: rowSessionId,
+    begunRefreshing: !!begunRefreshBind && begunRefreshBind === bindKey,
+    agent,
+    unboundKey,
+    waitKind: rowWaitKind || convo.waitingFor,
+    waits,
+    answered,
+    dialogOpen: !!agent?.dialog,
+    activeBlockerKey,
+  })
+  const blocked = composerBlock.key ? t(composerBlock.key, composerBlock.params) : null
+  const composerDisabled = composerBlock.disabled
   // Send and stop are one button while it works: send with something to
   // send, else stop. Not stop for a moment after a send, though: the box
   // empties as it goes, and a second tap meant as send would stop it.
@@ -5969,6 +6000,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // message: not typed to the one it began, which the page has not
         // read yet; read now, to be sent again there.)
         if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
+          setBegunRefreshBind(sentBind)
           convo.refresh()
           const msg = t('agents.codexBegun')
           reportSendError(sentBind, msg)
@@ -6066,7 +6098,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   ) : (
     // (A question over it: the box kept to a line, its tools back when it is typed in.)
     // (The card asking is up: the box gives its room to the card — one line says why — rather than stand empty under it, as on a small phone it pushed the card's own buttons out of sight.)
-    <div className={'composer' + (waits && agent?.status === 'blocked' ? ' is-held' : '') + (askHides ? ' is-asked' : '') + (panelOpen ? ' is-paneled' : '')}>
+    <div
+      className={
+        'composer' +
+        (waits && agent?.status === 'blocked' ? ' is-held' : '') +
+        (askHides ? ' is-asked' : '') +
+        (panelOpen ? ' is-paneled' : '') +
+        (composerDisabled && !askHides ? ' is-disabled' : '') +
+        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
+      }
+    >
       {claudeCard.card && (
         <CardNotice
           card={claudeCard.card}
@@ -6081,31 +6122,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         />
       )}
       {completion.list}
-      {/* (Why nothing can be sent now: over the box, where a phone shows it too;
-          answered from the card, the card says what goes on.) */}
-      {blocked && !(answered && agent?.status === 'blocked') && (
-        <p className="agents-chat-why">
+      {/* (When the answer card replaces the composer box on empty draft, keep the compact status line above.) */}
+      {blocked && askHides && !(answered && agent?.status === 'blocked') && (
+        <p className="agents-chat-why" role="status" aria-live="polite">
           {blocked}
-          {blocked === t('agents.dialogOpen') && (
-            <button type="button" className="link-btn agents-chat-why-act" disabled={shutting} onClick={closeDialog}>
-              {t('agents.closeDialog')}
-            </button>
-          )}
-          {blocked === blockerMsg && activeBlocker?.mode === 'dismissed' && (
-            <button
-              type="button"
-              className="link-btn agents-chat-why-act"
-              onClick={() =>
-                setBlocker((cur) =>
-                  cur && cur.bind === bindKey
-                    ? { ...cur, mode: cur.draft && cur.digest && (cur.reason === 'box_draft' || cur.reason === 'draft') ? 'draft_card' : 'terminal' }
-                    : cur,
-                )
-              }
-            >
-              {t('convo.showTerminal')}
-            </button>
-          )}
         </p>
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
@@ -6157,7 +6177,38 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       )}
       <DictationBar dictation={dictation} isTouch={isTouch} />
       <SpeechNoticeDialog dictation={dictation} />
-      <div className="composer-box">
+      <div className={'composer-box' + (composerDisabled && !askHides ? ' is-disabled' : '')}>
+        {blocked && !askHides && (
+          <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
+            <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
+            <span className="composer-blocked-text">{blocked}</span>
+            {blocked === t('agents.dialogOpen') && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" disabled={shutting} onClick={closeDialog}>
+                {t('agents.closeDialog')}
+              </button>
+            )}
+            {blocked === blockerMsg && activeBlocker?.mode === 'dismissed' && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm composer-blocked-act"
+                onClick={() =>
+                  setBlocker((cur) =>
+                    cur && cur.bind === bindKey
+                      ? { ...cur, mode: cur.draft && cur.digest && (cur.reason === 'box_draft' || cur.reason === 'draft') ? 'draft_card' : 'terminal' }
+                      : cur,
+                  )
+                }
+              >
+                {t('convo.showTerminal')}
+              </button>
+            )}
+            {composerBlock.showTerminalAction && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={openTerminal}>
+                {t('convo.openTerminal')}
+              </button>
+            )}
+          </div>
+        )}
         <AttachStrip
           draft={draft}
           sid={sid}
@@ -6172,11 +6223,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           ref={fieldRef}
           className="composer-input"
           value={draft}
+          disabled={composerDisabled}
           aria-label={t('term.composer')}
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
-          placeholder={placeholder}
+          placeholder={composerDisabled ? '' : placeholder}
           rows={1}
           onChange={(e) => {
             setDraft(e.target.value)
@@ -6302,14 +6354,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 ]
               }}
               button={(open, toggle) => (
-                <button type="button" className="icon-btn" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('composer.more')} title={t('composer.more')}>
+                <button type="button" className="icon-btn" disabled={composerDisabled} aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('composer.more')} title={t('composer.more')}>
                   <Plus size={20} />
                 </button>
               )}
             />
           </span>
           <span className="composer-tools-full">
-          <button type="button" className="icon-btn" onClick={() => fileRef.current?.click()} aria-label={t('term.upload')} title={t('term.upload')}>
+          <button type="button" className="icon-btn" disabled={composerDisabled} onClick={() => fileRef.current?.click()} aria-label={t('term.upload')} title={t('term.upload')}>
             <Paperclip size={18} />
           </button>
           <Menu
@@ -6324,7 +6376,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               { label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) },
             ]}
             button={(open, toggle) => (
-              <button type="button" className="icon-btn composer-history-btn" aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
+              <button type="button" className="icon-btn composer-history-btn" disabled={composerDisabled} aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
                 <History size={18} />
               </button>
             )}
@@ -6332,6 +6384,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           <button
             type="button"
             className="icon-btn composer-slash-btn"
+            disabled={composerDisabled}
             aria-haspopup="listbox"
             aria-expanded={completion.open && draft.trimStart().startsWith('/')}
             onMouseDown={(e) => e.preventDefault()} // (the box keeps the focus, and the list open)
@@ -6376,8 +6429,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
             </span>
           )}
-          <ComposerModelSlot shown={!(waits && agent?.status === 'blocked') && !askHides && !panelOpen} />
-          <MicButton dictation={dictation} isTouch={isTouch} />
+          <ComposerModelSlot shown={!(waits && agent?.status === 'blocked') && !askHides && !panelOpen && !composerDisabled} />
+          <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
           {(() => {
             const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
             const tipPlan = resolveComposerSendTips({

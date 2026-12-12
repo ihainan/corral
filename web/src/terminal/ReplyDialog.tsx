@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, promptRegion, question, splitAskedBlock, textCols } from './menu'
+import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
@@ -26,6 +26,21 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
+
+function escLabelKey(action: EscAction): 'convo.pressEscBack' | 'convo.pressEscSkip' | 'convo.pressEscCancel' | 'convo.pressEscDismiss' | 'convo.pressEsc' {
+  switch (action) {
+    case 'back':
+      return 'convo.pressEscBack'
+    case 'skip':
+      return 'convo.pressEscSkip'
+    case 'cancel':
+      return 'convo.pressEscCancel'
+    case 'dismiss':
+      return 'convo.pressEscDismiss'
+    default:
+      return 'convo.pressEsc'
+  }
+}
 
 interface Screen {
   text: string
@@ -459,10 +474,13 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
-  const q = asked ? asked.question : dv ? dv.title : screen ? question(screen.text) : ''
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
   const block = screen ? promptBlock(screen.text) : null
+  const q = asked ? asked.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
+  const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, agent.agent)
+  const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
+  const escAction = screen ? escActionOf(screen.text) : 'reject'
   const questionOnly = !!screen && folds(screen)
   // (A Codex question: the person's own words as "None of the above"'s, or as
   // a note to the choice clicked — as in the chat's card, codexAnswer.ts.)
@@ -534,8 +552,21 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
+          {opts.length > 0 && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} />}
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
-          {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
+          {termOnlyReason && (
+            <div className="convo-ask-conflict" role="note">
+              <p className="convo-ask-conflict-text">{t(termOnlyReason === 'relogin' ? 'convo.startupReloginTerminal' : 'convo.startupSetupTerminal')}</p>
+              {openTerminal && (
+                <div className="convo-ask-conflict-actions">
+                  <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                    {t('reply.answerInTerminal')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {(opts.length === 0 || screenOpen || (!block && !asked && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading} style={{ '--cols': screenColsOf(dialogLines) } as CSSProperties}>
                 {screen ? (dialogLines.length ? <ScreenText lines={dialogLines} /> : t('reply.blank')) : t('common.loading')}
@@ -627,44 +658,50 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               })}
             </div>
           )}
-          <form
-            className="reply-text"
-            onSubmit={
-              cxq
-                ? (e) => {
-                    e.preventDefault()
-                    if (!busy && cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
-                  }
-                : submit
-            }
-          >
-            <input
-              className="input"
-              value={text}
-              maxLength={2000}
-              disabled={cxStuck || busy}
-              placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
-              aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
-              autoCapitalize="none"
-              autoCorrect="off"
-              onChange={(e) => setText(normalizeInlineText(e.target.value))}
-              data-touch-nofocus
-            />
-            {!(cxq && !cxOther) && (
-              <button className="btn btn-primary" disabled={!screen || busy || cxStuck || !cleanText}>
-                {t('reply.send')}
+          {!nonToolStartup && (
+            <form
+              className="reply-text"
+              onSubmit={
+                cxq
+                  ? (e) => {
+                      e.preventDefault()
+                      if (!busy && cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
+                    }
+                  : submit
+              }
+            >
+              <input
+                className="input"
+                value={text}
+                maxLength={2000}
+                disabled={cxStuck || busy}
+                placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
+                aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
+                autoCapitalize="none"
+                autoCorrect="off"
+                onChange={(e) => setText(normalizeInlineText(e.target.value))}
+                data-touch-nofocus
+              />
+              {!(cxq && !cxOther) && (
+                <button className="btn btn-primary" disabled={!screen || busy || cxStuck || !cleanText}>
+                  {t('reply.send')}
+                </button>
+              )}
+            </form>
+          )}
+          {!nonToolStartup && cxq && cxWords && <p className="reply-desc">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
+          <div className="reply-keys">
+            {!termOnlyReason && (
+              <button type="button" className={'btn btn-ghost btn-sm' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
+                {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'reply.enter')}
               </button>
             )}
-          </form>
-          {cxq && cxWords && <p className="reply-desc">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
-          <div className="reply-keys">
-            <button type="button" className={'btn btn-ghost btn-sm' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
-              {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'reply.enter')}
-            </button>
-            <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-              {t('reply.esc')}
-            </button>
-            {opts.length > 0 && (block || questionOnly) && (
+            {!termOnlyReason && escAction !== 'none' && !(nonToolStartup && opts.length > 0 && escAction === 'reject') && (
+              <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
+                {escAction !== 'reject' ? t(escLabelKey(escAction)) : t('reply.esc')}
+              </button>
+            )}
+            {opts.length > 0 && (block || asked || questionOnly) && (
               <button type="button" className="btn btn-ghost btn-sm reply-show" aria-expanded={screenOpen} onClick={() => setScreenOpen((v) => !v)}>
                 {t(screenOpen ? 'reply.hideScreen' : 'reply.showScreen')}
               </button>
@@ -1246,7 +1283,7 @@ export function InlineReply({
     !failed &&
     sent === null &&
     opts.length === 0 &&
-    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter submit|esc dismiss/i.test(screen.text)
+    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)
   const [paintGaveUp, setPaintGaveUp] = useState(false)
   const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
@@ -1462,7 +1499,10 @@ export function InlineReply({
       </div>
     )
   }
-  const q = cx ? cx.question : dv ? dv.title : screen ? question(screen.text) : ''
+  const q = cx ? cx.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
+  const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, target.agent)
+  const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
+  const escAction = screen ? escActionOf(screen.text) : 'reject'
   const shownQ = block?.agent
     ? formatScreenSubagentHeading(block, t)
     : (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run'
@@ -1504,8 +1544,20 @@ export function InlineReply({
       )}
       {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
       {dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
+      {termOnlyReason && (
+        <div className="convo-ask-conflict" role="note">
+          <p className="convo-ask-conflict-text">{t(termOnlyReason === 'relogin' ? 'convo.startupReloginTerminal' : 'convo.startupSetupTerminal')}</p>
+          {showTerminal && (
+            <div className="convo-ask-conflict-actions">
+              <button type="button" className="btn btn-sm convo-ask-act" onClick={() => showTerminal()}>
+                {t('reply.answerInTerminal')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
-      {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
+      {!termOnlyReason && ((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
       {!failed && hookHint}
       {failed ? (
         <LoadError onRetry={() => void load()} />
@@ -1573,7 +1625,7 @@ export function InlineReply({
                 />
               )
             }
-            if (dv) return null
+            if (dv || nonToolStartup) return null
             return (
               <form
                 className="convo-ask-text"
@@ -1630,15 +1682,15 @@ export function InlineReply({
                   {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
                 </button>
               )}
-              {opts.length === 0 && (
+              {opts.length === 0 && !termOnlyReason && (
                 <button type="button" className={'btn btn-ghost btn-sm convo-ask-act' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
                   {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'convo.pressEnter')}
                 </button>
               )}
-              {opts.length === 0 && (
-                // (With choices, the last one says no, and Esc does too.)
+              {opts.length === 0 && !termOnlyReason && escAction !== 'none' && (
+                // (With choices, the last one says no, and Esc does too; without choices, label Esc by the menu footer's real meaning.)
                 <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-                  {t('convo.pressEsc')}
+                  {t(escLabelKey(escAction))}
                 </button>
               )}
             </div>

@@ -5372,6 +5372,62 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 @media (pointer: coarse) {
   .composer-readonly-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
 }
+/* Disabled composer state with live status bar (starting, locating, waiting, exited). */
+.composer-box.is-disabled {
+  background: var(--term-chrome);
+  border-color: var(--term-line);
+}
+.term-root.light .convo-dock .composer-box.is-disabled {
+  background: var(--term-chrome);
+  border-color: var(--term-line);
+  box-shadow: none;
+}
+.term-root.dark .convo-dock .composer-box.is-disabled {
+  background: var(--term-chrome);
+  border-color: var(--term-line);
+  box-shadow: none;
+}
+.composer.is-disabled.is-empty-draft .composer-input,
+.composer.is-disabled.is-empty-draft .composer-tools {
+  display: none;
+}
+.composer-input:disabled {
+  color: var(--term-fg-3);
+  cursor: not-allowed;
+  opacity: 0.78;
+}
+.composer-blocked-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0;
+  padding: 10px 12px;
+  color: var(--term-fg-2);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.composer.is-disabled:not(.is-empty-draft) .composer-blocked-bar {
+  border-bottom: 1px solid var(--term-line);
+}
+.composer-blocked-dot {
+  flex: none; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--term-fg-3);
+}
+.composer-blocked-bar.is-progress .composer-blocked-dot { background: var(--term-accent-text); }
+.composer-blocked-bar.is-waiting .composer-blocked-dot { background: var(--term-warn, var(--term-accent-text)); }
+.composer-blocked-bar.is-error .composer-blocked-dot { background: var(--term-danger-text); }
+.composer-blocked-dot.is-pulse { animation: composer-blocked-pulse 1.4s ease-in-out infinite; }
+@keyframes composer-blocked-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-blocked-dot.is-pulse { animation: none; }
+}
+.composer-blocked-text { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.composer-blocked-act { flex: none; white-space: nowrap; min-height: 32px; padding: 4px 10px; }
+.composer-blocked-act:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .composer-blocked-act { position: relative; min-height: 32px; }
+  .composer-blocked-act::after { content: ''; position: absolute; inset: -6px -4px; }
+}
 .convo-shell-code { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 
 /* Voice dictation: mic button in composer toolbar, status bar above composer box,

@@ -1050,16 +1050,19 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 }
 
 var (
-	reClaudeToolHeadLine  = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
-	reClaudeSubagentLine  = regexp.MustCompile(`(?i)\s+·\s+from the .+? agent$`)
-	reClaudePermCueLine   = regexp.MustCompile(`(?i)(?:^do you want to (?:proceed|make this edit|create|overwrite|run|allow)\b|^would you like to proceed\??$|^ready to code\??$|^exit plan mode\??$|claude code can['’]t be sure|claude code will automatically (?:deny|block)|^↑\s+[0-9]+\s+more\s+lines?$|\btab to amend\b)`)
-	reClaudeTrustHeadLine = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|the contents|the files|this project|this workspace)\b|quick safety check|is this a project you created or one you trust|信任此文件夹|信任这个项目)`)
-	reClaudeTrustOptLine  = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|this project|this workspace)\b|^no,\s*exit\b|^yes,\s*i trust\b|信任此文件夹|退出)`)
-	reClaudeExitHeadLine  = regexp.MustCompile(`(?i)^(?:are you sure you want to (?:exit|quit|leave)(?:\s+claude(?:\s+code)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$`)
-	reClaudeExitOptLine   = regexp.MustCompile(`(?i)^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b`)
-	reClaudeSlashMenuHead = regexp.MustCompile(`(?i)^(?:select model|switch model|choose model|select theme|choose the text style|select output style|resume session|select session|choose a session|settings|configuration|manage permissions|permissions|select effort|fast mode|choose how claude should\b)`)
-	reClaudePermOptScope  = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|allow all edits)\b`)
-	reClaudeOnboarding    = regexp.MustCompile(`(?i)^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b`)
+	reClaudeToolHeadLine   = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
+	reClaudeSubagentLine   = regexp.MustCompile(`(?i)\s+·\s+from the .+? agent$`)
+	reClaudePermCueLine    = regexp.MustCompile(`(?i)(?:^do you want to (?:proceed|make this edit|create|overwrite|run|allow)\b|^would you like to proceed\??$|^ready to code\??$|^exit plan mode\??$|claude code can['’]t be sure|claude code will automatically (?:deny|block)|^↑\s+[0-9]+\s+more\s+lines?$|\btab to amend\b)`)
+	reClaudeTrustHeadLine  = regexp.MustCompile(`(?i)(?:\btrust (?:this folder|the contents|the files|this project|this workspace)\b|quick safety check|is this a project you created or one you trust|信任此文件夹|信任这个项目)`)
+	reClaudeWorkspaceHead  = regexp.MustCompile(`(?i)^(?:accessing\s+workspace|folder\s+access):?$`)
+	reClaudeTrustChoiceOpt = regexp.MustCompile(`(?i)(?:\btrust\s+(?:this\s+folder|this\s+project|this\s+workspace|and\s+continue)\b|^yes,\s*i\s+trust\b|信任此文件夹)`)
+	reClaudeTrustExitOpt   = regexp.MustCompile(`(?i)(?:^(?:no,\s*)?(?:exit|quit)\b|不信任.*退出|退出)`)
+	reClaudeTrustFooter    = regexp.MustCompile(`(?i)(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc\s+(?:to\s+)?(?:cancel|back|skip)|↑/?↓\s+(?:to\s+)?navigate)`)
+	reClaudeExitHeadLine   = regexp.MustCompile(`(?i)^(?:are you sure you want to (?:exit|quit|leave)(?:\s+claude(?:\s+code)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$`)
+	reClaudeExitOptLine    = regexp.MustCompile(`(?i)^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b`)
+	reClaudeSlashMenuHead  = regexp.MustCompile(`(?i)^(?:select model|switch model|choose model|select theme|choose the text style|select output style|resume session|select session|choose a session|settings|configuration|manage permissions|permissions|select effort|fast mode|choose how claude should\b)`)
+	reClaudePermOptScope   = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|allow all edits)\b`)
+	reClaudeOnboarding     = regexp.MustCompile(`(?i)^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b`)
 )
 
 // isClaudeNonToolMenu reports whether rawScreen shows an explicitly recognized
@@ -1108,7 +1111,11 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 	// own header above the menu (stopping at a solid horizontal rule, box top,
 	// or assistant/tool bullet so earlier scrollback cannot spoof a header).
 	firstOptIdx := -1
-	if len(menu.Options) > 0 {
+	if menu.Kind == "cursor" {
+		if menu.MenuTop > 0 && menu.MenuTop < len(rawLines) {
+			firstOptIdx = menu.MenuTop
+		}
+	} else if len(menu.Options) > 0 {
 		firstLbl := strings.TrimSpace(menu.Options[0].Label)
 		for i := len(rawLines) - 1; i >= 0; i-- {
 			l := strings.TrimSpace(strings.Trim(rawLines[i], "│|"))
@@ -1155,22 +1162,30 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 			return false
 		}
 	}
+	hasConfirmCancelFooter := false
 	for j := firstOptIdx; j < len(rawLines); j++ {
 		t := strings.TrimSpace(strings.Trim(rawLines[j], " \t│|"))
 		if reClaudePermCueLine.MatchString(t) {
 			return false
 		}
+		if reClaudeTrustFooter.MatchString(t) {
+			hasConfirmCancelFooter = true
+		}
 	}
 	var waitChoices []waitChoice
-	hasTrustOpt := false
+	hasTrustChoice := false
+	hasTrustExit := false
 	hasExitOpt := false
 	for i, opt := range menu.Options {
 		lbl := strings.TrimSpace(opt.Label)
 		if reClaudePermOptScope.MatchString(lbl) {
 			return false
 		}
-		if reClaudeTrustOptLine.MatchString(lbl) {
-			hasTrustOpt = true
+		if reClaudeTrustChoiceOpt.MatchString(lbl) {
+			hasTrustChoice = true
+		}
+		if reClaudeTrustExitOpt.MatchString(lbl) {
+			hasTrustExit = true
 		}
 		if reClaudeExitOptLine.MatchString(lbl) {
 			hasExitOpt = true
@@ -1179,11 +1194,22 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 	}
 
 	// Positive classification of known non-tool Claude Code menus:
-	// 1. Folder / workspace trust dialog.
-	for _, l := range hdrLines {
-		if reClaudeTrustHeadLine.MatchString(l) && hasTrustOpt {
-			return true
+	// 1. Folder / workspace trust dialog (structural: "Accessing workspace:" or
+	//    known trust question header, both trust-folder and exit choices, and a
+	//    confirm/cancel footer — never bound to a single English phrasing).
+	hasTrustHeader := false
+	for i, l := range hdrLines {
+		if reClaudeWorkspaceHead.MatchString(l) || reClaudeTrustHeadLine.MatchString(l) {
+			hasTrustHeader = true
+			break
 		}
+		if i > 0 && reClaudeTrustHeadLine.MatchString(hdrLines[i-1]+" "+l) {
+			hasTrustHeader = true
+			break
+		}
+	}
+	if hasTrustHeader && hasTrustChoice && hasTrustExit && hasConfirmCancelFooter && len(menu.Options) >= 2 && len(menu.Options) <= 4 {
+		return true
 	}
 	// 2. CLI update available prompt.
 	if isStartupUpdatePrompt(hdrLines, waitChoices) {
