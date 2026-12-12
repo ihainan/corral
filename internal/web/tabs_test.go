@@ -223,9 +223,17 @@ func TestRestoreAfterRestart(t *testing.T) {
 	if snap := sess.Snapshot(); snap.Cols != 132 || snap.Rows != 40 || snap.IdleSince.Unix() != byName["work"].IdleSince {
 		t.Errorf("size or unattended time not kept: %+v, recorded %+v", snap, byName["work"])
 	}
-	// Attached only: no command that makes a session or a shell.
+	// Attached only: no command that makes a session or a shell. The shared
+	// login-PATH prefix reads $SHELL to resolve PATH; that is not a shell
+	// session, so it is cut off before checking.
 	for _, c := range srv.Commands()[execsBefore:] {
-		if strings.Contains(c, "new-session") || strings.Contains(c, "SHELL") {
+		body := c
+		if i := strings.LastIndex(body, "__CORRAL_PATH_END_"); i >= 0 {
+			if j := strings.Index(body[i:], "\nfi\n"); j >= 0 {
+				body = body[i+j:]
+			}
+		}
+		if strings.Contains(body, "new-session") || strings.Contains(body, "SHELL") {
 			t.Errorf("ran %s", c)
 		}
 	}

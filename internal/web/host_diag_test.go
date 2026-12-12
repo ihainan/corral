@@ -966,8 +966,8 @@ func TestHostProbePreservesLegacyCacheOnFailure(t *testing.T) {
 	r = alice.do("POST", "/api/hosts/"+strconv.FormatInt(hostID, 10)+"/probe", nil)
 	mustStatus(t, r, http.StatusOK, "probe failing empty output")
 	pj := r.json()
-	if pj["ok"] != false || pj["stage"] != "probe" || pj["reason"] != "failed" {
-		t.Fatalf("expected ok=false stage=probe reason=failed, got %v", pj)
+	if pj["ok"] != false || pj["stage"] != "probe" || pj["reason"] != "exec_failed" || pj["probe_reason"] != "exec_failed" {
+		t.Fatalf("expected ok=false stage=probe reason=exec_failed, got %v", pj)
 	}
 	hostAfter := pj["host"].(map[string]any)
 	capsAfter := hostAfter["capabilities"].(map[string]any)

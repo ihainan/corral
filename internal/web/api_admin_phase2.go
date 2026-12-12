@@ -31,6 +31,10 @@ type adminUserDetailView struct {
 	HostCount      int                   `json:"host_count"`
 	RecordingCount int                   `json:"recording_count"`
 	OpenSessions   int                   `json:"open_sessions"`
+	ActiveLogins   int                   `json:"active_logins"`
+	ActiveTokens   int                   `json:"active_tokens"`
+	OpenForwards   int                   `json:"open_forwards"`
+	OpenCode       int                   `json:"open_code"`
 	Sessions       []adminSessionView    `json:"sessions"`
 	RecentAudit    []*store.AuditEntry   `json:"recent_audit"`
 }
@@ -81,6 +85,18 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	activeLogins, err := s.store.CountUserLogins(r.Context(), u.ID, s.auth.LoginRule())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	activeTokens, err := s.store.CountActivePersonalAccessTokens(r.Context(), u.ID)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	openForwards := s.countUserForwards(u.ID)
+	openCode := s.countUserCode(u.ID)
 
 	active := s.terms.ActiveAll()
 	sessions := make([]adminSessionView, 0)
@@ -146,6 +162,10 @@ func (s *Server) apiAdminGetUser(w http.ResponseWriter, r *http.Request) {
 		HostCount:      hostCount,
 		RecordingCount: recCount,
 		OpenSessions:   len(sessions),
+		ActiveLogins:   activeLogins,
+		ActiveTokens:   activeTokens,
+		OpenForwards:   openForwards,
+		OpenCode:       openCode,
 		Sessions:       sessions,
 		RecentAudit:    recentAudit,
 	})

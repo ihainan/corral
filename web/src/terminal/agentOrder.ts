@@ -282,8 +282,11 @@ const hasBgRunning = (r: ConvoListRow) =>
 const working = (r: ConvoListRow) =>
   !isLiveBlocked(r) && !isStaleBlocked(r) && !isDone(r) && (groupStatus(r) === 'working' || hasBgRunning(r))
 export const isWorkingRow = working
+export const isWaitingForUserRow = (r: ConvoListRow): boolean => isLiveBlocked(r) || isStaleBlocked(r)
+export const isUnseenDoneRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
+  !isWaitingForUserRow(r) && isDone(r) && !isLiveSubagent(r, liveKeys)
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
-  isLiveBlocked(r) || isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveKeys))
+  isWaitingForUserRow(r) || isUnseenDoneRow(r, liveKeys)
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
 
 // Group header count: for status buckets where a parent tree may pull idle/other

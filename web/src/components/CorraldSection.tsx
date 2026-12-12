@@ -62,11 +62,13 @@ export function CorraldSection({
   hostId,
   hostName,
   embedded = false,
+  disabled = false,
   onRunningChange,
 }: {
   hostId: number
   hostName: string
   embedded?: boolean
+  disabled?: boolean
   onRunningChange?: (running: boolean) => void
 }) {
   const toast = useToast()
@@ -359,7 +361,7 @@ export function CorraldSection({
                   key={act}
                   type="button"
                   className="corrald-btn is-primary"
-                  disabled={busy}
+                  disabled={busy || disabled}
                   onClick={() => {
                     setInstallFailed(null)
                     setConsentOpen('enable')
@@ -371,25 +373,25 @@ export function CorraldSection({
               )
             case 'cancel':
               return (
-                <button key={act} type="button" className="corrald-btn" disabled={cancelling} onClick={() => void doCancel()}>
+                <button key={act} type="button" className="corrald-btn" disabled={cancelling || disabled} onClick={() => void doCancel()}>
                   {t('common.cancel')}
                 </button>
               )
             case 'pause':
               return (
-                <button key={act} type="button" className="corrald-btn" disabled={busy} onClick={() => void runAction(() => pauseHostCorrald(hostId))}>
+                <button key={act} type="button" className="corrald-btn" disabled={busy || disabled} onClick={() => void runAction(() => pauseHostCorrald(hostId))}>
                   {t('corrald.pause')}
                 </button>
               )
             case 'resume':
               return (
-                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy} onClick={() => void runAction(() => resumeHostCorrald(hostId))}>
+                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy || disabled} onClick={() => void runAction(() => resumeHostCorrald(hostId))}>
                   {t('corrald.resume')}
                 </button>
               )
             case 'retry':
               return (
-                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy} onClick={() => void runAction(() => retryHostCorrald(hostId))}>
+                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy || disabled} onClick={() => void runAction(() => retryHostCorrald(hostId))}>
                   {t('common.retry')}
                 </button>
               )
@@ -399,7 +401,7 @@ export function CorraldSection({
                   key={act}
                   type="button"
                   className="corrald-btn is-primary"
-                  disabled={busy}
+                  disabled={busy || disabled}
                   onClick={() => {
                     setInstallFailed(null)
                     setConsentOpen('rebind')
@@ -410,7 +412,7 @@ export function CorraldSection({
               )
             case 'replace_gateway':
               return (
-                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy} onClick={doReplaceGateway}>
+                <button key={act} type="button" className="corrald-btn is-primary" disabled={busy || disabled} onClick={doReplaceGateway}>
                   {t('corrald.replaceGateway')}
                 </button>
               )

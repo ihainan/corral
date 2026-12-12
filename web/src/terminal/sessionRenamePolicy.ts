@@ -73,6 +73,58 @@ export function tmuxNormalizedPreview(name: string): string | null {
   return normalizeTmuxName(name)
 }
 
+export interface NewSessionNameFeedback {
+  ruleHintKey: 'picker.nameRule.herdrOnly' | 'picker.nameRule.tmuxOnly' | 'picker.nameRule.both' | null
+  tmuxPreview: string | null
+  tmuxError: SessionNameError
+  herdrError: SessionNameError
+  // True when both tmux and herdr are offered and the typed name is valid for tmux only.
+  tmuxOnlyCompatible: boolean
+}
+
+// Evaluates real-time naming rules and compatibility feedback for OpenPicker's
+// shared new-session name input (D17) so users see tmux vs herdr differences
+// before clicking a session type.
+export function evaluateNewSessionName(
+  raw: string,
+  opts: { hasTmux: boolean; hasHerdr: boolean; focusKind?: 'herdr_new' | 'tmux_new' | null },
+): NewSessionNameFeedback {
+  const { hasTmux, hasHerdr, focusKind = null } = opts
+  let ruleHintKey: NewSessionNameFeedback['ruleHintKey'] = null
+  if (hasHerdr && !hasTmux) {
+    ruleHintKey = 'picker.nameRule.herdrOnly'
+  } else if (hasTmux && !hasHerdr) {
+    ruleHintKey = 'picker.nameRule.tmuxOnly'
+  } else if (hasTmux && hasHerdr) {
+    ruleHintKey =
+      focusKind === 'herdr_new'
+        ? 'picker.nameRule.herdrOnly'
+        : focusKind === 'tmux_new'
+          ? 'picker.nameRule.tmuxOnly'
+          : 'picker.nameRule.both'
+  }
+  if (!raw) {
+    return {
+      ruleHintKey,
+      tmuxPreview: null,
+      tmuxError: '',
+      herdrError: '',
+      tmuxOnlyCompatible: false,
+    }
+  }
+  const tmuxError = hasTmux ? validateTmuxSessionName(raw) : ''
+  const herdrError = hasHerdr ? validateMuxSessionName(raw) : ''
+  const tmuxPreview = hasTmux && !tmuxError ? tmuxNormalizedPreview(raw) : null
+  const tmuxOnlyCompatible = hasTmux && hasHerdr && !tmuxError && !!herdrError
+  return {
+    ruleHintKey,
+    tmuxPreview,
+    tmuxError,
+    herdrError,
+    tmuxOnlyCompatible,
+  }
+}
+
 export function isDuplicateMuxName(kind: 'tmux' | 'herdr', name: string, existing: readonly string[]): boolean {
   const target = normalizeMuxName(kind, name)
   if (kind === 'tmux') {

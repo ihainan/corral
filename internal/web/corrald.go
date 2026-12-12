@@ -15,6 +15,7 @@ import (
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 type webSSHProvider struct {
@@ -404,6 +405,51 @@ func (s *Server) apiGetHostCorrald(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// checkCorraldSSHPrecondition verifies synchronously before launching an
+// asynchronous corrald install/retry/update that the gateway either has an
+// active SSH terminal session for this host or can dial it using stored
+// credentials and a pinned host key. Otherwise it writes a clear 409 response
+// instead of failing asynchronously with a misleading "disconnected" error (B51).
+func (s *Server) checkCorraldSSHPrecondition(ctx context.Context, w http.ResponseWriter, ownerID int64, h *store.Host) bool {
+	if h == nil {
+		writeError(w, http.StatusNotFound, "not_found", "no such host")
+		return false
+	}
+	cfg := hostConfig(h)
+	for _, rs := range s.terms.Running(ownerID, h.ID) {
+		if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
+			return true
+		}
+	}
+	if h.Auth == store.AuthAsk {
+		writeError(w, http.StatusConflict, "corrald_needs_session", "open a terminal session on this host first, or switch to key authentication")
+		return false
+	}
+	if h.CredentialID == nil {
+		writeError(w, http.StatusConflict, "credential_missing", "this host has no saved credential; edit the host")
+		return false
+	}
+	if _, _, err := s.openCredential(ctx, ownerID, *h.CredentialID); err != nil {
+		if errors.Is(err, vault.ErrDecrypt) {
+			writeError(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it")
+			return false
+		}
+		writeError(w, http.StatusConflict, "corrald_needs_session", "open a terminal session on this host first")
+		return false
+	}
+	if _, err := s.store.HostKey(ctx, ownerID, h.ID); err != nil {
+		writeError(w, http.StatusConflict, "corrald_needs_session", "open a terminal session on this host first to verify its host key")
+		return false
+	}
+	if h.JumpHostID != nil {
+		if _, _, err := s.jumpTarget(ctx, h); err != nil {
+			writeError(w, http.StatusConflict, "corrald_needs_session", "open a terminal session on this host first")
+			return false
+		}
+	}
+	return true
+}
+
 // POST /api/hosts/{id}/corrald/install
 func (s *Server) apiInstallHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if s.corrald == nil || !s.corrald.Available() {
@@ -425,6 +471,9 @@ func (s *Server) apiInstallHostCorrald(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := currentUser(r)
+	if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
+		return
+	}
 	op, err := s.corrald.StartInstall(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), b.Rebind)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
@@ -538,6 +587,11 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := currentUser(r)
+	if b.Replace || !s.corrald.IsOnlineForUpdate(r.Context(), u.ID, h.ID) {
+		if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
+			return
+		}
+	}
 	op, err := s.corrald.StartUpdateWithBase(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), strings.TrimSpace(b.BaseManifestHash), b.Replace)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
@@ -558,6 +612,9 @@ func (s *Server) apiRetryHostCorrald(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
+	if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
+		return
+	}
 	op, err := s.corrald.Retry(r.Context(), u.ID, h.ID, u.Username)
 	if err != nil {
 		s.writeCorraldError(w, r, err)

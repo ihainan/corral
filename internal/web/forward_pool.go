@@ -559,6 +559,38 @@ func (s *Server) closeUserForwards(userID int64) int {
 		func(ownerID, _ int64) bool { return ownerID == userID })
 }
 
+// countUserForwards returns the number of active port-forward sessions/connections
+// associated with userID (owned or currently in use).
+func (s *Server) countUserForwards(userID int64) int {
+	if s.fwd == nil {
+		return 0
+	}
+	f := s.fwd
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seen := map[string]struct{}{}
+	for _, g := range f.grants {
+		if g.userID == userID || g.ownerID == userID {
+			seen[g.forwardID] = struct{}{}
+		}
+	}
+	for st := range f.streams {
+		if st.userID == userID || st.ownerID == userID {
+			seen[st.forwardID] = struct{}{}
+		}
+	}
+	if len(seen) > 0 {
+		return len(seen)
+	}
+	n := 0
+	for k := range f.conns {
+		if k[0] == userID {
+			n++
+		}
+	}
+	return n
+}
+
 // closeHostForwards ends forwarding to a deleted host. Its forwards are
 // removed by the database (cascade).
 func (s *Server) closeHostForwards(userID, hostID int64) {

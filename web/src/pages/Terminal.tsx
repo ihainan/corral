@@ -54,7 +54,7 @@ import { PortsDialog, openForward } from '../terminal/PortsDialog'
 import { FilesDialog } from '../terminal/FilesDialog'
 import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
-import { agentsAddress, onOpenRequest, takeTabs } from '../notifyopen'
+import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
@@ -282,6 +282,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const lastWheelHintRef = useRef(0)
   const lastKey = useRef(0)
   const [status, setStatus] = useState<Status>('connecting')
+  const [wsProxyHint, setWsProxyHint] = useState(false)
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
   const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
@@ -424,11 +425,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const q = new URLSearchParams(location.search)
     return watch || q.get('convo') === '1' ? null : q.get('pane')
   })
-  // Tried again with the next summary if herdr did not take it (busy, the
+  // Tried again with the next summary if herdr/tmux did not take it (busy, the
   // connection gone meanwhile), a few times.
   const paneTries = useRef<{ pane: string; n: number; busy: boolean }>({ pane: '', n: 0, busy: false })
   useEffect(() => {
-    if (!wantPane || !herdr || !herdrFresh || status !== 'open') return
+    if (!wantPane || status !== 'open') return
+    const mux = herdr && herdrFresh ? 'herdr' : tmuxMeta && tmuxFresh ? 'tmux' : null
+    if (!mux) return
+    const sum = mux === 'herdr' ? herdr! : tmuxMeta!
     const pane = wantPane
     const tr = paneTries.current.pane === pane ? paneTries.current : (paneTries.current = { pane, n: 0, busy: false })
     if (tr.busy) return
@@ -436,16 +440,31 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       setWantPane((cur) => (cur === pane ? null : cur))
       dropParam(id, 'pane', pane)
     }
-    // (Closed since: nothing to go to.)
-    if (!herdr.workspaces.some((w) => w.agents.some((a) => a.pane_id === pane))) return done()
-    // Given up for now; the address keeps it (a reload tries again).
-    if (tr.n >= 3) return setWantPane((cur) => (cur === pane ? null : cur))
+    const fail = (drop: boolean) => {
+      setWantPane((cur) => (cur === pane ? null : cur))
+      if (drop) dropParam(id, 'pane', pane)
+      toast(t('term.paneFocusFailed'), true)
+    }
+    if (sum.focused_pane === pane) return done()
+    // (Closed since: nothing to go to; inform the user rather than silently dropping.)
+    if (mux === 'herdr' && !sum.workspaces.some((w) => w.agents.some((a) => a.pane_id === pane))) return fail(true)
+    if (mux === 'tmux' && !/^%\d+$/.test(pane)) return fail(true)
+    // Given up for now; the address keeps it (a reload tries again) and the user is notified.
+    if (tr.n >= 3) return fail(false)
     tr.n++
     tr.busy = true
-    api('POST', `/api/sessions/${id}/herdr`, { action: 'focus_pane', target: pane })
-      .then(done, () => {})
+    const req =
+      mux === 'herdr'
+        ? api('POST', `/api/sessions/${id}/herdr`, { action: 'focus_pane', target: pane })
+        : api('POST', `/api/sessions/${id}/tmux/focus-pane`, { pane })
+    req
+      .then(done, (e) => {
+        if (e instanceof ApiError && (e.code === 'pane_missing' || e.code === 'pane_other_session' || e.code === 'bad_request' || e.code === 'not_tmux')) {
+          fail(true)
+        }
+      })
       .finally(() => (tr.busy = false))
-  }, [wantPane, herdr, herdrFresh, status, id])
+  }, [wantPane, herdr, herdrFresh, tmuxMeta, tmuxFresh, status, id, toast])
   // A pane not (yet) seen waiting gets a while: the summary shown may be one
   // from before the connection came back. Each new summary looks again.
   const replyGiveUp = useRef<{ pane: string; timer: number } | null>(null)
@@ -503,21 +522,42 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
     return () => takeTabs(null)
   }, [tabs, watch])
-  // Agents seen here for the first time: alerts are offered for this device
-  // (when the browser has not been asked yet; see offerAlerts).
-  const hasAgents = !!herdr?.workspaces.some((w) => w.agents.length > 0)
+  // Agents seen here for the first time (herdr or tmux): alerts are offered for
+  // this device (when the browser has not been asked yet, or iOS needs Home Screen).
+  const hasAgents =
+    !!herdr?.workspaces.some((w) => w.agents.length > 0) ||
+    !!tmuxMeta?.workspaces.some((w) => w.agents.length > 0)
   useEffect(() => {
     if (!hasAgents || !active || watch) return
-    void offerAlerts((ask) =>
-      toast(t('push.offer'), false, {
-        label: t('push.offerAction'),
-        run: () =>
-          void ask()
-            .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
-            .catch(() => toast(t('push.failed'), true)),
-      }),
+    void offerAlerts(
+      (ask) =>
+        toast(t('push.offer'), false, {
+          label: t('push.offerAction'),
+          run: () =>
+            void ask()
+              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+              .catch(() => toast(t('push.failed'), true)),
+        }),
+      () => toast(t('push.needsHomeScreen')),
     )
   }, [hasAgents, active, watch, toast])
+  // Show failure reason when a quick-approval action from a push notification failed and opened this page.
+  useEffect(() => {
+    if (watch) return
+    const check = () => {
+      const errKey = consumeAlertAnswerError()
+      if (errKey) toast(t(errKey), true)
+    }
+    check()
+    const offErr = onAlertAnswerError((errKey) => toast(t(errKey), true))
+    const offOpen = onOpenRequest(check)
+    const offNav = onNavigate(check)
+    return () => {
+      offErr()
+      offOpen()
+      offNav()
+    }
+  }, [id, watch, toast])
   // A notification tapped while this page is open already.
   useEffect(() => {
     if (watch) return
@@ -557,6 +597,27 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setFilesReveal(undefined)
     setFilesOpen(true)
   }
+  useEffect(() => {
+    if (watch || !active || ended) return
+    const checkFilesParam = () => {
+      if (location.pathname !== '/t/' + id) return
+      const q = new URLSearchParams(location.search)
+      if (q.get('files') !== '1') return
+      q.delete('files')
+      const next = q.toString()
+      history.replaceState(history.state, '', location.pathname + (next ? '?' + next : '') + location.hash)
+      filesOpens.current = connRef.current?.isOpen() ? connRef.current.opens : -1
+      setFilesReveal(undefined)
+      setFilesOpen(true)
+    }
+    checkFilesParam()
+    const offNav = onNavigate(checkFilesParam)
+    const offOpen = onOpenRequest(checkFilesParam)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [id, watch, active, ended])
   const code = useCode()
   const refreshCode = code.refresh
   const codeHost = boot.code ? info?.host_id : undefined
@@ -1136,6 +1197,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
       },
       onStatus: setStatus,
+      onWsHandshakeFailed: setWsProxyHint,
       onEnd: setEnd,
       onHostReconnect: (hr) => {
         setHostReconnect(hr)
@@ -3144,9 +3206,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               dictation.toggle()
               return
             }
-            if (e.key === 'Escape' && dictation.busy) {
+            if (e.key === 'Escape' && dictation.handleEscape()) {
               e.preventDefault()
-              dictation.cancel()
               return
             }
             if (completion.onKey(e)) return
@@ -3506,6 +3567,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               hostId: info.host_id,
               hostName: info.host_name,
               hostTarget: hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined,
+              hostVersion: hostMeta?.version,
               level: sessionTier,
               auth: hostMeta?.auth,
               credentialUnreadable: hostMeta?.credential_unreadable,
@@ -3712,6 +3774,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           unsentBytes={inputRejectedNotice.unsentBytes}
           onDismiss={() => setInputRejectedNotice(null)}
         />
+      )}
+      {wsProxyHint && status === 'connecting' && !ended && (
+        <div className="term-paused term-following term-full" role="alert">
+          <span>{t('term.wsProxyHint')}</span>
+          <a
+            className="link-btn"
+            href={t('term.wsProxyDocUrl')}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('term.wsProxyDocLink')}
+          </a>
+          <button type="button" className="link-btn" onClick={() => connRef.current?.retry()}>
+            {t('common.retry')}
+          </button>
+        </div>
       )}
       {status === 'full' && (
         <div className="term-paused term-following term-full" role="alert">
@@ -4009,6 +4087,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           hostName={info.host_name}
           auth={hostMeta?.auth}
           hostTarget={hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined}
+          expectedVersion={hostMeta?.version}
           onInstalled={(st) => {
             if (st.host) {
               setHostMeta(st.host)

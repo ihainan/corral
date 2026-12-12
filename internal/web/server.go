@@ -103,6 +103,8 @@ type Server struct {
 	agyPanes                 sync.Map                                                                  // sessID+"\x00"+pane → bool: herdr panes Corral bound to agy (fallback when herdr omits hp.Agent)
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
+	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
+	recentTestCaps           recentTestCapsCache                                                       // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots                                                                 // opens connecting or asking a host, per user
 	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
 	rec                      *recState                                                                 // recordings being made, and their pruning
@@ -171,9 +173,12 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores            restorer         // sessions open before the restart, being opened again (restore.go)
-	reconnects          reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
-	loginRevokeMu       sync.RWMutex     // orders last-login revocation against Reattach installation
+	restores   restorer         // sessions open before the restart, being opened again (restore.go)
+	reconnects reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
+
+	ssoFailureMu        sync.Mutex
+	ssoLastFailure      *ssoFailureView // latest single sign-on failure for admin troubleshooting (in memory only)
+	loginRevokeMu       sync.RWMutex    // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
 	corrald             *gw.Manager
@@ -260,6 +265,9 @@ func New(d Deps) *Server {
 		s.log.Warn("CORRAL_LOCAL_LOGIN=off: no one can sign in with a password, administrators neither — single sign-on is the only way in")
 	}
 	if s.log != nil {
+		if s.cfg.PublicURL != nil && s.cfg.PublicURL.Scheme == "https" && len(s.cfg.TrustedProxies) == 0 {
+			s.log.Warn("CORRAL_PUBLIC_URL uses https:// without CORRAL_TRUSTED_PROXIES; Corral does not terminate TLS itself, so when running behind a reverse proxy set CORRAL_TRUSTED_PROXIES to the proxy's exact IP or a small dedicated proxy subnet so client IPs are recorded accurately in audit logs and login rate limits are not shared across all users")
+		}
 		for _, p := range config.BroadTrustedProxies(s.cfg.TrustedProxies) {
 			s.log.Warn("CORRAL_TRUSTED_PROXIES includes a broad subnet; clients inside that range can spoof X-Forwarded-For to bypass IP rate limits and forge audit log addresses — restrict it to the reverse proxy's exact IP or a small dedicated proxy subnet", "prefix", p.String())
 		}
@@ -382,6 +390,7 @@ func (s *Server) registerRoutes() {
 	// Public
 	s.handle("GET /api/bootstrap", Public, s.apiBootstrap)
 	s.handle("POST /api/setup", Public, s.apiSetup)
+	s.handle("POST /api/setup/oidc", Public, s.apiSetupOIDC)
 	s.handle("POST /api/login", Public, s.apiLogin)
 	s.handle("POST /api/login/code", Public, s.apiLoginMFA)
 	s.handle("GET /api/auth/oidc/start", Public, s.apiOIDCStart)
@@ -456,6 +465,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/preview", SignedIn, s.apiGetPreview)
 	s.handle("GET /api/sessions/{id}/scrollback", SignedIn, s.apiSessionScrollback)
 	s.handle("GET /api/sessions/{id}/tmux-prefix", SignedIn, s.apiSessionTmuxPrefix)
+	s.handle("POST /api/sessions/{id}/tmux/focus-pane", SignedIn, s.apiSessionTmuxFocusPane)
 	s.handle("POST /api/sessions/{id}/upload", SignedIn, s.apiUpload)
 	s.handle("POST /api/sessions/{id}/herdr", SignedIn, s.apiHerdrAction)
 	s.handle("POST /api/sessions/{id}/herdr/lineage", SignedIn, s.apiHerdrLineage)

@@ -232,41 +232,61 @@ export function summarizeHostDeleteImpact(
 }
 
 export function newSessionChoiceForHost(h: Host): OpenChoice {
-  if (h.persistence === 'herdr') {
-    if (h.capabilities?.herdr !== 'missing') return { kind: 'herdr_new' }
-    if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
-    return { kind: 'shell' }
-  }
-  if (h.persistence === 'tmux') {
-    if (h.capabilities?.tmux !== 'missing') return { kind: 'tmux_new' }
-    if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
-    return { kind: 'shell' }
-  }
   if (h.persistence === 'none') {
     return { kind: 'shell' }
   }
-  if (h.capabilities?.herdr === 'installed') return { kind: 'herdr_new' }
-  if (h.capabilities?.tmux === 'installed') return { kind: 'tmux_new' }
+  const caps = h.capabilities
+  const herdrKnown = caps?.herdr === 'installed' || caps?.herdr === 'missing' || caps?.herdr === 'broken'
+  const tmuxKnown = caps?.tmux === 'installed' || caps?.tmux === 'missing'
+  const herdrUsable = caps?.herdr === 'installed'
+  const tmuxUsable = caps?.tmux === 'installed'
+
+  if (h.persistence === 'herdr') {
+    if (herdrUsable || !herdrKnown) return { kind: 'herdr_new' }
+    if (tmuxUsable) return { kind: 'tmux_new' }
+    if (!tmuxKnown) return { kind: 'auto_new' }
+    return { kind: 'shell' }
+  }
+  if (h.persistence === 'tmux') {
+    if (tmuxUsable || !tmuxKnown) return { kind: 'tmux_new' }
+    if (herdrUsable) return { kind: 'herdr_new' }
+    if (!herdrKnown) return { kind: 'auto_new' }
+    return { kind: 'shell' }
+  }
+  if (herdrUsable) return { kind: 'herdr_new' }
+  if (tmuxUsable) return { kind: 'tmux_new' }
+  if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
   return { kind: 'shell' }
 }
 
 export function newSessionLabelKey(
   choice: OpenChoice,
-): 'hosts.newHerdrSession' | 'hosts.newTmuxSession' | 'hosts.newPlainSession' {
+): 'hosts.newHerdrSession' | 'hosts.newTmuxSession' | 'hosts.newPlainSession' | 'hosts.newSession' {
   if (choice.kind === 'herdr_new' || choice.kind === 'herdr') return 'hosts.newHerdrSession'
   if (choice.kind === 'tmux_new' || choice.kind === 'tmux') return 'hosts.newTmuxSession'
+  if (choice.kind === 'auto_new') return 'hosts.newSession'
   return 'hosts.newPlainSession'
 }
 
 // One-shot handoff so HostsPage can toast + highlight a newly added host (065).
 let justAddedHost: Host | null = null
+let justAddedHostKeyNotPinned = false
 export function rememberJustAddedHost(h: Host) {
   justAddedHost = h
+  justAddedHostKeyNotPinned = false
+}
+export function rememberJustAddedHostKeyNotPinned() {
+  justAddedHostKeyNotPinned = true
 }
 export function consumeJustAddedHost(): Host | null {
   const h = justAddedHost
   justAddedHost = null
   return h
+}
+export function consumeJustAddedHostKeyNotPinned(): boolean {
+  const v = justAddedHostKeyNotPinned
+  justAddedHostKeyNotPinned = false
+  return v
 }
 
 export function filterHostsList(hosts: Host[], query: string, order: 'name' | 'recent'): Host[] {
@@ -311,4 +331,20 @@ export function buildCloseSessionConfirmSub(opts: {
   const { hostName, startedWhen, tr } = opts
   const started = tr('hosts.startedAgo', { when: startedWhen })
   return hostName ? `${hostName} · ${started}` : started
+}
+
+// Picks the best active session on a host for opening the file browser directly
+// from the Hosts menu (D34): prefers a connected ("running") session over one
+// that is currently reconnecting.
+export function pickSessionForHostFiles<S extends Pick<SessionInfo, 'id' | 'host_id' | 'state'>>(
+  hostId: number,
+  sessions: readonly S[],
+): S | null {
+  let fallback: S | null = null
+  for (const s of sessions) {
+    if (s.host_id !== hostId) continue
+    if (s.state === 'running') return s
+    if (s.state === 'reconnecting' && !fallback) fallback = s
+  }
+  return fallback
 }

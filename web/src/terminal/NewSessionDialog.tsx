@@ -84,16 +84,29 @@ export function NewTabDialog(p: { busyHost: number | null; onPick: (h: Host) => 
         )}
       </div>
       <div className="dialog-actions">
-        <button
-          type="button"
-          className="btn btn-ghost"
-          onClick={() => {
-            p.onClose()
-            navigate('/')
-          }}
-        >
-          {t('tabs.manage')}
-        </button>
+        {hosts !== null && hosts.length === 0 ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              p.onClose()
+              navigate('/hosts/new')
+            }}
+          >
+            {t('hosts.addFirst')}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              p.onClose()
+              navigate('/')
+            }}
+          >
+            {t('tabs.manage')}
+          </button>
+        )}
         <button type="button" className="btn" onClick={p.onClose}>{t('common.cancel')}</button>
       </div>
     </Dialog>

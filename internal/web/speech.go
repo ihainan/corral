@@ -978,8 +978,9 @@ func (s *Server) apiTestSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 // POST /api/speech/user-connection/models (SignedIn)
 func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+		APIKey   string `json:"api_key"`
+		ClearKey bool   `json:"clear_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {
@@ -1018,7 +1019,7 @@ func (s *Server) apiListSpeechUserModels(w http.ResponseWriter, r *http.Request)
 		writeSpeechError(w, http.StatusBadRequest, "bad_request", "API key is too long")
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !b.ClearKey {
 		if cfg.BaseURL != "" && sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
 			apiKey, err = s.openSpeechUserKey(cfg)
 			if err != nil {
@@ -1156,8 +1157,9 @@ func (s *Server) apiAdminTestSpeech(w http.ResponseWriter, r *http.Request) {
 // POST /api/admin/settings/speech/models (AdminOnly)
 func (s *Server) apiAdminListSpeechModels(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+		APIKey   string `json:"api_key"`
+		ClearKey bool   `json:"clear_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {
@@ -1200,7 +1202,7 @@ func (s *Server) apiAdminListSpeechModels(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !b.ClearKey {
 		if snap.BaseURL != "" && sameNormalizedAuxURL(baseURL, snap.BaseURL) {
 			if snap.DecryptErr != nil {
 				s.internalError(w, r, snap.DecryptErr)

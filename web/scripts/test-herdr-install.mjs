@@ -29,7 +29,7 @@ const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
 // 1. View classification across full lifecycle (confirm, running, conflict, unsupported, hostkey, error, succeeded, unavailable).
 {
   assert.equal(classifyHerdrInstallView(null), 'loading')
-  assert.equal(classifyHerdrInstallView(null, { loadFailed: true }), 'error')
+  assert.equal(classifyHerdrInstallView(null, { loadFailed: true }), 'load_error')
   assert.equal(classifyHerdrInstallView({ available: false, state: 'idle' }), 'unavailable')
   assert.equal(classifyHerdrInstallView({ available: true, state: 'idle' }), 'confirm')
   assert.equal(classifyHerdrInstallView({ available: true, state: 'running', step: 'uploading' }), 'running')
@@ -123,7 +123,7 @@ const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
   assert.equal(tmuxInstallCommand('Linux', 'arch'), 'sudo pacman -S tmux')
   assert.equal(tmuxInstallCommand('Linux', 'alpine'), 'sudo apk add tmux')
   assert.equal(tmuxInstallCommand('Linux', 'opensuse-leap'), 'sudo zypper install tmux')
-  assert.equal(tmuxInstallCommand('Linux', ''), 'sudo apt install tmux')
+  assert.match(tmuxInstallCommand('Linux', ''), /apt install tmux[\s\S]*dnf install tmux[\s\S]*apk add tmux/)
 }
 
 // 6. All four UI entry points share the exact same HerdrInstallDialog component.

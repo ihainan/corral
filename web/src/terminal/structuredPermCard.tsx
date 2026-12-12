@@ -16,6 +16,7 @@ import {
   buildQuestionAnswersPayload,
   classifyPermissionOutcome,
   createQuestionDrafts,
+  findInvalidQuestionCustomDraft,
   findNextUnansweredQuestion,
   formatPermissionCardHeading,
   formatToolApprovalView,
@@ -27,6 +28,7 @@ import {
   questionTabLabel,
   remainingSubagentSeconds,
   setQuestionDraft,
+  updateQuestionCustomDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
 
@@ -384,6 +386,14 @@ export function StructuredPermissionCard({
             goLabel={t('own.useThis')}
             busy={busy}
             onTyped={onAct}
+            onChange={
+              multiQuestion || curQ.multiSelect
+                ? (v) => {
+                    setError('')
+                    setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, curQ.multiSelect))
+                  }
+                : undefined
+            }
             onGo={submitOwn}
           />
         </div>
@@ -403,6 +413,14 @@ export function StructuredPermissionCard({
                   return
                 }
                 if (allReady) {
+                  const invalid = findInvalidQuestionCustomDraft(questions, drafts)
+                  if (invalid) {
+                    onAct?.()
+                    setTab(invalid.index)
+                    setPreview(-1)
+                    setError(t('own.tooLong'))
+                    return
+                  }
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildQuestionAnswersPayload(questions, drafts),
@@ -419,7 +437,7 @@ export function StructuredPermissionCard({
             disabled={busy}
             onClick={() => void submitDecision({ behavior: 'deny' })}
           >
-            {t('permHook.cancel')}
+            {t('permHook.declineAnswer')}
           </button>
           {action.hint && (
             <span className={'convo-ask-progress' + (action.complete ? ' is-done' : '')} role="status">

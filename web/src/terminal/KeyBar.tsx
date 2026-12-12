@@ -228,7 +228,6 @@ export function KeyBar(p: KeyBarProps) {
     <div className="keybar" role="toolbar" aria-label={t('term.keys')} ref={barRef} onKeyDown={roam} onFocus={onFocus}>
       {p.panel}
       <span id={uid + '-ctrl'} className="sr-only">{t('keybar.ctrlLong')}</span>
-      <span id={uid + '-kb'} className="sr-only">{t('keybar.kbLong')}</span>
       {p.layout.pinned.length > 0 && (
         <div
           className={'kb-group kb-fixed kb-pinned' + (pinnedMore ? ' has-more' : '')}
@@ -276,7 +275,7 @@ export function KeyBar(p: KeyBarProps) {
             <Mic size={17} />
           </button>
         )}
-        <Key label={<Keyboard size={18} />} aria={t('term.keyboard')} describedBy={uid + '-kb'} onPress={p.onKeyboard} onDown={p.onKeyboardDown} onLong={() => p.onKey('Enter')} hint />
+        <Key label={<Keyboard size={18} />} aria={t('term.keyboard')} onPress={p.onKeyboard} onDown={p.onKeyboardDown} />
       </div>
     </div>
   )

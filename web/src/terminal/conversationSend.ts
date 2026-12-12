@@ -50,7 +50,7 @@ export function prepareConversationSendText(opts: {
   return { ok: true, text, shown: normalizeSendText(opts.rawText) }
 }
 
-export function buildConversationSendBody(bind: ConvoBind, text: string, queue?: boolean) {
+export function buildConversationSendBody(bind: ConvoBind, text: string, queue?: boolean, queueIfBusy?: boolean) {
   return {
     pane: bind.pane,
     pid: bind.pid,
@@ -58,6 +58,7 @@ export function buildConversationSendBody(bind: ConvoBind, text: string, queue?:
     session: bind.session,
     text,
     ...(queue && bind.agent === 'codex' ? { queue: true } : {}),
+    ...(!queue && queueIfBusy && bind.agent === 'codex' ? { queue_if_busy: true } : {}),
     ...(queue && bind.agent === 'agy' ? { immediate: true } : {}),
   }
 }
@@ -67,12 +68,13 @@ export function postConversationSend(opts: {
   bind: ConvoBind
   text: string
   queue?: boolean
+  queueIfBusy?: boolean
   timeoutMs?: number
-}): Promise<{ in_box?: boolean }> {
-  return api<{ in_box?: boolean }>(
+}): Promise<{ in_box?: boolean; queued?: boolean }> {
+  return api<{ in_box?: boolean; queued?: boolean }>(
     'POST',
     `/api/sessions/${opts.sessionId}/conversation/send`,
-    buildConversationSendBody(opts.bind, opts.text, opts.queue),
+    buildConversationSendBody(opts.bind, opts.text, opts.queue, opts.queueIfBusy),
     { timeoutMs: opts.timeoutMs ?? CONVO_SEND_TIMEOUT_MS },
   )
 }
@@ -85,6 +87,7 @@ export function describeConversationRefusal(
   const v = viewRefusal(e.code)
   if (v) return v
   if (isPaneOwnershipErrorCode(e.code)) return errorText(e)
+  if (e.code === 'session_reconnecting') return t('agents.reconnectingSendBlocked')
   if (e.code === 'agent_changed') return t(opts?.forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
   if (e.code === 'not_in_front') return t('convo.notFront')
   if (e.code === 'agent_waiting' && opts?.hasDialog) return t('agents.dialogOpen')

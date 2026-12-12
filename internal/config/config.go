@@ -289,8 +289,8 @@ var dnsName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z
 // as browsers write it (IPv6 shortened, in brackets); a name in ASCII, lower
 // case — one in another script must be written as its xn-- form, as the
 // browser turns it into that and a lower-cased Unicode name may be another
-// name altogether; a name that browsers would read as an IPv4 address (all
-// digits last, or hex) refused; the port as a number, the scheme's default
+// name altogether; a name whose last label is all digits (looks like an IPv4
+// address) is refused; the port as a number, the scheme's default
 // left out.
 func extraOrigin(u *url.URL) (origin, host string, err error) {
 	h := u.Hostname()
@@ -319,7 +319,7 @@ func extraOrigin(u *url.URL) (origin, host string, err error) {
 		name := strings.TrimSuffix(h, ".")
 		labels := strings.Split(name, ".")
 		last := labels[len(labels)-1]
-		if !dnsName.MatchString(name) || strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
+		if !dnsName.MatchString(name) || strings.Trim(last, "0123456789") == "" {
 			return "", "", errors.New("not a host name (or one a browser reads as an IPv4 address)")
 		}
 		host = h
@@ -358,7 +358,6 @@ func Load() (*Config, error) {
 		Listen:                   env("CORRAL_LISTEN", "127.0.0.1:8080"),
 		DataDir:                  env("CORRAL_DATA_DIR", "./data"),
 		DefaultLanguage:          env("CORRAL_DEFAULT_LANGUAGE", ""), // "": each browser's own language
-		ForwardDomain:            strings.TrimPrefix(strings.ToLower(env("CORRAL_FORWARD_DOMAIN", "")), "."),
 		MaxSessionsPerUser:       20,
 		SSHMaxSessions:           9,
 		UploadMaxBytes:           100 << 20,
@@ -418,21 +417,18 @@ func Load() (*Config, error) {
 		}
 	}
 
+	var err error
+	if c.ForwardDomain, err = parseForwardDomain(env("CORRAL_FORWARD_DOMAIN", "")); err != nil {
+		return nil, err
+	}
+
 	raw := env("CORRAL_PUBLIC_URL", "")
 	if raw == "" {
 		return nil, errors.New("CORRAL_PUBLIC_URL is required (e.g. https://ssh.example.com)")
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("CORRAL_PUBLIC_URL must be an absolute http(s) URL, got %q", raw)
+	if c.PublicURL, err = parsePublicURL(raw); err != nil {
+		return nil, err
 	}
-	// Browsers leave the default port out of Origin, so the configured origin
-	// must too, or every same-site check fails.
-	host := u.Host
-	if p := u.Port(); (u.Scheme == "https" && p == "443") || (u.Scheme == "http" && p == "80") {
-		host = strings.TrimSuffix(host, ":"+p)
-	}
-	c.PublicURL = &url.URL{Scheme: u.Scheme, Host: host}
 	if c.ExtraOrigins, err = parseExtraURLs(env("CORRAL_EXTRA_URLS", ""), c.PublicURL, c.ForwardDomain); err != nil {
 		return nil, err
 	}
@@ -443,8 +439,8 @@ func Load() (*Config, error) {
 	// which keeps local development over plain HTTP possible, but only when
 	// the server itself listens on loopback: otherwise the plain-HTTP cookies
 	// would be in use on a reachable server.
-	if c.ForwardDomain != "" && u.Scheme != "https" {
-		if !isLoopbackIP(u.Hostname()) {
+	if c.ForwardDomain != "" && c.PublicURL.Scheme != "https" {
+		if !isLoopbackIP(c.PublicURL.Hostname()) {
 			return nil, fmt.Errorf("CORRAL_FORWARD_DOMAIN needs CORRAL_PUBLIC_URL to use https:// (got %q): "+
 				"over plain HTTP a forwarded app could set cookies for the main site", raw)
 		}
@@ -454,7 +450,7 @@ func Load() (*Config, error) {
 		}
 	}
 
-	if c.MasterKey, err = loadMasterKey(); err != nil {
+	if c.MasterKey, err = loadMasterKey(c.DataDir); err != nil {
 		return nil, err
 	}
 	if c.PreviousMasterKey, err = loadPreviousMasterKey(); err != nil {
@@ -705,7 +701,66 @@ func parseEmailDomains(raw string) ([]string, error) {
 	return out, nil
 }
 
-func loadMasterKey() ([]byte, error) {
+// parsePublicURL parses and normalizes CORRAL_PUBLIC_URL using the same origin
+// canonicalization rules as CORRAL_EXTRA_URLS so browser Origin headers match
+// regardless of input letter case, default port, or IPv6 formatting. Paths,
+// query strings, fragments, and embedded credentials are rejected explicitly.
+func parsePublicURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, fmt.Errorf("CORRAL_PUBLIC_URL must be an absolute http(s) URL (e.g. https://ssh.example.com), got %q", raw)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, fmt.Errorf("CORRAL_PUBLIC_URL must not include a path (got %q): Corral must be served at the origin root; use a dedicated subdomain such as https://ssh.example.com instead", raw)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("CORRAL_PUBLIC_URL must not include credentials, query string, or fragment, got %q", raw)
+	}
+	origin, _, err := extraOrigin(u)
+	if err != nil {
+		return nil, fmt.Errorf("CORRAL_PUBLIC_URL: %q: %w", raw, err)
+	}
+	host := strings.TrimPrefix(origin, u.Scheme+"://")
+	return &url.URL{Scheme: u.Scheme, Host: host}, nil
+}
+
+// parseForwardDomain validates and normalizes CORRAL_FORWARD_DOMAIN into a
+// bare lowercase ASCII DNS domain (optional leading dot stripped). Wildcards,
+// schemes, ports, paths, IP literals, and non-ASCII names are rejected.
+func parseForwardDomain(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	for _, r := range s {
+		if r > 0x7f {
+			return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be an ASCII (xn--) DNS domain name (e.g. ports.example.com), got %q", raw)
+		}
+	}
+	d := strings.ToLower(strings.TrimPrefix(s, "."))
+	if d == "" || len(d) > 253 || strings.Contains(d, "://") || strings.ContainsAny(d, " \t\r\n*/:?#@[]") {
+		return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be a bare DNS domain name without wildcard (*), scheme, port, or path (e.g. ports.example.com), got %q", raw)
+	}
+	if _, err := netip.ParseAddr(d); err == nil {
+		return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be a DNS domain name, not an IP address (e.g. ports.example.com), got %q", raw)
+	}
+	if !dnsName.MatchString(d) {
+		return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be a bare DNS domain name without wildcard (*), scheme, port, or path (e.g. ports.example.com), got %q", raw)
+	}
+	labels := strings.Split(d, ".")
+	for _, lbl := range labels {
+		if len(lbl) > 63 {
+			return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN has a label longer than 63 characters, got %q", raw)
+		}
+	}
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" {
+		return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be a DNS domain name (e.g. ports.example.com), got %q", raw)
+	}
+	return d, nil
+}
+
+func loadMasterKey(dataDir string) ([]byte, error) {
 	val := os.Getenv("CORRAL_MASTER_KEY")
 	if path := os.Getenv("CORRAL_MASTER_KEY_FILE"); path != "" {
 		b, err := os.ReadFile(path)
@@ -715,8 +770,15 @@ func loadMasterKey() ([]byte, error) {
 		val = strings.TrimSpace(string(b))
 	}
 	if val == "" {
+		dbPath := filepath.Join(dataDir, "corral.db")
+		if _, err := os.Stat(dbPath); err == nil {
+			return nil, fmt.Errorf("a master key is required, and an existing database was found at %s: "+
+				"restore the original CORRAL_MASTER_KEY or CORRAL_MASTER_KEY_FILE used by this instance "+
+				"(do not run `corral genkey` to create a new key unless the original key is permanently lost, "+
+				"as previously saved credentials cannot be decrypted with a different key)", dbPath)
+		}
 		return nil, errors.New("a master key is required to encrypt stored credentials: set CORRAL_MASTER_KEY " +
-			"or CORRAL_MASTER_KEY_FILE to 32 random bytes in base64 (generate one with `corral genkey`); " +
+			"or CORRAL_MASTER_KEY_FILE to 32 random bytes in base64 (generate one once with `corral genkey`); " +
 			"keep it out of database backups")
 	}
 	key, err := base64.StdEncoding.DecodeString(val)
@@ -764,7 +826,8 @@ type RekeyConfig struct {
 // LoadRekey loads only CORRAL_DATA_DIR and the master key variables so
 // `corral rekey` can run without requiring web-server settings like CORRAL_PUBLIC_URL.
 func LoadRekey() (*RekeyConfig, error) {
-	mk, err := loadMasterKey()
+	dataDir := env("CORRAL_DATA_DIR", "./data")
+	mk, err := loadMasterKey(dataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -776,7 +839,7 @@ func LoadRekey() (*RekeyConfig, error) {
 		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must differ from CORRAL_MASTER_KEY: previous master key is identical to current master key")
 	}
 	return &RekeyConfig{
-		DataDir:           env("CORRAL_DATA_DIR", "./data"),
+		DataDir:           dataDir,
 		MasterKey:         mk,
 		PreviousMasterKey: prev,
 	}, nil

@@ -185,12 +185,19 @@ function useModalBackdrop() {
   }, [])
 }
 
-export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; returnFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
-  const dismiss = () => !props.guard && !props.busy && props.onClose()
+export function Dialog(props: { title: string; onClose: () => void; onGuardedClose?: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; returnFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+  const dismiss = () => {
+    if (props.busy) return
+    if (props.guard) {
+      props.onGuardedClose?.()
+      return
+    }
+    props.onClose()
+  }
   const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus, props.returnFocus)
   const backDown = useRef(false)
   useModalBackdrop()
-  useSheetDrag(ref, props.sheet !== false && !props.guard && !props.busy, props.onClose)
+  useSheetDrag(ref, props.sheet !== false && !props.busy && (!props.guard || !!props.onGuardedClose), dismiss, !!props.guard)
   return createPortal(
     <div
       className={'overlay' + (props.sheet !== false ? ' sheet-mode' : '') + (props.seeThrough ? ' see-through' : '')}
@@ -241,9 +248,11 @@ export function Dialog(props: { title: string; onClose: () => void; children: Re
 // the sheet's own scrolling (or a wide screen's, sideways) is left alone.
 // Let go past a fifth of it, or flicked down, it goes; else it springs back.
 const SHEET_QUERY = '(max-width: 520px)'
-function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, onClose: () => void) {
+function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, onClose: () => void, springBackOnTrigger = false) {
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const springRef = useRef(springBackOnTrigger)
+  springRef.current = springBackOnTrigger
   useEffect(() => {
     const el = ref.current
     if (!on || !el) return
@@ -295,6 +304,11 @@ function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, 
       // (Moving as it let go: held still after, it was no flick.)
       const fast = !!ev && dy > 24 && ev.timeStamp - b.t < 60 && (b.y - a.y) / Math.max(1, b.t - a.t) > 0.5 // (px/ms)
       if (dy > el.offsetHeight / 5 || fast) {
+        if (springRef.current) {
+          back()
+          closeRef.current()
+          return
+        }
         if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return closeRef.current()
         el.style.transition = 'transform 0.16s ease-in'
         el.style.transform = `translateY(${el.offsetHeight}px)`
@@ -857,10 +871,16 @@ export interface ToastAction {
   run: () => void
 }
 
+export interface ToastLink {
+  label: string
+  href: string
+}
+
 export interface ToastOptions {
   // Sticky toasts stay visible until the user runs the action or clicks close,
   // and are not evicted by subsequent transient toasts.
   sticky?: boolean
+  link?: ToastLink
 }
 
 // Top-right corner notice variant (desktop-style notification with app icon,
@@ -887,6 +907,7 @@ interface ToastItem {
   corner?: boolean
   error?: boolean
   action?: ToastAction
+  link?: ToastLink
   sticky?: boolean
 }
 
@@ -913,7 +934,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => {
         const id = nextId.current++
         const sticky = !!opts?.sticky
-        setItems((xs) => appendNormalToast(xs, { id, text, error, action, sticky }))
+        setItems((xs) => appendNormalToast(xs, { id, text, error, action, link: opts?.link, sticky }))
         if (!sticky) {
           setTimeout(() => drop(id), action ? 12000 : error ? 5000 : 2600)
         }
@@ -1026,6 +1047,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div key={i.id} className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.sticky ? ' is-sticky' : '')} role={i.error ? 'alert' : 'status'}>
             {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
             <span>{i.text}</span>
+            {i.link && (
+              <AppLink className="link-btn toast-link" href={i.link.href} newTab>
+                {i.link.label}
+              </AppLink>
+            )}
             {i.action && (
               <button
                 type="button"

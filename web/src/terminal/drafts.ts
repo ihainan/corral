@@ -1,19 +1,19 @@
 import { registerDraftCheck } from '../leaveGuard'
-import { session as tabStore } from '../storage'
+import { AUTH_EVENT, local as localStore, session as tabStore, storageUser } from '../storage'
 import { expandLabelsNormalized } from './sendText'
 
-// The composer's memory: drafts by session, so one survives leaving the
-// terminal page and coming back, and what was sent per session, to bring
-// back; and the reply dialog's unsent answers. Any of them may hold secrets:
-// drafts (with the pastes they hold), per-session terminal sent history, and
-// messages sent whose fate is not known yet, are kept in this browser tab's
-// own storage, so a reload keeps them and closing the tab ends them; the
-// rest is in this page's memory only. A change of account ends all of it.
+// The composer's memory: unsent drafts by conversation/session are persisted in
+// user-scoped localStorage so they survive closing the tab or opening a new tab
+// from a notification; per-session sent command history and pending sends stay
+// in this tab's sessionStorage so sensitive command history is never written to
+// localStorage. A change of account or sign-out clears all of it.
 const drafts = new Map<string, string>()
+const touchedDrafts = new Set<string>()
 
 export const getDraft = (session: string) => drafts.get(session) ?? ''
 export function keepDraft(session: string, text: string) {
   const had = drafts.has(session)
+  touchedDrafts.add(session)
   if (text) drafts.set(session, text)
   else drafts.delete(session)
   saveSoon()
@@ -100,12 +100,25 @@ const inUse = (l: string) => {
 // small); past a few the oldest no draft or history entry holds goes.
 // host: the host it was put on (a label taken to another host's composer
 // is not sent there).
+function makeTabTag(): string {
+  const buf = new Uint8Array(4)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(buf)
+    const v = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0
+    return v.toString(36).padStart(6, '0').slice(-6)
+  }
+  return Math.random().toString(36).slice(2, 8).padEnd(6, '0')
+}
+const tabTag = makeTabTag()
+
 export type Attached = { label: string; send: string; path: string; name: string; image: boolean; host: number; size?: number } // (size: as it went up, where known)
 const ATTACHED_MAX = 200
 const attached = new Map<string, Attached>()
 let attachN = 0
-export function keepAttached(a: Omit<Attached, 'label'>, label: (n: number) => string): Attached {
-  const one = { ...a, label: label(++attachN) }
+export function keepAttached(a: Omit<Attached, 'label'>, label: (n: string | number) => string): Attached {
+  let l = label(`${++attachN}-${tabTag}`)
+  while (attached.has(l)) l = label(`${++attachN}-${tabTag}`)
+  const one = { ...a, label: l }
   attached.set(one.label, one)
   for (const old of attached.keys()) {
     if (attached.size <= ATTACHED_MAX) break
@@ -148,8 +161,9 @@ export function pastesIn(s: string): { label: string; text: string }[] {
   }
   return at.sort((x, y) => x[0] - y[0]).map(([, p]) => p)
 }
-export function keepPaste(text: string, label: (n: number) => string): string {
-  const l = label(++pasteN)
+export function keepPaste(text: string, label: (n: string | number) => string): string {
+  let l = label(`${++pasteN}-${tabTag}`)
+  while (pastes.has(l)) l = label(`${++pasteN}-${tabTag}`)
   pastes.set(l, text)
   for (const old of pastes.keys()) {
     if (pastes.size <= PASTES_MAX) break
@@ -219,17 +233,68 @@ function expandLabels(s: string, labels: Map<string, string>, max: number): stri
 }
 
 // Whose they are: a change of account (also learning who is signed in, at
-// start) ends the memory of the one before, and brings back what this tab
-// kept for this one (nothing for anyone else).
+// start) ends the memory of the one before, and brings back what was kept
+// for this account (unsent drafts from user-scoped localStorage; sent history
+// and pending sends from this tab's sessionStorage).
 const STORE = 'corral.drafts'
+const DRAFT_STORE = 'corral.composerDrafts'
 const STORE_MAX = 2_000_000 // characters; past it the pastes are not kept
 let owner: number | null = null
 let saveTimer: ReturnType<typeof setTimeout> | undefined
+let authDisarmed = false
+let savedAuthEvent: string | null = null
+let sawStorageUser = false
+
+function readRawAuthEvent(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(AUTH_EVENT) : null
+  } catch {
+    return null
+  }
+}
+
+function disarmForAuthChange() {
+  clearTimeout(saveTimer)
+  saveTimer = undefined
+  authDisarmed = true
+  owner = null
+  sawStorageUser = false
+  drafts.clear()
+  touchedDrafts.clear()
+  replies.clear()
+  pastes.clear()
+  attached.clear()
+  shown.clear()
+  historyBySession.clear()
+  sent = {}
+  draftsChanged()
+}
+
+type SavedDraftsPayload = {
+  uid?: number
+  drafts?: Record<string, string>
+  pastes?: [string, string][]
+  n?: number
+  files?: Attached[]
+  fn?: number
+  sent?: Record<string, unknown>
+  history?: Record<string, unknown>
+}
+
+function readSaved(raw: string | null): SavedDraftsPayload | null {
+  try {
+    return JSON.parse(raw ?? 'null')
+  } catch {
+    return null
+  }
+}
+
 export function draftsFor(uid: number | null) {
-  if (uid === owner) return
+  if (uid === owner && !authDisarmed) return
   clearTimeout(saveTimer)
   saveTimer = undefined
   drafts.clear()
+  touchedDrafts.clear()
   replies.clear()
   pastes.clear()
   attached.clear()
@@ -237,64 +302,161 @@ export function draftsFor(uid: number | null) {
   historyBySession.clear()
   sent = {}
   owner = uid
-  let saved: {
-    uid?: number
-    drafts?: Record<string, string>
-    pastes?: [string, string][]
-    n?: number
-    files?: Attached[]
-    fn?: number
-    sent?: Record<string, unknown>
-    history?: Record<string, unknown>
-  } | null = null
-  try {
-    saved = JSON.parse(tabStore.get(STORE) ?? 'null')
-  } catch {
-    saved = null
-  }
-  if (uid === null || !saved || saved.uid !== uid) {
+  authDisarmed = false
+  savedAuthEvent = uid === null ? null : readRawAuthEvent()
+  sawStorageUser = uid !== null && storageUser() === uid
+  const savedLocal = readSaved(localStore.get(DRAFT_STORE))
+  const savedTab = readSaved(tabStore.get(STORE))
+  if (uid === null) {
+    localStore.remove(DRAFT_STORE)
     tabStore.remove(STORE)
     draftsChanged()
     return
   }
-  for (const [k, v] of Object.entries(saved.drafts ?? {})) if (typeof v === 'string' && v) drafts.set(k, v)
-  for (const p of saved.pastes ?? []) if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') pastes.set(p[0], p[1])
-  if (Number.isInteger(saved.n)) pasteN = Math.max(pasteN, saved.n as number)
-  for (const a of saved.files ?? [])
-    if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number')
-      attached.set(a.label, { label: a.label, send: a.send, path: a.path, name: a.name, image: !!a.image, host: a.host })
-  if (Number.isInteger(saved.fn)) attachN = Math.max(attachN, saved.fn as number)
-  for (const [k, v] of Object.entries(saved.sent ?? {})) if (Array.isArray(v) && v.length) sent[k] = v
-  for (const [k, v] of Object.entries(saved.history ?? {})) {
-    if (!k || !Array.isArray(v)) continue
-    const items = v.filter((s): s is string => typeof s === 'string' && !!s.trim()).slice(-HISTORY_MAX)
-    if (items.length) historyBySession.set(k, items)
+  const localValid = !!savedLocal && savedLocal.uid === uid
+  const tabValid = !!savedTab && savedTab.uid === uid
+  if (!localValid && savedLocal) localStore.remove(DRAFT_STORE)
+  if (!tabValid && savedTab) tabStore.remove(STORE)
+  if (!localValid && !tabValid) {
+    draftsChanged()
+    return
+  }
+  const restoreAttachments = (src: SavedDraftsPayload) => {
+    for (const p of src.pastes ?? []) if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string' && !pastes.has(p[0])) pastes.set(p[0], p[1])
+    if (Number.isInteger(src.n)) pasteN = Math.max(pasteN, src.n as number)
+    for (const a of src.files ?? [])
+      if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number' && !attached.has(a.label))
+        attached.set(a.label, { label: a.label, send: a.send, path: a.path, name: a.name, image: !!a.image, host: a.host })
+    if (Number.isInteger(src.fn)) attachN = Math.max(attachN, src.fn as number)
+  }
+  if (localValid && savedLocal) {
+    for (const [k, v] of Object.entries(savedLocal.drafts ?? {})) if (typeof v === 'string' && v) drafts.set(k, v)
+    restoreAttachments(savedLocal)
+  }
+  if (tabValid && savedTab) {
+    // Migrate any legacy tab-only drafts not already present in localStorage.
+    for (const [k, v] of Object.entries(savedTab.drafts ?? {})) {
+      if (typeof v === 'string' && v && !drafts.has(k)) {
+        drafts.set(k, v)
+        touchedDrafts.add(k)
+      }
+    }
+    restoreAttachments(savedTab)
+    for (const [k, v] of Object.entries(savedTab.sent ?? {})) if (Array.isArray(v) && v.length) sent[k] = v
+    for (const [k, v] of Object.entries(savedTab.history ?? {})) {
+      if (!k || !Array.isArray(v)) continue
+      const items = v.filter((s): s is string => typeof s === 'string' && !!s.trim()).slice(-HISTORY_MAX)
+      if (items.length) historyBySession.set(k, items)
+    }
   }
   draftsChanged()
 }
+
+function textUsesLabel(texts: Iterable<string>, label: string): boolean {
+  for (const v of texts) if (v.includes(label)) return true
+  return false
+}
+
 function save() {
   saveTimer = undefined
-  if (owner === null) return
-  if (drafts.size === 0 && Object.keys(sent).length === 0 && historyBySession.size === 0) return tabStore.remove(STORE)
-  const held = [...pastes].filter(([l]) => inUse(l))
-  // (Files: the ones a draft or what was sent holds — a message sent comes back from the history with its own.)
-  const files = [...attached.values()].filter((a) => inUse(a.label))
+  if (owner === null || authDisarmed) return
+  const curUid = storageUser()
+  if ((curUid !== null && curUid !== owner) || (sawStorageUser && curUid !== owner)) {
+    disarmForAuthChange()
+    return
+  }
+  if (readRawAuthEvent() !== savedAuthEvent) {
+    disarmForAuthChange()
+    return
+  }
+
+  // 1. Persist unsent drafts in user-scoped localStorage, applying ONLY keys
+  //    modified or cleared by this tab on top of the latest stored drafts so
+  //    concurrent edits/clears/sends in other tabs are never overwritten.
+  if (touchedDrafts.size > 0) {
+    const existingLocal = readSaved(localStore.get(DRAFT_STORE))
+    const mergedDrafts: Record<string, string> = {}
+    const mergedPastes = new Map<string, string>()
+    const mergedFiles = new Map<string, Attached>()
+    let nextPasteN = pasteN
+    let nextAttachN = attachN
+    if (existingLocal && existingLocal.uid === owner) {
+      for (const [k, v] of Object.entries(existingLocal.drafts ?? {})) {
+        if (typeof v === 'string' && v) mergedDrafts[k] = v
+      }
+      for (const p of existingLocal.pastes ?? []) {
+        if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') mergedPastes.set(p[0], p[1])
+      }
+      for (const a of existingLocal.files ?? []) {
+        if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number')
+          mergedFiles.set(a.label, a)
+      }
+      if (Number.isInteger(existingLocal.n)) nextPasteN = Math.max(nextPasteN, existingLocal.n as number)
+      if (Number.isInteger(existingLocal.fn)) nextAttachN = Math.max(nextAttachN, existingLocal.fn as number)
+    }
+    for (const k of touchedDrafts) {
+      const v = drafts.get(k)
+      if (v) mergedDrafts[k] = v
+      else delete mergedDrafts[k]
+    }
+    touchedDrafts.clear()
+    for (const [l, v] of pastes) mergedPastes.set(l, v)
+    for (const [l, a] of attached) mergedFiles.set(l, a)
+    const draftValues = Object.values(mergedDrafts)
+    if (draftValues.length === 0) {
+      localStore.remove(DRAFT_STORE)
+    } else {
+      const heldPastes = [...mergedPastes].filter(([l]) => textUsesLabel(draftValues, l))
+      const fileSearchTexts = [...draftValues, ...heldPastes.map(([, v]) => v)]
+      const heldFiles = [...mergedFiles.values()].filter((a) => textUsesLabel(fileSearchTexts, a.label))
+      const keepLocal = { uid: owner, drafts: mergedDrafts, files: heldFiles, fn: nextAttachN, n: nextPasteN }
+      let localOut = JSON.stringify({ ...keepLocal, pastes: heldPastes })
+      if (localOut.length > STORE_MAX) localOut = JSON.stringify({ ...keepLocal, pastes: [] })
+      localStore.set(DRAFT_STORE, localOut)
+    }
+  }
+
+  // 2. Keep sensitive sent command history and pending sends in tab sessionStorage only,
+  //    together with any long pastes and attachments they reference so terminal history
+  //    resend after reload expands back to the original text and file paths.
+  if (Object.keys(sent).length === 0 && historyBySession.size === 0) {
+    tabStore.remove(STORE)
+    return
+  }
+  const tabTexts: string[] = []
+  for (const list of historyBySession.values()) {
+    for (const h of list) tabTexts.push(h)
+  }
+  for (const list of Object.values(sent)) {
+    for (const item of list) {
+      const m = item as { text?: string; shown?: string }
+      if (m.text) tabTexts.push(m.text)
+      if (m.shown) tabTexts.push(m.shown)
+    }
+  }
+  const tabPastes = [...pastes].filter(([l]) => textUsesLabel(tabTexts, l))
+  const tabFileTexts = [...tabTexts, ...tabPastes.map(([, v]) => v)]
+  const tabFiles = [...attached.values()].filter((a) => textUsesLabel(tabFileTexts, a.label))
   const history = Object.fromEntries(historyBySession)
-  const keep = { uid: owner, drafts: Object.fromEntries(drafts), files, fn: attachN, n: pasteN }
+  const keepTab = { uid: owner, files: tabFiles, fn: attachN, n: pasteN }
   // (Too much for it: what was sent goes first, then the pastes, then history; never the files.)
-  let out = JSON.stringify({ ...keep, pastes: held, sent, history })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: held, history })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: [], history })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: [] })
+  let out = JSON.stringify({ ...keepTab, pastes: tabPastes, sent, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: tabPastes, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: [], history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keepTab, pastes: [] })
   tabStore.set(STORE, out)
 }
 // (A moment after typing stops, and at once as the page goes or is hidden.)
 function saveSoon() {
+  if (owner === null || authDisarmed) return
   clearTimeout(saveTimer)
   saveTimer = setTimeout(save, 400)
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key === AUTH_EVENT || e.key === null) disarmForAuthChange()
+  })
 }
 export function hasAnyDraft(): boolean {
   for (const v of drafts.values()) if (v.trim()) return true

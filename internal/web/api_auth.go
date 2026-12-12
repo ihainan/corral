@@ -85,6 +85,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		"user":                   nil,
 		"local_login":            s.cfg.LocalLogin,
 		"herdr_install":          s.herdrDist != nil,
+		"corrald_admin_disabled": s.corraldAdminDisabled(),
 		"personal_access_tokens": s.sysSettings.PersonalAccessTokens(),
 	}
 	if s.herdrDist != nil {
@@ -144,6 +145,41 @@ func (s *Server) apiSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAs(r, u, "setup.complete", u.Username, nil)
 	s.signIn(w, r, u)
+}
+
+func (s *Server) apiSetupOIDC(w http.ResponseWriter, r *http.Request) {
+	if s.oidc == nil {
+		writeError(w, http.StatusNotFound, "not_found", "single sign-on is not set up")
+		return
+	}
+	if !s.auth.AllowAttempt(s.clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many attempts, try again later")
+		return
+	}
+	var b struct {
+		Token string `json:"token"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.auth.VerifySetupToken(r.Context(), b.Token); err != nil {
+		s.writeAccountError(w, r, err)
+		return
+	}
+	u, cookie, err := s.oidc.BeginSetup(r.Context(), s.ssoOrigin(r))
+	if err != nil {
+		var se *auth.SSOError
+		if errors.As(err, &se) {
+			s.logAndRecordSSOFailure(r, se, false)
+			writeError(w, http.StatusBadGateway, se.Reason, "single sign-on is not available now")
+			return
+		}
+		s.internalError(w, r, err)
+		return
+	}
+	s.setSSOCookie(w, cookie, int((10 * time.Minute).Seconds()))
+	writeJSON(w, http.StatusOK, map[string]any{"url": u})
 }
 
 func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
@@ -266,7 +302,7 @@ func (s *Server) apiUpdateMe(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(b.DisplayName)
 	if len([]rune(name)) > 64 {
-		writeError(w, http.StatusBadRequest, "invalid", "display name is too long")
+		writeError(w, http.StatusBadRequest, "display_name_too_long", "display name is too long")
 		return
 	}
 	u := currentUser(r)
@@ -361,11 +397,12 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"chimeTone":           oneOf("bell", "soft", "ping"),
 	"chimeBells":          isBool,
 	// Who has the keys with a terminal focused: it (Corral's own shortcuts let go) or Corral.
-	"keysFirst":    oneOf("terminal", "corral"),
-	"confirmLeave": isBool,
-	"corraldHints": isBool,
-	"installHints": oneOf("ask", "never"),
-	"lang":         oneOf("zh-CN", "en"),
+	"keysFirst":           oneOf("terminal", "corral"),
+	"confirmLeave":        isBool,
+	"corraldHints":        isBool,
+	"installHints":        oneOf("ask", "never"),
+	"onboardingDismissed": isBool,
+	"lang":                oneOf("zh-CN", "en"),
 }
 
 // validSetting is true for a known setting with a valid value. null is no
@@ -807,6 +844,10 @@ func (s *Server) apiInviteInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "bad_invite", "this invite link is invalid, used, revoked or expired")
 		return
 	}
+	if !s.auth.RoleMayUsePassword(inv.Role) {
+		writeError(w, http.StatusForbidden, "local_login_off", "signing in with a password is turned off for this role; sign in with single sign-on instead")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"role": inv.Role, "expires_at": inv.ExpiresAt})
 }
 
@@ -849,6 +890,8 @@ func (s *Server) writeAccountError(w http.ResponseWriter, r *http.Request, err e
 		writeError(w, http.StatusUnprocessableEntity, "same_password", err.Error())
 	case errors.Is(err, auth.ErrBadRole):
 		writeError(w, http.StatusBadRequest, "invalid_field", err.Error())
+	case errors.Is(err, auth.ErrLocalLoginOff):
+		writeError(w, http.StatusForbidden, "local_login_off", "signing in with a password is turned off for this role; sign in with single sign-on instead")
 	default:
 		s.internalError(w, r, err)
 	}
@@ -1000,7 +1043,7 @@ func (s *Server) apiAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(b.DisplayName)
 	if len([]rune(name)) > 64 {
-		writeError(w, http.StatusBadRequest, "invalid", "display name is too long")
+		writeError(w, http.StatusBadRequest, "display_name_too_long", "display name is too long")
 		return
 	}
 	mustChange := b.MustChange == nil || *b.MustChange
@@ -1026,12 +1069,17 @@ func (s *Server) apiAdminCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if b.TTLHours <= 0 || b.TTLHours > 24*30 {
 		b.TTLHours = 72
 	}
-	id, tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, truncate(strings.TrimSpace(b.Note), 120), time.Duration(b.TTLHours)*time.Hour)
+	note := truncate(strings.TrimSpace(b.Note), 120)
+	id, tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, note, time.Duration(b.TTLHours)*time.Hour)
 	if err != nil {
+		if errors.Is(err, auth.ErrLocalLoginOff) {
+			writeError(w, http.StatusForbidden, "local_login_off", "signing in with a password is turned off for this role; sign in with single sign-on instead")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
-	s.audit(r, "invite.create", b.Role, map[string]any{"invite": id, "note": b.Note, "expires_at": exp})
+	s.audit(r, "invite.create", b.Role, map[string]any{"invite": id, "note": note, "expires_at": exp})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id,
 		// (By the way it was asked from: one made from outside opens from outside.)
@@ -1057,7 +1105,7 @@ func signInAs(name string) map[string]any {
 // The kinds an audit list can be narrowed to, by the first part of an
 // action ("login" of "login.failed"). Anything else is "other".
 var auditKinds = map[string][]string{
-	"account":  {"login", "logout", "password", "totp", "user", "admin", "invite", "setup", "push", "subscription"},
+	"account":  {"auth", "login", "logout", "password", "totp", "user", "admin", "invite", "setup", "push", "subscription"},
 	"hosts":    {"host", "hostkey", "credential", "corrald"},
 	"sessions": {"session", "recording", "file", "forward", "code"},
 	"agents":   {"convo", "agents", "herdr"},

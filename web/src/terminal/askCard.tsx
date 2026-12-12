@@ -707,7 +707,27 @@ function ToTerminal() {
 
 // A line of the person's own, into a row of the prompt that takes it.
 // keep: where what is typed is kept while it is not sent (see cardDrafts).
-export function OwnBox({ label, busy, onGo, onTyped, hint, keep, goLabel, defaultValue }: { label: string; busy: boolean; onGo: (text: string) => void; onTyped?: () => void; hint?: string; keep?: string; goLabel?: string; defaultValue?: string }) {
+export function OwnBox({
+  label,
+  busy,
+  onGo,
+  onTyped,
+  onChange,
+  hint,
+  keep,
+  goLabel,
+  defaultValue,
+}: {
+  label: string
+  busy: boolean
+  onGo: (text: string) => void
+  onTyped?: () => void
+  onChange?: (text: string) => void
+  hint?: string
+  keep?: string
+  goLabel?: string
+  defaultValue?: string
+}) {
   const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || defaultValue || '')
   const setText = (v: string) => (setTextNow(v), keepDraft(cardDrafts, keep, v))
   // (Another question in the same place: its own words, or none — not the last one's.)
@@ -717,6 +737,14 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep, goLabel, defaul
     was.current = keep
     setTextNow((keep && cardDrafts.get(keep)) || defaultValue || '')
   }, [keep])
+  // If parent explicitly clears defaultValue (e.g. user clicked a preset option), clear local box too.
+  const prevDefault = useRef(defaultValue)
+  useEffect(() => {
+    if (prevDefault.current && !defaultValue) {
+      setText('')
+    }
+    prevDefault.current = defaultValue
+  }, [defaultValue])
   const clean = normalizeInlineText(text)
   const ok = ownOK(clean)
   const long = [...clean].length > 1000
@@ -740,6 +768,7 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep, goLabel, defaul
         onChange={(e) => {
           const v = normalizeInlineText(e.target.value)
           setText(v)
+          onChange?.(v)
           if (v.trim()) onTyped?.()
         }}
       />

@@ -150,11 +150,11 @@ func TestStartPreExecRefuses(t *testing.T) {
 // Attaching only: tmux's exact attach, no shell instead; herdr's with no shell.
 func TestAttachOnlyCommands(t *testing.T) {
 	tm := TmuxAttachCommand("main")
-	if !strings.Contains(tm, `attach-session -t "$cur_id"`) || strings.Contains(tm, "new-session") || strings.Contains(tm, "SHELL") {
+	if !strings.Contains(tm, `attach-session -t "$cur_id"`) || strings.Contains(tm, "new-session") || strings.Contains(tm, `exec "${SHELL`) || strings.Contains(tm, "corral-fallback") {
 		t.Errorf("tmux: %s", tm)
 	}
 	hd := HerdrAttachCommand("")
-	if strings.Contains(hd, "SHELL") || !strings.Contains(hd, "exit 127") {
+	if strings.Contains(hd, `exec "${SHELL`) || strings.Contains(hd, "corral-fallback") || !strings.Contains(hd, "exit 127") {
 		t.Errorf("herdr: %s", hd)
 	}
 	m, srv, dial := startEnv(t)

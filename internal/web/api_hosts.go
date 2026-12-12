@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -109,10 +110,12 @@ func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store
 	s.markHostCredentialState(ctx, ownerID, hosts...)
 	adminDisabled := s.corraldAdminDisabled()
 	corraldStates, _ := s.store.ListCorraldHostStates(ctx, ownerID)
+	pinnedIDs, _ := s.store.ListPinnedHostIDs(ctx, ownerID)
 	for _, h := range hosts {
 		if h == nil {
 			continue
 		}
+		h.HostKeyTrusted = pinnedIDs[h.ID]
 		cs, hasRow := corraldStates[h.ID]
 		h.CorraldRunning = !adminDisabled && hasRow && cs.State == "running" && !cs.UserPaused
 		h.ExperienceLevel = HostExperienceLevel(h.Auth, h.CredentialUnreadable, h.Capabilities, h.CorraldRunning)
@@ -176,6 +179,9 @@ type hostBody struct {
 	// Edits: the host's version the form was loaded at (see store.Host).
 	// Omitted, the edit is saved whatever changed since.
 	Version *int64 `json:"version"`
+	// Short-lived server-issued token from POST /api/hosts/test or /install-key
+	// carrying the verified host key so saving pins it immediately.
+	HostKeyToken string `json:"host_key_token,omitempty"`
 }
 
 var (
@@ -536,9 +542,56 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	pinned := false
+	jAddr, jPort, jFP, jumpBindOK := s.currentJumpBinding(r.Context(), u.ID, created.JumpHostID)
+	if b.HostKeyToken != "" && jumpBindOK {
+		bind := hostKeyTokenBinding{
+			ownerID:         u.ID,
+			address:         created.Address,
+			port:            created.Port,
+			username:        created.Username,
+			jumpHostID:      created.JumpHostID,
+			jumpAddress:     jAddr,
+			jumpPort:        jPort,
+			jumpFingerprint: jFP,
+		}
+		if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
+			if err := s.store.PinHostKeyIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.JumpHostID, hk); err == nil {
+				pinned = true
+			}
+		}
+	}
+	if jumpBindOK {
+		if caps := s.recentTestCaps.take(recentTestCapsBinding{
+			ownerID:         u.ID,
+			host:            created,
+			credentialID:    created.CredentialID,
+			password:        b.Password,
+			jumpAddress:     jAddr,
+			jumpPort:        jPort,
+			jumpFingerprint: jFP,
+		}); caps != nil {
+			if updated, cerr := s.store.SaveHostCapabilitiesIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.Username, created.JumpHostID, created.TmuxSocket, caps); cerr == nil && updated {
+				created.Capabilities = caps
+			}
+		}
+	}
 	s.audit(r, "host.create", hostTarget(created), nil)
 	s.enrichHosts(r.Context(), u.ID, created)
-	writeJSON(w, http.StatusCreated, created)
+	// Only claim the fingerprint is trusted if this create actually pinned it
+	// from a valid, matching host_key_token.
+	created.HostKeyTrusted = pinned
+	var shared bool
+	if pinned {
+		shared, _ = s.store.HasSharedHostAccount(r.Context(), created.OwnerID, created.ID)
+	}
+	writeJSON(w, http.StatusCreated, struct {
+		*store.Host
+		SharedAccount bool `json:"shared_account,omitempty"`
+	}{
+		Host:          created,
+		SharedAccount: shared,
+	})
 }
 
 // hostTurn runs f with the host's turn held (see underHostGate): edits do not
@@ -677,6 +730,23 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	}
 	if endpointChanged {
 		_ = s.store.ForgetHostKey(bg, u.ID, h.ID) // a different machine is verified afresh
+	}
+	if b.HostKeyToken != "" {
+		if jAddr, jPort, jFP, ok := s.currentJumpBinding(bg, u.ID, h.JumpHostID); ok {
+			bind := hostKeyTokenBinding{
+				ownerID:         u.ID,
+				address:         h.Address,
+				port:            h.Port,
+				username:        h.Username,
+				jumpHostID:      h.JumpHostID,
+				jumpAddress:     jAddr,
+				jumpPort:        jPort,
+				jumpFingerprint: jFP,
+			}
+			if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
+				_ = s.store.PinHostKeyIfMatch(bg, u.ID, h.ID, h.Address, h.Port, h.JumpHostID, hk)
+			}
+		}
 	}
 	if endpointChanged || usernameChanged {
 		_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
@@ -967,10 +1037,21 @@ func (s *Server) apiCreateCredential(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			var missing *ssh.PassphraseMissingError
 			if errors.As(err, &missing) {
-				writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "this key needs its passphrase", map[string]string{"field": "passphrase"})
+				writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "this key needs its passphrase", map[string]string{"field": "passphrase", "reason": "missing_passphrase"})
 				return
 			}
-			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "not a valid private key", map[string]string{"field": "private_key"})
+			if b.Passphrase != "" {
+				// Distinguish a wrong passphrase for a valid encrypted key from an invalid key file.
+				if errors.Is(err, x509.IncorrectPasswordError) {
+					writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "incorrect passphrase", map[string]string{"field": "passphrase", "reason": "wrong_passphrase"})
+					return
+				}
+				if _, probeErr := ssh.ParsePrivateKey([]byte(b.PrivateKey)); errors.As(probeErr, &missing) {
+					writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "incorrect passphrase", map[string]string{"field": "passphrase", "reason": "wrong_passphrase"})
+					return
+				}
+			}
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "not a valid private key", map[string]string{"field": "private_key", "reason": "invalid_private_key"})
 			return
 		}
 		sec.PrivateKey, sec.Passphrase = b.PrivateKey, b.Passphrase

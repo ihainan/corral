@@ -165,7 +165,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	b.WorktreeBranch = strings.TrimSpace(b.WorktreeBranch)
 	dir, ok := agentDir(b.Dir)
 	if !ok && !b.Fork {
-		writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
+		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
 		return
 	}
 	// (A tmux session's: the agent in a tmux session of its own — see newAgent.)
@@ -303,7 +303,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return nil
 	})
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDir) {
-		writeError(w, http.StatusBadRequest, "bad_folder", "no such folder")
+		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "no such folder", map[string]any{"reason": "not_found"})
 		return
 	}
 	if err != nil {

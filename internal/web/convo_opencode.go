@@ -32,9 +32,10 @@ import (
 var ocSessionID = regexp.MustCompile(`^ses_[A-Za-z0-9]{8,64}$`)
 
 const (
-	convoNoReader = "no_reader" // (OpenCode) the host has no python3 to read its database with
-	ocTail        = 100         // messages read when a session is first opened, and each time back
-	ocReadMax     = 8 << 20     // what one query may print
+	convoNoReader = "no_reader"  // (OpenCode/Devin) the host has no python3 to read its database with
+	convoNoSQLite = "no_sqlite3" // (OpenCode/Devin) python3 is installed but lacks the sqlite3 module
+	ocTail        = 100          // messages read when a session is first opened, and each time back
+	ocReadMax     = 8 << 20      // what one query may print
 )
 
 // ocQueryScript prints, one JSON line each, what is read of a session (see
@@ -94,7 +95,12 @@ const ocCfgModelPy = `def cfg_model(cwd):
     return ''
 `
 
-const ocQueryScript = `import sqlite3, json, os, re, sys, time
+const ocQueryScript = `import sys
+try:
+    import sqlite3
+except ImportError:
+    sys.stdout.write('{"k":"nosqlite"}\n'); sys.exit(0)
+import json, os, re, time
 from urllib.parse import quote
 db, mode = sys.argv[1], sys.argv[2]
 BUDGET = 6 << 20
@@ -604,6 +610,9 @@ func (s *Server) ocSessionOfInteractiveWithHerdrSnap(ctx context.Context, sess *
 				if r.K == "nopy" {
 					return convoNoSession, convoNoReader, nil
 				}
+				if r.K == "nosqlite" {
+					return convoNoSession, convoNoSQLite, nil
+				}
 				if r.K == "sid" && ocSessionID.MatchString(r.ID) {
 					return r.ID, "", nil
 				}
@@ -637,6 +646,8 @@ func (s *Server) ocSessionOfInteractiveWithHerdrSnap(ctx context.Context, sess *
 		return convoNoSession, "", nil
 	case r.K == "nopy":
 		return convoNoSession, convoNoReader, nil
+	case r.K == "nosqlite":
+		return convoNoSession, convoNoSQLite, nil
 	case justEnded:
 		if r.Now > 0 {
 			s.ocContested.ended(key, r.Now, seen)
@@ -784,6 +795,9 @@ func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *co
 		switch r.K {
 		case "nopy":
 			st.reason, st.noReaderAt = convoNoReader, time.Now()
+			return nil
+		case "nosqlite":
+			st.reason, st.noReaderAt = convoNoSQLite, time.Now()
 			return nil
 		case "cur":
 			// (Stopped for want of room within a millisecond: on from the

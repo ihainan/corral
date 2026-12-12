@@ -14,6 +14,7 @@ const {
   setLeaveGuardTerminal,
   registerDraftCheck,
   hasTrackedDrafts,
+  hasMandatoryDrafts,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 // Active vs inactive terminal statuses.
@@ -83,6 +84,29 @@ assert.equal(hasTrackedDrafts(), true)
 offA()
 assert.equal(hasTrackedDrafts(), false)
 offB()
+
+// Mandatory drafts (e.g. unsaved system settings) always prompt even when confirmLeave is disabled.
+assert.equal(
+  shouldConfirmLeave({ enabled: false, bypassUntil: 0, now: 1000, openTerminals: 0, hasDrafts: false, hasMandatoryDrafts: true }),
+  true,
+)
+assert.equal(
+  shouldConfirmLeave({ enabled: false, bypassUntil: 6000, now: 1000, openTerminals: 0, hasDrafts: false, hasMandatoryDrafts: true }),
+  false,
+)
+
+// Mandatory draft check registration and unregistering.
+assert.equal(hasMandatoryDrafts(), false)
+let sysDirty = false
+const offSys = registerDraftCheck(() => sysDirty, { alwaysConfirm: true })
+assert.equal(hasMandatoryDrafts(), false)
+assert.equal(hasTrackedDrafts(), false)
+sysDirty = true
+assert.equal(hasMandatoryDrafts(), true)
+assert.equal(hasTrackedDrafts(), true)
+offSys()
+assert.equal(hasMandatoryDrafts(), false)
+assert.equal(hasTrackedDrafts(), false)
 
 // Terminal token tracking does not throw on duplicate add/delete.
 const t1 = Symbol('t1')

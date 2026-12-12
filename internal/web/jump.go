@@ -36,6 +36,27 @@ func (e *jumpCredentialUnreadableError) Is(target error) bool {
 	return target == errJumpCredentialUnreadable
 }
 
+type jumpHostError struct {
+	Err      error
+	HostID   int64
+	HostName string
+}
+
+func (e *jumpHostError) Error() string { return e.Err.Error() }
+func (e *jumpHostError) Unwrap() error { return e.Err }
+
+func jumpHostMeta(err error) (int64, string) {
+	var jcu *jumpCredentialUnreadableError
+	if errors.As(err, &jcu) {
+		return jcu.HostID, jcu.HostName
+	}
+	var jhe *jumpHostError
+	if errors.As(err, &jhe) {
+		return jhe.HostID, jhe.HostName
+	}
+	return 0, ""
+}
+
 // storedTarget is what reaching h takes with what is stored: its saved
 // credential, the key pinned for it, and its jump host if it has one.
 func (s *Server) storedTarget(ctx context.Context, h *store.Host) (*sshx.Target, error) {
@@ -89,10 +110,10 @@ func (s *Server) jumpTargetWithConfig(ctx context.Context, h *store.Host) (*sshx
 		return nil, 0, "", errJumpGone
 	}
 	if j.JumpHostID != nil {
-		return nil, 0, "", errJumpChained
+		return nil, 0, "", &jumpHostError{Err: errJumpChained, HostID: j.ID, HostName: j.Name}
 	}
 	if j.Auth == store.AuthAsk || j.CredentialID == nil {
-		return nil, 0, "", errJumpNoCredential
+		return nil, 0, "", &jumpHostError{Err: errJumpNoCredential, HostID: j.ID, HostName: j.Name}
 	}
 	_, sec, err := s.openCredential(ctx, j.OwnerID, *j.CredentialID)
 	if err != nil {
@@ -103,7 +124,7 @@ func (s *Server) jumpTargetWithConfig(ctx context.Context, h *store.Host) (*sshx
 	}
 	k, err := s.store.HostKey(ctx, j.OwnerID, j.ID)
 	if err != nil {
-		return nil, 0, "", errJumpNotTrusted
+		return nil, 0, "", &jumpHostError{Err: errJumpNotTrusted, HostID: j.ID, HostName: j.Name}
 	}
 	return &sshx.Target{Address: j.Address, Port: j.Port, User: j.Username, Password: sec.Password, PrivateKey: []byte(sec.PrivateKey),
 		Passphrase: []byte(sec.Passphrase), Pinned: &sshx.Pinned{KeyType: k.KeyType, KeyData: k.KeyData, Fingerprint: k.Fingerprint}}, j.ConnVersion, hostConfig(j), nil
@@ -142,6 +163,7 @@ func writeJumpError(w http.ResponseWriter, err error) {
 	if code == "" {
 		code = "jump_failed"
 	}
+	reason := jumpReason(err)
 	var hk *sshx.HostKeyChangedError
 	switch {
 	case errors.As(err, &hk):
@@ -150,10 +172,26 @@ func writeJumpError(w http.ResponseWriter, err error) {
 		code = "jump_auth_failed"
 	case errors.Is(err, netguard.ErrForbidden):
 		code = "target_forbidden"
+		if errors.Is(err, netguard.ErrForbiddenLoopback) {
+			reason = "loopback"
+		}
+	}
+	extra := map[string]any{"reason": reason}
+	var je *sshx.JumpError
+	if errors.As(err, &je) {
+		if je.Through {
+			extra["hop"] = "target"
+		} else {
+			extra["hop"] = "jump"
+		}
+	}
+	if jid, jname := jumpHostMeta(err); jid != 0 {
+		extra["jump_host_id"] = jid
+		extra["jump_host_name"] = jname
 	}
 	// (Fixed text: what the hosts said is not passed on, only the reason
 	// as failureReason puts it.)
-	writeErrorExtra(w, http.StatusBadGateway, code, "cannot connect through the jump host", map[string]any{"reason": jumpReason(err)})
+	writeErrorExtra(w, http.StatusBadGateway, code, "cannot connect through the jump host", extra)
 }
 
 // jumpReason is failureReason of the cause behind a jump host failure (a

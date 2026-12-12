@@ -137,6 +137,11 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - For `corrald` shared-daemon updates, a gateway only checks the hosts attached to it; when several gateways share one host, a host attached to another gateway is not part of the check.
 - A `corrald` scope-update notice can be lost if the gateway stops between committing the consent change and writing or sending the notice.
 - A new `corrald` release that keeps the same version string and capability manifest is not announced again.
+- First-use host key verification in host testing and key installation takes two requests against the per-user connection-check rate limit (one to fetch the fingerprint before sending credentials, and a second to authenticate after confirmation).
+- If a target SSH server accepts the `none` authentication method, a host connection test configured with a password or private key can succeed via `none` without proving that the entered credential itself is valid.
+- Version checks for one-click `herdr` installation (`expected_version`) are not strictly serialized with concurrent host edits: a narrow race window remains if two browser tabs edit the host and start installation at almost the exact same moment.
+- Login-shell `PATH` resolution runs the remote account's login shell initialization scripts (the same initialization path executed when starting a terminal session), so any side effects in those profile scripts run during host capability checks and session discovery.
+- When `CORRAL_LOCAL_LOGIN=off`, accounts that already have a password can still change their password and confirm two-step sign-in (TOTP) changes with their password after signing in, and administrators can still reset another account's password. Password sign-in itself remains blocked; restricting these post-login password endpoints is tracked separately.
 
 ## Frequently Asked Questions
 
@@ -169,4 +174,4 @@ On target hosts, opening VS Code downloads `code-server` from `CORRAL_CODE_SERVE
 
 ### Version Pinning
 
-Pin a specific version tag in your container configuration rather than `:latest`, for example `ghcr.io/ihainan/corral:0.4.1`, or pin an immutable OCI digest (`ghcr.io/ihainan/corral@sha256:<digest>`). For standalone deployments, download a specific versioned binary from [GitHub Releases](https://github.com/ihainan/corral/releases), verify its SHA-256 checksum against `SHA256SUMS`, and optionally verify its build provenance attestation with `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral`. Because SQLite schema migrations are one-way, always back up `corral.db` before moving to a newer release (see [Operations](operations.md#upgrading)).
+Pin a specific version tag in your container configuration rather than `:latest` (`ghcr.io/ihainan/corral:<version>`, using the tag from [GitHub Releases](https://github.com/ihainan/corral/releases) without the leading `v`), or pin an immutable OCI digest (`ghcr.io/ihainan/corral@sha256:<digest>`). For standalone deployments, download a specific versioned binary from [GitHub Releases](https://github.com/ihainan/corral/releases), verify its SHA-256 checksum against `SHA256SUMS`, and optionally verify its build provenance attestation with `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral`. Because SQLite schema migrations are one-way, always back up `corral.db` before moving to a newer release (see [Operations](operations.md#upgrading)).

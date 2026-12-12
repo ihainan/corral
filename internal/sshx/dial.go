@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -24,6 +26,17 @@ type HostKeyChangedError struct {
 
 func (e *HostKeyChangedError) Error() string {
 	return fmt.Sprintf("host key changed: expected %s, got %s", e.Expected, e.Got)
+}
+
+// HostKeyUnknownError means the target has no pinned key yet and the caller
+// required explicit first-use fingerprint verification before sending credentials.
+type HostKeyUnknownError struct {
+	Got     string
+	KeyType string
+}
+
+func (e *HostKeyUnknownError) Error() string {
+	return fmt.Sprintf("host key not yet trusted: %s", e.Got)
 }
 
 // Pinned is the key recorded for a host, or nil on first use.
@@ -67,7 +80,12 @@ type Target struct {
 // JumpError is a failure to connect to the jump host, or through it. Its
 // text is fixed by kind: what the jump host said (it may echo what it was
 // sent) is never part of it; Err keeps the cause for errors.Is and As.
-type JumpError struct{ Err error }
+// Through is false when connecting to the jump host itself failed, and true
+// when the jump host was reached but could not reach the target host.
+type JumpError struct {
+	Err     error
+	Through bool
+}
 
 func (e *JumpError) Error() string {
 	var hk *HostKeyChangedError
@@ -79,10 +97,10 @@ func (e *JumpError) Error() string {
 		return "jump host: it rejected the user name or credential"
 	case errors.Is(e.Err, netguard.ErrForbidden):
 		return "jump host: its address is not allowed"
-	case errors.As(e.Err, &oc):
+	case e.Through || errors.As(e.Err, &oc):
 		return "jump host: it could not connect to the host"
 	}
-	return "jump host: cannot connect through it"
+	return "jump host: cannot connect to the jump host"
 }
 
 func (e *JumpError) Unwrap() error { return e.Err }
@@ -99,6 +117,13 @@ var ErrAuthFailed = errors.New("authentication failed")
 // ErrAuthNotOffered: the host offered none of the ways of signing in tried —
 // a password where it takes keys only, say. It is an ErrAuthFailed.
 var ErrAuthNotOffered = fmt.Errorf("%w: the host does not offer this way of signing in", ErrAuthFailed)
+
+// ErrInteractiveAuthRequired: the host asked for an interactive verification
+// step (such as a one-time verification code or forced password change) that
+// Corral does not support. It is an ErrAuthFailed.
+var ErrInteractiveAuthRequired = fmt.Errorf("%w: the host requires interactive authentication", ErrAuthFailed)
+
+var errInteractiveAuthAbort = errors.New("interactive authentication required")
 
 // ErrProbed: a ProbeOnly dial reached the host as far as signing in (its key
 // seen and decided on, no credential sent). Result has the key seen.
@@ -132,19 +157,26 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 		}
 		auths = append(auths, ssh.PublicKeys(signer))
 	}
+	interactiveRequired := false
+	passwordSent := false
 	if t.Password != "" {
 		pw := t.Password
 		auths = append(auths,
 			ssh.Password(pw),
-			// Many servers only offer keyboard-interactive; answer password-like prompts.
-			ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
-				answers := make([]string, len(questions))
-				for i := range questions {
-					if !echos[i] {
-						answers[i] = pw
-					}
+			// Many servers only offer keyboard-interactive; answer a single
+			// non-echoed password prompt, and refuse extra interactive steps
+			// (OTP / 2FA / forced password change) instead of silently sending
+			// the password to them.
+			ssh.KeyboardInteractive(func(_, instruction string, questions []string, echos []bool) ([]string, error) {
+				if len(questions) == 0 {
+					return nil, nil
 				}
-				return answers, nil
+				if isInteractiveChallenge(instruction, questions, echos, passwordSent) {
+					interactiveRequired = true
+					return nil, errInteractiveAuthAbort
+				}
+				passwordSent = true
+				return []string{pw}, nil
 			}))
 	}
 	if len(auths) == 0 && !t.ProbeOnly {
@@ -208,13 +240,13 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 		}
 		jr, err := Dial(ctx, guard, *t.Jump)
 		if err != nil {
-			return nil, &JumpError{Err: err}
+			return nil, &JumpError{Err: err, Through: false}
 		}
 		jump = jr.Client
 		ch, err := jump.DialContext(ctx, "tcp", net.JoinHostPort(t.Address, strconv.Itoa(t.Port)))
 		if err != nil {
 			jump.Close()
-			return nil, &JumpError{Err: fmt.Errorf("cannot reach %s from the jump host: %w", t.Address, err)}
+			return nil, &JumpError{Err: fmt.Errorf("cannot reach %s from the jump host: %w", t.Address, err), Through: true}
 		}
 		conn = &jumpConn{Conn: ch, jump: jump}
 	} else {
@@ -241,6 +273,13 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 		var hk *HostKeyChangedError
 		if errors.As(err, &hk) {
 			return nil, hk
+		}
+		var hku *HostKeyUnknownError
+		if errors.As(err, &hku) {
+			return nil, hku
+		}
+		if verified != nil && interactiveRequired {
+			return nil, ErrInteractiveAuthRequired
 		}
 		// (Signing in refused only once the host's key was decided on: what a
 		// host says before that, or as its own disconnect, is not taken for it.)
@@ -303,6 +342,32 @@ func isAuthError(err error) bool {
 // tries only what the host lists, and says it attempted "none" alone).
 func notOffered(err error) bool {
 	return bytes.Contains([]byte(err.Error()), []byte("attempted methods [none]"))
+}
+
+// verificationCodeWordRE matches ASCII verification-code / MFA challenge terms
+// on word boundaries so substrings like "pin" inside "typing" do not match.
+var verificationCodeWordRE = regexp.MustCompile(`(?i)\b(?:code|otp|token|pin|verification|one-time|2fa|mfa|duo|yubikey)\b`)
+
+// isVerificationCodePrompt reports whether a single keyboard-interactive
+// question looks like a verification-code / MFA prompt rather than a password.
+func isVerificationCodePrompt(q string) bool {
+	return verificationCodeWordRE.MatchString(q) ||
+		strings.Contains(q, "验证码") ||
+		strings.Contains(q, "动态口令")
+}
+
+// isInteractiveChallenge reports whether a non-empty keyboard-interactive round
+// should be aborted instead of answered with the password. Only a first-round,
+// single, non-echoed prompt that does not look like a verification code is
+// answered (so localized password prompts such as "Passwort:", "Mot de passe :",
+// or "パスワード:" continue to work); verification-code prompts, multiple
+// questions, echoed prompts, and any second or later round are refused
+// regardless of instruction or name text.
+func isInteractiveChallenge(_ string, questions []string, echos []bool, passwordSent bool) bool {
+	if passwordSent || len(questions) != 1 || len(echos) != 1 || echos[0] {
+		return true
+	}
+	return isVerificationCodePrompt(questions[0])
 }
 
 // keepalive probes the server and closes the client when it stops answering, so

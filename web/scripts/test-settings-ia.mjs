@@ -31,18 +31,23 @@ const macro = await import(macroUrl)
 const linkPolicyUrl = loadTs('../src/linkPolicy.ts')
 const linkPolicy = await import(linkPolicyUrl)
 
-// 1. Category reorganization: 7 personal categories with expected zh-CN labels.
+// 1. Category reorganization: 7 personal categories + admin sysconf category with expected zh-CN labels.
 {
   i18n.setLang('zh-CN')
   assert.deepEqual(
-    settingsNav.SETTINGS_CATS.map((c) => c.id),
+    settingsNav.visibleSettingsCats({ isAdmin: false }).map((c) => c.id),
     ['general', 'chat', 'notifications', 'terminal', 'touch', 'account', 'subscriptions'],
-    '7 personal categories in expected order',
+    '7 personal categories in expected order for non-admin',
   )
   assert.deepEqual(
-    settingsNav.SETTINGS_CATS.map((c) => i18n.t(c.labelKey)),
+    settingsNav.visibleSettingsCats({ isAdmin: false }).map((c) => i18n.t(c.labelKey)),
     ['通用与外观', '对话', '通知与声音', '终端', '触控与键栏', '账户与安全', '订阅用量'],
-    'zh-CN category labels match Phase 2A IA',
+    'zh-CN personal category labels match Phase 2A IA',
+  )
+  assert.deepEqual(
+    settingsNav.visibleSettingsCats({ isAdmin: true }).map((c) => c.id),
+    ['general', 'chat', 'notifications', 'terminal', 'touch', 'account', 'subscriptions', 'sysconf'],
+    'admin sees sysconf category in addition to 7 personal categories',
   )
 }
 

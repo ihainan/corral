@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"errors"
+	"io"
 	"maps"
 	"regexp"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 )
@@ -106,15 +109,7 @@ done`
 // agentSupplementPathBody so /etc/profile cannot wipe out nvm/fnm or common
 // install directories. Must execute under POSIX /bin/sh; contains no single
 // quotes or backslashes.
-const agentExtraPathSh = `shbase=$(basename "${SHELL:-/bin/sh}" 2>/dev/null)
-lpath=
-case "$shbase" in
-  bash|zsh|sh|dash|ksh|ash|fish)
-    lpath=$("${SHELL:-/bin/sh}" -lc "env" </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1)
-    ;;
-esac
-[ -n "$lpath" ] && PATH="$lpath:$PATH"
-` + agentSupplementPathBody
+const agentExtraPathSh = sshx.LoginShellPathSh + agentSupplementPathBody
 
 // MinTmuxVersion is the recommended minimum tmux version for reliable
 // per-pane format variables and agent detection.
@@ -200,7 +195,7 @@ if command -v python3 >/dev/null 2>&1; then
   say python3 installed
   pyv=$(python3 --version 2>&1 | head -n 1)
   [ -n "$pyv" ] && say python3_ver "$pyv"
-  if python3 -I -c "import sqlite3" >/dev/null 2>&1; then
+  if python3 -B -I -c "import sqlite3" >/dev/null 2>&1; then
     say python3_sqlite3 installed
   else
     say python3_sqlite3 missing
@@ -227,11 +222,25 @@ if command -v tmux >/dev/null 2>&1; then
 else
   say tmux missing
 fi
-if command -v herdr >/dev/null 2>&1; then
-  say herdr installed
-  hv=$(herdr --version 2>/dev/null | head -n 1)
-  [ -n "$hv" ] || hv=$(herdr version 2>/dev/null | head -n 1)
-  [ -n "$hv" ] && say herdr_ver "$hv"
+hp=$(command -v herdr 2>/dev/null)
+if [ -n "$hp" ]; then
+  if [ -f "$hp" ] && [ ! -x "$hp" ]; then
+    say herdr broken
+  else
+    hv_out=$(herdr --version 2>&1)
+    hrc=$?
+    if [ "$hrc" != 0 ]; then
+      hv_out=$(herdr version 2>&1)
+      hrc=$?
+    fi
+    if [ "$hrc" = 0 ]; then
+      say herdr installed
+      hv=$(echo "$hv_out" | { first=; match=; while IFS= read -r hl; do [ -z "$first" ] && [ -n "$hl" ] && first="$hl"; case "$hl" in *[0-9].[0-9]*) match="$hl"; break ;; esac; done; if [ -n "$match" ]; then printf "%s" "$match"; else printf "%s" "$first"; fi; })
+      [ -n "$hv" ] && say herdr_ver "$hv"
+    else
+      say herdr broken
+    fi
+  fi
 else
   say herdr missing
 fi
@@ -255,6 +264,7 @@ if [ -r /etc/os-release ]; then
   [ -n "$did" ] && say distro "$did"
   [ -n "$dlike" ] && say distro_like "$dlike"
 fi
+say probe_done 1
 exit 0
 `
 
@@ -271,10 +281,27 @@ func hostCapsCommandWithSocket(nonce, tmuxSocket string) string {
 	return "sh -c " + sshx.QuoteShell(hostCapsScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmuxSocket)
 }
 
+// hostCapsProbeTimeout bounds the full capability probe script (longer than
+// the picker's 6s timeout so slow login shells finish cleanly).
+const hostCapsProbeTimeout = 10 * time.Second
+
+// hostCapsProbeResult reports both the parsed capabilities and whether the
+// remote environment probe completed cleanly ("ok"), partially ("partial"), or
+// failed altogether ("failed").
+type hostCapsProbeResult struct {
+	Caps   *store.HostCapabilities
+	Status string // "ok", "partial", "failed"
+	Reason string // "", "timeout", "busy", "incomplete", "exec_failed"
+}
+
 // probeHostCapabilities checks tmux/herdr presence & versions and OS/arch over
 // an existing authenticated SSH client, without opening any extra long-lived
 // connection. On timeout or error, unreadable items stay CapUnknown / "".
 func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64, tmuxSocket ...string) *store.HostCapabilities {
+	return probeHostCapabilitiesWithStatus(ctx, c, checkedAt, tmuxSocket...).Caps
+}
+
+func probeHostCapabilitiesWithStatus(ctx context.Context, c *ssh.Client, checkedAt int64, tmuxSocket ...string) hostCapsProbeResult {
 	if checkedAt == 0 {
 		checkedAt = time.Now().Unix()
 	}
@@ -283,20 +310,182 @@ func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64, 
 		sock = tmuxSocket[0]
 	}
 	nonce := installNonce()
-	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	pctx, cancel := context.WithTimeout(ctx, hostCapsProbeTimeout)
 	defer cancel()
 	out, err := sshx.Exec(pctx, c, hostCapsCommandWithSocket(nonce, sock), 16<<10, sshx.ExecOptions{
 		Interactive: true,
 		AwaitSlot:   2 * time.Second,
 	})
 	if err != nil && len(out.Out) == 0 {
-		return &store.HostCapabilities{
-			Tmux:      store.CapUnknown,
-			Herdr:     store.CapUnknown,
-			CheckedAt: checkedAt,
+		reason := "exec_failed"
+		switch {
+		case errors.Is(err, sshx.ErrBusy):
+			reason = "busy"
+		case errors.Is(err, context.DeadlineExceeded) || pctx.Err() == context.DeadlineExceeded:
+			reason = "timeout"
+		}
+		return hostCapsProbeResult{
+			Caps: &store.HostCapabilities{
+				Tmux:      store.CapUnknown,
+				Herdr:     store.CapUnknown,
+				CheckedAt: checkedAt,
+			},
+			Status: "failed",
+			Reason: reason,
 		}
 	}
-	return parseHostCapabilities(string(out.Out), nonce, checkedAt)
+	caps, completed := parseHostCapabilitiesWithDone(string(out.Out), nonce, checkedAt)
+	if isUncheckedCaps(caps) {
+		reason := "exec_failed"
+		if errors.Is(err, context.DeadlineExceeded) || pctx.Err() == context.DeadlineExceeded {
+			reason = "timeout"
+		}
+		return hostCapsProbeResult{Caps: caps, Status: "failed", Reason: reason}
+	}
+	// Probe SFTP subsystem and direct-streamlocal forwarding availability over
+	// the same authenticated SSH client (read-only, bounded timeout). Timeouts
+	// or skipped protocol probes leave the respective item as ProtoUnknown
+	// ("unchecked") without downgrading an otherwise completed capability probe.
+	if pctx.Err() == nil {
+		caps.SFTP = probeSFTPSubsystem(pctx, c)
+	} else {
+		caps.SFTP = store.ProtoUnknown
+	}
+	if pctx.Err() == nil {
+		caps.StreamLocal = probeStreamLocalForwarding(pctx, c)
+	} else {
+		caps.StreamLocal = store.ProtoUnknown
+	}
+	if !completed {
+		reason := "incomplete"
+		if errors.Is(err, context.DeadlineExceeded) || pctx.Err() == context.DeadlineExceeded {
+			reason = "timeout"
+		}
+		return hostCapsProbeResult{Caps: caps, Status: "partial", Reason: reason}
+	}
+	return hostCapsProbeResult{Caps: caps, Status: "ok"}
+}
+
+var sftpProbeTimeout = 2 * time.Second
+
+// probeSFTPSubsystem tests whether the SSH server accepts the "sftp" subsystem
+// request without transferring any files. The entire probe runs in a dedicated
+// goroutine bounded by sftpProbeTimeout (2s) so an unresponsive SSH server that
+// never answers the subsystem request or channel close cannot block host checks
+// or post-install refreshes. Returns ProtoAvailable, ProtoUnavailable (explicit
+// server rejection), or ProtoUnknown (timeout/skip/error).
+func probeSFTPSubsystem(ctx context.Context, c *ssh.Client) string {
+	if c == nil || ctx.Err() != nil {
+		return store.ProtoUnknown
+	}
+	pctx, cancel := context.WithTimeout(ctx, sftpProbeTimeout)
+	defer cancel()
+	out := make(chan string, 1)
+	go func() {
+		release, err := sshx.AcquireSession(pctx, c, sshx.SessionSFTP, true, time.Second)
+		if err != nil {
+			out <- store.ProtoUnknown
+			return
+		}
+		ch, reqs, err := c.OpenChannel("session", nil)
+		if err != nil {
+			release()
+			out <- store.ProtoUnknown
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ssh.DiscardRequests(reqs)
+		}()
+		go func() { _, _ = io.Copy(io.Discard, ch.Stderr()) }()
+		stop := context.AfterFunc(pctx, func() { _ = ch.Close() })
+		ok, serr := ch.SendRequest("subsystem", true, ssh.Marshal(&struct{ Name string }{"sftp"}))
+		stop()
+		_ = ch.Close()
+		go func() {
+			<-done
+			release()
+		}()
+		if pctx.Err() != nil {
+			out <- store.ProtoUnknown
+			return
+		}
+		if serr == nil && ok {
+			out <- store.ProtoAvailable
+			return
+		}
+		if serr == nil && !ok {
+			out <- store.ProtoUnavailable
+			return
+		}
+		out <- store.ProtoUnknown
+	}()
+	select {
+	case res := <-out:
+		return res
+	case <-pctx.Done():
+		return store.ProtoUnknown
+	}
+}
+
+// probeStreamLocalForwarding tests whether the SSH server permits
+// direct-streamlocal@openssh.com Unix socket forwarding (AllowStreamLocalForwarding)
+// by attempting to open a channel to a non-existent path. OpenSSH rejects with
+// ssh.Prohibited before touching the filesystem when disabled, and with
+// ssh.ConnectionFailed when forwarding is enabled.
+func probeStreamLocalForwarding(ctx context.Context, c *ssh.Client) string {
+	if c == nil {
+		return store.ProtoUnknown
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	type res struct {
+		ch   ssh.Channel
+		reqs <-chan *ssh.Request
+		err  error
+	}
+	out := make(chan res, 1)
+	go func() {
+		ch, reqs, err := c.OpenChannel("direct-streamlocal@openssh.com", ssh.Marshal(&struct {
+			SocketPath string
+			Reserved0  string
+			Reserved1  uint32
+		}{"/corral-streamlocal-probe-nonexistent", "", 0}))
+		out <- res{ch: ch, reqs: reqs, err: err}
+	}()
+	select {
+	case r := <-out:
+		if r.err == nil {
+			_ = r.ch.Close()
+			go ssh.DiscardRequests(r.reqs)
+			return store.ProtoAvailable
+		}
+		var oce *ssh.OpenChannelError
+		if errors.As(r.err, &oce) {
+			switch oce.Reason {
+			case ssh.Prohibited:
+				return store.ProtoUnavailable
+			case ssh.ConnectionFailed:
+				return store.ProtoAvailable
+			case ssh.UnknownChannelType:
+				return store.ProtoUnavailable
+			}
+		}
+		if strings.Contains(strings.ToLower(r.err.Error()), "administratively prohibited") {
+			return store.ProtoUnavailable
+		}
+		return store.ProtoUnknown
+	case <-pctx.Done():
+		go func() {
+			r := <-out
+			if r.err == nil && r.ch != nil {
+				_ = r.ch.Close()
+				ssh.DiscardRequests(r.reqs)
+			}
+		}()
+		return store.ProtoUnknown
+	}
 }
 
 var (
@@ -459,6 +648,8 @@ func parseCapState(raw string) string {
 		return store.CapInstalled
 	case store.CapMissing:
 		return store.CapMissing
+	case store.CapBroken:
+		return store.CapBroken
 	default:
 		return store.CapUnknown
 	}
@@ -483,6 +674,7 @@ var allowedHostCapKeys = map[string]bool{
 	"tmux_sessions":   true,
 	"herdr":           true,
 	"herdr_ver":       true,
+	"probe_done":      true,
 }
 
 func isAllowedHostCapKey(k string) bool {
@@ -500,6 +692,11 @@ func isAllowedHostCapKey(k string) bool {
 // parseHostCapabilities parses nonce-tagged key=value lines emitted by
 // hostCapsScript. Any missing or unrecognized item stays CapUnknown / "".
 func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabilities {
+	caps, _ := parseHostCapabilitiesWithDone(out, nonce, checkedAt)
+	return caps
+}
+
+func parseHostCapabilitiesWithDone(out, nonce string, checkedAt int64) (*store.HostCapabilities, bool) {
 	kv := map[string]string{}
 	prefix := nonce + " "
 	for _, line := range strings.Split(out, "\n") {
@@ -598,7 +795,42 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 		caps.Agents = agents
 		caps.AgentVersions = agentVers
 	}
-	return caps
+	return caps, cleanField(kv["probe_done"], 8) == "1"
+}
+
+// hostCapsSupportsAgents reports whether the probed OS and /proc environment
+// support Corral's coding agent workbench (Linux with readable /proc/self/stat).
+func hostCapsSupportsAgents(caps *store.HostCapabilities) bool {
+	if caps == nil {
+		return true
+	}
+	if osNorm := herdr.NormalizeOS(caps.OS); osNorm != "" && osNorm != "linux" {
+		return false
+	}
+	if caps.ProcStat == store.ProcMissing || caps.ProcStat == store.ProcUnreadable {
+		return false
+	}
+	return true
+}
+
+// hostCapsHerdrUsable reports whether herdr is installed and not broken.
+// Missing or unparseable version output still counts as installed (version unknown).
+func hostCapsHerdrUsable(caps *store.HostCapabilities) bool {
+	return caps != nil && caps.Herdr == store.CapInstalled
+}
+
+// hostCapsTmuxUsable reports whether tmux is installed and meets the minimum
+// version (3.0+) when its version is known.
+func hostCapsTmuxUsable(caps *store.HostCapabilities) bool {
+	if caps == nil || caps.Tmux != store.CapInstalled {
+		return false
+	}
+	if caps.TmuxVersion != "" {
+		if ok30, parsed := tmuxVersionAtLeast(caps.TmuxVersion, 3, 0); parsed && !ok30 {
+			return false
+		}
+	}
+	return true
 }
 
 // HostExperienceLevel computes the highest experience tier a host can reach
@@ -607,9 +839,10 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 //
 // Rules:
 //   - Ask-password (or unreadable saved credential) -> LevelBasic (even with herdr + corrald).
-//   - Saved credential + herdr installed + corrald running -> LevelFull.
-//   - Saved credential + (tmux installed OR herdr installed) -> LevelStandard.
-//   - Saved credential + both tmux and herdr confirmed missing -> LevelBasic.
+//   - Non-Linux host or unreadable /proc -> LevelBasic (terminal and files only; no agent detection).
+//   - Saved credential + runnable herdr + corrald running -> LevelFull.
+//   - Saved credential + (runnable herdr OR tmux >= 3.0) -> LevelStandard.
+//   - Saved credential + neither runnable herdr nor tmux >= 3.0 (and checked) -> LevelBasic.
 //   - Saved credential + capabilities unknown/unchecked -> LevelUnknown ("").
 func HostExperienceLevel(auth string, credUnreadable bool, caps *store.HostCapabilities, corraldRunning bool) string {
 	if auth == store.AuthAsk || credUnreadable {
@@ -618,13 +851,20 @@ func HostExperienceLevel(auth string, credUnreadable bool, caps *store.HostCapab
 	if caps == nil {
 		return LevelUnknown
 	}
-	if caps.Herdr == store.CapInstalled && corraldRunning {
+	if !hostCapsSupportsAgents(caps) {
+		return LevelBasic
+	}
+	herdrOK := hostCapsHerdrUsable(caps)
+	if herdrOK && corraldRunning {
 		return LevelFull
 	}
-	if caps.Herdr == store.CapInstalled || caps.Tmux == store.CapInstalled {
+	tmuxOK := hostCapsTmuxUsable(caps)
+	if herdrOK || tmuxOK {
 		return LevelStandard
 	}
-	if caps.Tmux == store.CapMissing && caps.Herdr == store.CapMissing {
+	herdrNo := caps.Herdr == store.CapMissing || caps.Herdr == store.CapBroken
+	tmuxNo := caps.Tmux == store.CapMissing || (caps.Tmux == store.CapInstalled && !tmuxOK)
+	if herdrNo && tmuxNo {
 		return LevelBasic
 	}
 	return LevelUnknown

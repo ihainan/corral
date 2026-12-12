@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/deployment.md sha256:ba58e67a89ce -->
+<!-- i18n-source: docs/deployment.md sha256:653ec6fbcb3c -->
 [English](../deployment.md) | **简体中文**
 
 # 部署指南
@@ -16,29 +16,30 @@ Corral 以单个静态二进制文件或容器镜像分发，内置 Web 界面�
 
 ## Docker
 
-生成一次 32 字节主密钥，并与数据库备份分开妥善保管：
+**只生成一次** 32 字节主密钥，并与数据库备份分开妥善保管（切勿覆盖已有密钥文件）：
 
 ```sh
-(umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
+[ -e corral.key ] && echo "corral.key already exists; reusing it" || (umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
 docker run -d --name corral --stop-timeout 30 \
   -p 127.0.0.1:8080:8080 \
   -v corral-data:/data \
   -e CORRAL_PUBLIC_URL=https://ssh.example.com \
   -e CORRAL_MASTER_KEY="$(cat corral.key)" \
+  -e CORRAL_TRUSTED_PROXIES=172.17.0.1/32 \
   ghcr.io/ihainan/corral
 docker logs corral
 ```
 
-首次启动时，Corral 会在日志中打印一次性初始化链接（`/setup#<token>`，重启前有效）。打开该链接创建首个管理员账户，之后可在**用户**页面通过邀请链接或直接创建账户的方式添加其他用户。
+请按实际部署方式将 `CORRAL_TRUSTED_PROXIES` 调整为 Corral 实际看到的反向代理来源 IP（详见下文[反向代理](#反向代理)）。首次启动时，Corral 会在日志中打印一次性初始化链接（`/setup#<token>`，重启前有效；若完成前重启了服务，请从最新日志复制新链接）。打开该链接创建首个管理员账户，之后可在**用户**页面通过邀请链接或直接创建账户的方式添加其他用户。
 
 请传入 `--stop-timeout 30`，为容器在停止前预留排空请求并记录已打开会话的时间。
 
 ## Docker Compose
 
-在 `compose.yaml` 同级目录生成包含主密钥的 `.env` 文件：
+在 `compose.yaml` 同级目录**只生成一次**包含主密钥的 `.env` 文件（切勿覆盖已有 `.env`）：
 
 ```sh
-(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)
+if [ -e .env ]; then echo ".env already exists; keep your existing CORRAL_MASTER_KEY" >&2; else (umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env); fi
 ```
 
 `compose.yaml` 示例：
@@ -46,14 +47,15 @@ docker logs corral
 ```yaml
 services:
   corral:
-    image: ghcr.io/ihainan/corral:latest
+    image: ghcr.io/ihainan/corral:${IMAGE_TAG:-latest}
     restart: unless-stopped
     stop_grace_period: 30s  # 预留记录已打开会话的时间，以便重启后自动恢复
     ports: ["127.0.0.1:8080:8080"]
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      # 仅信任反向代理的精确 IP（如宿主机代理使用 127.0.0.1/32）
+      # 仅信任反向代理的精确 IP（宿主机代理经由 -p 127.0.0.1:8080:8080 转发到桥接容器时，
+      # 应填写 Docker 网桥网关 IP 如 172.17.0.1/32；仅宿主机原生运行或 host 网络模式才用 127.0.0.1/32）
       # 或仅由 Corral 与反向代理共用的小型专用子网。
       CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
     networks: [proxy]
@@ -70,7 +72,14 @@ volumes:
   corral-data:
 ```
 
-如需可控升级，建议固定具体的版本标签（例如 `ghcr.io/ihainan/corral:0.2.0`）。
+启动服务并从日志中获取一次性初始化链接：
+
+```sh
+docker compose up -d
+docker compose logs corral
+```
+
+如需可控、可复现的升级，请在 `.env` 中固定 `IMAGE_TAG`（或直接把 `${IMAGE_TAG:-latest}` 替换为 `ghcr.io/ihainan/corral:<version>`，标签取自 [GitHub Releases](https://github.com/ihainan/corral/releases) 对应版本号并去掉前缀 `v`，例如发布 `vX.Y.Z` 对应镜像标签 `X.Y.Z`）。
 
 若使用宿主机目录绑定挂载（`./data:/data`）替代命名卷，请以 `0700` 权限创建目录并授予 uid `10001` 写入权限：
 
@@ -114,10 +123,14 @@ docker buildx build --platform linux/arm64 \
 
 可用的 Nginx 配置示例见 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example)。
 
-请将 `CORRAL_TRUSTED_PROXIES` 设为反向代理的精确 IP 地址（例如代理与 Corral 同机部署时为 `127.0.0.1/32`，或反向代理容器的固定 IP），或仅由 Corral 与反向代理共用的小型专用子网（例如 `172.30.0.0/29`）。
+请将 `CORRAL_TRUSTED_PROXIES` 设为 Corral 实际看到的反向代理来源精确 IP，或仅由 Corral 与反向代理共用的小型专用子网（例如 `172.30.0.0/29`）：
+
+- **宿主机原生二进制（`systemd`）或 `--network host` 搭配宿主机代理**：填 `127.0.0.1/32`（经 IPv6 代理时加上 `::1/128`）。
+- **桥接网络容器（`-p 127.0.0.1:8080:8080`）搭配宿主机代理**：Docker 会把来源地址转换为网桥网关 IP（默认 `bridge` 网络通常为 `172.17.0.1/32`，自定义网络可通过 `docker network inspect <network>` 查看网关地址），**不是** `127.0.0.1/32`。
+- **反向代理也在容器中运行**：把两个容器放进同一个小型专用 Docker 网络（如 `172.30.0.0/29`），信任该子网或反向代理容器的固定 IP。
 
 - **切勿信任宽网段**（例如 `172.16.0.0/12` 或整个企业内网）：任何位于受信任代理网段内的客户端都可以伪造 `X-Forwarded-For` 请求头，从而绕过按 IP 统计的登录限流并在审计日志中伪造来源地址。若 `CORRAL_TRUSTED_PROXIES` 包含宽于 `/24`（IPv4）或 `/64`（IPv6）的前缀，Corral 会在启动时记录警告。
-- **在反向代理后不要留空 `CORRAL_TRUSTED_PROXIES`**：未配置时 Corral 会忽略 `X-Forwarded-For`，将所有请求都记为代理 IP，导致审计日志仅显示代理地址且所有用户共用同一个按 IP 登录限流桶（单个客户端即可触发全站限流）。
+- **在反向代理后不要留空 `CORRAL_TRUSTED_PROXIES`**：未配置时 Corral 会忽略 `X-Forwarded-For`，将所有请求都记为代理 IP，导致审计日志仅显示代理地址且所有用户共用同一个按 IP 登录限流桶（单个客户端即可触发全站限流）。当 `CORRAL_PUBLIC_URL` 使用 `https://` 而 `CORRAL_TRUSTED_PROXIES` 为空时，Corral 也会在启动日志中输出警告。
 
 ## 多域名
 

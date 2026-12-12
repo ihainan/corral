@@ -2665,7 +2665,11 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.terms.Get(currentUser(r).ID, al.session)
 	if err != nil || sess.State() != term.StateRunning {
-		writeError(w, http.StatusGone, "alert_gone", "the session has ended")
+		if err == nil && sess.State() == term.StateReconnecting {
+			writeError(w, http.StatusConflict, "session_reconnecting", "the session is reconnecting")
+			return
+		}
+		writeError(w, http.StatusGone, "session_ended", "the session has ended")
 		return
 	}
 	socket := s.herdrSocks.get(sess.ID)
@@ -2848,7 +2852,7 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	whConfigured, whChannel, whMaskedURL := s.webhookStatusSummary(r.Context(), uid)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":                  true,
+		"enabled":                  s.notifier.PushEnabled(),
 		"public_key":               s.notifier.PublicKey(),
 		"devices":                  subs,
 		"webhooks":                 s.notifier.WebhooksEnabled(),
@@ -2863,6 +2867,10 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiPushSubscribe(w http.ResponseWriter, r *http.Request) {
 	if s.notifier == nil {
 		writeError(w, http.StatusNotFound, "not_found", "notifications are not available")
+		return
+	}
+	if !s.notifier.PushEnabled() {
+		writeError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is disabled because the VAPID private key cannot be decrypted; restore the original CORRAL_MASTER_KEY or run `corral reset-vapid`")
 		return
 	}
 	// A PushSubscription's toJSON(); its expirationTime (usually null) is
@@ -2965,6 +2973,13 @@ func (s *Server) apiPushTest(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid test target")
 		return
+	}
+	if !s.notifier.PushEnabled() {
+		if target == notify.TestTargetWebPush ||
+			(target == notify.TestTargetAll && (!s.notifier.WebhooksEnabled() || !s.notifier.UserHasWebhook(r.Context(), currentUser(r).ID))) {
+			writeError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is disabled because the VAPID private key cannot be decrypted; restore the original CORRAL_MASTER_KEY or run `corral reset-vapid`")
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()

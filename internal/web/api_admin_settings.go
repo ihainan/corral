@@ -40,18 +40,20 @@ func buildCommit() string {
 }
 
 type adminSystemStatusView struct {
-	Version              string   `json:"version"`
-	Commit               string   `json:"commit"`
-	StartedAt            int64    `json:"started_at"`
-	UptimeSeconds        int64    `json:"uptime_seconds"`
-	DataDirBytes         int64    `json:"data_dir_bytes"`
-	RecordingsDirBytes   int64    `json:"recordings_dir_bytes"`
-	DiskUsageUpdatedAt   int64    `json:"disk_usage_updated_at,omitempty"`
-	DiskUsageCalculating bool     `json:"disk_usage_calculating"`
-	OnlineSessions       int      `json:"online_sessions"`
-	CorraldEnabled       bool     `json:"corrald_enabled"`
-	CorraldAvailable     bool     `json:"corrald_available"`
-	WebhookPrefixes      []string `json:"webhook_prefixes"`
+	Version              string          `json:"version"`
+	Commit               string          `json:"commit"`
+	StartedAt            int64           `json:"started_at"`
+	UptimeSeconds        int64           `json:"uptime_seconds"`
+	DataDirBytes         int64           `json:"data_dir_bytes"`
+	RecordingsDirBytes   int64           `json:"recordings_dir_bytes"`
+	DiskUsageUpdatedAt   int64           `json:"disk_usage_updated_at,omitempty"`
+	DiskUsageCalculating bool            `json:"disk_usage_calculating"`
+	OnlineSessions       int             `json:"online_sessions"`
+	CorraldEnabled       bool            `json:"corrald_enabled"`
+	CorraldAvailable     bool            `json:"corrald_available"`
+	WebhookPrefixes      []string        `json:"webhook_prefixes"`
+	SSOConfigured        bool            `json:"sso_configured"`
+	SSOLastFailure       *ssoFailureView `json:"sso_last_failure,omitempty"`
 }
 
 type adminSystemSettingsResponse struct {
@@ -248,6 +250,8 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 		CorraldEnabled:       !s.corraldAdminDisabled(),
 		CorraldAvailable:     s.corrald != nil && s.corrald.Available(),
 		WebhookPrefixes:      webhookPrefixes,
+		SSOConfigured:        s.oidc != nil,
+		SSOLastFailure:       s.lastSSOFailure(),
 	}
 }
 

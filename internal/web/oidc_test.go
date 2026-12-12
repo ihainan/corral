@@ -375,8 +375,14 @@ func TestSSODisabled(t *testing.T) {
 func TestLocalLoginModes(t *testing.T) {
 	op := newFakeOP(t)
 	h := newHarness(t, withOIDC(op, config.LocalLoginAdmins, nil))
-	root := h.admin()
-	mustStatus(t, root.do("POST", "/api/admin/users", map[string]any{"username": "erin", "password": "erin-local-pw-1", "role": "member", "must_change": false}), 201, "erin")
+	h.admin()
+	hash, err := auth.HashPassword("erin-local-pw-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.CreateUserWith(t.Context(), "erin", "", hash, store.RoleMember, false); err != nil {
+		t.Fatal(err)
+	}
 	c := &client{h: h}
 	if r := c.do("POST", "/api/login", map[string]any{"username": "erin", "password": "wrong-password"}); r.Status != 401 || r.code() != "invalid_login" {
 		t.Errorf("member, wrong password: %d %s", r.Status, r.Body)
@@ -783,8 +789,9 @@ func TestSSOUnlinkKeepsAWayIn(t *testing.T) {
 	for _, mode := range []string{config.LocalLoginOff, config.LocalLoginAdmins} {
 		t.Run(mode, func(t *testing.T) {
 			op := newFakeOP(t)
-			h := newHarness(t, withOIDC(op, mode, nil))
+			h := newHarness(t, withOIDC(op, config.LocalLoginAll, nil))
 			h.admin()
+			h.auth.SetLocalLogin(mode)
 			hash, _ := auth.HashPassword("a-local-password-1")
 			role := store.RoleMember
 			if mode == config.LocalLoginOff {

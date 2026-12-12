@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/security.md sha256:7deaea74fb68 -->
+<!-- i18n-source: docs/security.md sha256:8a04e25fdcb7 -->
 [English](../security.md) | **简体中文**
 
 # 安全说明
@@ -138,6 +138,11 @@ Corral 在网关层按 Corral 用户隔离主机记录、已保存凭据、浏�
 - 对于 `corrald` 共享守护进程的更新，网关只检查附着在自身上的主机；多个网关共享同一台主机时，附着在其他网关上的主机不在检查范围内。
 - 若网关在提交 `corrald` 授权范围变更与写入或发送通知之间停止，该次通知可能会丢失。
 - 沿用相同版本号字符串与能力清单的新 `corrald` 发布不会再次通知。
+- 在主机连接测试与安装公钥流程中，首次核对主机密钥指纹需要发起两次请求（首次在发送凭据前获取指纹，确认后再发起第二次请求完成认证），因此会多消耗一次按用户计数的测试额度。
+- 若目标 SSH 服务器接受 `none` 认证方式，使用密码或私钥发起的连接测试可能直接通过 `none` 认证而返回成功，这并不代表所填凭据本身有效。
+- 一键安装 `herdr` 的版本校验（`expected_version`）与主机编辑之间并非严格串行：若两个浏览器标签页在极短时间内同时修改主机配置并发起安装，仍存在窄时间窗口。
+- 登录 `PATH` 解析会执行远端账号登录 shell 的初始化脚本（与启动终端会话时的行为一致），因此主机能力探测与会话发现期间会触发对应 profile 脚本中的初始化逻辑。
+- 当 `CORRAL_LOCAL_LOGIN=off` 时，已有密码的账户在登录后仍可修改密码、用密码确认两步验证（TOTP）操作，管理员也仍可重置他人密码；密码登录入口本身仍处于关闭状态，上述登录后密码入口将在后续单独处理。
 
 ## 常见问题
 
@@ -170,4 +175,4 @@ Corral **不发送**任何遥测、统计分析、用量指标、崩溃报告或
 
 ### 版本固定
 
-在容器配置中请固定具体版本标签而非 `:latest`（例如 `ghcr.io/ihainan/corral:0.4.1`），或固定不可变的 OCI 摘要（`ghcr.io/ihainan/corral@sha256:<digest>`）。独立二进制部署时，请从 [GitHub Releases](https://github.com/ihainan/corral/releases) 下载指定版本归档，对照 `SHA256SUMS` 校验其 SHA-256，并可选使用 `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral` 核验构建来源证明。由于 SQLite 结构迁移为单向操作，升级到新版本前请务必先备份 `corral.db`（详见[运维指南](operations.md#升级)）。
+在容器配置中请固定具体版本标签而非 `:latest`（`ghcr.io/ihainan/corral:<version>`，取自 [GitHub Releases](https://github.com/ihainan/corral/releases) 版本号并去掉前缀 `v`），或固定不可变的 OCI 摘要（`ghcr.io/ihainan/corral@sha256:<digest>`）。独立二进制部署时，请从 [GitHub Releases](https://github.com/ihainan/corral/releases) 下载指定版本归档，对照 `SHA256SUMS` 校验其 SHA-256，并可选使用 `gh attestation verify corral-<version>-linux-<arch>.tar.gz --repo ihainan/corral` 核验构建来源证明。由于 SQLite 结构迁移为单向操作，升级到新版本前请务必先备份 `corral.db`（详见[运维指南](operations.md#升级)）。

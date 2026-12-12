@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ExternalLink, Globe, RotateCw, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, type Forward, type ListeningPort } from '../api'
 import { t } from '../i18n'
-import { Dialog, LoadError, useToast } from '../components/ui'
+import { Confirm, Dialog, LoadError, useToast } from '../components/ui'
+import { needsPortShareConfirm } from '../pages/pageText'
 
 // openForward opens a port of a host in a new tab. The tab is opened during the
 // tap (so it is not treated as a pop-up) and pointed at the address once known.
@@ -32,6 +33,7 @@ export function PortsDialog({ hostId, onClose }: { hostId: number; onClose: () =
   const [forwards, setForwards] = useState<Forward[] | null>(null)
   const [forwardsFailed, setForwardsFailed] = useState(false)
   const [manual, setManual] = useState('')
+  const [shareConfirm, setShareConfirm] = useState<Forward | null>(null)
 
   // (Asked again with "refresh" — a server started after the dialog opened —
   // pages-1105 2.5: an answer to an older asking is dropped.)
@@ -89,7 +91,8 @@ export function PortsDialog({ hostId, onClose }: { hostId: number; onClose: () =
   }
   // Who it is shared with, shown as chosen at once (11-14: the choice went
   // back to the old one while it was asked) — back again only if refused.
-  const setSharing = async (f: Forward, sharing: string) => {
+  // Widening to all signed-in users requires confirmation first (D35).
+  const applySharing = async (f: Forward, sharing: string) => {
     setForwards((l) => l && l.map((x) => (x.id === f.id ? { ...x, sharing: sharing as Forward['sharing'] } : x)))
     try {
       await api('PUT', '/api/forwards/' + f.id, { sharing })
@@ -97,6 +100,13 @@ export function PortsDialog({ hostId, onClose }: { hostId: number; onClose: () =
       toast(errorText(err), true)
     }
     void loadForwards()
+  }
+  const onShareChange = (f: Forward, next: string) => {
+    if (needsPortShareConfirm(f.sharing, next)) {
+      setShareConfirm(f)
+      return
+    }
+    void applySharing(f, next)
   }
   // (Taken off: its button off meanwhile — pressed twice, asked twice.)
   const [removing, setRemoving] = useState<string[]>([])
@@ -158,7 +168,7 @@ export function PortsDialog({ hostId, onClose }: { hostId: number; onClose: () =
                 <div className="row-main no-icon">
                   <span className="row-title mono">{f.port}</span>
                   <select className="select port-share" aria-label={t('ports.shareLabel', { port: f.port })} value={f.sharing}
-                    onChange={(e) => setSharing(f, e.target.value)}>
+                    onChange={(e) => onShareChange(f, e.target.value)}>
                     <option value="private">{t('ports.sharePrivate')}</option>
                     <option value="users">{t('ports.shareUsers')}</option>
                   </select>
@@ -173,6 +183,15 @@ export function PortsDialog({ hostId, onClose }: { hostId: number; onClose: () =
         </section>
       )}
       <div className="dialog-actions"><button className="btn" onClick={onClose}>{t('common.close')}</button></div>
+      {shareConfirm && (
+        <Confirm
+          title={t('ports.shareConfirmTitle', { port: shareConfirm.port })}
+          body={t('ports.shareConfirmBody', { port: shareConfirm.port })}
+          confirm={t('ports.shareConfirmBtn')}
+          onClose={() => setShareConfirm(null)}
+          onConfirm={() => applySharing(shareConfirm, 'users')}
+        />
+      )}
     </Dialog>
   )
 }
