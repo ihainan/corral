@@ -137,6 +137,8 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - For `corrald` shared-daemon updates, a gateway only checks the hosts attached to it; when several gateways share one host, a host attached to another gateway is not part of the check.
 - A `corrald` scope-update notice can be lost if the gateway stops between committing the consent change and writing or sending the notice.
 - A new `corrald` release that keeps the same version string and capability manifest is not announced again.
+- First-use host key verification in host testing and key installation takes two requests against the per-user connection-check rate limit (one to fetch the fingerprint before sending credentials, and a second to authenticate after confirmation).
+- If a target SSH server accepts the `none` authentication method, a host connection test configured with a password or private key can succeed via `none` without proving that the entered credential itself is valid.
 
 ## Frequently Asked Questions
 

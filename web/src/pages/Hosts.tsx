@@ -43,6 +43,7 @@ import {
   buildHostRowMeta,
   buildSessionRowModel,
   consumeJustAddedHost,
+  consumeJustAddedHostKeyNotPinned,
   filterHostsList,
   filterRunningSessions,
   filterSharedSessions,
@@ -223,9 +224,10 @@ export function HostsPage() {
   connectRef.current = connect
   useEffect(() => {
     const added = consumeJustAddedHost()
+    const hostKeyNotPinned = consumeJustAddedHostKeyNotPinned()
     if (!added) return
     setHighlightedHostId(added.id)
-    toast(t('hosts.addedToast', { name: added.name }), false, {
+    toast(t(hostKeyNotPinned ? 'hosts.addedHostKeyNotPinnedToast' : 'hosts.addedToast', { name: added.name }), false, {
       label: t('hosts.connect'),
       run: () => connectRef.current(added),
     })

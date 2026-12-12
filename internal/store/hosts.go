@@ -417,6 +417,17 @@ func (s *Store) PinHostKey(ctx context.Context, ownerID, hostID int64, k *HostKe
 		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID))
 }
 
+// PinHostKeyIfMatch stores a key only if the host has none yet AND still has
+// the exact endpoint (address, port, jump_host_id) that was verified.
+func (s *Store) PinHostKeyIfMatch(ctx context.Context, ownerID, hostID int64, address string, port int, jumpHostID *int64, k *HostKey) error {
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`INSERT INTO host_keys (host_id, key_type, key_data, fingerprint, first_seen)
+		 SELECT id, ?, ?, ?, ? FROM hosts
+		 WHERE owner_id = ? AND id = ? AND address = ? AND port = ? AND jump_host_id IS ?
+		 ON CONFLICT(host_id) DO NOTHING`,
+		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, address, port, jumpHostID))
+}
+
 // ReplaceHostKey swaps the pinned key, but only if it is still the one the
 // user saw as "old" when accepting the change.
 func (s *Store) ReplaceHostKey(ctx context.Context, ownerID, hostID int64, oldFingerprint string, k *HostKey) error {
@@ -424,6 +435,19 @@ func (s *Store) ReplaceHostKey(ctx context.Context, ownerID, hostID int64, oldFi
 		`UPDATE host_keys SET key_type = ?, key_data = ?, fingerprint = ?, first_seen = ?
 		 WHERE host_id = (SELECT id FROM hosts WHERE owner_id = ? AND id = ?) AND fingerprint = ?`,
 		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, oldFingerprint))
+}
+
+// ReplaceHostKeyIfMatch swaps the pinned key only if it is still oldFingerprint
+// AND the host still has the exact endpoint (address, port, jump_host_id) that
+// was verified.
+func (s *Store) ReplaceHostKeyIfMatch(ctx context.Context, ownerID, hostID int64, address string, port int, jumpHostID *int64, oldFingerprint string, k *HostKey) error {
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE host_keys SET key_type = ?, key_data = ?, fingerprint = ?, first_seen = ?
+		 WHERE host_id = (
+		   SELECT id FROM hosts
+		   WHERE owner_id = ? AND id = ? AND address = ? AND port = ? AND jump_host_id IS ?
+		 ) AND fingerprint = ?`,
+		k.KeyType, k.KeyData, k.Fingerprint, s.unix(), ownerID, hostID, address, port, jumpHostID, oldFingerprint))
 }
 
 // ForgetHostKey drops the pinned key so the next connection pins a new one.

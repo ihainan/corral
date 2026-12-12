@@ -1,4 +1,52 @@
-import type { Host, HostChoices } from './api'
+import type { Host, HostChoices, OpenChoice } from './api'
+
+export type OpenAttemptResult = 'done' | 'retry-password' | { fatal: string; openSettings?: boolean }
+
+export interface PasswordPromptState {
+  kind: 'password'
+  host: Host
+  accept?: string
+  keepCorrald?: boolean
+  choice?: OpenChoice
+  initialError?: string
+  initialFatal?: { message: string; openSettings?: boolean }
+}
+
+// Translates the return value of re-dialing after a first-use or changed host
+// key confirmation into the next dialog state so auth=ask password rejections,
+// auth_not_offered, and auth_interactive_required are never silently dropped.
+export function resolveHostKeyConfirmResult(
+  result: OpenAttemptResult,
+  ctx: {
+    host: Host
+    accept: string
+    keepCorrald?: boolean
+    choice?: OpenChoice
+    passwordFailedText: string
+  },
+): PasswordPromptState | null {
+  if (result === 'retry-password') {
+    return {
+      kind: 'password',
+      host: ctx.host,
+      accept: ctx.accept,
+      keepCorrald: ctx.keepCorrald,
+      choice: ctx.choice,
+      initialError: ctx.passwordFailedText,
+    }
+  }
+  if (typeof result === 'object' && 'fatal' in result) {
+    return {
+      kind: 'password',
+      host: ctx.host,
+      accept: ctx.accept,
+      keepCorrald: ctx.keepCorrald,
+      choice: ctx.choice,
+      initialFatal: { message: result.fatal, openSettings: result.openSettings },
+    }
+  }
+  return null
+}
 
 export interface SessionListChangedResolution {
   refreshed: boolean

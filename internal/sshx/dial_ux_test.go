@@ -30,57 +30,76 @@ func TestIsInteractiveChallenge(t *testing.T) {
 			want:      false,
 		},
 		{
+			name:        "password prompt with MFA keyword in instruction is still filled",
+			instruction: "MFA is disabled; sign in with your account password (no token needed).",
+			questions:   []string{"Password: "},
+			echos:       []bool{false},
+			want:        false,
+		},
+		{
+			name:      "passphrase prompt",
+			questions: []string{"Passphrase: "},
+			echos:     []bool{false},
+			want:      false,
+		},
+		{
+			name:      "chinese password prompt",
+			questions: []string{"密码："},
+			echos:     []bool{false},
+			want:      false,
+		},
+		{
 			name:      "user host password prompt",
 			questions: []string{"alice@example's password: "},
 			echos:     []bool{false},
 			want:      false,
 		},
 		{
-			name:         "second round after password already sent",
+			name:      "first-round PIN prompt aborts",
+			questions: []string{"PIN: "},
+			echos:     []bool{false},
+			want:      true,
+		},
+		{
+			name:      "verification code prompt aborts",
+			questions: []string{"Verification code: "},
+			echos:     []bool{false},
+			want:      true,
+		},
+		{
+			name:         "second round new password prompt aborts",
+			questions:    []string{"New password: "},
+			echos:        []bool{false},
+			passwordSent: true,
+			want:         true,
+		},
+		{
+			name:         "second round code after password already sent aborts",
 			questions:    []string{"Code: "},
 			echos:        []bool{false},
 			passwordSent: true,
 			want:         true,
 		},
 		{
-			name:      "multiple questions at once",
+			name:      "multiple questions at once abort",
 			questions: []string{"Password: ", "Verification code: "},
 			echos:     []bool{false, false},
 			want:      true,
 		},
 		{
-			name:      "echoed challenge prompt",
-			questions: []string{"Duo passcode or option (1-2): "},
+			name:      "echoed password prompt aborts",
+			questions: []string{"Password: "},
 			echos:     []bool{true},
 			want:      true,
 		},
 		{
-			name:      "verification code prompt",
-			questions: []string{"Verification code: "},
-			echos:     []bool{false},
-			want:      true,
-		},
-		{
-			name:      "otp prompt",
+			name:      "otp prompt aborts",
 			questions: []string{"Enter OTP: "},
 			echos:     []bool{false},
 			want:      true,
 		},
 		{
-			name:        "forced password change instruction",
-			instruction: "You are required to change your password immediately (administrator enforced).",
-			questions:   []string{"Current password: "},
-			echos:       []bool{false},
-			want:        true,
-		},
-		{
-			name:      "new password prompt",
-			questions: []string{"New password: "},
-			echos:     []bool{false},
-			want:      true,
-		},
-		{
-			name:      "chinese verification code prompt",
+			name:      "chinese verification code prompt aborts",
 			questions: []string{"请输入验证码："},
 			echos:     []bool{false},
 			want:      true,
@@ -180,6 +199,43 @@ func TestDialInteractiveAuthRequired(t *testing.T) {
 		}
 		if secondRoundReceived.Load() {
 			t.Fatal("password must not be sent as an answer to a second OTP challenge round")
+		}
+	})
+
+	t.Run("password round with MFA text in instruction succeeds", func(t *testing.T) {
+		port := startKeyboardInteractiveServer(t, func(conn ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			ans, err := client("SSH Login (MFA)", "MFA is disabled; enter your password", []string{"Password: "}, []bool{false})
+			if err != nil || len(ans) != 1 || ans[0] != "secret" {
+				return nil, errors.New("denied")
+			}
+			return nil, nil
+		})
+		res, err := Dial(context.Background(), guard, Target{
+			Address: "127.0.0.1", Port: port, User: "alice", Password: "secret",
+		})
+		if err != nil {
+			t.Fatalf("expected password prompt with MFA instruction to succeed, got %v", err)
+		}
+		res.Client.Close()
+	})
+
+	t.Run("first-round PIN challenge reports ErrInteractiveAuthRequired without sending password", func(t *testing.T) {
+		var received atomic.Bool
+		port := startKeyboardInteractiveServer(t, func(conn ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			ans, err := client("", "", []string{"PIN: "}, []bool{false})
+			if err == nil && len(ans) > 0 && ans[0] != "" {
+				received.Store(true)
+			}
+			return nil, errors.New("denied")
+		})
+		_, err := Dial(context.Background(), guard, Target{
+			Address: "127.0.0.1", Port: port, User: "alice", Password: "secret",
+		})
+		if !errors.Is(err, ErrInteractiveAuthRequired) {
+			t.Fatalf("expected ErrInteractiveAuthRequired, got %v", err)
+		}
+		if received.Load() {
+			t.Fatal("password must not be sent to a PIN prompt")
 		}
 	})
 

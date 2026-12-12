@@ -26,13 +26,21 @@ const (
 	pendingHostKeyMax = 256
 )
 
+type hostKeyTokenBinding struct {
+	ownerID         int64
+	address         string
+	port            int
+	username        string
+	jumpHostID      *int64
+	jumpAddress     string
+	jumpPort        int
+	jumpFingerprint string
+}
+
 type pendingHostKeyEntry struct {
-	ownerID    int64
-	address    string
-	port       int
-	jumpHostID *int64
-	key        *store.HostKey
-	expiresAt  time.Time
+	bind      hostKeyTokenBinding
+	key       *store.HostKey
+	expiresAt time.Time
 }
 
 // pendingHostKeys holds short-lived host keys verified during POST /api/hosts/test
@@ -43,16 +51,15 @@ type pendingHostKeys struct {
 	entries map[string]pendingHostKeyEntry
 }
 
-func (p *pendingHostKeys) issue(ownerID int64, address string, port int, jumpHostID *int64, key *store.HostKey) string {
+func (p *pendingHostKeys) issue(bind hostKeyTokenBinding, key *store.HostKey) string {
 	if key == nil || len(key.KeyData) == 0 || key.Fingerprint == "" {
 		return ""
 	}
 	now := time.Now()
 	tok := installNonce()
-	var jcopy *int64
-	if jumpHostID != nil {
-		v := *jumpHostID
-		jcopy = &v
+	if bind.jumpHostID != nil {
+		v := *bind.jumpHostID
+		bind.jumpHostID = &v
 	}
 	kcopy := &store.HostKey{
 		KeyType:     key.KeyType,
@@ -83,17 +90,14 @@ func (p *pendingHostKeys) issue(ownerID int64, address string, port int, jumpHos
 		delete(p.entries, oldestKey)
 	}
 	p.entries[tok] = pendingHostKeyEntry{
-		ownerID:    ownerID,
-		address:    address,
-		port:       port,
-		jumpHostID: jcopy,
-		key:        kcopy,
-		expiresAt:  now.Add(pendingHostKeyTTL),
+		bind:      bind,
+		key:       kcopy,
+		expiresAt: now.Add(pendingHostKeyTTL),
 	}
 	return tok
 }
 
-func (p *pendingHostKeys) take(token string, ownerID int64, address string, port int, jumpHostID *int64) *store.HostKey {
+func (p *pendingHostKeys) take(token string, bind hostKeyTokenBinding) *store.HostKey {
 	if token == "" {
 		return nil
 	}
@@ -108,7 +112,14 @@ func (p *pendingHostKeys) take(token string, ownerID int64, address string, port
 		delete(p.entries, token)
 		return nil
 	}
-	if e.ownerID != ownerID || e.address != address || e.port != port || !sameID(e.jumpHostID, jumpHostID) {
+	if e.bind.ownerID != bind.ownerID ||
+		e.bind.address != bind.address ||
+		e.bind.port != bind.port ||
+		e.bind.username != bind.username ||
+		!sameID(e.bind.jumpHostID, bind.jumpHostID) ||
+		e.bind.jumpAddress != bind.jumpAddress ||
+		e.bind.jumpPort != bind.jumpPort ||
+		e.bind.jumpFingerprint != bind.jumpFingerprint {
 		return nil
 	}
 	delete(p.entries, token)
@@ -117,6 +128,29 @@ func (p *pendingHostKeys) take(token string, ownerID int64, address string, port
 		KeyData:     append([]byte(nil), e.key.KeyData...),
 		Fingerprint: e.key.Fingerprint,
 	}
+}
+
+// currentJumpBinding reads the jump host's current address, port, and pinned
+// fingerprint under its host gate so host_key_token redemption only succeeds
+// when the jump path has not changed since verification.
+func (s *Server) currentJumpBinding(ctx context.Context, ownerID int64, jumpHostID *int64) (addr string, port int, fp string, ok bool) {
+	if jumpHostID == nil {
+		return "", 0, "", true
+	}
+	release, err := s.hostGate.acquire(ctx, [2]int64{ownerID, *jumpHostID})
+	if err != nil {
+		return "", 0, "", false
+	}
+	defer release()
+	j, err := s.store.Host(ctx, ownerID, *jumpHostID)
+	if err != nil {
+		return "", 0, "", false
+	}
+	k, err := s.store.HostKey(ctx, ownerID, *jumpHostID)
+	if err != nil || k.Fingerprint == "" {
+		return "", 0, "", false
+	}
+	return j.Address, j.Port, k.Fingerprint, true
 }
 
 // A host's connection, checked from its form before it is saved (POST
@@ -163,13 +197,16 @@ type hostCheck struct {
 	Host           *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
 	Capabilities   *store.HostCapabilities `json:"capabilities,omitempty"`
 	Diagnostics    *store.HostDiagnostics  `json:"diagnostics,omitempty"`
-	JumpHostID     int64                   `json:"jump_host_id,omitempty"`
-	JumpHostName   string                  `json:"jump_host_name,omitempty"`
-	JumpHop        string                  `json:"jump_hop,omitempty"`
-	seenKey        *sshx.Pinned
-	pinnedKey      *store.HostKey
-	endpointSame   bool
-	probeStartedAt time.Time
+	JumpHostID      int64                   `json:"jump_host_id,omitempty"`
+	JumpHostName    string                  `json:"jump_host_name,omitempty"`
+	JumpHop         string                  `json:"jump_hop,omitempty"`
+	seenKey         *sshx.Pinned
+	pinnedKey       *store.HostKey
+	endpointSame    bool
+	jumpAddress     string
+	jumpPort        int
+	jumpFingerprint string
+	probeStartedAt  time.Time
 }
 
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
@@ -178,14 +215,14 @@ type hostCheck struct {
 // the one on record where the host is edited and its address, port and jump
 // host are as they were; else none (shown, not pinned). A problem with the
 // form is written as save would write it, and ok is false.
-func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody) (t sshx.Target, _ *store.Host, ok bool) {
+func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody) (t sshx.Target, _ *store.Host, initialPinned *store.HostKey, initialEndpointSame bool, ok bool) {
 	u := currentUser(r)
 	var h *store.Host
 	if b.ID != 0 {
 		var err error
 		if h, err = s.store.Host(ctx, u.ID, b.ID); err != nil {
 			writeError(w, http.StatusNotFound, "not_found", "no such host")
-			return t, nil, false
+			return t, nil, nil, false, false
 		}
 		if b.Persistence == "" {
 			b.Persistence, b.TmuxSession, b.HerdrSession = h.Persistence, h.TmuxSession, h.HerdrSession
@@ -199,7 +236,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		if !writeFieldError(w, err) {
 			s.internalError(w, r, err)
 		}
-		return t, nil, false
+		return t, nil, nil, false, false
 	}
 	t = sshx.Target{Address: b.Address, Port: b.Port, User: b.Username}
 	switch b.Auth {
@@ -210,10 +247,10 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		if err != nil {
 			if errors.Is(err, vault.ErrDecrypt) {
 				writeErrorExtra(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it", map[string]string{"field": "credential_id"})
-				return t, nil, false
+				return t, nil, nil, false, false
 			}
 			s.internalError(w, r, err)
-			return t, nil, false
+			return t, nil, nil, false, false
 		}
 		t.PrivateKey, t.Passphrase = []byte(sec.PrivateKey), []byte(sec.Passphrase)
 	case store.AuthPassword:
@@ -227,18 +264,18 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			if err != nil {
 				if errors.Is(err, vault.ErrDecrypt) {
 					writeErrorExtra(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it", map[string]string{"field": "password"})
-					return t, nil, false
+					return t, nil, nil, false, false
 				}
 				s.internalError(w, r, err)
-				return t, nil, false
+				return t, nil, nil, false, false
 			}
 			t.Password = sec.Password
 		case h != nil && h.Auth == store.AuthPassword && h.CredentialID != nil:
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "the address changed: enter the password to check it", map[string]string{"field": "password"})
-			return t, nil, false
+			return t, nil, nil, false, false
 		default:
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "enter the password", map[string]string{"field": "password"})
-			return t, nil, false
+			return t, nil, nil, false, false
 		}
 	}
 	tmuxSocket := ""
@@ -261,7 +298,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			pinned = k
 		case !errors.Is(err, store.ErrNotFound):
 			s.internalError(w, r, err)
-			return t, nil, false
+			return t, nil, nil, false, false
 		}
 	}
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
@@ -277,12 +314,12 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			}
 			return &sshx.HostKeyChangedError{Expected: pinned.Fingerprint, Got: seen.Fingerprint}
 		}
-		if verifyFirstUse && !t.ProbeOnly && (acceptFP == "" || acceptFP != seen.Fingerprint) {
+		if verifyFirstUse && (acceptFP == "" || acceptFP != seen.Fingerprint) {
 			return &sshx.HostKeyUnknownError{Got: seen.Fingerprint, KeyType: seen.KeyType}
 		}
 		return nil
 	}
-	return t, form, true
+	return t, form, pinned, endpointSame, true
 }
 
 // checkHostKey reads a host's pinned key for a check (a test's to fail).
@@ -309,6 +346,15 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 		return hc, nil
 	}
 	t.Jump = jt
+	var jumpAddr, jumpFP string
+	var jumpPort int
+	if jt != nil {
+		jumpAddr = jt.Address
+		jumpPort = jt.Port
+		if jt.Pinned != nil {
+			jumpFP = jt.Pinned.Fingerprint
+		}
+	}
 	res, err := sshx.Dial(ctx, s.guard, t)
 	var caps *store.HostCapabilities
 	var probeStartedAt time.Time
@@ -333,9 +379,9 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	switch {
 	case err == nil:
 		// (Probing a host whose password is asked each time, and let in with none: said.)
-		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, seenKey: seenKey, probeStartedAt: probeStartedAt}, nil
+		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, seenKey: seenKey, jumpAddress: jumpAddr, jumpPort: jumpPort, jumpFingerprint: jumpFP, probeStartedAt: probeStartedAt}, nil
 	case errors.Is(err, sshx.ErrProbed):
-		return hostCheck{OK: true, Fingerprint: seen, seenKey: seenKey}, nil
+		return hostCheck{OK: true, Fingerprint: seen, seenKey: seenKey, jumpAddress: jumpAddr, jumpPort: jumpPort, jumpFingerprint: jumpFP}, nil
 	}
 	c, err := s.checkFailure(ctx, err)
 	if c.Stage == "jump" && form.JumpHostID != nil && c.JumpHostID == 0 {
@@ -372,7 +418,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	t, form, ok := s.hostCheckTarget(ctx, w, r, &b)
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b)
 	if !ok {
 		return
 	}
@@ -385,43 +431,119 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
 		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
 	}
-	if c.OK && c.LoginTested && c.seenKey != nil {
+	if c.OK && c.seenKey != nil {
 		acceptFP := strings.TrimSpace(b.AcceptFingerprint)
-		var existing *store.Host
-		var existingPinned *store.HostKey
-		endpointSame := false
-		if b.ID != 0 {
-			if h, herr := s.store.Host(ctx, u.ID, b.ID); herr == nil {
-				existing = h
-				endpointSame = h.Address == form.Address && h.Port == form.Port && sameID(h.JumpHostID, form.JumpHostID)
-				if endpointSame {
-					if k, kerr := checkHostKey(s, ctx, u.ID, h.ID); kerr == nil {
-						existingPinned = k
+		if !c.LoginTested {
+			// auth=ask (ProbeOnly) does not authenticate during test, so it cannot
+			// commit host-key rotation or pin an existing host's key.
+			needsLoginForKey := false
+			if b.ID != 0 {
+				if b.PinHostKey {
+					needsLoginForKey = true
+				} else if initialEndpointSame && initialPinned != nil && !bytes.Equal(initialPinned.KeyData, c.seenKey.KeyData) {
+					needsLoginForKey = true
+				} else if h, herr := s.store.Host(ctx, u.ID, b.ID); herr == nil &&
+					h.Address == form.Address && h.Port == form.Port && sameID(h.JumpHostID, form.JumpHostID) {
+					if k, kerr := checkHostKey(s, ctx, u.ID, h.ID); kerr == nil && !bytes.Equal(k.KeyData, c.seenKey.KeyData) {
+						needsLoginForKey = true
 					}
 				}
 			}
-		}
-		switch {
-		case existing != nil && endpointSame && existingPinned != nil && !bytes.Equal(existingPinned.KeyData, c.seenKey.KeyData) && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
-			// User explicitly trusted a rotated host key during test/save: commit
-			// rotation with the exact same post-acceptance cleanup as session open.
-			if ok, accepted, terr := s.trustHostKey(ctx, existing, c.seenKey, acceptFP); terr == nil && ok && accepted {
-				s.audit(r, "hostkey.accept", hostTarget(existing), map[string]any{"fingerprint": c.seenKey.Fingerprint})
-				keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
-				s.applyHostKeyRotation(ctx, u.ID, existing.ID, c.seenKey.Fingerprint, keepCorrald)
+			if needsLoginForKey {
+				c.OK = false
+				c.Stage = "hostkey"
+				c.Reason = "rotation_needs_login"
 			}
-		case existing != nil && endpointSame && existingPinned == nil && b.PinHostKey && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
-			// User explicitly verified and pinned an untrusted existing host (e.g. jump host).
-			_ = s.store.PinHostKey(ctx, u.ID, existing.ID, toHostKey(c.seenKey))
-		case existingPinned == nil:
-			// New host, moved endpoint, or untrusted existing host: issue a short-lived
-			// token so saving the host pins the verified host key immediately.
-			c.HostKeyToken = s.hostKeyTokens.issue(u.ID, form.Address, form.Port, form.JumpHostID, toHostKey(c.seenKey))
-		}
-		// Only after full authentication succeeds (never on failed logins or probes):
-		// report whether another Corral user already binds this (fingerprint, username).
-		if shared, serr := s.store.HasSharedHostAccountByFingerprint(ctx, u.ID, c.seenKey.Fingerprint, form.Username); serr == nil {
-			c.SharedAccount = shared
+		} else {
+			issueToken := func() {
+				c.HostKeyToken = s.hostKeyTokens.issue(hostKeyTokenBinding{
+					ownerID:         u.ID,
+					address:         form.Address,
+					port:            form.Port,
+					username:        form.Username,
+					jumpHostID:      form.JumpHostID,
+					jumpAddress:     c.jumpAddress,
+					jumpPort:        c.jumpPort,
+					jumpFingerprint: c.jumpFingerprint,
+				}, toHostKey(c.seenKey))
+			}
+			failKeySave := func(kerr error) {
+				c.OK = false
+				c.Stage = "hostkey"
+				c.Capabilities = nil
+				var hk *sshx.HostKeyChangedError
+				if errors.As(kerr, &hk) {
+					c.Reason = "changed"
+					c.Expected = hk.Expected
+					c.Fingerprint = hk.Got
+					if b.ID != 0 {
+						c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+					}
+				} else {
+					c.Reason = "save_failed"
+				}
+			}
+			if b.ID == 0 {
+				issueToken()
+			} else {
+				release, gerr := s.hostGate.acquire(ctx, [2]int64{u.ID, b.ID})
+				if gerr != nil {
+					failKeySave(gerr)
+				} else {
+					func() {
+						defer release()
+						existing, herr := s.store.Host(ctx, u.ID, b.ID)
+						endpointSame := herr == nil && existing.Address == form.Address && existing.Port == form.Port && sameID(existing.JumpHostID, form.JumpHostID)
+						if !endpointSame {
+							if b.PinHostKey || (initialEndpointSame && initialPinned != nil && !bytes.Equal(initialPinned.KeyData, c.seenKey.KeyData) && acceptFP != "" && acceptFP == c.seenKey.Fingerprint) {
+								failKeySave(errHostEndpointChanged)
+								return
+							}
+							issueToken()
+							return
+						}
+						existingPinned, kerr := checkHostKey(s, ctx, u.ID, existing.ID)
+						if kerr != nil && !errors.Is(kerr, store.ErrNotFound) {
+							failKeySave(kerr)
+							return
+						}
+						switch {
+						case existingPinned != nil && !bytes.Equal(existingPinned.KeyData, c.seenKey.KeyData) && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
+							// User explicitly trusted a rotated host key during test/save: commit
+							// rotation with the exact same post-acceptance cleanup as session open.
+							ok, accepted, terr := s.trustHostKey(ctx, existing, c.seenKey, acceptFP)
+							if terr != nil || !ok {
+								failKeySave(terr)
+								return
+							}
+							if accepted {
+								s.audit(r, "hostkey.accept", hostTarget(existing), map[string]any{"fingerprint": c.seenKey.Fingerprint})
+								keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+								s.applyHostKeyRotation(ctx, u.ID, existing.ID, c.seenKey.Fingerprint, keepCorrald)
+							}
+						case existingPinned != nil && !bytes.Equal(existingPinned.KeyData, c.seenKey.KeyData):
+							failKeySave(&sshx.HostKeyChangedError{Expected: existingPinned.Fingerprint, Got: c.seenKey.Fingerprint})
+						case existingPinned == nil && b.PinHostKey && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
+							// User explicitly verified and pinned an untrusted existing host (e.g. jump host).
+							ok, _, terr := s.trustHostKey(ctx, existing, c.seenKey, "")
+							if terr != nil || !ok {
+								failKeySave(terr)
+							}
+						case existingPinned == nil:
+							// New host, moved endpoint, or untrusted existing host: issue a short-lived
+							// token so saving the host pins the verified host key immediately.
+							issueToken()
+						}
+					}()
+				}
+			}
+			// Only after full authentication and any requested host-key write succeed:
+			// report whether another Corral user already binds this (fingerprint, username).
+			if c.OK {
+				if shared, serr := s.store.HasSharedHostAccountByFingerprint(ctx, u.ID, c.seenKey.Fingerprint, form.Username); serr == nil {
+					c.SharedAccount = shared
+				}
+			}
 		}
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
@@ -614,7 +736,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	t, form, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody)
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody)
 	if !ok {
 		return
 	}
@@ -636,16 +758,67 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
 		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
 	}
+	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
+	keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
 	if c.OK && b.SwitchToKey && b.ID != 0 {
-		if !s.switchHostToKey(w, r, u, b.ID, &b.hostBody, &c) {
+		if !s.switchHostToKey(w, r, u, b.ID, &b.hostBody, acceptFP, keepCorrald, &c) {
 			return
 		}
 	}
-	if c.OK && c.seenKey != nil {
-		if b.ID == 0 || !c.Switched {
-			c.HostKeyToken = s.hostKeyTokens.issue(u.ID, form.Address, form.Port, form.JumpHostID, toHostKey(c.seenKey))
-		} else if c.Switched {
-			_ = s.store.PinHostKey(ctx, u.ID, b.ID, toHostKey(c.seenKey))
+	if c.OK && c.seenKey != nil && (b.ID == 0 || !c.Switched) {
+		issueToken := func() {
+			c.HostKeyToken = s.hostKeyTokens.issue(hostKeyTokenBinding{
+				ownerID:         u.ID,
+				address:         form.Address,
+				port:            form.Port,
+				username:        form.Username,
+				jumpHostID:      form.JumpHostID,
+				jumpAddress:     c.jumpAddress,
+				jumpPort:        c.jumpPort,
+				jumpFingerprint: c.jumpFingerprint,
+			}, toHostKey(c.seenKey))
+		}
+		if b.ID == 0 {
+			issueToken()
+		} else if initialEndpointSame && initialPinned != nil && !bytes.Equal(initialPinned.KeyData, c.seenKey.KeyData) && acceptFP != "" && acceptFP == c.seenKey.Fingerprint {
+			release, gerr := s.hostGate.acquire(ctx, [2]int64{u.ID, b.ID})
+			if gerr != nil {
+				c.OK = false
+				c.Stage = "hostkey"
+				c.Reason = "save_failed"
+			} else {
+				func() {
+					defer release()
+					existing, herr := s.store.Host(ctx, u.ID, b.ID)
+					if herr != nil || existing.Address != form.Address || existing.Port != form.Port || !sameID(existing.JumpHostID, form.JumpHostID) {
+						c.OK = false
+						c.Stage = "hostkey"
+						c.Reason = "save_failed"
+						return
+					}
+					ok, accepted, terr := s.trustHostKey(ctx, existing, c.seenKey, acceptFP)
+					if terr != nil || !ok {
+						c.OK = false
+						c.Stage = "hostkey"
+						var hk *sshx.HostKeyChangedError
+						if errors.As(terr, &hk) {
+							c.Reason = "changed"
+							c.Expected = hk.Expected
+							c.Fingerprint = hk.Got
+							c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+						} else {
+							c.Reason = "save_failed"
+						}
+						return
+					}
+					if accepted {
+						s.audit(r, "hostkey.accept", hostTarget(existing), map[string]any{"fingerprint": c.seenKey.Fingerprint})
+						s.applyHostKeyRotation(ctx, u.ID, existing.ID, c.seenKey.Fingerprint, keepCorrald)
+					}
+				}()
+			}
+		} else {
+			issueToken()
 		}
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && b.ID != 0 {
@@ -665,7 +838,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 // public key has been installed and verified. On error it writes the HTTP
 // response and returns false, leaving the caller to return without auditing
 // a completed switch.
-func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *store.User, hostID int64, b *hostBody, c *hostCheck) bool {
+func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *store.User, hostID int64, b *hostBody, acceptFP string, keepCorrald bool, c *hostCheck) bool {
 	var switchedHost *store.Host
 	var errResp bool
 	resp, err := s.underHostGate(r.Context(), u.ID, hostID, func(gw http.ResponseWriter) {
@@ -742,6 +915,33 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 		}
 		if endpointChanged {
 			_ = s.store.ForgetHostKey(bg, u.ID, h.ID)
+		}
+		if c.seenKey != nil {
+			if endpointChanged {
+				if err := s.store.PinHostKeyIfMatch(bg, u.ID, h.ID, h.Address, h.Port, h.JumpHostID, toHostKey(c.seenKey)); err != nil {
+					c.OK = false
+					c.Stage = "hostkey"
+					c.Reason = "save_failed"
+				}
+			} else {
+				ok, accepted, terr := s.trustHostKey(bg, h, c.seenKey, acceptFP)
+				if terr != nil || !ok {
+					c.OK = false
+					c.Stage = "hostkey"
+					var hk *sshx.HostKeyChangedError
+					if errors.As(terr, &hk) {
+						c.Reason = "changed"
+						c.Expected = hk.Expected
+						c.Fingerprint = hk.Got
+						c.CorraldEnabled = s.hasActiveCorraldAuth(bg, u.ID, h.ID)
+					} else {
+						c.Reason = "save_failed"
+					}
+				} else if accepted {
+					s.audit(r, "hostkey.accept", hostTarget(h), map[string]any{"fingerprint": c.seenKey.Fingerprint})
+					s.applyHostKeyRotation(bg, u.ID, h.ID, c.seenKey.Fingerprint, keepCorrald)
+				}
+			}
 		}
 		if endpointChanged || usernameChanged {
 			_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)

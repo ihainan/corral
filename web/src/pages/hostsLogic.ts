@@ -260,13 +260,23 @@ export function newSessionLabelKey(
 
 // One-shot handoff so HostsPage can toast + highlight a newly added host (065).
 let justAddedHost: Host | null = null
+let justAddedHostKeyNotPinned = false
 export function rememberJustAddedHost(h: Host) {
   justAddedHost = h
+  justAddedHostKeyNotPinned = false
+}
+export function rememberJustAddedHostKeyNotPinned() {
+  justAddedHostKeyNotPinned = true
 }
 export function consumeJustAddedHost(): Host | null {
   const h = justAddedHost
   justAddedHost = null
   return h
+}
+export function consumeJustAddedHostKeyNotPinned(): boolean {
+  const v = justAddedHostKeyNotPinned
+  justAddedHostKeyNotPinned = false
+  return v
 }
 
 export function filterHostsList(hosts: Host[], query: string, order: 'name' | 'recent'): Host[] {

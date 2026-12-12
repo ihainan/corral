@@ -727,6 +727,8 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 				extra["corrald_enabled"] = true
 			}
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
+		case errors.Is(err, errHostEndpointChanged):
+			writeError(w, http.StatusConflict, "host_changed", "this host was changed elsewhere; open it again")
 		case ctx.Err() != nil:
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		default:
@@ -773,7 +775,10 @@ func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64
 	s.forgetThrough(ctx, ownerID, hostID)
 }
 
-var errHostKeyRejected = errors.New("host key rejected")
+var (
+	errHostKeyRejected     = errors.New("host key rejected")
+	errHostEndpointChanged = errors.New("host endpoint changed before host key could be saved")
+)
 
 // verifyHostKey checks, during the handshake before credentials are sent,
 // whether the presented key matches the pinned record (or the user's explicit
@@ -811,27 +816,65 @@ func (s *Server) verifyHostKeyWithFirstUse(ctx context.Context, h *store.Host, s
 // what we saw.
 func (s *Server) trustHostKey(ctx context.Context, h *store.Host, seen *sshx.Pinned, accept string) (ok, replaced bool, err error) {
 	want := toHostKey(seen)
+	hostStillMatches := func() (bool, error) {
+		live, herr := s.store.Host(ctx, h.OwnerID, h.ID)
+		if herr != nil {
+			if errors.Is(herr, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, herr
+		}
+		return live.Address == h.Address && live.Port == h.Port && sameID(live.JumpHostID, h.JumpHostID), nil
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		cur, err := s.store.HostKey(ctx, h.OwnerID, h.ID)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			if err := s.store.PinHostKey(ctx, h.OwnerID, h.ID, want); err != nil && !errors.Is(err, store.ErrNotFound) {
-				return false, false, err
+			perr := s.store.PinHostKeyIfMatch(ctx, h.OwnerID, h.ID, h.Address, h.Port, h.JumpHostID, want)
+			if perr == nil {
+				return true, false, nil
 			}
-			continue // re-read: we or a concurrent request pinned something
+			if !errors.Is(perr, store.ErrNotFound) {
+				return false, false, perr
+			}
+			matches, merr := hostStillMatches()
+			if merr != nil {
+				return false, false, merr
+			}
+			if !matches {
+				return false, false, errHostEndpointChanged
+			}
+			continue // concurrent request pinned a key for the same endpoint
 		case err != nil:
 			return false, false, err
 		}
 		if bytes.Equal(cur.KeyData, want.KeyData) {
+			matches, merr := hostStillMatches()
+			if merr != nil {
+				return false, false, merr
+			}
+			if !matches {
+				return false, false, errHostEndpointChanged
+			}
 			return true, replaced, nil
 		}
 		if accept == "" || accept != want.Fingerprint {
 			return false, false, &sshx.HostKeyChangedError{Expected: cur.Fingerprint, Got: want.Fingerprint}
 		}
-		if err := s.store.ReplaceHostKey(ctx, h.OwnerID, h.ID, cur.Fingerprint, want); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return false, false, err
+		rerr := s.store.ReplaceHostKeyIfMatch(ctx, h.OwnerID, h.ID, h.Address, h.Port, h.JumpHostID, cur.Fingerprint, want)
+		if rerr == nil {
+			return true, true, nil
 		}
-		replaced = true
+		if !errors.Is(rerr, store.ErrNotFound) {
+			return false, false, rerr
+		}
+		matches, merr := hostStillMatches()
+		if merr != nil {
+			return false, false, merr
+		}
+		if !matches {
+			return false, false, errHostEndpointChanged
+		}
 	}
 	return false, false, errors.New("host key record kept changing")
 }

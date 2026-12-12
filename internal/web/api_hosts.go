@@ -542,14 +542,35 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	pinned := false
 	if b.HostKeyToken != "" {
-		if hk := s.hostKeyTokens.take(b.HostKeyToken, u.ID, created.Address, created.Port, created.JumpHostID); hk != nil {
-			_ = s.store.PinHostKey(r.Context(), u.ID, created.ID, hk)
+		if jAddr, jPort, jFP, ok := s.currentJumpBinding(r.Context(), u.ID, created.JumpHostID); ok {
+			bind := hostKeyTokenBinding{
+				ownerID:         u.ID,
+				address:         created.Address,
+				port:            created.Port,
+				username:        created.Username,
+				jumpHostID:      created.JumpHostID,
+				jumpAddress:     jAddr,
+				jumpPort:        jPort,
+				jumpFingerprint: jFP,
+			}
+			if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
+				if err := s.store.PinHostKeyIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.JumpHostID, hk); err == nil {
+					pinned = true
+				}
+			}
 		}
 	}
 	s.audit(r, "host.create", hostTarget(created), nil)
 	s.enrichHosts(r.Context(), u.ID, created)
-	shared, _ := s.store.HasSharedHostAccount(r.Context(), created.OwnerID, created.ID)
+	// Only claim the fingerprint is trusted if this create actually pinned it
+	// from a valid, matching host_key_token.
+	created.HostKeyTrusted = pinned
+	var shared bool
+	if pinned {
+		shared, _ = s.store.HasSharedHostAccount(r.Context(), created.OwnerID, created.ID)
+	}
 	writeJSON(w, http.StatusCreated, struct {
 		*store.Host
 		SharedAccount bool `json:"shared_account,omitempty"`
@@ -697,8 +718,20 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		_ = s.store.ForgetHostKey(bg, u.ID, h.ID) // a different machine is verified afresh
 	}
 	if b.HostKeyToken != "" {
-		if hk := s.hostKeyTokens.take(b.HostKeyToken, u.ID, h.Address, h.Port, h.JumpHostID); hk != nil {
-			_ = s.store.PinHostKey(bg, u.ID, h.ID, hk)
+		if jAddr, jPort, jFP, ok := s.currentJumpBinding(bg, u.ID, h.JumpHostID); ok {
+			bind := hostKeyTokenBinding{
+				ownerID:         u.ID,
+				address:         h.Address,
+				port:            h.Port,
+				username:        h.Username,
+				jumpHostID:      h.JumpHostID,
+				jumpAddress:     jAddr,
+				jumpPort:        jPort,
+				jumpFingerprint: jFP,
+			}
+			if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
+				_ = s.store.PinHostKeyIfMatch(bg, u.ID, h.ID, h.Address, h.Port, h.JumpHostID, hk)
+			}
 		}
 	}
 	if endpointChanged || usernameChanged {

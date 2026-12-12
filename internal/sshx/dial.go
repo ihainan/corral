@@ -343,47 +343,23 @@ func notOffered(err error) bool {
 	return bytes.Contains([]byte(err.Error()), []byte("attempted methods [none]"))
 }
 
-// interactiveChallengeMarkers identify keyboard-interactive prompts asking for
-// a verification code / MFA / forced password change rather than a regular login password.
-var interactiveChallengeMarkers = []string{
-	"verification code",
-	"one-time",
-	"otp",
-	"authenticator",
-	"two-factor",
-	"2fa",
-	"mfa",
-	"passcode",
-	"token",
-	"duo",
-	"new password",
-	"change your password",
-	"password expired",
-	"password has expired",
-	"must change",
-	"retype",
-	"confirm password",
-	"验证码",
-	"动态码",
-	"新密码",
+// isPasswordPrompt reports whether a single keyboard-interactive question looks
+// like a login password prompt.
+func isPasswordPrompt(q string) bool {
+	s := strings.ToLower(q)
+	return strings.Contains(s, "password") || strings.Contains(s, "passphrase") || strings.Contains(s, "密码")
 }
 
 // isInteractiveChallenge reports whether a non-empty keyboard-interactive round
-// is asking for something other than a single initial login password.
-func isInteractiveChallenge(instruction string, questions []string, echos []bool, passwordSent bool) bool {
-	if passwordSent || len(questions) != 1 {
+// should be aborted instead of answered with the password. Only a first-round,
+// single, non-echoed password-like prompt is answered; multiple questions,
+// echoed prompts, non-password prompts (e.g. PIN / verification code), and any
+// second or later round are refused regardless of instruction or name text.
+func isInteractiveChallenge(_ string, questions []string, echos []bool, passwordSent bool) bool {
+	if passwordSent || len(questions) != 1 || len(echos) != 1 || echos[0] {
 		return true
 	}
-	if len(echos) > 0 && echos[0] {
-		return true
-	}
-	combined := strings.ToLower(instruction + "\n" + questions[0])
-	for _, m := range interactiveChallengeMarkers {
-		if strings.Contains(combined, m) {
-			return true
-		}
-	}
-	return false
+	return !isPasswordPrompt(questions[0])
 }
 
 // keepalive probes the server and closes the client when it stops answering, so

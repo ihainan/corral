@@ -7,7 +7,7 @@ import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, addressSplitToastKey, type HostCheck } from './pageText'
-import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, sessionHasAgents } from './hostsLogic'
+import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
@@ -342,11 +342,13 @@ export function HostEditPage({ id }: { id?: number }) {
     const payload = tok ? { ...body, host_key_token: tok } : body
     try {
       if (editing) {
-        await api('PUT', '/api/hosts/' + id, { ...payload, version })
-        toast(t('hosts.savedToast', { name: name.trim() || String(body.address) }))
+        const updated = await api<Host>('PUT', '/api/hosts/' + id, { ...payload, version })
+        const displayName = name.trim() || String(body.address)
+        toast(t(tok && !updated.host_key_trusted ? 'hosts.savedHostKeyNotPinnedToast' : 'hosts.savedToast', { name: displayName }))
       } else {
         const created = await api<Host>('POST', '/api/hosts', payload)
         rememberJustAddedHost(created)
+        if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
       }
       setGeneratedKeyIds([])
       setInstalledKeyTargets({})

@@ -9,13 +9,17 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 func generateEncryptedOpenSSHKey(t *testing.T, passphrase string) string {
@@ -534,5 +538,590 @@ func TestHostKeyRotationViaHostTestRunsPostRotationSteps(t *testing.T) {
 	}
 	if !foundAudit {
 		t.Fatalf("expected hostkey.accept audit entry after accepting key rotation via test (checked at %s)", time.Now().Format(time.RFC3339))
+	}
+}
+
+// Review fix #2: install-key with switch_to_key and a confirmed rotated host key
+// must rotate the pinned fingerprint through applyHostKeyRotation (including keep_corrald),
+// instead of calling insert-only PinHostKey.
+func TestInstallKeySwitchToKeyRotatesHostKeyWithKeepCorrald(t *testing.T) {
+	for _, keepCorrald := range []bool{true, false} {
+		name := fmt.Sprintf("keep_corrald=%v", keepCorrald)
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			alice := h.member(h.admin(), "alice")
+			home := t.TempDir()
+			srv := h.sshServer(home)
+			srv.AcceptKeysFrom(filepath.Join(home, ".ssh", "authorized_keys"))
+			srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+			oldFP := ssh.FingerprintSHA256(srv.HostKey)
+
+			// 1. Create a saved password host and pin its initial host key.
+			r := alice.do("POST", "/api/hosts", map[string]any{
+				"name":     "switch-rot",
+				"address":  "127.0.0.1",
+				"port":     srv.Addr.Port,
+				"username": "alice",
+				"auth":     "password",
+				"password": "alice-pass",
+			})
+			mustStatus(t, r, http.StatusCreated, "create host")
+			hostID := int64(r.json()["id"].(float64))
+			uid := h.userID(alice)
+
+			if err := h.store.PinHostKey(t.Context(), uid, hostID, &store.HostKey{
+				KeyType:     srv.HostKey.Type(),
+				KeyData:     srv.HostKey.Marshal(),
+				Fingerprint: oldFP,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Seed an active corrald binding to verify keep_corrald behavior.
+			if err := h.store.UpsertCorraldHost(t.Context(), &store.CorraldHost{
+				HostID:           hostID,
+				State:            "running",
+				BoundFingerprint: oldFP,
+				BoundUsername:    "alice",
+				BoundGateway:     "gw-test",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Generate a key credential to switch to.
+			kr := alice.do("POST", "/api/credentials", map[string]any{
+				"name": "switch-key",
+				"mode": "generate",
+			})
+			mustStatus(t, kr, http.StatusCreated, "generate key")
+			credID := int64(kr.json()["id"].(float64))
+
+			beforeHost, err := h.store.Host(t.Context(), uid, hostID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeConnVer := beforeHost.ConnVersion
+
+			// 2. Rotate host key on server.
+			srv.RotateHostKey()
+			newFP := ssh.FingerprintSHA256(srv.HostKey)
+			if newFP == oldFP {
+				t.Fatal("host key did not rotate")
+			}
+
+			// 3. First install-key attempt stops at hostkey/changed with corrald_enabled=true.
+			r = alice.do("POST", "/api/hosts/install-key", map[string]any{
+				"id":               hostID,
+				"name":             "switch-rot",
+				"address":          "127.0.0.1",
+				"port":             srv.Addr.Port,
+				"username":         "alice",
+				"auth":             "key",
+				"credential_id":    credID,
+				"install_password": "alice-pass",
+				"switch_to_key":    true,
+				"verify_first_use": true,
+			})
+			mustStatus(t, r, http.StatusOK, "install-key mismatch")
+			if r.json()["ok"] != false || r.json()["stage"] != "hostkey" || r.json()["reason"] != "changed" || r.json()["fingerprint"] != newFP {
+				t.Fatalf("expected hostkey/changed with fp %s, got %s", newFP, r.Body)
+			}
+
+			// 4. Confirm rotated key and switch_to_key with keep_corrald.
+			r = alice.do("POST", "/api/hosts/install-key", map[string]any{
+				"id":                 hostID,
+				"name":               "switch-rot",
+				"address":            "127.0.0.1",
+				"port":               srv.Addr.Port,
+				"username":           "alice",
+				"auth":               "key",
+				"credential_id":      credID,
+				"install_password":   "alice-pass",
+				"switch_to_key":      true,
+				"verify_first_use":   true,
+				"accept_fingerprint": newFP,
+				"keep_corrald":       keepCorrald,
+			})
+			mustStatus(t, r, http.StatusOK, "install-key confirm rotate")
+			if r.json()["ok"] != true || r.json()["switched"] != true {
+				t.Fatalf("expected ok=true switched=true, got %s", r.Body)
+			}
+
+			// 5. Pinned key must be updated to newFP, ConnVersion bumped, audit recorded, corrald updated.
+			hk := alice.do("GET", fmt.Sprintf("/api/hosts/%d/hostkey", hostID), nil)
+			mustStatus(t, hk, http.StatusOK, "get rotated hostkey")
+			if hk.json()["fingerprint"] != newFP {
+				t.Fatalf("pinned fingerprint = %v, want %s", hk.json()["fingerprint"], newFP)
+			}
+			afterHost, err := h.store.Host(t.Context(), uid, hostID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if afterHost.ConnVersion <= beforeConnVer {
+				t.Fatalf("ConnVersion not bumped (%d -> %d)", beforeConnVer, afterHost.ConnVersion)
+			}
+			ch, err := h.store.CorraldHost(t.Context(), uid, hostID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if keepCorrald {
+				if ch.State != "running" || ch.BoundFingerprint != newFP {
+					t.Fatalf("keep_corrald=true: got state=%q fp=%q, want running/%s", ch.State, ch.BoundFingerprint, newFP)
+				}
+			} else {
+				if ch.State != "rebind" {
+					t.Fatalf("keep_corrald=false: got state=%q, want rebind", ch.State)
+				}
+			}
+			rows, err := h.store.ListAudit(t.Context(), store.AuditQuery{Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundAudit := false
+			for _, row := range rows {
+				if row.Action == "hostkey.accept" {
+					foundAudit = true
+					break
+				}
+			}
+			if !foundAudit {
+				t.Fatalf("expected hostkey.accept audit entry after switch_to_key rotation")
+			}
+
+			// 6. Opening a session now succeeds directly without another host-key prompt.
+			sr := alice.do("POST", "/api/sessions", map[string]any{
+				"host_id": hostID,
+				"open":    map[string]any{"kind": "shell"},
+			})
+			mustStatus(t, sr, http.StatusCreated, "open session after switch_to_key rotation")
+			if sid, _ := sr.json()["id"].(string); sid != "" {
+				t.Cleanup(func() { alice.do("DELETE", "/api/sessions/"+sid, nil) })
+			}
+		})
+	}
+}
+
+// Review fix #3: auth=ask with verify_first_use=true must stop at fingerprint verification;
+// confirming a rotated key on a saved auth=ask host without logging in must NOT return ok=true;
+// and a fingerprint write failure during test must NOT return ok=true.
+func TestAuthAskVerifyFirstUseAndRotationSemantics(t *testing.T) {
+	t.Run("auth=ask with verify_first_use stops at hostkey/unknown", func(t *testing.T) {
+		h := newHarness(t)
+		alice := h.member(h.admin(), "alice")
+		srv := h.sshServer(t.TempDir())
+		wantFP := ssh.FingerprintSHA256(srv.HostKey)
+
+		r := alice.do("POST", "/api/hosts/test", map[string]any{
+			"address":          "127.0.0.1",
+			"port":             srv.Addr.Port,
+			"username":         "alice",
+			"auth":             "ask",
+			"verify_first_use": true,
+		})
+		mustStatus(t, r, http.StatusOK, "ask first-use stop")
+		got := r.json()
+		if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "unknown" || got["fingerprint"] != wantFP {
+			t.Fatalf("expected hostkey/unknown fp=%s for auth=ask, got %s", wantFP, r.Body)
+		}
+
+		// After confirming fingerprint, probe succeeds with login_tested=false and no token.
+		r = alice.do("POST", "/api/hosts/test", map[string]any{
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "ask",
+			"verify_first_use":   true,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "ask confirmed probe")
+		got = r.json()
+		if got["ok"] != true || got["login_tested"] != false {
+			t.Fatalf("expected ok=true login_tested=false, got %s", r.Body)
+		}
+		if tok, _ := got["host_key_token"].(string); tok != "" {
+			t.Fatalf("auth=ask probe must not issue host_key_token, got %q", tok)
+		}
+	})
+
+	t.Run("saved auth=ask host confirming rotated key without login does not return ok=true", func(t *testing.T) {
+		h := newHarness(t)
+		alice := h.member(h.admin(), "alice")
+		srv := h.sshServer(t.TempDir())
+		oldFP := ssh.FingerprintSHA256(srv.HostKey)
+
+		r := alice.do("POST", "/api/hosts", map[string]any{
+			"name":     "ask-box",
+			"address":  "127.0.0.1",
+			"port":     srv.Addr.Port,
+			"username": "alice",
+			"auth":     "ask",
+		})
+		mustStatus(t, r, http.StatusCreated, "create ask-box")
+		hostID := int64(r.json()["id"].(float64))
+		uid := h.userID(alice)
+		if err := h.store.PinHostKey(t.Context(), uid, hostID, &store.HostKey{
+			KeyType:     srv.HostKey.Type(),
+			KeyData:     srv.HostKey.Marshal(),
+			Fingerprint: oldFP,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		srv.RotateHostKey()
+		newFP := ssh.FingerprintSHA256(srv.HostKey)
+
+		// Confirming newFP on auth=ask test cannot authenticate, so it must refuse to report ok=true.
+		r = alice.do("POST", "/api/hosts/test", map[string]any{
+			"id":                 hostID,
+			"name":               "ask-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "ask",
+			"accept_fingerprint": newFP,
+		})
+		mustStatus(t, r, http.StatusOK, "ask confirm rotated key")
+		got := r.json()
+		if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "rotation_needs_login" {
+			t.Fatalf("expected ok=false hostkey/rotation_needs_login, got %s", r.Body)
+		}
+
+		// Pinned key in store must remain oldFP (not rotated without auth).
+		hk, err := h.store.HostKey(t.Context(), uid, hostID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hk.Fingerprint != oldFP {
+			t.Fatalf("pinned key changed to %s without login, want %s", hk.Fingerprint, oldFP)
+		}
+	})
+
+	t.Run("fingerprint write failure during test must not return ok=true", func(t *testing.T) {
+		h := newHarness(t)
+		alice := h.member(h.admin(), "alice")
+		srv := h.sshServer(t.TempDir())
+		oldFP := ssh.FingerprintSHA256(srv.HostKey)
+
+		r := alice.do("POST", "/api/hosts", map[string]any{
+			"name":     "fail-pin",
+			"address":  "127.0.0.1",
+			"port":     srv.Addr.Port,
+			"username": "alice",
+			"auth":     "password",
+			"password": "alice-pass",
+		})
+		mustStatus(t, r, http.StatusCreated, "create fail-pin")
+		hostID := int64(r.json()["id"].(float64))
+		uid := h.userID(alice)
+		if err := h.store.PinHostKey(t.Context(), uid, hostID, &store.HostKey{
+			KeyType:     srv.HostKey.Type(),
+			KeyData:     srv.HostKey.Marshal(),
+			Fingerprint: oldFP,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		srv.RotateHostKey()
+		newFP := ssh.FingerprintSHA256(srv.HostKey)
+
+		// Inject a failure on the second checkHostKey read (after dial, before rotation commit).
+		origCheck := checkHostKey
+		calls := 0
+		checkHostKey = func(s *Server, ctx context.Context, ownerID, hid int64) (*store.HostKey, error) {
+			calls++
+			if calls == 2 {
+				return nil, errors.New("simulated host key store failure")
+			}
+			return origCheck(s, ctx, ownerID, hid)
+		}
+		t.Cleanup(func() { checkHostKey = origCheck })
+
+		r = alice.do("POST", "/api/hosts/test", map[string]any{
+			"id":                 hostID,
+			"name":               "fail-pin",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "password",
+			"accept_fingerprint": newFP,
+		})
+		mustStatus(t, r, http.StatusOK, "test with simulated write failure")
+		got := r.json()
+		if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "save_failed" {
+			t.Fatalf("expected ok=false hostkey/save_failed when key write fails, got %s", r.Body)
+		}
+	})
+}
+
+// Review fix #4: host_key_token binds SSH username and the jump host's current
+// address, port, and fingerprint. Any mismatch saves the host normally without
+// pinning or returning shared_account=true.
+func TestHostKeyTokenBindsUsernameAndJumpHost(t *testing.T) {
+	t.Run("username mismatch skips pinning and hides shared_account", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		bob := h.member(admin, "bob")
+		srv := h.sshServer(t.TempDir())
+		fp := ssh.FingerprintSHA256(srv.HostKey)
+
+		// Alice binds (srv, username="dev") with pinned key.
+		r := alice.do("POST", "/api/hosts", map[string]any{
+			"name":     "alice-dev",
+			"address":  "127.0.0.1",
+			"port":     srv.Addr.Port,
+			"username": "dev",
+			"auth":     "password",
+			"password": "alice-pass",
+		})
+		mustStatus(t, r, http.StatusCreated, "alice create dev")
+		aliceHostID := int64(r.json()["id"].(float64))
+		if err := h.store.PinHostKey(t.Context(), h.userID(alice), aliceHostID, &store.HostKey{
+			KeyType:     srv.HostKey.Type(),
+			KeyData:     srv.HostKey.Marshal(),
+			Fingerprint: fp,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bob tests as username="alice" (valid login) and obtains a host_key_token.
+		r = bob.do("POST", "/api/hosts/test", map[string]any{
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "password",
+			"password":           "alice-pass",
+			"verify_first_use":   true,
+			"accept_fingerprint": fp,
+		})
+		mustStatus(t, r, http.StatusOK, "bob test alice")
+		tok, _ := r.json()["host_key_token"].(string)
+		if tok == "" {
+			t.Fatalf("expected non-empty host_key_token, got %s", r.Body)
+		}
+
+		// Bob saves with username="dev" using the token issued for "alice":
+		// must succeed (201) as a normal unpinned save, with host_key_trusted=false and shared_account=false.
+		r = bob.do("POST", "/api/hosts", map[string]any{
+			"name":           "bob-probe-dev",
+			"address":        "127.0.0.1",
+			"port":           srv.Addr.Port,
+			"username":       "dev",
+			"auth":           "password",
+			"password":       "alice-pass",
+			"host_key_token": tok,
+		})
+		mustStatus(t, r, http.StatusCreated, "bob create with mismatched username token")
+		created := r.json()
+		if trusted, _ := created["host_key_trusted"].(bool); trusted {
+			t.Fatalf("expected host_key_trusted=false on username mismatch, got %s", r.Body)
+		}
+		if shared, _ := created["shared_account"].(bool); shared {
+			t.Fatalf("expected shared_account=false when token username mismatched, got %s", r.Body)
+		}
+		bobHostID := int64(created["id"].(float64))
+		if _, err := h.store.HostKey(t.Context(), h.userID(bob), bobHostID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected no host key pinned on username mismatch, err=%v", err)
+		}
+	})
+
+	t.Run("jump host fingerprint or endpoint change invalidates host_key_token", func(t *testing.T) {
+		e := newJumpEnv(t)
+		jID := int64(e.jID)
+		uid := e.h.userID(e.admin)
+
+		// Pin the jump host key so target tests can go through it.
+		jFP1 := ssh.FingerprintSHA256(e.jsrv.HostKey)
+		if err := e.h.store.PinHostKey(t.Context(), uid, jID, &store.HostKey{
+			KeyType:     e.jsrv.HostKey.Type(),
+			KeyData:     e.jsrv.HostKey.Marshal(),
+			Fingerprint: jFP1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		targetFP := ssh.FingerprintSHA256(e.target.HostKey)
+
+		// Test target through jump host -> get token bound to (jAddr, jPort, jFP1).
+		r := e.admin.do("POST", "/api/hosts/test", map[string]any{
+			"address":            "127.0.0.1",
+			"port":               e.target.Addr.Port,
+			"username":           "alice",
+			"auth":               "password",
+			"password":           "alice-pass",
+			"jump_host_id":       jID,
+			"verify_first_use":   true,
+			"accept_fingerprint": targetFP,
+		})
+		mustStatus(t, r, http.StatusOK, "test through jump")
+		tok1, _ := r.json()["host_key_token"].(string)
+		if tok1 == "" {
+			t.Fatalf("expected host_key_token, got %s", r.Body)
+		}
+
+		// Change jump host's pinned fingerprint before saving target -> tok1 must NOT pin.
+		e.jsrv.RotateHostKey()
+		jFP2 := ssh.FingerprintSHA256(e.jsrv.HostKey)
+		if err := e.h.store.ReplaceHostKey(t.Context(), uid, jID, jFP1, &store.HostKey{
+			KeyType:     e.jsrv.HostKey.Type(),
+			KeyData:     e.jsrv.HostKey.Marshal(),
+			Fingerprint: jFP2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r = e.admin.do("POST", "/api/hosts", map[string]any{
+			"name":           "inner-stale-jump-fp",
+			"address":        "127.0.0.1",
+			"port":           e.target.Addr.Port,
+			"username":       "alice",
+			"auth":           "password",
+			"password":       "alice-pass",
+			"jump_host_id":   jID,
+			"host_key_token": tok1,
+		})
+		mustStatus(t, r, http.StatusCreated, "create with stale jump fp token")
+		if trusted, _ := r.json()["host_key_trusted"].(bool); trusted {
+			t.Fatalf("expected host_key_trusted=false after jump fingerprint changed, got %s", r.Body)
+		}
+		h1ID := int64(r.json()["id"].(float64))
+		if _, err := e.h.store.HostKey(t.Context(), uid, h1ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected no host key pinned after jump fp change, err=%v", err)
+		}
+
+		// Issue a fresh token under jFP2, then change jump host address/port -> token must NOT pin.
+		r = e.admin.do("POST", "/api/hosts/test", map[string]any{
+			"address":            "127.0.0.1",
+			"port":               e.target.Addr.Port,
+			"username":           "alice",
+			"auth":               "password",
+			"password":           "alice-pass",
+			"jump_host_id":       jID,
+			"verify_first_use":   true,
+			"accept_fingerprint": targetFP,
+		})
+		mustStatus(t, r, http.StatusOK, "re-test through jump")
+		tok2, _ := r.json()["host_key_token"].(string)
+		if tok2 == "" {
+			t.Fatalf("expected second host_key_token, got %s", r.Body)
+		}
+
+		// Edit jump host address (127.0.0.1 -> localhost) and re-pin jFP2 on it so it stays trusted
+		// at the new address: tok2 was bound to 127.0.0.1 so it must still not match.
+		jHost, err := e.h.store.Host(t.Context(), uid, jID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jHost.Address = "localhost"
+		if err := e.h.store.UpdateHost(t.Context(), jHost, true); err != nil {
+			t.Fatal(err)
+		}
+		r = e.admin.do("POST", "/api/hosts", map[string]any{
+			"name":           "inner-stale-jump-addr",
+			"address":        "127.0.0.1",
+			"port":           e.target.Addr.Port,
+			"username":       "alice",
+			"auth":           "password",
+			"password":       "alice-pass",
+			"jump_host_id":   jID,
+			"host_key_token": tok2,
+		})
+		mustStatus(t, r, http.StatusCreated, "create with stale jump addr token")
+		if trusted, _ := r.json()["host_key_trusted"].(bool); trusted {
+			t.Fatalf("expected host_key_trusted=false after jump address changed, got %s", r.Body)
+		}
+	})
+}
+
+// Review fix #5: store conditional host-key writes (PinHostKeyIfMatch / ReplaceHostKeyIfMatch)
+// check owner, host id, address, port, and jump_host_id in SQL so concurrent endpoint edits
+// cannot write host A's fingerprint onto host B.
+func TestConditionalHostKeyWritePreventsCrossEndpointPin(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	bob := h.member(admin, "bob")
+	uid := h.userID(alice)
+	bobUID := h.userID(bob)
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name":     "cond-host",
+		"address":  "10.0.0.1",
+		"port":     2222,
+		"username": "alice",
+		"auth":     "ask",
+	})
+	mustStatus(t, r, http.StatusCreated, "create cond-host")
+	hostID := int64(r.json()["id"].(float64))
+
+	kA := &store.HostKey{KeyType: "ssh-ed25519", KeyData: []byte("key-A"), Fingerprint: "SHA256:fpA"}
+	kB := &store.HostKey{KeyType: "ssh-ed25519", KeyData: []byte("key-B"), Fingerprint: "SHA256:fpB"}
+	wrongJump := int64(999)
+
+	// Mismatched owner, address, port, or jump_host_id must fail without writing.
+	for _, tc := range []struct {
+		name    string
+		ownerID int64
+		addr    string
+		port    int
+		jumpID  *int64
+	}{
+		{"wrong owner", bobUID, "10.0.0.1", 2222, nil},
+		{"wrong address", uid, "10.0.0.2", 2222, nil},
+		{"wrong port", uid, "10.0.0.1", 22, nil},
+		{"wrong jump_host_id", uid, "10.0.0.1", 2222, &wrongJump},
+	} {
+		err := h.store.PinHostKeyIfMatch(t.Context(), tc.ownerID, hostID, tc.addr, tc.port, tc.jumpID, kA)
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("PinHostKeyIfMatch(%s) = %v, want ErrNotFound", tc.name, err)
+		}
+	}
+	if _, err := h.store.HostKey(t.Context(), uid, hostID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no key written on mismatched PinHostKeyIfMatch, err=%v", err)
+	}
+
+	// Exact match succeeds.
+	if err := h.store.PinHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.1", 2222, nil, kA); err != nil {
+		t.Fatalf("PinHostKeyIfMatch(exact) failed: %v", err)
+	}
+
+	// ReplaceHostKeyIfMatch with mismatched endpoint or old fingerprint must fail without modifying kA.
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.2", 2222, nil, kA.Fingerprint, kB); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ReplaceHostKeyIfMatch(wrong addr) = %v, want ErrNotFound", err)
+	}
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.1", 2223, nil, kA.Fingerprint, kB); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ReplaceHostKeyIfMatch(wrong port) = %v, want ErrNotFound", err)
+	}
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.1", 2222, &wrongJump, kA.Fingerprint, kB); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ReplaceHostKeyIfMatch(wrong jump) = %v, want ErrNotFound", err)
+	}
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), bobUID, hostID, "10.0.0.1", 2222, nil, kA.Fingerprint, kB); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ReplaceHostKeyIfMatch(wrong owner) = %v, want ErrNotFound", err)
+	}
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.1", 2222, nil, "SHA256:wrongOld", kB); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ReplaceHostKeyIfMatch(wrong old fp) = %v, want ErrNotFound", err)
+	}
+	cur, err := h.store.HostKey(t.Context(), uid, hostID)
+	if err != nil || cur.Fingerprint != kA.Fingerprint {
+		t.Fatalf("expected kA preserved after failed replaces, got %+v err=%v", cur, err)
+	}
+
+	// Exact match replaces kA with kB.
+	if err := h.store.ReplaceHostKeyIfMatch(t.Context(), uid, hostID, "10.0.0.1", 2222, nil, kA.Fingerprint, kB); err != nil {
+		t.Fatalf("ReplaceHostKeyIfMatch(exact) failed: %v", err)
+	}
+	cur, err = h.store.HostKey(t.Context(), uid, hostID)
+	if err != nil || cur.Fingerprint != kB.Fingerprint {
+		t.Fatalf("expected kB after exact replace, got %+v err=%v", cur, err)
+	}
+
+	// Also verify trustHostKey refuses to pin/replace when host snapshot's endpoint no longer matches DB.
+	staleHost := &store.Host{ID: hostID, OwnerID: uid, Address: "10.0.0.99", Port: 2222}
+	_, _, terr := h.srv.trustHostKey(t.Context(), staleHost, &sshx.Pinned{
+		KeyType: "ssh-ed25519", KeyData: []byte("key-C"), Fingerprint: "SHA256:fpC",
+	}, "SHA256:fpC")
+	if !errors.Is(terr, errHostEndpointChanged) {
+		t.Fatalf("trustHostKey(stale endpoint) = %v, want errHostEndpointChanged", terr)
+	}
+	cur, err = h.store.HostKey(t.Context(), uid, hostID)
+	if err != nil || cur.Fingerprint != kB.Fingerprint {
+		t.Fatalf("expected kB untouched after stale trustHostKey, got %+v err=%v", cur, err)
 	}
 }

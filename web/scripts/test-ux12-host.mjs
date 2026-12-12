@@ -24,15 +24,21 @@ const i18nUrl = loadTs('../src/i18n.ts')
 const apiUrl = loadTs('../src/api.ts', { './i18n': i18nUrl })
 const pageTextUrl = loadTs('../src/pages/pageText.ts', { '../i18n': i18nUrl, '../api': apiUrl })
 const herdrLogicUrl = loadTs('../src/terminal/herdrInstallLogic.ts')
+const connectLogicUrl = loadTs('../src/connectLogic.ts')
+const tmuxRowStubUrl = `data:text/javascript;base64,${Buffer.from('export function usefulSessionTitle(s){return s||""}').toString('base64')}`
+const hostsLogicUrl = loadTs('../src/pages/hostsLogic.ts', { '../terminal/tmuxRow': tmuxRowStubUrl })
 
 const i18n = await import(i18nUrl)
 const { ApiError } = await import(apiUrl)
 const pageText = await import(pageTextUrl)
 const herdrLogic = await import(herdrLogicUrl)
+const connectLogic = await import(connectLogicUrl)
+const hostsLogic = await import(hostsLogicUrl)
 
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const i18nSrc = readSrc('../src/i18n.ts')
 const hostEditSrc = readSrc('../src/pages/HostEdit.tsx')
+const hostsSrc = readSrc('../src/pages/Hosts.tsx')
 const keysSrc = readSrc('../src/pages/Keys.tsx')
 const connectSrc = readSrc('../src/connect.tsx')
 const herdrDlgSrc = readSrc('../src/components/HerdrInstallDialog.tsx')
@@ -211,11 +217,102 @@ const hostKeyDlgSrc = readSrc('../src/components/HostKeyDialog.tsx')
   assert.match(pageText.checkText({ ok: false, stage: 'ssh', reason: 'reset', login_tested: false }, 'key'), /closed or reset/i)
 }
 
-// B16: connect.tsx notifies and offers switch action when clicking another host while connecting
+// B16 & Review #7: connect.tsx notifies and offers switch action when clicking another host while connecting,
+// and cancels via attempt counter (NEVER AbortController/abort()) so a late session ID still triggers DELETE cleanup.
 {
   assert.match(connectSrc, /connect\.busyOther/)
   assert.match(connectSrc, /connect\.switchTo/)
-  assert.match(connectSrc, /new AbortController\(\)/)
+  assert.ok(!connectSrc.includes('AbortController'), 'connect.tsx must not abort POST /api/sessions')
+  assert.ok(!connectSrc.includes('.abort()'), 'connect.tsx must not call abort() on session open')
+  assert.match(connectSrc, /if \(mine !== attempt\.current\)\s*\{[\s\S]*?DELETE[\s\S]*?\/api\/sessions\//)
+}
+
+// Review #6: First-use & changed host key confirmation handles retry-password, auth_not_offered, and auth_interactive_required.
+{
+  const host = { id: 7, name: 'ask-box', address: '10.0.0.1', port: 22, username: 'alice', auth: 'ask' }
+  const retry = connectLogic.resolveHostKeyConfirmResult('retry-password', {
+    host,
+    accept: 'SHA256:abc',
+    choice: { kind: 'shell' },
+    passwordFailedText: '密码不对',
+  })
+  assert.deepEqual(retry, {
+    kind: 'password',
+    host,
+    accept: 'SHA256:abc',
+    keepCorrald: undefined,
+    choice: { kind: 'shell' },
+    initialError: '密码不对',
+  })
+
+  const notOffered = connectLogic.resolveHostKeyConfirmResult(
+    { fatal: '这台主机关闭了密码登录', openSettings: true },
+    { host, accept: 'SHA256:abc', passwordFailedText: '密码不对' },
+  )
+  assert.deepEqual(notOffered, {
+    kind: 'password',
+    host,
+    accept: 'SHA256:abc',
+    keepCorrald: undefined,
+    choice: undefined,
+    initialFatal: { message: '这台主机关闭了密码登录', openSettings: true },
+  })
+
+  const interactive = connectLogic.resolveHostKeyConfirmResult(
+    { fatal: '此主机需要交互式验证' },
+    { host, accept: 'SHA256:abc', keepCorrald: false, passwordFailedText: '密码不对' },
+  )
+  assert.deepEqual(interactive, {
+    kind: 'password',
+    host,
+    accept: 'SHA256:abc',
+    keepCorrald: false,
+    choice: undefined,
+    initialFatal: { message: '此主机需要交互式验证', openSettings: undefined },
+  })
+
+  assert.equal(
+    connectLogic.resolveHostKeyConfirmResult('done', { host, accept: 'SHA256:abc', passwordFailedText: '密码不对' }),
+    null,
+  )
+
+  assert.match(connectSrc, /const confirmHostKey = async/)
+  assert.match(connectSrc, /resolveHostKeyConfirmResult\(r,/)
+  assert.match(connectSrc, /initialError=\{p\.initialError\}/)
+  assert.match(connectSrc, /initialFatal=\{p\.initialFatal\}/)
+}
+
+// Review #3 & #5 (frontend): rotation_needs_login / save_failed check text and unpinned-host-key toast hint.
+{
+  i18n.setLang('zh-CN')
+  assert.match(
+    pageText.checkText({ ok: false, stage: 'hostkey', reason: 'rotation_needs_login', login_tested: false }, 'ask'),
+    /指纹尚未更新/,
+  )
+  assert.match(
+    pageText.checkText({ ok: false, stage: 'hostkey', reason: 'save_failed', login_tested: true }, 'password'),
+    /未能保存主机指纹/,
+  )
+  i18n.setLang('en')
+  assert.match(
+    pageText.checkText({ ok: false, stage: 'hostkey', reason: 'rotation_needs_login', login_tested: false }, 'ask'),
+    /fingerprint has not been updated/i,
+  )
+  assert.match(
+    pageText.checkText({ ok: false, stage: 'hostkey', reason: 'save_failed', login_tested: true }, 'password'),
+    /Could not save the host key fingerprint/i,
+  )
+
+  hostsLogic.rememberJustAddedHost({ id: 9, name: 'box' })
+  assert.equal(hostsLogic.consumeJustAddedHostKeyNotPinned(), false)
+  hostsLogic.rememberJustAddedHost({ id: 9, name: 'box' })
+  hostsLogic.rememberJustAddedHostKeyNotPinned()
+  assert.equal(hostsLogic.consumeJustAddedHostKeyNotPinned(), true)
+  assert.equal(hostsLogic.consumeJustAddedHostKeyNotPinned(), false)
+  hostsLogic.consumeJustAddedHost()
+  assert.match(hostEditSrc, /rememberJustAddedHostKeyNotPinned\(\)/)
+  assert.match(hostsSrc, /hosts\.addedHostKeyNotPinnedToast/)
+  assert.match(hostEditSrc, /hosts\.savedHostKeyNotPinnedToast/)
 }
 
 // B17: HostEdit labels untrusted jump hosts and provides inline trust action
@@ -292,7 +389,11 @@ for (const key of [
   'host.unusedKeyDeleteFailed',
   'host.check.ssh.algo',
   'host.check.ssh.reset',
+  'hosts.addedHostKeyNotPinnedToast',
+  'hosts.savedHostKeyNotPinnedToast',
   'host.check.hostkey.unknown',
+  'host.check.hostkey.rotation_needs_login',
+  'host.check.hostkey.save_failed',
   'host.check.auth.interactive_required',
   'host.check.jump.jump',
   'host.check.jump.jump.refused',
