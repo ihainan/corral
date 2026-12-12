@@ -54,7 +54,7 @@ import { PortsDialog, openForward } from '../terminal/PortsDialog'
 import { FilesDialog } from '../terminal/FilesDialog'
 import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
-import { agentsAddress, consumeAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
+import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
@@ -548,9 +548,11 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (errKey) toast(t(errKey), true)
     }
     check()
+    const offErr = onAlertAnswerError((errKey) => toast(t(errKey), true))
     const offOpen = onOpenRequest(check)
     const offNav = onNavigate(check)
     return () => {
+      offErr()
       offOpen()
       offNav()
     }
@@ -3181,9 +3183,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               dictation.toggle()
               return
             }
-            if (e.key === 'Escape' && dictation.busy) {
+            if (e.key === 'Escape' && dictation.handleEscape()) {
               e.preventDefault()
-              dictation.cancel()
               return
             }
             if (completion.onKey(e)) return

@@ -16,6 +16,7 @@ import {
   buildQuestionAnswersPayload,
   classifyPermissionOutcome,
   createQuestionDrafts,
+  findInvalidQuestionCustomDraft,
   findNextUnansweredQuestion,
   formatPermissionCardHeading,
   formatToolApprovalView,
@@ -387,7 +388,10 @@ export function StructuredPermissionCard({
             onTyped={onAct}
             onChange={
               multiQuestion || curQ.multiSelect
-                ? (v) => setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, curQ.multiSelect))
+                ? (v) => {
+                    setError('')
+                    setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, curQ.multiSelect))
+                  }
                 : undefined
             }
             onGo={submitOwn}
@@ -409,6 +413,14 @@ export function StructuredPermissionCard({
                   return
                 }
                 if (allReady) {
+                  const invalid = findInvalidQuestionCustomDraft(questions, drafts)
+                  if (invalid) {
+                    onAct?.()
+                    setTab(invalid.index)
+                    setPreview(-1)
+                    setError(t('own.tooLong'))
+                    return
+                  }
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildQuestionAnswersPayload(questions, drafts),

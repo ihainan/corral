@@ -28,39 +28,93 @@ const takeElsewhere = (u: URL) => {
   return true
 }
 
-if ('serviceWorker' in navigator) {
+export function isAnswerErrOnlyUrl(u: URL): boolean {
+  if (!u.searchParams.has('answer_err')) return false
+  for (const k of u.searchParams.keys()) {
+    if (k !== 'answer_err') return false
+  }
+  return true
+}
+
+const answerErrListeners = new Set<(key: AlertAnswerErrorI18nKey) => void>()
+let pendingAnswerErr: AlertAnswerErrorI18nKey | null = null
+
+function emitAnswerErr(code: string | null | undefined) {
+  const key = alertAnswerErrorKey(code)
+  if (!key) return
+  if (answerErrListeners.size > 0) {
+    answerErrListeners.forEach((l) => l(key))
+  } else {
+    pendingAnswerErr = key
+  }
+}
+
+export function onAlertAnswerError(f: (key: AlertAnswerErrorI18nKey) => void): () => void {
+  answerErrListeners.add(f)
+  if (pendingAnswerErr) {
+    const key = pendingAnswerErr
+    pendingAnswerErr = null
+    f(key)
+  }
+  return () => {
+    answerErrListeners.delete(f)
+  }
+}
+
+export function handleServiceWorkerNotificationMessage(d: { t?: string; url?: string; code?: string } | null): 'answer_err' | 'open' | 'ignored' {
+  if (d?.t === 'answer_err' && typeof d.code === 'string') {
+    emitAnswerErr(d.code)
+    return 'answer_err'
+  }
+  if (d?.t !== 'open' || typeof d.url !== 'string') return 'ignored'
+  const u = new URL(d.url, location.origin)
+  if (u.origin !== location.origin) return 'ignored'
+  if (location.pathname === u.pathname) {
+    // Error-only quick-approval fallback (e.g. /agents?answer_err=already_answered
+    // with no session target): show the toast in place without clobbering the
+    // currently open conversation URL or switching mobile chat back to the list.
+    if (isAnswerErrOnlyUrl(u)) {
+      emitAnswerErr(u.searchParams.get('answer_err'))
+      return 'answer_err'
+    }
+    // (A dialog is up — a fork being filled in, say: the page is not taken
+    // from under it, nor its address changed; it is told one is there, and
+    // takes it when the person says so — see takeHeld. Review B18.)
+    if (u.pathname === '/agents' && modalShown()) {
+      held = u
+      heldListeners.forEach((l) => l())
+      return 'open'
+    }
+    // (Gone to one: an older one held is let go of — it is not to be gone back to.)
+    if (held) (held = null), heldListeners.forEach((l) => l())
+    history.replaceState(history.state, '', u.pathname + u.search)
+  } else if (location.pathname === '/login') {
+    // Sent to sign in first: where it returns to carries it.
+    const q = new URLSearchParams(location.search)
+    const next = q.get('next')
+    if (!next || new URL(next, location.origin).pathname !== u.pathname) return 'ignored'
+    q.set('next', u.pathname + u.search)
+    history.replaceState(history.state, '', '/login?' + q.toString())
+    return 'open'
+  } else return 'ignored'
+  listeners.forEach((l) => l())
+  return 'open'
+}
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e: MessageEvent) => {
-    const d = e.data as { t?: string; url?: string } | null
+    const d = e.data as { t?: string; url?: string; code?: string } | null
     if (d?.t === 'tab' && typeof d.url === 'string') {
       const u = new URL(d.url, location.origin)
+      if (u.origin === location.origin && isAnswerErrOnlyUrl(u) && location.pathname === u.pathname) {
+        emitAnswerErr(u.searchParams.get('answer_err'))
+        e.ports[0]?.postMessage(true)
+        return
+      }
       e.ports[0]?.postMessage(u.origin === location.origin && !!(tabTaker ?? takeElsewhere)(u))
       return
     }
-    if (d?.t !== 'open' || typeof d.url !== 'string') return
-    const u = new URL(d.url, location.origin)
-    if (u.origin !== location.origin) return
-    if (location.pathname === u.pathname) {
-      // (A dialog is up — a fork being filled in, say: the page is not taken
-      // from under it, nor its address changed; it is told one is there, and
-      // takes it when the person says so — see takeHeld. Review B18.)
-      if (u.pathname === '/agents' && modalShown()) {
-        held = u
-        heldListeners.forEach((l) => l())
-        return
-      }
-      // (Gone to one: an older one held is let go of — it is not to be gone back to.)
-      if (held) (held = null), heldListeners.forEach((l) => l())
-      history.replaceState(history.state, '', u.pathname + u.search)
-    } else if (location.pathname === '/login') {
-      // Sent to sign in first: where it returns to carries it.
-      const q = new URLSearchParams(location.search)
-      const next = q.get('next')
-      if (!next || new URL(next, location.origin).pathname !== u.pathname) return
-      q.set('next', u.pathname + u.search)
-      history.replaceState(history.state, '', '/login?' + q.toString())
-      return
-    } else return
-    listeners.forEach((l) => l())
+    handleServiceWorkerNotificationMessage(d)
   })
 }
 
@@ -111,6 +165,7 @@ export function onOpenRequest(f: () => void): () => void {
 
 export type AlertAnswerErrorI18nKey =
   | 'push.answerErr.gone'
+  | 'push.answerErr.alreadyAnswered'
   | 'push.answerErr.sessionEnded'
   | 'push.answerErr.reconnecting'
   | 'push.answerErr.changed'
@@ -120,6 +175,8 @@ export type AlertAnswerErrorI18nKey =
 export function alertAnswerErrorKey(code: string | null | undefined): AlertAnswerErrorI18nKey | null {
   if (!code) return null
   switch (code) {
+    case 'already_answered':
+      return 'push.answerErr.alreadyAnswered'
     case 'alert_gone':
     case 'already_resolved':
       return 'push.answerErr.gone'
@@ -127,8 +184,13 @@ export function alertAnswerErrorKey(code: string | null | undefined): AlertAnswe
       return 'push.answerErr.sessionEnded'
     case 'session_reconnecting':
       return 'push.answerErr.reconnecting'
+    case 'menu_changed':
     case 'changed':
     case 'screen_changed':
+    case 'prompt_changed':
+    case 'prompt_content_mismatch':
+    case 'instance_changed':
+    case 'state_changed':
       return 'push.answerErr.changed'
     case 'unauthenticated':
     case 'unauthorized':
@@ -141,6 +203,11 @@ export function alertAnswerErrorKey(code: string | null | undefined): AlertAnswe
 // Reads and removes ?answer_err=<code> added by the service worker when a
 // notification quick-approval action failed, returning the matching i18n key.
 export function consumeAlertAnswerError(): AlertAnswerErrorI18nKey | null {
+  if (pendingAnswerErr) {
+    const k = pendingAnswerErr
+    pendingAnswerErr = null
+    return k
+  }
   if (typeof location === 'undefined') return null
   const q = new URLSearchParams(location.search)
   const code = q.get('answer_err')

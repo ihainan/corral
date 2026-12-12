@@ -30,6 +30,7 @@ const codexPermCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/cod
 const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
 const swSrc = readFileSync(fileURLToPath(new URL('../public/sw.js', import.meta.url)), 'utf8')
 const dictationBarSrc = readFileSync(fileURLToPath(new URL('../src/speech/DictationBar.tsx', import.meta.url)), 'utf8')
+const useDictationSrc = readFileSync(fileURLToPath(new URL('../src/speech/useDictation.ts', import.meta.url)), 'utf8')
 const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.tsx', import.meta.url)), 'utf8')
 
 // ---------------------------------------------------------------------------
@@ -65,6 +66,9 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
     updateQuestionCustomDraft,
     buildQuestionAnswersPayload,
     isQuestionAnswered,
+    findInvalidQuestionCustomDraft,
+    MAX_OWN_ANSWER_RUNES,
+    MAX_SECRET_ANSWER_RUNES,
   } = await import(toDataUrl(structLogicJs))
 
   const questions = [
@@ -90,8 +94,28 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.deepEqual(payload2[1].selected, ['fast'])
   assert.equal(payload2[1].text, 'extra detail')
 
+  // Rework #8: submit-all validates every question's custom input against single-question length cap.
+  let longDrafts = createQuestionDrafts()
+  longDrafts = setQuestionDraft(longDrafts, 0, { selected: [], text: 'a'.repeat(MAX_OWN_ANSWER_RUNES) })
+  longDrafts = setQuestionDraft(longDrafts, 1, { selected: [], text: 'b'.repeat(MAX_OWN_ANSWER_RUNES + 1) })
+  assert.deepEqual(findInvalidQuestionCustomDraft(questions, longDrafts), { index: 1, reason: 'too_long' })
+  let okDrafts = createQuestionDrafts()
+  okDrafts = setQuestionDraft(okDrafts, 0, { selected: [], text: 'a'.repeat(MAX_OWN_ANSWER_RUNES) })
+  okDrafts = setQuestionDraft(okDrafts, 1, { selected: ['fast'], text: '' })
+  assert.equal(findInvalidQuestionCustomDraft(questions, okDrafts), null)
+
+  const secretQs = [{ isSecret: true }, { isSecret: false }]
+  let secretDrafts = createQuestionDrafts()
+  secretDrafts = setQuestionDraft(secretDrafts, 0, { selected: [], text: 's'.repeat(MAX_SECRET_ANSWER_RUNES) })
+  secretDrafts = setQuestionDraft(secretDrafts, 1, { selected: [], text: 'ok' })
+  assert.equal(findInvalidQuestionCustomDraft(secretQs, secretDrafts), null)
+  secretDrafts = setQuestionDraft(secretDrafts, 0, { selected: [], text: 's'.repeat(MAX_SECRET_ANSWER_RUNES + 1) })
+  assert.deepEqual(findInvalidQuestionCustomDraft(secretQs, secretDrafts), { index: 0, reason: 'too_long' })
+
   assert.match(structPermCardSrc, /updateQuestionCustomDraft/)
   assert.match(codexPermCardSrc, /updateQuestionCustomDraft/)
+  assert.match(structPermCardSrc, /findInvalidQuestionCustomDraft/)
+  assert.match(codexPermCardSrc, /findInvalidQuestionCustomDraft/)
 }
 
 // ---------------------------------------------------------------------------
@@ -151,13 +175,46 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
 }
 
 // ---------------------------------------------------------------------------
-// C31: Codex broadcast and review comments pass queue flag when busy
+// C31 & Rework #1: Codex broadcast and review comments send queue_if_busy: true
+//                  so backend decides Tab-queue vs Enter at keypress time;
+//                  Claude / Antigravity behavior unchanged
 // ---------------------------------------------------------------------------
 {
+  const sendStubs = {
+    '../api': toDataUrl('export const api = async () => ({}); export class ApiError extends Error { constructor(s,c,m){super(m);this.status=s;this.code=c} }; export const errorText = (e) => String(e)'),
+    '../corraldLogic': toDataUrl('export const isCorraldUnknownResult = () => false'),
+    '../i18n': toDataUrl('export const t = (k) => k'),
+    './attach': toDataUrl('export const ATTACH_LABEL = /$^/g'),
+    './busyCode': toDataUrl('export const isPaneOwnershipErrorCode = () => false'),
+    './drafts': toDataUrl('export const expandForClaudeNormalized = (s) => s; export const expandPastesNormalized = (s) => s; export const unsendable = () => null'),
+    './sendText': toDataUrl('export const MAX_SEND_TEXT = 100000; export const normalizeSendText = (s) => s'),
+    './sendView': toDataUrl('export const viewRefusal = () => null'),
+  }
+  const { buildConversationSendBody } = await import(toDataUrl(transpile('../src/terminal/conversationSend.ts', sendStubs)))
+  const baseBind = { pane: '%0', pid: 100, start: 200, session: 's1' }
+
+  const codexAuto = buildConversationSendBody({ ...baseBind, agent: 'codex' }, 'hi', false, true)
+  assert.equal(codexAuto.queue_if_busy, true, 'codex queueIfBusy must send queue_if_busy: true')
+  assert.equal('queue' in codexAuto, false, 'codex queueIfBusy must not pre-compute queue boolean')
+
+  const codexExplicit = buildConversationSendBody({ ...baseBind, agent: 'codex' }, 'hi', true, true)
+  assert.equal(codexExplicit.queue, true, 'explicit codex queue still sends queue: true')
+  assert.equal('queue_if_busy' in codexExplicit, false)
+
+  const claudeAuto = buildConversationSendBody({ ...baseBind, agent: 'claude' }, 'hi', false, true)
+  assert.equal('queue' in claudeAuto, false)
+  assert.equal('queue_if_busy' in claudeAuto, false)
+
+  const agyAuto = buildConversationSendBody({ ...baseBind, agent: 'agy' }, 'hi', false, true)
+  assert.equal('queue' in agyAuto, false)
+  assert.equal('queue_if_busy' in agyAuto, false)
+  assert.equal('immediate' in agyAuto, false)
+
   assert.match(agentsChatSrc, /liveHandle\.sendDirect\(rawText, \{ expectedIdentity: pinnedIdentity, queueIfBusy: true \}\)/)
-  assert.match(agentsChatSrc, /const queueCodex = isBusy && pinnedBind\.agent === 'codex'/)
   assert.match(agentsChatSrc, /sendMessage\(text, \{ fromComposer: false, putBackOnFail: true, queueIfBusy: true \}\)/)
-  assert.match(agentsChatSrc, /const effectiveQueue = queue \|\| \(!!opts\?\.queueIfBusy && isWorkingNow && b\.agent === 'codex'\)/)
+  assert.match(agentsChatSrc, /queueIfBusy: true,\s*\n\s*timeoutMs: SEND_MS/)
+  assert.doesNotMatch(agentsChatSrc, /const queueCodex =/)
+  assert.doesNotMatch(agentsChatSrc, /const effectiveQueue =/)
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +245,7 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
 {
   const sendTextUrl = toDataUrl(transpile('../src/terminal/sendText.ts'))
   const speechLogicJs = transpile('../src/speech/logic.ts', { '../terminal/sendText': sendTextUrl })
-  const { decideMicToggleAction, hasUnhandledDictation } = await import(toDataUrl(speechLogicJs))
+  const { decideMicToggleAction, hasUnhandledDictation, decideDictationEscapeAction, hasUnsavedDictation } = await import(toDataUrl(speechLogicJs))
 
   const anchor = { draftKey: 'k', snapshot: '', selectionStart: 0, selectionEnd: 0 }
   const fakeAudio = { blob: new Blob(['a']), durationMs: 1200 }
@@ -225,9 +282,27 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.equal(hasUnhandledDictation({ phase: 'pending', text: 'hi' }), true)
   assert.equal(hasUnhandledDictation({ phase: 'idle', inserted: null, hintKey: null }), false)
 
+  // Rework #4: Esc during transcribing/interrupted/pending uses two-step confirmation, never silent cancel;
+  //            unsaved dictation registers with leaveGuard (registerDraftCheck) and view-unmount guards.
+  assert.equal(decideDictationEscapeAction({ phase: 'starting', anchor }), 'cancel')
+  assert.equal(decideDictationEscapeAction({ phase: 'recording', anchor, elapsedMs: 1000, maxSeconds: 60, rms: 0.2, nearLimit: false }), 'cancel')
+  assert.equal(decideDictationEscapeAction({ phase: 'transcribing', anchor, audio: fakeAudio, retryCount: 0 }), 'confirm_discard')
+  assert.equal(decideDictationEscapeAction({ phase: 'interrupted', anchor, audio: fakeAudio }), 'confirm_discard')
+  assert.equal(decideDictationEscapeAction({ phase: 'pending', text: 'hello' }), 'confirm_discard')
+  assert.equal(decideDictationEscapeAction({ phase: 'idle', inserted: null, hintKey: null }), 'none')
+
+  assert.equal(hasUnsavedDictation({ phase: 'transcribing', anchor, audio: fakeAudio, retryCount: 0 }), true)
+  assert.equal(hasUnsavedDictation({ phase: 'interrupted', anchor, audio: fakeAudio }), true)
+  assert.equal(hasUnsavedDictation({ phase: 'pending', text: 'hello' }), true)
+  assert.equal(hasUnsavedDictation({ phase: 'idle', inserted: null, hintKey: null }), false)
+
   assert.match(micBtnSrc, /disabled=\{disabled \|\| transcribing\}/)
   assert.match(dictationBarSrc, /confirmCancelTranscribe/)
   assert.match(dictationBarSrc, /data-speech-replace-warn/)
+  assert.match(useDictationSrc, /registerDraftCheck/)
+  assert.match(agentsChatSrc, /e\.key === 'Escape' && dictation\.handleEscape\(\)/)
+  assert.match(terminalSrc, /e\.key === 'Escape' && dictation\.handleEscape\(\)/)
+  assert.match(agentsChatSrc, /hasActiveUnsavedDictation/)
 }
 
 // ---------------------------------------------------------------------------
@@ -275,13 +350,33 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.ok(i18nSrc.includes("'push.testDeliveredDevice': '已交给推送服务，请看这台设备是否收到。'"))
   assert.ok(i18nSrc.includes("'push.testDeliveredDevice': 'Handed off to the push service. Check whether this device received it.'"))
 
-  // C47: Service worker attaches answer_err and notifyopen maps codes
+  // C47 & Rework #7: Service worker attaches answer_err, notifyopen maps already_answered / menu_changed / alert_gone,
+  //                  and error-only notifications toast without replacing mobile chat URL or switching back to list.
   assert.match(swSrc, /url\.searchParams\.set\('answer_err', code\)/)
+  assert.match(swSrc, /same\.postMessage\(\{ t: 'answer_err', code: answerErr \}\)/)
   const notifyOpenJs = transpile('../src/notifyopen.ts', {
     './shown': toDataUrl('export const modalShown = () => false'),
     './router': toDataUrl('export const navigate = () => {}'),
   })
-  const { alertAnswerErrorKey } = await import(toDataUrl(notifyOpenJs))
+  const prevLoc = globalThis.location
+  const prevHist = globalThis.history
+  let replaceCount = 0
+  Object.defineProperty(globalThis, 'location', {
+    value: { origin: 'https://corral.test', pathname: '/agents', search: '?s=sess1&pane=%251', hash: '' },
+    configurable: true,
+  })
+  Object.defineProperty(globalThis, 'history', {
+    value: { state: null, replaceState: () => { replaceCount++ } },
+    configurable: true,
+  })
+  const {
+    alertAnswerErrorKey,
+    handleServiceWorkerNotificationMessage,
+    onAlertAnswerError,
+    onOpenRequest,
+  } = await import(toDataUrl(notifyOpenJs))
+  assert.equal(alertAnswerErrorKey('already_answered'), 'push.answerErr.alreadyAnswered')
+  assert.equal(alertAnswerErrorKey('menu_changed'), 'push.answerErr.changed')
   assert.equal(alertAnswerErrorKey('alert_gone'), 'push.answerErr.gone')
   assert.equal(alertAnswerErrorKey('session_ended'), 'push.answerErr.sessionEnded')
   assert.equal(alertAnswerErrorKey('session_reconnecting'), 'push.answerErr.reconnecting')
@@ -289,24 +384,66 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.equal(alertAnswerErrorKey('unauthenticated'), 'push.answerErr.unauthorized')
   assert.equal(alertAnswerErrorKey('network'), 'push.answerErr.failed')
   assert.equal(alertAnswerErrorKey(null), null)
+  assert.ok(i18nSrc.includes('已经有人处理过了'))
+  assert.ok(i18nSrc.includes('审批内容变了，请打开对话处理'))
+  assert.ok(i18nSrc.includes('审批已结束或已处理'))
+
+  const receivedErrors = []
+  let openTriggered = 0
+  const offErr = onAlertAnswerError((k) => receivedErrors.push(k))
+  const offOpen = onOpenRequest(() => { openTriggered++ })
+  assert.equal(handleServiceWorkerNotificationMessage({ t: 'answer_err', code: 'already_answered' }), 'answer_err')
+  assert.equal(handleServiceWorkerNotificationMessage({ t: 'open', url: 'https://corral.test/agents?answer_err=menu_changed' }), 'answer_err')
+  assert.deepEqual(receivedErrors, ['push.answerErr.alreadyAnswered', 'push.answerErr.changed'])
+  assert.equal(openTriggered, 0, 'error-only quick approval failure must not navigate mobile chat back to list')
+  assert.equal(replaceCount, 0, 'error-only quick approval failure must preserve current conversation URL')
+  offErr()
+  offOpen()
+  Object.defineProperty(globalThis, 'location', { value: prevLoc, configurable: true })
+  Object.defineProperty(globalThis, 'history', { value: prevHist, configurable: true })
 }
 
 // ---------------------------------------------------------------------------
-// C52, C53, C54, C55, C56, C57: Disconnect label, reconnecting send block,
-//                               missing-agent classifier, cached okAt
+// C52, C53, C54, C55, C56, C57 & Rework #5: Disconnect label, reconnecting send block,
+//                               missing-agent classifier (incl. non-focused split panes), cached okAt
 // ---------------------------------------------------------------------------
 {
   // C52
   assert.ok(i18nSrc.includes("'term.endSessionAction': '断开连接'"))
   assert.ok(i18nSrc.includes("'term.endSessionAction': 'Disconnect'"))
 
-  // C53
-  assert.match(agentsChatSrc, /const hostReconnecting = cur\.s\.state === 'reconnecting'/)
+  // C53 & Rework #5: latestSession used for reconnecting state even when reusing cached Entry
+  assert.match(agentsChatSrc, /const latestSession = all\.find\(\(x\) => x\.id === sid\) \?\? cur\.s/)
+  assert.match(agentsChatSrc, /const hostReconnecting = latestSession\.state === 'reconnecting'/)
   assert.ok(i18nSrc.includes("'error.session_reconnecting': '主机正在重连，连上后再试。'"))
 
-  // C54, C55, C56: classifyMissingAgentView
+  // C54, C55, C56 & Rework #5: classifyMissingAgentView
   const missingJs = transpile('../src/terminal/agentMissingState.ts')
   const { classifyMissingAgentView } = await import(toDataUrl(missingJs))
+
+  // Rework #5: non-focused split pane whose session is reconnecting must show 'reconnecting', never 'ended'
+  assert.equal(
+    classifyMissingAgentView({
+      sessionsLoaded: true,
+      initialFailed: false,
+      stack: false,
+      screen: 'chat',
+      isFocused: false,
+      hasEntry: false,
+      hasPick: true,
+      hasFrontTab: true,
+      hadTabs: true,
+      hasAnyEntries: false,
+      pickedSessionState: 'reconnecting',
+      pickedSessionSummaryMissing: true,
+      waiting: false,
+      holding: false,
+      gaveUp: true,
+      closedLocally: false,
+      nonFocusedEnded: true,
+    }),
+    'reconnecting',
+  )
 
   // C56: initial load failure -> initial_failed (not stale refresh copy)
   assert.equal(
@@ -471,6 +608,116 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.equal(draftsTabB.getDraft('agents 1|work|w1:p1'), 'unsent message across tabs', 'draft survives tab close')
   assert.deepEqual([...draftsTabB.sentHistory('term-1')], [], 'history stays tab-scoped')
 
+  // Rework #2: Two open tabs alternately editing/clearing different conversations never clobber each other;
+  //            paste and attachment labels use unique cross-tab IDs; logout stops pagehide save.
+  storageMod.setStorageUser(101)
+  localMap.clear()
+  sessionMap.clear()
+  listeners.clear()
+  const tab1 = await import(toDataUrl(`${draftsBaseJs}\n// multi1`))
+  const tab2 = await import(toDataUrl(`${draftsBaseJs}\n// multi2`))
+  tab1.draftsFor(101)
+  tab1.keepDraft('conv-1', 'old-1')
+  tab1.keepDraft('conv-2', 'old-2')
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+
+  // Tab 2 opens and loads both old-1 and old-2 into memory.
+  tab2.draftsFor(101)
+  assert.equal(tab2.getDraft('conv-1'), 'old-1')
+  assert.equal(tab2.getDraft('conv-2'), 'old-2')
+
+  // Tab 1 updates conv-1 and clears (sends) conv-2, then saves.
+  tab1.keepDraft('conv-1', 'updated-by-tab1')
+  tab1.keepDraft('conv-2', '')
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+
+  // Tab 2 (still holding old-1 & old-2 in memory) ONLY edits conv-3, then saves.
+  tab2.keepDraft('conv-3', 'new-by-tab2')
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+
+  // Verify conv-1 stayed updated-by-tab1, conv-2 stayed deleted, and conv-3 was added.
+  const tabVerify = await import(toDataUrl(`${draftsBaseJs}\n// multiVerify`))
+  tabVerify.draftsFor(101)
+  assert.equal(tabVerify.getDraft('conv-1'), 'updated-by-tab1', 'tab2 must not clobber tab1 update')
+  assert.equal(tabVerify.getDraft('conv-2'), '', 'tab2 must not resurrect tab1 cleared draft')
+  assert.equal(tabVerify.getDraft('conv-3'), 'new-by-tab2', 'tab2 own draft saved')
+
+  // Tab 1 edits conv-4 after tab 2 saved conv-3 -> tab 2's conv-3 must survive.
+  tab1.keepDraft('conv-4', 'new-by-tab1')
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  const tabVerify2 = await import(toDataUrl(`${draftsBaseJs}\n// multiVerify2`))
+  tabVerify2.draftsFor(101)
+  assert.equal(tabVerify2.getDraft('conv-3'), 'new-by-tab2', 'tab1 later edit must not clobber tab2 draft')
+  assert.equal(tabVerify2.getDraft('conv-4'), 'new-by-tab1')
+
+  // Cross-tab paste & attachment IDs never collide across tabs.
+  const paste1 = tab1.keepPaste('long text from tab 1', (n) => `[粘贴 ${n} · 20 行]`)
+  const paste2 = tab2.keepPaste('long text from tab 2', (n) => `[粘贴 ${n} · 20 行]`)
+  assert.notEqual(paste1, paste2, 'paste labels across tabs must have unique IDs')
+  const file1 = tab1.keepAttached({ send: '/tmp/a.txt', path: '/tmp/a.txt', name: 'a.txt', image: false, host: 7 }, (n) => `[文件 ${n}]`)
+  const file2 = tab2.keepAttached({ send: '/tmp/b.txt', path: '/tmp/b.txt', name: 'b.txt', image: false, host: 7 }, (n) => `[文件 ${n}]`)
+  assert.notEqual(file1.label, file2.label, 'attachment labels across tabs must have unique IDs')
+  tab1.keepDraft('conv-p1', `check ${paste1} ${file1.label}`)
+  tab2.keepDraft('conv-p2', `check ${paste2} ${file2.label}`)
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  const tabVerify3 = await import(toDataUrl(`${draftsBaseJs}\n// multiVerify3`))
+  tabVerify3.draftsFor(101)
+  assert.equal(tabVerify3.expandPastes(tabVerify3.getDraft('conv-p1'), 10000), 'check long text from tab 1 /tmp/a.txt')
+  assert.equal(tabVerify3.expandPastes(tabVerify3.getDraft('conv-p2'), 10000), 'check long text from tab 2 /tmp/b.txt')
+
+  // Rework #3: Sent terminal history referencing long paste + attachment expands after reload (sessionStorage only).
+  localMap.clear()
+  sessionMap.clear()
+  listeners.clear()
+  const tabHist = await import(toDataUrl(`${draftsBaseJs}\n// hist1`))
+  storageMod.setStorageUser(101)
+  tabHist.draftsFor(101)
+  const histPaste = tabHist.keepPaste('multi-line secret script body', (n) => `[粘贴 ${n} · 15 行]`)
+  const histFile = tabHist.keepAttached({ send: '/home/u/data.csv', path: '/home/u/data.csv', name: 'data.csv', image: false, host: 9 }, (n) => `[文件 ${n}]`)
+  const rawSent = `run ${histPaste} with ${histFile.label}`
+  tabHist.keepDraft('term-hist-1', rawSent)
+  tabHist.remember('term-hist-1', rawSent)
+  tabHist.keepDraft('term-hist-1', '') // cleared on send
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  assert.equal(localMap.has('corral.u.101.composerDrafts'), false, 'cleared draft + history must not stay in localStorage')
+  assert.ok(sessionMap.has('corral.drafts'), 'history and its paste/attachment stay in sessionStorage')
+  const tabHistReload = await import(toDataUrl(`${draftsBaseJs}\n// hist2`))
+  tabHistReload.draftsFor(101)
+  const recalled = tabHistReload.sentHistory('term-hist-1')[0]
+  assert.equal(recalled, rawSent)
+  const attachRe = /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+(?:-[0-9a-z]+)?\]/g
+  assert.equal(tabHistReload.unsendable(recalled, 9, attachRe, 100000), null, 'recalled attachment must not be marked lost after reload')
+  assert.equal(tabHistReload.expandPastes(recalled, 100000), 'run multi-line secret script body with /home/u/data.csv')
+
+  // Rework #2 logout guard: after sign-out event or account change, pending pagehide does NOT write drafts back.
+  localMap.clear()
+  sessionMap.clear()
+  listeners.clear()
+  const tabLogout = await import(toDataUrl(`${draftsBaseJs}\n// logout1`))
+  storageMod.setStorageUser(101)
+  tabLogout.draftsFor(101)
+  tabLogout.keepDraft('conv-secret', 'must never survive logout')
+  // Another tab signs out: clears user storage and writes corral.authEvent.
+  await storageMod.clearUserStorage(101)
+  localMap.set('corral.authEvent', String(Date.now()))
+  for (const fn of listeners.get('storage') ?? []) fn({ key: 'corral.authEvent' })
+  // Pending pagehide fires on reload — must NOT write back!
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  assert.equal(localMap.has('corral.u.101.composerDrafts'), false, 'pagehide after logout storage event must not resurrect drafts')
+
+  // Even if pagehide fires BEFORE the storage event arrives (raw authEvent changed), save() refuses to write.
+  localMap.clear()
+  sessionMap.clear()
+  listeners.clear()
+  const tabLogoutRace = await import(toDataUrl(`${draftsBaseJs}\n// logout2`))
+  storageMod.setStorageUser(101)
+  tabLogoutRace.draftsFor(101)
+  tabLogoutRace.keepDraft('conv-secret-2', 'race draft')
+  await storageMod.clearUserStorage(101)
+  localMap.set('corral.authEvent', String(Date.now() + 1))
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  assert.equal(localMap.has('corral.u.101.composerDrafts'), false, 'pagehide with changed authEvent must not resurrect drafts')
+
   // Switching account or signing out clears user 101 drafts from memory and storage.
   storageMod.setStorageUser(null)
   draftsTabB.draftsFor(null)
@@ -480,4 +727,4 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true })
 }
 
-console.log('ux12-chat regression tests (25 items): all passed')
+console.log('ux12-chat regression tests (25 items + rework): all passed')

@@ -783,6 +783,32 @@ export function updateQuestionCustomDraft(
   return setQuestionDraft(drafts, index, { selected: cur.selected, text: '' })
 }
 
+export const MAX_OWN_ANSWER_RUNES = 1000
+export const MAX_SECRET_ANSWER_RUNES = 4000
+
+export interface QuestionDraftValidationError {
+  index: number
+  reason: 'too_long'
+}
+
+// Validate every question's custom input against the same rune-length cap
+// enforced by the single-question button (OwnBox: 1000 runes; Codex secret
+// password input: 4000 runes) before total submission.
+export function findInvalidQuestionCustomDraft(
+  questions: readonly { question?: string; header?: string; isSecret?: boolean }[],
+  drafts: QuestionDrafts,
+): QuestionDraftValidationError | null {
+  for (let i = 0; i < questions.length; i++) {
+    const text = getQuestionDraft(drafts, i).text
+    if (!text.trim()) continue
+    const maxRunes = questions[i]?.isSecret ? MAX_SECRET_ANSWER_RUNES : MAX_OWN_ANSWER_RUNES
+    if ([...text].length > maxRunes) {
+      return { index: i, reason: 'too_long' }
+    }
+  }
+  return null
+}
+
 export function isQuestionAnswered(q: StructuredAskQuestion, draft: QuestionAnswerDraft | undefined): boolean {
   if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.selected)) return false
   const text = draft.text.trim()

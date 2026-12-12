@@ -576,8 +576,16 @@ function openPage(url) {
       // A window already showing it comes to the front as it is.
       const same = list.find((c) => path(c) === url.pathname)
       if (same) {
-        // What the address asks for (answering an agent) is passed on.
-        if (url.search) same.postMessage({ t: 'open', url: url.href })
+        const answerErr = url.searchParams.get('answer_err')
+        const onlyAnswerErr = !!answerErr && [...url.searchParams.keys()].every((k) => k === 'answer_err')
+        if (onlyAnswerErr) {
+          // Quick-approval error without a target session: only toast in place so
+          // a conversation currently open on mobile is never switched back to the list.
+          same.postMessage({ t: 'answer_err', code: answerErr })
+        } else if (url.search) {
+          // What the address asks for (answering an agent) is passed on.
+          same.postMessage({ t: 'open', url: url.href })
+        }
         return same.focus()
       }
       // Else a window takes it in place, within the app (asked, as only the

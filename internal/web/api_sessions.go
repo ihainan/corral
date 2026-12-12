@@ -970,12 +970,14 @@ func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// tmuxFocusPaneCommand verifies that pane ($5, validated %<digits>) belongs to
-// the session's bound tmux session ($3, validated $<digits>; or session name $2
-// fallback) and server PID ($4, optional digits) on validated socket ($1), then
-// focuses its window and pane via select-window + select-pane.
+// tmuxFocusPaneCommand verifies that pane ($4, validated %<digits>) belongs to
+// the session's bound tmux session ($2, validated $<digits>) and server PID
+// ($3, required digits) on validated socket ($1), then focuses its window and
+// pane using strictly session-scoped targets ($session:@window and
+// $session:@window.%pane) in one tmux invocation. Never falls back to session
+// name lookup.
 // Exit codes: 0 ("ok"), 11 ("missing"), 12 ("other"), 13 ("failed").
-func tmuxFocusPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
+func tmuxFocusPaneCommand(socketPath, boundID, boundServerPID, pane string) string {
 	if !isValidTmuxSocket(socketPath) {
 		socketPath = ""
 	}
@@ -990,45 +992,31 @@ func tmuxFocusPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane st
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset TMUX TMUX_PANE
-tsock=$1 name=$2 sidwant=$3 pidwant=$4 pane=$5
+tsock=$1 sidwant=$2 pidwant=$3 pane=$4
+[ -n "$sidwant" ] && [ -n "$pidwant" ] || { echo other; exit 12; }
 [ -n "$pane" ] || { echo missing; exit 11; }
 ` + tmuxCmdHelperSh + `
 command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }
-want=$sidwant
-if [ -z "$want" ] && [ -n "$name" ]; then
-  us=$(printf '\037')
-  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
-  while IFS= read -r line; do
-    case "$line" in
-      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { want="$id"; break; } ;;
-      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { want="$id"; break; } ;;
-    esac
-  done <<EOF
-$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
-EOF
+spid=$(tcmd display-message -p -t "$sidwant" '#{pid}' 2>/dev/null | head -c 64 | tr -d '\n')
+[ -n "$spid" ] || { echo missing; exit 11; }
+[ "$spid" = "$pidwant" ] || { echo other; exit 12; }
+gwin=$(tcmd list-panes -s -t "$sidwant" -F '#{pane_id} #{window_id}' 2>/dev/null | awk -v p="$pane" '$1 == p { print $2; exit }')
+if [ -z "$gwin" ]; then
+  if tcmd display-message -p -t "$pane" '#{pane_id}' >/dev/null 2>&1; then
+    echo other; exit 12
+  fi
+  echo missing; exit 11
 fi
-[ -n "$want" ] || { echo missing; exit 11; }
-info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{window_id}' 2>/dev/null | head -c 400 | tr -d '\n')
-[ -n "$info" ] || { echo missing; exit 11; }
-gpid=${info%% *}; rest=${info#* }
-gsid=${rest%% *}; rest=${rest#* }
-gpane=${rest%% *}; gwin=${rest#* }
-if [ "$gpane" != "$pane" ] || [ -z "$gwin" ]; then
-  echo other; exit 12
-fi
-if [ -n "$pidwant" ] && [ "$gpid" != "$pidwant" ]; then
-  echo other; exit 12
-fi
-if [ "$gsid" != "$want" ]; then
-  echo other; exit 12
-fi
-tcmd select-window -t "$gwin" >/dev/null 2>&1 || { echo failed; exit 13; }
-tcmd select-pane -t "$pane" >/dev/null 2>&1 || { echo failed; exit 13; }
+case "$gwin" in
+  @[0-9]*)
+    case "${gwin#@}" in *[!0-9]*) echo other; exit 12 ;; esac ;;
+  *) echo other; exit 12 ;;
+esac
+tcmd select-window -t "$sidwant:$gwin" \; select-pane -t "$sidwant:$gwin.$pane" >/dev/null 2>&1 || { echo failed; exit 13; }
 echo ok
 `
 	return "sh -c " + sshx.QuoteShell(script) + " corral " +
 		sshx.QuoteShell(socketPath) + " " +
-		sshx.QuoteShell(tmuxName) + " " +
 		sshx.QuoteShell(boundID) + " " +
 		sshx.QuoteShell(boundServerPID) + " " +
 		sshx.QuoteShell(pane)
@@ -1066,7 +1054,17 @@ func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	id := s.ensureTmuxTarget(ctx, sess)
-	res, err := sshx.Exec(ctx, sess.Client(), tmuxFocusPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, b.Pane), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if id.SessionID != "" && id.ServerPID == "" {
+		bctx, bcancel := context.WithTimeout(ctx, 4*time.Second)
+		s.bindTmuxSessionIDOnAttach(bctx, sess)
+		bcancel()
+		id = tmuxTargetOf(sess)
+	}
+	if !tmuxSessionIDRE.MatchString(id.SessionID) || !isDigits(id.ServerPID) {
+		writeError(w, http.StatusConflict, "tmux_unbound", "could not verify tmux session binding")
+		return
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), tmuxFocusPaneCommand(id.SocketPath, id.SessionID, id.ServerPID, b.Pane), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
 			writeSSHChannelsBusy(w)

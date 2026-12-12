@@ -42,11 +42,12 @@ export function classifyMissingAgentView(opts: MissingAgentViewInput): MissingAg
   if (onPhoneList) {
     return 'empty_sessions'
   }
+  const hasTarget = opts.isFocused ? opts.hasPick : opts.hasFrontTab
+  if (hasTarget && opts.pickedSessionState === 'reconnecting' && !opts.closedLocally) {
+    return 'reconnecting'
+  }
   if (!opts.isFocused) {
     return opts.nonFocusedEnded && opts.hasFrontTab ? 'ended' : 'waiting'
-  }
-  if (opts.hasPick && opts.pickedSessionState === 'reconnecting' && !opts.closedLocally) {
-    return 'reconnecting'
   }
   if (opts.waiting) return 'waiting'
   if (opts.holding) return 'holding'

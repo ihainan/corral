@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { forgetConversations } from './terminal/conversation'
 import { appBadge, applySessionStatePush, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
-import { clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
+import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
@@ -45,7 +45,6 @@ interface Session {
 }
 
 const SessionCtx = createContext<Session>(null!)
-const AUTH_EVENT = 'corral.authEvent'
 export const useSession = () => useContext(SessionCtx)
 
 // The service worker keeps alerts (their text) to put them in order: it is
@@ -104,7 +103,13 @@ export function App() {
     setBoot((prev) => (prev ? { ...prev, ...p } : prev))
   }, [])
   useEffect(() => {
-    const onStorage = (e: StorageEvent) => e.key === AUTH_EVENT && reloadPage()
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === AUTH_EVENT) {
+        draftsFor(null)
+        setStorageUser(null)
+        reloadPage()
+      }
+    }
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
   }, [])

@@ -6863,6 +6863,10 @@ type convoPressBody struct {
 	Fill bool `json:"fill"`
 	// Queue: (a message to Codex) queued after its turn, not into it.
 	Queue bool `json:"queue"`
+	// QueueIfBusy: (a message to Codex) decide at send time from Codex's live
+	// screen whether it is currently working; if busy, queue via Tab instead of
+	// steering with Enter. Ignored for other agents.
+	QueueIfBusy bool `json:"queue_if_busy"`
 	// Immediate: (a message to Antigravity CLI) submitted with Alt+M to
 	// bypass queuing and join the current turn right away.
 	Immediate bool `json:"immediate"`
@@ -7688,6 +7692,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	}()
 	ended.Add(1)
 	gate := ""
+	codexQueueNow := false
 	menuWant := ""
 	semLogPath := ""
 	semPromptKind := ""
@@ -8222,6 +8227,21 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeError(w, http.StatusConflict, "draft", "its input holds words typed in the terminal")
 				return
 			}
+			if what == "send" && b.QueueIfBusy && !b.Queue {
+				codexQueueNow = codexScreenWorking(plain)
+			}
+		} else if what == "send" && b.QueueIfBusy && !b.Queue {
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if st := s.convos.peek(convoStateKey(sess, b.Pane)); st != nil {
+				st.mu.Lock()
+				codexQueueNow = st.status == "busy"
+				st.mu.Unlock()
+			}
 		}
 		gate = "cfree" // (likewise: typed into its approval, the Enter would answer it)
 	case front.agent == "opencode" && front.ocService && what == "send":
@@ -8455,6 +8475,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		lenSpec = strconv.Itoa(len(text)) + "!"
 		press = nil
 	}
+	codexQueued := false
 	if what == "send" && front.agent == "codex" {
 		// (Its pictures' paths each pasted on its own: Codex takes them for pictures — plans/4-codex-images.md.)
 		parts := codexPasteParts(text)
@@ -8466,7 +8487,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			lenSpec = strings.Join(ns, "+")
 			press = nil
 		}
-		if b.Queue {
+		codexQueued = b.Queue || codexQueueNow
+		if codexQueued {
 			// (Queued after its turn: Tab, not Enter — Enter while it works goes into it.)
 			base := strconv.Itoa(len(text))
 			if parts != nil {
@@ -8753,7 +8775,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		scancel()
 		writeJSON(w, http.StatusOK, out)
 	case outcome == "typed":
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "in_box": inBox})
+		resp := map[string]any{"ok": true, "in_box": inBox}
+		if codexQueued {
+			resp["queued"] = true
+		}
+		writeJSON(w, http.StatusOK, resp)
 	case reason == "corrald_unknown_result":
 		writeCorraldUnknownResult(w)
 	case reason == "ssh_channels_busy":

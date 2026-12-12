@@ -15,7 +15,7 @@ import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
 import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { consumeAlertAnswerError, heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
+import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
@@ -99,7 +99,7 @@ import { agentKey, sessionWhich } from '../terminal/sessionName'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
-import { useDictation } from '../speech/useDictation'
+import { hasActiveUnsavedDictation, useDictation } from '../speech/useDictation'
 import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
 import { DictationBar } from '../speech/DictationBar'
@@ -717,7 +717,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
   const unsure = !!pickedSession && summaryMissing(pickedSession)
-  const kept = !picked && pick && unsure && lastCur.current?.s.id === pick.s && (lastCur.current.pane ?? '') === (pick.pane ?? '') && !gone.has(lastCur.current.key) ? lastCur.current : undefined
+  const kept =
+    !picked && pick && unsure && lastCur.current?.s.id === pick.s && (lastCur.current.pane ?? '') === (pick.pane ?? '') && !gone.has(lastCur.current.key)
+      ? pickedSession
+        ? { ...lastCur.current, s: pickedSession }
+        : lastCur.current
+      : undefined
   // (None seen yet, as opened from an address while the summary is missing:
   // waited for a while, rather than another shown in its place, and made the pick.)
   const [gaveUp, setGaveUp] = useState(false)
@@ -984,7 +989,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   // Close one or more tabs (their agents go on): closing the last tab of a
   // split group collapses back to single-pane mode automatically.
-  const closeTabs = (ids: ReadonlySet<string>) => {
+  const [dictationLeaveAction, setDictationLeaveAction] = useState<(() => void) | null>(null)
+  const guardDictationUnmount = (proceed: () => void) => {
+    if (hasActiveUnsavedDictation()) {
+      setDictationLeaveAction(() => proceed)
+      return
+    }
+    proceed()
+  }
+  const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
     setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
@@ -997,6 +1010,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
       syncPickToTab(nextFront)
     }
+  }
+  const closeTabs = (ids: ReadonlySet<string>) => {
+    const ws = workspaceRef.current
+    const unmountsVisibleChat = ws.groups.some((g) => !!g.front && ids.has(g.front))
+    if (unmountsVisibleChat && hasActiveUnsavedDictation()) {
+      guardDictationUnmount(() => closeTabsNow(ids))
+      return
+    }
+    closeTabsNow(ids)
   }
   // An agent actively closed by the user in Corral (sidebar menu, header menu,
   // or terminal shortcut): close its tab directly (same as clicking × on the
@@ -1252,9 +1274,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [arriving, entries])
   // Back to the list: back the ladder where it came from it, else in place.
   const toList = () => {
-    if (fromList()) return history.back()
-    setScreen('list')
-    navigate('/agents', true)
+    guardDictationUnmount(() => {
+      if (fromList()) return history.back()
+      setScreen('list')
+      navigate('/agents', true)
+    })
   }
   // Shown without being picked (none was, its session ended, an address
   // named one gone): it is the pick from now on, so the list's order
@@ -1360,16 +1384,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       () => toast(t('push.needsHomeScreen')),
     )
   }, [active, hasNeedsAgent, toast])
-  // Surface quick-approval failure reason passed back from the service worker (?answer_err=...).
+  // Surface quick-approval failure reason passed back from the service worker (?answer_err=... or answer_err message).
   useEffect(() => {
     const check = () => {
       const errKey = consumeAlertAnswerError()
       if (errKey) toast(t(errKey), true)
     }
     check()
+    const offErr = onAlertAnswerError((errKey) => toast(t(errKey), true))
     const offOpen = onOpenRequest(check)
     const offNav = onNavigate(check)
     return () => {
+      offErr()
       offOpen()
       offNav()
     }
@@ -1487,11 +1513,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   // What each tab says: its agent's name, program and state as the list has them; one gone, as it was last.
   const summariesMissing = !!sessions?.some(summaryMissing)
+  const sessionById = new Map((sessions ?? []).map((x) => [x.id, x]))
+  const isTabReconnecting = (x: AgentTab) => sessionById.get(x.s)?.state === 'reconnecting' && !gone.has(x.key)
   // A tab's agent not in the list said ended only once it has been missing a
   // while (a gateway restarting lists none for a moment: review of 11-25).
   const missingSince = useRef(new Map<string, number>())
   const [missTick, setMissTick] = useState(0)
-  const missingKeys = sessions && !summariesMissing ? tabs.filter((x) => !entries.some((e) => e.key === x.key)).map((x) => x.key) : []
+  const missingKeys = sessions && !summariesMissing ? tabs.filter((x) => !entries.some((e) => e.key === x.key) && !isTabReconnecting(x)).map((x) => x.key) : []
   const missingSig = missingKeys.join('\n')
   useEffect(() => {
     const m = missingSince.current
@@ -1647,14 +1675,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               return { mark: resolveAgentDisplayStatus({ status: 'unknown', cmds: mergedCmds, tasks: mergedTasks, reconnecting: e.s.state === 'reconnecting' }).mark }
             })()
           : { mark: '' }
+    const tabReconnecting = !e && isTabReconnecting(x)
     return {
       tab: x,
       title: title || t('nav.agents'),
       program: r?.a.agent ?? (isArrivingTab ? arriving.kind : undefined) ?? x.program,
       status,
-      mark: tabDisplay.mark,
+      mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
       bgNote: tabDisplay.bgNote,
-      ended: isArrivingTab ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
+      ended: isArrivingTab || tabReconnecting ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
       address: chatAddress(x),
     }
   }
@@ -2219,21 +2248,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           },
         ].slice(-5),
       )
-      const queueCodex = isBusy && pinnedBind.agent === 'codex'
       try {
         const r = await postConversationSend({
           sessionId: entry.s.id,
           bind: pinnedBind,
           text: prepared.text,
-          queue: queueCodex,
+          queueIfBusy: true,
           timeoutMs: SEND_MS,
         })
         if (authGen() !== account) {
           drop()
           return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
         }
-        mark({ state: 'waiting', ...(queueCodex ? { queued: true } : {}) })
-        return { ok: true, status: isBusy ? 'queued' : 'sent', inBox: r?.in_box }
+        const codexQueued = pinnedBind.agent === 'codex' && !!r?.queued
+        mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
+        const wasQueued = pinnedBind.agent === 'codex' ? codexQueued : isBusy
+        return { ok: true, status: wasQueued ? 'queued' : 'sent', inBox: r?.in_box }
       } catch (e) {
         if (authGen() !== account) {
           drop()
@@ -2280,6 +2310,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         />
       )
     }
+    const gSession = isFocused ? pickedSession : gFrontTab ? sessionById.get(gFrontTab.s) : undefined
+    const gClosedLocally = isFocused ? !!pick && gone.has(keyOf(pick) ?? '') : !!gFrontTab && gone.has(gFrontTab.key)
     const missingKind = classifyMissingAgentView({
       sessionsLoaded: sessions !== null,
       initialFailed: failed,
@@ -2291,12 +2323,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       hasFrontTab: !!gFrontTab,
       hadTabs: hadTabs.current,
       hasAnyEntries: entries.length > 0,
-      pickedSessionState: pickedSession?.state,
-      pickedSessionSummaryMissing: pickedSession ? summaryMissing(pickedSession) : undefined,
+      pickedSessionState: gSession?.state,
+      pickedSessionSummaryMissing: gSession ? summaryMissing(gSession) : undefined,
       waiting,
       holding,
       gaveUp,
-      closedLocally: !!pick && gone.has(keyOf(pick) ?? ''),
+      closedLocally: gClosedLocally,
       nonFocusedEnded: !!gView?.ended,
     })
     const backToPhoneList = () => {
@@ -2319,7 +2351,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     if (missingKind === 'reconnecting') {
-      const reconnectSid = pick?.s
+      const reconnectSid = isFocused ? pick?.s : gFrontTab?.s
       return (
         <div className="agents-chat-empty">
           <p>{t('agents.reconnectingRestoring')}</p>
@@ -2927,6 +2959,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setInstallHerdrHost(null)}
         />
       )}
+      {dictationLeaveAction && (
+        <Confirm
+          title={t('speech.leaveConfirmTitle')}
+          body={t('speech.leaveConfirmBody')}
+          confirm={t('speech.leaveConfirmAction')}
+          danger
+          onConfirm={() => {
+            const run = dictationLeaveAction
+            setDictationLeaveAction(null)
+            run()
+          }}
+          onClose={() => setDictationLeaveAction(null)}
+        />
+      )}
       {fallbackRenaming && <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />}
       {fallbackClosing?.row && (
         <Confirm
@@ -3453,16 +3499,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (codeHost) refreshCode([codeHost])
   }, [codeHost, refreshCode])
   const sid = cur.s.id
-  const herdr = cur.s.persistence === 'herdr'
+  const latestSession = all.find((x) => x.id === sid) ?? cur.s
+  const herdr = latestSession.persistence === 'herdr'
   const convo = useConversation(sid, active, cur.pane, cur.s.host_id)
-  const prevSessionState = useRef(cur.s.state)
+  const prevSessionState = useRef(latestSession.state)
   useEffect(() => {
     const was = prevSessionState.current
-    prevSessionState.current = cur.s.state
-    if (was === 'reconnecting' && cur.s.state === 'running') {
+    prevSessionState.current = latestSession.state
+    if (was === 'reconnecting' && latestSession.state === 'running') {
       convo.refresh()
     }
-  }, [cur.s.state, convo])
+  }, [latestSession.state, convo])
   const [diagHost, setDiagHost] = useState<Host | null>(null)
   const wantConvoDiag = active && convo.status === 'none' && (convo.reason === 'unsupported' || convo.reason === 'no_reader') && cur.s.host_id > 0
   useEffect(() => {
@@ -3594,7 +3641,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // and watched tmux) and the live conversation; an unwatched legacy tmux pane
   // falls back to its process file / log.
   const agent = useMemo((): ConvoAgent | null => {
-    const sessReconnecting = cur.s.state === 'reconnecting' || undefined
+    const sessReconnecting = latestSession.state === 'reconnecting' || undefined
     if (!row || !reconciled) {
       if (!herdr) {
         if (!convo.bind) return null
@@ -3687,8 +3734,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row) ?? tmuxFallbackCmds, endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: rowUnavailable })
     const failed = failedOf(row, viewStatus)
-    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [cur.s.host_id, cur.s.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     if (!agent) {
@@ -3746,7 +3793,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             : undefined
         return { mark: d.mark, bgNote }
       })()
-    : { mark: resolveAgentDisplayStatus({ status: liveRowStatus, cmds: agent?.cmds ?? tmuxBgOf(cur).cmds, tasks: agent?.tasks, reconnecting: cur.s.state === 'reconnecting' }).mark, bgNote: undefined }
+    : { mark: resolveAgentDisplayStatus({ status: liveRowStatus, cmds: agent?.cmds ?? tmuxBgOf(cur).cmds, tasks: agent?.tasks, reconnecting: latestSession.state === 'reconnecting' }).mark, bgNote: undefined }
   useEffect(() => {
     if (!onLiveMark) return
     if (!active) {
@@ -5370,7 +5417,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
   const blockerMsg = activeBlocker ? t(composerBlockKey(activeBlocker.reason)) : null
-  const hostReconnecting = cur.s.state === 'reconnecting'
+  const hostReconnecting = latestSession.state === 'reconnecting'
   const blocked = hostReconnecting
     ? t('agents.reconnectingSendBlocked')
     : agent?.other
@@ -5506,12 +5553,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
     }
 
-    const effectiveQueue = queue || (!!opts?.queueIfBusy && isWorkingNow && b.agent === 'codex')
     return postConversationSend({
       sessionId: sid,
       bind: b,
       text,
-      queue: effectiveQueue,
+      queue,
+      queueIfBusy: opts?.queueIfBusy,
       timeoutMs: SEND_MS,
     })
       .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
@@ -5524,11 +5571,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         recentInterruptRef.current = null
         setRecentInterrupt(null)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
-        mark({ state: 'waiting', ...(effectiveQueue && b.agent === 'codex' ? { queued: true } : {}) })
+        const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
+        mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
         const outcome: ConversationSendOutcome = {
           ok: true,
-          status: isWorkingNow || (effectiveQueue && b.agent === 'codex') ? 'queued' : 'sent',
+          status: b.agent === 'codex' ? (codexQueued ? 'queued' : 'sent') : isWorkingNow ? 'queued' : 'sent',
           inBox: r?.in_box,
         }
         // Claude Code "send now" with text: only after the message is confirmed
@@ -5852,9 +5900,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               dictation.toggle()
               return
             }
-            if (e.key === 'Escape' && dictation.busy) {
+            if (e.key === 'Escape' && dictation.handleEscape()) {
               e.preventDefault()
-              dictation.cancel()
               return
             }
             if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !draft && suggestion) {
@@ -6679,10 +6726,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convo={shownConvo}
       diagHint={convoDiagHint}
       hostReconnect={
-        cur.s.state === 'reconnecting'
+        latestSession.state === 'reconnecting'
           ? {
-              attempt: cur.s.reconnect_attempt ?? 1,
-              nextRetryAt: cur.s.next_retry_at ?? 0,
+              attempt: latestSession.reconnect_attempt ?? 1,
+              nextRetryAt: latestSession.next_retry_at ?? 0,
               onRetryNow: async () => {
                 try {
                   await api('POST', `/api/sessions/${sid}/reconnect`)
