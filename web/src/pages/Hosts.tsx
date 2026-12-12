@@ -1,30 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  BookOpen,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  CircleHelp,
   CircleStop,
   Code2,
+  Command,
   Eye,
+  FolderOpen,
   MoreHorizontal,
   Pencil,
   Plus,
   Search,
   Server,
   SquareTerminal,
+  Stethoscope,
   Trash2,
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { api, authGen, isActiveSessionState, type Host, type SessionInfo, type SharedSession } from '../api'
+import { api, authGen, isActiveSessionState, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
 import { joinClause, joinLabel, relTime, t } from '../i18n'
-import { navigate } from '../router'
+import { navigate, onNavigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
+import { GettingStartedCard } from '../components/GettingStartedCard'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { hostExperienceLevel, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { computeOnboardingChecklist, sessionListHasAgents } from '../terminal/onboardingLogic'
+import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushState } from '../push'
+import { isDesktopSettings, openSettingsModal } from './Settings'
 import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
@@ -35,7 +45,7 @@ import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRe
 import { sessionWhich } from '../terminal/sessionName'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { local } from '../storage'
-import { usePrefs } from '../prefs'
+import { setPrefs, usePrefs } from '../prefs'
 import { useCoarse } from '../workbench'
 import {
   buildCloseSessionConfirmSub,
@@ -51,6 +61,7 @@ import {
   hostDisambiguationText,
   newSessionChoiceForHost,
   newSessionLabelKey,
+  pickSessionForHostFiles,
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
@@ -70,7 +81,7 @@ type RowMenuState = {
 }
 
 export function HostsPage() {
-  usePrefs()
+  const prefs = usePrefs()
   const [hosts, setHosts] = useState<Host[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [sessions, setSessions] = useState<SessionInfo[]>([])
@@ -80,6 +91,11 @@ export function HostsPage() {
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
   const [draggingSwipeId, setDraggingSwipeId] = useState<string | null>(null)
+  const [pushEnabled, setPushEnabled] = useState(false)
+  const [guideForceOpen, setGuideForceOpen] = useState(
+    () => typeof location !== 'undefined' && new URLSearchParams(location.search).get('guide') === '1',
+  )
+  const [onboardingInstallHost, setOnboardingInstallHost] = useState<Host | null>(null)
 
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
@@ -217,11 +233,52 @@ export function HostsPage() {
     setOpenSwipeId(id)
   }, [])
 
-  const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
+  const pendingFilesHostId = useRef<number | null>(null)
+  const { connect: rawConnect, busyHost, dialogs } = useConnect((s) => {
+    const openFiles = pendingFilesHostId.current === s.host_id
+    pendingFilesHostId.current = null
+    navigate(openFiles ? `/t/${s.id}?files=1` : '/t/' + s.id)
+  })
+  const connect = useCallback(
+    (h: Host, choice?: OpenChoice) => {
+      pendingFilesHostId.current = null
+      rawConnect(h, choice)
+    },
+    [rawConnect],
+  )
   const toast = useToast()
   const [highlightedHostId, setHighlightedHostId] = useState<number | null>(null)
   const connectRef = useRef(connect)
   connectRef.current = connect
+
+  useEffect(() => {
+    const syncGuideParam = () => {
+      if (new URLSearchParams(location.search).get('guide') === '1') {
+        setGuideForceOpen(true)
+      }
+    }
+    syncGuideParam()
+    return onNavigate(syncGuideParam)
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const checkPush = () => {
+      void Promise.all([
+        pushState().catch(() => 'unsupported' as const),
+        api<{ devices?: unknown[]; webhook_configured?: boolean }>('GET', '/api/push').catch(() => null),
+      ]).then(([st, info]) => {
+        if (!active) return
+        setPushEnabled(st === 'on' || (info?.devices?.length ?? 0) > 0 || !!info?.webhook_configured)
+      })
+    }
+    checkPush()
+    window.addEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
+    return () => {
+      active = false
+      window.removeEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
+    }
+  }, [])
   useEffect(() => {
     const added = consumeJustAddedHost()
     const hostKeyNotPinned = consumeJustAddedHostKeyNotPinned()
@@ -326,11 +383,31 @@ export function HostsPage() {
   const showMoreBtn = useMedia(MORE_BTN_QUERY)
   const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
 
+  const browseFiles = useCallback(
+    (h: Host) => {
+      const existing = pickSessionForHostFiles(h.id, running)
+      if (existing) {
+        navigate(`/t/${existing.id}?files=1`)
+        return
+      }
+      pendingFilesHostId.current = h.id
+      rawConnect(h)
+    },
+    [running, rawConnect],
+  )
+
   const hostMenuItems = (h: Host, returnFocus?: () => HTMLElement | null): MenuItem[] => {
     const newChoice = newSessionChoiceForHost(h)
     const items: (MenuItem | null)[] = [
       { label: t('hosts.openMenu'), icon: <SquareTerminal size={16} />, onSelect: () => connect(h) },
       { label: t(newSessionLabelKey(newChoice)), icon: <Plus size={16} />, onSelect: () => connect(h, newChoice) },
+      { label: t('hosts.browseFiles'), icon: <FolderOpen size={16} />, onSelect: () => browseFiles(h) },
+      {
+        label: t('hosts.readinessCheck'),
+        icon: <Stethoscope size={16} />,
+        href: `/hosts/${h.id}/diagnostics`,
+        onSelect: () => navigate(`/hosts/${h.id}/diagnostics`),
+      },
       {
         label: t('common.edit'),
         icon: <Pencil size={16} />,
@@ -353,6 +430,61 @@ export function HostsPage() {
     ]
     return items.filter(Boolean) as MenuItem[]
   }
+
+  const onboardingModel = useMemo(
+    () =>
+      computeOnboardingChecklist({
+        hosts,
+        sessions: running,
+        hasAgents: sessionListHasAgents(running),
+        pushEnabled,
+        dismissed: prefs.onboardingDismissed,
+        forceShow: guideForceOpen,
+        gatewayHerdrAvailable: boot.herdr_install !== false,
+      }),
+    [hosts, running, pushEnabled, prefs.onboardingDismissed, guideForceOpen, boot.herdr_install],
+  )
+
+  const hideOnboarding = useCallback(() => {
+    setGuideForceOpen(false)
+    setPrefs({ onboardingDismissed: true })
+    if (typeof location !== 'undefined' && new URLSearchParams(location.search).get('guide') === '1') {
+      const u = new URL(location.href)
+      u.searchParams.delete('guide')
+      history.replaceState(history.state, '', u.pathname + u.search + u.hash)
+    }
+  }, [])
+
+  const reopenOnboarding = useCallback(() => {
+    setGuideForceOpen(true)
+    if (prefs.onboardingDismissed) setPrefs({ onboardingDismissed: false })
+  }, [prefs.onboardingDismissed])
+
+  const openHelpTarget = useCallback((cat: 'general', sub: 'shortcuts' | 'about') => {
+    if (isDesktopSettings()) openSettingsModal(cat)
+    else navigate(`/settings/${cat}/${sub}`)
+  }, [])
+
+  const helpMenuItems = useCallback(
+    (): MenuItem[] => [
+      {
+        label: t('onboarding.reopen'),
+        icon: <BookOpen size={16} />,
+        onSelect: reopenOnboarding,
+      },
+      {
+        label: t('settings.sub.shortcuts'),
+        icon: <Command size={16} />,
+        onSelect: () => openHelpTarget('general', 'shortcuts'),
+      },
+      {
+        label: t('settings.about.docs'),
+        icon: <CircleHelp size={16} />,
+        onSelect: () => openHelpTarget('general', 'about'),
+      },
+    ],
+    [reopenOnboarding, openHelpTarget],
+  )
 
   const hostTierCtx = (h: Host): AccessTierContext => ({
     hostId: h.id,
@@ -432,9 +564,28 @@ export function HostsPage() {
           <div className="page-head hosts-head-inner">
             <h1>{t('hosts.title')}</h1>
             <div className="spacer" />
-            <AppLink className="hosts-add-btn" href="/hosts/new" aria-label={t('hosts.add')} title={t('hosts.add')}>
-              <Plus size={22} strokeWidth={1.75} aria-hidden="true" />
-            </AppLink>
+            <div className="hosts-head-acts">
+              <Menu
+                label={t('hosts.helpMenu')}
+                items={helpMenuItems}
+                button={(open, toggle) => (
+                  <button
+                    type="button"
+                    className="hosts-help-btn"
+                    aria-label={t('hosts.helpMenu')}
+                    title={t('hosts.helpMenu')}
+                    aria-expanded={open}
+                    aria-haspopup="menu"
+                    onClick={toggle}
+                  >
+                    <CircleHelp size={20} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                )}
+              />
+              <AppLink className="hosts-add-btn" href="/hosts/new" aria-label={t('hosts.add')} title={t('hosts.add')}>
+                <Plus size={22} strokeWidth={1.75} aria-hidden="true" />
+              </AppLink>
+            </div>
           </div>
         </header>
 
@@ -514,7 +665,26 @@ export function HostsPage() {
 
           {empty && showSharedSection && sharedSection}
 
-          {empty && (
+          {onboardingModel.visible && !hasSearch && (
+            <GettingStartedCard
+              model={onboardingModel}
+              busy={busyHost !== null}
+              onOpenSession={(hostId, sessionKind) => {
+                const target = hosts?.find((h) => h.id === hostId)
+                if (!target) return
+                if (sessionKind === 'herdr') connect(target, { kind: 'herdr_new' })
+                else if (sessionKind === 'tmux') connect(target, { kind: 'tmux_new' })
+                else connect(target)
+              }}
+              onInstallHerdr={(hostId) => {
+                const target = hosts?.find((h) => h.id === hostId)
+                if (target) setOnboardingInstallHost(target)
+              }}
+              onHide={hideOnboarding}
+            />
+          )}
+
+          {empty && !onboardingModel.visible && (
             <section className="hosts-empty" aria-labelledby="hosts-empty-title">
               <div className="hosts-empty-card">
                 <Server className="hosts-empty-icon" size={22} strokeWidth={1.75} aria-hidden="true" />
@@ -522,8 +692,11 @@ export function HostsPage() {
                 <p>{t('hosts.empty.short')}</p>
                 <AppLink className="btn btn-primary" href="/hosts/new">
                   <Plus size={16} aria-hidden="true" />
-                  {t('hosts.add')}
+                  {t('hosts.addFirst')}
                 </AppLink>
+                <button type="button" className="link-btn onboarding-reopen-link" onClick={reopenOnboarding}>
+                  {t('onboarding.reopen')}
+                </button>
               </div>
             </section>
           )}
@@ -610,6 +783,21 @@ export function HostsPage() {
       {confirm}
       {dialogs}
       {code.dialog}
+      {onboardingInstallHost && (
+        <HerdrInstallDialog
+          hostId={onboardingInstallHost.id}
+          hostName={onboardingInstallHost.name}
+          auth={onboardingInstallHost.auth}
+          hostTarget={`${onboardingInstallHost.username}@${onboardingInstallHost.address}`}
+          onInstalled={(st) => applyHostUpdate(onboardingInstallHost.id, st.host)}
+          onOpenHerdr={() => {
+            const target = onboardingInstallHost
+            setOnboardingInstallHost(null)
+            connect(target, { kind: 'herdr_new' })
+          }}
+          onClose={() => setOnboardingInstallHost(null)}
+        />
+      )}
     </>
   )
 }

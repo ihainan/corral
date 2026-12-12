@@ -318,6 +318,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'confirmLeave', cat: 'general', sub: 'advanced', labelKey: 'settings.confirmLeave', keywords: 'confirm leave close refresh tab cmd+w ctrl+w 关闭 刷新 确认 离开 误关' },
   { id: 'version', cat: 'general', sub: 'about', labelKey: 'settings.about.version', keywords: 'version commit build release about info 版本 版本号 提交号 构建 关于' },
   { id: 'notices', cat: 'general', sub: 'about', labelKey: 'settings.notices', keywords: 'third party notices license open source about 第三方声明 关于 开源 许可' },
+  { id: 'onboardingGuide', cat: 'general', sub: 'about', labelKey: 'onboarding.reopen', keywords: 'getting started onboarding guide checklist help 开始使用 清单 引导 帮助' },
 
   // Chat
   { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行' },
