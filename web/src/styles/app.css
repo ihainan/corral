@@ -3693,11 +3693,12 @@ details.adv > .form { margin-top: 16px; }
 .admin-sessions-table .admin-col-when { width: 16%; }
 .admin-sessions-table .admin-col-action { width: 116px; text-align: right; }
 
-.admin-invites-table .admin-col-note { width: 20%; }
-.admin-invites-table .admin-col-role { width: 10%; }
-.admin-invites-table .admin-col-creator { width: 14%; }
-.admin-invites-table .admin-col-when { width: 15%; }
-.admin-invites-table .admin-col-status { width: 12%; }
+.admin-invites-table .admin-col-note { width: 18%; }
+.admin-invites-table .admin-col-role { width: 9%; }
+.admin-invites-table .admin-col-creator { width: 12%; }
+.admin-invites-table .admin-col-when { width: 13%; }
+.admin-invites-table .admin-col-status { width: 10%; }
+.admin-invites-table .admin-col-used { width: 15%; }
 .admin-invites-table .admin-col-action { width: 92px; text-align: right; }
 
 .admin-desk-table td.admin-col-action,
@@ -3949,6 +3950,25 @@ details.adv > .form { margin-top: 16px; }
   margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600;
   color: var(--fg); overflow-wrap: anywhere;
 }
+.admin-sys-sso-fail {
+  margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: var(--r); background: var(--bg-subtle);
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+}
+.admin-sys-sso-fail-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: var(--fs-note); line-height: var(--lh-note);
+}
+.admin-sys-sso-fail-title { font-weight: 600; color: var(--fg); }
+.admin-sys-sso-fail-reason {
+  margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.admin-sys-sso-fail-detail {
+  margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+.toast-link { flex: none; white-space: nowrap; }
 
 .admin-sys-list {
   display: flex; flex-direction: column; min-width: 0;

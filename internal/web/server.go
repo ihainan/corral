@@ -173,6 +173,9 @@ type Server struct {
 
 	restores            restorer         // sessions open before the restart, being opened again (restore.go)
 	reconnects          reconnectManager // per-host continuous reconnect loops for dropped mux sessions (reconnect.go)
+
+	ssoFailureMu   sync.Mutex
+	ssoLastFailure *ssoFailureView // latest single sign-on failure for admin troubleshooting (in memory only)
 	loginRevokeMu       sync.RWMutex     // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
@@ -382,6 +385,7 @@ func (s *Server) registerRoutes() {
 	// Public
 	s.handle("GET /api/bootstrap", Public, s.apiBootstrap)
 	s.handle("POST /api/setup", Public, s.apiSetup)
+	s.handle("POST /api/setup/oidc", Public, s.apiSetupOIDC)
 	s.handle("POST /api/login", Public, s.apiLogin)
 	s.handle("POST /api/login/code", Public, s.apiLoginMFA)
 	s.handle("GET /api/auth/oidc/start", Public, s.apiOIDCStart)

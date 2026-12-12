@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:73a5363355f1 -->
+<!-- i18n-source: docs/operations.md sha256:93d0431e507a -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -144,7 +144,7 @@ docker start corral
 
 - **非交互式 `PATH`**：列出宿主机复用器会话时，Corral 会搜索 `$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH`（查找 `herdr` 时还会检查 `$HOME/.cargo/bin`）。若 `tmux` 或 `herdr` 安装在其他路径，请软链接至 `~/.local/bin` 或 `/usr/local/bin`。
 - **`herdr` 最低版本**：Corral 要求 `herdr >= 0.9.5`，且 `herdr session list --json` 须输出合法 JSON。可在目标主机执行 `herdr --version` 与 `herdr session list --json` 验证。
-- **`tmux` 命名与套接字限制**：Corral 仅对默认 `tmux` 服务器套接字执行 `tmux -u list-sessions`（不发现 `-L` 或 `-S` 自定义套接字）。名称不匹配 `^[A-Za-z0-9_-]{1,64}$`（例如含空格、`.` 或 `:`）的会话会被跳过，且最多列出 100 个会话。
+- **`tmux` 命名与套接字说明**：Corral 默认对默认 `tmux` 服务器套接字执行 `tmux -u list-sessions`；若在主机的高级设置中配置了自定义 `tmux` 套接字（`-L <名称>` 或 `-S <路径>`），则改查该自定义套接字。现有会话名称只要是合法 UTF-8、长度不超过 256 字节且不含控制字符（允许空格、`.`、`:` 与非 ASCII 字符）都会完整列出（通过 Corral 新建或重命名会话时额外禁止 `#` 与末尾 `;`）。若会话运行在自定义 `tmux` 套接字上，请在主机高级设置中填写对应套接字。
 - **OpenSSH `MaxSessions` 耗尽**：Corral 默认将每条 SSH 连接的并发 `"session"` 通道上限设为 `CORRAL_SSH_MAX_SESSIONS=9`（比 OpenSSH 默认 `MaxSessions 10` 留 1 个余量）。若目标主机在 `sshd_config` 中调低了 `MaxSessions`，探测或命令执行可能失败；请调低 `CORRAL_SSH_MAX_SESSIONS`（最小值 `4`）或调高目标主机的 `MaxSessions`。
 
 ### 未检测到编程智能体或无法读取对话

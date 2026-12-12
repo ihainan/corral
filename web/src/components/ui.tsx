@@ -857,10 +857,16 @@ export interface ToastAction {
   run: () => void
 }
 
+export interface ToastLink {
+  label: string
+  href: string
+}
+
 export interface ToastOptions {
   // Sticky toasts stay visible until the user runs the action or clicks close,
   // and are not evicted by subsequent transient toasts.
   sticky?: boolean
+  link?: ToastLink
 }
 
 // Top-right corner notice variant (desktop-style notification with app icon,
@@ -887,6 +893,7 @@ interface ToastItem {
   corner?: boolean
   error?: boolean
   action?: ToastAction
+  link?: ToastLink
   sticky?: boolean
 }
 
@@ -913,7 +920,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => {
         const id = nextId.current++
         const sticky = !!opts?.sticky
-        setItems((xs) => appendNormalToast(xs, { id, text, error, action, sticky }))
+        setItems((xs) => appendNormalToast(xs, { id, text, error, action, link: opts?.link, sticky }))
         if (!sticky) {
           setTimeout(() => drop(id), action ? 12000 : error ? 5000 : 2600)
         }
@@ -1026,6 +1033,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div key={i.id} className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.sticky ? ' is-sticky' : '')} role={i.error ? 'alert' : 'status'}>
             {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
             <span>{i.text}</span>
+            {i.link && (
+              <AppLink className="link-btn toast-link" href={i.link.href} newTab>
+                {i.link.label}
+              </AppLink>
+            )}
             {i.action && (
               <button
                 type="button"

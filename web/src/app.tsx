@@ -6,6 +6,7 @@ import { clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } f
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
+import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
@@ -591,7 +592,12 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       if (told) return
       if (document.visibilityState !== 'visible') return void (pending = true)
       told = true
-      toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloadPage() }, { sticky: true })
+      toast(
+        t('app.updated'),
+        false,
+        { label: t('app.reload'), run: () => reloadPage() },
+        { sticky: true, link: { label: t('app.changelog'), href: CORRAL_CHANGELOG_URL } },
+      )
     }
     const seen = (v: string) => {
       if (loaded && v && v !== loaded) tell()

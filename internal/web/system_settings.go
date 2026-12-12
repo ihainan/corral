@@ -61,6 +61,7 @@ const (
 // Setting lock reasons when a setting cannot be changed via the admin UI.
 const (
 	SettingLockEnv             = "env"
+	SettingLockKeyEnv          = "key_env_override"
 	SettingLockRestartRequired = "restart_required"
 )
 
@@ -1145,6 +1146,13 @@ func (ss *systemSettings) Views() []adminSettingView {
 			}
 		} else if lockReason == "" && row != nil {
 			source = SettingSourceDB
+		}
+		if lockReason == "" {
+			if sp.Key == SettingAuxLLMBaseURL && ss.lockReason(SettingAuxLLMAPIKey) == SettingLockEnv && res.auxOrg.KeySet {
+				lockReason = SettingLockKeyEnv
+			} else if sp.Key == SettingSpeechBaseURL && ss.lockReason(SettingSpeechAPIKey) == SettingLockEnv && res.speechOrg.KeySet {
+				lockReason = SettingLockKeyEnv
+			}
 		}
 		v := adminSettingView{
 			Key:          sp.Key,

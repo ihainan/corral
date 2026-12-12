@@ -260,12 +260,49 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
 }
 
 export function SetupPage() {
-  const { setMe } = useSession()
+  const { setMe, boot } = useSession()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const ssoError = new URLSearchParams(location.search).get('sso_error') ?? ''
   // The token travels in the URL fragment so it never reaches proxies or access logs.
   const token = location.hash.slice(1)
-  if (!token) return <AuthFrame title={t('setup.title')} intro={t('setup.noToken')}>{null}</AuthFrame>
+  if (!token) {
+    return (
+      <AuthFrame title={t('setup.title')} intro={t('setup.noToken')}>
+        {ssoError && <p className="err auth-sso-err" role="alert">{ssoErrorText(ssoError)}</p>}
+      </AuthFrame>
+    )
+  }
+  const sso = boot?.oidc?.enabled ? boot.oidc : null
+  if (boot?.local_login === 'off' && sso) {
+    const startSSO = async () => {
+      if (busy) return
+      setBusy(true)
+      setError('')
+      try {
+        const r = await api<{ url: string }>('POST', '/api/setup/oidc', { token })
+        history.replaceState(null, '', '/setup')
+        allowLeave()
+        location.assign(r.url)
+      } catch (err) {
+        setError(errorText(err))
+        setBusy(false)
+      }
+    }
+    return (
+      <AuthFrame title={t('setup.title')} intro={t('setup.ssoIntro')}>
+        {ssoError && <p className="err auth-sso-err" role="alert">{ssoErrorText(ssoError)}</p>}
+        {error && <p className="err" role="alert">{error}</p>}
+        <button type="button" className="btn btn-primary btn-block auth-sso" disabled={busy} onClick={() => void startSSO()}>
+          <KeyRound size={16} aria-hidden="true" />
+          {busy ? t('login.submitting') : t('setup.ssoSubmit', { provider: sso.button || t('sso.button') })}
+        </button>
+      </AuthFrame>
+    )
+  }
   return (
     <AuthFrame title={t('setup.title')} intro={t('setup.intro')}>
+      {ssoError && <p className="err auth-sso-err" role="alert">{ssoErrorText(ssoError)}</p>}
       <AccountForm
         submitLabel={t('setup.submit')}
         onSubmit={async (v) => {
@@ -283,7 +320,7 @@ export function SetupPage() {
 export function InvitePage({ token }: { token: string }) {
   const { setMe } = useSession()
   // failed: not answered (the link may be fine), unlike bad.
-  const [state, setState] = useState<'checking' | 'ok' | 'bad' | 'failed'>('checking')
+  const [state, setState] = useState<'checking' | 'ok' | 'bad' | 'local_off' | 'failed'>('checking')
   const [role, setRole] = useState('')
   const [tries, setTries] = useState(0)
   useEffect(() => {
@@ -293,10 +330,20 @@ export function InvitePage({ token }: { token: string }) {
         setRole(r.role)
         setState('ok')
       })
-      .catch((e) => setState(e instanceof ApiError && e.code === 'bad_invite' ? 'bad' : 'failed'))
+      .catch((e) => {
+        if (e instanceof ApiError && e.code === 'bad_invite') setState('bad')
+        else if (e instanceof ApiError && e.code === 'local_login_off') setState('local_off')
+        else setState('failed')
+      })
   }, [token, tries])
   if (state === 'checking') return <AuthFrame title={t('invite.title')} intro={t('invite.checking')}>{null}</AuthFrame>
   if (state === 'bad') return <AuthFrame title={t('invite.title')} intro={t('error.bad_invite')}>{null}</AuthFrame>
+  if (state === 'local_off')
+    return (
+      <AuthFrame title={t('invite.title')} intro={t('invite.localLoginOff')}>
+        <a className="btn btn-primary btn-block" href="/login">{t('invite.goToLogin')}</a>
+      </AuthFrame>
+    )
   if (state === 'failed')
     return (
       <AuthFrame title={t('invite.title')} intro={t('error.network')}>

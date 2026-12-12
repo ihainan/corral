@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:74851d43e236 -->
+<!-- i18n-source: README.md sha256:5e26e3a28d72 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -127,7 +127,13 @@ volumes:
 
 ## 配置
 
-启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。其余部署选项——包括网络允许/拒绝列表（`CORRAL_ALLOWED_NETWORKS`）、OIDC 单点登录（`CORRAL_OIDC_*`）、端口转发域名（`CORRAL_FORWARD_DOMAIN`）、辅助模型（`CORRAL_AUX_LLM_*`）与服务端语音识别（`CORRAL_SPEECH_*`）——均可通过环境变量或**管理 → 系统设置**配置（环境变量优先级更高，并会锁定界面中的对应设置项）。
+启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。其余配置分为「仅部署时通过环境变量配置（需重启生效）」和「可在**管理 → 系统设置**中在线调整（若同时设置了对应环境变量，则以环境变量为准并锁定界面控件）」两类：
+
+| 类别 | 包含项示例 | 配置入口 | 是否会被环境变量锁定 |
+|---|---|---|---|
+| 仅部署时配置（需重启） | `CORRAL_PUBLIC_URL`、`CORRAL_EXTRA_URLS`、`CORRAL_MASTER_KEY`、`CORRAL_TRUSTED_PROXIES`、网络允许/拒绝列表（`CORRAL_ALLOWED_NETWORKS`、`CORRAL_DENIED_NETWORKS`）、OIDC 单点登录（`CORRAL_OIDC_*`）、`CORRAL_LOCAL_LOGIN`、端口转发域名（`CORRAL_FORWARD_DOMAIN`） | 仅环境变量 | 始终由部署环境变量控制 |
+| 运行时设置（保存即生效） | 辅助模型（`CORRAL_AUX_LLM_*`）、语音识别（`CORRAL_SPEECH_*`）、会话录像（`CORRAL_RECORDING*`）、上传与会话限制（`CORRAL_UPLOAD_MAX_MB`、`CORRAL_MAX_SESSIONS_PER_USER`、`CORRAL_SSH_MAX_SESSIONS`、`CORRAL_DETACH_TIMEOUT`）、登录超时（`CORRAL_LOGIN_IDLE_TIMEOUT`、`CORRAL_LOGIN_MAX_AGE`）、默认语言（`CORRAL_DEFAULT_LANGUAGE`）、`corrald` 开关（`CORRAL_CORRALD_DISABLED`）、Webhook 前缀（`CORRAL_WEBHOOK_PREFIXES`）、VS Code 开关（`CORRAL_CODE_SERVER`） | 环境变量或**管理 → 系统设置** | 是（设置对应环境变量会锁定界面；环境变量提供密钥时也会一并锁定对应基础地址） |
+| 仅后台界面管理（存于数据库） | 个人访问令牌总开关、安全策略（强制两步验证、禁止保存主机密码） | **管理 → 系统设置** | 否 |
 
 完整说明见[配置参考](docs/zh-CN/configuration.md)。
 

@@ -6,11 +6,13 @@ import {
   Bell,
   BellDot,
   BellRing,
+  BookOpen,
   Bot,
   CheckCircle2,
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  CircleHelp,
   Clipboard,
   Columns2,
   Command,
@@ -80,6 +82,7 @@ import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/Sett
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
+import { corralDocLinks } from '../lib/docLinks'
 import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import {
@@ -2304,30 +2307,70 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       }
       if (sub === 'about') {
         const versionText = boot?.commit ? `${boot.version} (${boot.commit})` : (boot?.version || 'dev')
+        const docs = corralDocLinks(lang)
         return (
-          <section className="section">
-            <h2>{t('settings.sub.about')}</h2>
-            <div className="settings-group">
-              <div className="setting">
-                <span className="setting-row-ic" aria-hidden="true"><Info {...ROW_ICON} /></span>
-                <div className="setting-label">
-                  <span>Corral</span>
-                  <span className="hint">{t('settings.about.appDesc')}</span>
+          <>
+            <section className="section">
+              <h2>{t('settings.sub.about')}</h2>
+              <div className="settings-group">
+                <div className="setting">
+                  <span className="setting-row-ic" aria-hidden="true"><Info {...ROW_ICON} /></span>
+                  <div className="setting-label">
+                    <span>Corral</span>
+                    <span className="hint">{t('settings.about.appDesc')}</span>
+                  </div>
                 </div>
+                <Setting label={t('settings.about.version')} icon={<Hash {...ROW_ICON} />} itemId="version">
+                  <div className="settings-inline">
+                    <span className="sm-version-val mono">{versionText}</span>
+                    <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
+                  </div>
+                </Setting>
+                <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab data-setting-item="notices">
+                  <span className="setting-row-ic" aria-hidden="true"><FileText {...ROW_ICON} /></span>
+                  <span className="setting-label"><span>{t('settings.notices')}</span></span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </AppLink>
               </div>
-              <Setting label={t('settings.about.version')} icon={<Hash {...ROW_ICON} />} itemId="version">
-                <div className="settings-inline">
-                  <span className="sm-version-val mono">{versionText}</span>
-                  <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
-                </div>
-              </Setting>
-              <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab data-setting-item="notices">
-                <span className="setting-row-ic" aria-hidden="true"><FileText {...ROW_ICON} /></span>
-                <span className="setting-label"><span>{t('settings.notices')}</span></span>
-                <ChevronRight size={15} className="chev" aria-hidden="true" />
-              </AppLink>
-            </div>
-          </section>
+            </section>
+            <section className="section">
+              <h2>{t('settings.about.docs')}</h2>
+              <div className="settings-group">
+                <AppLink className="setting setting-link" href={docs.quickStart} newTab data-setting-item="doc-quickstart">
+                  <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
+                  <span className="setting-label">
+                    <span>{t('settings.about.quickStart')}</span>
+                    <span className="hint">{t('settings.about.quickStartHint')}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </AppLink>
+                <AppLink className="setting setting-link" href={docs.hostRequirements} newTab data-setting-item="doc-hosts">
+                  <span className="setting-row-ic" aria-hidden="true"><ServerCog {...ROW_ICON} /></span>
+                  <span className="setting-label">
+                    <span>{t('settings.about.hostReqs')}</span>
+                    <span className="hint">{t('settings.about.hostReqsHint')}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </AppLink>
+                <AppLink className="setting setting-link" href={docs.faq} newTab data-setting-item="doc-faq">
+                  <span className="setting-row-ic" aria-hidden="true"><CircleHelp {...ROW_ICON} /></span>
+                  <span className="setting-label">
+                    <span>{t('settings.about.faq')}</span>
+                    <span className="hint">{t('settings.about.faqHint')}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </AppLink>
+                <AppLink className="setting setting-link" href={docs.changelog} newTab data-setting-item="doc-changelog">
+                  <span className="setting-row-ic" aria-hidden="true"><History {...ROW_ICON} /></span>
+                  <span className="setting-label">
+                    <span>{t('settings.about.changelog')}</span>
+                    <span className="hint">{t('settings.about.changelogHint')}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </AppLink>
+              </div>
+            </section>
+          </>
         )
       }
       return (

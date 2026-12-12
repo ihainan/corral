@@ -227,12 +227,6 @@ func (s *Service) CompleteSetup(ctx context.Context, token, username, displayNam
 	if subtle.ConstantTimeCompare([]byte(HashToken(token)), []byte(s.setupHash)) != 1 {
 		return nil, ErrBadSetupToken
 	}
-	if err := CheckUsername(username); err != nil {
-		return nil, err
-	}
-	if err := CheckPasswordPolicy(password); err != nil {
-		return nil, err
-	}
 	needed, err := s.SetupNeeded(ctx)
 	if err != nil {
 		return nil, err
@@ -240,6 +234,15 @@ func (s *Service) CompleteSetup(ctx context.Context, token, username, displayNam
 	if !needed {
 		s.setupHash = ""
 		return nil, ErrSetupDone
+	}
+	if !s.RoleMayUsePassword(store.RoleAdmin) {
+		return nil, ErrLocalLoginOff
+	}
+	if err := CheckUsername(username); err != nil {
+		return nil, err
+	}
+	if err := CheckPasswordPolicy(password); err != nil {
+		return nil, err
 	}
 	hash, err := HashPassword(password)
 	if err != nil {
@@ -251,6 +254,35 @@ func (s *Service) CompleteSetup(ctx context.Context, token, username, displayNam
 	}
 	s.setupHash = ""
 	return u, nil
+}
+
+// VerifySetupToken checks that initial setup is still pending and that token
+// matches the one-time setup token without consuming it.
+func (s *Service) VerifySetupToken(ctx context.Context, token string) error {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if s.setupHash == "" {
+		return ErrSetupDone
+	}
+	if subtle.ConstantTimeCompare([]byte(HashToken(token)), []byte(s.setupHash)) != 1 {
+		return ErrBadSetupToken
+	}
+	needed, err := s.SetupNeeded(ctx)
+	if err != nil {
+		return err
+	}
+	if !needed {
+		s.setupHash = ""
+		return ErrSetupDone
+	}
+	return nil
+}
+
+// ClearSetupToken clears the in-memory one-time setup token after setup finishes.
+func (s *Service) ClearSetupToken() {
+	s.setupMu.Lock()
+	s.setupHash = ""
+	s.setupMu.Unlock()
 }
 
 // AllowAttempt applies the per-address limit shared by sign-in, setup and
@@ -654,6 +686,9 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 	if role != store.RoleAdmin && role != store.RoleMember {
 		return nil, ErrBadRole
 	}
+	if !s.RoleMayUsePassword(role) {
+		return nil, ErrLocalLoginOff
+	}
 	if err := CheckUsername(username); err != nil {
 		return nil, err
 	}
@@ -672,6 +707,9 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 func (s *Service) CreateInvite(ctx context.Context, by *store.User, role, note string, ttl time.Duration) (string, string, int64, error) {
 	if role != store.RoleAdmin && role != store.RoleMember {
 		return "", "", 0, errors.New("invalid role")
+	}
+	if !s.RoleMayUsePassword(role) {
+		return "", "", 0, ErrLocalLoginOff
 	}
 	tok, hash, err := NewToken()
 	if err != nil {
@@ -695,8 +733,12 @@ func (s *Service) InviteInfo(ctx context.Context, token string) (*store.Invite, 
 
 func (s *Service) RedeemInvite(ctx context.Context, token, username, displayName, password string) (*store.User, error) {
 	// Check the invite before spending a password hash on the request.
-	if _, err := s.InviteInfo(ctx, token); err != nil {
+	inv, err := s.InviteInfo(ctx, token)
+	if err != nil {
 		return nil, err
+	}
+	if !s.RoleMayUsePassword(inv.Role) {
+		return nil, ErrLocalLoginOff
 	}
 	if err := CheckUsername(username); err != nil {
 		return nil, err

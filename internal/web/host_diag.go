@@ -29,6 +29,7 @@ const (
 type HostDiagInput struct {
 	Auth                 string
 	CredUnreadable       bool
+	TmuxSocket           string
 	Caps                 *store.HostCapabilities
 	CorraldGatewayAvail  bool
 	CorraldAdminDisabled bool
@@ -67,7 +68,14 @@ func EvaluateHostDiagnostics(in HostDiagInput) *store.HostDiagnostics {
 			notes = append(notes, store.HostDiagIssue{Code: "is_wsl"})
 		}
 		if caps.Tmux == store.CapInstalled && caps.TmuxSessions == store.TriNo {
-			notes = append(notes, store.HostDiagIssue{Code: "tmux_no_sessions"})
+			if sock := strings.TrimSpace(in.TmuxSocket); sock != "" {
+				notes = append(notes, store.HostDiagIssue{
+					Code:   "tmux_no_sessions_custom_socket",
+					Params: map[string]string{"socket": sock},
+				})
+			} else {
+				notes = append(notes, store.HostDiagIssue{Code: "tmux_no_sessions"})
+			}
 		}
 	}
 
@@ -816,6 +824,7 @@ func (s *Server) buildHostDiagnostics(h *store.Host, cs store.CorraldHostSummary
 	return EvaluateHostDiagnostics(HostDiagInput{
 		Auth:                 h.Auth,
 		CredUnreadable:       h.CredentialUnreadable,
+		TmuxSocket:           h.TmuxSocket,
 		Caps:                 h.Capabilities,
 		CorraldGatewayAvail:  s.corrald != nil && s.corrald.Available(),
 		CorraldAdminDisabled: s.corraldAdminDisabled(),
