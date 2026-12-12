@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type SyntheticEvent } from 'react'
-import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert, TriangleAlert } from 'lucide-react'
+import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, type HerdrInstallStatus } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, Field } from './ui'
+import { HostKeyConfirmBody } from './HostKeyDialog'
 import { HERDR_INSTALL_CMD } from '../terminal/accessHint'
 import {
   classifyHerdrInstallView,
@@ -11,6 +12,7 @@ import {
   herdrErrorKey,
   herdrStepIndex,
   herdrStepLabelKey,
+  shouldShowHerdrPollWarning,
   submitHerdrInstallRequest,
 } from '../terminal/herdrInstallLogic'
 
@@ -19,6 +21,7 @@ export interface HerdrInstallDialogProps {
   hostName: string
   auth?: 'password' | 'key' | 'ask'
   hostTarget?: string
+  expectedVersion?: number
   onInstalled?: (status: HerdrInstallStatus) => void
   onOpenHerdr?: () => void
   onClose: () => void
@@ -33,17 +36,21 @@ export function HerdrInstallDialog({
   hostName,
   auth,
   hostTarget,
+  expectedVersion,
   onInstalled,
   onOpenHerdr,
   onClose,
 }: HerdrInstallDialogProps) {
   const [status, setStatus] = useState<HerdrInstallStatus | null>(null)
   const [loadErr, setLoadErr] = useState('')
+  const [pollFailCount, setPollFailCount] = useState(0)
+  const [reloadingStatus, setReloadingStatus] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [forceConfirm, setForceConfirm] = useState(false)
   const [needPassword, setNeedPassword] = useState(auth === 'ask')
   const [password, setPassword] = useState('')
   const [passwordErr, setPasswordErr] = useState('')
+  const [keepCorrald, setKeepCorrald] = useState(true)
   const [copiedManual, setCopiedManual] = useState(false)
 
   const mountedRef = useRef(true)
@@ -70,18 +77,26 @@ export function HerdrInstallDialog({
     onInstalledRef.current?.(next)
   }, [])
 
-  const fetchStatus = useCallback(async () => {
-    try {
-      const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
-      if (!mountedRef.current) return
-      setLoadErr('')
-      setStatus(st)
-      notifyIfSucceeded(st)
-    } catch (e) {
-      if (!mountedRef.current) return
-      setLoadErr(errorText(e))
-    }
-  }, [hostId, notifyIfSucceeded])
+  const fetchStatus = useCallback(
+    async (opts?: { manual?: boolean }) => {
+      if (opts?.manual) setReloadingStatus(true)
+      try {
+        const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+        if (!mountedRef.current) return
+        setLoadErr('')
+        setPollFailCount(0)
+        setStatus(st)
+        notifyIfSucceeded(st)
+      } catch (e) {
+        if (!mountedRef.current) return
+        setLoadErr(errorText(e))
+        setPollFailCount((n) => n + 1)
+      } finally {
+        if (opts?.manual && mountedRef.current) setReloadingStatus(false)
+      }
+    },
+    [hostId, notifyIfSucceeded],
+  )
 
   // Load current status on mount so returning mid-install or after completion
   // immediately displays live progress or the final result.
@@ -89,6 +104,7 @@ export function HerdrInstallDialog({
     notifiedOpRef.current = ''
     setStatus(null)
     setLoadErr('')
+    setPollFailCount(0)
     setForceConfirm(false)
     setPassword('')
     setPasswordErr('')
@@ -104,7 +120,7 @@ export function HerdrInstallDialog({
     return () => window.clearInterval(timer)
   }, [status?.state, fetchStatus])
 
-  const startInstall = async (opts?: { replace?: boolean; acceptFingerprint?: string; pw?: string }) => {
+  const startInstall = async (opts?: { replace?: boolean; acceptFingerprint?: string; keepCorrald?: boolean; pw?: string }) => {
     if (submitting) return
     const usePassword = opts?.pw !== undefined ? opts.pw : password
     if (needPassword && !usePassword) {
@@ -116,14 +132,22 @@ export function HerdrInstallDialog({
     setLoadErr('')
     setForceConfirm(false)
     try {
+      const effectiveVersion = expectedVersion ?? status?.version
       const next = await submitHerdrInstallRequest({
         password: usePassword,
         replace: opts?.replace,
         acceptFingerprint: opts?.acceptFingerprint,
+        verifyFirstUse: true,
+        keepCorrald: opts?.keepCorrald,
         clearPassword: () => setPassword(''),
-        post: (body) => api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body),
+        post: (body) =>
+          api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, {
+            ...body,
+            ...(effectiveVersion !== undefined ? { expected_version: effectiveVersion } : {}),
+          }),
       })
       if (!mountedRef.current) return
+      if (next.error === 'host_key_changed') setKeepCorrald(true)
       setStatus(next)
       notifyIfSucceeded(next)
     } catch (e) {
@@ -144,6 +168,8 @@ export function HerdrInstallDialog({
         setStatus((prev) => ({
           available: e.code !== 'herdr_unavailable' && (prev?.available ?? true),
           bundled_version: prev?.bundled_version,
+          target: prev?.target,
+          version: prev?.version,
           state: 'failed',
           error: e.code,
           detail: e.human,
@@ -163,7 +189,9 @@ export function HerdrInstallDialog({
     }
   }
 
+  const effectiveTarget = status?.target || hostTarget
   const view = classifyHerdrInstallView(status, { forceConfirm, loadFailed: !!loadErr })
+  const showPollWarn = view === 'running' && shouldShowHerdrPollWarning(pollFailCount)
   const bundledVersion = status?.bundled_version || HERDR_MIN_VERSION
   const stepInfo = herdrStepIndex(status?.step)
   const stepText = t('herdrInstall.stepCounter', {
@@ -172,6 +200,8 @@ export function HerdrInstallDialog({
     n: stepInfo.total,
   })
   const platformText = formatHerdrPlatform(status)
+
+  const isFirstHostKey = view === 'hostkey' && status?.error === 'host_key_unknown'
 
   const title =
     view === 'running'
@@ -185,17 +215,19 @@ export function HerdrInstallDialog({
             : view === 'unavailable'
               ? t('herdrInstall.unavailableTitle')
               : view === 'hostkey'
-                ? t('hostkey.title')
-                : view === 'error'
+                ? t(isFirstHostKey ? 'hostkey.firstTitle' : 'hostkey.title')
+                : view === 'error' || view === 'load_error'
                   ? t('herdrInstall.failedTitle')
                   : t('herdrInstall.title')
 
   const icon =
     view === 'succeeded' ? (
       <CheckCircle2 size={18} />
+    ) : isFirstHostKey ? (
+      <ShieldCheck size={18} />
     ) : view === 'conflict' || view === 'hostkey' ? (
       <ShieldAlert size={18} />
-    ) : view === 'error' || view === 'unsupported' || view === 'unavailable' ? (
+    ) : view === 'error' || view === 'load_error' || view === 'unsupported' || view === 'unavailable' ? (
       <TriangleAlert size={18} />
     ) : view === 'running' ? (
       <Loader2 size={18} className="herdr-install-spin" />
@@ -204,17 +236,17 @@ export function HerdrInstallDialog({
     )
 
   const tone =
-    view === 'conflict' || view === 'hostkey' || view === 'unsupported' || view === 'unavailable'
+    view === 'conflict' || (view === 'hostkey' && !isFirstHostKey) || view === 'unsupported' || view === 'unavailable'
       ? 'warn'
-      : view === 'error'
+      : view === 'error' || view === 'load_error'
         ? 'danger'
         : undefined
 
   const passwordSection = needPassword ? (
     <div className="herdr-install-pw">
       <p className="hint">
-        {hostTarget
-          ? t('connect.passwordBody', { target: hostTarget })
+        {effectiveTarget
+          ? t('connect.passwordBody', { target: effectiveTarget })
           : t('herdrInstall.askPasswordHint')}
       </p>
       <Field label={t('host.password')} htmlFor="herdr-install-pw" error={passwordErr}>
@@ -253,7 +285,7 @@ export function HerdrInstallDialog({
     </div>
   )
 
-  const submitForm = (e: FormEvent, opts?: { replace?: boolean; acceptFingerprint?: string }) => {
+  const submitForm = (e: FormEvent, opts?: { replace?: boolean; acceptFingerprint?: string; keepCorrald?: boolean }) => {
     e.preventDefault()
     void startInstall(opts)
   }
@@ -270,13 +302,34 @@ export function HerdrInstallDialog({
     >
       <Dialog
         title={title}
-        sub={hostName}
+        sub={effectiveTarget ? `${hostName} (${effectiveTarget})` : hostName}
         icon={icon}
         tone={tone}
         onClose={onClose}
         className="herdr-install-dialog"
       >
         {view === 'loading' && <p className="loading">{t('common.loading')}</p>}
+
+        {view === 'load_error' && (
+          <>
+            <p className="lead herdr-install-err-body" role="alert">
+              {loadErr || t('herdrInstall.loadStatusFailed')}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={reloadingStatus}>
+                {t('common.close')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={reloadingStatus}
+                onClick={() => void fetchStatus({ manual: true })}
+              >
+                {reloadingStatus ? t('common.loading') : t('herdrInstall.reloadStatus')}
+              </button>
+            </div>
+          </>
+        )}
 
         {view === 'unavailable' && (
           <>
@@ -328,6 +381,11 @@ export function HerdrInstallDialog({
                   style={{ width: `${Math.round((stepInfo.current / stepInfo.total) * 100)}%` }}
                 />
               </div>
+              {showPollWarn && (
+                <p className="herdr-install-err-body" role="alert">
+                  {t('herdrInstall.pollFailed')}
+                </p>
+              )}
               <p className="hint">{t('herdrInstall.backgroundNote')}</p>
             </div>
             <div className="dialog-actions">
@@ -386,28 +444,29 @@ export function HerdrInstallDialog({
         {view === 'hostkey' && (
           <form
             className="herdr-install-form"
-            onSubmit={(e) => submitForm(e, { acceptFingerprint: status?.got })}
+            onSubmit={(e) =>
+              submitForm(e, {
+                acceptFingerprint: status?.got,
+                keepCorrald: !isFirstHostKey && status?.corrald_enabled ? keepCorrald : undefined,
+              })
+            }
           >
-            <p className="lead">{t('hostkey.body', { name: hostName })}</p>
-            <dl className="hostkey-compare">
-              <dt>{t('hostkey.expected')}</dt>
-              <dd className="mono">{status?.expected}</dd>
-              <dt>{t('hostkey.got')}</dt>
-              <dd className="mono">{status?.got}</dd>
-            </dl>
-            {passwordSection}
-            <div className="dialog-actions">
-              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
-                {t('common.cancel')}
-              </button>
-              <button
-                type="submit"
-                className="btn btn-danger"
-                disabled={submitting || (needPassword && !password)}
-              >
-                {t('hostkey.trust')}
-              </button>
-            </div>
+            <HostKeyConfirmBody
+              mode={isFirstHostKey ? 'first' : 'changed'}
+              hostName={hostName}
+              expected={status?.expected}
+              got={status?.got ?? ''}
+              corraldEnabled={status?.corrald_enabled}
+              keepCorrald={keepCorrald}
+              onKeepCorraldChange={setKeepCorrald}
+              busy={submitting}
+              confirmDisabled={needPassword && !password}
+              confirmLabel={t(isFirstHostKey ? 'hostkey.firstTrustInstall' : 'hostkey.trustInstall')}
+              extra={passwordSection}
+              onCancel={onClose}
+              onConfirm={() => {}}
+              submitType="submit"
+            />
           </form>
         )}
 

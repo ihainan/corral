@@ -32,6 +32,7 @@ type wrapMatrixCase struct {
 	Cols    int             `json:"cols"`
 	Rows    int             `json:"rows"`
 	Version string          `json:"version"`
+	Cwd     string          `json:"cwd,omitempty"`
 }
 
 func loadWrapMatrix(t *testing.T) map[string]wrapMatrixCase {
@@ -122,6 +123,53 @@ func mutateAt(tool string, input json.RawMessage, frac float64) json.RawMessage 
 	return b
 }
 
+// mutateAskOption changes one non-space character of the first option's label
+// (or description when desc is true) of the first question in an AskUserQuestion input.
+func mutateAskOption(input json.RawMessage, desc bool) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(input, &m) != nil {
+		return input
+	}
+	qs, ok := m["questions"].([]any)
+	if !ok || len(qs) == 0 {
+		return input
+	}
+	q, ok := qs[0].(map[string]any)
+	if !ok {
+		return input
+	}
+	opts, ok := q["options"].([]any)
+	if !ok || len(opts) == 0 {
+		return input
+	}
+	o, ok := opts[0].(map[string]any)
+	if !ok {
+		return input
+	}
+	key := "label"
+	if desc {
+		key = "description"
+	}
+	s, ok := o[key].(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return input
+	}
+	rs := []rune(s)
+	for i := len(rs) / 2; i < len(rs); i++ {
+		if rs[i] != ' ' && rs[i] != '\n' && rs[i] != '\t' {
+			if rs[i] == 'q' {
+				rs[i] = 'z'
+			} else {
+				rs[i] = 'q'
+			}
+			o[key] = string(rs)
+			b, _ := json.Marshal(m)
+			return b
+		}
+	}
+	return input
+}
+
 func TestClaudeBoxWrapMatrix(t *testing.T) {
 	cases := loadWrapMatrix(t)
 	tags := make([]string, 0, len(cases))
@@ -129,10 +177,14 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 		tags = append(tags, k)
 	}
 	sort.Strings(tags)
-	cwd := "/home/alice/mm1211m/work"
+	const defaultCwd = "/home/alice/mm1211m/work"
 	var bad []string
 	for _, tag := range tags {
 		c := cases[tag]
+		cwd := c.Cwd
+		if cwd == "" {
+			cwd = defaultCwd
+		}
 		sem := wrapMatrixSem(t, tag)
 		if sem == nil {
 			bad = append(bad, tag+": not parsed")
@@ -147,10 +199,28 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 		if sem.TopClipped || pathShownCut(sem) {
 			fracs = []float64{0.92}
 		}
+		checkedMut := 0
 		for _, f := range fracs {
 			if mut := mutateAt(c.Tool, c.Input, f); string(mut) != string(c.Input) && utf8.Valid(mut) {
+				checkedMut++
 				if ClaudeToolInputMatchesPromptVersion(c.Tool, mut, cwd, c.Version, sem) {
 					bad = append(bad, fmt.Sprintf("%s: input changed at %.0f%% still matches", tag, f*100))
+				}
+			}
+		}
+		if checkedMut == 0 {
+			bad = append(bad, tag+": no mutation check executed")
+		}
+		if c.Tool == "AskUserQuestion" {
+			for _, desc := range []bool{false, true} {
+				if mut := mutateAskOption(c.Input, desc); string(mut) != string(c.Input) && utf8.Valid(mut) {
+					if ClaudeToolInputMatchesPromptVersion(c.Tool, mut, cwd, c.Version, sem) {
+						kind := "option label"
+						if desc {
+							kind = "option description"
+						}
+						bad = append(bad, fmt.Sprintf("%s: %s changed still matches", tag, kind))
+					}
 				}
 			}
 		}

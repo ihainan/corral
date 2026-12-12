@@ -109,10 +109,13 @@ const i18nSrc = readSrc('../src/i18n.ts')
   const qs = url.slice(url.indexOf('?'))
   assert.deepEqual(parseTerminalReturnTarget(qs), { path: '/agents?s=sess-1&pane=w1%3Ap1', isAgents: true })
 
-  // Non-herdr (tmux) omits pane param but keeps safe returnTo
-  const tmuxUrl = buildTerminalUrlFromChat('sess-2', { pane: '%5', isHerdr: false, returnTo: '/agents?s=sess-2&pane=%255' })
-  assert.equal(new URLSearchParams(tmuxUrl.slice(tmuxUrl.indexOf('?'))).get('pane'), null)
+  // tmux also preserves pane param so Terminal focuses the right tmux pane/window (C18)
+  const tmuxUrl = buildTerminalUrlFromChat('sess-2', { pane: '%5', isHerdr: false, isTmux: true, returnTo: '/agents?s=sess-2&pane=%255' })
+  assert.equal(new URLSearchParams(tmuxUrl.slice(tmuxUrl.indexOf('?'))).get('pane'), '%5')
   assert.deepEqual(parseTerminalReturnTarget(tmuxUrl.slice(tmuxUrl.indexOf('?'))), { path: '/agents?s=sess-2&pane=%255', isAgents: true })
+  // Plain SSH (no pane) still omits pane param
+  const plainUrl = buildTerminalUrlFromChat('sess-3', { isHerdr: false, returnTo: '/agents?s=sess-3' })
+  assert.equal(new URLSearchParams(plainUrl.slice(plainUrl.indexOf('?'))).get('pane'), null)
 
   // Reject unsafe redirect paths
   for (const bad of ['https://evil.example', '//evil.example/agents', '/hosts', '/agents\\foo', '/agents\nfoo']) {

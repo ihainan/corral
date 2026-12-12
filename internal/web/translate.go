@@ -676,6 +676,7 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 		BaseURL    string `json:"base_url"`
 		Model      string `json:"model"`
 		APIKey     string `json:"api_key"`
+		ClearKey   bool   `json:"clear_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {
@@ -712,7 +713,7 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "bad_request", "unsupported auxiliary model source")
 		return
 	}
-	hasCustomFields := strings.TrimSpace(b.BaseURL) != "" || strings.TrimSpace(b.Model) != "" || strings.TrimSpace(b.APIKey) != ""
+	hasCustomFields := strings.TrimSpace(b.BaseURL) != "" || strings.TrimSpace(b.Model) != "" || strings.TrimSpace(b.APIKey) != "" || b.ClearKey
 	var snap orgAuxLLMSnapshot
 	if s.sysSettings != nil {
 		snap = s.sysSettings.AuxOrgSnapshot()
@@ -778,7 +779,7 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
 			return
 		}
-		if apiKey == "" {
+		if apiKey == "" && !b.ClearKey {
 			if sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
 				apiKey, err = s.openTranslateKey(cfg)
 				if err != nil {

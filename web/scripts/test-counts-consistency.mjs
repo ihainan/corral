@@ -48,7 +48,11 @@ const sessionNameUrl = transpileToDataURL('../src/terminal/sessionName.ts', [
 const sideStateUrl = transpileToDataURL('../src/terminal/sideState.ts')
 const agentOrderUrl = transpileToDataURL('../src/terminal/agentOrder.ts')
 const screenDecorUrl = transpileToDataURL('../src/terminal/screenDecor.ts')
-const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
+const wrapWidthUrl = transpileToDataURL('../src/terminal/wrapWidth.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [
+  ["'./screenDecor'", `'${screenDecorUrl}'`],
+  ["'./wrapWidth'", `'${wrapWidthUrl}'`],
+])
 const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
   ["import type { HerdrAgent, SessionInfo } from '../api'", ''],
@@ -626,8 +630,9 @@ function makeListRow(overrides = {}) {
   assert.ok(convoSrc.includes('{g.headerCount}'), 'group headers must render g.headerCount')
   assert.ok(convoSrc.includes('sliceFoldedGroup('), 'long group folding must use sliceFoldedGroup')
 
-  // Item 2: AgentsChat PhoneList uses shared isTodoRow
-  assert.ok(agentsChatSrc.includes('rows.filter((r) => isTodoRow(r, liveKeys))'), 'PhoneList filter must use isTodoRow')
+  // Item 2 & C05: AgentsChat PhoneList uses shared waiting/unseen predicates from agentOrder
+  assert.ok(agentsChatSrc.includes('rows.filter((r) => isWaitingForUserRow(r))'), 'PhoneList waiting filter must use isWaitingForUserRow')
+  assert.ok(agentsChatSrc.includes('rows.filter((r) => isUnseenDoneRow(r, liveKeys))'), 'PhoneList unseen filter must use isUnseenDoneRow')
 
   // Item 4: Global WaitingTitleSync in App.tsx, removed from AgentsChat & TerminalTabs
   assert.ok(appSrc.includes('<WaitingTitleSync />'), 'App.tsx must mount WaitingTitleSync')

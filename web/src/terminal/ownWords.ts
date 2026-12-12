@@ -51,12 +51,30 @@ const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ ba
 const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
 const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
 const ROW_AGE = /[ \t]+\d+[hms][ \t]*$/
-const PURE_RULE = /^[ \t]*[─━╌▔]{8,}[ \t]*$/
-const HINT_RULE = /^[ \t]*(?:[─━╌▔]{2,}.*[─━╌▔]|[─━╌▔].*[─━╌▔]{2,})[ \t]*$/
+const PURE_RULE = /^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$/
+const HINT_RULE = /^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$/
+const PURE_BOX_LINE = /^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$/
+const FRAMED_TITLED_BOX = /^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$/
+const BOX_TOP_LINE = /^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$/
+const BOX_TOP_TITLED = /^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$/
+const SCROLL_HINT = /^[↑↓][ \t\u00a0]+[0-9]+[ \t\u00a0]+more[ \t\u00a0]+lines?$/i
+const OVERLINE_PURE = /^ ?▔{8,}[ \t]*$/
+const OVERLINE_BAR = /^ ?▔{2,}.*▔+[ \t]*$/
+const OVERLINE_TAIL = /^ ?[^ \t].*[ \t]▔+[ \t]*$/
+const SOLID_RULE = /^[ \t]*[─━]{8,}[ \t]*$/
+const PROMPT_TOP = /^[ \t]*❯(?:[ \t]|$)/
+const DIALOG_TITLE = /^[ \t]*[A-Z][A-Za-z0-9 ,-]{2,}\?[ \t]*$/
 const MULTI_TAB = /^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑)[ \t]+[^ \t].*[ \t]+(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const LONE_TAB = /^[ \t]*(?:☐|☒)[ \t]+[^ \t]/
 const NEW_MULTI_TAB = /^[ \t]*Ask[ \t]{2,}[^ \t].*[ \t]{2,}Submit[ \t]*$/
 const NEW_LONE_TAB = /^[ \t]*Ask[ \t]+·[ \t]+[^ \t]/
+const NEW_MULTI_TAB_START = /^[ \t]*Ask[ \t]{2,}[^ \t]/
+const NEW_TAB_SUBMIT_END = /^[ \t]*(?:[^ \t].*[ \t]{2,})?Submit[ \t]*$/
+const LEGACY_MULTI_TAB_START = /^[ \t]*(?:←[ \t]+)?(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]/
+const LEGACY_TAB_CONT = /^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]/
+const LEGACY_TAB_SUBMIT_END = /^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
+const GUTTER_LINE = /^[ \t]*│/
+const REVIEW_HD = /^[ \t]*Review your answers[ \t]*$/
 const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
 const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$/
 const CHAT_LINE = /^[ \t]*(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
@@ -65,14 +83,83 @@ const BG_FOOTER = /\d+ background (?:task|agent|shell)s?|\d+ local agents?|↓ t
 const BG_STATUS = /│.*(?:Ctx |\$\d)|(?:Ctx |\$\d).*│/
 
 const isRule = (l: string) => PURE_RULE.test(l) || (HINT_RULE.test(l) && !l.includes('❯') && !l.includes('✂'))
+const isBoxLine = (l: string) => !l.includes('❯') && !l.includes('✂') && (PURE_BOX_LINE.test(l) || FRAMED_TITLED_BOX.test(l))
+const isBoxTopLine = (l: string) => !l.includes('❯') && !l.includes('✂') && (BOX_TOP_LINE.test(l) || BOX_TOP_TITLED.test(l))
+const isScrollHint = (l: string) => SCROLL_HINT.test(l.replace(/^[ \t\u00a0]*│[ \t\u00a0]?/, '').trim())
 const isFoot = (l: string): boolean => {
   const t = l.trim()
   if (!t || t.includes('❯')) return false
-  if (/^ctrl\+g to edit in Vim(?: · .*)?$/i.test(t)) return true
-  const parts = t.split('·').map((p) => p.trim()).filter(Boolean)
+  if (/^ctrl\+g to edit in Vim(?: [·•] .*)?$/i.test(t)) return true
+  const parts = t.split(/[·•]/).map((p) => p.trim()).filter(Boolean)
   return parts.length > 0 && parts.every((p) => HINT_SEG.test(p))
 }
 const isBgFooter = (l: string) => !l.includes('❯') && !OPT_LINE.test(l) && (BG_MODE.test(l) || BG_FOOTER.test(l) || BG_STATUS.test(l))
+
+function isWrappedTabContOK(s: string): boolean {
+  if (!s.trim() || s.includes('❯') || GUTTER_LINE.test(s)) return false
+  if (isRule(s) || isBoxLine(s) || isScrollHint(s) || OPT_LINE.test(s) || CHAT_LINE.test(s) || REVIEW_HD.test(s) || isFoot(s)) return false
+  return true
+}
+
+function isNewMultiTabStart(s: string): boolean {
+  if (!NEW_MULTI_TAB_START.test(s) || NEW_LONE_TAB.test(s) || NEW_MULTI_TAB.test(s)) return false
+  const rest = s.trim().replace(/^Ask/, '').trim()
+  return rest !== '' && !rest.startsWith('·')
+}
+
+function wrappedNewTabEnd(lines: string[], start: number, endLimit: number): number {
+  if (start < 0 || start >= lines.length || !isNewMultiTabStart(lines[start])) return -1
+  const lim = Math.min(endLimit, lines.length, start + 5)
+  for (let k = start + 1; k < lim; k++) {
+    if (!isWrappedTabContOK(lines[k])) return -1
+    if (NEW_TAB_SUBMIT_END.test(lines[k])) return k
+  }
+  return -1
+}
+
+function wrappedLegacyTabEnd(lines: string[], start: number, endLimit: number): number {
+  if (start < 0 || start >= lines.length || !LEGACY_MULTI_TAB_START.test(lines[start]) || MULTI_TAB.test(lines[start])) return -1
+  const lim = Math.min(endLimit, lines.length, start + 5)
+  for (let k = start + 1; k < lim; k++) {
+    if (!isWrappedTabContOK(lines[k])) return -1
+    if (LEGACY_TAB_SUBMIT_END.test(lines[k])) return k
+    if (!LEGACY_TAB_CONT.test(lines[k])) return -1
+  }
+  return -1
+}
+
+function wrappedTabEnd(lines: string[], start: number, endLimit: number): number {
+  const e = wrappedNewTabEnd(lines, start, endLimit)
+  return e >= 0 ? e : wrappedLegacyTabEnd(lines, start, endLimit)
+}
+
+function isOverlineChrome(lines: string[], i: number): boolean {
+  if (i < 0 || i >= lines.length) return false
+  const s = lines[i]
+  if (s.includes('❯') || s.startsWith('  ') || s.startsWith('\t') || OPT_LINE.test(s)) return false
+  if (!OVERLINE_PURE.test(s) && !OVERLINE_BAR.test(s) && !OVERLINE_TAIL.test(s)) return false
+  let blanks = 0
+  for (let j = i + 1; j < lines.length; j++) {
+    if (!lines[j].trim()) {
+      blanks++
+      if (blanks > 2) return false
+      continue
+    }
+    const nxt = lines[j]
+    return (
+      SOLID_RULE.test(nxt) ||
+      PROMPT_TOP.test(nxt) ||
+      MULTI_TAB.test(nxt) ||
+      LONE_TAB.test(nxt) ||
+      NEW_MULTI_TAB.test(nxt) ||
+      NEW_LONE_TAB.test(nxt) ||
+      wrappedTabEnd(lines, j, lines.length) >= 0 ||
+      REVIEW_HD.test(nxt) ||
+      DIALOG_TITLE.test(nxt)
+    )
+  }
+  return false
+}
 
 // Extract the [top..end] lines of an active Claude Code AskUserQuestion dialog
 // at the bottom of the screen (matching Go's askDialogBounds); null otherwise.
@@ -124,7 +211,32 @@ export function extractAskRegion(text: string): string[] | null {
         continue
       }
     }
-    if (isRule(l)) {
+    if (
+      k >= 2 &&
+      !l.includes('❯') &&
+      !OPT_LINE.test(l) &&
+      lines[k - 1].trim() &&
+      !lines[k - 1].includes('❯') &&
+      !OPT_LINE.test(lines[k - 1]) &&
+      lines[k - 2].trim() &&
+      !lines[k - 2].includes('❯') &&
+      !OPT_LINE.test(lines[k - 2])
+    ) {
+      const p2 = lines[k - 2].trim()
+      const p1 = lines[k - 1].trim()
+      const cur = l.trim()
+      let matched3 = false
+      for (const joined of [`${p2} ${p1} ${cur}`, `${p2}${p1}${cur}`, `${p2} ${p1}${cur}`, `${p2}${p1} ${cur}`]) {
+        if (isFoot(joined)) {
+          if (NAV_HINT.test(joined)) sawAskHint = true
+          k -= 3
+          matched3 = true
+          break
+        }
+      }
+      if (matched3) continue
+    }
+    if (isRule(l) || isBoxLine(l) || isScrollHint(l)) {
       k--
       continue
     }
@@ -199,22 +311,34 @@ export function extractAskRegion(text: string): string[] | null {
   let hitRule = false
   for (let j = firstOpt - 1; j >= tabLimit; j--) {
     const l = lines[j]
-      if (isRule(l)) {
-        hitRule = true
-        break
-      }
-    if (l.trim()) {
+    if (isRule(l) || isBoxTopLine(l) || isOverlineChrome(lines, j)) {
+      hitRule = true
+      break
+    }
+    if (l.includes('❯')) return null
+    if (l.trim() && !isScrollHint(l) && !isBoxLine(l)) {
       firstNonBlank = j
       nonBlankCount++
     }
   }
-  if (
-    (hitRule || tabLimit === 0) &&
-    firstNonBlank >= 0 &&
-    nonBlankCount >= 2 &&
-    (MULTI_TAB.test(lines[firstNonBlank]) || LONE_TAB.test(lines[firstNonBlank]) || NEW_MULTI_TAB.test(lines[firstNonBlank]) || NEW_LONE_TAB.test(lines[firstNonBlank]))
-  ) {
-    return lines.slice(firstNonBlank, end + 1)
+  if ((hitRule || tabLimit === 0) && firstNonBlank >= 0 && nonBlankCount >= 2) {
+    if (
+      MULTI_TAB.test(lines[firstNonBlank]) ||
+      LONE_TAB.test(lines[firstNonBlank]) ||
+      NEW_MULTI_TAB.test(lines[firstNonBlank]) ||
+      NEW_LONE_TAB.test(lines[firstNonBlank])
+    ) {
+      return lines.slice(firstNonBlank, end + 1)
+    }
+    const endIdx = wrappedTabEnd(lines, firstNonBlank, firstOpt)
+    if (endIdx >= 0) {
+      for (let j = endIdx + 1; j < firstOpt; j++) {
+        const l = lines[j]
+        if (l.trim() && !isScrollHint(l) && !isBoxLine(l)) {
+          return lines.slice(firstNonBlank, end + 1)
+        }
+      }
+    }
   }
   return null
 }

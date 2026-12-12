@@ -588,10 +588,31 @@ func (s *Server) proxyTo(w http.ResponseWriter, r *http.Request, fc *fwdConn, f 
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			http.Error(w, unavailable, http.StatusBadGateway)
+			http.Error(w, classifyForwardProxyError(err, unavailable, f.Kind == store.KindCode), http.StatusBadGateway)
 		},
 	}
 	rp.ServeHTTP(w, r)
+}
+
+func isSSHForwardProhibited(err error) bool {
+	if err == nil {
+		return false
+	}
+	var oce *ssh.OpenChannelError
+	if errors.As(err, &oce) && oce.Reason == ssh.Prohibited {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "administratively prohibited")
+}
+
+func classifyForwardProxyError(err error, fallback string, isCode bool) string {
+	if isSSHForwardProhibited(err) {
+		if isCode {
+			return "The SSH server refused this Unix socket forwarding request (administratively prohibited — check AllowStreamLocalForwarding or key forwarding restrictions)."
+		}
+		return "The SSH server refused this forwarding request (administratively prohibited — check AllowTcpForwarding, PermitOpen, or key forwarding restrictions)."
+	}
+	return fallback
 }
 
 func stripCookie(h http.Header, name string) {

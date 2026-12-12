@@ -55,6 +55,7 @@ export interface Prefs {
   confirmLeave: boolean // confirm before closing/refreshing with open terminals or unsent drafts
   corraldHints: boolean // show a one-time contextual helper daemon hint when a host hits a solvable SSH issue
   installHints: 'ask' | 'never' // whether to show herdr/tmux install suggestions when missing
+  onboardingDismissed: boolean // permanently hide the first-run getting started checklist (reopenable from Help)
 }
 
 // A key of one's own: what it is called on the key bar, and what it sends
@@ -89,7 +90,7 @@ function serializeForStorage(s: Prefs): Record<string, unknown> {
   return out
 }
 
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', subagentPermHold: 30, customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', subagentPermHold: 30, customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask', onboardingDismissed: false }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -468,7 +469,7 @@ function sanitize(raw: unknown, opts?: { fromServer?: boolean }): Partial<Prefs>
   if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
-  for (const k of ['optionIsMeta', 'webgl', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
+  for (const k of ['optionIsMeta', 'webgl', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints', 'onboardingDismissed'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
   if (Array.isArray(o.customKeys) && o.customKeys.length <= maxCustomKeys) {
     const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() !== '' && [...v].length <= max && !controlChars.test(v)
     const keys = o.customKeys.filter((k): k is CustomKey => !!k && typeof k === 'object' && text(k.label, 12) && text(k.keys, 200))
@@ -546,6 +547,16 @@ export function usePrefs(): Prefs {
       return () => subs.delete(cb)
     },
     () => state,
+  )
+}
+
+export function usePrefsConfirmed(): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      subs.add(cb)
+      return () => subs.delete(cb)
+    },
+    prefsConfirmed,
   )
 }
 

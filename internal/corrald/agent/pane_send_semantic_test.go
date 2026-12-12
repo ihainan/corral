@@ -669,3 +669,57 @@ func TestPaneSendSemAsk21341CompactReview(t *testing.T) {
 		t.Fatalf("tampered 2.1.341 compact review = %+v, want exit=10 prompt_content_mismatch keysSent=0", resTampered)
 	}
 }
+
+// Regression for review #1: if the live screen changes an intra-line space in
+// the question (e.g. "Use a part?" -> "Use  a part?") between the initial gate
+// check and PressMenuEnterSemantic's final read before Enter, ContentHash must
+// differ and corrald must refuse with prompt_changed without sending Enter.
+func TestSemGateRejectsIntraLineSpaceChangeBeforeEnter(t *testing.T) {
+	makeScreen := func(q string) string {
+		return strings.Join([]string{
+			"────────────────────────────────────────────────",
+			"  Ask · First",
+			"",
+			"  " + q,
+			"  ❯ 1. Alpha",
+			"       First choice",
+			"    2. Beta",
+			"       Second choice",
+			"    3. Type something else",
+			"",
+			"  enter to select · esc to cancel",
+		}, "\n")
+	}
+	screen1 := makeScreen("Use a part?")
+	screen2 := makeScreen("Use  a part?")
+	logJSONL := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_space_1","name":"AskUserQuestion","input":{"questions":[{"header":"First","question":"Use a part?","multiSelect":false,"options":[{"label":"Alpha","description":"First choice"},{"label":"Beta","description":"Second choice"}]}]}}]}}` + "\n"
+
+	sem1, ok := convo.ParseClaudePromptSemantic(screen1)
+	if !ok {
+		t.Fatal("failed to parse screen1")
+	}
+	env := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		// readIdx 1 is initial gate; subsequent reads are PressMenuEnterSemantic before Enter.
+		if readIdx == 1 {
+			return screen1
+		}
+		return screen2
+	})
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now()),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(sem1, "toolu_space_1", "1. Alpha"),
+		LogPath:    env.logPath,
+		PromptKind: string(sem1.Kind),
+	})
+	if res.Exit != 10 || res.Reason != "prompt_changed" || res.KeysSent != 0 {
+		t.Fatalf("intra-line space change before Enter = %+v, want exit=10 prompt_changed keysSent=0", res)
+	}
+}

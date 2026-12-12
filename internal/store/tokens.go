@@ -316,3 +316,15 @@ func (s *Store) TouchPersonalAccessToken(ctx context.Context, id int64, ip strin
 		s.unix(), ip, id)
 	return err
 }
+
+// CountActivePersonalAccessTokens returns the number of non-revoked, non-expired
+// personal access tokens owned by userID.
+func (s *Store) CountActivePersonalAccessTokens(ctx context.Context, userID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM personal_access_tokens
+		 WHERE user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+		userID, s.unix(),
+	).Scan(&n)
+	return n, err
+}

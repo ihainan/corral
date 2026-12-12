@@ -828,7 +828,7 @@ function convoFromKept(key: string, was: Kept): Convo {
   const k = was.a
   const permReqs = nextPermRequests(undefined, k.permission_requests, k.permission_request)
   if (!k.available) {
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: k.permission_outcome, okAt: now, changedAt: now }
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: k.permission_outcome, okAt: was.at, changedAt: was.at }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
@@ -856,8 +856,8 @@ function convoFromKept(key: string, was: Kept): Convo {
     permissionRequests: permReqs,
     permissionOutcome: k.permission_outcome,
     failing: false,
-    okAt: now,
-    changedAt: now,
+    okAt: was.at,
+    changedAt: was.at,
     of: key,
   }
 }
@@ -873,7 +873,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   const hostIdRef = useRef<number | undefined>(effectiveHostId)
   hostIdRef.current = effectiveHostId
   const poke = useRef<() => void>(() => {})
-  const lastOk = useRef(0) // (ms) the last answer, whatever it brought
+  const lastOk = useRef(initKept?.at ?? 0) // (ms) the last answer, whatever it brought
   // The part before asked for (by the reading of its gen), until an answer to that came.
   const wantOlder = useRef<number | null>(null)
   const pokeOlder = useRef<() => void>(() => {})
@@ -1056,7 +1056,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         }
         lastError = true
         next = RETRY
-        setConvo((c) => (c.failing && !c.peers ? c : { ...c, status: c.entries.length ? c.status : 'error', failing: true, peers: undefined, okAt: lastOk.current }))
+        setConvo((c) => (c.failing && !c.peers ? c : { ...c, status: c.entries.length ? c.status : 'error', failing: true, peers: undefined, okAt: lastOk.current || c.okAt }))
       } finally {
         if (ctl === mine) ctl = null
       }
@@ -1104,6 +1104,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         gen = was.gen
         rev = was.rev
         byseq = new Map(was.byseq)
+        lastOk.current = was.at
         if (hydratedRef.current && hydratedRef.current.key === key && hydratedRef.current.kept === was) {
           hydratedRef.current = null
           return
@@ -1115,6 +1116,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         gen = 0
         rev = 0
         byseq = new Map()
+        lastOk.current = 0
         setConvo(initial(key))
       }
     }

@@ -512,6 +512,16 @@ func vapidKeys(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.L
 				KeyID:      sec.KeyID,
 			}, vapidPrivateAAD())
 			if err != nil {
+				if errors.Is(err, vault.ErrDecrypt) {
+					// Distinguish this system key from ordinary user credentials:
+					// never block gateway startup, and never silently overwrite
+					// the stored key in case the wrong CORRAL_MASTER_KEY was set
+					// by mistake. Disable Web Push and log explicit recovery steps.
+					if log != nil {
+						log.Error("system VAPID private key cannot be decrypted with current or previous master key; starting with Web Push disabled — restore the original CORRAL_MASTER_KEY (or set CORRAL_MASTER_KEY_PREVIOUS and run `corral rekey`), or run `corral reset-vapid` to generate a new VAPID keypair and re-enable Web Push on devices")
+					}
+					return "", "", nil
+				}
 				return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
 			}
 			priv := string(plain)
@@ -575,6 +585,12 @@ func vapidKeys(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.L
 			KeyID:      sec.KeyID,
 		}, vapidPrivateAAD())
 		if err != nil {
+			if errors.Is(err, vault.ErrDecrypt) {
+				if log != nil {
+					log.Error("system VAPID private key cannot be decrypted with current or previous master key; starting with Web Push disabled — restore the original CORRAL_MASTER_KEY (or set CORRAL_MASTER_KEY_PREVIOUS and run `corral rekey`), or run `corral reset-vapid` to generate a new VAPID keypair and re-enable Web Push on devices")
+				}
+				return "", "", nil
+			}
 			return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
 		}
 		priv = string(plain)
@@ -632,7 +648,42 @@ func (n *Notifier) prefixesSnapshot() []webhookPrefix {
 	return out
 }
 
+// PublicKey is the VAPID public key browsers subscribe against (empty when Web
+// Push is disabled, e.g. because the stored VAPID private key could not be
+// decrypted with the configured master key).
 func (n *Notifier) PublicKey() string { return n.vapidPublic }
+
+// PushEnabled reports whether Web Push has a usable VAPID keypair.
+func (n *Notifier) PushEnabled() bool {
+	return n != nil && n.vapidPublic != "" && n.vapidPrivate != ""
+}
+
+// ResetVAPID generates a new VAPID keypair sealed with v, stores it atomically
+// in st, and removes existing push subscriptions that were bound to the old key.
+func ResetVAPID(ctx context.Context, st *store.Store, v *vault.Vault) (int64, error) {
+	if st == nil {
+		return 0, errors.New("store is required")
+	}
+	if v == nil {
+		return 0, errors.New("vault is required to seal VAPID private key")
+	}
+	priv, pub, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		return 0, fmt.Errorf("generate VAPID keys: %w", err)
+	}
+	privBytes := []byte(priv)
+	defer clear(privBytes)
+	sealed, err := v.Seal(privBytes, vapidPrivateAAD())
+	if err != nil {
+		return 0, fmt.Errorf("seal VAPID private key: %w", err)
+	}
+	return st.ResetVAPIDTx(ctx, pub, &store.SystemSecretRow{
+		Name:       store.SystemSecretVAPIDPrivate,
+		Ciphertext: sealed.Ciphertext,
+		WrappedKey: sealed.WrappedKey,
+		KeyID:      sealed.KeyID,
+	})
+}
 
 func (n *Notifier) WebhooksEnabled() bool { return len(n.prefixesSnapshot()) > 0 }
 
@@ -1224,7 +1275,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	// must run normally and per-device push skipping happens in deliver().
 	var skippedSubHashes []string
 	allSubsSkipped := false
-	if curDone {
+	if curDone && n.PushEnabled() {
 		n.mu.Lock()
 		skipSub := n.skipSub
 		hasInPage := n.onInPageAlert != nil
@@ -1829,6 +1880,9 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 	if onInPage != nil {
 		deliveredSubs = onInPage(userID, note)
 	}
+	if !n.PushEnabled() {
+		return
+	}
 	payload := marshalPushPayload(note)
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
@@ -1882,6 +1936,9 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 }
 
 func (n *Notifier) pushOneResult(ctx context.Context, userID int64, gen uint64, s *store.PushSubscription, payload []byte, note Note) (bool, *TestDeliveryResult) {
+	if !n.PushEnabled() {
+		return true, nil
+	}
 	sctx, end, ok := n.begin(ctx, &sending{userID: userID, loginHash: s.LoginHash, endpoint: s.Endpoint, version: s.Version}, gen)
 	if !ok {
 		return false, nil
@@ -1982,6 +2039,9 @@ func classifyPushRejectStatus(statusCode int) string {
 
 // push sends one encrypted message to one browser.
 func (n *Notifier) push(ctx context.Context, s *store.PushSubscription, payload []byte, note Note) (*http.Response, error) {
+	if !n.PushEnabled() {
+		return nil, errors.New("web push disabled: VAPID private key is unavailable")
+	}
 	p256dh, auth, err := OpenPushSubscriptionKeys(n.vault, s)
 	if err != nil {
 		return nil, err
@@ -2246,37 +2306,44 @@ func (n *Notifier) SendTest(ctx context.Context, userID int64, target, endpoint 
 	}
 
 	if target == TestTargetAll || target == TestTargetWebPush {
-		subs, err := n.store.PushSubscriptions(ctx, userID)
-		if err != nil {
-			n.log.Error("push: list subscriptions", "err", err)
-		}
-		if target == TestTargetWebPush && strings.TrimSpace(endpoint) != "" {
-			var filtered []*store.PushSubscription
-			for _, s := range subs {
-				if s.Endpoint == endpoint {
-					filtered = append(filtered, s)
-				}
+		if !n.PushEnabled() {
+			if target == TestTargetWebPush {
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliveryFailed, "push_disabled")
+				addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliveryFailed, Reason: "push_disabled"})
 			}
-			subs = filtered
-		}
-		if len(subs) > 0 {
-			payload := marshalPushPayload(pushNote)
-			for _, sub := range subs {
-				wg.Add(1)
-				go func(s *store.PushSubscription) {
-					defer wg.Done()
-					if _, r := n.pushOneResult(ctx, userID, gen, s, payload, pushNote); r != nil {
-						addRes(*r)
+		} else {
+			subs, err := n.store.PushSubscriptions(ctx, userID)
+			if err != nil {
+				n.log.Error("push: list subscriptions", "err", err)
+			}
+			if target == TestTargetWebPush && strings.TrimSpace(endpoint) != "" {
+				var filtered []*store.PushSubscription
+				for _, s := range subs {
+					if s.Endpoint == endpoint {
+						filtered = append(filtered, s)
 					}
-				}(sub)
+				}
+				subs = filtered
 			}
-		} else if target == TestTargetWebPush {
-			reason := "no_channel"
-			if strings.TrimSpace(endpoint) != "" {
-				reason = "not_subscribed"
+			if len(subs) > 0 {
+				payload := marshalPushPayload(pushNote)
+				for _, sub := range subs {
+					wg.Add(1)
+					go func(s *store.PushSubscription) {
+						defer wg.Done()
+						if _, r := n.pushOneResult(ctx, userID, gen, s, payload, pushNote); r != nil {
+							addRes(*r)
+						}
+					}(sub)
+				}
+			} else if target == TestTargetWebPush {
+				reason := "no_channel"
+				if strings.TrimSpace(endpoint) != "" {
+					reason = "not_subscribed"
+				}
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, reason)
+				addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliverySuppressed, Reason: reason})
 			}
-			n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, reason)
-			addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliverySuppressed, Reason: reason})
 		}
 	}
 
@@ -2302,8 +2369,13 @@ func (n *Notifier) SendTest(ctx context.Context, userID int64, target, endpoint 
 	wg.Wait()
 
 	if target == TestTargetAll && len(results) == 0 {
-		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
-		results = append(results, TestDeliveryResult{Channel: "all", Status: store.DeliverySuppressed, Reason: "no_channel"})
+		if !n.PushEnabled() {
+			n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliveryFailed, "push_disabled")
+			results = append(results, TestDeliveryResult{Channel: "webpush", Status: store.DeliveryFailed, Reason: "push_disabled"})
+		} else {
+			n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
+			results = append(results, TestDeliveryResult{Channel: "all", Status: store.DeliverySuppressed, Reason: "no_channel"})
+		}
 	}
 	return results
 }

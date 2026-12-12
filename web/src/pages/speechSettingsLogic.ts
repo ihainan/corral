@@ -225,6 +225,31 @@ export function buildUserSpeechConnTestPayload(val: {
   return payload
 }
 
+export function buildUserSpeechConnModelsPayload(val: {
+  baseUrl: string
+  apiKey: string
+  clearKey?: boolean
+}): {
+  base_url: string
+  api_key?: string
+  clear_key?: boolean
+} {
+  const payload: {
+    base_url: string
+    api_key?: string
+    clear_key?: boolean
+  } = {
+    base_url: val.baseUrl.trim(),
+  }
+  const key = val.apiKey.trim()
+  if (key) {
+    payload.api_key = key
+  } else if (val.clearKey) {
+    payload.clear_key = true
+  }
+  return payload
+}
+
 export function formatSpeechQuotaSummary(usedSeconds: number, limitSeconds: number): string {
   if (limitSeconds <= 0) {
     return t('settings.speech.orgQuotaUnlimited')

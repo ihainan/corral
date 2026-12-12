@@ -37,6 +37,8 @@ const settingsNav = await import(settingsNavUrl)
 
   const memberSearch = settingsNav.filterSettingsNav({ query: '系统设置', isAdmin: false, hasRecordings: false })
   assert.equal(memberSearch.links.length, 0, 'non-admin search must not reveal admin links')
+  assert.equal(memberSearch.cats.some((c) => c.id === 'sysconf'), false, 'non-admin search must not reveal sysconf category')
+  assert.equal(memberSearch.items.some((it) => it.cat === 'sysconf'), false, 'non-admin search must not reveal system setting items')
 
   const memberRecNav = settingsNav.filterSettingsNav({ query: '', isAdmin: false, hasRecordings: true })
   assert.equal(memberRecNav.groups.some((g) => g.id === 'admin'), false, 'non-admin with recordings still has no Administration group')
@@ -55,9 +57,13 @@ const settingsNav = await import(settingsNavUrl)
     [
       { id: 'users', href: '/admin/users', iconKey: 'users' },
       { id: 'audit', href: '/admin/audit', iconKey: 'scroll' },
-      { id: 'sysconf', href: '/admin/settings', iconKey: 'serverCog' },
     ],
-    'admin group exposes Users, Audit log, and System settings with exact hrefs and icons',
+    'admin group exposes Users and Audit log as external page links',
+  )
+  assert.deepEqual(
+    adminGroup.cats.map((c) => ({ id: c.id, iconKey: c.iconKey })),
+    [{ id: 'sysconf', iconKey: 'serverCog' }],
+    'admin group exposes System settings as an inline Settings category',
   )
 
   // zh-CN search finds each admin entry and the group itself.
@@ -70,13 +76,14 @@ const settingsNav = await import(settingsNavUrl)
     'zh-CN search finds Audit log',
   )
   assert.ok(
-    settingsNav.filterSettingsNav({ query: '系统设置', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/settings'),
-    'zh-CN search finds System settings',
+    settingsNav.filterSettingsNav({ query: '系统设置', isAdmin: true, hasRecordings: false }).cats.some((c) => c.id === 'sysconf'),
+    'zh-CN search finds System settings category',
   )
   assert.equal(
-    settingsNav.filterSettingsNav({ query: '管理', isAdmin: true, hasRecordings: false }).links.length,
+    settingsNav.filterSettingsNav({ query: '管理', isAdmin: true, hasRecordings: false }).links.length +
+      settingsNav.filterSettingsNav({ query: '管理', isAdmin: true, hasRecordings: false }).cats.filter((c) => c.group === 'admin').length,
     3,
-    'zh-CN search for 管理 matches all 3 admin items',
+    'zh-CN search for 管理 matches all 3 admin entries (2 links + sysconf category)',
   )
 
   // en copy & search.
@@ -91,13 +98,14 @@ const settingsNav = await import(settingsNavUrl)
     'en search finds Audit log',
   )
   assert.ok(
-    settingsNav.filterSettingsNav({ query: 'system settings', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/settings'),
-    'en search finds System settings',
+    settingsNav.filterSettingsNav({ query: 'system settings', isAdmin: true, hasRecordings: false }).cats.some((c) => c.id === 'sysconf'),
+    'en search finds System settings category',
   )
   assert.equal(
-    settingsNav.filterSettingsNav({ query: 'administration', isAdmin: true, hasRecordings: false }).links.length,
+    settingsNav.filterSettingsNav({ query: 'administration', isAdmin: true, hasRecordings: false }).links.length +
+      settingsNav.filterSettingsNav({ query: 'administration', isAdmin: true, hasRecordings: false }).cats.filter((c) => c.group === 'admin').length,
     3,
-    'en search for Administration matches all 3 admin items',
+    'en search for Administration matches all 3 admin entries (2 links + sysconf category)',
   )
   assert.ok(
     settingsNav.filterSettingsNav({ query: 'recordings', isAdmin: false, hasRecordings: true }).links.some((l) => l.href === '/recordings'),
@@ -122,7 +130,12 @@ const settingsNav = await import(settingsNavUrl)
 
   const adminOnly = settingsNav.fullPageSettingsSections({ isAdmin: true, hasRecordings: false })
   assert.deepEqual(
-    adminOnly.map((s) => ({ id: s.id, labelKey: s.labelKey, links: s.links.map((l) => ({ href: l.href, iconKey: l.iconKey })) })),
+    adminOnly.map((s) => ({
+      id: s.id,
+      labelKey: s.labelKey,
+      links: s.links.map((l) => ({ href: l.href, iconKey: l.iconKey })),
+      cats: s.cats.map((c) => ({ id: c.id, iconKey: c.iconKey })),
+    })),
     [
       {
         id: 'admin',
@@ -130,19 +143,24 @@ const settingsNav = await import(settingsNavUrl)
         links: [
           { href: '/admin/users', iconKey: 'users' },
           { href: '/admin/audit', iconKey: 'scroll' },
-          { href: '/admin/settings', iconKey: 'serverCog' },
         ],
+        cats: [{ id: 'sysconf', iconKey: 'serverCog' }],
       },
     ],
-    'admin without recordings sees Administration section matching desktop modal heading and links',
+    'admin without recordings sees Administration section with Users/Audit links and System settings category',
   )
 
   const adminWithRec = settingsNav.fullPageSettingsSections({ isAdmin: true, hasRecordings: true })
   assert.deepEqual(
-    adminWithRec.map((s) => ({ id: s.id, labelKey: s.labelKey, hrefs: s.links.map((l) => l.href) })),
+    adminWithRec.map((s) => ({
+      id: s.id,
+      labelKey: s.labelKey,
+      hrefs: s.links.map((l) => l.href),
+      cats: s.cats.map((c) => c.id),
+    })),
     [
-      { id: 'admin', labelKey: 'settings.group.admin', hrefs: ['/admin/users', '/admin/audit', '/admin/settings'] },
-      { id: 'more', labelKey: 'settings.more', hrefs: ['/recordings'] },
+      { id: 'admin', labelKey: 'settings.group.admin', hrefs: ['/admin/users', '/admin/audit'], cats: ['sysconf'] },
+      { id: 'more', labelKey: 'settings.more', hrefs: ['/recordings'], cats: [] },
     ],
     'admin with recordings sees Administration and More (Recordings) sections on full-page Settings',
   )
@@ -174,8 +192,8 @@ const settingsNav = await import(settingsNavUrl)
     'full-page Settings renders admin/more section without phone-only and reuses shared ServerCog icon renderer',
   )
 
-  // Clicking a link item in SettingsWorkbench closes the dialog on plain primary click.
-  assert.match(settingsSrc, /className="sm-nav-item sm-nav-link"[\s\S]*?if \(isPlainPrimaryClick\(e\)\) onClose\?\.\(\)/, 'clicking admin nav link closes Settings modal')
+  // Clicking a link item in SettingsWorkbench closes the dialog on plain primary click (guarded when dirty).
+  assert.match(settingsSrc, /const handleSelectExternalLink[\s\S]*?if \(!isPlainPrimaryClick\(e\)\) return[\s\S]*?onClose\?\.\(\)/, 'clicking admin nav link closes Settings modal')
 }
 
 // 3. Responsive CSS & touch targets >= 44px & .seg width: auto fixes.

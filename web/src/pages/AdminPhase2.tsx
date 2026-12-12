@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ChevronLeft, ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
 import {
   api,
@@ -243,27 +243,43 @@ export function ForbidPasswordConfirmDialog({
 // preserves the saved-password impact confirmation dialog.
 export function SecurityPolicyRows({
   onDialog,
+  onOpenAccount,
+  onPolicyChange,
 }: {
   onDialog: (node: React.ReactNode) => void
+  onOpenAccount?: () => void
+  onPolicyChange?: (policy: AdminSecurityPolicy) => void
 }) {
   const { patchBoot } = useSession()
   const toast = useToast()
   const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      onDialog(null)
+    }
+  }, [onDialog])
 
   const load = useCallback(() => {
     setFailed(false)
     return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
       .then((p) => {
+        if (!mountedRef.current) return null
         setPolicy(p)
+        onPolicyChange?.(p)
         return p
       })
       .catch(() => {
+        if (!mountedRef.current) return null
         setFailed(true)
         return null
       })
-  }, [])
+  }, [onPolicyChange])
 
   useEffect(() => {
     void load()
@@ -278,13 +294,15 @@ export function SecurityPolicyRows({
     setBusy(true)
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      if (!mountedRef.current) return
       setPolicy(updated)
+      onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
-      toast(errorText(e), true)
+      if (mountedRef.current) toast(errorText(e), true)
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -294,18 +312,21 @@ export function SecurityPolicyRows({
       setBusy(true)
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        if (!mountedRef.current) return
         setPolicy(updated)
+        onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
-        toast(errorText(e), true)
+        if (mountedRef.current) toast(errorText(e), true)
       } finally {
-        setBusy(false)
+        if (mountedRef.current) setBusy(false)
       }
       return
     }
     setBusy(true)
     const fresh = await load()
+    if (!mountedRef.current) return
     setBusy(false)
     if (!fresh) return
     const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
@@ -315,7 +336,10 @@ export function SecurityPolicyRows({
         onClose={() => onDialog(null)}
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
-          setPolicy(updated)
+          if (mountedRef.current) {
+            setPolicy(updated)
+            onPolicyChange?.(updated)
+          }
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
           toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
@@ -359,7 +383,20 @@ export function SecurityPolicyRows({
             {!policy.require_totp && !policy.current_admin_can_require_totp && (
               <span className="admin-security-warn" role="status">
                 <span>{t('admin.security.requireTotpSelfNeed')}</span>{' '}
-                <AppLink className="link-btn admin-security-link" href="/settings/account">
+                <AppLink
+                  className="link-btn admin-security-link"
+                  href="/settings/account"
+                  onClick={
+                    onOpenAccount
+                      ? (e) => {
+                          if (!e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                            e.preventDefault()
+                            onOpenAccount()
+                          }
+                        }
+                      : undefined
+                  }
+                >
                   {t('admin.security.requireTotpOpenSettings')}
                 </AppLink>
               </span>
@@ -383,9 +420,11 @@ export function SecurityPolicyRows({
 export function SecurityPolicyPanel({
   desk,
   onDialog,
+  onPolicyChange,
 }: {
   desk?: boolean
   onDialog: (node: React.ReactNode) => void
+  onPolicyChange?: (policy: AdminSecurityPolicy) => void
 }) {
   const { patchBoot } = useSession()
   const toast = useToast()
@@ -420,6 +459,7 @@ export function SecurityPolicyPanel({
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
       setPolicy(updated)
+      onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
@@ -436,6 +476,7 @@ export function SecurityPolicyPanel({
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
         setPolicy(updated)
+        onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
@@ -458,6 +499,7 @@ export function SecurityPolicyPanel({
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
           setPolicy(updated)
+          onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
           toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
@@ -604,6 +646,7 @@ export function UserDetailAside({
   canDelete?: boolean
   refreshKey: number
 }) {
+  const { boot } = useSession()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
   const [failed, setFailed] = useState(false)
 
@@ -662,7 +705,7 @@ export function UserDetailAside({
           <dl className="desk-aside-list">
             <div>
               <dt>{t('admin.detail.loginMethods')}</dt>
-              <dd>{userAuthMethodsText(d)}</dd>
+              <dd>{userAuthMethodsText(d, boot?.local_login)}</dd>
             </div>
             {!!d.sso?.length && (
               <div>
@@ -796,7 +839,7 @@ export function UserDetailAside({
 // from desktop/tablet landscape via the aside's "Full page" button.
 
 export function AdminUserDetailPage({ id }: { id: number }) {
-  const { me } = useSession()
+  const { me, boot } = useSession()
   const toast = useToast()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
   const [notFound, setNotFound] = useState(false)
@@ -906,7 +949,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
               </div>
               <div>
                 <dt>{t('admin.detail.loginMethods')}</dt>
-                <dd>{userAuthMethodsText(detail)}</dd>
+                <dd>{userAuthMethodsText(detail, boot?.local_login)}</dd>
               </div>
               <div>
                 <dt>{t('admin.detail.twoStep')}</dt>

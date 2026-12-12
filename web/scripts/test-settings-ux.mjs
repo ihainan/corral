@@ -199,11 +199,11 @@ const appCss = readRel('../src/styles/app.css')
   i18n.setLang('zh-CN')
   assert.deepEqual(
     webhook.formatPushTestOutcome({ ok: true, target: 'webpush', results: [{ channel: 'webpush', status: 'sent' }] }, 'webpush'),
-    { text: '测试通知已送达此设备。', error: false },
+    { text: '已交给推送服务，请看这台设备是否收到。', error: false },
   )
   assert.deepEqual(
     webhook.formatPushTestOutcome({ ok: true, target: 'webhook', results: [{ channel: 'dingtalk', status: 'sent' }] }, 'webhook'),
-    { text: '测试通知已送达（钉钉群机器人）。', error: false },
+    { text: '已交给钉钉群机器人，请看目标端是否收到。', error: false },
   )
   const failRes = webhook.formatPushTestOutcome(
     { ok: true, target: 'webhook', results: [{ channel: 'feishu', status: 'failed', reason: 'timeout' }] },

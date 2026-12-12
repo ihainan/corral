@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -679,8 +680,9 @@ func canonicalizeJSON(raw json.RawMessage) ([]byte, bool) {
 }
 
 type askToolQuestion struct {
-	Header   string
-	Question string
+	Header      string
+	Question    string
+	MultiSelect bool
 	// Options are the question's choices, in order; nil when the tool_use gave
 	// none.
 	Options []askToolOption
@@ -694,9 +696,10 @@ type askToolOption struct {
 func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 	var in struct {
 		Questions []struct {
-			Header   string `json:"header"`
-			Question string `json:"question"`
-			Options  []struct {
+			Header      string `json:"header"`
+			Question    string `json:"question"`
+			MultiSelect bool   `json:"multiSelect"`
+			Options     []struct {
 				Label       string `json:"label"`
 				Description string `json:"description"`
 			} `json:"options"`
@@ -715,7 +718,7 @@ func extractAskToolQuestions(raw json.RawMessage) []askToolQuestion {
 		for _, o := range q.Options {
 			labels = append(labels, askToolOption{Label: o.Label, Description: o.Description})
 		}
-		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, Options: labels})
+		out = append(out, askToolQuestion{Header: strings.TrimSpace(q.Header), Question: qt, MultiSelect: q.MultiSelect, Options: labels})
 	}
 	return out
 }
@@ -1767,52 +1770,143 @@ func askSpaceKey(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// askRowsMatch reports whether rows, the screen rows a question is drawn on, show
-// want. Inside a row the text must equal want's text space for space (after
-// askSpaceKey). Only at a row break may want's one space go missing (Claude Code
-// breaks the row there and drops it) or no space be in want at all (a break
-// inside a word or beside CJK text): "Is it a part?" never matches a screen
-// showing "Is it apart?" on one row, which deleting every space would allow.
-// The last row may end in "…" or "..." when Claude Code cut the question short;
-// then the rows must spell the start of want and at least 8 characters of it.
-func askRowsMatch(rows []string, want string) bool {
-	w := askSpaceKey(want)
-	if w == "" {
-		return false
-	}
-	var parts []string
-	for _, r := range rows {
-		if p := askSpaceKey(r); p != "" {
-			parts = append(parts, p)
+type askRowBreak struct {
+	rowIdx     int    // break between clean[rowIdx] and clean[rowIdx+1]
+	hasNewline bool   // skipped whitespace in want contained '\n'
+	hadSpace   bool   // any whitespace was skipped at this break
+	nextWord   string // first non-space token (space break) or first rune (hard break)
+}
+
+func askNonSpaceRunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if !unicode.IsSpace(r) {
+			n++
 		}
 	}
-	if len(parts) == 0 {
-		return false
+	return n
+}
+
+// matchAskRows reports whether rows, the screen rows a question, choice, or
+// review entry is drawn on, match want with whitespace flexibility restricted
+// strictly to row boundaries:
+//   - Within each screen row, every character (including exact space counts)
+//     must match want verbatim (leading/trailing row whitespace excluded).
+//   - Across a screen row boundary, 0, 1, or multiple whitespace characters
+//     (including line/paragraph breaks) in want may be skipped.
+//   - If exact match fails and the last non-empty row ends in "…" or "...",
+//     the shown prefix before the ellipsis must match a prefix of want with
+//     at least 8 non-space runes (returning truncated=true).
+func matchAskRows(rows []string, want string) (matched bool, truncated bool, breaks []askRowBreak) {
+	w := strings.ReplaceAll(want, "\r\n", "\n")
+	w = strings.ReplaceAll(w, "\r", "\n")
+	w = strings.TrimSpace(w)
+	if w == "" {
+		return false, false, nil
+	}
+	clean := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if t := strings.TrimSpace(r); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		return false, false, nil
 	}
 	pos := 0
-	shown := 0
-	for i, p := range parts {
-		last := i == len(parts)-1
-		if last {
-			for _, cut := range []string{"…", "..."} {
-				if strings.HasSuffix(p, cut) {
-					q := strings.TrimRight(strings.TrimSuffix(p, cut), " ")
-					if strings.HasPrefix(w[pos:], q) && shown+utf8.RuneCountInString(q) >= 8 {
-						return true
+	var brks []askRowBreak
+	for i := 0; i < len(clean)-1; i++ {
+		row := clean[i]
+		if !strings.HasPrefix(w[pos:], row) {
+			return false, false, nil
+		}
+		pos += len(row)
+		wsStart := pos
+		hasNL := false
+		for pos < len(w) {
+			r, sz := utf8.DecodeRuneInString(w[pos:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			if r == '\n' {
+				hasNL = true
+			}
+			pos += sz
+		}
+		hadSpace := pos > wsStart
+		nextWord := ""
+		if pos < len(w) {
+			if hadSpace {
+				end := pos
+				for end < len(w) {
+					r, sz := utf8.DecodeRuneInString(w[end:])
+					if unicode.IsSpace(r) {
+						break
 					}
+					end += sz
 				}
+				nextWord = w[pos:end]
+			} else {
+				_, sz := utf8.DecodeRuneInString(w[pos:])
+				nextWord = w[pos : pos+sz]
 			}
 		}
-		if !strings.HasPrefix(w[pos:], p) {
-			return false
+		brks = append(brks, askRowBreak{
+			rowIdx:     i,
+			hasNewline: hasNL,
+			hadSpace:   hadSpace,
+			nextWord:   nextWord,
+		})
+	}
+	last := clean[len(clean)-1]
+	if w[pos:] == last {
+		return true, false, brks
+	}
+	for _, cut := range []string{"…", "..."} {
+		if !strings.HasSuffix(last, cut) {
+			continue
 		}
-		pos += len(p)
-		shown += utf8.RuneCountInString(p)
-		if !last && pos < len(w) && w[pos] == ' ' {
-			pos++
+		head := strings.TrimRight(strings.TrimSuffix(last, cut), " \t")
+		if strings.HasPrefix(w[pos:], head) {
+			nonSpace := askNonSpaceRunes(head)
+			for i := 0; i < len(clean)-1; i++ {
+				nonSpace += askNonSpaceRunes(clean[i])
+			}
+			if nonSpace >= 8 {
+				return true, true, brks
+			}
 		}
 	}
-	return pos == len(w)
+	return false, false, nil
+}
+
+// askRowsMatch reports whether rows, the screen rows a question or choice is
+// drawn on, match want with intra-line characters (including space counts)
+// compared verbatim and whitespace differences allowed only across row breaks.
+func askRowsMatch(rows []string, want string) bool {
+	ok, _, _ := matchAskRows(rows, want)
+	return ok
+}
+
+func askHeaderMatches(got, want string) bool {
+	g := strings.TrimSpace(got)
+	w := strings.TrimSpace(want)
+	if g == "" || w == "" {
+		return false
+	}
+	return g == w
+}
+
+func askScreenHasCheckbox(sem *PromptSemantic) bool {
+	if sem == nil {
+		return false
+	}
+	for _, o := range sem.Options {
+		if o.Checkbox {
+			return true
+		}
+	}
+	return false
 }
 
 func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bool {
@@ -1821,29 +1915,63 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 	}
 	switch sem.Kind {
 	case PromptKindClaudeAsk:
-		if len(sem.Tabs) > 1 {
+		if len(sem.Tabs) > 1 || sem.HasSubmitTab {
 			allHaveHeader := true
 			for _, q := range qs {
-				if normMenuText(q.Header) == "" {
+				if strings.TrimSpace(q.Header) == "" {
 					allHaveHeader = false
 					break
 				}
+			}
+			// A wrapped multi-line tab bar is accepted only when every parsed
+			// tab matches the tool_use header list in exact order, so prose
+			// lines that happen to look like "<words>  Submit" can never be
+			// absorbed into the tab bar without matching the log's headers.
+			if sem.TabWrapped && !allHaveHeader {
+				return false
 			}
 			if allHaveHeader {
 				if len(sem.Tabs) != len(qs) {
 					return false
 				}
 				for i, q := range qs {
-					if normMenuText(sem.Tabs[i].Label) != normMenuText(q.Header) {
+					if !askHeaderMatches(sem.Tabs[i].Label, q.Header) {
 						return false
 					}
 				}
 			}
 		}
+		screenMulti := askScreenHasCheckbox(sem)
 		// The page shows one question at a time. It must be one of this tool_use's
 		// questions, and the choices under it must be that same question's: a page
 		// showing question 2's text over question 1's options is not this prompt.
+		// When the screen identifies the active tab (via ANSI highlight on a
+		// multi-question tab bar, or a single-tab header "Ask · <Header>" /
+		// "← ☐ <Header> →"), the matched question must be that exact tab's question.
+		if sem.HasActiveTab {
+			if sem.ActiveTab < 0 || sem.ActiveTab >= len(qs) {
+				return false
+			}
+			q := qs[sem.ActiveTab]
+			if q.MultiSelect != screenMulti {
+				return false
+			}
+			if sem.ActiveTab < len(sem.Tabs) && strings.TrimSpace(sem.Tabs[sem.ActiveTab].Label) != "" && strings.TrimSpace(q.Header) != "" {
+				if !askHeaderMatches(sem.Tabs[sem.ActiveTab].Label, q.Header) {
+					return false
+				}
+			}
+			return askQuestionShown(sem, q.Question) && askOptionsShown(sem, q.Options)
+		}
 		for _, q := range qs {
+			if q.MultiSelect != screenMulti {
+				continue
+			}
+			if len(sem.Tabs) == 1 && strings.TrimSpace(sem.Tabs[0].Label) != "" && strings.TrimSpace(q.Header) != "" {
+				if !askHeaderMatches(sem.Tabs[0].Label, q.Header) {
+					continue
+				}
+			}
 			qOK := askQuestionShown(sem, q.Question)
 			if !qOK && sem.Scrolled && strings.TrimSpace(sem.Question) == "" && len(sem.QuestionLines) == 0 && len(askAgentOptions(sem.Options)) >= 2 {
 				qOK = true
@@ -1854,6 +1982,9 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 		}
 		return false
 	case PromptKindClaudeReview:
+		if sem.HasActiveTab && sem.HasSubmitTab && sem.ActiveTab != len(sem.Tabs) {
+			return false
+		}
 		// Compact review (Claude Code 2.1.340+): no full question text on screen;
 		// strictly verify every header, tab bar label, answered mark, and answer
 		// against tool_use's headers and option labels.
@@ -1862,14 +1993,14 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 				return false
 			}
 			for i, q := range qs {
-				hdr := normMenuText(q.Header)
+				hdr := strings.TrimSpace(q.Header)
 				if hdr == "" {
 					return false
 				}
-				if normMenuText(sem.Tabs[i].Label) != hdr {
+				if !askHeaderMatches(sem.Tabs[i].Label, hdr) {
 					return false
 				}
-				if normMenuText(sem.ReviewEntries[i].Header) != hdr {
+				if !askHeaderMatches(sem.ReviewEntries[i].Header, hdr) {
 					return false
 				}
 				ans := normMenuText(sem.ReviewEntries[i].Answer)
@@ -1911,6 +2042,12 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 	}
 	switch sem.Kind {
 	case PromptKindClaudeAsk:
+		if sem.HasActiveTab {
+			if sem.ActiveTab < 0 || sem.ActiveTab >= len(wantQuestions) {
+				return false
+			}
+			return askQuestionShown(sem, wantQuestions[sem.ActiveTab])
+		}
 		for _, q := range wantQuestions {
 			if askQuestionShown(sem, q) {
 				return true
@@ -1918,6 +2055,9 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 		}
 		return false
 	case PromptKindClaudeReview:
+		if sem.HasActiveTab && sem.HasSubmitTab && sem.ActiveTab != len(sem.Tabs) {
+			return false
+		}
 		// Compact review without full question text cannot be verified with
 		// question texts alone; require full tool_use headers and options.
 		if len(sem.ReviewEntries) > 0 {
@@ -1949,32 +2089,25 @@ func askPromptMatchesQuestions(wantQuestions []string, sem *PromptSemantic) bool
 }
 
 // askQuestionShown reports whether the AskUserQuestion page shows want as its
-// question, row by row as Claude Code drew it (see askRowsMatch).
+// question: exact intra-line comparison with whitespace differences allowed
+// only across screen row breaks (see matchAskRows).
 func askQuestionShown(sem *PromptSemantic, want string) bool {
 	rows := sem.QuestionLines
 	if len(rows) == 0 {
 		rows = []string{sem.Question}
 	}
-	if askQuestionRedrawn(sem, want) {
-		return true
-	}
-	if !askRowsMatch(rows, want) {
+	ok, truncated, _ := matchAskRows(rows, want)
+	if !ok {
 		return false
 	}
-	// Rows matched with their breaks taken loosely. With the width known, the
-	// question must be drawn exactly like that at it: "the notification" and
-	// "thenotification" can both be read off rows broken after "the", but
-	// only one of them breaks there; and "Use A\nor B?" is drawn on two rows,
-	// never as "Use A or B?" on one. Only a question Claude Code cut short
-	// ("…") is matched by the part it shows.
+	if !truncated {
+		return true
+	}
+	// Matched only via the "…" / "..." truncation prefix rule.
+	// Claude Code cuts a question only where it runs out of row: a short
+	// "Which mode..." that fits with room to spare is the question's own
+	// text, not a cut.
 	if sem.ScreenCols > 0 && len(sem.QuestionScreenRows) > 0 {
-		last := strings.TrimSpace(rows[len(rows)-1])
-		if !strings.HasSuffix(last, "…") && !strings.HasSuffix(last, "...") {
-			return false
-		}
-		// Claude Code cuts a question only where it runs out of row: a short
-		// "Which mode..." that fits with room to spare is the question's own
-		// text, not a cut.
 		drawn := strings.TrimRight(sem.QuestionScreenRows[len(sem.QuestionScreenRows)-1], " \t")
 		return wrapWidth(drawn) >= sem.ScreenCols-askCutSlack
 	}
@@ -1986,33 +2119,10 @@ func askQuestionShown(sem *PromptSemantic, want string) bool {
 // wide one, and the row keeps its last column free.
 const askCutSlack = 3
 
-// askQuestionRedrawn reports whether the question's rows are want drawn at the
-// screen's width, row for row.
-func askQuestionRedrawn(sem *PromptSemantic, want string) bool {
-	rows := sem.QuestionScreenRows
-	w := strings.TrimSpace(want)
-	if sem.ScreenCols <= 0 || len(rows) == 0 || w == "" {
-		return false
-	}
-	margin, _, _ := wrapLineMargin(strings.TrimRight(rows[0], " \t"))
-	content, m, ok := wrapContent(rows)
-	if !ok || m != margin {
-		return false
-	}
-	content = wrapTrimBlankRows(content)
-	for _, rule := range wrapKindText.rules(sem.claudeVersion) {
-		for _, limit := range wrapKindText.rowWidths(sem.ScreenCols, margin) {
-			got := wrapTrimBlankRows(wrapRows(w, limit, rule))
-			if len(got) > 1 && wrapHasUncertain(w) {
-				continue
-			}
-			if wrapRowsEqual(got, content) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// askWrapSlack is how far short of the effective line width a soft-wrapped
+// option row plus the next token may land (accounts for Claude Code's 2-cell
+// right padding plus 1-cell wide-character rounding).
+const askWrapSlack = 3
 
 // askTypeOption and askChatOption report the entries Claude Code adds under
 // every question ("Type something else", "Chat about this") rather than one
@@ -2053,10 +2163,10 @@ func askAgentOptions(opts []PromptOption) []PromptOption {
 // Claude Code adds its own entries ("Type something else", "Chat about this",
 // Submit) after the agent's choices, so only those at the end are left out: a
 // choice of the agent's that happens to be called "Type something else" is
-// still one of them. With the rows each choice is drawn on known, its label and
-// description must be those rows as Claude Code wraps them, all at one width;
-// otherwise the label alone must match. No choices in the tool_use (older logs,
-// tests) checks nothing.
+// still one of them. Label and description are compared row by row with
+// whitespace flexibility restricted to screen row breaks and strict
+// label/description boundary checks (see askOptionMatches).
+// No choices in the tool_use (older logs, tests) checks nothing.
 func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 	if len(want) == 0 {
 		return true
@@ -2078,65 +2188,131 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 		}
 		wantSlice = want[startNum-1 : startNum-1+len(got)]
 	}
-	withRows := true
-	widest := 0
-	for _, o := range got {
-		if len(o.Rows) == 0 {
-			withRows = false
-			break
-		}
-		for _, r := range o.Rows {
-			widest = max(widest, wrapWidth(r))
-		}
-	}
-	if !withRows {
-		for i := range wantSlice {
-			if !askRowsMatch([]string{got[i].Label}, wantSlice[i].Label) {
-				return false
-			}
-		}
-		return true
-	}
-	// The width the choices were wrapped at is not on the screen: try each one
-	// from the widest row up to the screen's.
-	top := sem.ScreenCols
-	if top <= 0 || top < widest {
-		top = widest + 40
-	}
-	for limit := max(widest, 2); limit <= top; limit++ {
-		for _, rule := range wrapKindText.rules(sem.claudeVersion) {
-			if askOptionsDrawnAt(got, wantSlice, limit, rule) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// askOptionsDrawnAt reports whether every choice's rows are its label, then its
-// description, wrapped at limit.
-func askOptionsDrawnAt(got []PromptOption, want []askToolOption, limit int, rule wrapRule) bool {
-	for i, w := range want {
-		lbl := strings.TrimSpace(w.Label)
-		if lbl == "" || strings.Contains(lbl, "\n") {
-			return false
-		}
-		rows := wrapRows(lbl, limit, rule)
-		if len(rows) > 1 && wrapHasUncertain(lbl) {
-			return false
-		}
-		if d := strings.TrimSpace(w.Description); d != "" {
-			if wrapHasUncertain(d) && len(wrapRows(d, limit, rule)) > 1 {
-				return false
-			}
-			rows = append(rows, wrapRows(d, limit, rule)...)
-		}
-		rows = wrapTrimBlankRows(rows)
-		if !wrapRowsEqual(rows, wrapTrimBlankRows(got[i].Rows)) {
+	for i := range wantSlice {
+		if !askOptionMatches(got[i], wantSlice[i], sem.ScreenCols) {
 			return false
 		}
 	}
 	return true
+}
+
+func askOptionSplitIndentsOK(indents []int, split int) bool {
+	// Every label continuation row (1..split-1) must align with row 0's label column.
+	for i := 1; i < split; i++ {
+		if indents[i] != indents[0] {
+			return false
+		}
+	}
+	// Every description row (split..end) must share a single indent column.
+	descIndent := indents[split]
+	for i := split + 1; i < len(indents); i++ {
+		if indents[i] != descIndent {
+			return false
+		}
+	}
+	return true
+}
+
+func askWrapBreaksFull(rows []string, indents []int, breaks []askRowBreak, effCols int) bool {
+	if effCols <= 0 || len(breaks) == 0 || len(indents) != len(rows) {
+		return true
+	}
+	for _, b := range breaks {
+		if b.hasNewline || b.rowIdx < 0 || b.rowIdx >= len(rows) || b.nextWord == "" {
+			continue
+		}
+		rw := indents[b.rowIdx] + wrapWidth(rows[b.rowIdx])
+		gap := 0
+		if b.hadSpace {
+			gap = 1
+		}
+		fit := rw + gap + wrapWidth(b.nextWord)
+		if fit < effCols-askWrapSlack {
+			return false
+		}
+	}
+	return true
+}
+
+// askOptionMatches reports whether one drawn choice matches want's label and
+// optional description. Within each screen row characters (including space
+// counts) must match verbatim; whitespace flexibility applies only at row
+// breaks. When a description is present, the label must end at a screen row
+// boundary and the description must begin on the next row, respecting indent
+// columns when they differ and verifying that soft-wrapped rows of both label
+// and description filled their available width so the boundary cannot slide.
+func askOptionMatches(got PromptOption, want askToolOption, screenCols int) bool {
+	if strings.TrimSpace(want.Label) == "" {
+		return false
+	}
+	if len(got.Rows) == 0 {
+		return askRowsMatch([]string{got.Label}, want.Label)
+	}
+	var rows []string
+	var indents []int
+	hasIndents := len(got.RowIndents) == len(got.Rows)
+	for i, r := range got.Rows {
+		if t := strings.TrimSpace(r); t != "" {
+			rows = append(rows, t)
+			if hasIndents {
+				indents = append(indents, got.RowIndents[i])
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return false
+	}
+	// Side-by-side preview layout draws no descriptions beneath options; all
+	// left-column continuation rows belong to the option label.
+	if got.Beside {
+		return askRowsMatch(rows, want.Label)
+	}
+	effCols := screenCols
+	if effCols <= 0 && hasIndents {
+		for i, r := range rows {
+			if w := indents[i] + wrapWidth(r); w > effCols {
+				effCols = w
+			}
+		}
+	}
+	if strings.TrimSpace(want.Description) == "" {
+		if hasIndents {
+			for i := 1; i < len(indents); i++ {
+				if indents[i] != indents[0] {
+					return false
+				}
+			}
+		}
+		ok, _, breaks := matchAskRows(rows, want.Label)
+		if !ok {
+			return false
+		}
+		return askWrapBreaksFull(rows, indents, breaks, effCols)
+	}
+	// Claude Code draws the description on its own line(s) below the label.
+	for split := 1; split < len(rows); split++ {
+		if hasIndents && !askOptionSplitIndentsOK(indents, split) {
+			continue
+		}
+		lblOK, lblTrunc, lblBreaks := matchAskRows(rows[:split], want.Label)
+		if !lblOK || lblTrunc {
+			continue
+		}
+		descOK, _, descBreaks := matchAskRows(rows[split:], want.Description)
+		if !descOK {
+			continue
+		}
+		if hasIndents {
+			if !askWrapBreaksFull(rows[:split], indents[:split], lblBreaks, effCols) {
+				continue
+			}
+			if !askWrapBreaksFull(rows[split:], indents[split:], descBreaks, effCols) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func singleValuePromptMatches(want, labelPrefix string, sem *PromptSemantic) bool {

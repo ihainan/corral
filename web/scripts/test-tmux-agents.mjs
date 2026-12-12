@@ -25,7 +25,11 @@ const sessionNameUrl = transpileToDataURL('../src/terminal/sessionName.ts', [
 const sideStateUrl = transpileToDataURL('../src/terminal/sideState.ts')
 const agentOrderUrl = transpileToDataURL('../src/terminal/agentOrder.ts')
 const screenDecorUrl = transpileToDataURL('../src/terminal/screenDecor.ts')
-const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
+const wrapWidthUrl = transpileToDataURL('../src/terminal/wrapWidth.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [
+  ["'./screenDecor'", `'${screenDecorUrl}'`],
+  ["'./wrapWidth'", `'${wrapWidthUrl}'`],
+])
 const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const agentTabPolicyUrl = transpileToDataURL('../src/terminal/agentTabPolicy.ts')
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [

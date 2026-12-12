@@ -3,6 +3,7 @@ import {
   isAskKeyHintLine,
   isDecorativeLine,
   isPreviewCutLine,
+  isRuleLine,
   isScrollHint,
   isSolidRuleLine,
   isStatusFooterLine,
@@ -49,7 +50,7 @@ const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
 const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
 const submitRowRe = /^(?:\s*(❯)\s+|\s+)(Submit|Next)\s*$/
-const askFooterCueRe = /\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b/i
+const askFooterCueRe = /\bto\s+navigate\b|\bto\s+switch\b|\bspace\s+to\s+toggle\b|\benter\s+to\s+(?:select|submit)\b|\bnotes:\s*press\s+n\b/i
 
 const maxContLines = 12
 const menuFooterLimit = 6
@@ -307,8 +308,140 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 // end with a choice to type an answer or talk it over; they put a line
 // under each choice that tells of it: there, a choice's further lines are
 // that, not the rest of its words wrapped. A permission prompt has neither.
-const describes = /to navigate|space to toggle/i
+const describes = /to navigate|to switch|space to toggle|enter to (?:select|submit)/i
 const ownAnswer = /^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$/i
+
+// AskUserQuestion tab bar patterns (single-line and wrapped, matching
+// askScreen.ts and internal/convo/prompt_semantic.go parseAskTabBarBlock) so
+// question() stops before the tab header without swallowing a question that
+// starts with "Submit" or "✔ Submit".
+const askNewMultiTabRe = /^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$/
+const askNewLoneTabRe = /^[ \t]*Ask[ \t]+·[ \t]+\S.*$/
+const askLegacyMultiTabRe = /^\s*(?:←\s+)?(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
+const askLegacyArrowTabRe = /^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$/
+const askLegacyLoneTabRe = /^\s*[☐☒]\s+\S.*$/
+const askNewTabStartRe = /^[ \t]*Ask[ \t]{2,}\S/
+const askNewTabSubmitEndRe = /^[ \t]*(?:\S.*?[ \t]{2,})?Submit[ \t]*$/
+const askLegacyTabStartRe = /^[ \t]*(?:←[ \t]+)?[☐☒☑✔✓][ \t]+\S/
+const askLegacyTabContRe = /^[ \t]*[☐☒☑✔✓][ \t]+\S/
+const askLegacyTabSubmitEndRe = /^[ \t]*(?:[☐☒☑✔✓][ \t]+\S.*?[ \t]+)?[✔✓][ \t]+Submit(?:[ \t]+→)?[ \t]*$/
+
+function isSingleLineAskTabBar(l: string): boolean {
+  return (
+    askNewMultiTabRe.test(l) ||
+    askNewLoneTabRe.test(l) ||
+    askLegacyMultiTabRe.test(l) ||
+    askLegacyArrowTabRe.test(l) ||
+    askLegacyLoneTabRe.test(l)
+  )
+}
+
+function isWrappedAskTabCont(l: string): boolean {
+  if (isDecorativeLine(l) || l.includes('❯') || /^\s*│/.test(l) || menuLine.test(l)) return false
+  if (/^\s*(?:(?:\d{1,2}\.\s+)?Chat about this|Review your answers)\s*$/i.test(l)) return false
+  return true
+}
+
+function countNewAskTabSegment(s: string): number {
+  const t = s.trim()
+  if (!t) return 0
+  const parts = t.split(/[ \t]{2,}/)
+  let n = 0
+  for (const part of parts) {
+    const trimmed = part.trim().replace(/[ \t]+[✔✓]$/, '').trim()
+    if (!trimmed || trimmed === '✔' || trimmed === '✓' || [...trimmed].length > 48) return -1
+    n++
+  }
+  return n > 0 ? n : -1
+}
+
+function countLegacyAskTabs(joined: string): number {
+  let s = joined.trim()
+  s = s.replace(/^←\s*/, '').replace(/\s*→$/, '').trim()
+  s = s.replace(/\s*[✔✓]\s+Submit$/, '').trim()
+  const re = /\s{2,}[☐☒☑]/.test(s)
+    ? /([☐☒☑])\s+(\S.*?)(?=\s{2,}[☐☒☑]|\s*$)/g
+    : /([☐☒☑])\s+(\S.*?)(?=\s+[☐☒☑]|\s*$)/g
+  let n = 0
+  for (const m of s.matchAll(re)) {
+    if (m[2].trim()) n++
+  }
+  return n
+}
+
+function wrappedAskTabEndFrom(lines: string[], start: number, endLimit: number): number {
+  if (start < 0 || start >= endLimit) return -1
+  const first = lines[start]
+  // Complete single-line bars never extend onto a following line.
+  if (askNewMultiTabRe.test(first) || askNewLoneTabRe.test(first) || askLegacyMultiTabRe.test(first) || askLegacyArrowTabRe.test(first)) {
+    return -1
+  }
+  const lim = Math.min(endLimit, start + 5)
+  if (askNewTabStartRe.test(first) && !askNewLoneTabRe.test(first)) {
+    const restFirst = first.trim().replace(/^Ask/, '').trim()
+    if (restFirst && !restFirst.startsWith('·')) {
+      let total = countNewAskTabSegment(restFirst)
+      if (total > 0) {
+        for (let k = start + 1; k < lim; k++) {
+          if (!isWrappedAskTabCont(lines[k])) break
+          const cand = lines[k]
+          if (askNewTabSubmitEndRe.test(cand)) {
+            const t = cand.trim()
+            const tail = t === 'Submit' ? '' : t.replace(/[ \t]{2,}Submit$/, '').trim()
+            const tailCount = countNewAskTabSegment(tail)
+            if (tailCount >= 0 && total + tailCount >= 2) return k
+            break
+          }
+          const midCount = countNewAskTabSegment(cand)
+          if (midCount <= 0) break
+          total += midCount
+        }
+      }
+    }
+  }
+  if (askLegacyTabStartRe.test(first)) {
+    const parts = [first.trim()]
+    for (let k = start + 1; k < lim; k++) {
+      if (!isWrappedAskTabCont(lines[k])) break
+      const cand = lines[k]
+      if (askLegacyTabSubmitEndRe.test(cand)) {
+        const joined = [...parts, cand.trim()].join('  ')
+        if (countLegacyAskTabs(joined) >= 2) return k
+        break
+      }
+      if (!askLegacyTabContRe.test(cand)) break
+      parts.push(cand.trim())
+    }
+  }
+  return -1
+}
+
+function isAskTabBoundaryAt(lines: string[], idx: number): boolean {
+  if (idx < 0 || idx >= lines.length) return false
+  if (isSingleLineAskTabBar(lines[idx])) return true
+  for (let st = Math.max(0, idx - 4); st < idx; st++) {
+    if (wrappedAskTabEndFrom(lines, st, idx + 1) === idx) return true
+  }
+  return false
+}
+
+function hasCueInTail(lines: string[], start: number, end: number, re: RegExp): boolean {
+  for (let i = start; i < end; i++) {
+    if (re.test(lines[i])) return true
+    if (
+      i > start &&
+      !lines[i].includes('❯') &&
+      !menuLine.test(lines[i]) &&
+      !lines[i - 1].includes('❯') &&
+      !menuLine.test(lines[i - 1])
+    ) {
+      const prev = lines[i - 1].trim()
+      const cur = lines[i].trim()
+      if (prev && cur && re.test(`${prev} ${cur}`)) return true
+    }
+  }
+  return false
+}
 
 export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
 
@@ -328,7 +461,7 @@ export function footerSupportsDigitKeys(footer: string): boolean {
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
-  if (lines.slice(-10).some((l) => describes.test(l))) {
+  if (!codex && hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, describes)) {
     const q = readMenu(lines, true, false, false, rawFooter)
     if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next')) return { ...q, asks: true }
   }
@@ -390,10 +523,14 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let hasAskFooter = beside
   if (!codex && !hasAskFooter) {
     const cueStart = Math.max(0, end - 12)
-    for (let i = cueStart; i < end; i++) {
-      if (askFooterCueRe.test(lines[i]) || (!lines[i].includes('❯') && chatFooterRe.test(lines[i]))) {
-        hasAskFooter = true
-        break
+    if (hasCueInTail(lines, cueStart, end, askFooterCueRe)) {
+      hasAskFooter = true
+    } else {
+      for (let i = cueStart; i < end; i++) {
+        if (!lines[i].includes('❯') && chatFooterRe.test(lines[i])) {
+          hasAskFooter = true
+          break
+        }
       }
     }
   }
@@ -487,6 +624,26 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         ) {
           end -= 3
           totalSkipped += 3
+          footerLimit++
+          continue
+        }
+      }
+    }
+    if (
+      !hasAskFooter &&
+      end >= 2 &&
+      !l.includes('❯') &&
+      !menuLine.test(l) &&
+      !lines[end - 2].includes('❯') &&
+      !menuLine.test(lines[end - 2])
+    ) {
+      const prev = lines[end - 2].trim()
+      const cur = l.trim()
+      if (prev && cur) {
+        const joined = `${prev} ${cur}`
+        if (isAskKeyHintLine(joined) || isAskKeyHintLine(`${prev}${cur}`) || (!isAskKeyHintLine(prev) && isCompleteFooter(joined))) {
+          end -= 2
+          totalSkipped += 2
           footerLimit++
           continue
         }
@@ -873,7 +1030,7 @@ export function question(text: string): string {
     // (cut: the lines it may take taken, and more of it above them.)
     let j = i - 1
     for (; j >= 0 && i - j <= (quoted ? 24 : 3); j--) {
-      if (quoted ? !/^\s*│/.test(lines[j]) : !strip(lines[j]) || dashedRule.test(lines[j])) break
+      if (quoted ? !/^\s*│/.test(lines[j]) : !strip(lines[j]) || dashedRule.test(lines[j]) || (asks && (isRuleLine(lines[j]) || isAskTabBoundaryAt(lines, j)))) break
       const above = strip(lines[j])
       // (Another menu's: only what it goes on from, wrapped: a line not
       // ended, the next going on in lower case or in Chinese.)
@@ -1504,9 +1661,16 @@ function ruleAbove(lines: string[], top: number): number {
 // key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
 // alone, joined by "·".
 const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
-const footerHint = new RegExp(String.raw`^${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?\s+to(?:\s+[\w-]+)*$`, 'i')
+const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to(?:\s+[\w-]+)+$`, 'i')
 
-// lastFooter finds the last footer line (a wrapped one's second line
+function isCompleteFooter(s: string): boolean {
+  const t = s.trim()
+  if (!t || t.includes('❯') || /^[·•]|[·•]$/.test(t)) return false
+  const segs = t.split(/\s*[·•]\s*/)
+  return segs.length > 0 && segs.every((seg) => footerHint.test(seg)) && segs.some((seg) => /^(?:esc|enter)\s/i.test(seg))
+}
+
+// lastFooter finds the last footer line (a wrapped one's continuation lines
 // included) and returns the line after it.
 function lastFooter(lines: string[]): { end: number } | -1 {
   // A footer wraps only when its next word does not fit on the row, so a
@@ -1524,14 +1688,51 @@ function lastFooter(lines: string[]): { end: number } | -1 {
   for (let i = lines.length - 1; i >= 0; i--) {
     const t = lines[i].trim()
     if (!t) continue
-    const segs = t.split(/\s+·\s+/)
-    if (segs.every((s) => footerHint.test(s)) && segs.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
-    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", or "Esc to cancel · ctrl+x r to
-    // report" / "unwanted prompt": a footer wrapped on a narrow screen.
-    if (i > 0 && /^[\w-]+(?:\s+[\w-]+)*$/.test(t) && textCols(lines[i - 1].trimEnd()) + 1 + textCols(t.split(/\s+/)[0]) > widest) {
-      const prev = lines[i - 1].trim().split(/\s+·\s+/)
-      const joined = [...prev.slice(0, -1), prev[prev.length - 1] + ' ' + t]
-      if (prev.length > 1 && joined.every((s) => footerHint.test(s)) && joined.some((s) => /^(?:esc|enter)\s/i.test(s))) return { end: i + 1 }
+    if (isCompleteFooter(t)) return { end: i + 1 }
+    if (lines[i].includes('❯') || menuLine.test(lines[i])) continue
+    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", "Enter to select · Tab/Arrow keys to" /
+    // "navigate · Esc to cancel", or "Esc to cancel · ctrl+x r to report" / "unwanted prompt":
+    // a footer wrapped onto a second line on a narrow screen.
+    if (i > 0 && !lines[i - 1].includes('❯') && !menuLine.test(lines[i - 1])) {
+      const prev = lines[i - 1].trim()
+      if (prev) {
+        const joined = `${prev} ${t}`
+        const joinedTight = `${prev}${t}`
+        if (isAskKeyHintLine(joined) || isAskKeyHintLine(joinedTight)) {
+          if (!isAskKeyHintLine(prev) || /^[·•]/.test(t) || /[·•]$/.test(prev)) return { end: i + 1 }
+        }
+        if (
+          !isAskKeyHintLine(prev) &&
+          isCompleteFooter(joined) &&
+          (!isCompleteFooter(prev) ||
+            (/^[\w-]+(?:\s+[\w-]+)*$/.test(t) && textCols(lines[i - 1].trimEnd()) + 1 + textCols(t.split(/\s+/)[0]) > widest))
+        ) {
+          return { end: i + 1 }
+        }
+      }
+    }
+    // A 3-line wrapped Claude Code key-hint footer (e.g. "Enter to select · Tab/Arrow keys to" /
+    // "navigate · Tab to switch" / "questions · Esc to cancel").
+    if (
+      i > 1 &&
+      !lines[i - 1].includes('❯') &&
+      !menuLine.test(lines[i - 1]) &&
+      !lines[i - 2].includes('❯') &&
+      !menuLine.test(lines[i - 2])
+    ) {
+      const a = lines[i - 2].trim()
+      const b = lines[i - 1].trim()
+      if (
+        a &&
+        b &&
+        !isAskKeyHintLine(a) &&
+        (isAskKeyHintLine(`${a} ${b} ${t}`) ||
+          isAskKeyHintLine(`${a}${b}${t}`) ||
+          isAskKeyHintLine(`${a} ${b}${t}`) ||
+          isAskKeyHintLine(`${a}${b} ${t}`))
+      ) {
+        return { end: i + 1 }
+      }
     }
   }
   return -1

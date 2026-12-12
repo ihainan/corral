@@ -39,6 +39,26 @@ func codexIdleInput(screen string) error {
 	return nil
 }
 
+// codexScreenWorking reports whether Codex's plain (SGR-stripped) screen shows
+// an active turn ("esc to interrupt" status line, or "tab to queue" /
+// "· Working" in the footer below its input box). Used by queue_if_busy sends
+// to decide at keypress time whether to queue via Tab or submit directly via Enter.
+func codexScreenWorking(plain string) bool {
+	if strings.Contains(plain, "esc to interrupt") {
+		return true
+	}
+	lines := strings.Split(strings.ReplaceAll(plain, "\r", ""), "\n")
+	if _, foot, footed, ok := codexInputSpan(lines); ok && footed {
+		for _, l := range lines[foot:] {
+			lower := strings.ToLower(l)
+			if strings.Contains(lower, "tab to queue") || strings.Contains(l, "· Working") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // codexPlaceholderText: what Codex's input shows when empty.
 const codexPlaceholderText = "Ask Codex to do anything"
 

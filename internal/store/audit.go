@@ -20,9 +20,21 @@ type AuditEntry struct {
 	Detail      json.RawMessage `json:"detail"`
 }
 
-// Audit appends one entry. Detail must never contain secrets; callers pass
-// metadata only (ids, sizes, durations).
-func (s *Store) Audit(ctx context.Context, userID *int64, username, action, target, ip string, detail map[string]any) error {
+// AuditRecord describes an audit_log row written atomically inside a store transaction.
+type AuditRecord struct {
+	UserID   *int64
+	Username string
+	Action   string
+	Target   string
+	IP       string
+	Detail   map[string]any
+}
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertAudit(ctx context.Context, exec sqlExecer, ts int64, userID *int64, username, action, target, ip string, detail map[string]any) error {
 	d := ""
 	if len(detail) > 0 {
 		b, err := json.Marshal(detail)
@@ -31,10 +43,16 @@ func (s *Store) Audit(ctx context.Context, userID *int64, username, action, targ
 		}
 		d = string(b)
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := exec.ExecContext(ctx,
 		`INSERT INTO audit_log (ts, user_id, username, action, target, ip, detail) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		s.unix(), userID, username, action, target, ip, d)
+		ts, userID, username, action, target, ip, d)
 	return err
+}
+
+// Audit appends one entry. Detail must never contain secrets; callers pass
+// metadata only (ids, sizes, durations).
+func (s *Store) Audit(ctx context.Context, userID *int64, username, action, target, ip string, detail map[string]any) error {
+	return insertAudit(ctx, s.db, s.unix(), userID, username, action, target, ip, detail)
 }
 
 type AuditQuery struct {

@@ -540,17 +540,18 @@ await run('fix1-5-wrappedLabelStrictDescription', () => {
   }
   assert.equal(askOn(callDiffDesc, dangerousScreen), -1, 'wrappedLabel must reject mismatched description')
 
-  // Genuine wrapped label whose tail matches log's description -> MUST match!
+  // Genuine wrapped label whose description begins on a new screen row -> MUST match!
   const genuineScreen = readAskScreen(
     [
       '☐ Action',
       '',
       'What should we do?',
       '❯ 1. Keep all existing',
-      '     files in repository Preserve everything untouched',
+      '     files in repository',
+      '     Preserve everything untouched',
       '  2. Abort',
       '  3. Type something.',
-      '────────────────────────────────',
+      '──────────────────────────',
       '  4. Chat about this',
       '',
       'Enter to select · ↑/↓ to navigate · Esc to cancel',
@@ -570,6 +571,24 @@ await run('fix1-5-wrappedLabelStrictDescription', () => {
     ],
   }
   assert.equal(askOn(callGenuine, genuineScreen), 0, 'genuine wrapped label with matching description should match')
+
+  // Mid-line split (label tail and description sharing one screen row) -> MUST NOT match!
+  const midLineScreen = readAskScreen(
+    [
+      '☐ Action',
+      '',
+      'What should we do?',
+      '❯ 1. Keep all existing',
+      '     files in repository Preserve everything untouched',
+      '  2. Abort',
+      '  3. Type something.',
+      '────────────────────────────────────────────────────────────',
+      '  4. Chat about this',
+      '',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n'),
+  )
+  assert.equal(askOn(callGenuine, midLineScreen), -1, 'label and description sharing one screen row must not match')
 })
 
 // 16. [FIX1 #6] tabLine must not match ☑ inside question body and must not split "Color ✔ dark"
@@ -944,7 +963,7 @@ await run('narrow333-multiQuestionDisambiguation', () => {
   }
   assert.equal(askOn(multiUnique, s), 1, 'multi-question scrolled screen must identify unique matching question index 1')
 
-  // Multi-question call where two questions share the visible options 1 & 2 -> ambiguous -> returns -1.
+  // Multi-question call where two questions share the visible options 1 & 2 (labels AND descriptions) -> ambiguous -> returns -1.
   const multiAmbiguous = {
     id: 'toolu_multi_ambig',
     name: 'AskUserQuestion',
@@ -955,14 +974,34 @@ await run('narrow333-multiQuestionDisambiguation', () => {
         question: '另一个问题也有相同前两项？',
         multi: false,
         options: [
-          { label: '接口 + 缓存兜底 (Recommended)', description: '别的说明' },
-          { label: '只读缓存', description: '别的说明' },
+          narrow333Call.asks[0].options[0],
+          narrow333Call.asks[0].options[1],
           { label: '完全关闭', description: '第三项不同但滚在画面外' },
         ],
       },
     ],
   }
   assert.equal(askOn(multiAmbiguous, s), -1, 'ambiguous multi-question scrolled screen must fall back to terminal (-1)')
+
+  // Multi-question call where Q2 has the same labels but different visible descriptions -> uniquely matches Q1 (index 0).
+  const multiDiffDesc = {
+    id: 'toolu_multi_diff_desc',
+    name: 'AskUserQuestion',
+    asks: [
+      narrow333Call.asks[0],
+      {
+        header: '备份来源',
+        question: '另一个问题有不同说明？',
+        multi: false,
+        options: [
+          { label: '接口 + 缓存兜底 (Recommended)', description: '别的说明' },
+          { label: '只读缓存', description: '别的说明' },
+          { label: '完全关闭', description: '第三项不同' },
+        ],
+      },
+    ],
+  }
+  assert.equal(askOn(multiDiffDesc, s), 0, 'visible descriptions must disambiguate otherwise same-label options')
 })
 
 await run('narrow333-answerOption2AndOffscreenOption3', async () => {
@@ -1945,6 +1984,285 @@ await run('claude-2.1.341-real-fixtures-and-interactions', async () => {
   assert.match(i18nSrc, /'ask\.reviewHeader':\s*'\{header\}:'/, 'en ask.reviewHeader missing')
   assert.match(i18nSrc, /'ask\.reviewNotAnswered':\s*'未回答'/, 'zh ask.reviewNotAnswered missing')
   assert.match(i18nSrc, /'ask\.reviewNotAnswered':\s*'Not answered'/, 'en ask.reviewNotAnswered missing')
+})
+
+// Narrow 2.1.345+ single-question multi-select ("space to toggle · esc to cancel"),
+// narrow single-select ("enter to select · esc to cancel" / "←/→ to switch · ..."),
+// wrapped 2-line tab bars (2.1.340+ and legacy), and compact review with wrapped tab bar.
+await run('narrowAskFootersAndWrappedTabBars', () => {
+  // (1) Single-question multi-select with │-wrapped question and "space to toggle · esc to cancel".
+  const singleMulti = [
+    '────────────────────────────────────────',
+    '  Ask · 混排',
+    '',
+    '  │ 要不要把 notify 的 Bark',
+    '  │ 地址写进 .env？',
+    '  ❯ 1. [ ] 写进 .env（推荐）',
+    '           与现有密钥放在一起',
+    '    2. [ ] Keep it out',
+    '           Only a comment',
+    '    3. [ ] Type something else',
+    '       Submit',
+    '',
+    '  space to toggle · esc to cancel',
+  ].join('\n')
+  const rSingleMulti = readAskScreen(singleMulti)
+  assert.equal(rSingleMulti.kind, 'question', `single-question multi-select must parse, got ${rSingleMulti.kind}`)
+  assert.equal(rSingleMulti.multi, true)
+  assert.equal(rSingleMulti.question, '要不要把 notify 的 Bark地址写进 .env？')
+  assert.deepEqual(
+    rSingleMulti.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, ticked: o.ticked })),
+    [
+      { n: 1, label: '写进 .env（推荐）', cursor: true, ticked: false },
+      { n: 2, label: 'Keep it out', cursor: false, ticked: false },
+      { n: 3, label: 'Type something else', cursor: false, ticked: false },
+    ],
+  )
+  assert.deepEqual(rSingleMulti.submit, { cursor: false })
+  assert.equal(rSingleMulti.own, 3)
+
+  // (2) Wrapped 2.1.340+ tab bar with Submit-only continuation line (with and without blank line).
+  const wrapSubmitOnly = [
+    '────────────────────────────────────────────',
+    '  Ask  目标环境   发布窗口   回滚方式',
+    '   Submit',
+    '',
+    '  本次演练先在哪个环境执行？',
+    '  ❯ 1. 开发集群',
+    '       先在开发环境验证流程',
+    '    2. 预发集群',
+    '       在预发环境做全量演练',
+    '    3. Type something else',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  for (const raw of [wrapSubmitOnly, wrapSubmitOnly.replace('   Submit\n\n', '   Submit\n')]) {
+    const r = readAskScreen(raw)
+    assert.equal(r.kind, 'question')
+    assert.deepEqual(
+      r.tabs.map((tb) => tb.label),
+      ['目标环境', '发布窗口', '回滚方式'],
+    )
+    assert.equal(r.question, '本次演练先在哪个环境执行？')
+    assert.equal(r.options.length, 3)
+  }
+
+  // (3) Wrapped 2.1.340+ tab bar with remaining header + Submit, │-wrapped question, and "←/→ to switch" footer.
+  const wrapHeaderAndSubmit = [
+    '─────────────────────────────────────────────────',
+    '  Ask  部署区域 ✔   日志级别   通知渠道',
+    '   QA 验收   Submit',
+    '',
+    '  │ 切换期间服务端采用什么日志级别？',
+    '  │ 这会影响磁盘占用和排障速度。',
+    '  ❯ 1. [ ] 保持 info',
+    '           只记录关键状态变更',
+    '    2. [ ] 临时 debug',
+    '           输出完整请求链路',
+    '    3. [ ] Type something else',
+    '       Next',
+    '',
+    '  ←/→ to switch · space to toggle · esc to cancel',
+  ].join('\n')
+  const rWrap4 = readAskScreen(wrapHeaderAndSubmit)
+  assert.equal(rWrap4.kind, 'question')
+  assert.equal(rWrap4.multi, true)
+  assert.deepEqual(rWrap4.tabs, [
+    { label: '部署区域', answered: true },
+    { label: '日志级别', answered: false },
+    { label: '通知渠道', answered: false },
+    { label: 'QA 验收', answered: false },
+  ])
+  assert.equal(rWrap4.question, '切换期间服务端采用什么日志级别？这会影响磁盘占用和排障速度。')
+  assert.deepEqual(rWrap4.submit, { cursor: false, label: 'Next' })
+
+  // (4) Wrapped legacy icon tab bar.
+  const wrapLegacy = [
+    '────────────────────────────────────────',
+    '←  ☒ 目标环境  ☐ 发布窗口',
+    '   ☐ 回滚方式  ✔ Submit  →',
+    '',
+    '本次演练需要覆盖哪些时段？',
+    '❯ 1. 工作日白天',
+    '  2. 工作日夜间',
+    '  3. Type something.',
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const rLeg = readAskScreen(wrapLegacy)
+  assert.equal(rLeg.kind, 'question')
+  assert.deepEqual(rLeg.tabs, [
+    { label: '目标环境', answered: true },
+    { label: '发布窗口', answered: false },
+    { label: '回滚方式', answered: false },
+  ])
+  assert.equal(rLeg.question, '本次演练需要覆盖哪些时段？')
+
+  // (5) Complete single-line tab bar followed by a genuine question starting with "Submit" must not swallow the question.
+  const submitQuestion = [
+    '────────────────────────────────────────────────────',
+    '  Ask  部署区域   通知渠道   Submit',
+    '  Submit the deployment plan now?',
+    '  ❯ 1. 立即执行',
+    '    2. 暂缓执行',
+    '    3. Type something else',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  const rSubQ = readAskScreen(submitQuestion)
+  assert.equal(rSubQ.kind, 'question')
+  assert.deepEqual(
+    rSubQ.tabs.map((tb) => tb.label),
+    ['部署区域', '通知渠道'],
+  )
+  assert.equal(rSubQ.question, 'Submit the deployment plan now?')
+
+  // (6) Compact Review page with wrapped 2-line tab bar.
+  const compactReviewWrapped = [
+    '────────────────────────────────────────────',
+    '  Ask  目标环境 ✔   发布窗口 ✔   回滚方式 ✔',
+    '   Submit',
+    '',
+    '  目标环境: 开发集群',
+    '  发布窗口: 工作日白天',
+    '  回滚方式: 自动回退',
+    '',
+    '  ❯ 1. Submit answers',
+    '    2. Cancel',
+    '',
+    '  enter to select · esc to cancel',
+  ].join('\n')
+  const rCompRev = readAskScreen(compactReviewWrapped)
+  assert.equal(rCompRev.kind, 'review')
+  assert.equal(rCompRev.compact, true)
+  assert.equal(rCompRev.incomplete, false)
+  assert.deepEqual(rCompRev.answers, [
+    { question: '目标环境', answer: '开发集群' },
+    { question: '发布窗口', answer: '工作日白天' },
+    { question: '回滚方式', answer: '自动回退' },
+  ])
+
+  // (7) Permission prompt with "enter to confirm · esc to cancel" (e.g. WebFetch) must remain unknown to askScreen.
+  const webfetchPerm = [
+    '────────────────────────────────────────────',
+    ' Fetch',
+    '',
+    '   https://example.com/',
+    '',
+    ' Do you want to allow Claude to fetch this',
+    ' content?',
+    ' ❯ 1. Yes',
+    '   2. Yes, and don\'t ask again for example.com',
+    '   3. No',
+    '',
+    ' enter to confirm · esc to cancel',
+  ].join('\n')
+  assert.equal(readAskScreen(webfetchPerm).kind, 'unknown', 'WebFetch permission prompt must not parse as AskUserQuestion')
+})
+
+await run('round4-breakOnlyWhitespaceAndBoundaryAndActiveTab', () => {
+  const wrapDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'prompt-wrap')
+  const longoptVis = readFileSync(resolve(wrapDir, '2.1.345-40x40-ask-longopt-visible.txt'), 'utf8')
+  const longoptIn = JSON.parse(readFileSync(resolve(wrapDir, '2.1.345-40x40-ask-longopt-input.json'), 'utf8'))
+  const sLong = readAskScreen(longoptVis)
+  assert.equal(sLong.kind, 'question')
+  const makeLongCall = (label0, desc0) => ({
+    id: 'toolu_longopt',
+    name: 'AskUserQuestion',
+    asks: longoptIn.input.questions.map((q, qi) => ({
+      header: q.header,
+      question: q.question,
+      multi: !!q.multiSelect,
+      options: q.options.map((o, oi) =>
+        qi === 0 && oi === 0 ? { label: label0, description: desc0 } : { label: o.label, description: o.description },
+      ),
+    })),
+  })
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user tables', 'One backup covers everything'), sLong),
+    0,
+    'genuine longopt must match',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL', 'database next to the user tables One backup covers everything'), sLong),
+    -1,
+    'shifted label/description split to row 1 must be rejected',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user', 'tables One backup covers everything'), sLong),
+    -1,
+    'shifted label/description split to row 2 must be rejected',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user tables One backup covers everything', ''), sLong),
+    -1,
+    'merged label+description must be rejected',
+  )
+
+  // Issue #1: intra-line "Use a part?" must not match "Use apart?", and active tab must bind to the active question.
+  const twoCall = {
+    id: 'toolu_part',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'First',
+        question: 'Use a part?',
+        multi: false,
+        options: [
+          { label: 'Alpha', description: 'First choice' },
+          { label: 'Beta', description: 'Second choice' },
+        ],
+      },
+      {
+        header: 'Second',
+        question: 'Use apart?',
+        multi: false,
+        options: [
+          { label: 'Gamma', description: 'Third choice' },
+          { label: 'Delta', description: 'Fourth choice' },
+        ],
+      },
+    ],
+  }
+  const makeTwoScreen = (tabBar, qText, o1, d1, o2, d2) =>
+    [
+      '────────────────────────────────────────────────',
+      tabBar,
+      '',
+      '  ' + qText,
+      '  ❯ 1. ' + o1,
+      '       ' + d1,
+      '    2. ' + o2,
+      '       ' + d2,
+      '    3. Type something else',
+      '',
+      '  enter to select · esc to cancel',
+    ].join('\n')
+
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('← ☐ Second →', 'Use a part?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    -1,
+    'arrow tab Second with Q1 text and Q2 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use a part?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    -1,
+    'ANSI active tab Second with Q1 text and Q2 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use a part?', 'Alpha', 'First choice', 'Beta', 'Second choice'))),
+    -1,
+    'ANSI active tab Second showing Q1 text and Q1 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use apart?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    1,
+    'ANSI active tab Second showing genuine Q2 must match index 1',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  \x1b[7mFirst\x1b[0m   Second   Submit', 'Use a part?', 'Alpha', 'First choice', 'Beta', 'Second choice'))),
+    0,
+    'ANSI active tab First showing genuine Q1 must match index 0',
+  )
 })
 
 if (failures.length) {

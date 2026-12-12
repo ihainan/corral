@@ -15,8 +15,10 @@ import (
 )
 
 // listenCommand lists listening TCP sockets. Fixed text; `ss` is preferred,
-// /proc/net/tcp is the fallback on minimal hosts.
-const listenCommand = `sh -c 'ss -ltnH 2>/dev/null || { echo "#proc"; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; }'`
+// /proc/net/tcp is the fallback on minimal hosts. When neither `ss` succeeds
+// nor /proc/net/tcp(6) is readable, it prints a marker and exits non-zero so
+// the caller can distinguish a read failure from "no ports listening".
+const listenCommand = `sh -c 'ss -ltnH 2>/dev/null || { if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then echo "#proc"; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; else echo "#unreadable"; exit 1; fi; }'`
 
 type ListeningPort struct {
 	Port    int    `json:"port"`
@@ -34,10 +36,22 @@ func listeningPorts(ctx context.Context, c *ssh.Client) ([]ListeningPort, error)
 		return nil, errors.New("listing ports timed out")
 	case errors.Is(err, sshx.ErrOutputTooLarge):
 		return nil, err
+	case hasLine(string(out), "#unreadable"):
+		return nil, errors.New("cannot read listening ports (ss unavailable and /proc/net/tcp unreadable)")
 	case err != nil && len(out) == 0:
 		return nil, err
 	}
 	return parseListening(string(out)), nil
+}
+
+func hasLine(out, want string) bool {
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func parseListening(out string) []ListeningPort {

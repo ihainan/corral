@@ -14,6 +14,11 @@ const {
   SUBSCRIPTION_STALE_SEC,
   SUBSCRIPTION_POLL_EVERY_MS,
   SUBSCRIPTION_POLL_MAX_MS,
+  SUBSCRIPTION_PROVIDER_ORDER,
+  FORECAST_MIN_ELAPSED_FRAC,
+  FORECAST_MIN_USED_PCT,
+  FORECAST_WARN_PCT,
+  FORECAST_EXHAUST_PCT,
   hasRefreshingSubscriptions,
   startSubscriptionRefreshPoll,
   isSubscriptionStale,
@@ -27,6 +32,14 @@ const {
   formatRefreshWaitButton,
   subscriptionRefreshCooldownMinutes,
   formatResetCountdown,
+  forecastWindowDurationSec,
+  quotaWindowCapturedAt,
+  subscriptionWindowForecast,
+  effectiveWindowTone,
+  formatForecastExhaustTime,
+  formatForecastSummary,
+  formatRefreshAllSummary,
+  mergeSubscriptionItems,
   subscriptionWindowDetailMode,
   subscriptionWindowState,
   providerDisplayName,
@@ -35,18 +48,21 @@ const {
   subscriptionPrimaryHost,
   subscriptionRefreshButtonState,
   subscriptionSourceCopy,
+  subscriptionUpdateMode,
   subscriptionRefreshResultToastKey,
   subscriptionRefreshErrorKey,
   subscriptionBackgroundErrorKey,
   sortSubscriptions,
+  refreshableSubscriptions,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 const now = 1800000000
 
-// Staleness threshold: < 24h fresh, >= 24h stale.
+// Staleness threshold: <= 24h fresh, > 24h stale (strictly greater than 24 hours).
 assert.equal(isSubscriptionStale(now - 3600, now), false)
 assert.equal(isSubscriptionStale(now - SUBSCRIPTION_STALE_SEC + 1, now), false)
-assert.equal(isSubscriptionStale(now - SUBSCRIPTION_STALE_SEC, now), true)
+assert.equal(isSubscriptionStale(now - SUBSCRIPTION_STALE_SEC, now), false)
+assert.equal(isSubscriptionStale(now - SUBSCRIPTION_STALE_SEC - 1, now), true)
 assert.equal(isSubscriptionStale(0, now), true)
 
 // Cooldown remaining and formatting.
@@ -92,22 +108,26 @@ assert.equal(providerIconProgram('agy'), 'antigravity')
 assert.equal(providerIconProgram('devin'), 'devin')
 assert.equal(providerIconProgram('opencode'), 'opencode')
 
-// Unfetched refresh-only placeholder detection & sorting order (fresh -> unfetched -> stale).
+// Unfetched refresh-only placeholder detection & fixed sorting order (agent order, then account;
+// refreshing or becoming stale/unfetched must never move cards).
 assert.equal(isSubscriptionUnfetched({ updated_at: 0, quota: { known: false } }), true)
 assert.equal(isSubscriptionUnfetched({ updated_at: now - 60, quota: { known: true } }), false)
 assert.equal(isSubscriptionUnfetched({ updated_at: 0 }), false)
+assert.deepEqual([...SUBSCRIPTION_PROVIDER_ORDER], ['claude', 'codex', 'opencode', 'devin', 'agy'])
 
 const sortedWithUnfetched = sortSubscriptions(
   [
-    { provider: 'claude', account_key: 'stale', updated_at: now - SUBSCRIPTION_STALE_SEC - 10, quota: { known: true } },
-    { provider: 'opencode', account_key: 'host:1', updated_at: 0, quota: { known: false } },
     { provider: 'devin', account_key: 'fresh', updated_at: now - 60, quota: { known: true } },
+    { provider: 'agy', account_key: 'agy-1', updated_at: now - 10, quota: { known: true } },
+    { provider: 'opencode', account_key: 'host:1', updated_at: 0, quota: { known: false } },
+    { provider: 'claude', account_key: 'stale', updated_at: now - SUBSCRIPTION_STALE_SEC - 10, quota: { known: true } },
+    { provider: 'codex', account_key: 'codex-1', updated_at: now - 500, quota: { known: true } },
   ],
   now,
 )
 assert.deepEqual(
   sortedWithUnfetched.map((x) => x.account_key),
-  ['fresh', 'host:1', 'stale'],
+  ['stale', 'codex-1', 'host:1', 'fresh', 'agy-1'],
 )
 
 // Weekly scoped validation and allowance formatting.
@@ -144,19 +164,28 @@ assert.deepEqual(
   ['box-b', 'box-a'],
 )
 
-// Sorting: fresh before stale, newest first within each group.
-const sorted = sortSubscriptions(
-  [
-    { provider: 'claude', account_key: 'stale-new', updated_at: now - SUBSCRIPTION_STALE_SEC - 10 },
-    { provider: 'codex', account_key: 'fresh-old', updated_at: now - 600 },
-    { provider: 'agy', account_key: 'fresh-new', updated_at: now - 60 },
-    { provider: 'claude', account_key: 'stale-old', updated_at: now - SUBSCRIPTION_STALE_SEC * 3 },
-  ],
-  now,
+// Sorting: fixed provider order (claude -> codex -> opencode -> devin -> agy), then strictly by account_key;
+// updating updated_at OR account_label (display name) must never jump card position.
+const beforeRefresh = sortSubscriptions([
+  { provider: 'agy', account_key: 'fresh-new', updated_at: now - 60 },
+  { provider: 'claude', account_key: 'b-key', account_label: 'aaa@example.com', updated_at: now - SUBSCRIPTION_STALE_SEC * 3 },
+  { provider: 'codex', account_key: 'fresh-old', updated_at: now - 600 },
+  { provider: 'claude', account_key: 'a-key', account_label: 'zzz@example.com', updated_at: now - SUBSCRIPTION_STALE_SEC - 10 },
+])
+assert.deepEqual(
+  beforeRefresh.map((x) => x.account_key),
+  ['a-key', 'b-key', 'fresh-old', 'fresh-new'],
+  'within the same agent, cards must sort strictly by account_key regardless of account_label',
+)
+const afterLabelChange = sortSubscriptions(
+  beforeRefresh.map((x) =>
+    x.account_key === 'a-key' ? { ...x, account_label: 'a-renamed@example.com' } : x.account_key === 'fresh-new' ? { ...x, updated_at: now } : x,
+  ),
 )
 assert.deepEqual(
-  sorted.map((x) => x.account_key),
-  ['fresh-new', 'fresh-old', 'stale-new', 'stale-old'],
+  afterLabelChange.map((x) => x.account_key),
+  beforeRefresh.map((x) => x.account_key),
+  'refreshing an account or changing its display label must never jump its position in the list',
 )
 
 // Manual refresh error code mapping.
@@ -164,7 +193,8 @@ assert.equal(subscriptionRefreshErrorKey('account_changed'), 'subs.accountChange
 assert.equal(subscriptionRefreshErrorKey('host_offline'), 'subs.hostOfflineHint')
 assert.equal(subscriptionRefreshErrorKey('opencode_not_running'), 'subs.opencodeNotRunning')
 assert.equal(subscriptionRefreshErrorKey('opencode_unsupported'), 'subs.opencodeUnsupported')
-assert.equal(subscriptionRefreshErrorKey('refresh_failed'), null)
+assert.equal(subscriptionRefreshErrorKey('refresh_failed'), 'subs.refreshFailedManual')
+assert.equal(subscriptionRefreshErrorKey('other_unknown'), null)
 
 // Limited flag escalates window tone to danger when not expired or stale.
 assert.deepEqual(subscriptionWindowState({ used: 50, resets_at: now + 3600, limited: true }, now, false), {
@@ -404,16 +434,222 @@ assert.deepEqual(subscriptionSourceCopy('codex', []), { key: 'subs.fromCodexLogs
 assert.deepEqual(subscriptionSourceCopy('opencode', ['101']), { key: 'subs.fromHost', host: '101' })
 assert.equal(subscriptionSourceCopy('opencode', []), null)
 
-// 9. Devin manual refresh toast & background error inline status mapping.
+// 9. Manual refresh toast (C49), per-provider update modes (C48), refreshable selection, & background error inline status.
 assert.equal(subscriptionRefreshResultToastKey('devin', true), 'subs.devinUnchanged')
 assert.equal(subscriptionRefreshResultToastKey('devin', false), 'subs.refreshed')
-assert.equal(subscriptionRefreshResultToastKey('opencode', true), 'subs.refreshed')
+assert.equal(subscriptionRefreshResultToastKey('claude', true), 'subs.unchanged')
+assert.equal(subscriptionRefreshResultToastKey('claude', false), 'subs.refreshed')
+assert.equal(subscriptionRefreshResultToastKey('opencode', true), 'subs.unchanged')
+assert.deepEqual(subscriptionUpdateMode('claude'), { labelKey: 'subs.modeManual', tipKey: 'subs.modeManualTip', autoOnOpen: false })
+assert.deepEqual(subscriptionUpdateMode('codex'), { labelKey: 'subs.modePassive', tipKey: 'subs.modePassiveTip', autoOnOpen: false })
+assert.deepEqual(subscriptionUpdateMode('opencode'), { labelKey: 'subs.modeAuto', tipKey: 'subs.modeAutoTip', autoOnOpen: true })
+assert.deepEqual(subscriptionUpdateMode('devin'), { labelKey: 'subs.modeLocalCache', tipKey: 'subs.modeLocalCacheTip', autoOnOpen: true })
+assert.deepEqual(subscriptionUpdateMode('agy'), { labelKey: 'subs.modeAuto', tipKey: 'subs.modeAutoAgyTip', autoOnOpen: true })
+assert.deepEqual(
+  refreshableSubscriptions(
+    [
+      { provider: 'claude', account_key: 'ok-1', can_refresh: true },
+      { provider: 'codex', account_key: 'passive', can_refresh: false },
+      { provider: 'devin', account_key: 'updating', can_refresh: true, refreshing: true },
+      { provider: 'agy', account_key: 'cooldown', can_refresh: true, next_refresh_at: now + 120 },
+      { provider: 'opencode', account_key: 'ok-2', can_refresh: true, next_refresh_at: now - 5 },
+    ],
+    now,
+  ).map((x) => x.account_key),
+  ['ok-1', 'ok-2'],
+)
 assert.equal(subscriptionBackgroundErrorKey(undefined), null)
 assert.equal(subscriptionBackgroundErrorKey(''), null)
 assert.equal(subscriptionBackgroundErrorKey('opencode_not_running'), 'subs.opencodeNotRunning')
 assert.equal(subscriptionBackgroundErrorKey('account_changed'), 'subs.accountChanged')
 assert.equal(subscriptionBackgroundErrorKey('refresh_failed'), 'subs.refreshFailed')
 assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed')
+
+// 9b. Quota usage forecast pure function tests: capture-time invariance, strict >24h staleness,
+//     monthly 30d default / backend period bounds, exhaust time regardless of early delta,
+//     minute-ceiling formatting, and per-window capture timestamps.
+{
+  assert.equal(FORECAST_MIN_ELAPSED_FRAC, 0.15)
+  assert.equal(FORECAST_MIN_USED_PCT, 5)
+  assert.equal(FORECAST_WARN_PCT, 80)
+  assert.equal(FORECAST_EXHAUST_PCT, 100)
+
+  // Window durations: 5h, daily, weekly fixed; monthly uses backend startsAt/durationSec or 30d default
+  // (never guessing backward by calendar month from resetsAt).
+  assert.equal(forecastWindowDurationSec('five_hour', now + 3600), 5 * 3600)
+  assert.equal(forecastWindowDurationSec('daily', now + 3600), 24 * 3600)
+  assert.equal(forecastWindowDurationSec('weekly', now + 3600), 7 * 86400)
+  const feb28 = Date.UTC(2026, 1, 28) / 1000
+  const jan31 = Date.UTC(2026, 0, 31) / 1000
+  assert.equal(forecastWindowDurationSec('monthly', feb28), 30 * 86400, 'monthly without backend bounds must default to 30d')
+  assert.equal(forecastWindowDurationSec('monthly', Date.UTC(2026, 2, 1) / 1000), 30 * 86400)
+  assert.equal(forecastWindowDurationSec('monthly', Date.UTC(2028, 2, 1) / 1000), 30 * 86400)
+  assert.equal(forecastWindowDurationSec('monthly', feb28, { startsAt: jan31 }), 28 * 86400, 'monthly must use backend startsAt when given')
+  assert.equal(forecastWindowDurationSec('monthly', feb28, { durationSec: 31 * 86400 }), 31 * 86400, 'monthly must use backend durationSec when given')
+  assert.equal(forecastWindowDurationSec('monthly', 0), 30 * 86400)
+
+  // Suppression rules -> status: 'none'.
+  assert.deepEqual(subscriptionWindowForecast('weekly', 50, now + 3 * 86400, now, now, true), { status: 'none' }) // explicit stale
+  assert.deepEqual(subscriptionWindowForecast('weekly', 50, now + 3 * 86400, 0, now, false), { status: 'none' }) // missing capture time
+  assert.deepEqual(subscriptionWindowForecast('weekly', 50, now + 3 * 86400, undefined, now, false), { status: 'none' }) // missing capture time
+  assert.deepEqual(subscriptionWindowForecast('weekly', 50, now + 3 * 86400, now - SUBSCRIPTION_STALE_SEC - 1, now, false), { status: 'none' }) // >24h old
+  assert.equal(
+    subscriptionWindowForecast('weekly', 50, now + 3 * 86400, now - SUBSCRIPTION_STALE_SEC, now, false).status,
+    'exhaust',
+    'exactly 24h old is not stale and must still forecast',
+  )
+  assert.deepEqual(subscriptionWindowForecast('weekly', 4, now + 3 * 86400, now, now, false), { status: 'none' }) // <5% used
+  assert.deepEqual(subscriptionWindowForecast('weekly', 100, now + 3 * 86400, now, now, false), { status: 'none' }) // already 100%
+  assert.deepEqual(subscriptionWindowForecast('weekly', 50, now - 10, now - 100, now, false), { status: 'none' }) // expired
+  assert.deepEqual(subscriptionWindowForecast('weekly', 20, now + Math.round(6.5 * 86400), now, now, false), { status: 'none' }) // <15% elapsed
+  assert.deepEqual(subscriptionWindowForecast('five_hour', 20, now + Math.round(4.5 * 3600), now, now, false), { status: 'none' }) // 10% elapsed in 5h
+
+  // Capture-time invariance: same snapshot must not decay or become eligible as page wall-clock advances.
+  const fiveHStart = now
+  const fiveHReset = fiveHStart + 5 * 3600
+  const capAt2h = fiveHStart + 2 * 3600
+  const fcAt2h = subscriptionWindowForecast('five_hour', 60, fiveHReset, capAt2h, capAt2h, false)
+  const fcAt3_5h = subscriptionWindowForecast('five_hour', 60, fiveHReset, capAt2h, fiveHStart + 3.5 * 3600, false)
+  assert.equal(fcAt2h.status, 'exhaust')
+  assert.equal(fcAt2h.projectedPct, 150)
+  assert.deepEqual(fcAt3_5h, fcAt2h, 'same snapshot forecast must stay invariant as nowSec advances')
+
+  // Snapshot captured before 15% elapsed must stay suppressed even hours later.
+  const capAt30m = fiveHStart + 0.5 * 3600
+  assert.deepEqual(
+    subscriptionWindowForecast('five_hour', 20, fiveHReset, capAt30m, fiveHStart + 3 * 3600, false),
+    { status: 'none' },
+    'snapshot captured <15% into window must not become forecastable just by waiting',
+  )
+
+  // Per-window capture time helper (Codex StatusChip & cards): fresh five_hour forecasts even when weekly is >24h old.
+  const freshAt = now - 300
+  const staleAt = now - SUBSCRIPTION_STALE_SEC - 600
+  assert.equal(quotaWindowCapturedAt(freshAt, staleAt), freshAt)
+  assert.equal(quotaWindowCapturedAt(undefined, staleAt), staleAt)
+  assert.equal(quotaWindowCapturedAt(undefined, undefined), 0)
+  assert.equal(
+    subscriptionWindowForecast('five_hour', 60, now + 3 * 3600, quotaWindowCapturedAt(freshAt, staleAt), now, false).status,
+    'exhaust',
+  )
+  assert.deepEqual(
+    subscriptionWindowForecast('weekly', 60, now + 3 * 86400, quotaWindowCapturedAt(staleAt, staleAt), now, false),
+    { status: 'none' },
+  )
+
+  // Plenty (<= 80% projected): OpenCode weekly 19% with 38h left -> ~25%, no text summary.
+  const plenty = subscriptionWindowForecast('weekly', 19, now + 38 * 3600, now, now, false)
+  assert.equal(plenty.status, 'plenty')
+  assert.equal(plenty.projectedPct, 25)
+  assert.ok(plenty.barEndPct > 19 && plenty.barEndPct < 26)
+  assert.equal(formatForecastSummary(plenty, now, 'zh-CN'), null)
+  assert.equal(formatForecastSummary(plenty, now, 'en'), null)
+  assert.equal(effectiveWindowTone('', plenty), '')
+
+  // Approaching (80%–100%): Claude weekly 79% with 29.5h left -> ~96%; Devin weekly 86% with 22h left -> ~99%.
+  const claudeApproach = subscriptionWindowForecast('weekly', 79, now + Math.round(29.5 * 3600), now, now, false)
+  assert.equal(claudeApproach.status, 'approaching')
+  assert.equal(claudeApproach.projectedPct, 96)
+  assert.equal(effectiveWindowTone('', claudeApproach), 'warn')
+  assert.equal(formatForecastSummary(claudeApproach, now, 'zh-CN'), '按目前速度，重置前约用到 96%')
+  assert.equal(formatForecastSummary(claudeApproach, now, 'en'), 'At this pace, about 96% used before reset')
+
+  const devinApproach = subscriptionWindowForecast('weekly', 86, now + 22 * 3600, now, now, false)
+  assert.equal(devinApproach.status, 'approaching')
+  assert.equal(devinApproach.projectedPct, 99)
+
+  // Exhaust (> 100%): 5-hour, daily, weekly, monthly windows all compute exhaustion time and early delta.
+  const fiveHExhaust = subscriptionWindowForecast('five_hour', 60, now + 3 * 3600, now, now, false)
+  // 2h elapsed, 60% used -> 100% in 1h20m (4800s from capture), 1h40m (6000s) before reset.
+  assert.equal(fiveHExhaust.status, 'exhaust')
+  assert.equal(fiveHExhaust.barEndPct, 100)
+  assert.equal(fiveHExhaust.exhaustAt, now + 4800)
+  assert.equal(fiveHExhaust.earlySec, 6000)
+  assert.equal(effectiveWindowTone('', fiveHExhaust), 'warn')
+  assert.equal(effectiveWindowTone('danger', fiveHExhaust), 'danger')
+  assert.equal(effectiveWindowTone('stale', fiveHExhaust), 'stale')
+  assert.match(formatForecastSummary(fiveHExhaust, now, 'zh-CN'), /^按目前速度，约.+用完，比重置早 1 小时 40 分$/)
+  assert.match(formatForecastSummary(fiveHExhaust, now, 'en'), /^At this pace, runs out around .+ \(1h 40m before reset\)$/)
+
+  // Exhaust (< 60s before reset): must STILL report exhaust time, not downgrade to approaching!
+  const barelyOver = subscriptionWindowForecast('five_hour', 50.1, now + 2.5 * 3600, now, now, false)
+  assert.equal(barelyOver.status, 'exhaust', 'projected > 100% must emit exhaust even when earlySec < 60s')
+  assert.ok(barelyOver.earlySec > 0 && barelyOver.earlySec < 60)
+  assert.match(formatForecastSummary(barelyOver, now, 'zh-CN'), /用完，比重置早不到 1 分钟$/)
+  assert.match(formatForecastSummary(barelyOver, now, 'en'), /runs out around .+ \(<1m before reset\)$/)
+
+  // Minute-ceiling formatting: never earlier than nowSec (even with fractional seconds) and never later than resetsAt.
+  const baseDay = new Date(2026, 5, 10, 12, 34, 0, 0).getTime() / 1000
+  const now123451 = baseDay + 51
+  const exh123455 = baseDay + 55
+  const reset1300 = baseDay + 26 * 60
+  assert.equal(formatForecastExhaustTime(exh123455, now123451, 'zh-CN', reset1300), '12:35', 'must round up to 12:35 instead of past 12:34')
+  assert.equal(formatForecastExhaustTime(baseDay + 52, baseDay + 51.7, 'en', reset1300), '12:35', 'fractional nowSec must never round earlier')
+  assert.equal(formatForecastExhaustTime(reset1300 - 10, now123451, 'en', reset1300), '13:00', 'ceiling up to minute-aligned reset stays <= reset')
+  // When exhaustAt was in the past relative to nowSec (older non-stale snapshot), displayed time is clamped >= nowSec.
+  assert.equal(formatForecastExhaustTime(baseDay - 300, now123451, 'en', reset1300), '12:35', 'displayed exhaust time must never be earlier than now')
+  // When resetsAt is not minute-aligned (12:35:20), displayed time must not exceed resetsAt (12:35, not 12:36).
+  assert.equal(formatForecastExhaustTime(baseDay + 70, now123451, 'en', baseDay + 80), '12:35', 'displayed exhaust time must never exceed resetsAt')
+
+  const dailyExhaust = subscriptionWindowForecast('daily', 50, now + 18 * 3600, now, now, false)
+  // 6h elapsed, 50% used -> full in 6h (12h before reset).
+  assert.equal(dailyExhaust.status, 'exhaust')
+  assert.equal(dailyExhaust.exhaustAt, now + 6 * 3600)
+  assert.equal(dailyExhaust.earlySec, 12 * 3600)
+
+  const monthReset = Date.UTC(2026, 4, 1) / 1000
+  const monthNow = monthReset - 20 * 86400 // 10d elapsed of 30d default (33.3%)
+  const monthExhaust = subscriptionWindowForecast('monthly', 50, monthReset, monthNow, monthNow, false)
+  // 10d elapsed, 50% used -> full in 10d, 10d before reset.
+  assert.equal(monthExhaust.status, 'exhaust')
+  assert.equal(monthExhaust.exhaustAt, monthNow + 10 * 86400)
+  assert.equal(monthExhaust.earlySec, 10 * 86400)
+  assert.ok(formatForecastExhaustTime(monthExhaust.exhaustAt, monthNow, 'en', monthReset).length > 0)
+
+  // Merge helper: preserves newer updated_at and later next_refresh_at against stale GET responses.
+  const merged = mergeSubscriptionItems(
+    [
+      { provider: 'claude', account_key: 'a', updated_at: 2000, next_refresh_at: 2300, quota: { known: true, five_hour: { used: 65, resets_at: 9999 } } },
+      { provider: 'opencode', account_key: 'b', updated_at: 1000, next_refresh_at: 1500, quota: { known: true } },
+      { provider: 'devin', account_key: 'c', updated_at: 1000, quota: { known: true } },
+    ],
+    [
+      { provider: 'claude', account_key: 'a', updated_at: 1000, quota: { known: true, five_hour: { used: 40, resets_at: 9999 } } },
+      { provider: 'opencode', account_key: 'b', updated_at: 1000, quota: { known: true } },
+      { provider: 'devin', account_key: 'c', updated_at: 2500, quota: { known: true, daily: { used: 12, resets_at: 9999 } } },
+      { provider: 'agy', account_key: 'd', updated_at: 1800, quota: { known: true } },
+    ],
+  )
+  const byKey = new Map(merged.map((x) => [`${x.provider}:${x.account_key}`, x]))
+  assert.equal(byKey.get('claude:a').updated_at, 2000, 'older GET response must not overwrite newer card snapshot')
+  assert.equal(byKey.get('claude:a').quota.five_hour.used, 65)
+  assert.equal(byKey.get('claude:a').next_refresh_at, 2300)
+  assert.equal(byKey.get('opencode:b').next_refresh_at, 1500, 'same updated_at GET must keep later cooldown')
+  assert.equal(byKey.get('devin:c').updated_at, 2500, 'newer GET response updates card')
+  assert.equal(byKey.get('agy:d').updated_at, 1800, 'new card from GET is included')
+
+  // Refresh-all summary formatting separates updated, unchanged, skipped (cooldown), and failed.
+  assert.deepEqual(formatRefreshAllSummary({ updated: 1, unchanged: 0, skipped: 1, failed: 0 }, 'zh-CN'), {
+    text: '已获取 1 个新数据，1 个冷却中已跳过',
+    isError: false,
+  })
+  assert.deepEqual(formatRefreshAllSummary({ updated: 1, unchanged: 0, skipped: 1, failed: 0 }, 'en'), {
+    text: '1 updated, 1 skipped (cooldown)',
+    isError: false,
+  })
+  assert.deepEqual(formatRefreshAllSummary({ updated: 0, unchanged: 0, skipped: 2, failed: 0 }, 'zh-CN'), {
+    text: '2 个冷却中已跳过',
+    isError: false,
+  })
+  assert.deepEqual(formatRefreshAllSummary({ updated: 1, unchanged: 1, skipped: 1, failed: 1 }, 'zh-CN'), {
+    text: '已获取 1 个新数据，1 个仍是上次的数据，1 个冷却中已跳过，1 个获取失败',
+    isError: true,
+  })
+  assert.deepEqual(formatRefreshAllSummary({ updated: 1, unchanged: 1, skipped: 1, failed: 1 }, 'en'), {
+    text: '1 updated, 1 unchanged, 1 skipped (cooldown), 1 failed',
+    isError: true,
+  })
+}
 
 // 10. Refresh button lock state helper: disables other cards with reason while one refreshes,
 //     preserves per-card cooldown and updating states, and restores immediately when cleared.
@@ -595,8 +831,8 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
     export const AlertTriangle = icon('AlertTriangle')
     export const ChevronLeft = icon('ChevronLeft')
+    export const Info = icon('Info')
     export const RefreshCw = icon('RefreshCw')
-    export const Server = icon('Server')
   `)
   const agentIconStubUrl = toModUrl(`
     const React = globalThis.__SUBS_TEST_REACT__
@@ -754,10 +990,10 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.equal(refreshCalls.length, 1)
   assert.equal(refreshCalls[0].account_key, 'acct-a')
 
-  // Active card (acct-a): disabled, aria-busy, shows refreshing label.
+  // Active card (acct-a): disabled, aria-busy, exposes refreshing aria-label.
   assert.equal(cards.get('acct-a').btn.props.disabled, true)
   assert.equal(cards.get('acct-a').btn.props['aria-busy'], true)
-  assert.equal(textOf(cards.get('acct-a').btn), '刷新中…')
+  assert.equal(cards.get('acct-a').btn.props['aria-label'], '刷新中…')
   assert.equal(cards.get('acct-a').btn.props['aria-describedby'], undefined)
 
   // Other idle card (acct-b): disabled with explicit title and accessible sr-only description.
@@ -769,7 +1005,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.equal(cards.get('acct-b').srHints.length, 1)
   assert.equal(cards.get('acct-b').srHints[0].props.id, bBtn.props['aria-describedby'])
   assert.equal(textOf(cards.get('acct-b').srHints[0]), '正在刷新另一个账户，完成后可再刷新')
-  assert.equal(textOf(bBtn), '刷新')
+  assert.equal(bBtn.props['aria-label'], '刷新')
 
   // Cooldown card (acct-c) and updating card (acct-d) preserve their own status copy.
   assert.equal(cards.get('acct-c').btn.props.disabled, true)
@@ -783,12 +1019,17 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   await cards.get('acct-b').btn.props.onClick()
   assert.equal(refreshCalls.length, 1)
 
-  // Resolve acct-a refresh (success, without cooldown so acct-a also recovers to test failure path next).
+  // Resolve acct-a refresh with unchanged=true (C49) -> must toast "仍是上次的数据", NOT "已获取新数据".
+  toasts.length = 0
   resolveRefresh({
-    item: { ...initialItems[0], updated_at: curNowSec },
+    item: { ...initialItems[0], updated_at: curNowSec - 10 },
     server_time: curNowSec,
+    unchanged: true,
   })
   await pA
+  assert.equal(toasts.length, 1)
+  assert.equal(toasts[0].msg, '仍是上次的数据')
+  assert.equal(toasts[0].err, false)
   cards = renderCards()
   assert.equal(cards.get('acct-a').btn.props.disabled, false, 'refreshed card recovers when no cooldown')
   assert.equal(cards.get('acct-b').btn.props.disabled, false, 'other card immediately re-enables after success')
@@ -816,6 +1057,223 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.equal(cards.get('acct-a').btn.props.title, '手动刷新该账户额度（每个账户至少间隔 5 分钟）')
   assert.equal(cards.get('acct-a').btn.props['aria-describedby'], undefined)
   assert.equal(cards.get('acct-a').srHints.length, 0)
+
+  // Refresh-all button sequentially refreshes eligible cards (acct-a and acct-b), skipping cooldown (acct-c) and updating (acct-d).
+  {
+    toasts.length = 0
+    const batchCalls = []
+    apiHandler = (method, path, body) => {
+      if (method === 'POST' && path === '/api/subscriptions/refresh') {
+        batchCalls.push(body.account_key)
+        const srcItem = initialItems.find((x) => x.account_key === body.account_key)
+        return Promise.resolve({
+          item: { ...srcItem, updated_at: curNowSec },
+          server_time: curNowSec,
+          unchanged: body.account_key === 'acct-a',
+        })
+      }
+      throw new Error(`unexpected api call: ${method} ${path}`)
+    }
+    sIdx = 0
+    hookEffects.length = 0
+    const sectionTree = SubscriptionsSection({ heading: false })
+    const refreshAllBtn = findAll(sectionTree, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-all-btn'))[0]
+    assert.ok(refreshAllBtn, 'Refresh all button must render when items exist')
+    assert.equal(refreshAllBtn.props.disabled, false)
+    await refreshAllBtn.props.onClick()
+    assert.deepEqual(batchCalls, ['acct-a', 'acct-b'])
+    assert.equal(toasts.length, 1)
+    assert.equal(toasts[0].msg, '已获取 1 个新数据，1 个仍是上次的数据')
+  }
+
+  // Module-level batch lock across unmount/remount + cooldown skip counted separately from failed.
+  {
+    toasts.length = 0
+    const { ApiError: StubApiError } = await import(apiStubUrl)
+    let resolveFirst = null
+    const remountCalls = []
+    const twoEligible = [
+      makeItem('opencode', 'oc-ws-1', { updated_at: curNowSec - 120 }),
+      makeItem('opencode', 'oc-ws-2', { updated_at: curNowSec - 120 }),
+    ]
+    apiHandler = (method, path, body) => {
+      if (method === 'GET' && path === '/api/subscriptions') {
+        return Promise.resolve({ items: twoEligible, server_time: curNowSec, cooldown_seconds: 300 })
+      }
+      if (method === 'POST' && path === '/api/subscriptions/refresh') {
+        remountCalls.push(body.account_key)
+        if (body.account_key === 'oc-ws-1') {
+          return new Promise((resolve) => {
+            resolveFirst = resolve
+          })
+        }
+        return Promise.reject(
+          new StubApiError(429, 'rate_limited', 'host cooldown', {
+            retry_after: 300,
+            next_refresh_at: curNowSec + 300,
+          }),
+        )
+      }
+      throw new Error(`unexpected api call: ${method} ${path}`)
+    }
+
+    // Mount instance 1 cleanly.
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups1 = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups1.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    sIdx = 0
+    hookEffects.length = 0
+    const tree1 = SubscriptionsSection({ heading: false })
+    const btn1 = findAll(tree1, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-all-btn'))[0]
+    const batchPromise = btn1.props.onClick()
+    assert.deepEqual(remountCalls, ['oc-ws-1'])
+
+    // Close modal (unmount instance 1) and reopen modal (mount fresh instance 2).
+    for (const fn of cleanups1) fn()
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups2 = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups2.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    sIdx = 0
+    hookEffects.length = 0
+    const tree2 = SubscriptionsSection({ heading: false })
+    const btn2 = findAll(tree2, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-all-btn'))[0]
+    assert.equal(btn2.props.disabled, true, 'reopened modal must disable Refresh all while batch is running')
+    assert.equal(btn2.props['aria-busy'], true, 'reopened modal must mark Refresh all aria-busy')
+    assert.equal(textOf(btn2), '刷新中…', 'reopened modal must show in-progress label')
+
+    // Attempting to start a second batch from reopened modal must be ignored.
+    await btn2.props.onClick()
+    assert.deepEqual(remountCalls, ['oc-ws-1'], 'second batch must not start while first batch is active')
+
+    // Complete first item -> second item hits 429 cooldown and is counted as skipped, not failed.
+    resolveFirst({
+      item: { ...twoEligible[0], updated_at: curNowSec, next_refresh_at: curNowSec + 300 },
+      server_time: curNowSec,
+      unchanged: false,
+    })
+    await batchPromise
+    assert.deepEqual(remountCalls, ['oc-ws-1', 'oc-ws-2'])
+    assert.equal(toasts.length, 1)
+    assert.equal(toasts[0].msg, '已获取 1 个新数据，1 个冷却中已跳过')
+    assert.equal(toasts[0].err, false, 'cooldown skip must not be treated as error')
+
+    // Reopened modal recovers button state after batch finishes.
+    sIdx = 0
+    hookEffects.length = 0
+    const tree2Done = SubscriptionsSection({ heading: false })
+    const btn2Done = findAll(tree2Done, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-all-btn'))[0]
+    assert.equal(btn2Done.props['aria-busy'], undefined)
+    assert.equal(textOf(btn2Done), '全部刷新')
+    for (const fn of cleanups2) fn()
+  }
+
+  // Late/stale GET /api/subscriptions from load() must not overwrite a card that was just refreshed with a newer updated_at.
+  {
+    let resolveStaleGet = null
+    let getCount = 0
+    const baseCard = makeItem('claude', 'merge-acct', {
+      updated_at: curNowSec - 600,
+      quota: { known: true, five_hour: { used: 30, resets_at: curNowSec + 3600 } },
+    })
+    const freshCard = {
+      ...baseCard,
+      updated_at: curNowSec,
+      next_refresh_at: curNowSec + 300,
+      quota: { known: true, five_hour: { used: 68, resets_at: curNowSec + 3600 } },
+    }
+    apiHandler = (method, path) => {
+      if (method === 'GET' && path === '/api/subscriptions') {
+        getCount++
+        if (getCount === 1) {
+          return Promise.resolve({ items: [baseCard], server_time: curNowSec, cooldown_seconds: 300 })
+        }
+        return new Promise((resolve) => {
+          resolveStaleGet = resolve
+        })
+      }
+      if (method === 'POST' && path === '/api/subscriptions/refresh') {
+        return Promise.resolve({ item: freshCard, server_time: curNowSec, unchanged: false })
+      }
+      throw new Error(`unexpected api call: ${method} ${path}`)
+    }
+
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Trigger a second load() that hangs with stale data, then complete a newer manual refresh, then resolve the stale GET.
+    sIdx = 0
+    hookEffects.length = 0
+    const beforeTree = SubscriptionsSection({ heading: false })
+    const loadEffect = hookEffects[1]
+    loadEffect.fn()
+    const cardEl = findAll(beforeTree, (el) => el.type === SubscriptionCard)[0]
+    await cardEl.props.onRefresh(cardEl.props.item)
+
+    resolveStaleGet({ items: [baseCard], server_time: curNowSec, cooldown_seconds: 300 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    sIdx = 0
+    hookEffects.length = 0
+    const afterTree = SubscriptionsSection({ heading: false })
+    const afterCard = findAll(afterTree, (el) => el.type === SubscriptionCard)[0]
+    assert.equal(afterCard.props.item.updated_at, curNowSec, 'stale GET must not regress updated_at')
+    assert.equal(afterCard.props.item.quota.five_hour.used, 68, 'stale GET must not overwrite fresher quota usage')
+    assert.equal(afterCard.props.item.next_refresh_at, curNowSec + 300, 'stale GET must not erase cooldown')
+    for (const fn of cleanups) fn()
+  }
+
+  // Relay via banner & literal i18n interpolation ($& must NOT expand to {host}).
+  {
+    assert.equal(
+      i18nMod.t('subs.viaBanner', { host: '$&' }),
+      '当前会话的请求经 $& 转发，不计入下面这些订阅。',
+      'i18n interpolation must treat $& literally',
+    )
+    assert.equal(i18nMod.t('convo.via', { host: '$$1' }), '走 $$1', 'i18n interpolation must treat $$ literally')
+
+    sIdx = 0
+    hookEffects.length = 0
+    const zhViaTree = SubscriptionsSection({ heading: false, via: 'relay.example.com' })
+    const zhBanner = findAll(zhViaTree, (el) => el.type === 'div' && el.props.className === 'subs-via-banner')[0]
+    assert.ok(zhBanner, 'via banner must render when via is provided')
+    assert.equal(textOf(zhBanner), '当前会话的请求经 relay.example.com 转发，不计入下面这些订阅。')
+
+    i18nMod.setLang('en')
+    sIdx = 0
+    hookEffects.length = 0
+    const enViaTree = SubscriptionsSection({ heading: false, via: 'Amazon Bedrock' })
+    const enBanner = findAll(enViaTree, (el) => el.type === 'div' && el.props.className === 'subs-via-banner')[0]
+    assert.ok(enBanner)
+    assert.equal(textOf(enBanner), 'Requests in this session route via Amazon Bedrock and do not count toward the subscriptions below.')
+  }
 
   // English SSR check of SubscriptionCard: busy-other renders disabled + title + aria-describedby + sr-only, and clears when false.
   i18nMod.setLang('en')
@@ -848,9 +1306,117 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.doesNotMatch(enFreeHtml, /aria-describedby=/)
   assert.doesNotMatch(enFreeHtml, /class="sr-only"/)
   assert.match(enFreeHtml, /title="Manually refresh this account \(at least 5 minutes between refreshes\)"/)
+
+  // SSR checks for forecast rendering (incl. raw used comparison), touch-visible secondary notes,
+  // & unfetched/offline-manual-refresh states.
+  i18nMod.setLang('zh-CN')
+  const forecastCardHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: makeItem('claude', 'fc-card', {
+        updated_at: curNowSec,
+        quota: {
+          known: true,
+          five_hour: { used: 3, resets_at: curNowSec + 2 * 3600 }, // <5% -> none
+          daily: { used: 10.6, resets_at: curNowSec + 20 * 60 }, // raw 10.6 -> projected ~10.75 > 10.6 (even though round(10.6)=11)
+          weekly: { used: 79, resets_at: curNowSec + Math.round(29.5 * 3600) }, // approaching (~96%)
+          weekly_scoped: [
+            { name: 'Opus', used: 10.6, resets_at: curNowSec + 2 * 3600, allowance_percent_of_weekly: 50 },
+          ],
+        },
+      }),
+      nowSec: curNowSec,
+      refreshing: false,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.match(forecastCardHtml, /class="subs-bar-proj"/, 'plenty/approaching windows must render striped forecast segment')
+  assert.match(forecastCardHtml, /style="left:10\.6%;width:/, 'projected segment must compare and position against raw used %, not rounded 11%')
+  assert.match(forecastCardHtml, /按目前速度，重置前约用到 96%/, 'approaching window must render forecast text')
+  assert.match(forecastCardHtml, /手动刷新/, 'Claude card must show manual update mode')
+  assert.match(
+    forecastCardHtml,
+    /<div class="subs-win-note">上限为周额度的 50%<\/div>/,
+    'scoped weekly allowance share must be visible in card body for touch users',
+  )
+
+  // Expired window & expired credits & expired scoped window secondary notes (zh-CN and en).
+  const expiredCardZhHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: makeItem('claude', 'exp-card', {
+        updated_at: curNowSec - 300,
+        quota: {
+          known: true,
+          five_hour: { used: 42, resets_at: curNowSec - 60 },
+          weekly_scoped: [
+            { name: 'Sonnet', used: 18, resets_at: curNowSec - 60, allowance_percent_of_weekly: 60 },
+          ],
+          credits: { used: 12, limit: 50, unit: 'USD', resets_at: curNowSec - 60 },
+        },
+      }),
+      nowSec: curNowSec,
+      refreshing: false,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.match(expiredCardZhHtml, /<div class="subs-win-note">上次 42%，等待新数据<\/div>/, 'expired window must show visible secondary note')
+  assert.match(
+    expiredCardZhHtml,
+    /<div class="subs-win-note">上限为周额度的 60% · 上次 18%，等待新数据<\/div>/,
+    'expired scoped window must combine cap and last-usage note in one visible line',
+  )
+  assert.match(expiredCardZhHtml, /<div class="subs-win-note">上次 \$12 \/ \$50，等待新数据<\/div>/, 'expired credits row must show visible secondary note')
+
+  i18nMod.setLang('en')
+  const expiredCardEnHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: makeItem('claude', 'exp-card-en', {
+        updated_at: curNowSec - 300,
+        quota: {
+          known: true,
+          five_hour: { used: 42, resets_at: curNowSec - 60 },
+          weekly_scoped: [
+            { name: 'Sonnet', used: 18, resets_at: curNowSec + 3600, allowance_percent_of_weekly: 60 },
+          ],
+          credits: { used: 12, limit: 50, unit: 'USD', resets_at: curNowSec - 60 },
+        },
+      }),
+      nowSec: curNowSec,
+      refreshing: false,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.match(expiredCardEnHtml, /<div class="subs-win-note">Was 42%, waiting for new data<\/div>/)
+  assert.match(expiredCardEnHtml, /<div class="subs-win-note">Up to 60% of weekly<\/div>/)
+  assert.match(expiredCardEnHtml, /<div class="subs-win-note">Was \$12 \/ \$50, waiting for new data<\/div>/)
+  i18nMod.setLang('zh-CN')
+
+  const unfetchedOfflineClaudeHtml = renderToStaticMarkup(
+    React.createElement(SubscriptionCard, {
+      item: makeItem('claude', 'unfetched-offline', {
+        updated_at: 0,
+        quota: { known: false },
+        can_refresh: false,
+        refresh_reason: 'host_offline',
+      }),
+      nowSec: curNowSec,
+      refreshing: false,
+      openingHost: false,
+      onRefresh: () => {},
+      onOpenHost: () => {},
+    }),
+  )
+  assert.match(unfetchedOfflineClaudeHtml, /subs-card is-unfetched/, 'unfetched card must carry muted is-unfetched class')
+  assert.match(unfetchedOfflineClaudeHtml, /未获取/, 'unfetched card must render Not fetched badge')
+  assert.match(unfetchedOfflineClaudeHtml, /连接 dev-box 后可刷新/, 'offline Claude card must say connect to refresh, not auto-update')
 }
 
-// 12. Subscriptions.tsx UI wiring: polling, stale deduplication, offline open-host flow, Devin refresh toast, refresh lock.
+// 12. Subscriptions.tsx, Conversation.tsx, Settings.tsx, and app.tsx wiring checks.
 const pageSrc = readFileSync(fileURLToPath(new URL('../src/pages/Subscriptions.tsx', import.meta.url)), 'utf8')
 assert.match(pageSrc, /startSubscriptionRefreshPoll\(/, 'Subscriptions.tsx must use startSubscriptionRefreshPoll')
 assert.match(pageSrc, /subscriptionRefreshButtonState\(/, 'Subscriptions.tsx must use subscriptionRefreshButtonState')
@@ -859,20 +1425,56 @@ assert.match(pageSrc, /t\('subs\.updating'\)/, 'Subscriptions.tsx must display s
 assert.doesNotMatch(pageSrc, /subs-stale-note/, 'Subscriptions.tsx must not render duplicate stale banner')
 assert.doesNotMatch(pageSrc, /subs-passive-note/, 'Subscriptions.tsx must not render duplicate top-right passive source label')
 assert.match(pageSrc, /subscriptionWindowDetailMode\(/, 'Subscriptions.tsx must use subscriptionWindowDetailMode for stale countdown handling')
+assert.match(pageSrc, /subscriptionWindowForecast\(/, 'Subscriptions.tsx must use subscriptionWindowForecast')
+assert.match(pageSrc, /subscriptionUpdateMode\(/, 'Subscriptions.tsx must display per-provider update modes')
 assert.match(pageSrc, /useConnect\(/, 'Subscriptions.tsx must reuse useConnect for opening offline hosts')
 assert.match(pageSrc, /t\('subs\.offlineAutoUpdate'/, 'Subscriptions.tsx must render offline auto-update guidance')
+assert.match(pageSrc, /t\('subs\.offlineManualRefresh'/, 'Subscriptions.tsx must render offline manual-refresh guidance for non-auto providers')
 assert.match(pageSrc, /t\('subs\.openHost'\)/, 'Subscriptions.tsx must render open-host button when offline')
 assert.match(pageSrc, /\{item\.can_refresh && \(/, 'Subscriptions.tsx must hide refresh button when host is offline')
-assert.match(pageSrc, /subscriptionRefreshResultToastKey\(/, 'Subscriptions.tsx must handle Devin unchanged toast')
+assert.match(pageSrc, /subscriptionRefreshResultToastKey\(/, 'Subscriptions.tsx must handle unchanged refresh toast')
 assert.match(pageSrc, /subscriptionBackgroundErrorKey\(/, 'Subscriptions.tsx must show background refresh error inline')
+assert.match(pageSrc, /subs-via-banner/, 'Subscriptions.tsx must render relay banner when opened from a relay session')
 
-// 13. CSS & i18n checks: neutral/soft stale badge (no pink danger-soft), bilingual copy without emojis.
+assert.match(pageSrc, /mergeSubscriptionItems\(/, 'Subscriptions.tsx must merge load/poll responses per card')
+
+const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+assert.match(convoSrc, /openSettingsModal\('subscriptions',\s*\{\s*via:\s*where\s*\}\)/, 'Conversation.tsx status bar via item must open Subscriptions with via context')
+assert.match(convoSrc, /className="wb-via"/, 'Conversation.tsx status bar via item must use clickable wb-via styling')
+assert.match(convoSrc, /<button[\s\S]*?className="convo-runs-item convo-runs-via"[\s\S]*?openSettingsModal\('subscriptions',\s*\{\s*via:\s*where\s*\}\)/, 'narrow bottom bar via item must be a clickable button opening Subscriptions with via')
+assert.match(convoSrc, /className="convo-runs-via-link"[\s\S]*?openSettingsModal\('subscriptions',\s*\{\s*via:\s*where\s*\}\)/, 'narrow details popover via item must be a clickable button opening Subscriptions with via')
+assert.match(convoSrc, /quotaWindowCapturedAt\(/, 'QuotaChip must resolve per-window capture time')
+assert.match(convoSrc, /winAt <= 0 \|\| isSubscriptionStale\(winAt, now\)/, 'QuotaChip must suppress forecast when window capture time is missing or stale')
+assert.match(convoSrc, /subscriptionWindowForecast\(/, 'QuotaChip must apply forecast rules to status bar tone and tooltip')
+
+const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+assert.match(settingsSrc, /\/subscriptions\?via=/, 'openSettingsModal must pass via query param on mobile /subscriptions navigation')
+assert.match(settingsSrc, /<SubscriptionsSection via=\{props\.subscriptionsVia\}/, 'Settings.tsx must forward subscriptionsVia to SubscriptionsSection')
+
+// 13. CSS & i18n checks: 2-column grid, forecast bar stripes, touch target ::after, neutral stale badge, bilingual copy.
 const cssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 assert.doesNotMatch(cssSrc, /\.subs-badge\.is-stale\s*\{[^}]*--danger-soft/, 'stale badge must not use pink --danger-soft')
 assert.doesNotMatch(cssSrc, /\.subs-stale-note\b/, 'duplicate .subs-stale-note banner CSS must be removed')
+assert.match(cssSrc, /@container subs-wrap \(min-width:\s*560px\)/, 'subscriptions list must switch to 2 columns in wide containers')
+assert.match(cssSrc, /\.subs-bar-proj\s*\{[^}]*repeating-linear-gradient/, 'forecast segment must use striped gradient')
+assert.match(cssSrc, /\.subs-refresh-btn::after\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/, 'icon refresh button must expand touch hit area to 44px on coarse pointers')
+assert.match(cssSrc, /\.wb-via\s*\{[^}]*text-decoration-style:\s*dashed/, 'clickable status bar via chip must have dashed underline')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [
+  'subs.windowExpiredNote',
+  'subs.creditsExpiredNote',
+  'subs.scopedCapNote',
+  'subs.viaBanner',
+  'subs.unfetchedBadge',
+  'subs.modeAuto',
+  'subs.modeLocalCache',
+  'subs.modeManual',
+  'subs.modePassive',
+  'subs.refreshAll',
+  'subs.unchanged',
+  'subs.refreshFailedManual',
+  'subs.offlineManualRefresh',
   'subs.windowUsedStale',
   'subs.scopedUsedStale',
   'subs.creditsUsedStale',
@@ -888,5 +1490,7 @@ for (const key of [
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
   assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
 }
+assert.doesNotMatch(i18nSrc, /打开本页时会自动更新过期的数据/, 'subs.intro must not claim opening the page auto-updates all agents')
+assert.doesNotMatch(i18nSrc, /Out-of-date figures refresh when you open this page/, 'English subs.intro must not claim opening the page auto-updates all agents')
 
 console.log('subscriptions: all tests passed')

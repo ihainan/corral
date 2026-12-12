@@ -37,6 +37,44 @@ func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
 	return err
 }
 
+// ResetVAPIDTx atomically replaces the Web Push VAPID public key and encrypted
+// private key, removes any legacy plaintext vapid_private row, and clears all
+// existing push subscriptions (which were bound to the old VAPID key).
+func (s *Store) ResetVAPIDTx(ctx context.Context, pub string, sec *SystemSecretRow) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO app_settings (key, value) VALUES ('vapid_public', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		pub); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = 'vapid_private'`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO system_secrets (name, ciphertext, wrapped_key, key_id, hint, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET
+		     ciphertext = excluded.ciphertext,
+		     wrapped_key = excluded.wrapped_key,
+		     key_id = excluded.key_id,
+		     hint = excluded.hint,
+		     updated_by = excluded.updated_by,
+		     updated_at = excluded.updated_at`,
+		sec.Name, sec.Ciphertext, sec.WrappedKey, sec.KeyID, sec.Hint, sec.UpdatedBy, s.unix()); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM push_subscriptions`)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+	return deleted, tx.Commit()
+}
+
 // Push subscriptions -----------------------------------------------------
 
 type PushSubscription struct {

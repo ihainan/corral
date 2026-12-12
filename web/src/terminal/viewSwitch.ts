@@ -66,10 +66,10 @@ export function isSafeAgentsReturnPath(path: string | null | undefined): path is
 
 export function buildTerminalUrlFromChat(
   sessionId: string,
-  opts: { pane?: string; isHerdr?: boolean; returnTo?: string },
+  opts: { pane?: string; isHerdr?: boolean; isTmux?: boolean; returnTo?: string },
 ): string {
   const q = new URLSearchParams()
-  if (opts.pane && opts.isHerdr) q.set('pane', opts.pane)
+  if (opts.pane && (opts.isHerdr || opts.isTmux || /^%\d+$/.test(opts.pane))) q.set('pane', opts.pane)
   if (isSafeAgentsReturnPath(opts.returnTo)) q.set('from', opts.returnTo)
   const qs = q.toString()
   return `/t/${encodeURIComponent(sessionId)}` + (qs ? `?${qs}` : '')

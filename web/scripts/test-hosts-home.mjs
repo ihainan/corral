@@ -15,7 +15,11 @@ function transpileToDataURL(rel, transforms = []) {
 }
 
 const screenDecorUrl = transpileToDataURL('../src/terminal/screenDecor.ts')
-const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
+const wrapWidthUrl = transpileToDataURL('../src/terminal/wrapWidth.ts')
+const askScreenUrl = transpileToDataURL('../src/terminal/askScreen.ts', [
+  ["'./screenDecor'", `'${screenDecorUrl}'`],
+  ["'./wrapWidth'", `'${wrapWidthUrl}'`],
+])
 const menuUrl = transpileToDataURL('../src/terminal/menu.ts', [["'./screenDecor'", `'${screenDecorUrl}'`]])
 const tmuxRowUrl = transpileToDataURL('../src/terminal/tmuxRow.ts', [
   ["import type { HerdrAgent, SessionInfo } from '../api'", ''],

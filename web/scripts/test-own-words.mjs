@@ -405,6 +405,71 @@ await run('ownWordsSupportsClaude21341AskUI', () => {
   assert.equal(frame(screenA, 3), frame(screenB, 3), 'frame must stay invariant across cursor move, spinner tick, and footer hint change')
 })
 
+await run('extractAskRegionSupportsSingleMultiAndWrappedTabBars', () => {
+  // (1) Single-question multi-select with "space to toggle · esc to cancel".
+  const singleMulti = [
+    '❯ earlier chat',
+    '────────────────────────────────────────',
+    '  Ask · 混排',
+    '',
+    '  │ 要不要把配置写进 .env？',
+    '  ❯ 1. [ ] 写进 .env（推荐）',
+    '           与现有密钥放在一起',
+    '    2. [ ] Keep it out',
+    '    3. [ ] Type something else',
+    '       Submit',
+    '',
+    '  space to toggle · esc to cancel',
+  ].join('\n')
+  const regSingle = extractAskRegion(singleMulti)
+  assert.ok(regSingle, 'extractAskRegion must recognize single-question multi-select')
+  assert.equal(regSingle[0], '  Ask · 混排')
+  assert.equal(regSingle.at(-1), '       Submit')
+
+  // (2) Wrapped 2.1.340+ tab bar (Submit-only and <tab> + Submit), with 3-line wrapped hint.
+  const wrappedTabs = [
+    '✽ Orchestrating… (1m 02s)',
+    '────────────────────────────────────────────',
+    '  Ask  部署区域 ✔   日志级别   通知渠道',
+    '   QA 验收   Submit',
+    '',
+    '  │ 切换期间采用什么日志级别？',
+    '  ❯ 1. 保持 info',
+    '    2. 临时 debug',
+    '    3. Type something else',
+    '',
+    '  Enter to select · Tab/Arrow keys to',
+    '  navigate · Tab to switch',
+    '  questions · Esc to cancel',
+  ].join('\n')
+  const regWrap = extractAskRegion(wrappedTabs)
+  assert.ok(regWrap, 'extractAskRegion must recognize wrapped 2.1.340+ tab bar + 3-line hint')
+  assert.equal(regWrap[0], '  Ask  部署区域 ✔   日志级别   通知渠道')
+  assert.equal(regWrap.at(-1), '    3. Type something else')
+
+  // (3) Wrapped legacy tab bar.
+  const wrappedLegacy = [
+    '────────────────────────────────────────',
+    '←  ☒ 目标环境  ☐ 发布窗口',
+    '   ☐ 回滚方式  ✔ Submit  →',
+    '',
+    '本次演练需要覆盖哪些时段？',
+    '❯ 1. 工作日白天',
+    '  2. 工作日夜间',
+    '  3. Type something.',
+    '',
+    'Enter to select · Esc to cancel',
+  ].join('\n')
+  const regLeg = extractAskRegion(wrappedLegacy)
+  assert.ok(regLeg, 'extractAskRegion must recognize wrapped legacy tab bar')
+  assert.equal(regLeg[0], '←  ☒ 目标环境  ☐ 发布窗口')
+  assert.equal(regLeg.at(-1), '  3. Type something.')
+
+  // (4) Cursor symbol in header prose must reject extractAskRegion (parity with Go AskDialogBounds).
+  const badHeader = wrappedTabs.replace('  │ 切换期间采用什么日志级别？', '  ❯ fake cursor in header')
+  assert.equal(extractAskRegion(badHeader), null, 'cursor symbol in header must reject extractAskRegion')
+})
+
 if (failures.length) {
   console.error('FAIL:\n' + failures.join('\n\n'))
   process.exit(1)

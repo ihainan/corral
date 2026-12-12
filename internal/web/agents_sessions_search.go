@@ -11,6 +11,12 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 )
 
+// agentSessionWarning reports a per-agent non-fatal read issue during history search.
+type agentSessionWarning struct {
+	Kind string `json:"kind"`
+	Code string `json:"code"`
+}
+
 // agentOldSession is one resumable conversation returned by
 // GET /api/sessions/{id}/agent-sessions across all folders and agent kinds.
 type agentOldSession struct {
@@ -54,7 +60,7 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		var dirOK bool
 		d, dirOK = agentDir(d)
 		if !dirOK {
-			writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
+			writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
 			return
 		}
 		if _, dup := seenDirs[d]; !dup {
@@ -78,15 +84,38 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "host_error", "the host's session list could not be read")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": parseAgentSessions(out)})
+	sessions, errCode, warnings, parseErr := parseAgentSessionsResult(out)
+	if errCode == "no_python3" {
+		writeError(w, http.StatusUnprocessableEntity, "no_python3", "python3 is not installed on this host")
+		return
+	}
+	if parseErr != nil {
+		writeError(w, http.StatusBadGateway, "parse_failed", "the host's session list could not be parsed")
+		return
+	}
+	resp := map[string]any{"sessions": sessions}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
+
+const agentSessionsSearchSh = `command -v python3 >/dev/null 2>&1 || { printf "{\"error\":\"no_python3\"}\n"; exit 0; }
+exec python3 -I -c "$1" "$2" "$3" "$4"`
 
 func agentSessionsSearchCommand(q, kind, dir string) string {
-	return `command -v python3 >/dev/null 2>&1 || exit 0
-exec python3 -I -c ` + sshx.QuoteShell(agentSessionsSearchScript) + ` ` + sshx.QuoteShell(q) + ` ` + sshx.QuoteShell(kind) + ` ` + sshx.QuoteShell(dir)
+	return "/bin/sh -c " + sshx.QuoteShell(agentSessionsSearchSh) + " corral " +
+		sshx.QuoteShell(agentSessionsSearchScript) + " " +
+		sshx.QuoteShell(q) + " " +
+		sshx.QuoteShell(kind) + " " +
+		sshx.QuoteShell(dir)
 }
 
-const agentSessionsSearchScript = `import datetime, glob, json, os, re, sqlite3, sys, urllib.parse
+const agentSessionsSearchScript = `import datetime, errno, glob, json, os, re, stat, sys, urllib.parse
+try:
+    import sqlite3
+except Exception:
+    sqlite3 = None
 
 query = (sys.argv[1] or '').strip().lower()
 tokens = [t for t in query.split() if t]
@@ -145,6 +174,31 @@ def parse_iso_ms(s):
         return 0
 
 results = []
+warnings = []
+def add_warning(kind_name, code):
+    for item in warnings:
+        if item['kind'] == kind_name and item['code'] == code:
+            return
+    warnings.append({'kind': kind_name, 'code': code})
+
+def check_sqlite_db(kind_name, db_path):
+    if sqlite3 is None:
+        add_warning(kind_name, 'sqlite3_missing')
+        return False
+    try:
+        st = os.stat(db_path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        add_warning(kind_name, 'db_error')
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if not os.access(db_path, os.R_OK):
+        add_warning(kind_name, 'db_error')
+        return False
+    return True
+
 uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 # 1. Claude Code (~/.claude/projects/*/*.jsonl)
@@ -241,7 +295,8 @@ if want_kind in ('', 'claude'):
 if want_kind in ('', 'codex'):
     db = os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex')
     db_path = os.path.join(db, 'state_5.sqlite')
-    if os.path.isfile(db_path):
+    if check_sqlite_db('codex', db_path):
+        con = None
         try:
             con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
             rows = con.execute(
@@ -260,14 +315,20 @@ if want_kind in ('', 'codex'):
                     continue
                 ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
                 results.append({'id': sid, 'kind': 'codex', 'dir': d, 'ms': ms, 'title': t, 'first': f})
-            con.close()
         except sqlite3.Error:
-            pass
+            add_warning('codex', 'db_error')
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
 # 3. Antigravity CLI (~/.gemini/antigravity-cli/conversation_summaries.db)
 if want_kind in ('', 'agy'):
     db_path = os.path.expanduser('~/.gemini/antigravity-cli/conversation_summaries.db')
-    if os.path.isfile(db_path):
+    if check_sqlite_db('agy', db_path):
+        con = None
         try:
             con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
             rows = con.execute(
@@ -299,15 +360,21 @@ if want_kind in ('', 'agy'):
                 if not match_query('agy', d, t, f, sid):
                     continue
                 results.append({'id': sid, 'kind': 'agy', 'dir': d, 'ms': parse_iso_ms(mod), 'title': t, 'first': f})
-            con.close()
         except sqlite3.Error:
-            pass
+            add_warning('agy', 'db_error')
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
 # 4. Devin CLI (~/.local/share/devin/cli/sessions.db): its sessions, the
 # first message of each from its prompt history.
 if want_kind in ('', 'devin'):
     db_path = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'devin', 'cli', 'sessions.db')
-    if os.path.isfile(db_path):
+    if check_sqlite_db('devin', db_path):
+        con = None
         try:
             con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
             rows = con.execute(
@@ -329,40 +396,61 @@ if want_kind in ('', 'devin'):
                     continue
                 ms = int(act * 1000) if isinstance(act, (int, float)) and act < 1e12 else int(act or 0)
                 results.append({'id': sid, 'kind': 'devin', 'dir': d, 'ms': ms, 'title': t, 'first': f})
-            con.close()
         except sqlite3.Error:
-            pass
+            add_warning('devin', 'db_error')
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
 # 5. OpenCode (~/.local/share/opencode/opencode.db)
 if want_kind in ('', 'opencode'):
     db_path = os.path.expanduser('~/.local/share/opencode/opencode.db')
-    if os.path.isfile(db_path):
+    if check_sqlite_db('opencode', db_path):
+        con = None
         try:
             con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
-            seen_oc = set()
-            for tbl in ('session_v2', 'session'):
-                try:
-                    rows = con.execute(
-                        'SELECT id, directory, title, time_updated FROM ' + tbl +
-                        ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 300'
-                    )
-                except sqlite3.OperationalError:
-                    continue
-                for sid, cwd, title, upd in rows:
-                    if not sid or sid in seen_oc:
+            existing_tbls = {
+                r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN ('session_v2', 'session')"
+                )
+            }
+            if not existing_tbls:
+                add_warning('opencode', 'db_error')
+            else:
+                seen_oc = set()
+                for tbl in ('session_v2', 'session'):
+                    if tbl not in existing_tbls:
                         continue
-                    seen_oc.add(sid)
-                    d = norm_dir(cwd)
-                    if not d or not dir_ok(d):
-                        continue
-                    t = clean(title, 120)
-                    if not match_query('opencode', d, t, '', sid):
-                        continue
-                    ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
-                    results.append({'id': sid, 'kind': 'opencode', 'dir': d, 'ms': ms, 'title': t, 'first': ''})
-            con.close()
+                    try:
+                        rows = con.execute(
+                            'SELECT id, directory, title, time_updated FROM ' + tbl +
+                            ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 300'
+                        )
+                        for sid, cwd, title, upd in rows:
+                            if not sid or sid in seen_oc:
+                                continue
+                            seen_oc.add(sid)
+                            d = norm_dir(cwd)
+                            if not d or not dir_ok(d):
+                                continue
+                            t = clean(title, 120)
+                            if not match_query('opencode', d, t, '', sid):
+                                continue
+                            ms = int(upd * 1000) if isinstance(upd, (int, float)) and upd < 1e12 else int(upd or 0)
+                            results.append({'id': sid, 'kind': 'opencode', 'dir': d, 'ms': ms, 'title': t, 'first': ''})
+                    except sqlite3.Error:
+                        add_warning('opencode', 'db_error')
         except sqlite3.Error:
-            pass
+            add_warning('opencode', 'db_error')
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
 # 6. pi (~/.pi/agent/sessions, or PI_CODING_AGENT_SESSION_DIR / PI_CODING_AGENT_DIR / settings.json sessionDir)
 if want_kind in ('', 'pi'):
@@ -524,17 +612,15 @@ if want_kind in ('', 'pi'):
             results.append({'id': sid, 'kind': 'pi', 'dir': cwd, 'ms': int(mtime * 1000), 'title': title, 'first': first})
 
 results.sort(key=lambda r: r.get('ms', 0), reverse=True)
-sys.stdout.write(json.dumps(results[:80], ensure_ascii=False))
+sys.stdout.write(json.dumps({'sessions': results[:80], 'warnings': warnings}, ensure_ascii=False))
 `
 
-func parseAgentSessions(out []byte) []agentOldSession {
-	var rows []struct {
-		ID, Kind, Dir, Title, First string
-		MS                          int64
-	}
-	if json.Unmarshal(out, &rows) != nil {
-		return []agentOldSession{}
-	}
+type rawAgentOldSession struct {
+	ID, Kind, Dir, Title, First string
+	MS                          int64
+}
+
+func filterAgentOldSessions(rows []rawAgentOldSession) []agentOldSession {
 	res := make([]agentOldSession, 0, len(rows))
 	for _, r := range rows {
 		if !isSearchAgentKind(r.Kind) {
@@ -565,4 +651,51 @@ func parseAgentSessions(out []byte) []agentOldSession {
 		})
 	}
 	return res
+}
+
+func parseAgentSessionsResult(out []byte) ([]agentOldSession, string, []agentSessionWarning, error) {
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return nil, "", nil, errors.New("empty session search output")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var env struct {
+			Error    string                `json:"error"`
+			Sessions []rawAgentOldSession  `json:"sessions"`
+			Warnings []agentSessionWarning `json:"warnings"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+			return nil, "", nil, err
+		}
+		if env.Error == "no_python3" {
+			return nil, "no_python3", nil, nil
+		}
+		if env.Error != "" {
+			return nil, env.Error, nil, errors.New(env.Error)
+		}
+		var warnings []agentSessionWarning
+		for _, w := range env.Warnings {
+			if !isSearchAgentKind(w.Kind) {
+				continue
+			}
+			if w.Code != "db_error" && w.Code != "sqlite3_missing" {
+				continue
+			}
+			warnings = append(warnings, w)
+		}
+		return filterAgentOldSessions(env.Sessions), "", warnings, nil
+	}
+	var rows []rawAgentOldSession
+	if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+		return nil, "", nil, err
+	}
+	return filterAgentOldSessions(rows), "", nil, nil
+}
+
+func parseAgentSessions(out []byte) []agentOldSession {
+	sessions, _, _, err := parseAgentSessionsResult(out)
+	if err != nil || sessions == nil {
+		return []agentOldSession{}
+	}
+	return sessions
 }

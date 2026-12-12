@@ -11,11 +11,11 @@ function toDataUrl(tsSource) {
 }
 
 const screenDecorUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/screenDecor.ts', import.meta.url)), 'utf8'))
+const wrapWidthUrl = toDataUrl(readFileSync(fileURLToPath(new URL('../src/terminal/wrapWidth.ts', import.meta.url)), 'utf8'))
 const askScreenUrl = toDataUrl(
-  readFileSync(fileURLToPath(new URL('../src/terminal/askScreen.ts', import.meta.url)), 'utf8').replace(
-    "'./screenDecor'",
-    JSON.stringify(screenDecorUrl),
-  ),
+  readFileSync(fileURLToPath(new URL('../src/terminal/askScreen.ts', import.meta.url)), 'utf8')
+    .replace("'./screenDecor'", JSON.stringify(screenDecorUrl))
+    .replace("'./wrapWidth'", JSON.stringify(wrapWidthUrl)),
 )
 const menuUrl = toDataUrl(
   readFileSync(fileURLToPath(new URL('../src/terminal/menu.ts', import.meta.url)), 'utf8').replace(

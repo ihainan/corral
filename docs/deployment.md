@@ -15,29 +15,30 @@ The container image runs as user `corral` (uid `10001`), sets `CORRAL_LISTEN=0.0
 
 ## Docker
 
-Generate a 32-byte master key once and store it outside your database backups:
+Generate a 32-byte master key **once only** and store it outside your database backups (never overwrite an existing key file):
 
 ```sh
-(umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
+[ -e corral.key ] && echo "corral.key already exists; reusing it" || (umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
 docker run -d --name corral --stop-timeout 30 \
   -p 127.0.0.1:8080:8080 \
   -v corral-data:/data \
   -e CORRAL_PUBLIC_URL=https://ssh.example.com \
   -e CORRAL_MASTER_KEY="$(cat corral.key)" \
+  -e CORRAL_TRUSTED_PROXIES=172.17.0.1/32 \
   ghcr.io/ihainan/corral
 docker logs corral
 ```
 
-On first start, Corral logs a one-time setup link (`/setup#<token>`, valid until restart). Open that link to create the first administrator account, then add users from **Users** (by invitation link or by creating an account directly).
+Adjust `CORRAL_TRUSTED_PROXIES` to match the IP address Corral actually sees from your reverse proxy (see [Reverse proxy](#reverse-proxy) below). On first start, Corral logs a one-time setup link (`/setup#<token>`, valid until restart—if Corral restarts before setup completes, copy the new link from the latest logs). Open that link to create the first administrator account, then add users from **Users** (by invitation link or by creating an account directly).
 
 Pass `--stop-timeout 30` so the container has time to drain requests and record open sessions before stopping.
 
 ## Docker Compose
 
-Generate the master key into `.env` alongside `compose.yaml`:
+Generate the master key into `.env` **once only** alongside `compose.yaml` (never overwrite an existing `.env`):
 
 ```sh
-(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)
+if [ -e .env ]; then echo ".env already exists; keep your existing CORRAL_MASTER_KEY" >&2; else (umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env); fi
 ```
 
 Example `compose.yaml`:
@@ -45,14 +46,15 @@ Example `compose.yaml`:
 ```yaml
 services:
   corral:
-    image: ghcr.io/ihainan/corral:latest
+    image: ghcr.io/ihainan/corral:${IMAGE_TAG:-latest}
     restart: unless-stopped
     stop_grace_period: 30s  # time to record open sessions so they reopen after restart
     ports: ["127.0.0.1:8080:8080"]
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      # Trust only the reverse proxy's exact IP (e.g. 127.0.0.1/32 for a proxy on the host)
+      # Trust only the reverse proxy's exact IP (for a host proxy reaching a bridge-networked container,
+      # use the Docker bridge gateway IP such as 172.17.0.1/32; use 127.0.0.1/32 only for native or host-networked runs)
       # or this small dedicated subnet shared exclusively by Corral and the reverse proxy.
       CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
     networks: [proxy]
@@ -69,7 +71,14 @@ volumes:
   corral-data:
 ```
 
-Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.2.0`) if you want explicit upgrades.
+Start the stack and read the one-time setup link from the logs:
+
+```sh
+docker compose up -d
+docker compose logs corral
+```
+
+For explicit, reproducible upgrades, pin `IMAGE_TAG` in `.env` (or replace `${IMAGE_TAG:-latest}` directly with `ghcr.io/ihainan/corral:<version>`, using the release version from [GitHub Releases](https://github.com/ihainan/corral/releases) without the leading `v`, for example tag `X.Y.Z` for release `vX.Y.Z`).
 
 If you use a host bind mount (`./data:/data`) instead of a named volume, create it with mode `0700` and make it writable by uid `10001`:
 
@@ -113,10 +122,14 @@ Serve Corral over HTTPS behind a reverse proxy. The proxy must:
 
 See [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) for a working nginx configuration.
 
-Set `CORRAL_TRUSTED_PROXIES` to the reverse proxy's exact IP address (for example `127.0.0.1/32` when the proxy runs on the same host, or the reverse proxy container's static IP) or to a small dedicated subnet shared only by Corral and the reverse proxy (such as `172.30.0.0/29`).
+Set `CORRAL_TRUSTED_PROXIES` to the exact source IP address Corral receives from your reverse proxy, or to a small dedicated subnet shared only by Corral and the reverse proxy (such as `172.30.0.0/29`):
+
+- **Native binary (`systemd`) or `--network host` with a host proxy**: `127.0.0.1/32` (and `::1/128` if proxied over IPv6).
+- **Docker container on a bridge network (`-p 127.0.0.1:8080:8080`) with a host proxy**: Docker rewrites the source IP to the bridge gateway address (often `172.17.0.1/32` on the default `bridge` network, or your custom network's gateway IP—check with `docker network inspect <network>`), **not** `127.0.0.1/32`.
+- **Reverse proxy in another container**: put both containers on a small dedicated Docker network (such as `172.30.0.0/29`) and trust that subnet or the proxy container's static IP.
 
 - **Never trust a broad network** such as `172.16.0.0/12` or an entire corporate LAN: any client whose own IP falls inside a trusted proxy range can spoof `X-Forwarded-For` headers to bypass per-IP login rate limits and forge client addresses in the audit log. Corral logs a startup warning whenever `CORRAL_TRUSTED_PROXIES` contains a prefix broader than `/24` (IPv4) or `/64` (IPv6).
-- **Do not leave `CORRAL_TRUSTED_PROXIES` unset behind a reverse proxy**: when unset, Corral ignores `X-Forwarded-For` and attributes every request to the proxy's address, causing audit logs to show only the proxy IP and all users to share one per-IP sign-in rate-limit bucket (allowing a single client to trigger rate limiting for everyone).
+- **Do not leave `CORRAL_TRUSTED_PROXIES` unset behind a reverse proxy**: when unset, Corral ignores `X-Forwarded-For` and attributes every request to the proxy's address, causing audit logs to show only the proxy IP and all users to share one per-IP sign-in rate-limit bucket (allowing a single client to trigger rate limiting for everyone). Corral also logs a startup warning whenever `CORRAL_PUBLIC_URL` uses `https://` while `CORRAL_TRUSTED_PROXIES` is empty.
 
 ## Multiple domains
 

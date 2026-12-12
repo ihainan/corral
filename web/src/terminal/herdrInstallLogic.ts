@@ -5,6 +5,7 @@ export const HERDR_MIN_VERSION = '0.9.5'
 
 export type HerdrInstallView =
   | 'loading'
+  | 'load_error'
   | 'unavailable'
   | 'confirm'
   | 'running'
@@ -17,6 +18,8 @@ export type HerdrInstallView =
 export interface HerdrInstallStatusLike {
   available: boolean
   bundled_version?: string
+  target?: string
+  version?: number
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string
@@ -32,13 +35,14 @@ export interface HerdrInstallStatusLike {
   can_replace?: boolean
   expected?: string
   got?: string
+  corrald_enabled?: boolean
 }
 
 export function classifyHerdrInstallView(
   status: HerdrInstallStatusLike | null,
   opts?: { forceConfirm?: boolean; loadFailed?: boolean },
 ): HerdrInstallView {
-  if (!status) return opts?.loadFailed ? 'error' : 'loading'
+  if (!status) return opts?.loadFailed ? 'load_error' : 'loading'
   if (status.state === 'running') return 'running'
   if (status.state === 'succeeded') return 'succeeded'
   if (!status.available) return 'unavailable'
@@ -47,9 +51,17 @@ export function classifyHerdrInstallView(
     if (status.error === 'existing_binary' && status.can_replace) return 'conflict'
     if (status.error === 'unsupported_platform' || status.error === 'unknown_platform') return 'unsupported'
     if (status.error === 'host_key_changed' && status.expected && status.got) return 'hostkey'
+    if (status.error === 'host_key_unknown' && status.got) return 'hostkey'
     return 'error'
   }
   return 'confirm'
+}
+
+// Show an inline progress-polling warning after 3 consecutive failed status
+// polls while an installation is running so transient network hiccups do not
+// flash, while sustained failures are clearly surfaced (B46).
+export function shouldShowHerdrPollWarning(consecutiveFailures: number): boolean {
+  return consecutiveFailures >= 3
 }
 
 export type HerdrStepKey =
@@ -96,15 +108,20 @@ export type HerdrErrorKey =
   | 'herdrInstall.err.placeFailed'
   | 'herdrInstall.err.disconnected'
   | 'herdrInstall.err.authFailed'
+  | 'herdrInstall.err.authNotOffered'
+  | 'herdrInstall.err.authInteractive'
   | 'herdrInstall.err.inProgress'
   | 'herdrInstall.err.credentialMissing'
   | 'herdrInstall.err.credentialUnreadable'
   | 'herdrInstall.err.targetForbidden'
   | 'herdrInstall.err.jumpFailed'
+  | 'herdrInstall.err.sftpUnavailable'
   | 'herdrInstall.err.generic'
 
 export function herdrErrorKey(code?: string): HerdrErrorKey {
   switch (code) {
+    case 'sftp_unavailable':
+      return 'herdrInstall.err.sftpUnavailable'
     case 'herdr_unavailable':
       return 'herdrInstall.err.unavailable'
     case 'unknown_platform':
@@ -129,6 +146,10 @@ export function herdrErrorKey(code?: string): HerdrErrorKey {
       return 'herdrInstall.err.disconnected'
     case 'auth_failed':
       return 'herdrInstall.err.authFailed'
+    case 'auth_not_offered':
+      return 'herdrInstall.err.authNotOffered'
+    case 'auth_interactive_required':
+      return 'herdrInstall.err.authInteractive'
     case 'install_in_progress':
       return 'herdrInstall.err.inProgress'
     case 'credential_missing':
@@ -161,10 +182,15 @@ export function isHerdrVersionSupported(raw?: string, min = HERDR_MIN_VERSION): 
   return true
 }
 
-export function shouldOfferHerdrInstall(caps?: { herdr?: string; herdr_version?: string } | null): boolean {
+export function shouldOfferHerdrInstall(
+  caps?: { herdr?: string; herdr_version?: string } | null,
+  opts?: { gatewayAvailable?: boolean; diagHerdrInstallStatus?: string } | null,
+): boolean {
   if (!caps) return false
-  if (caps.herdr === 'missing') return true
-  if (caps.herdr === 'installed' && caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
+  if (opts?.gatewayAvailable === false) return false
+  if (opts?.diagHerdrInstallStatus === 'not_configured') return false
+  if (caps.herdr === 'missing' || caps.herdr === 'broken') return true
+  if (caps.herdr === 'installed' && !!caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
   return false
 }
 
@@ -188,6 +214,8 @@ export async function submitHerdrInstallRequest<T>(opts: {
   password: string
   replace?: boolean
   acceptFingerprint?: string
+  verifyFirstUse?: boolean
+  keepCorrald?: boolean
   clearPassword: () => void
   post: (body: Record<string, unknown>) => Promise<T>
 }): Promise<T> {
@@ -195,6 +223,8 @@ export async function submitHerdrInstallRequest<T>(opts: {
   if (opts.password) body.password = opts.password
   if (opts.replace) body.replace = true
   if (opts.acceptFingerprint) body.accept_fingerprint = opts.acceptFingerprint
+  if (opts.verifyFirstUse) body.verify_first_use = true
+  if (opts.keepCorrald !== undefined) body.keep_corrald = opts.keepCorrald
   opts.clearPassword()
   return opts.post(body)
 }

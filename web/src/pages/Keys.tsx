@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
-import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2 } from 'lucide-react'
+import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
 import { formatDateTime, joinLabel, relTime, t } from '../i18n'
+import { navigate } from '../router'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
+import { HostKeyConfirmBody } from '../components/HostKeyDialog'
 import { AppLink } from '../components/AppLink'
-import { buildDeleteKeyConfirm } from './pageText'
+import { buildDeleteKeyConfirm, checkText, resolveInUseHosts, snapshotMatchesInUseNames, type HostCheck } from './pageText'
 
 // "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…Jk0q4"
 function shortKey(k: string) {
@@ -41,7 +43,7 @@ export function KeysPage() {
   }, [])
 
   const usedBy = (id: number) => (hosts ?? []).filter((h) => h.auth === 'key' && h.credential_id === id)
-  const generate = () => setDialog(<GenerateDialog onClose={() => setDialog(null)} onDone={() => load()} />)
+  const generate = () => setDialog(<GenerateDialog onClose={() => setDialog(null)} onDone={() => load()} hosts={hosts ?? []} />)
   const importKey = () => setDialog(<ImportDialog onClose={() => setDialog(null)} onDone={load} />)
   const keyMenu = (k: KeyCred) => [
     {
@@ -55,15 +57,48 @@ export function KeysPage() {
           hosts: hostsFailed ? null : hosts,
           tr: (key, params) => t(key, params),
         })
+        let switchedDialog = false
         setDialog(
           <Confirm
             title={msg.title}
             body={msg.body}
             confirm={t('common.delete')}
             danger
-            onClose={() => setDialog(null)}
+            onClose={() => {
+              if (!switchedDialog) setDialog(null)
+            }}
             onConfirm={async () => {
-              await api('DELETE', '/api/credentials/' + k.id)
+              try {
+                await api('DELETE', '/api/credentials/' + k.id)
+              } catch (err) {
+                if (err instanceof ApiError && err.status === 409 && err.code === 'in_use') {
+                  const rawNames = Array.isArray(err.extra?.hosts)
+                    ? err.extra.hosts.filter((x): x is string => typeof x === 'string')
+                    : []
+                  let latestHosts = hostsFailed ? null : hosts
+                  if (!snapshotMatchesInUseNames(k.id, rawNames, latestHosts)) {
+                    try {
+                      latestHosts = await api<Host[]>('GET', '/api/hosts')
+                      setHosts(latestHosts)
+                      setHostsFailed(false)
+                    } catch {
+                      // Fall back to existing snapshot + names returned in 409 response.
+                    }
+                  }
+                  const resolved = resolveInUseHosts(k.id, rawNames, latestHosts)
+                  switchedDialog = true
+                  setDialog(
+                    <KeyInUseDialog
+                      keyName={k.name}
+                      usedHosts={resolved.linked}
+                      fallbackNames={resolved.unlinkedNames}
+                      onClose={() => setDialog(null)}
+                    />,
+                  )
+                  return
+                }
+                throw err
+              }
               toast(t('keys.deletedToast', { name: k.name }))
               load()
             }}
@@ -246,6 +281,53 @@ export function KeysPage() {
   )
 }
 
+function KeyInUseDialog({
+  keyName,
+  usedHosts,
+  fallbackNames,
+  onClose,
+}: {
+  keyName: string
+  usedHosts: Host[]
+  fallbackNames: string[]
+  onClose: () => void
+}) {
+  const total = usedHosts.length + fallbackNames.length
+  return (
+    <Dialog
+      title={t('keys.deleteBlockedTitle', { name: keyName })}
+      onClose={onClose}
+      icon={<KeyRound size={18} />}
+      tone="warn"
+    >
+      <p className="lead">
+        {total > 0
+          ? t(total === 1 ? 'keys.deleteBlockedBodyOne' : 'keys.deleteBlockedBody', { n: total })
+          : t('error.in_use')}
+      </p>
+      {total > 0 && (
+        <ul className="keys-used-links keys-blocked-list">
+          {usedHosts.map((h) => (
+            <li key={h.id}>
+              <AppLink href={`/hosts/${h.id}/edit`} onClick={onClose}>
+                {h.name}
+              </AppLink>
+            </li>
+          ))}
+          {fallbackNames.map((name, idx) => (
+            <li key={`fallback-${idx}`}>{name}</li>
+          ))}
+        </ul>
+      )}
+      <div className="dialog-actions">
+        <button type="button" className="btn btn-primary" onClick={onClose}>
+          {t('common.close')}
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
 // The row's copy button, named for its key (not a bare "Copy" read out
 // in a list of them — ux1101 PG-15).
 function CopyKey({ text, name }: { text: string; name: string }) {
@@ -270,11 +352,21 @@ function CopyKey({ text, name }: { text: string; name: string }) {
   )
 }
 
-function GenerateDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function GenerateDialog({ onClose, onDone, hosts }: { onClose: () => void; onDone: () => void; hosts: Host[] }) {
+  const toast = useToast()
   const [name, setName] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [made, setMade] = useState<KeyCred | null>(null)
+  const [installMode, setInstallMode] = useState(false)
+  const [hostId, setHostId] = useState<number>(() => hosts[0]?.id ?? 0)
+  const [installPw, setInstallPw] = useState('')
+  const [switchToKey, setSwitchToKey] = useState(true)
+  const [installing, setInstalling] = useState(false)
+  const [installRes, setInstallRes] = useState<HostCheck | null>(null)
+  const [installErr, setInstallErr] = useState('')
+  const [keepCorrald, setKeepCorrald] = useState(true)
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy) return
@@ -287,8 +379,155 @@ function GenerateDialog({ onClose, onDone }: { onClose: () => void; onDone: () =
       setBusy(false)
     }
   }
-  // Made: its public key, to put on a server (ux1101 PG-14).
-  if (made)
+
+  const runInstall = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
+    const targetHost = hosts.find((h) => h.id === hostId) ?? hosts[0]
+    if (!made || !targetHost || !installPw || installing) return
+    setInstalling(true)
+    setInstallErr('')
+    setInstallRes(null)
+    try {
+      const r = await api<HostCheck & { switched?: boolean }>(
+        'POST',
+        '/api/hosts/install-key',
+        {
+          id: targetHost.id,
+          name: targetHost.name,
+          address: targetHost.address,
+          port: targetHost.port,
+          username: targetHost.username,
+          auth: 'key',
+          credential_id: made.id,
+          jump_host_id: targetHost.jump_host_id,
+          tmux_socket: targetHost.tmux_socket ?? '',
+          version: targetHost.version,
+          install_password: installPw,
+          switch_to_key: switchToKey,
+          verify_first_use: true,
+          ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
+          ...(keepCorraldOpt !== undefined ? { keep_corrald: keepCorraldOpt } : {}),
+        },
+        { timeoutMs: 90000 },
+      )
+      if (r.ok) {
+        setInstallPw('')
+        onDone()
+        toast(t(r.switched ? 'keys.installDoneSwitched' : 'keys.installDoneAdded', { name: targetHost.name }))
+        onClose()
+        return
+      }
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
+      setInstallRes(r)
+    } catch (err) {
+      setInstallErr(errorText(err))
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  // Made: its public key, plus direct path to install on an existing host or add a new host (D12).
+  if (made) {
+    if (installMode && hosts.length > 0) {
+      const targetHost = hosts.find((h) => h.id === hostId) ?? hosts[0]
+      const hostKeyPrompt = installRes && !installRes.ok && installRes.stage === 'hostkey' && (installRes.reason === 'unknown' || installRes.reason === 'changed') && installRes.fingerprint
+      return (
+        <Dialog
+          title={hostKeyPrompt ? t(installRes.reason === 'unknown' ? 'hostkey.firstTitle' : 'hostkey.title') : t('keys.installOnHost')}
+          onClose={() => !installing && onClose()}
+          busy={installing}
+          icon={<Upload size={18} />}
+        >
+          {hostKeyPrompt ? (
+            <HostKeyConfirmBody
+              mode={installRes.reason === 'unknown' ? 'first' : 'changed'}
+              hostName={targetHost.name}
+              expected={installRes.expected}
+              got={installRes.fingerprint!}
+              corraldEnabled={installRes.corrald_enabled}
+              keepCorrald={keepCorrald}
+              onKeepCorraldChange={setKeepCorrald}
+              busy={installing}
+              confirmLabel={t(installRes.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
+              onCancel={() => setInstallRes(null)}
+              onConfirm={() => void runInstall(installRes.fingerprint, installRes.corrald_enabled ? keepCorrald : undefined)}
+            />
+          ) : (
+            <form
+              className="form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void runInstall()
+              }}
+              noValidate
+            >
+              <Field label={t('keys.installSelectHost')} htmlFor="k-install-host">
+                <select
+                  id="k-install-host"
+                  className="select"
+                  value={targetHost.id}
+                  disabled={installing}
+                  onChange={(e) => {
+                    setHostId(Number(e.target.value))
+                    setInstallRes(null)
+                    setInstallErr('')
+                  }}
+                >
+                  {hosts.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {`${h.name} (${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''})`}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field
+                label={t('host.install.password')}
+                htmlFor="k-install-pass"
+                hint={t('host.install.passwordHint')}
+                error={installRes && !installRes.ok && installRes.field === 'install_password' ? checkText(installRes, 'key') : undefined}
+              >
+                <input
+                  id="k-install-pass"
+                  className="input"
+                  type="password"
+                  autoComplete="off"
+                  value={installPw}
+                  disabled={installing}
+                  onChange={(e) => setInstallPw(e.target.value)}
+                />
+              </Field>
+              <div className="alert-checks">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={switchToKey}
+                    disabled={installing}
+                    onChange={(e) => setSwitchToKey(e.target.checked)}
+                  />
+                  <span>{t('keys.installSwitchToKey')}</span>
+                </label>
+              </div>
+              {installRes && !installRes.ok && installRes.field !== 'install_password' && (
+                <div className="host-check is-bad" role="alert">
+                  <TriangleAlert size={18} aria-hidden="true" />
+                  <div className="host-check-text">
+                    <p>{checkText(installRes, 'key')}</p>
+                  </div>
+                </div>
+              )}
+              {installErr && <p className="err" role="alert">{installErr}</p>}
+              <div className="dialog-actions">
+                <button type="button" className="btn" onClick={() => setInstallMode(false)} disabled={installing}>
+                  {t('common.back')}
+                </button>
+                <button className="btn btn-primary" disabled={installing || !installPw} aria-busy={installing}>
+                  {installing ? t('host.connecting') : t('host.install.go')}
+                </button>
+              </div>
+            </form>
+          )}
+        </Dialog>
+      )
+    }
     return (
       <Dialog title={t('keys.generate')} onClose={onClose} icon={<KeyRound size={18} />}>
         <p className="lead">{t('keys.generatedLead')}</p>
@@ -297,10 +536,36 @@ function GenerateDialog({ onClose, onDone }: { onClose: () => void; onDone: () =
         </div>
         <div className="dialog-actions" ref={(el) => el?.querySelector<HTMLElement>('button')?.focus()}>
           <CopyButton text={made.public_key} label={t('keys.copyPublic')} />
+          {hosts.length > 0 ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setHostId(hosts[0].id)
+                setInstallMode(true)
+              }}
+            >
+              <Upload size={16} aria-hidden="true" />
+              {t('keys.installOnHost')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                onClose()
+                navigate(`/hosts/new?key=${made.id}`)
+              }}
+            >
+              <Plus size={16} aria-hidden="true" />
+              {t('keys.addHostWithKey')}
+            </button>
+          )}
           <button className="btn btn-primary" onClick={onClose}>{t('common.close')}</button>
         </div>
       </Dialog>
     )
+  }
   return (
     // (Not closed by a stray press with a name typed or the key being made: ux1101 PG-03.)
     <Dialog title={t('keys.generate')} onClose={onClose} busy={busy} guard={!!name.trim()} icon={<KeyRound size={18} />}>
@@ -339,17 +604,28 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
   const readKey = async (f: File | undefined) => {
     if (!f) return
     const n = ++reading.current
-    if (f.size > KEY_FILE_MAX) return setError({ field: 'private_key', text: t('keys.fileTooBig') })
+    if (f.size > KEY_FILE_MAX) {
+      setPk('')
+      setError({ field: 'private_key', text: t('keys.fileTooBig') })
+      return
+    }
     let text: string
     try {
       text = await f.text()
     } catch {
-      if (n === reading.current) setError({ field: 'private_key', text: t('keys.fileUnreadable') })
+      if (n === reading.current) {
+        setPk('')
+        setError({ field: 'private_key', text: t('keys.fileUnreadable') })
+      }
       return
     }
     if (n !== reading.current) return
     // (A security key's too: sk-ssh-ed25519@openssh.com.)
-    if (/^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+/.test(text.trim())) return setError({ field: 'private_key', text: t('keys.filePublic') })
+    if (/^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+/.test(text.trim())) {
+      setPk('')
+      setError({ field: 'private_key', text: t('keys.filePublic') })
+      return
+    }
     setError(null)
     setPk(text)
     setName((v) => (v.trim() ? v : f.name.replace(/\.(pem|key|ppk)$/i, ''))) // (as it is now: typed meanwhile, kept)
@@ -376,7 +652,17 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
     <Dialog title={t('keys.import')} onClose={onClose} busy={busy} guard={!!(name.trim() || pk.trim() || phrase)} icon={<Import size={18} />}>
       <form className="form" onSubmit={submit}>
         <Field label={t('keys.name')} htmlFor="ki-name" error={error?.field === 'name' ? error.text : undefined}>
-          <input id="ki-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('keys.namePlaceholder')} required />
+          <input
+            id="ki-name"
+            className="input"
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value)
+              if (error?.field === 'name') setError(null)
+            }}
+            placeholder={t('keys.namePlaceholder')}
+            required
+          />
         </Field>
         <div className="key-field">
           <Field label={t('keys.privateKey')} htmlFor="ki-key" error={error?.field === 'private_key' ? error.text : undefined} hint={canDrop ? t('keys.dropHint') : undefined}>
@@ -384,7 +670,10 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
               id="ki-key"
               className={'textarea' + (over ? ' is-drop' : '')}
               value={pk}
-              onChange={(e) => setPk(e.target.value)}
+              onChange={(e) => {
+                setPk(e.target.value)
+                if (error?.field === 'private_key') setError(null)
+              }}
               onDragOver={(e) => {
                 if (![...e.dataTransfer.types].includes('Files')) return
                 e.preventDefault()
@@ -414,8 +703,18 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
             }}
           />
         </div>
-        <Field label={t('keys.passphrase')} htmlFor="ki-phrase" optional error={error?.field === 'passphrase' ? error.text : undefined}>
-          <input id="ki-phrase" className="input" type="password" autoComplete="off" value={phrase} onChange={(e) => setPhrase(e.target.value)} />
+        <Field label={t('keys.passphrase')} htmlFor="ki-phrase" optional hint={t('keys.passphraseHint')} error={error?.field === 'passphrase' ? error.text : undefined}>
+          <input
+            id="ki-phrase"
+            className="input"
+            type="password"
+            autoComplete="off"
+            value={phrase}
+            onChange={(e) => {
+              setPhrase(e.target.value)
+              if (error?.field === 'passphrase') setError(null)
+            }}
+          />
         </Field>
         {error && !error.field && <p className="err">{error.text}</p>}
         <div className="dialog-actions">
