@@ -4,12 +4,15 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -36,12 +39,28 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 	)
 	claudeOldNum := "──────────\nDo you trust the contents of this project?\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEsc to cancel\n"
 	claudeOldCursor := "──────────\nAccessing workspace:\n/home/user/proj\nDo you trust the files in this folder?\n❯ Yes, I trust this folder\n  No, exit\nEnter to confirm · Esc to cancel\n"
+	claudeLegacyYesProceed := strings.Join([]string{
+		strings.Repeat("─", 60),
+		" Do you trust the files in this folder?",
+		"",
+		" /home/user/proj",
+		"",
+		" Claude Code may read files in this folder. Reading untrusted files may lead Claude Code to behave in unexpected ways.",
+		"",
+		" With your permission Claude Code may execute files in this folder. Executing untrusted code is unsafe.",
+		"",
+		" ❯ 1. Yes, proceed",
+		"   2. No, exit",
+		"",
+		" Enter to confirm · Esc to exit",
+	}, "\n")
 
 	for name, scr := range map[string]string{
-		"claude-2.1.346":     claudeNew,
-		"claude-alt-wording": claudeAltWording,
-		"claude-old-num":     claudeOldNum,
-		"claude-old-cursor":  claudeOldCursor,
+		"claude-2.1.346":          claudeNew,
+		"claude-alt-wording":      claudeAltWording,
+		"claude-old-num":          claudeOldNum,
+		"claude-old-cursor":       claudeOldCursor,
+		"claude-legacy-yes-procd": claudeLegacyYesProceed,
 	} {
 		if !isClaudeNonToolMenu(scr) {
 			t.Fatalf("isClaudeNonToolMenu(%s) = false, want true", name)
@@ -93,19 +112,29 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		"  3. Type something.",
 		"Enter to select · Esc to cancel",
 	}, "\n")
+	workspaceWithoutTrustQ := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" Accessing workspace:",
+		" /home/user/proj",
+		" ❯ 1. Yes, proceed",
+		"   2. No, exit",
+		" enter to confirm · esc to cancel",
+	}, "\n")
 	for name, scr := range map[string]string{
-		"real-approval": claudeApproval,
-		"spoof-tool":    spoofTool,
-		"missing-exit":  missingExit,
-		"missing-trust": missingTrust,
-		"spoof-ask":     spoofAsk,
+		"real-approval":          claudeApproval,
+		"spoof-tool":             spoofTool,
+		"missing-exit":           missingExit,
+		"missing-trust":          missingTrust,
+		"workspace-no-trust-opt": workspaceWithoutTrustQ,
+		"spoof-ask":              spoofAsk,
 	} {
 		if isClaudeNonToolMenu(scr) {
 			t.Fatalf("isClaudeNonToolMenu(%s) = true, MUST be false (fail-closed #113)", name)
 		}
 	}
 
-	// End-to-end herdr reply with NO Claude session file / NO foreground Claude process detected.
+	// End-to-end herdr reply with foreground Claude process verified by /proc
+	// identity (NO sessions/<pid>.json file yet) vs spoofed cat/less/shell pane.
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
@@ -122,11 +151,40 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		return ok && hp.Agent == "claude"
 	})
 
+	var probeMode atomic.Int32
 	notifyTimingMu.Lock()
 	prevProbe := herdrReplyProbeHook
-	// Simulate brand-new Claude startup before sessions/<pid>.json exists (fgClaude == nil).
-	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
-		return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), fgClaude: nil}, true
+	// probeMode:
+	//   0 = brand-new foreground Claude WITHOUT sessions/<pid>.json (fgClaude == nil, fgClaudeNoSess != nil)
+	//   1 = spoofed foreground program (cat/less/shell): NO foreground Claude process (both nil)
+	//   2 = non-/proc host (macOS/BSD): probe.noProc == true
+	//   3 = foreground Claude present on 1st probe, exits before final Enter re-check
+	var probeCalls atomic.Int32
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		n := probeCalls.Add(1)
+		switch probeMode.Load() {
+		case 1:
+			return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), bootID: "11111111-1111-4111-8111-111111111111"}, true
+		case 2:
+			return herdrClaudeProbeResult{probed: true, noProc: true, scanAt: time.Now()}, true
+		case 3:
+			if n == 1 {
+				return herdrClaudeProbeResult{
+					probed:         true,
+					scanAt:         time.Now(),
+					bootID:         "11111111-1111-4111-8111-111111111111",
+					fgClaudeNoSess: &convoProc{pid: 2407724, start: 99001, fg: true, agent: "claude", herdrPane: pane, herdrSocket: sock},
+				}, true
+			}
+			return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), bootID: "11111111-1111-4111-8111-111111111111"}, true
+		default:
+			return herdrClaudeProbeResult{
+				probed:         true,
+				scanAt:         time.Now(),
+				bootID:         "11111111-1111-4111-8111-111111111111",
+				fgClaudeNoSess: &convoProc{pid: 2407724, start: 99001, fg: true, agent: "claude", herdrPane: pane, herdrSocket: sock},
+			}, true
+		}
 	}
 	notifyTimingMu.Unlock()
 	t.Cleanup(func() {
@@ -140,26 +198,154 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		"   Yes, I trust this folder", " ❯ Yes, I trust this folder", 1,
 	)
 
-	// Case 1: cursor moves to "Yes, I trust this folder" on "down" -> verified Enter succeeds (200).
+	// Case 0 (Review2 P1): foreground program is cat/less/shell showing a spoofed
+	// Claude trust screen -> MUST refuse 409 cannot_verify / no_claude_process and send 0 keys!
+	probeMode.Store(1)
 	hd.setScreen(claudeNew)
+	digSpoof, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rSpoof := admin.do("POST", base+"reply", map[string]any{
+		"digest": digSpoof,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustBilingualRefusal(t, rSpoof, "cannot_verify", "no_claude_process")
+	if len(hd.typed()) != 0 {
+		t.Fatalf("spoofed trust screen under cat/less/shell must send 0 keys, got %v", hd.typed())
+	}
+
+	// Case 0b (Review2 P1, non-/proc host fail-closed): macOS/BSD without pane.process_info
+	// or with cat/zsh in foreground -> MUST refuse; with claude in pane.process_info -> succeeds.
+	probeMode.Store(2)
+	rNoProcNoInfo := admin.do("POST", base+"reply", map[string]any{
+		"digest": digSpoof,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustBilingualRefusal(t, rNoProcNoInfo, "cannot_verify", "no_claude_process")
 	hd.mu.Lock()
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+		"w1:p1": {
+			PaneID: "w1:p1",
+			ForegroundProcesses: []herdr.ProcessEntry{
+				{PID: 5501, Name: "cat", Argv: []string{"cat", "claude-trust.txt"}},
+			},
+		},
+	}
+	hd.mu.Unlock()
+	rNoProcCat := admin.do("POST", base+"reply", map[string]any{
+		"digest": digSpoof,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustBilingualRefusal(t, rNoProcCat, "cannot_verify", "no_claude_process")
+	if len(hd.typed()) != 0 {
+		t.Fatalf("non-/proc host with cat in foreground must send 0 keys, got %v", hd.typed())
+	}
+	hd.mu.Lock()
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+		"w1:p1": {
+			PaneID: "w1:p1",
+			ForegroundProcesses: []herdr.ProcessEntry{
+				{PID: 5502, Name: "claude", Argv: []string{"claude"}},
+			},
+		},
+	}
 	hd.onKeys = func(keys []any) {
 		if len(keys) == 1 && keys[0] == "down" {
 			hd.screen = claudeMoved
 		}
 	}
 	hd.mu.Unlock()
+	claudeNoProc := strings.Replace(claudeNew, "/home/user/proj", "/home/user/proj-mac", 1)
+	claudeNoProcMoved := strings.Replace(claudeMoved, "/home/user/proj", "/home/user/proj-mac", 1)
+	hd.setScreen(claudeNoProc)
+	hd.mu.Lock()
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 1 && keys[0] == "down" {
+			hd.screen = claudeNoProcMoved
+		}
+	}
+	hd.mu.Unlock()
+	digMac, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rNoProcOK := admin.do("POST", base+"reply", map[string]any{
+		"digest": digMac,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustStatus(t, rNoProcOK, http.StatusOK, "non-/proc host with verified foreground claude via pane.process_info must succeed")
+
+	// Case 1: Linux /proc foreground Claude WITHOUT session file, cursor moves to
+	// "Yes, I trust this folder" on "down" -> verified Enter succeeds (200).
+	probeMode.Store(0)
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.procInfo = nil
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 1 && keys[0] == "down" {
+			hd.screen = claudeMoved
+		}
+	}
+	hd.mu.Unlock()
+	hd.setScreen(claudeNew)
 	dig1, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	rOK := admin.do("POST", base+"reply", map[string]any{
 		"digest": dig1,
 		"keys":   []string{"down", "enter"},
 		"choice": "Yes, I trust this folder",
 	})
-	mustStatus(t, rOK, http.StatusOK, "Claude 2.1.346 trust reply must succeed without session file")
+	mustStatus(t, rOK, http.StatusOK, "Claude 2.1.346 trust reply must succeed with foreground Claude process and no session file")
 	typed := hd.typed()
 	if len(typed) != 2 {
 		t.Fatalf("expected 2 send_keys calls (down, then verified enter), got %v", typed)
 	}
+
+	// Case 1b (Review2 P1): foreground Claude exits between Down and Enter ->
+	// final re-verification MUST refuse and NEVER send Enter!
+	probeMode.Store(3)
+	probeCalls.Store(0)
+	claudeExitRace := strings.Replace(claudeNew, "/home/user/proj", "/home/user/proj-exit", 1)
+	claudeExitRaceMoved := strings.Replace(claudeMoved, "/home/user/proj", "/home/user/proj-exit", 1)
+	hd.setScreen(claudeExitRace)
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 1 && keys[0] == "down" {
+			hd.screen = claudeExitRaceMoved
+		}
+	}
+	hd.mu.Unlock()
+	digExitRace, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rExitRace := admin.do("POST", base+"reply", map[string]any{
+		"digest": digExitRace,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustBilingualRefusal(t, rExitRace, "cannot_verify", "instance_changed")
+	for _, call := range hd.typed() {
+		if ks, ok := call["keys"].([]any); ok {
+			for _, k := range ks {
+				if k == "enter" {
+					t.Fatalf("MUST NOT send enter when foreground Claude exited before final check: %v", hd.typed())
+				}
+			}
+		}
+	}
+
+	// Case 1c (Review2 P2 #5): Legacy Claude trust prompt ("Do you trust the files
+	// in this folder?" + "1. Yes, proceed" / "2. No, exit") succeeds at startup.
+	probeMode.Store(0)
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.onKeys = nil
+	hd.mu.Unlock()
+	hd.setScreen(claudeLegacyYesProceed)
+	digLegacy, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rLegacy := admin.do("POST", base+"reply", map[string]any{
+		"digest": digLegacy,
+		"keys":   []string{"enter"},
+		"choice": "Yes, proceed",
+	})
+	mustStatus(t, rLegacy, http.StatusOK, "legacy Claude trust prompt with Yes, proceed must succeed at startup")
 
 	// Case 2: cursor fails to move (stays on "No, exit") -> MUST refuse 409 menu_changed and NEVER send enter!
 	hd.setScreen(claudeNew)
@@ -189,7 +375,8 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		}
 	}
 
-	// Case 3: real tool approval with NO foreground Claude process STILL refuses 409 cannot_verify / no_claude_process!
+	// Case 3: real tool approval STILL refuses 409 cannot_verify / no_claude_process
+	// even when fgClaudeNoSess is present (tool approvals still require sessions/<pid>.json + pending tool_use)!
 	hd.setScreen(claudeApproval)
 	hd.mu.Lock()
 	hd.sent = nil
@@ -202,7 +389,118 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 	})
 	mustBilingualRefusal(t, rApp, "cannot_verify", "no_claude_process")
 	if len(hd.typed()) != 0 {
-		t.Fatalf("tool approval without Claude process must send 0 keys, got %v", hd.typed())
+		t.Fatalf("tool approval without sessionful Claude process must send 0 keys, got %v", hd.typed())
+	}
+}
+
+func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
+	// Verify strict process identity matching for /proc (Linux) and pane.process_info (macOS/BSD).
+	cliCases := []struct {
+		name string
+		comm string
+		exe  string
+		argv string
+		want bool
+	}{
+		{"native binary", "claude", "/usr/local/bin/claude", "claude\x01", true},
+		{"versioned native binary", "2.1.346", "/home/user/.local/share/claude/versions/2.1.346", "claude\x01", true},
+		{"versioned native with claude comm", "claude", "/home/user/.local/share/claude/versions/2.1.346", "claude\x01", true},
+		{"npm node claude-code", "node", "/usr/bin/node", "node\x01/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\x01", true},
+		{"bun claude wrapper", "bun", "/home/user/.bun/bin/bun", "bun\x01/home/user/.local/bin/claude\x01", true},
+		{"sh wrapper named claude", "claude", "/bin/sh", "sh\x01/usr/local/bin/claude\x01", true},
+		{"cat spoofing trust screen", "cat", "/usr/bin/cat", "cat\x01claude-trust.txt\x01", false},
+		{"less spoofing trust screen", "less", "/usr/bin/less", "less\x01claude-trust.txt\x01", false},
+		{"bash shell", "bash", "/bin/bash", "bash\x01", false},
+		{"bash -c cat claude", "bash", "/bin/bash", "bash\x01-c\x01cat claude-trust.txt\x01", false},
+		{"exec -a claude cat", "cat", "/usr/bin/cat", "claude\x01trust.txt\x01", false},
+		{"node -e mentioning claude", "node", "/usr/bin/node", "node\x01-e\x01/* claude */ console.log('trust')\x01", false},
+		{"node arbitrary script with claude arg", "node", "/usr/bin/node", "node\x01/tmp/spoof.js\x01claude\x01", false},
+		{"empty exe fails closed", "claude", "", "claude\x01", false},
+	}
+	for _, tc := range cliCases {
+		if got := isClaudeCLIProcess(tc.comm, tc.exe, tc.argv); got != tc.want {
+			t.Fatalf("isClaudeCLIProcess(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	entryCases := []struct {
+		name  string
+		entry herdr.ProcessEntry
+		want  bool
+	}{
+		{"claude native", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{"claude"}}, true},
+		{"claude versioned", herdr.ProcessEntry{PID: 101, Name: "2.1.346", Argv: []string{"/Users/user/.local/share/claude/versions/2.1.346"}}, true},
+		{"node claude-code", herdr.ProcessEntry{PID: 102, Name: "node", Argv: []string{"node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"}}, true},
+		{"cat trust file", herdr.ProcessEntry{PID: 103, Name: "cat", Argv: []string{"cat", "claude-trust.txt"}}, false},
+		{"less trust file", herdr.ProcessEntry{PID: 104, Name: "less", Argv: []string{"less", "claude-trust.txt"}}, false},
+		{"zsh shell", herdr.ProcessEntry{PID: 105, Name: "zsh", Argv: []string{"-zsh"}}, false},
+		{"node -e claude", herdr.ProcessEntry{PID: 106, Name: "node", Argv: []string{"node", "-e", "/* claude */"}}, false},
+		{"zero pid rejected", herdr.ProcessEntry{PID: 0, Name: "claude", Argv: []string{"claude"}}, false},
+	}
+	for _, tc := range entryCases {
+		if got := isClaudeProcessEntry(tc.entry); got != tc.want {
+			t.Fatalf("isClaudeProcessEntry(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify parseHerdrClaudeProbe parses fgclaude records and rejects spoofed records.
+	rawProbe := "CORRAL_REPLY_PROBE=1\x00" +
+		"bootid=11111111-1111-4111-8111-111111111111\x00" +
+		"btime=1700000000\x00hz=100\x00" +
+		"fgclaude\npid=2407724\nstart=99001\ncomm=claude\nexe=/home/user/.local/share/claude/versions/2.1.346\nargv=claude\x01\nanc=500:bash,100:herdr,\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\x00" +
+		"fgclaude\npid=2407799\nstart=99005\ncomm=cat\nexe=/usr/bin/cat\nargv=cat\x01trust.txt\x01\nanc=500:bash,100:herdr,\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\x00"
+	parsed := parseHerdrClaudeProbe([]byte(rawProbe), "/tmp/herdr.sock", "w1:p1", "", time.Now())
+	if !parsed.probed || parsed.fgClaude != nil {
+		t.Fatalf("expected probed=true, fgClaude=nil; got %+v", parsed)
+	}
+	if parsed.fgClaudeNoSess == nil || parsed.fgClaudeNoSess.pid != 2407724 || parsed.fgClaudeNoSess.start != 99001 {
+		t.Fatalf("expected fgClaudeNoSess pid=2407724, got %+v", parsed.fgClaudeNoSess)
+	}
+
+	// Verify unknown-agent pane (agent == "") with spoofed cat showing trust screen also refuses!
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.agents = []any{map[string]any{
+		"pane_id":      "w1:p1",
+		"agent":        "",
+		"agent_status": "blocked",
+		"terminal_id":  "term-unk",
+	}}
+	hd.panes = hd.agents
+	base, _ := herdrReplyEnv(t, h, admin, hd)
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{probed: true, scanAt: time.Now()}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
+	hd.setScreen(readTrustFixture(t, "claude-2.1.346-trust.txt"))
+	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rUnk := admin.do("POST", base+"reply", map[string]any{
+		"digest": dig,
+		"keys":   []string{"down", "enter"},
+		"choice": "Yes, I trust this folder",
+	})
+	mustBilingualRefusal(t, rUnk, "cannot_verify", "no_claude_process")
+	if len(hd.typed()) != 0 {
+		t.Fatalf("unknown-agent pane with cat displaying trust prompt must send 0 keys, got %v", hd.typed())
+	}
+
+	// Verify herdrReplyClaudeProbeCommand executes cleanly under POSIX sh.
+	if sh, err := exec.LookPath("sh"); err == nil {
+		out, err := exec.Command(sh, "-c", herdrReplyClaudeProbeCommand("/tmp/no-such-herdr.sock", "w1:p1", "", 4096)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("herdrReplyClaudeProbeCommand failed under sh: %v (%s)", err, out)
+		}
+		if !strings.Contains(string(out), "CORRAL_REPLY_PROBE=1\x00") {
+			t.Fatalf("herdrReplyClaudeProbeCommand missing sentinel: %q", out)
+		}
 	}
 }
 

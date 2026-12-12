@@ -396,7 +396,7 @@ export interface Convo {
   // Reads in the part of the log before the first entry (its entries come
   // first, with lower seqs); while one is on its way, nothing more.
   loadOlder: () => void
-  refresh: () => void // read now (a message sent: what it brings, at once)
+  refresh: (onSettled?: () => void) => void // read now (a message sent: what it brings, at once)
   // When this view last read an answer (ms; 0: none yet), whether or not it
   // changed what shows — okAt stays as it was where nothing did.
   readAt: () => number
@@ -877,7 +877,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   // The part before asked for (by the reading of its gen), until an answer to that came.
   const wantOlder = useRef<number | null>(null)
   const pokeOlder = useRef<() => void>(() => {})
-  const pokeNow = useRef<() => void>(() => {})
+  const pokeNow = useRef<(onSettled?: () => void) => void>(() => {})
 
   useEffect(() => {
     if (!enabled || !effectiveHostId) return
@@ -896,6 +896,16 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     let byseq = new Map<number, ConvoEntry>()
     let again = false // (asked for while one was on its way: once it is answered)
     let againSrc: ConvoRequestSource = 'other'
+    let nextWaiters: Array<() => void> = []
+    const flushWaiters = (ws: Array<() => void>) => {
+      for (const fn of ws) {
+        try {
+          fn()
+        } catch {
+          // ignore refresh waiter errors
+        }
+      }
+    }
     let lastActive = false
     let lastMore = false
     let lastLocating = false
@@ -929,7 +939,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       timer = undefined
       scheduledMs = null
       if (stopped) return
-      if (document.hidden) return // (visibilitychange starts it again)
+      const myWaiters = nextWaiters
+      nextWaiters = []
+      if (document.hidden) {
+        flushWaiters(myWaiters)
+        return // (visibilitychange starts it again)
+      }
       const mine = new AbortController()
       ctl = mine
       const pane = paneRef.current
@@ -1059,6 +1074,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         setConvo((c) => (c.failing && !c.peers ? c : { ...c, status: c.entries.length ? c.status : 'error', failing: true, peers: undefined, okAt: lastOk.current || c.okAt }))
       } finally {
         if (ctl === mine) ctl = null
+        if (!stopped && myWaiters.length) flushWaiters(myWaiters)
       }
       if (again) {
         const nextSrc = againSrc
@@ -1129,8 +1145,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       void run('other')
     }
     // Read now: at once, or as soon as what is on its way is answered.
-    pokeNow.current = () => {
-      if (stopped) return
+    pokeNow.current = (onSettled?: () => void) => {
+      if (stopped) {
+        onSettled?.()
+        return
+      }
+      if (onSettled) nextWaiters.push(onSettled)
       if (ctl) {
         again = true
         if (againSrc !== 'push') againSrc = 'other'
@@ -1202,7 +1222,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     // (After the state above: the request goes with what it asks for.)
     setTimeout(() => pokeOlder.current())
   }, [])
-  const refresh = useCallback(() => pokeNow.current(), [])
+  const refresh = useCallback((onSettled?: () => void) => pokeNow.current(onSettled), [])
   const readAt = useCallback(() => lastOk.current, [])
   return useMemo(() => ({ ...convo, loadOlder, refresh, readAt }), [convo, loadOlder, refresh, readAt])
 }

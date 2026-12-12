@@ -4,6 +4,34 @@ import { composerUnboundCopyKey, type ConvoNoneAgent } from './convoLocateState'
 
 export type ComposerBlockTone = 'progress' | 'waiting' | 'ended' | 'error'
 
+export const BEGUN_REFRESH_MAX_MS = 8000
+
+export interface BegunRefreshState {
+  bind: string
+  since: number
+}
+
+/**
+ * Reports whether a post-agent_changed NO_SESSION refresh lock is still active.
+ * Unlocks automatically when the refresh settles (state cleared), when the pane
+ * changes or binds a real session / becomes ready, or once BEGUN_REFRESH_MAX_MS
+ * elapses so a transient agent_changed can never permanently lock the composer.
+ */
+export function isBegunRefreshActive(
+  state: BegunRefreshState | null | undefined,
+  bindKey: string,
+  convoStatus: string,
+  bindSession: string | undefined,
+  nowMs: number,
+  maxMs = BEGUN_REFRESH_MAX_MS,
+): boolean {
+  if (!state || !state.bind || state.bind !== bindKey) return false
+  if (convoStatus === 'ready') return false
+  if (bindSession && bindSession !== CONVO_NO_SESSION) return false
+  if (nowMs - state.since >= maxMs) return false
+  return true
+}
+
 export type ComposerBlockReasonCode =
   | 'reconnecting'
   | 'other_agent'
@@ -110,7 +138,7 @@ export function resolveComposerBlockState(input: ComposerBlockInput): ComposerBl
       showTerminalAction: true,
     }
   }
-  if (input.agent?.status === 'blocked') {
+  if (input.waits || input.agent?.status === 'blocked') {
     if (input.answered) {
       return {
         disabled: true,

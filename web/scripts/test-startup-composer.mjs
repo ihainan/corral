@@ -29,7 +29,7 @@ const locateJs = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
 ).outputText
 const locateUrl = `data:text/javascript;base64,${Buffer.from(locateJs).toString('base64')}`
-const { resolveComposerBlockState } = await loadTS('../src/terminal/composerBlockState.ts', (s) =>
+const { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState } = await loadTS('../src/terminal/composerBlockState.ts', (s) =>
   s
     .replace("import { CONVO_NO_SESSION } from './conversationSend'", "const CONVO_NO_SESSION = '00000000-0000-0000-0000-000000000000'")
     .replace("'./convoLocateState'", `'${locateUrl}'`),
@@ -192,7 +192,8 @@ for (const program of AGENTS) {
   assert.equal(catchingUp.key, 'agents.codexBegun')
   assert.equal(catchingUp.reasonCode, 'session_catching_up')
 
-  // 2e. NO_SESSION post-agent_changed refresh in flight -> disabled with codexBegun; recovers when real session arrives.
+  // 2e. NO_SESSION post-agent_changed refresh in flight -> disabled with codexBegun;
+  //     unlocks when refresh settles back to same NO_SESSION + no_log or times out.
   const begunRefreshing = resolveComposerBlockState({
     ...baseReady(program),
     convoStatus: 'none',
@@ -203,6 +204,29 @@ for (const program of AGENTS) {
   })
   assert.equal(begunRefreshing.disabled, true, `${program} begunRefreshing must disable composer`)
   assert.equal(begunRefreshing.key, 'agents.codexBegun')
+
+  // 2e-bis (Review2 P2 #3): transient agent_changed followed by refresh returning
+  // the same NO_SESSION + no_log must unlock (either on refresh settle or timeout).
+  const reqState = { bind: `s1 ${program}`, since: 1000 }
+  assert.equal(isBegunRefreshActive(reqState, `s1 ${program}`, 'none', NO_SESSION, 1500), true)
+  assert.equal(isBegunRefreshActive(null, `s1 ${program}`, 'none', NO_SESSION, 1500), false, 'cleared on refresh settle')
+  assert.equal(
+    isBegunRefreshActive(reqState, `s1 ${program}`, 'none', NO_SESSION, 1000 + BEGUN_REFRESH_MAX_MS),
+    false,
+    'must auto-unlock once BEGUN_REFRESH_MAX_MS elapses',
+  )
+  assert.equal(isBegunRefreshActive(reqState, `s1 ${program}`, 'ready', REAL_SESSION, 1500), false, 'unlocks on ready')
+  assert.equal(isBegunRefreshActive(reqState, `s1 ${program}`, 'none', REAL_SESSION, 1500), false, 'unlocks on real session')
+  assert.equal(isBegunRefreshActive(reqState, `s1 other`, 'none', NO_SESSION, 1500), false, 'unlocks on pane switch')
+  const unlockedAfterTransient = resolveComposerBlockState({
+    ...baseReady(program),
+    convoStatus: 'none',
+    convoReason: 'no_log',
+    bindSession: NO_SESSION,
+    rowSession: '',
+    begunRefreshing: isBegunRefreshActive(null, `s1 ${program}`, 'none', NO_SESSION, 1500),
+  })
+  assert.equal(unlockedAfterTransient.disabled, false, `${program} must unlock after transient agent_changed refresh settles`)
 
   // 2f. Fresh idle NO_SESSION with no real session yet -> enabled so user can send first message!
   const freshIdle = resolveComposerBlockState({
@@ -223,6 +247,28 @@ for (const program of AGENTS) {
   })
   assert.equal(cardWait.disabled, true)
   assert.equal(cardWait.key, 'agents.answerAbove')
+
+  // 2g-bis (Review2 P2 #4): Answer card detected on screen (e.g. Codex "Implement
+  // this plan?") while herdr still reports idle -> MUST disable with answerAbove!
+  const idleWithCard = resolveComposerBlockState({
+    ...baseReady(program),
+    agent: { program, status: 'idle' },
+    waits: true,
+    answered: false,
+  })
+  assert.equal(idleWithCard.disabled, true, `${program} waits=true while idle must disable composer`)
+  assert.equal(idleWithCard.key, 'agents.answerAbove')
+  assert.equal(idleWithCard.reasonCode, 'blocked_card')
+
+  const idleWithCardAnswered = resolveComposerBlockState({
+    ...baseReady(program),
+    agent: { program, status: 'idle' },
+    waits: true,
+    answered: true,
+  })
+  assert.equal(idleWithCardAnswered.disabled, true)
+  assert.equal(idleWithCardAnswered.key, 'agents.waitingAfterAnswer')
+  assert.equal(idleWithCardAnswered.reasonCode, 'answered_waiting')
 
   // 2h. Blocked right after answering card -> disabled with waitingAfterAnswer until status clears.
   const postAnswer = resolveComposerBlockState({
@@ -289,7 +335,8 @@ assert.match(agentsChatSrc, /resolveComposerBlockState\(/, 'AgentsChat must driv
 assert.match(agentsChatSrc, /<textarea[\s\S]*?value=\{draft\}[\s\S]*?disabled=\{composerDisabled\}/, 'composer textarea must bind disabled={composerDisabled} while preserving draft value')
 assert.match(agentsChatSrc, /className=\{'composer-blocked-bar is-' \+ \(composerBlock\.tone \?\? 'waiting'\)\} role="status" aria-live="polite"/, 'disabled composer must render live aria-live status bar in composer position')
 assert.match(agentsChatSrc, /if \(bound && convo\.bind\?\.session === NO_SESSION && rowSessionId && rowSessionId !== NO_SESSION\) \{\s*convo\.refresh\(\)/, 'NO_SESSION with live rowSessionId must auto-refresh conversation')
-assert.match(agentsChatSrc, /setBegunRefreshBind\(sentBind\)/, 'agent_changed on NO_SESSION must keep composer disabled until refresh completes')
+assert.match(agentsChatSrc, /setBegunRefresh\(req\)\s*\n\s*convo\.refresh\(\(\) => setBegunRefresh\(\(cur\) => \(cur === req \? null : cur\)\)\)/, 'agent_changed on NO_SESSION must clear begunRefresh when refresh settles')
+assert.match(agentsChatSrc, /isBegunRefreshActive\(begunRefresh, bindKey, convo\.status, convo\.bind\?\.session/, 'AgentsChat must bound begunRefresh via isBegunRefreshActive and timeout')
 assert.match(agentsChatSrc, /<MicButton dictation=\{dictation\} isTouch=\{isTouch\} disabled=\{composerDisabled\} \/>/, 'dictation mic button must also disable when composer is disabled')
 
 const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')

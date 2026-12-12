@@ -67,7 +67,7 @@ import { answerable, asking, callOut, fetchConversationBind, keptConvoState, kep
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
-import { resolveComposerBlockState } from '../terminal/composerBlockState'
+import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
@@ -4291,7 +4291,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (Answered from the card: till the agent's state moves on — read every few
   // seconds — the page says so, not "answer the question above".)
   const [answered, setAnswered] = useState(false)
-  if (answered && agent?.status !== 'blocked') setAnswered(false)
   const bindKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${convo.bind.session}` : ''
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
@@ -5467,6 +5466,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     [structuredPerms, cur.pane, cur.s.id, convo],
   )
   const waits = waitsFor || (lookPlan && planAsked) || suppressScreenCard
+  if (answered && !waits && agent?.status !== 'blocked') setAnswered(false)
   liveUiNow.current = { waits, panelOpen }
   endSeqNow.current = endSeq
   agentStatusNow.current = agent?.status
@@ -5734,15 +5734,26 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   useComposerFit(field, draft, placeholder, !!fieldEl)
   // Track a newly-begun session refresh (when a fresh NO_SESSION bind hits
   // agent_changed because the agent just opened its rollout/session file), so
-  // the composer immediately stays disabled with live status until bound.
-  const [begunRefreshBind, setBegunRefreshBind] = useState('')
+  // the composer immediately stays disabled with live status until that refresh
+  // settles (or times out after BEGUN_REFRESH_MAX_MS, preventing permanent lock
+  // when a transient agent_changed refreshes back to NO_SESSION + no_log).
+  const [begunRefresh, setBegunRefresh] = useState<BegunRefreshState | null>(null)
   const rowSessionId = row && !row.lost ? row.a.session : undefined
   const rowWaitKind = row && !row.lost ? row.a.wait_kind : undefined
+  const begunRefreshing = isBegunRefreshActive(begunRefresh, bindKey, convo.status, convo.bind?.session, Date.now())
   useEffect(() => {
-    if (begunRefreshBind && (convo.status === 'ready' || (convo.bind?.session && convo.bind.session !== NO_SESSION) || bindKey !== begunRefreshBind)) {
-      setBegunRefreshBind('')
+    if (!begunRefresh) return
+    const now = Date.now()
+    if (!isBegunRefreshActive(begunRefresh, bindKey, convo.status, convo.bind?.session, now)) {
+      setBegunRefresh(null)
+      return
     }
-  }, [begunRefreshBind, convo.status, convo.bind?.session, bindKey])
+    const left = Math.max(0, begunRefresh.since + BEGUN_REFRESH_MAX_MS - now)
+    const timer = window.setTimeout(() => {
+      setBegunRefresh((cur) => (cur === begunRefresh ? null : cur))
+    }, left)
+    return () => window.clearTimeout(timer)
+  }, [begunRefresh, convo.status, convo.bind?.session, bindKey])
   useEffect(() => {
     if (bound && convo.bind?.session === NO_SESSION && rowSessionId && rowSessionId !== NO_SESSION) {
       convo.refresh()
@@ -5767,7 +5778,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     convoReason: convo.reason,
     bindSession: convo.bind?.session,
     rowSession: rowSessionId,
-    begunRefreshing: !!begunRefreshBind && begunRefreshBind === bindKey,
+    begunRefreshing,
     agent,
     unboundKey,
     waitKind: rowWaitKind || convo.waitingFor,
@@ -5796,7 +5807,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     return () => clearTimeout(timer)
   }, [sentAt])
   // (The question's card in the box's place: the box, its stop too, out of sight.)
-  const askHides = !!(waits && replyTo && agent?.status === 'blocked' && !answered && (convo.status === 'ready' || convo.status === 'none') && !draft.trim() && !up)
+  const askHides = !!(waits && replyTo && !answered && (convo.status === 'ready' || convo.status === 'none') && !draft.trim() && !up)
   const stopPlacement = resolveComposerStopPlacement({
     pi,
     canPress,
@@ -6000,8 +6011,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // message: not typed to the one it began, which the page has not
         // read yet; read now, to be sent again there.)
         if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
-          setBegunRefreshBind(sentBind)
-          convo.refresh()
+          const req: BegunRefreshState = { bind: sentBind, since: Date.now() }
+          setBegunRefresh(req)
+          convo.refresh(() => setBegunRefresh((cur) => (cur === req ? null : cur)))
           const msg = t('agents.codexBegun')
           reportSendError(sentBind, msg)
           return { ok: false, status: 'rejected', error: msg }
@@ -6101,7 +6113,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     <div
       className={
         'composer' +
-        (waits && agent?.status === 'blocked' ? ' is-held' : '') +
+        (waits ? ' is-held' : '') +
         (askHides ? ' is-asked' : '') +
         (panelOpen ? ' is-paneled' : '') +
         (composerDisabled && !askHides ? ' is-disabled' : '') +
@@ -6123,7 +6135,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       )}
       {completion.list}
       {/* (When the answer card replaces the composer box on empty draft, keep the compact status line above.) */}
-      {blocked && askHides && !(answered && agent?.status === 'blocked') && (
+      {blocked && askHides && !(answered && (waits || agent?.status === 'blocked')) && (
         <p className="agents-chat-why" role="status" aria-live="polite">
           {blocked}
         </p>
@@ -6429,7 +6441,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
             </span>
           )}
-          <ComposerModelSlot shown={!(waits && agent?.status === 'blocked') && !askHides && !panelOpen && !composerDisabled} />
+          <ComposerModelSlot shown={!waits && !askHides && !panelOpen && !composerDisabled} />
           <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
           {(() => {
             const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'

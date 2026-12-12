@@ -258,21 +258,21 @@ func devinApprovalSubject(ap *DevinApproval) string {
 		return ""
 	}
 	var parts []string
-	if k := normMenuText(ap.Kind); k != "" {
+	if k := strings.TrimSpace(ap.Kind); k != "" {
 		parts = append(parts, k)
 	}
-	if title := normMenuText(ap.Title); title != "" {
+	if title := strings.TrimSpace(ap.Title); title != "" {
 		parts = append(parts, title)
 	}
 	if body := strings.TrimSpace(ap.Body); body != "" {
 		for _, l := range strings.Split(body, "\n") {
-			if t := normMenuText(l); t != "" {
+			if t := strings.TrimSpace(l); t != "" {
 				parts = append(parts, t)
 			}
 		}
 	}
 	for _, l := range ap.Lines {
-		if t := normMenuText(l); t != "" {
+		if t := strings.TrimSpace(l); t != "" {
 			parts = append(parts, t)
 		}
 	}
@@ -287,6 +287,8 @@ var (
 		`|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b` +
 		`|(?:△\s*)?permission\s+required\b` +
 		`|do\s+you\s+trust\b` +
+		`|accessing\s+workspace:?$` +
+		`|folder\s+access:?$` +
 		`|update\s+available\b` +
 		`|ready\s+to\s+code\?$` +
 		`|exit\s+plan\s+mode\?$` +
@@ -410,7 +412,7 @@ func menuSubjectFromLines(lines []string) string {
 		}
 		clean := stripBoxBorders(l)
 		clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
-		if t := normMenuText(clean); t != "" {
+		if t := strings.TrimSpace(clean); t != "" {
 			out = append(out, t)
 		}
 	}

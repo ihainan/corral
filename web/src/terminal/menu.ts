@@ -1011,7 +1011,15 @@ const exitChoiceOptRe = /^(?:no,\s*)?(?:exit|quit)\b|^back\s+to\s+agent\s+comman
 const trustCapabilityLineRe = /(?:will be able to|['’]ll be able to|can read,\s*edit|requires permission to)/i
 const updateHeadRe = /^(?:[✨⚡⬆]\s*)?(Update available(?:\s*[·!:]\s*\S.*|\s*!)?)$/i
 const updateOptRe = /^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)/i
-const loginHeadRe = /(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|with\s+\S+|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期/i
+const loginHeadRe = /(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b|^\s*sign\s+in\s+with\s+(?:chatgpt|openai|claude|anthropic|google|api\s+key|device\s+code|browser)\b|请重新登录|需要重新登录|登录已失效|会话已过期/i
+const askTabHeaderRe = /^[←\s]*[☐☑✔]\s/
+const codexPlanOptRe = /^(?:yes,?\s+implement\s+this\s+plan|no,?\s+stay\s+in\s+plan\s+mode)\b/i
+const planHeadLineRe = /^(?:implement\s+this\s+plan\?|ready\s+to\s+code\?|exit\s+plan\s+mode\?)$/i
+
+function isAskOption(o: Choice): boolean {
+  const raw = o.rawLabel ?? o.label
+  return ownAnswer.test(o.label) || ownAnswer.test(raw) || checkboxPrefixRe.test(raw) || o.label === 'Submit' || o.label === 'Next'
+}
 const exitHeadRe = /^(?:are you sure you want to (?:exit|quit|leave)(?:\s+\w+(?:\s+\w+)?)?\??|(?:exit|quit|leave)\s+claude(?:\s+code)?\??)$/i
 const exitConfirmOptRe = /^(?:yes(?:,\s*(?:exit|quit|leave))?|exit|quit|leave)\b/i
 const onboardingHeadRe = /^(?:let['’]s get started|choose the text style|select a theme|welcome to claude)\b/i
@@ -1368,11 +1376,12 @@ function hasTrustAndExitChoices(opts: Choice[]): boolean {
   return labels.some((l) => trustChoiceOptRe.test(l)) && labels.some((l) => exitChoiceOptRe.test(l))
 }
 
-function trustPromptBlock(lines: string[], top: number, opts: Choice[] = []): PromptBlock | null {
+function trustPromptBlock(lines: string[], top: number, opts: Choice[] = [], asks = false): PromptBlock | null {
+  if (asks || opts.some(isAskOption) || opts.some((o) => codexPlanOptRe.test((o.rawLabel ?? o.label).trim()))) return null
   const entries = collectHeaderEntries(lines, top, 24)
   if (!entries.length) return null
-  // Reject any block containing tool-approval headers or cues.
-  if (entries.some((e) => !e.blank && (promptHead.test(e.text) || permQuestionRe.test(e.text)))) return null
+  // Reject any block containing tool-approval headers/cues, plan headers, or AskUserQuestion tab headers.
+  if (entries.some((e) => !e.blank && (promptHead.test(e.text) || permQuestionRe.test(e.text) || planHeadLineRe.test(e.text) || askTabHeaderRe.test(e.text)))) return null
   const nonEmpty = entries.filter((e) => !e.blank)
   if (!nonEmpty.length) return null
 
@@ -1473,13 +1482,13 @@ function trustPromptBlock(lines: string[], top: number, opts: Choice[] = []): Pr
 }
 
 function nonToolStartupBlock(lines: string[], top: number, opts: Choice[], asks: boolean): PromptBlock | null {
-  if (asks || opts.length < 2) return null
+  if (asks || opts.length < 2 || opts.some(isAskOption)) return null
   const entries = collectHeaderEntries(lines, top, 16)
   const nonEmpty = entries.filter((e) => !e.blank).map((e) => e.text)
   if (!nonEmpty.length) return null
-  if (nonEmpty.some((l) => promptHead.test(l) || permQuestionRe.test(l))) return null
+  if (nonEmpty.some((l) => promptHead.test(l) || permQuestionRe.test(l) || planHeadLineRe.test(l) || askTabHeaderRe.test(l))) return null
   const optLabels = opts.map((o) => o.rawLabel ?? o.label)
-  if (optLabels.some((l) => /\b(?:always allow|don['’]t ask again|allow all edits)\b/i.test(l))) return null
+  if (optLabels.some((l) => codexPlanOptRe.test(l.trim()) || /\b(?:always allow|don['’]t ask again|allow all edits)\b/i.test(l))) return null
 
   const first = nonEmpty[0]
   const rest = nonEmpty.slice(1).join(' ')
@@ -1494,7 +1503,7 @@ function nonToolStartupBlock(lines: string[], top: number, opts: Choice[], asks:
       nonToolKind: 'update',
     }
   }
-  const loginLine = nonEmpty.find((l) => loginHeadRe.test(l))
+  const loginLine = nonEmpty.find((l) => !/^(?:\d+[.)]|[-*•])\s/.test(l) && loginHeadRe.test(l))
   if (loginLine) {
     const extra = nonEmpty.filter((l) => l !== loginLine).join(' ')
     return {
@@ -1538,7 +1547,7 @@ export function promptBlock(text: string): PromptBlock | null {
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
   if (q < 1 || !/[?？]\s*$/.test(lines[q])) {
-    return trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   const isPermHeadLine = (raw: string): boolean => {
     if (/^(?:  |\t)/.test(raw)) return false
@@ -1586,7 +1595,7 @@ export function promptBlock(text: string): PromptBlock | null {
     }
   }
   if (start < 0) {
-    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   let body = lines.slice(start, q).map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
@@ -1612,7 +1621,7 @@ export function promptBlock(text: string): PromptBlock | null {
     }
   }
   if (body.length < 2 || !promptHead.test(body[0].trim())) {
-    return trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   const head = body[0].trim()
   const parts = extractPromptParts(body.slice(1), head, false)
@@ -1650,12 +1659,17 @@ export function codexAsk(text: string): CodexAsk | null {
     return out.filter((l, i) => l.trim() || out[i - 1]?.trim()) // (one blank line between, at most)
   }
   const optLabels = opts.map((o) => o.rawLabel ?? o.label)
+  // Codex plan confirmation ("Implement this plan?"): never scan upward into
+  // the proposed plan body where user/plan prose might mention "Sign in..." or
+  // "Update available".
+  if (optLabels.some((lbl) => codexPlanOptRe.test(lbl.trim()))) return null
   // (The topmost such line of the block: the same words further down are a
   // command's or a file's own, under its title.)
   let found: CodexAsk | null = null
   for (let i = top - 1; i >= 0 && top - i <= 40; i--) {
     if (/^[•■›]\s/.test(lines[i])) break
     const l = lines[i].trim()
+    if (/^Implement this plan\?$/i.test(l)) return null
     const m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     if (m) {
       const run = m[1].startsWith('run')
@@ -1720,8 +1734,9 @@ export function codexAsk(text: string): CodexAsk | null {
       found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
       continue
     }
-    // Codex login / authentication method picker:
-    if (loginHeadRe.test(l)) {
+    // Codex login / authentication method picker (only close to the menu and
+    // never from numbered/bulleted plan/prose items or overriding a match below):
+    if (!found && top - i <= 12 && !/^(?:\d+[.)]|[-*•])\s/.test(l) && loginHeadRe.test(l)) {
       const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
       found = { kind: 'relogin', question: l, lines: [], ...(extra ? { reason: extra } : {}) }
     }
@@ -1735,13 +1750,16 @@ export function codexAsk(text: string): CodexAsk | null {
 // Tool approvals and AskUserQuestion ALWAYS return false.
 export function isNonToolStartupMenu(text: string, agent?: string): boolean {
   if (!text || !text.trim()) return false
+  if (asksQuestion(text)) return false
+  const opts = choices(text, agent)
+  if (opts.some(isAskOption)) return false
   if (agent === 'codex') {
     const cx = codexAsk(text)
     if (cx) return cx.kind === 'trust' || cx.kind === 'update' || cx.kind === 'migration' || cx.kind === 'relogin' || cx.kind === 'notice'
   }
   const pb = promptBlock(text)
   if (pb?.nonToolKind) return true
-  if (choices(text, agent).length === 0 && terminalOnlyStartupReason(text) !== null) return true
+  if (opts.length === 0 && terminalOnlyStartupReason(text) !== null) return true
   return false
 }
 

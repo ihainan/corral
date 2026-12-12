@@ -778,7 +778,7 @@ var (
 	// Classification regexes.
 	// Relogin matches only explicit agent authentication/sign-in prompts, never
 	// bare "login" in file paths (e.g. src/login.ts) or shell commands (cat login.log).
-	reReloginText     = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|with\s+\S+|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
+	reReloginText     = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|^\s*sign\s+in\s+with\s+(?:chatgpt|openai|claude|anthropic|google|api\s+key|device\s+code|browser)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
 	reConfirmText     = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
 	reWorkspaceHead   = regexp.MustCompile(`(?i)^(?:accessing\s+workspace|folder\s+access):?$`)
 	reTrustChoiceOpt  = regexp.MustCompile(`(?i)(?:\btrust\s+(?:this\s+folder|this\s+project|this\s+workspace|and\s+continue)\b|^yes,\s*i\s+trust\b|信任此文件夹)`)
@@ -1432,6 +1432,28 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	allText := joined + " " + strings.Join(optLabels, " ")
 
 	if isStartupUpdatePrompt(qLines, menu) || isStartupMigrationPrompt(qLines, menu) {
+		return waitKindConfirm
+	}
+	// Check explicit trust dialogs with an exit option ("No, exit" / "Back to
+	// Agent Command Center") before generic approval cues so legacy trust body
+	// text like "With your permission Claude Code may execute files..." +
+	// "1. Yes, proceed / 2. No, exit" classifies as confirm, never approve.
+	hasExitOpt := false
+	for _, lbl := range optLabels {
+		if reExitChoiceOpt.MatchString(strings.TrimSpace(lbl)) {
+			hasExitOpt = true
+			break
+		}
+	}
+	hasToolApproveHeader := false
+	for _, l := range qLines {
+		t := strings.TrimSpace(l)
+		if askCommandHeaderRe.MatchString(t) || askEditHeaderRe.MatchString(t) || reCmdPrompt.MatchString(t) || reClaudePermCueLine.MatchString(t) {
+			hasToolApproveHeader = true
+			break
+		}
+	}
+	if reConfirmText.MatchString(joined) && hasExitOpt && !hasToolApproveHeader {
 		return waitKindConfirm
 	}
 	// Check explicit approval options/headers before trust confirmation text so

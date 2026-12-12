@@ -2454,6 +2454,32 @@ func TestStartupTrustMenusClaude21346AndCodex0177(t *testing.T) {
 	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
 		t.Fatalf("Claude 2.1.346 changed path must refuse: err=%v sent=%d", err, sent)
 	}
+	// Safety (Review2 P2): consecutive spaces in workspace paths MUST NOT be
+	// collapsed — switching from "/home/user/my  project" to "/home/user/my project"
+	// after Down must refuse with ErrMenuChanged and NEVER send Enter.
+	claudeTwoSpace := strings.Replace(claudeTrust, "/home/user/proj", "/home/user/my  project", 1)
+	claudeTwoSpaceMoved := strings.Replace(claudeTrustMoved, "/home/user/proj", "/home/user/my  project", 1)
+	claudeOneSpaceMoved := strings.Replace(claudeTrustMoved, "/home/user/proj", "/home/user/my project", 1)
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTwoSpace, wantYes, true,
+		func(context.Context) (string, error) { return claudeOneSpaceMoved, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Claude 2.1.346 double-space -> single-space path MUST refuse: err=%v sent=%d", err, sent)
+	}
+	// Control: identical double-space path after Down still succeeds.
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "claude", claudeTwoSpace, wantYes, true,
+		func(context.Context) (string, error) { return claudeTwoSpaceMoved, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("Claude 2.1.346 identical double-space path = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	if MenuPromptSameFor("claude", claudeTwoSpace, claudeOneSpaceMoved) {
+		t.Fatal("MenuPromptSameFor must not collapse consecutive spaces in workspace path")
+	}
 
 	// 2. Codex 0.177.3 trust prompt with wrapped paragraph and "^c quit" footer.
 	codex0177 := strings.Join([]string{
@@ -2515,5 +2541,16 @@ func TestStartupTrustMenusClaude21346AndCodex0177(t *testing.T) {
 	mm, ok := ParseChoiceMenuFor("codex", codexMig)
 	if !ok || len(mm.Options) != 2 || mm.Options[0].Label != "Try new model" || mm.Options[1].Label != "Use existing model" {
 		t.Fatalf("Codex migration ParseChoiceMenuFor = (ok=%v, %+v)", ok, mm)
+	}
+	// Codex consecutive-space workspace path distinction.
+	codexTwoSpace := strings.Replace(codex0177, "/home/user/proj", "/home/user/my  project", 1)
+	codexOneSpace := strings.Replace(codex0177, "/home/user/proj", "/home/user/my project", 1)
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(), "codex", codexTwoSpace, wantCx1, false,
+		func(context.Context) (string, error) { return codexOneSpace, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("Codex 0.177 double-space -> single-space path MUST refuse: err=%v sent=%d", err, sent)
 	}
 }

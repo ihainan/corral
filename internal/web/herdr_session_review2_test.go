@@ -828,7 +828,12 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 				logOK:    true, logSize: int64(len(noise) + 200),
 			}, true
 		default:
-			return herdrClaudeProbeResult{probed: true, noProc: true, scanAt: time.Now()}, true
+			return herdrClaudeProbeResult{
+				probed:         true,
+				scanAt:         time.Now(),
+				bootID:         "11111111-1111-4111-8111-111111111111",
+				fgClaudeNoSess: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", herdrPane: pane, herdrSocket: sock},
+			}, true
 		}
 	}
 	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {

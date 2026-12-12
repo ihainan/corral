@@ -17,7 +17,7 @@ const screenDecorJs = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
 ).outputText
 const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(screenDecorJs).toString('base64')}`
-const { choices, codexAsk, escActionOf, footerSupportsDigitKeys, isNonToolStartupMenu, promptBlock, question, terminalOnlyStartupReason } = await loadTS('../src/terminal/menu.ts', (s) =>
+const { asksQuestion, choices, codexAsk, escActionOf, footerSupportsDigitKeys, isNonToolStartupMenu, promptBlock, question, terminalOnlyStartupReason } = await loadTS('../src/terminal/menu.ts', (s) =>
   s.replace("'./screenDecor'", `'${screenDecorUrl}'`),
 )
 const { choiceText, lasting, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
@@ -302,6 +302,63 @@ const claudeAskQ = [
   'Enter to select · ↑/↓ to navigate · Esc to cancel',
 ].join('\n')
 assert.equal(isNonToolStartupMenu(claudeAskQ, 'claude'), false, 'AskUserQuestion must keep input')
+// 11b (Review2 P3 #6a): Claude AskUserQuestion asking "Do you trust this workspace?"
+// with "Type something." MUST NOT be treated as a non-tool startup trust card and
+// MUST keep the free-text input in ReplyDialog!
+const claudeAskTrustWithTab = [
+  '──────────────────────────────────────',
+  '☐ Scope',
+  'Do you trust this workspace?',
+  '❯ 1. Yes',
+  '  2. No',
+  '  3. Type something.',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+assert.equal(asksQuestion(claudeAskTrustWithTab), true)
+assert.equal(promptBlock(claudeAskTrustWithTab), null, 'AskUserQuestion asking trust with tab header must not produce trust promptBlock')
+assert.equal(isNonToolStartupMenu(claudeAskTrustWithTab, 'claude'), false, 'AskUserQuestion asking trust must keep free-text input')
+
+const claudeAskTrustNoTab = [
+  '──────────────────────────────────────',
+  'Do you trust this workspace?',
+  '❯ 1. Yes',
+  '  2. No',
+  '  3. Type something.',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+assert.equal(asksQuestion(claudeAskTrustNoTab), true)
+assert.equal(promptBlock(claudeAskTrustNoTab), null, 'AskUserQuestion asking trust without tab header must not produce trust promptBlock')
+assert.equal(isNonToolStartupMenu(claudeAskTrustNoTab, 'claude'), false, 'AskUserQuestion asking trust without tab header must keep free-text input')
+
+// 11c (Review2 P3 #6b): Codex plan confirmation whose plan body mentions
+// "Add a Sign in with GitHub button." or "Please sign in to continue." MUST NOT
+// have its "Implement this plan?" title replaced by a login heading.
+const codexPlanWithSignIn = [
+  '  Proposed Plan',
+  '  1. Add a Sign in with GitHub button.',
+  '  2. Wire the OAuth callback handler.',
+  '',
+  '  Implement this plan?',
+  '› 1. Yes, implement this plan',
+  '  2. No, stay in Plan mode',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+assert.equal(codexAsk(codexPlanWithSignIn), null, 'Codex plan confirmation with "Sign in with GitHub" in plan body must not parse as relogin')
+assert.equal(question(codexPlanWithSignIn), 'Implement this plan?')
+assert.equal(isNonToolStartupMenu(codexPlanWithSignIn, 'codex'), false, 'Codex plan confirmation must not be treated as non-tool startup menu')
+
+const codexPlanWithExplicitSignIn = [
+  '  Proposed Plan',
+  '  - Show a banner saying Please sign in to continue.',
+  '',
+  '  Implement this plan?',
+  '› 1. Yes, implement this plan',
+  '  2. No, stay in Plan mode',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+assert.equal(codexAsk(codexPlanWithExplicitSignIn), null, 'Codex plan confirmation with "Please sign in to continue" in plan body must not parse as relogin')
+assert.equal(question(codexPlanWithExplicitSignIn), 'Implement this plan?')
+assert.equal(isNonToolStartupMenu(codexPlanWithExplicitSignIn, 'codex'), false)
 const codexRun = [
   'Would you like to run the following command?',
   '  $ npm test',
