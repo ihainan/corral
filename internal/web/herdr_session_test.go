@@ -583,7 +583,7 @@ func TestSeenRecheckChimeLineageAndPeersAcrossClear(t *testing.T) {
 	})
 	sumA := herdrSummary{
 		Workspaces: []herdrWorkspace{{
-			ID: "w1",
+			ID:     "w1",
 			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: herdr.StatusDone, Session: sidA, Mark: "term-1#1"}},
 		}},
 	}
@@ -600,7 +600,7 @@ func TestSeenRecheckChimeLineageAndPeersAcrossClear(t *testing.T) {
 
 	sumC := herdrSummary{
 		Workspaces: []herdrWorkspace{{
-			ID: "w1",
+			ID:     "w1",
 			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: herdr.StatusDone, Session: sidC, Mark: "term-1#1"}},
 		}},
 	}
@@ -726,7 +726,7 @@ func TestSeenRecheckChimeLineageAndPeersAcrossClear(t *testing.T) {
 	srv.herdrSocks.setLocatedProc(sess.ID, "w1:p1", 200, 500, "claude", sidD, "/home/alice/.claude/projects/-work/"+sidD+".jsonl", "term-1", t0.Add(5*time.Second))
 	sumD := herdrSummary{
 		Workspaces: []herdrWorkspace{{
-			ID: "w1",
+			ID:     "w1",
 			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Status: herdr.StatusDone, Session: sidD, Mark: "term-1#1"}},
 		}},
 	}
