@@ -138,6 +138,7 @@ import { setScreenReader, useScreenReader } from '../terminal/screenReader'
 import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import {
+  buildUserConnectionModelsPayload,
   buildUserConnectionSavePatch,
   buildUserConnectionTestPayload,
   createImmediatePatchQueue,
@@ -151,6 +152,7 @@ import {
 } from './translateSettingsLogic'
 import {
   SPEECH_TERMS_MAX_CHARS,
+  buildUserSpeechConnModelsPayload,
   buildUserSpeechConnSavePayload,
   buildUserSpeechConnTestPayload,
   countSpeechTermsChars,
@@ -470,14 +472,8 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     return testTranslateConfig(buildUserConnectionTestPayload(config, val))
   }
 
-  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => {
-    return fetchUserTranslateModels(
-      {
-        base_url: val.baseUrl,
-        ...(val.apiKey ? { api_key: val.apiKey } : {}),
-      },
-      val.signal,
-    )
+  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; clearKey?: boolean; signal?: AbortSignal }) => {
+    return fetchUserTranslateModels(buildUserConnectionModelsPayload(val), val.signal)
   }
 
   return (
@@ -747,14 +743,11 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     )
   }
 
-  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => {
+  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; clearKey?: boolean; signal?: AbortSignal }) => {
     const res = await api<{ models: { id: string }[] }>(
       'POST',
       '/api/speech/user-connection/models',
-      {
-        base_url: val.baseUrl,
-        ...(val.apiKey ? { api_key: val.apiKey } : {}),
-      },
+      buildUserSpeechConnModelsPayload(val),
       { signal: val.signal },
     )
     return (res.models ?? []).map((m) => m.id)

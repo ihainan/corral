@@ -399,7 +399,7 @@ export function createImmediatePatchQueue<
 
 export function buildUserConnectionTestPayload(
   config: TranslateConfig | null,
-  val: { baseUrl: string; model: string; apiKey: string },
+  val: { baseUrl: string; model: string; apiKey: string; clearKey?: boolean },
 ): {
   aux_source: AuxSource
   mode: TranslateMode
@@ -407,13 +407,31 @@ export function buildUserConnectionTestPayload(
   base_url: string
   model: string
   api_key?: string
+  clear_key?: boolean
 } {
+  const key = val.apiKey.trim()
   return {
     aux_source: 'user',
     mode: config?.mode === 'summarize' ? 'summarize' : 'translate',
     target_lang: config?.target_lang || 'zh-CN',
     base_url: val.baseUrl.trim(),
     model: val.model.trim(),
-    ...(val.apiKey.trim() ? { api_key: val.apiKey.trim() } : {}),
+    ...(key ? { api_key: key } : val.clearKey ? { clear_key: true } : {}),
+  }
+}
+
+export function buildUserConnectionModelsPayload(val: {
+  baseUrl: string
+  apiKey: string
+  clearKey?: boolean
+}): {
+  base_url: string
+  api_key?: string
+  clear_key?: boolean
+} {
+  const key = val.apiKey.trim()
+  return {
+    base_url: val.baseUrl.trim(),
+    ...(key ? { api_key: key } : val.clearKey ? { clear_key: true } : {}),
   }
 }

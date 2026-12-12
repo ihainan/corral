@@ -136,19 +136,20 @@ func (s *Store) CreateSSOUserWith(ctx context.Context, id *OIDCIdentity, base, d
 
 // CreateFirstSSOAdmin atomically creates the first administrator account bound
 // to an OIDC identity when no users exist yet (used when CORRAL_LOCAL_LOGIN=off).
-// Returns ErrAlreadySetup if any user already exists.
-func (s *Store) CreateFirstSSOAdmin(ctx context.Context, id *OIDCIdentity, base, displayName string) (*User, error) {
+// Returns the newly created user ID once committed, or ErrAlreadySetup if any
+// user already exists.
+func (s *Store) CreateFirstSSOAdmin(ctx context.Context, id *OIDCIdentity, base, displayName string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer tx.Rollback()
 	var count int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
-		return nil, err
+		return 0, err
 	}
 	if count > 0 {
-		return nil, ErrAlreadySetup
+		return 0, ErrAlreadySetup
 	}
 	now := s.unix()
 	name := trimTo(base, 32)
@@ -156,17 +157,17 @@ func (s *Store) CreateFirstSSOAdmin(ctx context.Context, id *OIDCIdentity, base,
 		`INSERT INTO users (username, display_name, password_hash, role, disabled, created_at, password_changed_at, must_change_password) VALUES (?, ?, '', ?, 0, ?, ?, 0)`,
 		name, displayName, RoleAdmin, now, now)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	uid, _ := res.LastInsertId()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_identities (`+identityCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.Issuer, id.Subject, uid, id.UsernameHint, id.Email, id.Name, now, now); err != nil {
-		return nil, err
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return s.UserByID(ctx, uid)
+	return uid, nil
 }
 
 // trimTo cuts s to at most n bytes, not inside a character.

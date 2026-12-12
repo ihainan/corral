@@ -1249,7 +1249,7 @@ func (s *Server) apiListUserTranslateModels(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !b.ClearKey {
 		if sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
 			apiKey, err = s.openTranslateKey(cfg)
 			if err != nil {

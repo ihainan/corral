@@ -91,11 +91,12 @@ const (
 
 // OIDC is single sign-on with the configured provider.
 type OIDC struct {
-	cfg    *config.OIDCConfig
-	st     *store.Store
-	svc    *Service
-	client *http.Client
-	now    func() time.Time
+	cfg      *config.OIDCConfig
+	st       *store.Store
+	svc      *Service
+	client   *http.Client
+	now      func() time.Time
+	loadUser func(context.Context, int64) (*store.User, error) // optional override for tests
 
 	mu       sync.Mutex
 	provider *oidc.Provider
@@ -542,14 +543,26 @@ func (o *OIDC) CompleteSetup(ctx context.Context, c *Claimed) (*SignedIn, error)
 	if display == "" {
 		display = c.Username
 	}
-	u, err := o.st.CreateFirstSSOAdmin(ctx, id, SuggestUsername(c.Username, c.Email, c.Subject), limit(display, 64))
+	uid, err := o.st.CreateFirstSSOAdmin(ctx, id, SuggestUsername(c.Username, c.Email, c.Subject), limit(display, 64))
 	if errors.Is(err, store.ErrAlreadySetup) {
+		o.svc.ClearSetupToken()
 		return nil, ssoErr(ReasonFlow, err)
 	}
 	if err != nil {
 		return nil, err
 	}
+	// Clear the one-time setup token immediately after the admin row commits,
+	// before reading the user back or establishing a session, so a subsequent
+	// read failure cannot leave the token active.
 	o.svc.ClearSetupToken()
+	loadUser := o.st.UserByID
+	if o.loadUser != nil {
+		loadUser = o.loadUser
+	}
+	u, err := loadUser(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
 	return &SignedIn{User: u, Created: true, RoleWas: store.RoleAdmin}, nil
 }
 
