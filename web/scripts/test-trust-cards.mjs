@@ -369,4 +369,13 @@ const codexRun = [
 assert.equal(isNonToolStartupMenu(codexRun, 'codex'), false, 'Codex tool approval must keep input')
 assert.equal(terminalOnlyStartupReason('Please sign in to continue.\nOpen this link in your browser: https://example.com/oauth'), 'relogin')
 assert.equal(terminalOnlyStartupReason('Connect a provider\nEnter your API key to begin.'), 'setup')
+// Codex 0.177 trust: both promptBlock and codexAsk read the description and
+// path, so the card must show only one of them (it showed both, stacked).
+{
+  const scr = readFileSync(fileURLToPath(new URL('../../internal/web/testdata/trust-screens/codex-0.177-trust.txt', import.meta.url)), 'utf8')
+  assert.ok(promptBlock(scr), 'Codex 0.177 trust prompt parses as a promptBlock')
+  const rd = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  assert.ok(rd.includes("opts.length > 0 && !block && asked && asked.kind !== 'question'"), 'InlineReply: Codex lines only without a promptBlock')
+  assert.ok(rd.includes("{!block && cx && cx.kind !== 'question'"), 'chat card: Codex lines only without a promptBlock')
+}
 console.log('claude 2.1.346, codex 0.177, agy wrapped/boxed & non-tool input guards: ok')

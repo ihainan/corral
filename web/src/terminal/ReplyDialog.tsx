@@ -552,7 +552,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
-          {opts.length > 0 && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} />}
+          {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} />}
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {termOnlyReason && (
             <div className="convo-ask-conflict" role="note">
@@ -1542,7 +1542,7 @@ export function InlineReply({
           <pre className="convo-ask-block">{logged.what}</pre>
         </div>
       )}
-      {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
+      {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
       {dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
       {termOnlyReason && (
         <div className="convo-ask-conflict" role="note">
