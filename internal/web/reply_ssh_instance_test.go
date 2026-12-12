@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,14 +299,14 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 	t.Run("no_corrald_cache_miss_non_enter_with_instance_id_refuses_cannot_verify", func(t *testing.T) {
 		f := newSSHFallbackReplyFixture(t, false, screen, logEntry("toolu_miss_1", cmd))
 		digest, instID, _ := f.readScreen(t)
-		// Evict semScreens cache and submit a non-Enter key with instance_id.
-		// Must fail closed rather than silently skipping instance comparison.
+		// Evict semScreens cache and submit a non-Enter/non-digit navigation key
+		// with instance_id. Must fail closed rather than silently skipping instance comparison.
 		f.env.srv.semScreens = semScreenStore{}
 
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
-		p["keys"] = []string{"1"}
+		p["keys"] = []string{"down"}
 		st, resp := f.call("reply", p)
 		extra, _ := resp["extra"].(map[string]any)
 		if st != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "screen_cache_expired" {
@@ -539,6 +541,63 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		}
 	})
 
+	t.Run("no_corrald_single_digit_swapped_to_B_same_screen_refuses_instance_changed", func(t *testing.T) {
+		sameCmd := "echo deploy-check"
+		sameScreen := makeClaudeBashPromptScreen(sameCmd)
+		logA := logEntry("toolu_digit_A", sameCmd)
+		logB := logA +
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_digit_A","content":"ok"}]}}` + "\n" +
+			logEntry("toolu_digit_B", sameCmd)
+
+		f := newSSHFallbackReplyFixture(t, false, sameScreen, logA)
+		digest, instID, _ := f.readScreen(t)
+		var liveReads atomic.Int32
+		f.mu.Lock()
+		f.liveScreenFn = func() string {
+			liveReads.Add(1)
+			return sameScreen
+		}
+		f.logFn = func() string {
+			// Initial cached & first live checks see toolu_digit_A; right before
+			// sending the digit (2nd live capture), tool_use ID swaps to toolu_digit_B
+			// while the terminal screen remains byte-for-byte identical.
+			if liveReads.Load() >= 2 {
+				return logB
+			}
+			return logA
+		}
+		f.mu.Unlock()
+
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"1"}
+		p["choice"] = "Yes"
+		st, resp := f.call("reply", p)
+		if st != http.StatusConflict || resp["error"] != "instance_changed" {
+			t.Fatalf("single digit swapped on identical screen = (%d, %+v), want 409/instance_changed", st, resp)
+		}
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0 (digit blocked)", f.sshSendCalls.Load())
+		}
+
+		// When toolu_digit_A stays pending, single digit with matching choice succeeds.
+		fOK := newSSHFallbackReplyFixture(t, false, sameScreen, logA)
+		digOK, instOK, _ := fOK.readScreen(t)
+		pOK := fOK.basePayload()
+		pOK["digest"] = digOK
+		pOK["instance_id"] = instOK
+		pOK["keys"] = []string{"1"}
+		pOK["choice"] = "Yes"
+		stOK, respOK := fOK.call("reply", pOK)
+		if stOK != http.StatusOK {
+			t.Fatalf("single digit steady instance = (%d, %+v), want 200 OK", stOK, respOK)
+		}
+		if fOK.sshSendCalls.Load() != 1 {
+			t.Fatalf("sshSendCalls = %d, want 1", fOK.sshSendCalls.Load())
+		}
+	})
+
 	t.Run("no_corrald_arrow_then_unreadable_final_screen_refuses_partial_sent", func(t *testing.T) {
 		cmdA := "echo partial-unreadable"
 		screenASelNo := strings.Replace(
@@ -687,4 +746,84 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 			t.Fatalf("new corrald clipped reply gate = %q, want sem:...", gotGate)
 		}
 	})
+}
+
+func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
+	approvalBytes, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "claude-approval-2.1.334.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalScreen := string(approvalBytes)
+	pendingLog := `{"type":"assistant","version":"2.1.334","cwd":"/work/proj","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_sem_digit_1","name":"Bash","input":{"command":"touch approved-2.txt && ls -l approved-2.txt"}}]}}` + "\n"
+
+	f := newSSHFallbackReplyFixture(t, true, approvalScreen, pendingLog)
+	dig, instID, _ := f.readScreen(t)
+	if instID != "toolu_sem_digit_1" {
+		t.Fatalf("screen instance_id = %q, want toolu_sem_digit_1", instID)
+	}
+
+	// 1. Mismatched choice on semantic digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_unreadable.
+	pBad := f.basePayload()
+	pBad["digest"] = dig
+	pBad["instance_id"] = instID
+	pBad["keys"] = []string{"1"}
+	pBad["choice"] = "No"
+	st, resp := f.call("reply", pBad)
+	if st != http.StatusConflict || resp["error"] != "menu_unreadable" {
+		t.Fatalf("semantic digit mismatch = (%d, %+v), want (409, menu_unreadable)", st, resp)
+	}
+	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
+		t.Fatalf("semantic digit mismatch must not send keys: paneSend=%d sshSend=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+
+	// 1b. Combo key with digit ["down","1"], standalone "0", and missing choice MUST all be refused without sending.
+	for name, tc := range map[string]struct {
+		keys       []string
+		choice     string
+		wantStatus int
+		wantErr    string
+	}{
+		"combo_down_digit": {[]string{"down", "1"}, "No", http.StatusBadRequest, "bad_request"},
+		"standalone_zero":  {[]string{"0"}, "Yes", http.StatusBadRequest, "bad_request"},
+		"missing_choice":   {[]string{"1"}, "", http.StatusConflict, "menu_unreadable"},
+	} {
+		p := f.basePayload()
+		p["digest"] = dig
+		p["instance_id"] = instID
+		p["keys"] = tc.keys
+		if tc.choice != "" {
+			p["choice"] = tc.choice
+		}
+		st, resp := f.call("reply", p)
+		if st != tc.wantStatus || resp["error"] != tc.wantErr {
+			t.Fatalf("semantic %s = (%d, %+v), want (%d, %s)", name, st, resp, tc.wantStatus, tc.wantErr)
+		}
+	}
+	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
+		t.Fatalf("semantic refused cases must not send keys: paneSend=%d sshSend=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+
+	// 2. Matching choice on semantic digit path: keys:["1"], choice:"Yes" MUST proceed via sem: gate.
+	pGood := f.basePayload()
+	pGood["digest"] = dig
+	pGood["instance_id"] = instID
+	pGood["keys"] = []string{"1"}
+	pGood["choice"] = "Yes"
+	st, resp = f.call("reply", pGood)
+	if st != http.StatusOK {
+		t.Fatalf("semantic digit match = (%d, %+v), want 200 OK", st, resp)
+	}
+	if f.paneSendCalls.Load() != 1 || f.sshSendCalls.Load() != 0 {
+		t.Fatalf("semantic digit match calls: paneSend=%d sshSend=%d, want 1 and 0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+	f.mu.Lock()
+	gotGate := f.lastPaneSend.Gate
+	gotKeys := f.lastPaneSend.Keys
+	f.mu.Unlock()
+	if !strings.HasPrefix(gotGate, "sem:") {
+		t.Fatalf("semantic digit match gate = %q, want sem:...", gotGate)
+	}
+	if len(gotKeys) != 1 || gotKeys[0] != "1" {
+		t.Fatalf("semantic digit match keys = %v, want [1]", gotKeys)
+	}
 }

@@ -319,6 +319,7 @@ func TestResolveMenuEnterTargetFailClosed(t *testing.T) {
 	if err := PressMenuEnterFor(
 		context.Background(),
 		"claude",
+		string(narrowClaude),
 		"",
 		false,
 		func(context.Context) (string, error) { return string(narrowClaude), nil },
@@ -384,6 +385,7 @@ func TestParseChoiceMenuClaudeBesidePreviewAndTruncation(t *testing.T) {
 			if err := PressMenuEnterFor(
 				context.Background(),
 				"claude",
+				screen,
 				tc.wantTarget,
 				true,
 				func(context.Context) (string, error) { return screen, nil },
@@ -586,6 +588,7 @@ func TestParseChoiceMenuClaudeMultiSelectSubmit(t *testing.T) {
 	if err := PressMenuEnterFor(
 		context.Background(),
 		"claude",
+		submitScr,
 		"Submit",
 		true,
 		func(context.Context) (string, error) { return submitScr, nil },
@@ -598,6 +601,7 @@ func TestParseChoiceMenuClaudeMultiSelectSubmit(t *testing.T) {
 	if err := PressMenuEnterFor(
 		context.Background(),
 		"claude",
+		submitScr,
 		"Submit",
 		true,
 		func(context.Context) (string, error) { return opt1Scr, nil },
@@ -736,5 +740,827 @@ func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
 	bad := strings.Join(append(append([]string(nil), baseLines...), "Acme 团队内部博客系统"), "\n")
 	if m, ok := ParseChoiceMenuFor("claude", bad); ok {
 		t.Fatalf("arbitrary trailing line must not parse as menu: %+v", m)
+	}
+}
+
+func TestResolveMenuDigitTarget(t *testing.T) {
+	// 1. Real Codex narrow-60 wrapped approval screen (option 2 wraps across 5 lines).
+	codexNarrowBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "codex-narrow-60-wrapped-hyphen.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexNarrow := string(codexNarrowBytes)
+	m, ok := ParseChoiceMenuFor("codex", codexNarrow)
+	if !ok || len(m.Options) != 3 {
+		t.Fatalf("ParseChoiceMenuFor(codex, narrow) = (ok=%v, m=%+v), want 3 options", ok, m)
+	}
+	for i, opt := range m.Options {
+		if opt.Number != i+1 {
+			t.Fatalf("codex option[%d].Number = %d, want %d", i, opt.Number, i+1)
+		}
+	}
+	wantOpt2Label := "Yes, and don't ask again for commands that start with `touch /home/demo/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/made-by-codex-narrow-test.txt` in this workspace permanently (p)"
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"1"}, "Yes, proceed (y)"); err != nil || got != "1. Yes, proceed (y)" {
+		t.Fatalf("codex digit 1 = (%q, %v), want (1. Yes, proceed (y), nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, wantOpt2Label); err != nil || got != "2. "+wantOpt2Label {
+		t.Fatalf("codex digit 2 = (%q, %v), want (2. %s, nil)", got, err, wantOpt2Label)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"3"}, "No, and tell Codex what to do differently (esc)"); err != nil || got != "3. No, and tell Codex what to do differently (esc)" {
+		t.Fatalf("codex digit 3 = (%q, %v), want (3. No..., nil)", got, err)
+	}
+	// Empty wantChoice must fail closed (single-digit menu replies require choice).
+	if _, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("codex digit 2 empty wantChoice err = %v, want ErrMenuUnreadable", err)
+	}
+	// Mismatched wantChoice must fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, "Yes, proceed (y)"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("codex digit 2 mismatched wantChoice err = %v, want ErrMenuUnreadable", err)
+	}
+	// Non-existent digit must fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"4"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("codex digit 4 err = %v, want ErrMenuUnreadable", err)
+	}
+	// Existing Enter path remains unchanged.
+	if got, err := ResolveMenuEnterTarget("codex", codexNarrow, []string{"down", "enter"}, wantOpt2Label); err != nil || got != "2. "+wantOpt2Label {
+		t.Fatalf("codex enter path = (%q, %v), want (2. %s, nil)", got, err, wantOpt2Label)
+	}
+
+	// 2. Real Codex plan confirmation fixture.
+	codexPlanBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "plan-codex-implement.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexPlan := string(codexPlanBytes)
+	if got, err := ResolveMenuDigitTarget("codex", codexPlan, []string{"2"}, "No, stay in Plan mode Continue planning with the model."); err != nil || got != "2. No, stay in Plan mode Continue planning with the model." {
+		t.Fatalf("codex plan digit 2 = (%q, %v)", got, err)
+	}
+
+	// 3. Wrapped option text onto second line: printed option numbers stay aligned, never shifted.
+	wrappedScreen := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"  $ make deploy-staging",
+		"",
+		"› 1. Yes, proceed for this command only",
+		"     after checking workspace state (y)",
+		"  2. Yes, and don't ask again for",
+		"     commands starting with make deploy (p)",
+		"  3. No, and tell Codex what to do",
+		"     differently instead (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	if got, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"2"}, "Yes, and don't ask again for commands starting with make deploy (p)"); err != nil || got != "2. Yes, and don't ask again for commands starting with make deploy (p)" {
+		t.Fatalf("wrapped option digit 2 = (%q, %v)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"3"}, "No, and tell Codex what to do differently instead (esc)"); err != nil || got != "3. No, and tell Codex what to do differently instead (esc)" {
+		t.Fatalf("wrapped option digit 3 = (%q, %v)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"2"}, "No, and tell Codex what to do differently instead (esc)"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("wrapped option digit 2 mismatch err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 4. Non-digit key sequences are unhandled (return "", nil) so callers keep existing branches.
+	for _, keys := range [][]string{
+		nil,
+		{},
+		{"esc"},
+		{"0"},
+		{"enter"},
+		{"down"},
+		{"1", "enter"},
+		{"down", "2"},
+	} {
+		if got, err := ResolveMenuDigitTarget("codex", codexNarrow, keys, ""); err != nil || got != "" {
+			t.Fatalf("non-digit keys %v = (%q, %v), want (\"\", nil)", keys, got, err)
+		}
+	}
+
+	// 5. No menu on screen, unnumbered cursor menu, duplicate numbers, and 0-based numbering all fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", "plain terminal output\nno menu here\n", []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("no menu err = %v, want ErrMenuUnreadable", err)
+	}
+	agyBoxed, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "agy-boxed-trust.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveMenuDigitTarget("agy", string(agyBoxed), []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("unnumbered cursor menu digit 1 err = %v, want ErrMenuUnreadable", err)
+	}
+	badMenus := map[string]string{
+		"duplicate-numbers": "Would you like to proceed?\n› 1. Yes\n  1. No\n\nPress enter to confirm or esc to cancel\n",
+		"zero-based":        "Would you like to proceed?\n› 0. Yes\n  1. No\n\nPress enter to confirm or esc to cancel\n",
+		"skipped-number":    "Would you like to proceed?\n› 1. Yes\n  3. No\n\nPress enter to confirm or esc to cancel\n",
+	}
+	for name, scr := range badMenus {
+		if _, err := ResolveMenuDigitTarget("codex", scr, []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("%s digit 1 err = %v, want ErrMenuUnreadable", name, err)
+		}
+	}
+
+	// 6. Claude Code fixtures (narrow approval, beside preview, and multi-select with unnumbered Submit).
+	claudeNarrowBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-narrow-60-permanent-allow.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeNarrow := string(claudeNarrowBytes)
+	if got, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"1"}, "Yes"); err != nil || got != "1. Yes" {
+		t.Fatalf("claude narrow digit 1 = (%q, %v), want (1. Yes, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"3"}, "No"); err != nil || got != "3. No" {
+		t.Fatalf("claude narrow digit 3 = (%q, %v), want (3. No, nil)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"3"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("claude narrow digit 3 mismatch err = %v, want ErrMenuUnreadable", err)
+	}
+
+	claudePreviewBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", string(claudePreviewBytes), []string{"2"}, "SQLite"); err != nil || got != "2. SQLite" {
+		t.Fatalf("claude preview digit 2 = (%q, %v), want (2. SQLite, nil)", got, err)
+	}
+
+	claudeMultiBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-multiselect-opt1.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeMulti := string(claudeMultiBytes)
+	if got, err := ResolveMenuDigitTarget("claude", claudeMulti, []string{"2"}, "Export"); err != nil || !strings.HasPrefix(got, "2. ") {
+		t.Fatalf("claude multiselect digit 2 = (%q, %v), want prefix 2.", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", claudeMulti, []string{"2"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("claude multiselect digit 2 empty choice err = %v, want ErrMenuUnreadable", err)
+	}
+	// Multi-select has 4 numbered options + unnumbered Submit row: digit 5 must not match Submit.
+	if _, err := ResolveMenuDigitTarget("claude", claudeMulti, []string{"5"}, "Submit"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("claude multiselect digit 5 for unnumbered Submit err = %v, want ErrMenuUnreadable", err)
+	}
+}
+
+func TestResolveSemanticDigitTarget(t *testing.T) {
+	// 1. Real Claude Code 2.1.334 approval screen fixture.
+	approvalBytes, err := os.ReadFile(filepath.Join("..", "web", "testdata", "trust-screens", "claude-approval-2.1.334.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sem, ok := ParseClaudePromptSemantic(string(approvalBytes))
+	if !ok {
+		t.Fatalf("ParseClaudePromptSemantic failed on claude-approval-2.1.334.txt")
+	}
+	if got, err := ResolveSemanticDigitTarget(sem, []string{"1"}, "Yes"); err != nil || got != "1. Yes" {
+		t.Fatalf("semantic digit 1 Yes = (%q, %v), want (1. Yes, nil)", got, err)
+	}
+	if _, err := ResolveSemanticDigitTarget(sem, []string{"1"}, "No"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic digit 1 No err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveSemanticDigitTarget(sem, []string{"4"}, "No"); err != nil || got != "4. No" {
+		t.Fatalf("semantic digit 4 No = (%q, %v), want (4. No, nil)", got, err)
+	}
+	if _, err := ResolveSemanticDigitTarget(sem, []string{"4"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic digit 4 Yes err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveSemanticDigitTarget(sem, []string{"5"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic digit 5 out-of-range err = %v, want ErrMenuUnreadable", err)
+	}
+	// Non-digit keys are unhandled (return "", nil).
+	for _, keys := range [][]string{{"enter"}, {"esc"}, {"down", "enter"}, {"1", "enter"}} {
+		if got, err := ResolveSemanticDigitTarget(sem, keys, "No"); err != nil || got != "" {
+			t.Fatalf("semantic non-digit %v = (%q, %v), want (\"\", nil)", keys, got, err)
+		}
+	}
+
+	// 2. Real Claude Code 2.1.341 multi-select screen: bare label and matching checkbox prefix both pass; wrong checkbox/label fails.
+	multiBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiSem, ok := ParseClaudePromptSemantic(string(multiBytes))
+	if !ok {
+		t.Fatalf("ParseClaudePromptSemantic failed on real-2.1.341-askmulti-q2-multi.txt")
+	}
+	if got, err := ResolveSemanticDigitTarget(multiSem, []string{"2"}, "Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("semantic multi digit 2 Export = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	if got, err := ResolveSemanticDigitTarget(multiSem, []string{"2"}, "[ ] Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("semantic multi digit 2 [ ] Export = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	if _, err := ResolveSemanticDigitTarget(multiSem, []string{"2"}, "[✔] Export"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic multi digit 2 mismatched checkbox err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveSemanticDigitTarget(multiSem, []string{"2"}, "Webhooks"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic multi digit 2 wrong label err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveSemanticDigitTarget(multiSem, []string{"5"}, "Next"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic multi digit 5 Submit row err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 3. Printed option number (never slice index + 1) and numeric-prefix option label preservation.
+	customSem := &PromptSemantic{
+		Options: []PromptOption{
+			{Number: 1, Label: "2. Canary", Target: "1. 2. Canary"},
+			{Number: 2, Label: "Canary", Target: "2. Canary"},
+		},
+	}
+	if _, err := ResolveSemanticDigitTarget(customSem, []string{"2"}, "2. Canary"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic digit 2 with row-1 numeric-prefixed label err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveSemanticDigitTarget(customSem, []string{"1"}, "2. Canary"); err != nil || got != "1. 2. Canary" {
+		t.Fatalf("semantic digit 1 with numeric-prefixed label = (%q, %v), want (1. 2. Canary, nil)", got, err)
+	}
+	// Duplicate printed numbers must fail closed.
+	dupSem := &PromptSemantic{
+		Options: []PromptOption{
+			{Number: 1, Label: "Yes", Target: "1. Yes"},
+			{Number: 1, Label: "No", Target: "1. No"},
+		},
+	}
+	if _, err := ResolveSemanticDigitTarget(dupSem, []string{"1"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic duplicate numbers err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveSemanticDigitTarget(nil, []string{"1"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("nil semantic err = %v, want ErrMenuUnreadable", err)
+	}
+}
+
+func TestResolveMenuDigitTargetNumericPrefixNotStripped(t *testing.T) {
+	codexScreen := strings.Join([]string{
+		"Which release track should be deployed?",
+		"› 1. 2. Canary",
+		"  2. Canary",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	agyScreen := strings.Join([]string{
+		"Which release track should be deployed?",
+		"› 1. 2. Canary",
+		"  2. Canary",
+		"",
+		"1-2 to select · Esc to cancel",
+	}, "\n")
+
+	for _, tc := range []struct {
+		agent  string
+		screen string
+	}{
+		{"codex", codexScreen},
+		{"agy", agyScreen},
+	} {
+		// Digit 2 is "Canary", NOT "2. Canary" (which is option 1's label).
+		if _, err := ResolveMenuDigitTarget(tc.agent, tc.screen, []string{"2"}, "2. Canary"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("%s digit 2 choice '2. Canary' err = %v, want ErrMenuUnreadable", tc.agent, err)
+		}
+		if got, err := ResolveMenuDigitTarget(tc.agent, tc.screen, []string{"1"}, "2. Canary"); err != nil || got != "1. 2. Canary" {
+			t.Fatalf("%s digit 1 choice '2. Canary' = (%q, %v), want (1. 2. Canary, nil)", tc.agent, got, err)
+		}
+		if got, err := ResolveMenuDigitTarget(tc.agent, tc.screen, []string{"2"}, "Canary"); err != nil || got != "2. Canary" {
+			t.Fatalf("%s digit 2 choice 'Canary' = (%q, %v), want (2. Canary, nil)", tc.agent, got, err)
+		}
+		if _, err := ResolveMenuDigitTarget(tc.agent, tc.screen, []string{"1"}, "Canary"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("%s digit 1 choice 'Canary' err = %v, want ErrMenuUnreadable", tc.agent, err)
+		}
+		// Enter path behavior remains unchanged.
+		if got, err := ResolveMenuEnterTarget(tc.agent, tc.screen, []string{"down", "enter"}, "Canary"); err != nil || got != "2. Canary" {
+			t.Fatalf("%s enter path unchanged = (%q, %v), want (2. Canary, nil)", tc.agent, got, err)
+		}
+	}
+	// Scope-qualified choice containing '\t' still delegates to MenuTargetMatches.
+	if !digitChoiceMatchesOption("Allow\tOnce", "Allow", "Allow\tOnce", false, false) {
+		t.Fatal("expected exact tab-scoped choice to match via MenuTargetMatches")
+	}
+	if digitChoiceMatchesOption("Allow\tOnce", "Allow", "Allow\tAlways", false, false) {
+		t.Fatal("expected mismatched tab-scoped choice to fail via MenuTargetMatches")
+	}
+}
+
+func TestResolveMenuDigitTargetScrolledSlice(t *testing.T) {
+	rawBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(rawBytes)
+	scrolled := strings.Replace(
+		raw,
+		"  ❯ 1. [✔] Search\n           Full-text search\n    2. ",
+		"  ❯ 2. ",
+		1,
+	)
+	scrolled = strings.Replace(
+		scrolled,
+		"  ↑/↓ to navigate",
+		"  ↑ 1 more line\n  ↑/↓ to navigate",
+		1,
+	)
+	if scrolled == raw {
+		t.Fatal("failed to construct scrolled multi-select screen from fixture")
+	}
+
+	// Digit path accepts the visible contiguous scrolled slice (2..4 + Next).
+	if got, err := ResolveMenuDigitTarget("claude", scrolled, []string{"2"}, "Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("scrolled digit 2 Export = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", scrolled, []string{"2"}, "[ ] Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("scrolled digit 2 [ ] Export = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", scrolled, []string{"3"}, "Webhooks"); err != nil || got != "3. [✔] Webhooks" {
+		t.Fatalf("scrolled digit 3 Webhooks = (%q, %v), want (3. [✔] Webhooks, nil)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", scrolled, []string{"2"}, "Webhooks"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("scrolled digit 2 wrong choice err = %v, want ErrMenuUnreadable", err)
+	}
+	// Option 1 scrolled off-screen: digit 1 MUST still be refused.
+	if _, err := ResolveMenuDigitTarget("claude", scrolled, []string{"1"}, "Search"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("scrolled off-screen digit 1 err = %v, want ErrMenuUnreadable", err)
+	}
+	// Unnumbered Next row cannot be selected by digit 5.
+	if _, err := ResolveMenuDigitTarget("claude", scrolled, []string{"5"}, "Next"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("scrolled digit 5 Next err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// Strict "starts at 1" protection is preserved for ParseChoiceMenuFor and Enter path.
+	if m, ok := ParseChoiceMenuFor("claude", scrolled); ok {
+		t.Fatalf("ParseChoiceMenuFor must still reject scrolled slice not starting at 1, got %+v", m)
+	}
+	if _, err := ResolveMenuEnterTarget("claude", scrolled, []string{"enter"}, "Export"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuEnterTarget on scrolled slice err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// Earlier stale numbered output above the scrolled menu must NOT be mistaken for the menu.
+	withStaleAbove := strings.Join([]string{
+		"Previous command output:",
+		"  1. Old step one",
+		"  2. Old step two",
+		"  3. Old step three",
+		"",
+		scrolled,
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("claude", withStaleAbove, []string{"1"}, "Old step one"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("stale numbered output above scrolled menu digit 1 err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", withStaleAbove, []string{"2"}, "Old step two"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("stale numbered output above scrolled menu digit 2 old label err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", withStaleAbove, []string{"2"}, "Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("scrolled menu below stale output digit 2 = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+
+	// Stale cursor-numbered list followed by normal output at bottom must NOT parse as a menu.
+	staleNotLast := strings.Join([]string{
+		"  ❯ 2. [ ] Old Export",
+		"    3. [✔] Old Webhooks",
+		"Done running build in /work/demo-app.",
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("claude", staleNotLast, []string{"2"}, "Old Export"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("stale cursor list not at bottom err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// Ambiguous screen with an earlier cursor menu above the scrolled menu must fail closed.
+	earlierCursorMenu := strings.Join([]string{
+		"  ❯ 1. Old yes",
+		"    2. Old no",
+		"",
+		"  Which features should be on at launch?",
+		"  ❯ 2. [ ] Export",
+		"    3. [✔] Webhooks",
+		"    4. [ ] Type something else",
+		"       Next",
+		"",
+		"  ↑ 1 more line",
+		"  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel",
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("claude", earlierCursorMenu, []string{"2"}, "Export"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("earlier cursor menu above scrolled slice err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// Non-contiguous, duplicate, or cursorless scrolled fragments must fail closed.
+	badScrolled := map[string]string{
+		"non-contiguous": "Which features?\n  ❯ 2. [ ] Export\n    4. [ ] Type something else\n       Next\n  ↑/↓ to navigate · space to toggle · esc to cancel\n",
+		"duplicate":      "Which features?\n  ❯ 2. [ ] Export\n    2. [✔] Webhooks\n       Next\n  ↑/↓ to navigate · space to toggle · esc to cancel\n",
+		"no-cursor":      "Which features?\n    2. [ ] Export\n    3. [✔] Webhooks\n       Next\n  ↑/↓ to navigate · space to toggle · esc to cancel\n",
+	}
+	for name, scr := range badScrolled {
+		if _, err := ResolveMenuDigitTarget("claude", scr, []string{"2"}, "Export"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("bad scrolled fragment %s err = %v, want ErrMenuUnreadable", name, err)
+		}
+	}
+}
+
+func TestResolveMenuDigitTargetSoftWrapWhitespace(t *testing.T) {
+	// Antigravity CLI screen where option 2 soft-wraps mid-word across physical rows.
+	agySoftWrap := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+
+	wantChoice := "Always allow /work/long-directory/bin/tool"
+	got, err := ResolveMenuDigitTarget("agy", agySoftWrap, []string{"2"}, wantChoice)
+	if err != nil {
+		t.Fatalf("agy soft-wrapped digit 2 err = %v, want nil", err)
+	}
+	if got != "2. Always allow /work/long-direct ory/bin/tool" {
+		t.Fatalf("agy soft-wrapped digit 2 target = %q, want %q", got, "2. Always allow /work/long-direct ory/bin/tool")
+	}
+	// Mismatched path or different option must still be rejected.
+	if _, err := ResolveMenuDigitTarget("agy", agySoftWrap, []string{"2"}, "Always allow /work/other-directory/bin/tool"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("agy soft-wrapped wrong path err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveMenuDigitTarget("agy", agySoftWrap, []string{"2"}, "Allow once"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("agy soft-wrapped wrong option err = %v, want ErrMenuUnreadable", err)
+	}
+}
+
+func TestPressMenuDigitFor(t *testing.T) {
+	screenA := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	screenB := "Do you want to proceed?\n❯ 1. Yes\n  2. Always allow /work/demo\n\nEsc to cancel\n"
+	noMenu := "Command finished.\n$ \n"
+
+	// 1. Matching re-read sends the digit key.
+	sent := 0
+	err := PressMenuDigitFor(
+		context.Background(),
+		"claude",
+		screenA,
+		[]string{"2"},
+		"2. No",
+		func(context.Context) (string, error) { return screenA, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if err != nil || sent != 1 {
+		t.Fatalf("PressMenuDigitFor matching = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+
+	// 2. Changed menu option on re-read returns ErrMenuChanged without sending.
+	sent = 0
+	err = PressMenuDigitFor(
+		context.Background(),
+		"claude",
+		screenA,
+		[]string{"2"},
+		"2. No",
+		func(context.Context) (string, error) { return screenB, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor changed = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// 3. Unreadable/disappeared menu on re-read returns ErrMenuUnreadable without sending.
+	sent = 0
+	err = PressMenuDigitFor(
+		context.Background(),
+		"claude",
+		screenA,
+		[]string{"2"},
+		"2. No",
+		func(context.Context) (string, error) { return noMenu, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if !errors.Is(err, ErrMenuUnreadable) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor unreadable = (err=%v, sent=%d), want (ErrMenuUnreadable, 0)", err, sent)
+	}
+}
+
+func TestPressMenuDigitAndEnterVerifyPromptSubjectAndCursor(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	cmdA := strings.Join([]string{
+		"Would you like to run the following command?",
+		"  $ echo alpha-task",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	cmdB := strings.Join([]string{
+		"Would you like to run the following command?",
+		"  $ echo beta-task",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+
+	// Item 1 (digit): Command A -> Command B with identical "1. Yes" must refuse ErrMenuChanged.
+	sent := 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"codex",
+		cmdA,
+		[]string{"1"},
+		"1. Yes",
+		func(context.Context) (string, error) { return cmdB, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor cmdA->cmdB = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// Item 1 (Enter): PressMenuEnterFor with Command A -> Command B must also refuse ErrMenuChanged.
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"codex",
+		cmdA,
+		"1. Yes",
+		false,
+		func(context.Context) (string, error) { return cmdB, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuEnterFor cmdA->cmdB = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// Item 1 (digit): cursor moved onto "Type something." on re-read must refuse ErrMenuChanged.
+	askOpt1 := strings.Join([]string{
+		"☐ Strategy",
+		"Which approach should be used?",
+		"",
+		"❯ 1. Option Alpha",
+		"  2. Option Beta",
+		"  3. Type something.",
+		"",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	askOnOwn := strings.Replace(
+		strings.Replace(askOpt1, "❯ 1. Option Alpha", "  1. Option Alpha", 1),
+		"  3. Type something.",
+		"❯ 3. Type something.",
+		1,
+	)
+	sent = 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"claude",
+		askOpt1,
+		[]string{"1"},
+		"1. Option Alpha",
+		func(context.Context) (string, error) { return askOnOwn, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor cursor on Type something = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+}
+
+func TestResolveDigitTargetsRequireNonEmptyChoice(t *testing.T) {
+	scr := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	if _, err := ResolveMenuDigitTarget("claude", scr, []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuDigitTarget empty choice err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", scr, []string{"1"}, "   "); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuDigitTarget whitespace choice err = %v, want ErrMenuUnreadable", err)
+	}
+	sem := &PromptSemantic{
+		Options: []PromptOption{
+			{Number: 1, Label: "Yes", Target: "1. Yes", Selected: true},
+			{Number: 2, Label: "No", Target: "2. No"},
+		},
+		SelectedIndex: 0,
+	}
+	if _, err := ResolveSemanticDigitTarget(sem, []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveSemanticDigitTarget empty choice err = %v, want ErrMenuUnreadable", err)
+	}
+}
+
+func TestDigitChoiceWrapUniquenessAndCheckboxGuards(t *testing.T) {
+	// 1. Compact whitespace match must be unique across all menu options:
+	//    "New York" vs "NewYork" in the same menu must refuse cross-matching.
+	cityMenu := strings.Join([]string{
+		"Choose target region:",
+		"› 1. New York",
+		"  2. NewYork",
+		"",
+		"1-2 to select · Esc to cancel",
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("agy", cityMenu, []string{"2"}, "New York"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ambiguous compact match digit 2 'New York' err = %v, want ErrMenuUnreadable", err)
+	}
+	if _, err := ResolveMenuDigitTarget("agy", cityMenu, []string{"1"}, "NewYork"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ambiguous compact match digit 1 'NewYork' err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveMenuDigitTarget("agy", cityMenu, []string{"1"}, "New York"); err != nil || got != "1. New York" {
+		t.Fatalf("exact match digit 1 'New York' = (%q, %v), want (1. New York, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("agy", cityMenu, []string{"2"}, "NewYork"); err != nil || got != "2. NewYork" {
+		t.Fatalf("exact match digit 2 'NewYork' = (%q, %v), want (2. NewYork, nil)", got, err)
+	}
+	// Same uniqueness check on PromptSemantic.
+	citySem := &PromptSemantic{
+		Options: []PromptOption{
+			{Number: 1, Label: "New York", Target: "1. New York", Selected: true},
+			{Number: 2, Label: "NewYork", Target: "2. NewYork"},
+		},
+		SelectedIndex: 0,
+	}
+	if _, err := ResolveSemanticDigitTarget(citySem, []string{"2"}, "New York"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic ambiguous compact match err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveSemanticDigitTarget(citySem, []string{"2"}, "NewYork"); err != nil || got != "2. NewYork" {
+		t.Fatalf("semantic exact match digit 2 'NewYork' = (%q, %v)", got, err)
+	}
+
+	// 2. "2. Canary" and "2.Canary" must never match each other.
+	numSpaceMenu := "Select channel:\n› 1. 2.Canary\n  2. Stable\n\n1-2 to select · Esc to cancel\n"
+	if _, err := ResolveMenuDigitTarget("agy", numSpaceMenu, []string{"1"}, "2. Canary"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("'2. Canary' vs '2.Canary' err = %v, want ErrMenuUnreadable", err)
+	}
+	numSpaceMenuRev := "Select channel:\n› 1. 2. Canary\n  2. Stable\n\n1-2 to select · Esc to cancel\n"
+	if _, err := ResolveMenuDigitTarget("agy", numSpaceMenuRev, []string{"1"}, "2.Canary"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("'2.Canary' vs '2. Canary' err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 3. Literal "[ ] Build" in a non-checkbox single-select menu must NOT match "Build".
+	literalBoxMenu := strings.Join([]string{
+		"☐ Action",
+		"Choose action:",
+		"❯ 1. [ ] Build",
+		"  2. Deploy",
+		"  3. Type something.",
+		"",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("claude", literalBoxMenu, []string{"1"}, "Build"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("non-checkbox '[ ] Build' matched bare 'Build': err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", literalBoxMenu, []string{"1"}, "[ ] Build"); err != nil || got != "1. [ ] Build" {
+		t.Fatalf("non-checkbox '[ ] Build' exact match = (%q, %v)", got, err)
+	}
+	semBox, ok := ParseClaudePromptSemantic(literalBoxMenu)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic failed on literalBoxMenu")
+	}
+	if semBox.Options[0].Checkbox {
+		t.Fatalf("literal '[ ] Build' in single-select menu must have Checkbox=false, got %+v", semBox.Options[0])
+	}
+	if _, err := ResolveSemanticDigitTarget(semBox, []string{"1"}, "Build"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("semantic non-checkbox '[ ] Build' matched bare 'Build': err = %v, want ErrMenuUnreadable", err)
+	}
+	if got, err := ResolveSemanticDigitTarget(semBox, []string{"1"}, "[ ] Build"); err != nil || got != "1. [ ] Build" {
+		t.Fatalf("semantic non-checkbox '[ ] Build' exact match = (%q, %v)", got, err)
+	}
+}
+
+func TestScrolledSliceRequiresMenuFeatures(t *testing.T) {
+	// Ordinary terminal output ending with "❯ 2. Export" and "3. Webhooks"
+	// without scroll cues, checkboxes, or menu footer must be rejected.
+	plainOutput := strings.Join([]string{
+		"Output follows",
+		"❯ 2. Export",
+		"  3. Webhooks",
+	}, "\n")
+	if _, err := ResolveMenuDigitTarget("claude", plainOutput, []string{"2"}, "Export"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("plain output starting at 2 err = %v, want ErrMenuUnreadable", err)
+	}
+	sent := 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"claude",
+		plainOutput,
+		[]string{"2"},
+		"2. Export",
+		func(context.Context) (string, error) { return plainOutput, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuUnreadable) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor plain output starting at 2 = (err=%v, sent=%d), want (ErrMenuUnreadable, 0)", err, sent)
+	}
+
+	// Same rows with a real scroll cue and footer are accepted.
+	realScrolled := strings.Join([]string{
+		"Which option?",
+		"❯ 2. Export",
+		"  3. Webhooks",
+		"  ↑ 1 more line",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	if got, err := ResolveMenuDigitTarget("claude", realScrolled, []string{"2"}, "Export"); err != nil || got != "2. Export" {
+		t.Fatalf("scrolled menu with cue+footer = (%q, %v), want (2. Export, nil)", got, err)
+	}
+}
+
+func TestScrolledMultiSelectWithArrowMarkers(t *testing.T) {
+	rawBytes, err := os.ReadFile(filepath.Join("testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrolled := strings.Replace(
+		string(rawBytes),
+		"  ❯ 1. [✔] Search\n           Full-text search\n    2. ",
+		"  ❯ 2. ",
+		1,
+	)
+	scrolled = strings.Replace(scrolled, "    3. [✔] Webhooks", "  ↓ 3. [✔] Webhooks", 1)
+	if got, err := ResolveMenuDigitTarget("claude", scrolled, []string{"2"}, "Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("scrolled multi-select with ↓ marker digit 2 = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", scrolled, []string{"3"}, "Webhooks"); err != nil || got != "3. [✔] Webhooks" {
+		t.Fatalf("scrolled multi-select with ↓ marker digit 3 = (%q, %v), want (3. [✔] Webhooks, nil)", got, err)
+	}
+	// Also test leading ↑ marker on first visible option and ❯ ↓ on highlighted row (preserving column alignment).
+	withUp := strings.Replace(scrolled, "  ❯ 2. [ ] Export", "  ↑ 2. [ ] Export", 1)
+	withUp = strings.Replace(withUp, "  ↓ 3. [✔] Webhooks", "❯ ↓ 3. [✔] Webhooks", 1)
+	if got, err := ResolveMenuDigitTarget("claude", withUp, []string{"2"}, "Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("scrolled multi-select with ↑/❯↓ markers digit 2 = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+}
+
+func TestCodexWrappedPlanOptionDescriptions(t *testing.T) {
+	wrappedPlan := strings.Join([]string{
+		"Implement this plan?",
+		"› 1. Yes, implement this plan  Switch to Default",
+		"     and start coding.",
+		"  2. No, stay in Plan mode     Continue planning with",
+		"                               the model.",
+		"",
+		"enter select · esc back",
+	}, "\n")
+	if got, err := ResolveMenuDigitTarget("codex", wrappedPlan, []string{"1"}, "Yes, implement this plan Switch to Default and start coding."); err != nil || got != "1. Yes, implement this plan Switch to Default and start coding." {
+		t.Fatalf("codex wrapped plan digit 1 = (%q, %v)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", wrappedPlan, []string{"2"}, "No, stay in Plan mode Continue planning with the model."); err != nil || got != "2. No, stay in Plan mode Continue planning with the model." {
+		t.Fatalf("codex wrapped plan digit 2 = (%q, %v)", got, err)
+	}
+}
+
+func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-direct",
+		"ory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	wide := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-directory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+
+	wantTarget, err := ResolveMenuDigitTarget("agy", narrow, []string{"2"}, "Always allow /work/long-directory/bin/tool")
+	if err != nil {
+		t.Fatalf("initial ResolveMenuDigitTarget err = %v", err)
+	}
+	sent := 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"agy",
+		narrow,
+		[]string{"2"},
+		wantTarget,
+		func(context.Context) (string, error) { return wide, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuDigitFor agy narrow->wide reflow = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+
+	// Reflow must still reject if the command subject changed to a different path.
+	wideDifferentCmd := strings.Replace(wide, "/work/long-directory/bin/tool --check", "/work/other-directory/bin/tool --check", 1)
+	sent = 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"agy",
+		narrow,
+		[]string{"2"},
+		wantTarget,
+		func(context.Context) (string, error) { return wideDifferentCmd, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor agy changed command = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+
+	// Reflow uniqueness (Item 6 + 10): if live screen has both "New York" and "NewYork",
+	// re-read must refuse cross-matching.
+	ambigInit := "Choose city:\n› 1. New York\n  2. Boston\n\n1-2 to select · Esc to cancel\n"
+	ambigLive := "Choose city:\n› 1. New York\n  2. NewYork\n\n1-2 to select · Esc to cancel\n"
+	sent = 0
+	if err := PressMenuDigitFor(
+		context.Background(),
+		"agy",
+		ambigInit,
+		[]string{"2"},
+		"2. New York",
+		func(context.Context) (string, error) { return ambigLive, nil },
+		func(context.Context) error { sent++; return nil },
+	); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("PressMenuDigitFor ambiguous reflow = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
 	}
 }

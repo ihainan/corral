@@ -1891,7 +1891,7 @@ const (
 )
 
 func init() {
-	for c := '0'; c <= '9'; c++ {
+	for c := '1'; c <= '9'; c++ {
 		replyKeys[string(c)] = true
 	}
 }
@@ -2316,7 +2316,11 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !validReplyKeys(b.Keys) {
-			writeError(w, http.StatusBadRequest, "bad_request", "too many keys")
+			msg := "too many keys"
+			if convo.KeysHaveDigit(b.Keys) {
+				msg = "digit keys must be sent alone"
+			}
+			writeError(w, http.StatusBadRequest, "bad_request", msg)
 			return
 		}
 	default:
@@ -2513,7 +2517,12 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	}
 	_ = reader.Close()
-	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
+	if text == "" && convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
+		recordRefusal("pre_submit", "bad_request", 0, []byte(fullShown))
+		writeErrorExtra(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone", screen)
+		return
+	}
+	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys) || convo.IsMenuDigitKeys(keys)) {
 		var code, msg string
 		var ok bool
 		// Verify against the same full screen input whose digest was served to
@@ -2544,6 +2553,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			err = convo.PressMenuEnterFor(
 				ctx,
 				agentKind,
+				fullShown,
 				menuWant,
 				moved,
 				func(pctx context.Context) (string, error) {
@@ -2564,7 +2574,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					afterShown, _, _, rerr := paneScreenCutFor(pctx, reReader, pane, agyPane)
+					afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, agyPane)
 					reReader.Close()
 					if rerr != nil {
 						if moved && enterTyper != nil {
@@ -2573,7 +2583,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					return afterShown, nil
+					return afterFull, nil
 				},
 				func(pctx context.Context) error {
 					sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})
@@ -2611,6 +2621,48 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 				return
 			}
+		}
+	} else if convo.IsMenuDigitKeys(keys) {
+		// Re-read the live screen right before pressing a single digit key and
+		// verify the prompt subject, cursor state, and printed digit option
+		// still match fullShown/menuWant.
+		err = convo.PressMenuDigitFor(
+			ctx,
+			agentKind,
+			fullShown,
+			keys,
+			menuWant,
+			func(pctx context.Context) (string, error) {
+				reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+				if rerr != nil {
+					return "", convo.ErrMenuUnreadable
+				}
+				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, agyPane)
+				reReader.Close()
+				if rerr != nil {
+					return "", convo.ErrMenuUnreadable
+				}
+				return afterFull, nil
+			},
+			func(pctx context.Context) error {
+				return typer.SendKeys(pctx, pane, keys)
+			},
+		)
+		if errors.Is(err, convo.ErrMenuUnreadable) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+			return
+		}
+		if errors.Is(err, convo.ErrMenuChanged) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_changed", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+			return
 		}
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)

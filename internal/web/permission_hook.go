@@ -2898,6 +2898,7 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 			pane:            parentPane,
 			token:           tok,
 			keys:            map[string]bool{"1": true, "2": true},
+			choices:         map[string]string{"1": "Allow", "2": "Deny"},
 			taskEn:          who.taskEn,
 			taskZh:          who.taskZh,
 			ctxEn:           who.ctxEn,

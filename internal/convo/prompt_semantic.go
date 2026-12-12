@@ -364,6 +364,7 @@ type rawPromptRow struct {
 	extra    []string
 	checkbox bool
 	checked  bool
+	rawBox   string
 	selected bool
 	isSubmit bool
 	isChat   bool
@@ -507,6 +508,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 				extra:    extra,
 				checkbox: cb,
 				checked:  chk,
+				rawBox:   m[3],
 				selected: sel,
 				isChat:   isChat,
 			}}, rows...)
@@ -611,6 +613,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		return promptMenuBlock{}, false
 	}
 	numCount := 0
+	regularNonOwnCount := 0
+	cbCount := 0
+	hasChecked := false
 	selIdx := -1
 	hasCheckbox := false
 	hasOwnType := false
@@ -632,10 +637,15 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			return promptMenuBlock{}, false
 		}
 		if r.checkbox {
-			hasCheckbox = true
+			cbCount++
+			if r.checked {
+				hasChecked = true
+			}
 		}
 		if semOwnTypeRe.MatchString(r.label) {
 			hasOwnType = true
+		} else if !r.isChat {
+			regularNonOwnCount++
 		}
 		if r.isChat {
 			hasChat = true
@@ -643,6 +653,38 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	}
 	if numCount < 2 || selIdx < 0 {
 		return promptMenuBlock{}, false
+	}
+	// Only treat "[ ] " / "[✔] " as interactive checkboxes when the menu is
+	// actually a multi-select prompt (not a single-select menu whose literal
+	// option text happens to begin with "[ ] ").
+	hasSpaceToggle := false
+	for k := lastLine + 1; k < len(lines) && k <= lastLine+8; k++ {
+		if strings.Contains(strings.ToLower(stripBoxBorders(lines[k])), "space to toggle") {
+			hasSpaceToggle = true
+			break
+		}
+	}
+	hasAskTabAbove := false
+	for k := firstOptLine - 1; k >= floor && firstOptLine-k <= 20; k-- {
+		if isAskTabBarLine(stripBoxBorders(lines[k])) {
+			hasAskTabAbove = true
+			break
+		}
+	}
+	isCheckboxMenu := cbCount > 0 &&
+		(submitIdx >= 0 || hasSpaceToggle || (cbCount >= 2 && cbCount >= regularNonOwnCount && (hasChecked || hasAskTabAbove))) &&
+		(cbCount >= regularNonOwnCount || (cbCount >= 2 && (submitIdx >= 0 || hasSpaceToggle)))
+	if isCheckboxMenu {
+		hasCheckbox = true
+	} else if cbCount > 0 {
+		for i := range rows {
+			if rows[i].checkbox {
+				rows[i].label = "[" + rows[i].rawBox + "] " + rows[i].label
+				rows[i].checkbox = false
+				rows[i].checked = false
+				rows[i].rawBox = ""
+			}
+		}
 	}
 	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
 		return promptMenuBlock{}, false

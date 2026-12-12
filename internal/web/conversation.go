@@ -7693,6 +7693,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	ended.Add(1)
 	gate := ""
 	menuWant := ""
+	initialReplyScreen := ""
 	semLogPath := ""
 	semPromptKind := ""
 	semPromptTool := ""
@@ -7786,6 +7787,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
+					ended.Done()
+					reason = "bad_request"
+					writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
+					return
+				}
 				if keysHasEnter(b.Keys) {
 					wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
 					if rerr != nil || wantTarget == "" {
@@ -7795,6 +7802,14 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						return
 					}
 					menuWant = wantTarget
+				} else if convo.IsMenuDigitKeys(b.Keys) {
+					wantTarget, rerr := convo.ResolveSemanticDigitTarget(semEntry.sem, b.Keys, b.Choice)
+					if rerr != nil || wantTarget == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
 				}
 				semInstanceID = instID
 				semLogPath = logPath
@@ -7966,10 +7981,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 			}
 			replyGateForLog = gate
-			// Any approval/choice-menu Enter reply (and every Devin reply) resolves
-			// the exact expected target (name + scope) from the live screen so every
+			// Any approval/choice-menu Enter reply, single-digit reply, or Devin
+			// reply verifies the live screen before sending keys; Enter/Devin
+			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
+			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -7991,7 +8007,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
 				}
-				if front.agent == "claude" && !b.Fill {
+				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
 						checkSem := liveSem
 						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
@@ -8019,15 +8035,20 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						return
 					}
 				}
+				initialReplyScreen = string(res.Out)
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 				if !ok {
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
 					ended.Done()
 					reason = code
-					writeError(w, http.StatusConflict, code, msg)
+					status := http.StatusConflict
+					if code == "bad_request" {
+						status = http.StatusBadRequest
+					}
+					writeError(w, status, code, msg)
 					return
 				}
-				if wantTarget != "" {
+				if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}
@@ -8042,7 +8063,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && keysHasEnter(b.Keys) && verifiedInstance {
+			if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && verifiedInstance {
 				expectedInstID := semInstanceID
 				expectedContentHash := verifiedLiveContentHash
 				expectedCachedSem := cachedSem
@@ -8508,6 +8529,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			What:              what,
 			Agent:             front.agent,
 			MenuWant:          menuWant,
+			InitialScreen:     initialReplyScreen,
 			LogPath:           semLogPath,
 			PromptKind:        semPromptKind,
 			PromptTool:        semPromptTool,
