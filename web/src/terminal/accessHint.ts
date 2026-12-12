@@ -454,6 +454,41 @@ export function canCreateAgentInSessions(sessions: { persistence?: string }[]): 
   return sessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux')
 }
 
+export interface EmptyHostLike {
+  id: number
+  capabilities?: { herdr?: string } | null
+}
+
+// Hosts that already have herdr installed and can open a herdr session directly.
+export function pickHerdrReadyHosts<H extends EmptyHostLike>(hosts: readonly H[]): H[] {
+  return hosts.filter((h) => h.capabilities?.herdr === 'installed')
+}
+
+// Picks a host that still needs herdr installed. Never returns a host where
+// herdr is already confirmed installed, so empty states never push "Install
+// herdr" when all hosts already have it.
+export function pickInstallHerdrTarget<H extends EmptyHostLike>(
+  hosts: readonly H[],
+  sessions?: readonly { host_id?: number }[] | null,
+): H | null {
+  if (!hosts.length) return null
+  const needInstall = hosts.filter((h) => h.capabilities?.herdr !== 'installed')
+  if (!needInstall.length) return null
+  const plainHostIds = [...new Set((sessions ?? []).map((x) => x.host_id ?? 0).filter((id) => id > 0))]
+  if (plainHostIds.length === 1) {
+    const found = needInstall.find((h) => h.id === plainHostIds[0])
+    if (found) return found
+  }
+  return needInstall[0] ?? null
+}
+
+// Unique positive host IDs from plain-terminal sessions, in order of appearance.
+export function pickPlainSessionHostIds(
+  sessions?: readonly { host_id?: number; persistence?: string }[] | null,
+): number[] {
+  return [...new Set((sessions ?? []).map((x) => x.host_id ?? 0).filter((id) => id > 0))]
+}
+
 export function agentsEmptyMessageKey(kind: AgentsEmptyKind): 'agents.chatNone' | 'agents.plainOnly' | 'agents.noneInMux' {
   switch (kind) {
     case 'plain_only':

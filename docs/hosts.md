@@ -30,7 +30,7 @@ Corral does not require software to be pre-installed on target hosts for basic S
 Corral uses `python3 -I` (isolated mode) with Python's standard-library `sqlite3` module in read-only mode (`?mode=ro`) on Linux target hosts for several agent workbench features:
 
 - **OpenCode and Devin CLI conversations**: Required to query their SQLite session databases. If `python3` is missing on the host, Corral reports `no_reader` and cannot render OpenCode or Devin conversations.
-- **Session lists, metadata, and search**: Used to list and search past sessions across Codex, Antigravity CLI, OpenCode, and Devin; read Antigravity pane titles and database errors; read Devin model and quota caches; read OpenCode default model configuration; and inspect Codex pane metadata.
+- **Session lists, metadata, and search**: Used to list and search past sessions across Codex, Antigravity CLI, OpenCode, and Devin; read Antigravity pane titles and database errors; read Devin model and quota caches; read OpenCode default model configuration; and inspect Codex pane metadata. If `python3` is missing on the host, history search returns `no_python3` with install guidance instead of an empty list, and SQLite or `sqlite3`-module errors are surfaced as per-agent warnings.
 - **Claude Code, Codex, Antigravity CLI, and Pi logs**: Primary conversation logs are JSONL files read over SFTP/exec (or via `corrald`). Installing `python3` (and `python3-sqlite3` on distributions that package it separately) is recommended on all Linux hosts running coding agents.
 
 ### Optional Host Helper Daemon (`corrald`)

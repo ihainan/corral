@@ -8,7 +8,7 @@ import { resolveComposerSendTips, resolveComposerStopPlacement } from '../termin
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
-import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
+import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds } from '../terminal/accessHint'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
@@ -17,7 +17,7 @@ import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, copyText, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
+import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
@@ -34,7 +34,7 @@ import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
-import { NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -66,7 +66,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
-import { isTodoRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
+import { isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
@@ -153,7 +153,7 @@ import {
   type SplitDirection,
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
-import { resolveProvisionalEntry, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { findArrivingEntry, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
@@ -825,6 +825,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
+  const [hostPickerMode, setHostPickerMode] = useState<'reopen' | 'herdr' | null>(null)
   const reopenConnect = useConnect((s) => {
     if (s.persistence === 'tmux' || s.persistence === 'herdr') {
       readSessionsNow()
@@ -833,19 +834,28 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       navigate('/t/' + s.id)
     }
   })
-  const reopenPlainHost = async () => {
-    if (reopening || reopenConnect.busyHost !== null || !sessions) return
-    const hostIds = [...new Set(sessions.map((x) => x.host_id).filter((id) => id > 0))]
-    if (hostIds.length !== 1) return navigate('/')
+  const connectHostById = async (hostId: number, mode: 'reopen' | 'herdr') => {
+    if (reopening || reopenConnect.busyHost !== null) return
     setReopening(true)
     try {
-      const h = await api<Host>('GET', '/api/hosts/' + hostIds[0])
-      reopenConnect.connect(h)
-    } catch {
-      navigate('/')
+      const h = await api<Host>('GET', '/api/hosts/' + hostId)
+      setHostPickerMode(null)
+      reopenConnect.connect(h, mode === 'herdr' ? { kind: 'herdr_new' } : undefined)
+    } catch (e) {
+      toast(t('agents.reopenFailed', { why: errorText(e) }), true)
     } finally {
       setReopening(false)
     }
+  }
+  const reopenPlainHost = async () => {
+    if (reopening || reopenConnect.busyHost !== null || !sessions) return
+    const hostIds = pickPlainSessionHostIds(sessions)
+    if (hostIds.length === 0) return navigate('/')
+    if (hostIds.length > 1) {
+      setHostPickerMode('reopen')
+      return
+    }
+    await connectHostById(hostIds[0], 'reopen')
   }
   const hasMuxSession = !!sessions && canCreateAgentInSessions(sessions)
   const needsEmptyHosts = entries.length === 0 || !hasMuxSession
@@ -861,14 +871,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       alive = false
     }
   }, [active, sessions === null, needsEmptyHosts])
-  const pickInstallHerdrTarget = (): Host | null => {
-    if (!emptyHosts.length) return null
-    const plainHostIds = [...new Set((sessions ?? []).map((x) => x.host_id).filter((id) => id > 0))]
-    if (plainHostIds.length === 1) {
-      const found = emptyHosts.find((h) => h.id === plainHostIds[0])
-      if (found) return found
+  const herdrReadyHosts = useMemo(() => pickHerdrReadyHosts(emptyHosts), [emptyHosts])
+  const installHerdrTarget = useMemo(() => pickInstallHerdrTarget(emptyHosts, sessions), [emptyHosts, sessions])
+  const openHerdrOnReadyHost = () => {
+    if (reopening || reopenConnect.busyHost !== null || !herdrReadyHosts.length) return
+    if (herdrReadyHosts.length === 1) {
+      reopenConnect.connect(herdrReadyHosts[0], { kind: 'herdr_new' })
+      return
     }
-    return emptyHosts.find((h) => h.capabilities?.herdr !== 'installed') ?? emptyHosts[0] ?? null
+    setHostPickerMode('herdr')
   }
   useEffect(() => {
     const on = () => {
@@ -1212,6 +1223,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       key,
       until: Date.now() + 30000,
       openInSplit,
+      parentKey: openInSplit ? cur?.key : undefined,
       kind: meta?.kind,
       label: meta?.label,
       dir: meta?.dir,
@@ -1226,13 +1238,51 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   useEffect(() => {
     if (!arriving) return
-    const e = entries.find((x) => x.key === arriving.key)
+    const e = findArrivingEntry(entries, arriving)
     if (e) {
+      if (e.key !== arriving.key) {
+        const oldBase = 'agents ' + arriving.key
+        const oldPane = e.pane ? oldBase + ' ' + e.pane : ''
+        const newBase = 'agents ' + e.key
+        const newPane = e.pane ? newBase + ' ' + e.pane : ''
+        const carried = getDraft(oldBase) || (oldPane ? getDraft(oldPane) : '')
+        if (carried && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
+          keepDraft(newBase, carried)
+          if (getDraft(oldBase)) keepDraft(oldBase, '')
+          if (oldPane && getDraft(oldPane)) keepDraft(oldPane, '')
+        }
+        const upgraded = mapWorkspaceTabs(workspaceRef.current, (tab) =>
+          tab.key === arriving.key ? { ...tab, key: e.key, s: e.s.id, pane: e.pane } : tab,
+        )
+        if (upgraded.changed) putWorkspace(upgraded.state)
+      }
+      const focusedKey = stack ? (pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
+      const autoFocus = shouldAutoFocusArriving({
+        arrivingKey: arriving.key,
+        openInSplit: arriving.openInSplit,
+        parentKey: arriving.parentKey,
+        focusedKey,
+        onPhoneList: stack && screen === 'list',
+      })
       const asSplit = arriving.openInSplit && canSplit && cur && cur.key !== e.key
+      const arrivedName =
+        arriving.label ||
+        e.row?.ws ||
+        (e.row ? paneName(e.row.a, e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined) : '') ||
+        e.row?.a.agent ||
+        arriving.kind ||
+        e.s.host_name
       setArriving(null)
+      if (!autoFocus) {
+        toast(t('newAgent.arrivedToast', { name: arrivedName }), false, {
+          label: t('newAgent.arrivedGo'),
+          run: () => choose(e, 'tab'),
+        })
+        return
+      }
       if (asSplit) {
         openSplit(e)
-      } else if (cur?.key !== e.key) {
+      } else if (cur?.key !== e.key || e.key !== arriving.key) {
         choose(e, 'tab')
       }
       return
@@ -2319,19 +2369,36 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   {t('agents.reopenMux')}
                 </button>
               )}
-              {!canNew && pickInstallHerdrTarget() && (
+              {!canNew && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={reopening || reopenConnect.busyHost !== null}
+                  onClick={() => openHerdrOnReadyHost()}
+                >
+                  {t('agents.openHerdr')}
+                </button>
+              )}
+              {!canNew && (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) && installHerdrTarget && (
                 <button
                   type="button"
                   className={emptyKind === 'plain_only' ? 'btn' : 'btn btn-primary'}
-                  onClick={() => {
-                    const target = pickInstallHerdrTarget()
-                    if (target) setInstallHerdrHost(target)
-                  }}
+                  onClick={() => setInstallHerdrHost(installHerdrTarget)}
                 >
                   {t('agents.installHerdr')}
                 </button>
               )}
-              <button type="button" className={canNew || emptyKind === 'plain_only' || !!pickInstallHerdrTarget() ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
+              <button
+                type="button"
+                className={
+                  canNew ||
+                  emptyKind === 'plain_only' ||
+                  (emptyKind === 'none' && (herdrReadyHosts.length > 0 || !!installHerdrTarget))
+                    ? 'btn btn-ghost'
+                    : 'btn btn-primary'
+                }
+                onClick={() => navigate('/')}
+              >
                 {t('agents.toHosts')}
               </button>
             </div>
@@ -2487,7 +2554,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving((a) => a && { ...a, late: false, until: Date.now() + 30000 })}>
                 {t('newAgent.again')}
               </button>
-              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => navigate(buildTerminalUrlFromChat(arriving.s.id, { pane: arriving.pane, isHerdr: true, returnTo: '/agents' }))}>
+              <button type="button" className="link-btn agents-chat-stale-act" onClick={() => navigate(buildTerminalUrlFromChat(arriving.s.id, { pane: arriving.pane, isHerdr: arriving.s.persistence === 'herdr', returnTo: '/agents' }))}>
                 {t('convo.showTerminal')}
               </button>
               <button type="button" className="link-btn agents-chat-stale-act" onClick={() => setArriving(null)}>
@@ -2773,6 +2840,44 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setNewAgent(false)}
         />
       )}
+      {hostPickerMode && (() => {
+        const pickerHosts =
+          hostPickerMode === 'herdr'
+            ? herdrReadyHosts.map((h) => ({ id: h.id, name: h.name, sub: `${h.username}@${h.address}` }))
+            : pickPlainSessionHostIds(sessions).map((id) => {
+                const h = emptyHosts.find((x) => x.id === id)
+                const fallbackName = sessions?.find((s) => s.host_id === id)?.host_name || `#${id}`
+                return { id, name: h?.name || fallbackName, sub: h ? `${h.username}@${h.address}` : '' }
+              })
+        return (
+          <Dialog
+            title={t(hostPickerMode === 'herdr' ? 'agents.pickHerdrHostTitle' : 'agents.pickReopenHostTitle')}
+            onClose={() => !reopening && setHostPickerMode(null)}
+            busy={reopening}
+          >
+            <p className="hint">{t(hostPickerMode === 'herdr' ? 'agents.pickHerdrHostHint' : 'agents.pickReopenHostHint')}</p>
+            <div className="agents-host-picker-list" role="list">
+              {pickerHosts.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="agents-host-picker-row"
+                  disabled={reopening || reopenConnect.busyHost !== null}
+                  onClick={() => void connectHostById(item.id, hostPickerMode)}
+                >
+                  <span className="agents-host-picker-name">{item.name}</span>
+                  {item.sub && <span className="agents-host-picker-sub">{item.sub}</span>}
+                </button>
+              ))}
+            </div>
+            <div className="dialog-actions">
+              <button type="button" className="btn" disabled={reopening} onClick={() => setHostPickerMode(null)}>
+                {t('common.cancel')}
+              </button>
+            </div>
+          </Dialog>
+        )
+      })()}
       {installHerdrHost && (
         <HerdrInstallDialog
           hostId={installHerdrHost.id}
@@ -4519,7 +4624,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     upAbort.current?.abort() // (what goes up has its path for the agent before)
     setUps([])
     // (Its pane first known: what was typed before was for it.)
-    if (was === baseKey && !getDraft(draftKey)) {
+    if (draftKey !== baseKey && !getDraft(draftKey) && getDraft(baseKey)) {
+      keepDraft(draftKey, getDraft(baseKey))
+      keepDraft(baseKey, '')
+    } else if (was === baseKey && !getDraft(draftKey)) {
       keepDraft(draftKey, getDraft(was))
       keepDraft(was, '')
     }
@@ -7024,12 +7132,18 @@ function PhoneList({
   // conversation shows it. 11-13: before, a list of its own (a line under
   // every row, the state said twice beside each, a coloured count over
   // them, no groups) that the person found ugly beside the side list.
-  // Over it, the way to a new agent and "waiting on me" only.
-  const [mine, setMineState] = useState(() => local.get(ONLY_MINE) === '1')
-  const setMine = (v: boolean) => {
-    setMineState(v)
+  // Over it, the way to a new agent and "waiting on me" / "unseen done" filters.
+  type PhoneFilter = 'all' | 'waiting' | 'unseen'
+  const [phoneFilter, setPhoneFilterState] = useState<PhoneFilter>(() => {
+    const raw = local.get(ONLY_MINE)
+    if (raw === '1' || raw === 'waiting') return 'waiting'
+    if (raw === 'unseen') return 'unseen'
+    return 'all'
+  })
+  const setPhoneFilter = (v: PhoneFilter) => {
+    setPhoneFilterState(v)
     try {
-      local.set(ONLY_MINE, v ? '1' : '0')
+      local.set(ONLY_MINE, v === 'waiting' ? '1' : v === 'unseen' ? 'unseen' : '0')
     } catch {
       /* not kept */
     }
@@ -7057,12 +7171,12 @@ function PhoneList({
     [entries, all, pins, keptConvoVer, wtCacheVer, lang],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
-  const mineRows = useMemo(
-    () => rows.filter((r) => isTodoRow(r, liveKeys)),
-    [rows, liveKeys],
-  )
-  const shown = mine ? mineRows : rows
-  const mineCount = mineRows.length
+  const waitingRows = useMemo(() => rows.filter((r) => isWaitingForUserRow(r)), [rows])
+  const unseenRows = useMemo(() => rows.filter((r) => isUnseenDoneRow(r, liveKeys)), [rows, liveKeys])
+  const shown = phoneFilter === 'waiting' ? waitingRows : phoneFilter === 'unseen' ? unseenRows : rows
+  const waitingCount = waitingRows.length
+  const unseenCount = unseenRows.length
+  const hasAnyAgent = useMemo(() => entries.some((e) => !!e.row), [entries])
   // (Back from a conversation: where it was scrolled to.)
   const box = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -7074,7 +7188,15 @@ function PhoneList({
   }, [])
   return (
     <div className="agents-list agents-phone" ref={box}>
-      {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of aligned controls.) */}
+      {!hasAnyAgent && (
+        <div className="agents-phone-no-agents">
+          <p>{t('agents.noneInMux')}</p>
+          <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
+            {t('newAgent.title')}
+          </button>
+        </div>
+      )}
+      {/* (Its toolbar as the side list's: search, "waiting on me", "unseen done", the order, new — one row of aligned controls.) */}
       <AgentList
         rows={shown}
         menus
@@ -7085,17 +7207,30 @@ function PhoneList({
         showNew
         showSearch={rows.length > SEARCH_FROM}
         tools={
-          <button
-            type="button"
-            className={'agents-phone-mine' + (mine ? ' is-on' : '')}
-            aria-pressed={mine}
-            aria-label={t('agents.onlyMineAria', { n: mineCount })}
-            onClick={() => setMine(!mine)}
-          >
-            {mineCount > 0 ? t('agents.onlyMineCount', { n: mineCount }) : t('agents.onlyMine')}
-          </button>
+          <>
+            <button
+              type="button"
+              className={'agents-phone-mine' + (phoneFilter === 'waiting' ? ' is-on' : '')}
+              aria-pressed={phoneFilter === 'waiting'}
+              aria-label={t('agents.onlyMineAria', { n: waitingCount })}
+              onClick={() => setPhoneFilter(phoneFilter === 'waiting' ? 'all' : 'waiting')}
+            >
+              {waitingCount > 0 ? t('agents.onlyMineCount', { n: waitingCount }) : t('agents.onlyMine')}
+            </button>
+            {(unseenCount > 0 || phoneFilter === 'unseen') && (
+              <button
+                type="button"
+                className={'agents-phone-mine' + (phoneFilter === 'unseen' ? ' is-on' : '')}
+                aria-pressed={phoneFilter === 'unseen'}
+                aria-label={t('agents.unseenAria', { n: unseenCount })}
+                onClick={() => setPhoneFilter(phoneFilter === 'unseen' ? 'all' : 'unseen')}
+              >
+                {unseenCount > 0 ? t('agents.unseenCount', { n: unseenCount }) : t('agents.unseen')}
+              </button>
+            )}
+          </>
         }
-        empty={<p className="agents-list-none">{t('agents.noneMine')}</p>}
+        empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
       />
     </div>
   )
