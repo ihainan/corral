@@ -20,10 +20,28 @@ export function isServerRoute(to: string): boolean {
 
 const listeners = new Set<() => void>()
 
+// Optional in-app leave guards (e.g., full-page Settings forms with unsaved edits).
+// Returning true intercepts the navigation and takes responsibility for calling proceed().
+type NavGuard = (to: string, proceed: () => void) => boolean
+const navGuards = new Set<NavGuard>()
+
+export function registerNavGuard(guard: NavGuard): () => void {
+  navGuards.add(guard)
+  return () => {
+    navGuards.delete(guard)
+  }
+}
+
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
-export function navigate(to: string, replace = false, state: unknown = null) {
+export function navigate(to: string, replace = false, state: unknown = null, bypassGuard = false) {
   if (to === location.pathname + location.search) return
+  if (!replace && !bypassGuard && navGuards.size > 0) {
+    const proceed = () => navigate(to, replace, state, true)
+    for (const guard of navGuards) {
+      if (guard(to, proceed)) return
+    }
+  }
   if (replace) history.replaceState(state, '', to)
   else history.pushState(state, '', to)
   listeners.forEach((l) => l())

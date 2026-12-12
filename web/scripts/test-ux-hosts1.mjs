@@ -340,14 +340,16 @@ const appCss = readSrc('../src/styles/app.css')
     keyId: 5,
     keyName: 'prod-key',
     hosts: [
-      { name: 'h1', auth: 'key', credential_id: 5 },
-      { name: 'h2', auth: 'key', credential_id: 5 },
+      { id: 1, name: 'h1', auth: 'key', credential_id: 5 },
+      { id: 2, name: 'h2', auth: 'key', credential_id: 5 },
     ],
     tr: (k, p) => i18nMod.t(k, p),
   })
-  assert.equal(used.title, '删除密钥「prod-key」？')
+  assert.equal(used.title, '无法删除密钥「prod-key」')
+  assert.equal(used.blocked, true)
   assert.equal(used.usedCount, 2)
-  assert.match(used.body, /2 台主机.*h1、h2.*无法登录/)
+  assert.equal(used.usedHosts.length, 2)
+  assert.match(used.body, /2 台主机.*h1、h2.*更换后再删除/)
 
   const unknown = pageText.buildDeleteKeyConfirm({
     keyId: 5,
@@ -356,7 +358,8 @@ const appCss = readSrc('../src/styles/app.css')
     tr: (k, p) => i18nMod.t(k, p),
   })
   assert.equal(unknown.usedCount, null)
-  assert.match(unknown.body, /无法登录/)
+  assert.equal(unknown.blocked, false)
+  assert.match(unknown.body, /阻止删除/)
 
   assert.match(keysSrc, /className="hosts-page keys-page"/)
   assert.match(keysSrc, /buildDeleteKeyConfirm/)

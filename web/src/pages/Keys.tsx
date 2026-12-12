@@ -57,6 +57,37 @@ export function KeysPage() {
           hosts: hostsFailed ? null : hosts,
           tr: (key, params) => t(key, params),
         })
+        if (msg.blocked) {
+          setDialog(
+            <Dialog
+              title={msg.title}
+              onClose={() => setDialog(null)}
+              icon={<KeyRound size={18} />}
+              tone="warn"
+            >
+              <p className="lead">
+                {t(msg.usedHosts.length === 1 ? 'keys.deleteBlockedBodyOne' : 'keys.deleteBlockedBody', {
+                  n: msg.usedHosts.length,
+                })}
+              </p>
+              <ul className="keys-used-links keys-blocked-list">
+                {msg.usedHosts.map((h) => (
+                  <li key={h.id}>
+                    <AppLink href={`/hosts/${h.id}/edit`} onClick={() => setDialog(null)}>
+                      {h.name}
+                    </AppLink>
+                  </li>
+                ))}
+              </ul>
+              <div className="dialog-actions">
+                <button type="button" className="btn btn-primary" onClick={() => setDialog(null)}>
+                  {t('common.close')}
+                </button>
+              </div>
+            </Dialog>,
+          )
+          return
+        }
         setDialog(
           <Confirm
             title={msg.title}

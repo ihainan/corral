@@ -133,21 +133,29 @@ export function clearFieldErrors(
   return next
 }
 
-// Build the delete-key confirmation title and impact body (085).
-export function buildDeleteKeyConfirm(opts: {
+// Widening a forwarded port's access scope to all signed-in users requires confirmation (D35).
+export function needsPortShareConfirm(currentSharing: string, nextSharing: string): boolean {
+  return currentSharing !== 'users' && nextSharing === 'users'
+}
+
+// Build the delete-key confirmation or blocked-in-use state (085 / D37).
+// Backend always rejects deleting a key referenced by any host (409 in_use),
+// so when hosts are known and referencing this key, mark blocked=true instead
+// of offering a destructive confirmation that would inevitably fail.
+export function buildDeleteKeyConfirm<H extends { id?: number; name: string; auth: string; credential_id: number | null }>(opts: {
   keyId: number
   keyName: string
-  hosts: { name: string; auth: string; credential_id: number | null }[] | null
+  hosts: H[] | null
   tr: (key: I18nKey, params?: Record<string, string | number>) => string
-}): { title: string; body: string; usedCount: number | null } {
+}): { title: string; body: string; usedCount: number | null; blocked: boolean; usedHosts: H[] } {
   const { keyId, keyName, hosts, tr } = opts
   const title = tr('keys.deleteTitle', { name: keyName })
   if (hosts === null) {
-    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null }
+    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null, blocked: false, usedHosts: [] }
   }
   const used = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
   if (used.length === 0) {
-    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0 }
+    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0, blocked: false, usedHosts: [] }
   }
   const preview = used.slice(0, 3).map((h) => h.name)
   const previewText = formatList(preview)
@@ -156,12 +164,14 @@ export function buildDeleteKeyConfirm(opts: {
       ? tr('keys.deleteHostListMore', { hosts: previewText, n: used.length })
       : previewText
   return {
-    title,
+    title: tr('keys.deleteBlockedTitle', { name: keyName }),
     body: tr(used.length === 1 ? 'keys.deleteBodyUsedOne' : 'keys.deleteBodyUsed', {
       n: used.length,
       hosts: hostList,
     }),
     usedCount: used.length,
+    blocked: true,
+    usedHosts: used,
   }
 }
 

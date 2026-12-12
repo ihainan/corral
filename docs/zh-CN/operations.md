@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:623f1ebe5676 -->
+<!-- i18n-source: docs/operations.md sha256:b4d5c730b57a -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -22,7 +22,7 @@ Corral 在 SQLite 中对所有敏感数据实施信封加密：
 - SSH 私钥、私钥口令与密码（`credentials`）
 - 两步验证器密钥（`totp`）
 - 个人辅助模型 API 密钥（`translate`）与语音识别 API 密钥（`speech`）
-- 通过**管理 → 系统设置**保存的组织级辅助模型与语音识别 API 密钥（`system_secrets`）
+- 通过**设置 → 系统设置**保存的组织级辅助模型与语音识别 API 密钥（`system_secrets`）
 
 每条密文均使用随机生成的 32 字节 AES-256-GCM 数据加密密钥（DEK）加密，而 DEK 则由 `CORRAL_MASTER_KEY`（32 字节，Base64 编码）连同行级关联数据及 `key_id`（`SHA-256("corral-master-key-id:" || key)[:6]`）共同封装。
 

@@ -63,6 +63,10 @@ export type SettingDraftMap = Record<string, SettingDraftValue>
 export const SETTING_GROUP_ORDER = ['aux_llm', 'speech', 'storage', 'sessions', 'security', 'features'] as const
 export type SettingGroupKey = (typeof SETTING_GROUP_ORDER)[number]
 
+export function isSystemSettingGroup(v: string | null | undefined): v is SettingGroupKey {
+  return Boolean(v && (SETTING_GROUP_ORDER as readonly string[]).includes(v))
+}
+
 const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
   aux_llm: [
     'aux_llm_base_url',
@@ -782,6 +786,71 @@ export function collectPageSettingsChanges(
     draft,
     pendingResets,
   )
+}
+
+export function collectGroupSettingsChanges(
+  items: AdminSettingItem[],
+  group: SettingGroupKey,
+  draft: SettingDraftMap,
+  pendingResets?: ReadonlySet<string>,
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+  dirtyKeys: string[]
+  resetKeys: string[]
+} {
+  return collectPageSettingsChanges(
+    items.filter((x) => normalizeSettingGroup(x) === group),
+    draft,
+    pendingResets,
+  )
+}
+
+export function formatSystemGroupSummary(opts: {
+  group: SettingGroupKey
+  items: AdminSettingItem[]
+  securityPolicy?: { require_totp?: boolean; forbid_saved_password?: boolean } | null
+  speechProvider?: string
+}): string {
+  const byKey = new Map(opts.items.map((x) => [x.key, x]))
+  switch (opts.group) {
+    case 'aux_llm': {
+      const baseUrl = String(byKey.get('aux_llm_base_url')?.value ?? '').trim()
+      const model = String(byKey.get('aux_llm_model')?.value ?? '').trim()
+      if (!baseUrl || !model) return t('admin.sysSettings.summary.unconfigured')
+      return `${t('admin.sysSettings.summary.connected')} · ${model}`
+    }
+    case 'speech': {
+      const baseUrl = String(byKey.get('speech_base_url')?.value ?? '').trim()
+      const model = String(byKey.get('speech_model')?.value ?? '').trim()
+      if (!baseUrl || !model) return t('admin.sysSettings.summary.unconfigured')
+      if (opts.speechProvider) return `${opts.speechProvider} · ${t('admin.sysSettings.summary.enabled')}`
+      return `${t('admin.sysSettings.summary.connected')} · ${model}`
+    }
+    case 'storage': {
+      const recOn = Boolean(byKey.get('recording')?.value)
+      if (!recOn) return t('admin.sysSettings.summary.recordingOff')
+      const days = Number(byKey.get('recording_days')?.value ?? 30)
+      return t('admin.sysSettings.summary.recordingDays', { days })
+    }
+    case 'sessions': {
+      const maxItem = byKey.get('max_sessions_per_user')
+      if (!maxItem) return ''
+      return t('admin.sysSettings.summary.maxSessions', { n: Number(maxItem.value) })
+    }
+    case 'security': {
+      const parts: string[] = []
+      if (opts.securityPolicy?.require_totp) parts.push(t('admin.sysSettings.summary.requireTotp'))
+      if (opts.securityPolicy?.forbid_saved_password) parts.push(t('admin.sysSettings.summary.forbidPw'))
+      return parts.join(' · ')
+    }
+    case 'features': {
+      const parts: string[] = []
+      if (Boolean(byKey.get('code_server')?.value)) parts.push(t('admin.sysSettings.summary.codeServer'))
+      if (Boolean(byKey.get('corrald_enabled')?.value)) parts.push(t('admin.sysSettings.summary.corrald'))
+      return parts.join(' · ')
+    }
+  }
 }
 
 export interface PendingSettingChangeSummary {

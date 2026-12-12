@@ -243,8 +243,12 @@ export function ForbidPasswordConfirmDialog({
 // preserves the saved-password impact confirmation dialog.
 export function SecurityPolicyRows({
   onDialog,
+  onOpenAccount,
+  onPolicyChange,
 }: {
   onDialog: (node: React.ReactNode) => void
+  onOpenAccount?: () => void
+  onPolicyChange?: (policy: AdminSecurityPolicy) => void
 }) {
   const { patchBoot } = useSession()
   const toast = useToast()
@@ -257,13 +261,14 @@ export function SecurityPolicyRows({
     return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
       .then((p) => {
         setPolicy(p)
+        onPolicyChange?.(p)
         return p
       })
       .catch(() => {
         setFailed(true)
         return null
       })
-  }, [])
+  }, [onPolicyChange])
 
   useEffect(() => {
     void load()
@@ -279,6 +284,7 @@ export function SecurityPolicyRows({
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
       setPolicy(updated)
+      onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
@@ -295,6 +301,7 @@ export function SecurityPolicyRows({
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
         setPolicy(updated)
+        onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
@@ -316,6 +323,7 @@ export function SecurityPolicyRows({
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
           setPolicy(updated)
+          onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
           toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
@@ -359,7 +367,20 @@ export function SecurityPolicyRows({
             {!policy.require_totp && !policy.current_admin_can_require_totp && (
               <span className="admin-security-warn" role="status">
                 <span>{t('admin.security.requireTotpSelfNeed')}</span>{' '}
-                <AppLink className="link-btn admin-security-link" href="/settings/account">
+                <AppLink
+                  className="link-btn admin-security-link"
+                  href="/settings/account"
+                  onClick={
+                    onOpenAccount
+                      ? (e) => {
+                          if (!e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                            e.preventDefault()
+                            onOpenAccount()
+                          }
+                        }
+                      : undefined
+                  }
+                >
                   {t('admin.security.requireTotpOpenSettings')}
                 </AppLink>
               </span>
@@ -383,9 +404,11 @@ export function SecurityPolicyRows({
 export function SecurityPolicyPanel({
   desk,
   onDialog,
+  onPolicyChange,
 }: {
   desk?: boolean
   onDialog: (node: React.ReactNode) => void
+  onPolicyChange?: (policy: AdminSecurityPolicy) => void
 }) {
   const { patchBoot } = useSession()
   const toast = useToast()
@@ -420,6 +443,7 @@ export function SecurityPolicyPanel({
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
       setPolicy(updated)
+      onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
@@ -436,6 +460,7 @@ export function SecurityPolicyPanel({
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
         setPolicy(updated)
+        onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
@@ -458,6 +483,7 @@ export function SecurityPolicyPanel({
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
           setPolicy(updated)
+          onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
           toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))

@@ -580,7 +580,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 title: t('palette.adminSettings'),
                 shortcut: railShortcut.sysconf,
                 keywords: 'admin system settings config 管理 系统设置',
-                go: go(() => navigate('/admin/settings')),
+                go: go(() => openSettingsModal('sysconf')),
               },
             ] as Item[])
           : []),

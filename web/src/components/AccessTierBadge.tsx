@@ -4,6 +4,7 @@ import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type Ho
 import { useSession } from '../app'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
+import { openSettingsModal } from '../pages/Settings'
 import { usePrefs } from '../prefs'
 import { AppLink } from './AppLink'
 import { copyText, Dialog, useToast } from './ui'
@@ -784,7 +785,11 @@ export function HostCapabilitiesSection({
               </span>
             </label>
             {prefs.installHints === 'never' && (
-              <button type="button" className="btn host-caps-settings-btn" onClick={() => navigate('/settings')}>
+              <button
+                type="button"
+                className="btn host-caps-settings-btn"
+                onClick={() => openSettingsModal('notifications', 'advanced', 'installHints')}
+              >
                 {t('hostCaps.openSettings')}
               </button>
             )}

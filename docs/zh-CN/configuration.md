@@ -1,9 +1,9 @@
-<!-- i18n-source: docs/configuration.md sha256:cc07f8b0d436 -->
+<!-- i18n-source: docs/configuration.md sha256:6c60270a81f6 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
 
-本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**管理 → 系统设置**中的对应配置项。
+本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**设置 → 系统设置**中的对应配置项。
 
 启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。
 
@@ -12,7 +12,7 @@
 Corral 按严格优先级解析可配置的运行时选项：
 
 1. **环境变量**（`env`）——最高优先级。
-2. **数据库覆盖值**（`db`）——由管理员在**管理 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
+2. **数据库覆盖值**（`db`）——由管理员在**设置 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
 3. **内置默认值**（`default`）——既无环境变量也无数据库覆盖值时的回退值。
 
 当映射到系统设置项的环境变量在启动时被设为非空值时，Corral 会将该项标记为已锁定（`env_override`）：
@@ -21,7 +21,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 - 环境变量存在期间，此前保存在数据库中的覆盖值会被忽略；移除该环境变量并重启网关后，将恢复使用数据库值（若未保存则恢复内置默认值）。
 - **反向布尔映射（`CORRAL_CORRALD_DISABLED`）**：将 `CORRAL_CORRALD_DISABLED` 设为 `on`/`true`/`1` 会将 `corrald_enabled` 锁定为 `false`；显式设为 `off`/`false`/`0` 则将其锁定为 `true`。留空该变量以允许管理员在界面中切换 `corrald` 开关。
 - **API 密钥与基础地址绑定**：通过环境变量设置了 `CORRAL_AUX_LLM_API_KEY` 时，Corral 会在界面中一并锁定 `aux_llm_base_url`（`key_env_override`），禁止在界面中修改或重置（防止将环境变量提供的密钥导向其他端点），此时应一并在环境变量中设置 `CORRAL_AUX_LLM_BASE_URL`。`CORRAL_SPEECH_API_KEY` 与 `speech_base_url` 遵循相同规则。当数据库中已保存 API 密钥且在界面修改基础地址时，必须同时提供新的 API 密钥（或清除）；清空基础地址会原子性地一并清除配对的数据库 API 密钥。
-- **对现有会话的即时生效**：在**管理 → 系统设置**保存修改后会立即生效；缩短登录超时（`login_idle_timeout`、`login_max_age`）或无人查看会话保留时长（`detach_timeout`）会同时作用于现有登录与无人查看的终端会话。
+- **对现有会话的即时生效**：在**设置 → 系统设置**保存修改后会立即生效；缩短登录超时（`login_idle_timeout`、`login_max_age`）或无人查看会话保留时长（`detach_timeout`）会同时作用于现有登录与无人查看的终端会话。
 - **需重启解锁（`code_server`）**：即使未设置 `CORRAL_CODE_SERVER`，只要 `CORRAL_FORWARD_DOMAIN` 为空或当前 `CORRAL_CODE_SERVER_VERSION` 缺少可信 SHA-256 摘要，`code_server` 在界面中仍处于锁定状态（`restart_required`）。
 - **界面取值范围限制**：部分整数与时长配置在管理界面编辑时采用比环境变量更严格的上下界（详见下表说明）。
 
@@ -153,7 +153,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 ### Webhook 允许列表的作用范围与限制
 
-`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**管理 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
+`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**设置 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
 
 - **不做 DNS / 解析 IP 校验**：允许列表仅检查 URL 的主机名与路径前缀，不校验 DNS 解析结果或解析后的 IP 地址（例如回环地址、内网地址、链路本地地址或 DNS 重绑定目标）。
 - **路径归一化假设**：路径前缀匹配拒绝 `.` / `..` 路径段，并按完整路径段比对转义后的路径，前提是反向代理与上游接收方对路径执行一致的归一化处理。
@@ -166,7 +166,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 |---|---|---|---|
 | `CORRAL_CORRALD_DIR` | `corral` 可执行文件同级 `corrald/` 目录（容器镜像中为 `/usr/local/share/corral/corrald`） | 存放 `linux-amd64/corrald` 与 `linux-arm64/corrald`（及可选 `manifest.json`）的目录。若缺失或不可读，则无法安装 `corrald`，Corral 直接使用 SSH exec 与 SFTP。 | 否 |
 | `CORRAL_GATEWAY_ID` | `CORRAL_PUBLIC_URL` 的主机名 | 写入各主机 `corrald` 授权绑定的稳定网关标识。若网关公网主机名日后可能变更且希望保留现有主机授权，建议显式设置此项。 | 否 |
-| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**管理 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
+| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**设置 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
 
 ## 内置 `herdr` 安装器
 
