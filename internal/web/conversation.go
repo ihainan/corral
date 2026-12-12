@@ -625,12 +625,14 @@ emit_claude() { # pid sessionfile cfgdir
   json_str entrypoint
   if [ "$v" = sdk-cli ] && tr '\0\n' '\n\001' <"/proc/$_ecpid/environ" 2>/dev/null | grep -qx 'CORRAL_SIDE_COPY=1'; then _seen_claude="$_seen_claude $_ecpid"; return 0; fi
   log= _ln=0
-  for l in "$_eccfg"/projects/*/"$sid".jsonl; do
-    case $l in *"$nl"*) continue;; esac
-    [ -f "$l" ] || continue
-    _ln=$((_ln + 1))
-    if [ "$_ln" -eq 1 ]; then log=$l; else log=; fi
-  done
+  if [ ! -L "$_eccfg/projects" ]; then
+    for l in "$_eccfg"/projects/*/"$sid".jsonl; do
+      case $l in *"$nl"*) continue;; esac
+      [ -f "$l" ] && [ ! -L "$l" ] && [ ! -L "${l%/*}" ] || continue
+      _ln=$((_ln + 1))
+      if [ "$_ln" -eq 1 ]; then log=$l; else log=; fi
+    done
+  fi
   if [ "$_ln" -gt 1 ]; then
     _ecreal=$(cd -- "$_eccfg" 2>/dev/null && pwd -P)
     _fdm=0
@@ -649,7 +651,7 @@ emit_claude() { # pid sessionfile cfgdir
           continue
         fi ;;
       esac
-      [ -f "$_fdt" ] || continue
+      [ -f "$_fdt" ] && [ ! -L "$_fdt" ] && [ ! -L "${_fdt%/*}" ] || continue
       if [ "$_fdm" -eq 0 ]; then
         log=$_fdt _fdm=1
       elif [ "$log" != "$_fdt" ]; then
@@ -8004,7 +8006,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			// reply verifies the live screen before sending keys; Enter/Devin
 			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
+			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && keysHasSpace(b.Keys))) {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -8026,8 +8028,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
 				}
-				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
-					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
+					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
+						// Recognized non-tool Claude menu (trust, login, update,
+						// exit, /model): no pending tool_use; proceed with menu check.
+					} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
 						checkSem := liveSem
 						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
 							checkSem = cachedSem
@@ -8052,6 +8057,18 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						}
 						reason = "instance_not_found"
 						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
+						return
+					} else {
+						setFallbackPromptRefusal(nil, res.Out)
+						ended.Done()
+						reason = "prompt_unverifiable"
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "prompt_unverifiable",
+							msgEn:  "Cannot identify and verify the Claude Code prompt on this screen; check and answer in the terminal.",
+							msgZh:  "无法识别并核对当前屏幕上的 Claude Code 审批提示，请到终端查看并回复",
+						})
 						return
 					}
 				}
@@ -8083,7 +8100,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && verifiedInstance {
+			if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
 					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))

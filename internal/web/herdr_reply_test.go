@@ -191,7 +191,7 @@ func herdrReplyEnv(t *testing.T, h *harness, admin *client, hd *fakeHerdr) (base
 		}
 		if strings.Contains(cmd, "CORRAL_REPLY_PROBE=1") {
 			return func(ch ssh.Channel) {
-				ch.Write([]byte("CORRAL_REPLY_PROBE=1\x00bootid=11111111-1111-4111-8111-111111111111\x00btime=1700000000\x00hz=100\x00otherowns=0\x00"))
+				ch.Write([]byte("CORRAL_REPLY_PROBE=1\x00bootid=11111111-1111-4111-8111-111111111111\x00btime=1700000000\x00hz=100\x00otherfg=codex\x00otherowns=0\x00totalclaude=0\x00"))
 				ch.CloseWrite()
 				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
 			}

@@ -459,6 +459,11 @@ func (s *Server) sameHerdrLocateScope(a, b *term.Session) bool {
 	if (acctA.fingerprint != "" || acctB.fingerprint != "") && acctA != acctB {
 		return false
 	}
+	bootA := s.herdrSocks.bootIDOf(a.ID)
+	bootB := s.herdrSocks.bootIDOf(b.ID)
+	if bootA != "" && bootB != "" && bootA != bootB {
+		return false
+	}
 	return true
 }
 
@@ -758,6 +763,9 @@ func (s *Server) locatedProcEverywhereWithBoot(sess *term.Session, pane string, 
 		}
 		if bootID != "" {
 			s.herdrSocks.setBootID(target.ID, bootID)
+		}
+		if ag := canonicalAgentKind(agent); ag != "" && ag != "agy" {
+			s.noteAgyPane(target.ID, pane, false)
 		}
 		s.herdrSocks.setLocatedProcBound(target.ID, pane, pid, start, agent, sid, log, pTerm, hc, inst, bootID, at)
 		if pTerm != "" && persistedTerm == "" {

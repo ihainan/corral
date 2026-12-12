@@ -177,6 +177,7 @@ func (s *Server) forgetThrough(ctx context.Context, ownerID, hostID int64) {
 		if d.JumpHostID != nil && *d.JumpHostID == hostID {
 			s.closeHostForwards(ownerID, d.ID)
 			s.forgetHostCode(ownerID, d.ID)
+			s.permHooks.invalidateHostBackend(ownerID, d.ID)
 		}
 	}
 }

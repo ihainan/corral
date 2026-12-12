@@ -2551,34 +2551,6 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 	return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, logPath, "", sem
 }
 
-func (s *Server) verifyHerdrAlertInstance(ctx context.Context, sess *term.Session, al *waitAlert, fullShown string) bool {
-	if al == nil || al.instanceID == "" {
-		return true
-	}
-	if al.releasedSubagentID != "" {
-		sem, ok := convo.ParseClaudePromptSemantic(fullShown)
-		if !ok {
-			return false
-		}
-		match := s.permHooks.matchReleasedSubagent(s.permSessionCtx(sess, al.pane), sem)
-		return match.Status == convo.InstanceOK && match.ID == al.instanceID
-	}
-	raw, ok := s.readClaudeLogTailForAlert(ctx, sess, al.logPath)
-	if !ok {
-		return false
-	}
-	chk := convo.VerifyClaudeToolUsePending(raw, al.instanceID, convo.PromptKind(al.promptKind), al.promptTool)
-	if !chk.OK() {
-		return false
-	}
-	if sem, ok := convo.ParseClaudePromptSemantic(fullShown); ok {
-		if !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, sem) {
-			return false
-		}
-	}
-	return true
-}
-
 // tmuxReadPaneScreenCommand verifies pane belongs to sessionID (and bound
 // serverPID/socketPath when known) and captures its visible screen (read-only),
 // re-verifying ownership after capture so a mid-capture move leaks no screen bytes.
@@ -2682,13 +2654,25 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPaneWithCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", al.choices[b.Key], func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
+	var alertBind *herdrAlertVerify
+	if al.instanceID != "" {
+		alertBind = &herdrAlertVerify{
+			instanceID:         al.instanceID,
+			promptKind:         al.promptKind,
+			promptTool:         al.promptTool,
+			logPath:            al.logPath,
+			releasedSubagentID: al.releasedSubagentID,
+		}
+	}
+	s.replyToPaneWithAlertCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", al.choices[b.Key], func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
 		if !s.waitAlerts.current(al.tag, al.wait) {
 			return false
 		}
 		// When a Claude instance ID is bound, rely on authoritative instance
-		// verification (plus herdr terminal_id/state_change_seq when bound),
-		// not seenRounds.n which advances on late AgentSession metadata backfill.
+		// verification (merged into replyToPaneWithAlertCheck's initial and
+		// final probes — zero extra SSH round trips) plus herdr
+		// terminal_id/state_change_seq when bound, not seenRounds.n which
+		// advances on late AgentSession metadata backfill.
 		// Otherwise verify the dedicated wait-round counter that only advances
 		// on genuine wait-round/status/mark/session changes.
 		if al.instanceID == "" {
@@ -2737,11 +2721,8 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if al.instanceID != "" {
-			return s.verifyHerdrAlertInstance(checkCtx, sess, al, fullShown)
-		}
 		return true
-	})
+	}, alertBind)
 }
 
 // herdrSnapshotPane looks up paneID in a live herdr snapshot, preferring the

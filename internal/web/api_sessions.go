@@ -730,6 +730,7 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		_ = s.store.BumpConnVersion(ctx, u.ID, h.ID)
 		s.closeHostForwards(u.ID, h.ID)
 		s.forgetHostCode(u.ID, h.ID)
+		s.permHooks.invalidateHostBackend(u.ID, h.ID)
 		s.forgetThrough(ctx, u.ID, h.ID)
 		if nh, err := s.store.Host(ctx, u.ID, h.ID); err == nil {
 			cfg = hostConfig(nh)

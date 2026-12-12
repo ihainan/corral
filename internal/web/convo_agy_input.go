@@ -680,10 +680,19 @@ func (st *convoState) agyWaitKept(who string, pressed, now time.Time) (waits, ok
 }
 
 // isAgyHerdrPane reports whether a herdr pane is known to run Antigravity CLI,
-// checking both herdr's reported agent name and Corral's own bound conversation.
+// checking herdr's live reported agent name first and falling back to Corral's
+// bound conversation marker ONLY when herdr has not reported an agent name.
 func (s *Server) isAgyHerdrPane(sessID, pane string) bool {
-	if hp, ok := s.herdrSocks.paneOf(sessID, pane); ok && isAgyAgent(hp.Agent) {
-		return true
+	if hp, ok := s.herdrSocks.paneOf(sessID, pane); ok {
+		if strings.TrimSpace(hp.Agent) != "" {
+			if isAgyAgent(hp.Agent) {
+				return true
+			}
+			// Clear stale agyPanes marker when live watcher already reports a
+			// different agent (e.g. user exited agy and started Claude).
+			s.noteAgyPane(sessID, pane, false)
+			return false
+		}
 	}
 	v, ok := s.agyPanes.Load(sessID + "\x00" + pane)
 	return ok && v.(bool)

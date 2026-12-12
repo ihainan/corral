@@ -230,7 +230,7 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 	notifyTimingMu.Lock()
 	prevProbe := herdrReplyProbeHook
 	prevLog := alertInstanceLogHook
-	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, tailBytes int) (herdrClaudeProbeResult, bool) {
 		switch mode.Load() {
 		case 0: // No log path yet (e.g. brand-new session before log exists)
 			return herdrClaudeProbeResult{
@@ -244,15 +244,28 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 				logBytes: []byte(`{"type":"user","message":{"content":"hi"}}` + "\n"),
 				logOK:    true, logSize: 50,
 			}, true
-		case 2: // InstanceNotFound on initial probe, flushed on brief retry read
+		case 2: // InstanceNotFound on initial probe, flushed on brief retry read (and visible on final probe)
+			logBytes := []byte(`{"type":"user","message":{"content":"hi"}}` + "\n")
+			if tailReadCalls.Load() > 0 {
+				logBytes = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n")
+			}
 			return herdrClaudeProbeResult{
 				probed: true, scanAt: time.Now(), bootID: bootID, btime: 1700000000, hz: 100, fgClaudeCount: 1,
 				fgClaude: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: sidA, log: logA, herdrPane: pane, herdrSocket: sock},
-				logBytes: []byte(`{"type":"user","message":{"content":"hi"}}` + "\n"),
-				logOK:    true, logSize: 50,
+				logBytes: logBytes,
+				logOK:    true, logSize: int64(len(logBytes)),
 			}, true
-		case 3: // 512 KiB tail truncated (logSize > 512 KiB); expanded read finds tool_use
+		case 3: // 512 KiB tail truncated (logSize > 512 KiB); expanded read (and expanded final probe) finds tool_use
 			noise := strings.Repeat(`{"type":"progress","data":"`+strings.Repeat("x", 1000)+`"}`+"\n", 520)
+			if tailBytes >= claudeInstanceExpandedTailBytes {
+				full := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n" + noise
+				return herdrClaudeProbeResult{
+					probed: true, scanAt: time.Now(), bootID: bootID, btime: 1700000000, hz: 100, fgClaudeCount: 1,
+					fgClaude: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: sidA, log: logA, herdrPane: pane, herdrSocket: sock},
+					logBytes: []byte(full),
+					logOK:    true, logSize: int64(len(full)),
+				}, true
+			}
 			return herdrClaudeProbeResult{
 				probed: true, scanAt: time.Now(), bootID: bootID, btime: 1700000000, hz: 100, fgClaudeCount: 1,
 				fgClaude: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: sidA, log: logA, herdrPane: pane, herdrSocket: sock},

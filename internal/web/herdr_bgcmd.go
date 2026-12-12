@@ -2407,7 +2407,7 @@ for kp in $kpairs; do
           _m_ppid2=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null | cut -d' ' -f2)
           _m_owst2=$(sed 's/^.*) //' "/proc/$_kown/stat" 2>/dev/null | cut -d' ' -f20)
           case $_ost_out:$_m_st:$_m_owst2 in
-          ''*:*|*:''*|*:*''|*[!0-9:]*) ;;
+          ''|:*|*::*|*:|*[!0-9:]*) ;;
           *)
             if [ "$_m_ppid2" = "$_kown" ] && [ "$_m_owst2" = "$_ost_out" ] && [ "$_ost_out" -le "$_m_st" ]; then
               _sc_owner_sid "$_kown"
@@ -2454,7 +2454,7 @@ for kp in $kpairs; do
       _k_ppid2=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null | cut -d' ' -f2)
       _ow_st2=$(sed 's/^.*) //' "/proc/$_kown/stat" 2>/dev/null | cut -d' ' -f20)
       case $_ost_out:$st:$_ow_st2 in
-      ''*:*|*:''*|*:*''|*[!0-9:]*) _kown= ;;
+      ''|:*|*::*|*:|*[!0-9:]*) _kown= ;;
       *)
         if [ "$_k_ppid2" != "$_kown" ] || [ "$_ow_st2" != "$_ost_out" ] || [ "$_ost_out" -gt "$st" ]; then
           _kown=
@@ -2661,10 +2661,13 @@ done
     for d in "${_best%.jsonl}/subagents"; do
       [ -d "$d" ] || continue
       _sc_find_sub "$d" |
-        awk -v s="$s" -v maxn="$_sc_per_n" -v maxb="$_sc_per_b" -v bcap="$_sc_batch_cap" '{
+        awk -v s="$s" -v maxn="$_sc_per_n" -v maxb="$_sc_per_b" '{
+          if ($0 == "UNSORTED_CAP") {
+            print "CAP\t"
+            exit
+          }
           b += length($0) + 1
-          if ($0 == "UNSORTED_CAP" || NR > maxn || b > maxb) {
-            if (bcap != 1) print "CAP\t"
+          if (NR > maxn || b > maxb) {
             exit
           }
           print s "\t" $0
