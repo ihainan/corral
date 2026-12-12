@@ -720,6 +720,7 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
   .attach-chip.is-pic .attach-x::after { content: ''; position: absolute; inset: -4px -6px -4px -2px; }
 }
 .composer-tools { display: flex; align-items: center; gap: 2px; height: 40px; padding: 0 4px 4px; }
+.composer-tools .icon-btn { flex-shrink: 0; }
 .composer-tools-full { display: contents; }
 .composer-plus { display: none; }
 /* (Wide, with a mouse and keyboard: history and commands are ↑ and /, said in the placeholder — their buttons
@@ -751,16 +752,17 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 .convo-dock .composer-box:has(.composer-input:placeholder-shown) .composer-keys { visibility: hidden; }
 @media (max-width: 560px) { .composer-keys { display: none; } }
 .composer-send {
-  width: 32px; height: 32px; border-radius: 50%; border: 0; display: grid; place-items: center; cursor: pointer;
-  background: var(--accent); color: var(--accent-fg); flex: none;
+  width: 32px; min-width: 32px; height: 32px; border-radius: 50%; border: 0; display: grid; place-items: center; cursor: pointer;
+  background: var(--accent); color: var(--accent-fg); flex: none; flex-shrink: 0;
 }
+.composer-send svg { flex-shrink: 0; }
 .composer-send:hover { background: var(--accent-hover); }
 .composer-send.is-stop, .composer-send.is-stop:hover { background: var(--term-fg); color: var(--term-bg); }
 .composer-send.is-alt { background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
 .composer-send.is-alt:hover { background: color-mix(in srgb, var(--accent) 22%, var(--term-bg)); }
 .composer-send.is-labeled {
-  width: auto; height: 32px; padding: 0 10px; border-radius: 999px;
-  display: inline-flex; align-items: center; gap: 4px;
+  width: auto; min-width: 36px; height: 32px; padding: 0 10px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex-shrink: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
 }
 .composer-send.is-alt.is-labeled {
@@ -773,7 +775,7 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
   .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
   .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
-.composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
+.composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; flex-shrink: 0; }
 .composer-tip-wrap + .composer-tip-wrap,
 .composer-send + .composer-tip-wrap,
 .composer-tip-wrap + .composer-send { margin-left: 6px; }
@@ -794,27 +796,28 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 /* (A touch screen: 44 to touch, the circle 38 inside it, drawn by its shadow) */
 @media (pointer: coarse) {
   .composer-tools { height: 48px; }
-  .composer-send { width: 44px; height: 44px; margin: 0 -2px 0 0; background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--accent); }
+  .composer-send { width: 44px; min-width: 44px; height: 44px; margin: 0 -2px 0 0; background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--accent); }
   .composer-send:hover { background: none; }
   .composer-send.is-stop, .composer-send.is-stop:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-fg); }
   .composer-send.is-alt, .composer-send.is-alt:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
-  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
-    position: relative; width: auto; height: 36px; padding: 0 12px; margin: 0; border-radius: 999px;
-    box-shadow: none; background: color-mix(in srgb, var(--accent) 14%, var(--term-bg));
+  .composer-send.is-labeled, .composer-send.is-labeled:hover {
+    position: relative; width: auto; min-width: 36px; height: 36px; padding: 0 10px; margin: 0; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: none; background: var(--accent);
   }
-  .composer-send.is-alt.is-labeled::after { content: ''; position: absolute; inset: -4px 0; }
+  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
+    background: color-mix(in srgb, var(--accent) 14%, var(--term-bg));
+  }
+  .composer-send.is-labeled::after { content: ''; position: absolute; inset: -4px 0; }
   .composer-send:disabled, .composer-send:disabled:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-line); }
+  .composer-send.is-labeled:disabled, .composer-send.is-labeled:disabled:hover { box-shadow: none; background: var(--term-line); }
   .composer-send + .composer-send,
   .composer-tip-wrap + .composer-tip-wrap,
   .composer-send + .composer-tip-wrap,
   .composer-tip-wrap + .composer-send { margin-left: 2px; }
 }
 @media (pointer: coarse) and (max-width: 899.98px) {
-  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
-    width: 44px; height: 44px; padding: 0; margin: 0 -2px 0 0; border-radius: 50%;
-    background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg));
-  }
-  .composer-send.is-alt.is-labeled::after { content: none; }
+  .composer-send.is-labeled, .composer-send.is-labeled:hover { padding: 0 8px; }
 }
 /* The terminal's composer: the terminal's colours throughout, its accent the
    scheme's (ux1101 T11); the agents page's composer keeps its own. */
@@ -1540,11 +1543,14 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden;
   cursor: pointer; text-align: left;
 }
-.convo-runs-via-text {
+.convo-runs-via-icon { display: none; flex: none; opacity: 0.8; }
+.convo-runs-via-text,
+.convo-runs-via-host {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px;
   text-decoration-thickness: 1px;
 }
+.convo-runs-via-host { display: none; }
 .convo-runs-via:hover { background: var(--term-hover); color: var(--term-fg); }
 .convo-runs-via:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
 .convo-runs-ctx { flex: 0 0 auto; cursor: pointer; }
@@ -1752,30 +1758,44 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 @container convo-dock (max-width: 560px) {
   .convo-runs.has-ctx .convo-runs-via { display: none; }
   .convo-runs-row.is-narrow-via { display: flex; }
+  .composer-send.is-labeled { padding: 0 8px; gap: 4px; }
+  .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
+  .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
 @container convo-dock (max-width: 470px) {
   .convo-runs.has-ctx .convo-runs-branch { display: none; }
   .convo-runs-row.is-narrow-branch { display: flex; }
   .convo-runs { gap: 3px; }
+  .convo-runs:not(.has-ctx) .convo-runs-via { min-width: 36px; }
   .convo-runs-item.is-switch, .convo-runs-ctx { padding-left: 7px; padding-right: 7px; }
 }
 @container convo-dock (max-width: 460px) {
   .composer-plus { display: contents; }
   .composer-tools-full { display: none; }
-  .composer-send-label { display: none; }
-  .composer-send.is-alt.is-labeled { width: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+  .composer-send { width: 36px; min-width: 36px; height: 36px; }
+  .composer-send.is-labeled { width: auto; min-width: 36px; height: 36px; }
 }
-@media (pointer: coarse) {
-  @container convo-dock (max-width: 460px) {
-    .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
-      width: 44px; height: 44px; padding: 0; margin: 0 -2px 0 0; border-radius: 50%;
-      background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg));
-    }
-    .composer-send.is-alt.is-labeled::after { content: none; }
-  }
+@container convo-dock (max-width: 360px) {
+  .composer-send.is-alt.is-labeled .composer-send-label,
+  .composer-send.is-alt.is-labeled .composer-send-label-full,
+  .composer-send.is-alt.is-labeled .composer-send-label-short { display: none; }
+  .composer-send.is-alt.is-labeled { width: 36px; min-width: 36px; height: 36px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+  .composer-send.is-alt.is-labeled::after { content: none; }
+}
+@container convo-dock (max-width: 280px) {
+  .composer-send.is-labeled .composer-send-label { display: none; }
+  .composer-send.is-labeled { width: 36px; min-width: 36px; height: 36px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+  .composer-send.is-labeled::after { content: none; }
 }
 @container convo-dock (max-width: 380px) {
-  .convo-runs-branch, .convo-runs-via { display: none; }
+  .convo-runs-branch { display: none; }
+  .convo-runs.has-ctx .convo-runs-via { display: none; }
+  .convo-runs:not(.has-ctx) .convo-runs-via {
+    min-width: 36px; max-width: 112px; gap: 3px; padding-left: 4px; padding-right: 4px;
+  }
+  .convo-runs:not(.has-ctx) .convo-runs-via-icon { display: inline-flex; }
+  .convo-runs:not(.has-ctx) .convo-runs-via-text { display: none; }
+  .convo-runs:not(.has-ctx) .convo-runs-via-host { display: inline; }
   .convo-runs-row.is-narrow-only { display: flex; }
   .convo-runs-model { max-width: 160px; }
 }
@@ -5091,15 +5111,33 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
 .term-root .agents-chat-why.is-below { margin: 6px 0 0; }
 /* The send and stop circle on a touch screen: 44 to touch, the circle 38 inside it, no ring drawn round it */
 @media (pointer: coarse) {
-  .convo-dock .composer-send, .convo-dock .composer-send:hover { padding: 3px; box-shadow: none; background: var(--accent); background-clip: content-box; }
+  .convo-dock .composer-send, .convo-dock .composer-send:hover { width: 44px; min-width: 44px; height: 44px; padding: 3px; box-shadow: none; background: var(--accent); background-clip: content-box; }
   .convo-dock .composer-send.is-stop, .convo-dock .composer-send.is-stop:hover { box-shadow: none; background: var(--term-fg); background-clip: content-box; }
   .convo-dock .composer-send.is-alt, .convo-dock .composer-send.is-alt:hover { box-shadow: none; background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); background-clip: content-box; color: var(--term-accent-text); }
-  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 12px; background-clip: border-box; }
+  .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover { width: auto; min-width: 36px; height: 36px; padding: 0 10px; background-clip: border-box; }
+  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 10px; background-clip: border-box; }
   .convo-dock .composer-send:disabled, .convo-dock .composer-send:disabled:hover { box-shadow: none; background: var(--term-line); background-clip: content-box; }
+  .convo-dock .composer-send.is-labeled:disabled, .convo-dock .composer-send.is-labeled:disabled:hover { box-shadow: none; background: var(--term-line); background-clip: border-box; }
 }
 @media (pointer: coarse) and (max-width: 899.98px) {
-  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover {
-    width: 44px; height: 44px; padding: 3px; border-radius: 50%; background-clip: content-box;
+  .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover,
+  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 8px; }
+}
+@media (pointer: coarse) {
+  @container convo-dock (max-width: 360px) {
+    .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover {
+      width: 44px; min-width: 44px; height: 44px; padding: 3px; margin: 0 -2px 0 0; border-radius: 50%;
+      display: grid; place-items: center; gap: 0; background-clip: content-box;
+    }
+  }
+  @container convo-dock (max-width: 280px) {
+    .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover {
+      width: 44px; min-width: 44px; height: 44px; padding: 3px; margin: 0 -2px 0 0; border-radius: 50%;
+      display: grid; place-items: center; gap: 0; background-clip: content-box;
+    }
+    .convo-dock .composer-send.is-labeled:disabled, .convo-dock .composer-send.is-labeled:disabled:hover {
+      background-clip: content-box;
+    }
   }
 }
 /* What the session runs with, on a touch screen: pressed, shaded as high as the line, not to the screen's edge */

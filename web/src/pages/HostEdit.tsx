@@ -1433,12 +1433,14 @@ function InstallKeyDialog({
   )
 }
 
-type SwitchKeyCheck = HostCheck & { switched?: boolean; host?: Host }
+type SwitchKeyCheck = HostCheck & { switched?: boolean; host?: Host; credential?: KeyCred }
 
 // One-step guided flow from "Saved password" to "Key": uses the password once
-// (never saved or logged), generates or picks a Corral key, appends its public
-// key to ~/.ssh/authorized_keys, verifies key login, and automatically switches.
-// On failure, the original login method is left untouched and the reason shown.
+// (never saved or logged), confirms host fingerprint before generating a new
+// Corral key (or uses a picked key), appends its public key to
+// ~/.ssh/authorized_keys, verifies key login, and automatically switches.
+// On cancel or failure, no orphan key is left behind and the original login
+// method is left untouched.
 function SwitchToKeyDialog({
   hostName,
   user,
@@ -1458,7 +1460,7 @@ function SwitchToKeyDialog({
   keys: KeyCred[]
   editing: boolean
   initialPassword: string
-  body: (keyId: number) => Record<string, unknown>
+  body: (keyId: number | null) => Record<string, unknown>
   onKeyCreated: (k: KeyCred) => void
   onSwitched: (keyId: number, res: SwitchKeyCheck) => void
   onStale: () => void
@@ -1470,8 +1472,6 @@ function SwitchToKeyDialog({
   const [res, setRes] = useState<SwitchKeyCheck | null>(null)
   const [err, setErr] = useState('')
   const [keepCorrald, setKeepCorrald] = useState(true)
-  // Reuse a key generated inside this dialog if the user retries after a wrong password.
-  const generatedKeyId = useRef<number | null>(null)
 
   const run = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
     if (going || !pw) return
@@ -1479,24 +1479,14 @@ function SwitchToKeyDialog({
     setErr('')
     setRes(null)
     try {
-      let useKeyId: number
-      if (choice === 'new') {
-        if (generatedKeyId.current !== null) {
-          useKeyId = generatedKeyId.current
-        } else {
-          const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(hostName), mode: 'generate' })
-          generatedKeyId.current = k.id
-          useKeyId = k.id
-          onKeyCreated(k)
-        }
-      } else {
-        useKeyId = Number(choice)
-      }
+      const generateNew = choice === 'new'
+      const useKeyId = generateNew ? null : Number(choice)
       const r = await api<SwitchKeyCheck>(
         'POST',
         '/api/hosts/install-key',
         {
           ...body(useKeyId),
+          ...(generateNew ? { generate_key_name: generatedKeyName(hostName) } : {}),
           install_password: pw,
           verify_first_use: true,
           ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
@@ -1504,10 +1494,16 @@ function SwitchToKeyDialog({
         },
         { timeoutMs: 90000 },
       )
+      if (generateNew && r.credential) {
+        onKeyCreated(r.credential)
+      }
       if (r.ok) {
         setPw('')
-        onSwitched(useKeyId, r)
-        return
+        const finalKeyId = generateNew ? r.credential?.id : useKeyId
+        if (finalKeyId != null) {
+          onSwitched(finalKeyId, r)
+          return
+        }
       }
       if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
       setRes(r)
