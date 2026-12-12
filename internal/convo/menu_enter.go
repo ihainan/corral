@@ -97,9 +97,10 @@ var (
 // MenuOption represents a single selectable option parsed from a terminal
 // approval or choice menu (Devin, Claude Code, Codex, Antigravity).
 type MenuOption struct {
-	Target   string // canonical target verified before Enter (label + scope when present)
+	Target   string // canonical target verified before Enter/digit (label + scope when present)
 	Label    string // normalized option text without number prefix or Devin scope
 	Selected bool
+	Number   int // on-screen option number (1-9) parsed from the menu row; 0 if unnumbered
 }
 
 // ParsedMenu holds the parsed options and cursor index of an on-screen menu.
@@ -732,6 +733,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			Target:   strconv.Itoa(r.num) + ". " + r.text,
 			Label:    r.text,
 			Selected: r.selected,
+			Number:   r.num,
 		}
 	}
 	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
@@ -898,6 +900,67 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 		return "", ErrMenuUnreadable
 	}
 	target := strings.TrimSpace(m.Options[idx].Target)
+	if target == "" {
+		return "", ErrMenuUnreadable
+	}
+	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+		return "", ErrMenuUnreadable
+	}
+	return target, nil
+}
+
+func menuDigitKey(keys []string) (int, bool) {
+	if len(keys) != 1 {
+		return 0, false
+	}
+	return semanticKeyDigit(keys[0])
+}
+
+// IsMenuDigitKeys reports whether keys is a single digit key ("1"-"9").
+func IsMenuDigitKeys(keys []string) bool {
+	_, ok := menuDigitKey(keys)
+	return ok
+}
+
+// ResolveMenuDigitTarget is the fail-closed pre-key resolver for single-digit
+// menu replies ("1"-"9"). For any other key sequence, it returns ("", nil).
+//
+// When keys is a single digit ("1"-"9"), it refuses (returning ErrMenuUnreadable)
+// unless:
+//  1. A recognized menu is parsed from screen via ParseChoiceMenuFor(agent, screen).
+//  2. The option's printed on-screen number (parsed from the row text, never
+//     inferred from slice index + 1) matches digit, with no duplicate option
+//     numbers.
+//  3. The matched option has a non-empty canonical target.
+//  4. When wantChoice is provided by the frontend, its option name matches the
+//     resolved target option name via MenuChoiceMatchesTarget.
+func ResolveMenuDigitTarget(agent, screen string, keys []string, wantChoice string) (string, error) {
+	digit, ok := menuDigitKey(keys)
+	if !ok {
+		return "", nil
+	}
+	m, ok := ParseChoiceMenuFor(agent, screen)
+	if !ok || m == nil || len(m.Options) == 0 {
+		return "", ErrMenuUnreadable
+	}
+	seen := make(map[int]bool, len(m.Options))
+	matchedIdx := -1
+	for i, opt := range m.Options {
+		if opt.Number == 0 {
+			continue
+		}
+		if opt.Number < 1 || opt.Number > 9 || seen[opt.Number] {
+			return "", ErrMenuUnreadable
+		}
+		seen[opt.Number] = true
+		if opt.Number == digit {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 {
+		return "", ErrMenuUnreadable
+	}
+	target := strings.TrimSpace(m.Options[matchedIdx].Target)
 	if target == "" {
 		return "", ErrMenuUnreadable
 	}

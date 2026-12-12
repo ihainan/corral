@@ -880,3 +880,142 @@ time.sleep(30)`)
 		t.Fatalf("fake tab in body, question changed staging->production: exit %d, typed %q", got, wrote())
 	}
 }
+
+func TestReplyMenuTargetForScreenDigitKeys(t *testing.T) {
+	// 1. Real Codex 0.167.2 ANSI approval screen fixture.
+	codexANSI, err := os.ReadFile(filepath.Join("testdata", "codex-shapes", "dialog-approve.ansi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, codexDig, _ := screenOf(codexANSI)
+	wantOpt1 := "1. Yes, proceed (y)"
+	wantOpt2 := "2. Yes, and don't ask again for commands that start with `touch /home/alice/cxreal/approved.flag` (p)"
+	wantOpt3 := "3. No, and tell Codex what to do differently (esc)"
+
+	// Matching digit + wantChoice passes and returns canonical target.
+	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"1"}, "Yes, proceed (y)"); !ok || code != "" || got != wantOpt1 {
+		t.Fatalf("codex digit 1 = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt1)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, "Yes, and don't ask again for commands that start with `touch /home/alice/cxreal/approved.flag` (p)"); !ok || code != "" || got != wantOpt2 {
+		t.Fatalf("codex digit 2 = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt2)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"3"}, "No, and tell Codex what to do differently (esc)"); !ok || code != "" || got != wantOpt3 {
+		t.Fatalf("codex digit 3 = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt3)
+	}
+	// Empty wantChoice still passes when the printed option number exists on screen.
+	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, ""); !ok || code != "" || got != wantOpt2 {
+		t.Fatalf("codex digit 2 empty wantChoice = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt2)
+	}
+	// Mismatched wantChoice -> refused with menu_unreadable.
+	if _, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, "Yes, proceed (y)"); ok || code != "menu_unreadable" {
+		t.Fatalf("codex digit 2 mismatch = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	// Non-existent option number -> refused with menu_unreadable.
+	if _, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"4"}, ""); ok || code != "menu_unreadable" {
+		t.Fatalf("codex digit 4 = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	// Stale digest -> refused with screen_changed.
+	if _, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, strings.Repeat("0", 64), []string{"1"}, "Yes, proceed (y)"); ok || code != "screen_changed" {
+		t.Fatalf("codex stale digest = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
+	}
+	// Enter path unchanged.
+	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"down", "enter"}, "Yes, and don't ask again for commands that start with `touch /home/alice/cxreal/approved.flag` (p)"); !ok || code != "" || got != wantOpt2 {
+		t.Fatalf("codex enter path = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt2)
+	}
+	// Esc behavior unchanged (even when screen has no menu).
+	noMenu := []byte("plain terminal output\nwith no approval menu\n")
+	_, noMenuDig, _ := screenOf(noMenu)
+	if _, code, _, ok := replyMenuTargetForScreen("codex", noMenu, noMenuDig, []string{"1"}, ""); ok || code != "menu_unreadable" {
+		t.Fatalf("codex no menu digit 1 = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("codex", noMenu, noMenuDig, []string{"esc"}, ""); !ok || code != "" || got != "" {
+		t.Fatalf("codex no menu esc = (%q, %q, %v), want (\"\", \"\", true)", got, code, ok)
+	}
+
+	// 2. Option text wrapped onto second line: printed numbers stay aligned.
+	wrappedCodex := []byte(strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"  $ make release-check",
+		"",
+		"› 1. Yes, proceed once after verifying",
+		"     local workspace status (y)",
+		"  2. Yes, and don't ask again for commands",
+		"     starting with `make release-check` (p)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n"))
+	_, wrappedDig, _ := screenOf(wrappedCodex)
+	wantWrapped2 := "2. Yes, and don't ask again for commands starting with `make release-check` (p)"
+	if got, code, _, ok := replyMenuTargetForScreen("codex", wrappedCodex, wrappedDig, []string{"2"}, "Yes, and don't ask again for commands starting with `make release-check` (p)"); !ok || code != "" || got != wantWrapped2 {
+		t.Fatalf("wrapped codex digit 2 = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantWrapped2)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("codex", wrappedCodex, wrappedDig, []string{"3"}, "No, and tell Codex what to do differently (esc)"); !ok || code != "" || got != "3. No, and tell Codex what to do differently (esc)" {
+		t.Fatalf("wrapped codex digit 3 = (%q, %q, %v), want option 3", got, code, ok)
+	}
+	if _, code, _, ok := replyMenuTargetForScreen("codex", wrappedCodex, wrappedDig, []string{"2"}, "No, and tell Codex what to do differently (esc)"); ok || code != "menu_unreadable" {
+		t.Fatalf("wrapped codex digit 2 mismatch = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+
+	// 3. Real Claude Code menu fixtures (approval + narrow wrapped + countdown tolerance).
+	claudeApproval, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "claude-approval-2.1.334.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, claudeDig, _ := screenOf(claudeApproval)
+	if got, code, _, ok := replyMenuTargetForScreen("claude", claudeApproval, claudeDig, []string{"1"}, "Yes"); !ok || code != "" || got != "1. Yes" {
+		t.Fatalf("claude digit 1 = (%q, %q, %v), want (1. Yes, \"\", true)", got, code, ok)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("claude", claudeApproval, claudeDig, []string{"4"}, "No"); !ok || code != "" || got != "4. No" {
+		t.Fatalf("claude digit 4 = (%q, %q, %v), want (4. No, \"\", true)", got, code, ok)
+	}
+	if _, code, _, ok := replyMenuTargetForScreen("claude", claudeApproval, claudeDig, []string{"4"}, "Yes"); ok || code != "menu_unreadable" {
+		t.Fatalf("claude digit 4 mismatch = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	if _, code, _, ok := replyMenuTargetForScreen("claude", claudeApproval, claudeDig, []string{"5"}, ""); ok || code != "menu_unreadable" {
+		t.Fatalf("claude digit 5 out of range = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+
+	// Claude countdown tolerance preserved for digit replies.
+	claudeNarrow, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "menu-claude-narrow-60-allow.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdLine := func(tstr string) []byte {
+		return []byte(strings.Replace(
+			string(claudeNarrow),
+			" Do you want to proceed?",
+			" ⚠ Claude Code will automatically deny this request in "+tstr+", to avoid blocking progress on an unattended session.\n Do you want to proceed?",
+			1,
+		))
+	}
+	s := &Server{}
+	scr150 := cdLine("1:50")
+	scr149 := cdLine("1:49")
+	scr151 := cdLine("1:51")
+	_, dig150, _ := screenOf(scr150)
+	s.countdowns.remember(dig150, scr150)
+	if got, code, _, ok := s.replyMenuTargetForScreen("claude", scr149, dig150, []string{"3"}, "No"); !ok || code != "" || got != "3. No" {
+		t.Fatalf("claude countdown digit 3 (1:49) = (%q, %q, %v), want (3. No, \"\", true)", got, code, ok)
+	}
+	if _, code, _, ok := s.replyMenuTargetForScreen("claude", scr149, dig150, []string{"3"}, "Yes"); ok || code != "menu_unreadable" {
+		t.Fatalf("claude countdown digit 3 mismatch = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	if _, code, _, ok := s.replyMenuTargetForScreen("claude", scr151, dig150, []string{"3"}, "No"); ok || code != "screen_changed" {
+		t.Fatalf("claude countdown digit 3 (1:51) = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
+	}
+
+	// 4. Devin branch remains unchanged.
+	devinApproval, err := os.ReadFile(filepath.Join("testdata", "devin-approval-3000.16.11.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, devinDig, _ := screenOf(devinApproval)
+	if got, code, _, ok := replyMenuTargetForScreen("devin", devinApproval, devinDig, []string{"enter"}, ""); !ok || code != "" || got == "" {
+		t.Fatalf("devin enter = (%q, %q, %v), want non-empty target", got, code, ok)
+	}
+	if _, code, _, ok := replyMenuTargetForScreen("devin", devinApproval, devinDig, []string{"esc"}, ""); !ok || code != "" {
+		t.Fatalf("devin esc = (code=%q, ok=%v), want (\"\", true)", code, ok)
+	}
+}

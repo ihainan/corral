@@ -738,3 +738,157 @@ func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
 		t.Fatalf("arbitrary trailing line must not parse as menu: %+v", m)
 	}
 }
+
+func TestResolveMenuDigitTarget(t *testing.T) {
+	// 1. Real Codex narrow-60 wrapped approval screen (option 2 wraps across 5 lines).
+	codexNarrowBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "codex-narrow-60-wrapped-hyphen.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexNarrow := string(codexNarrowBytes)
+	m, ok := ParseChoiceMenuFor("codex", codexNarrow)
+	if !ok || len(m.Options) != 3 {
+		t.Fatalf("ParseChoiceMenuFor(codex, narrow) = (ok=%v, m=%+v), want 3 options", ok, m)
+	}
+	for i, opt := range m.Options {
+		if opt.Number != i+1 {
+			t.Fatalf("codex option[%d].Number = %d, want %d", i, opt.Number, i+1)
+		}
+	}
+	wantOpt2Label := "Yes, and don't ask again for commands that start with `touch /home/demo/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/made-by-codex-narrow-test.txt` in this workspace permanently (p)"
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"1"}, "Yes, proceed (y)"); err != nil || got != "1. Yes, proceed (y)" {
+		t.Fatalf("codex digit 1 = (%q, %v), want (1. Yes, proceed (y), nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, wantOpt2Label); err != nil || got != "2. "+wantOpt2Label {
+		t.Fatalf("codex digit 2 = (%q, %v), want (2. %s, nil)", got, err, wantOpt2Label)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"3"}, "No, and tell Codex what to do differently (esc)"); err != nil || got != "3. No, and tell Codex what to do differently (esc)" {
+		t.Fatalf("codex digit 3 = (%q, %v), want (3. No..., nil)", got, err)
+	}
+	// Empty wantChoice still resolves when printed option number exists on screen.
+	if got, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, ""); err != nil || got != "2. "+wantOpt2Label {
+		t.Fatalf("codex digit 2 empty wantChoice = (%q, %v), want (2. %s, nil)", got, err, wantOpt2Label)
+	}
+	// Mismatched wantChoice must fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"2"}, "Yes, proceed (y)"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("codex digit 2 mismatched wantChoice err = %v, want ErrMenuUnreadable", err)
+	}
+	// Non-existent digit must fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", codexNarrow, []string{"4"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("codex digit 4 err = %v, want ErrMenuUnreadable", err)
+	}
+	// Existing Enter path remains unchanged.
+	if got, err := ResolveMenuEnterTarget("codex", codexNarrow, []string{"down", "enter"}, wantOpt2Label); err != nil || got != "2. "+wantOpt2Label {
+		t.Fatalf("codex enter path = (%q, %v), want (2. %s, nil)", got, err, wantOpt2Label)
+	}
+
+	// 2. Real Codex plan confirmation fixture.
+	codexPlanBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "plan-codex-implement.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexPlan := string(codexPlanBytes)
+	if got, err := ResolveMenuDigitTarget("codex", codexPlan, []string{"2"}, "No, stay in Plan mode Continue planning with the model."); err != nil || got != "2. No, stay in Plan mode Continue planning with the model." {
+		t.Fatalf("codex plan digit 2 = (%q, %v)", got, err)
+	}
+
+	// 3. Wrapped option text onto second line: printed option numbers stay aligned, never shifted.
+	wrappedScreen := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"  $ make deploy-staging",
+		"",
+		"› 1. Yes, proceed for this command only",
+		"     after checking workspace state (y)",
+		"  2. Yes, and don't ask again for",
+		"     commands starting with make deploy (p)",
+		"  3. No, and tell Codex what to do",
+		"     differently instead (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	if got, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"2"}, "Yes, and don't ask again for commands starting with make deploy (p)"); err != nil || got != "2. Yes, and don't ask again for commands starting with make deploy (p)" {
+		t.Fatalf("wrapped option digit 2 = (%q, %v)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"3"}, "No, and tell Codex what to do differently instead (esc)"); err != nil || got != "3. No, and tell Codex what to do differently instead (esc)" {
+		t.Fatalf("wrapped option digit 3 = (%q, %v)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("codex", wrappedScreen, []string{"2"}, "No, and tell Codex what to do differently instead (esc)"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("wrapped option digit 2 mismatch err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 4. Non-digit key sequences are unhandled (return "", nil) so callers keep existing branches.
+	for _, keys := range [][]string{
+		nil,
+		{},
+		{"esc"},
+		{"0"},
+		{"enter"},
+		{"down"},
+		{"1", "enter"},
+		{"down", "2"},
+	} {
+		if got, err := ResolveMenuDigitTarget("codex", codexNarrow, keys, ""); err != nil || got != "" {
+			t.Fatalf("non-digit keys %v = (%q, %v), want (\"\", nil)", keys, got, err)
+		}
+	}
+
+	// 5. No menu on screen, unnumbered cursor menu, duplicate numbers, and 0-based numbering all fail closed.
+	if _, err := ResolveMenuDigitTarget("codex", "plain terminal output\nno menu here\n", []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("no menu err = %v, want ErrMenuUnreadable", err)
+	}
+	agyBoxed, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "agy-boxed-trust.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveMenuDigitTarget("agy", string(agyBoxed), []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("unnumbered cursor menu digit 1 err = %v, want ErrMenuUnreadable", err)
+	}
+	badMenus := map[string]string{
+		"duplicate-numbers": "Would you like to proceed?\n› 1. Yes\n  1. No\n\nPress enter to confirm or esc to cancel\n",
+		"zero-based":        "Would you like to proceed?\n› 0. Yes\n  1. No\n\nPress enter to confirm or esc to cancel\n",
+		"skipped-number":    "Would you like to proceed?\n› 1. Yes\n  3. No\n\nPress enter to confirm or esc to cancel\n",
+	}
+	for name, scr := range badMenus {
+		if _, err := ResolveMenuDigitTarget("codex", scr, []string{"1"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("%s digit 1 err = %v, want ErrMenuUnreadable", name, err)
+		}
+	}
+
+	// 6. Claude Code fixtures (narrow approval, beside preview, and multi-select with unnumbered Submit).
+	claudeNarrowBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-narrow-60-permanent-allow.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeNarrow := string(claudeNarrowBytes)
+	if got, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"1"}, "Yes"); err != nil || got != "1. Yes" {
+		t.Fatalf("claude narrow digit 1 = (%q, %v), want (1. Yes, nil)", got, err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"3"}, "No"); err != nil || got != "3. No" {
+		t.Fatalf("claude narrow digit 3 = (%q, %v), want (3. No, nil)", got, err)
+	}
+	if _, err := ResolveMenuDigitTarget("claude", claudeNarrow, []string{"3"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("claude narrow digit 3 mismatch err = %v, want ErrMenuUnreadable", err)
+	}
+
+	claudePreviewBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-preview-truncated-opt2.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveMenuDigitTarget("claude", string(claudePreviewBytes), []string{"2"}, "SQLite"); err != nil || got != "2. SQLite" {
+		t.Fatalf("claude preview digit 2 = (%q, %v), want (2. SQLite, nil)", got, err)
+	}
+
+	claudeMultiBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-multiselect-opt1.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeMulti := string(claudeMultiBytes)
+	if got, err := ResolveMenuDigitTarget("claude", claudeMulti, []string{"2"}, ""); err != nil || !strings.HasPrefix(got, "2. ") {
+		t.Fatalf("claude multiselect digit 2 = (%q, %v), want prefix 2.", got, err)
+	}
+	// Multi-select has 4 numbered options + unnumbered Submit row: digit 5 must not match Submit.
+	if _, err := ResolveMenuDigitTarget("claude", claudeMulti, []string{"5"}, "Submit"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("claude multiselect digit 5 for unnumbered Submit err = %v, want ErrMenuUnreadable", err)
+	}
+}

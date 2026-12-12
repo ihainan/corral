@@ -694,7 +694,8 @@ function useConfirm(
     const keys = given ?? o?.keys ?? [key] // (a row chosen by the arrows: its own keys — cursorMenu)
     if (o && lasting(o.label) && !(asked?.key === key && asked.digest === digest)) return setAsked({ key, digest })
     setAsked(null)
-    send(keys, keys.includes('enter') ? (o?.rawLabel ?? o?.label) : undefined)
+    const isDigit = keys.length === 1 && /^[1-9]$/.test(keys[0])
+    send(keys, keys.includes('enter') || isDigit ? (o?.rawLabel ?? o?.label) : undefined)
   }
   // Enter: the choice marked ("❯ 2."), the last marked on the screen (the
   // menu is at its end; one before it is of earlier output). None told,

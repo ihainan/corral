@@ -2453,7 +2453,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	}
 	_ = reader.Close()
-	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
+	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys) || convo.IsMenuDigitKeys(keys)) {
 		var code, msg string
 		var ok bool
 		// Verify against the same full screen input whose digest was served to

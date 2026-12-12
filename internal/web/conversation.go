@@ -7962,10 +7962,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 			}
 			replyGateForLog = gate
-			// Any approval/choice-menu Enter reply (and every Devin reply) resolves
-			// the exact expected target (name + scope) from the live screen so every
+			// Any approval/choice-menu Enter reply, single-digit reply, or Devin
+			// reply verifies the live screen before sending keys; Enter/Devin
+			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
+			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -7987,7 +7988,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
 				}
-				if front.agent == "claude" && !b.Fill {
+				if front.agent == "claude" && !b.Fill && keysHasEnter(b.Keys) {
 					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
 						checkSem := liveSem
 						if cachedSem != nil && cachedSem.ContentHash == liveSem.ContentHash {
@@ -8023,7 +8024,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusConflict, code, msg)
 					return
 				}
-				if wantTarget != "" {
+				if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys)) {
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}

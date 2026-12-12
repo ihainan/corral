@@ -419,10 +419,10 @@ func stripReplyGateTarget(gate string) string {
 
 // replyMenuTargetForScreen validates that rawScreen still matches wantDigest
 // and resolves the exact menu target (label + scope when present) that keys
-// will confirm. Fail-closed for every Enter reply across all agents: if the
-// cursor option or target option cannot be read, or if wantChoice from the
-// frontend disagrees with the backend target, refuses with 409 menu_unreadable
-// without sending any keys.
+// will confirm. Fail-closed for every Enter reply and single-digit reply
+// ("1"-"9") across all agents: if the cursor option or target option cannot be
+// read, or if wantChoice from the frontend disagrees with the backend target,
+// refuses with 409 menu_unreadable without sending any keys.
 func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
 	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, nil)
 }
@@ -457,10 +457,20 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 			return "", "screen_changed", "the screen changed; look again before answering", false
 		}
 	}
-	if len(keys) == 0 || !keysHasEnter(keys) {
+	if len(keys) == 0 {
 		return "", "", "", true
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
+	if convo.IsMenuDigitKeys(keys) {
+		target, err := convo.ResolveMenuDigitTarget(agent, plain, keys, wantChoice)
+		if err != nil || target == "" {
+			return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+		}
+		return target, "", "", true
+	}
+	if !keysHasEnter(keys) {
+		return "", "", "", true
+	}
 	target, err := convo.ResolveMenuEnterTarget(agent, plain, keys, wantChoice)
 	if err != nil || target == "" {
 		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
