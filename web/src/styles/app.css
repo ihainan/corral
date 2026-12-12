@@ -3461,6 +3461,10 @@ details.adv > .form { margin-top: 16px; }
 .subs-bar.is-danger .subs-bar-proj { color: var(--danger); }
 .subs-bar.is-stale .subs-bar-used { background: var(--fg-4); }
 .subs-bar.is-stale .subs-bar-proj { display: none; }
+.subs-win-note {
+  padding-left: 56px;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
+}
 .subs-forecast {
   padding-left: 56px;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--warn);
