@@ -7,6 +7,7 @@ import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -5725,20 +5726,32 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
   const wins = (
     [
-      ['quota.fiveHour', shown?.five_hour ?? most((g) => g.five_hour)],
-      ['quota.weekly', shown?.weekly ?? most((g) => g.weekly)],
+      ['quota.fiveHour', 'five_hour' as ForecastWindowKind, shown?.five_hour ?? most((g) => g.five_hour)],
+      ['quota.weekly', 'weekly' as ForecastWindowKind, shown?.weekly ?? most((g) => g.weekly)],
     ] as const
   )
     // (A window past its reset: 0% now, said so — left out, the bar jumped between panes, 11-23.)
-    .filter(([, w]) => !!w)
-    .map(([name, w]) => [name, w!.resets_at > now ? w!.used : 0, w!.resets_at] as const)
+    .filter(([, , w]) => !!w)
+    .map(([name, kind, w]) => [name, kind, w!.resets_at > now ? w!.used : 0, w!.resets_at] as const)
   if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
+  const stale = failed || (!!at && isSubscriptionStale(at, now))
+  const lang = getLang()
+  const winViews = wins.map(([name, kind, used, end]) => {
+    const fc = subscriptionWindowForecast(kind, used, end, now, stale)
+    const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
+    const tone = effectiveWindowTone(baseTone, fc)
+    const fcText = formatForecastSummary(fc, now, lang)
+    return { name, used, end, tone, fcText }
+  })
   // (Said as Orca's bottom bar says it, as the person asked (11-23): used, whose plan (its agent's mark), each
   // window's part and how long until it resets — "This week 8%" alone read as nothing in particular. More on hover.)
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
-    ...wins.map(([name, used, end]) => t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))),
+    ...winViews.map(({ name, used, end, fcText }) => {
+      const base = t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))
+      return fcText ? `${base} · ${fcText}` : base
+    }),
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
   ].filter(Boolean).join('\n')
   return (
@@ -5748,8 +5761,8 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
           <span className="wb-quota-label-text">{t('wb.quotaLabel')}</span>
           <AgentIcon program={codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'} size={12} bare />
         </span>
-        {wins.map(([name, used, end]) => (
-          <span key={name} className={'wb-quota-win' + quotaTone(used)}>
+        {winViews.map(({ name, used, end, tone }) => (
+          <span key={name} className={'wb-quota-win' + (tone ? ' is-' + tone : '')}>
             {/* (each in its own box: as one run of text there was no gap between them) */}
             <span>{t(name)}</span>
             <span>{Math.round(used)}%</span>
@@ -5822,7 +5835,14 @@ function StatusFacts({ runsRef, of, meta, via, auth, quota }: { runsRef?: (el: H
       )}
       {/* (The pane in front's mode, model, context — buttons and menus: Runs puts them here.) */}
       <span className="wb-status-runs" ref={runsRef} />
-      {where && <StatusItem title={t('convo.viaHint', { host: where })}>{t('convo.via', { host: where })}</StatusItem>}
+      {where && (
+        <StatusItem
+          title={t('convo.viaHint', { host: where })}
+          onClick={() => openSettingsModal('subscriptions', { via: where })}
+        >
+          <span className="wb-via">{t('convo.via', { host: where })}</span>
+        </StatusItem>
+      )}
       {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} />}
     </>
   )

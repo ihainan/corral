@@ -107,7 +107,7 @@ type subscriptionRefreshResponse struct {
 	Item            subscriptionItem `json:"item"`
 	ServerTime      int64            `json:"server_time"`
 	CooldownSeconds int64            `json:"cooldown_seconds"`
-	Unchanged       bool             `json:"unchanged,omitempty"` // true when a cache re-read (Devin) found no newer data
+	Unchanged       bool             `json:"unchanged,omitempty"` // true when a cache re-read (Devin, Claude) found no newer data
 }
 
 // codexQuotaRecorded deduplicates in-memory writes of identical Codex rollout
@@ -1030,8 +1030,8 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 			var label string
 			q, label, refreshErr = s.subscriptionRefreshFn(ctx, u.ID, req.Provider, req.AccountKey)
 			if refreshErr == nil {
-				if req.Provider == "devin" {
-					unchanged = !q.Known || q.UpdatedAt <= prevUpdatedAt
+				if req.Provider == "devin" || req.Provider == "claude" {
+					unchanged = !q.Known || (prevUpdatedAt > 0 && q.UpdatedAt <= prevUpdatedAt)
 				}
 				if q.Known {
 					s.recordSubscriptionSnapshot(u.ID, req.Provider, req.AccountKey, label, sn.HostID, sn.HostName, q)
@@ -1135,6 +1135,9 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		s.internalError(w, r, err)
 		return
 	}
+	if req.Provider == "claude" && (updated.UpdatedAt <= 0 || (prevUpdatedAt > 0 && updated.UpdatedAt <= prevUpdatedAt)) {
+		unchanged = true
+	}
 	now := s.subscriptionNow().Unix()
 	writeJSON(w, http.StatusOK, subscriptionRefreshResponse{
 		Item:            s.subscriptionItemOf(updated, u.ID, now),
@@ -1160,7 +1163,7 @@ func (s *Server) evalDevinRefreshResult(ownerID int64, expectedAccountKey string
 }
 
 func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Session, provider, expectedAccountKey string) (string, error) {
-	now := time.Now()
+	now := s.subscriptionNow()
 	switch provider {
 	case "agy":
 		q, throttled, nextAt, err := s.readAgyQuotaOnDemand(ctx, sess, nil)
@@ -1184,7 +1187,7 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 			if err != nil {
 				return quotaInfo{}, "", false, err
 			}
-			q, signedIn, ok := quotaOfConfig(res.Out, time.Now())
+			q, signedIn, ok := quotaOfConfig(res.Out, s.subscriptionNow())
 			if !ok {
 				return quotaInfo{}, "", false, errors.New("could not read claude config")
 			}
@@ -1220,13 +1223,18 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 		}
 		// Respect Claude Code's 15-minute minimum cadence both in gateway memory
 		// and on-host (~/.cache/corral/usage-asked) before invoking `claude -p /usage`.
-		old := !q.Known || time.Now().Unix()-q.UpdatedAt >= int64(quotaEvery/time.Second)
+		old := !q.Known || now.Unix()-q.UpdatedAt >= int64(quotaEvery/time.Second)
 		if signedIn && old && s.quotaRuns.due(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID), now) {
 			claudePID := s.convos.claudePID(sess.ID, "")
-			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})
-			if q2, acc2, signedIn2, err2 := readClaude(); err2 == nil {
-				q, accUUID, signedIn = q2, acc2, signedIn2
+			_, execErr := sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})
+			if execErr != nil {
+				return "", execErr
 			}
+			q2, acc2, signedIn2, err2 := readClaude()
+			if err2 != nil {
+				return "", err2
+			}
+			q, accUUID, signedIn = q2, acc2, signedIn2
 		}
 		if !accountMatches(accUUID, signedIn) {
 			recordOtherAccount(q, accUUID, signedIn)
