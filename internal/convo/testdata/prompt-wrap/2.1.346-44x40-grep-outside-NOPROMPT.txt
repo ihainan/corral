@@ -1,0 +1,40 @@
+
+
+❯ case read-outside
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case webfetch-long
+
+● Fetch(https://docs.example.com/notificatio
+       ns/bark/api/v2/reference/push-endpoin
+       ts?section=device-keys&lang=zh-CN&hig
+       hlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxx)
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case websearch-long
+
+● Web Search("Bark iOS push notification
+            server self hosted device key
+            rotation best practices 推送
+            服务端 自建 设备 密钥 轮换 2026
+            site:github.com OR
+            site:docs.example.com")
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case grep-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Cogitated for 0s · done 11:09 PM
+
+────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

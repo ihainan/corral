@@ -1,0 +1,18 @@
+                                                                                          
+● Write(~/mm1211m/outside/another/very/long/directory/name/that/keeps/going/pas…/notes.md)
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Create file                                                                              
+ …ther/very/long/directory/name/that/keeps/going/past/the/edge/of/a/phone/screen/notes.md 
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 x                                                                                     
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create notes.md?                        
+ ❯ 1. Yes                                                                                 
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands)
+      for this session; Yes, and always allow access to /home/alice/mm1211m/outside/anoth
+      er/very/long/directory/name/that/keeps/going/past/the/edge/of/a/phone/screen for   
+      this session (shift+tab)                                                            
+   3. No                                        
+
+ tab to amend · esc to cancel                       

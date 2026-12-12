@@ -1,0 +1,1 @@
+{"tool": "Bash", "input": {"command": "echo 'two  spaces   three    four     five      six       seven        eight         nine          ten' && awk '{print $1,    $2}' /etc/hostname && echo 'end of the line with a run of spaces at the wrap point                                        tail' > out.txt"}, "cols": 44, "rows": 40, "version": "2.1.346"}

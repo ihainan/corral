@@ -1,0 +1,40 @@
+     to            ation-reference-for-the-dashboard-notific
+                   ation-channels-推送渠道配置说明.md
+      1 # Bark
+      2
+      3 BARK_URL=
+
+❯ case read-outside
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case webfetch-long
+
+● Fetch(https://docs.example.com/notifications/bark/api/v2/r
+       eference/push-endpoints?section=device-keys&lang=zh-C
+       N&highlight=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+       xxxxxxxxxxxxxxxxxxxxxxxxxx)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case websearch-long
+
+● Web Search("Bark iOS push notification server self hosted
+            device key rotation best practices 推送 服务端
+            自建 设备 密钥 轮换 2026 site:github.com OR
+            site:docs.example.com")
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ case grep-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Baked for 0s · done 11:12 PM
+
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

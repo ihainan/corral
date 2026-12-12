@@ -1,0 +1,18 @@
+
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ │ Claude wants to search the web for: Bark iOS push notification server self hosted
+ │ device key rotation best practices 推送 服务端 自建 设备 密钥 轮换 2026…
+ (ctrl+o to expand description)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Web Search("Bark iOS push notification server self hosted device key rotation best
+ │ practices 推送 服务端 自建 设备 密钥 轮换 2026 site:github.com OR
+ │ site:docs.example.com")
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for Web Search commands in /home/alice/mm1211m/work
+   3. No
+
+ tab to amend · esc to cancel

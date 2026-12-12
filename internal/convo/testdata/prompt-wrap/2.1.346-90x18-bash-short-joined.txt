@@ -1,0 +1,18 @@
+
+                                    
+● Running make deploy                                                                     
+  ⎿  $ make deploy                                                                     
+                                                                                  
+──────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                             
+ Run shell command                                                                        
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ make deploy                                                                              
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: make deploy *                                        
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you              
+   4. No                                        
+
+ tab to amend · esc to cancel                       

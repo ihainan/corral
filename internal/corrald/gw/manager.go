@@ -118,6 +118,7 @@ type ManagerConfig struct {
 	AfterInstallOpCreate     func(hostID int64)
 	AfterRetryOpCreate       func(hostID int64)
 	AfterLiveAttachHello     func(hostID int64)
+	AfterConnectOpCheck      func(hostID int64)
 }
 
 // API view types matching web/src/corraldLogic.ts.
@@ -1957,6 +1958,9 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 	if m.hasRunningOp(hostID, acct) {
 		return
 	}
+	if m.cfg.AfterConnectOpCheck != nil {
+		m.cfg.AfterConnectOpCheck(hostID)
+	}
 
 	// Check authorization binding BEFORE connecting via atomic CAS SQL comparing
 	// against the read binding so neither a concurrent reinstall nor a stale
@@ -1985,6 +1989,12 @@ func (m *Manager) onHostConnectedOwned(ctx context.Context, userID, hostID int64
 		}
 
 		activeOp, activeErr := m.store.ActiveCorraldOp(ctx, hostID)
+		// An op that started after the in-memory check above is this
+		// manager's own live op: leave the host to it, as that check would
+		// have (and stop if this manager was closed meanwhile).
+		if activeErr == nil && m.reconcileMustSkip(hostID, activeOp) {
+			return
+		}
 		if ch.State == StateRemovePending || ch.State == StateRemoving {
 			if m.pendingRemoveMatchesBinding(ch, fingerprint, sshUser) {
 				m.handleAdminDisabledOnConnect(ctx, userID, hostID, corralUser, fingerprint, sshUser, sshClient, ch)
@@ -5682,6 +5692,15 @@ func (m *Manager) reconcileHost(
 	ch *store.CorraldHost,
 	activeOp *store.CorraldOp,
 ) {
+	// Reconcile repairs what a dead process left behind. An op this process is
+	// running is not that, even if the caller read it from the database after
+	// its own in-memory check (the op registers in memory before its row is
+	// written and finishes its row before it unregisters); and a closed
+	// manager no longer owns anything, so a callback still running on it must
+	// not finish the next manager's op.
+	if m.reconcileMustSkip(hostID, activeOp) {
+		return
+	}
 	probe, err := m.probeHost(ctx, sshClient)
 	if err != nil {
 		return
@@ -5743,9 +5762,15 @@ func (m *Manager) reconcileHost(
 	}
 
 	writeReconciled := func(opToFinalize *store.CorraldOp) {
+		if m.reconcileMustSkip(hostID, activeOp) {
+			return
+		}
 		_, _ = m.store.UpdateCorraldHostForReconcile(ctx, ch, opToFinalize, opID)
 	}
 
+	if m.reconcileMustSkip(hostID, activeOp) {
+		return
+	}
 	switch dec.Action {
 	case ReconcileFinishRemove:
 		out := RunUninstallWithRetry(ctx, sshClient, m.Dist(), probe, opID, m.busyRetry, nil)
@@ -6851,6 +6876,23 @@ func (m *Manager) clearRunningOp(rop *runningOp) {
 		delete(m.opsByAcct, rop.acct)
 	}
 	m.mu.Unlock()
+}
+
+// reconcileMustSkip reports whether reconcileHost must leave hostID alone:
+// the manager is closed, or activeOp is an op this manager is running.
+func (m *Manager) reconcileMustSkip(hostID int64, activeOp *store.CorraldOp) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return true
+	}
+	if activeOp == nil {
+		return false
+	}
+	if rop := m.opsByHost[hostID]; rop != nil && rop.opID == activeOp.ID {
+		return true
+	}
+	return false
 }
 
 func (m *Manager) hasRunningOp(hostID int64, acct accountKey) bool {

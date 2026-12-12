@@ -1,0 +1,40 @@
+  Did not run 1 call
+  ⎿  $ rsync -a --delete --exclude '.git'
+     --exclude 'node_modules' ./dist/
+     deploy@203.0.113.10:/var/www/dashboard/
+     releases/current/ && echo synced
+  ⎿  Interrupted · What should Claude do in…
+
+❯ case edit-long-path
+
+● Update(…ard-notification-channels-edit.md)
+  ⎿  Rejected     docs/notifications/channel
+     update to    s/bark/configuration-refer
+                  ence-for-the-dashboard-not
+                  ification-channels-edit.md
+      1  # Bark
+      2 -BARK_URL=
+      2 +BARK_URL=https://example.com
+        +/push
+
+❯ case write-outside-long
+
+● Write(~/mm1211m/outside/another…/notes.md)
+  ⎿  Rejected    ~/mm1211m/outside/another/v
+     write to    ery/long/directory/name/tha
+                 t/keeps/going/past/the/edge
+                 /of/a/phone/screen/notes.md
+      1 x
+
+❯ case glob-outside
+
+  Searched for 1 pattern · 1 failed
+
+● Done.
+
+✻ Worked for 0s · done 11:10 PM
+
+────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

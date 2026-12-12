@@ -1,0 +1,18 @@
+● Reading ~/mm1211m/outside/very/deeply/nested/directory/structure/that/goes/on/for/a/whil
+  e/configuration/notify-channels-bark-推送.env
+  ⎿  ~/mm1211m/outside/very/deeply/nested/directory/structure/that/goes/on/for/a/while/con
+     figuration/notify-channels-bark-推送.env                                             
+                                                                                          
+──────────────────────────────────────────────────────────────────────────────────────────
+ Read file                                                                                
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/home/alice/mm1211m/outside/very/deeply/nested/directory/structure/that/goes/on/for
+ /a/while/configuration/notify-channels-bark-推送.env)                                    
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from /home/alice/mm1211m/outside/very/deeply/nested/directory/st
+      ructure/that/goes/on/for/a/while/configuration during this session                  
+   3. No                     
+
+ tab to amend · esc to cancel                       
