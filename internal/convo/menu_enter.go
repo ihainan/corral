@@ -66,7 +66,7 @@ var (
 	menuCursorRowRe     = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
 	menuChoiceHeadRe    = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
 	menuChoiceHeadNumRe = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+`)
-	menuDescribesRe     = regexp.MustCompile(`(?i)to navigate|space to toggle`)
+	menuDescribesRe     = regexp.MustCompile(`(?i)to navigate|to switch|space to toggle|enter to (?:select|submit)`)
 	menuOwnAnswerRe     = regexp.MustCompile(`(?i)^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$`)
 	menuCheckboxRe      = regexp.MustCompile(`^\[[ ✔✓xX]\]\s+`)
 	menuNumPrefixRe     = regexp.MustCompile(`^[1-9][.)]\s+`)
@@ -91,7 +91,9 @@ var (
 	menuChatFooterRe   = regexp.MustCompile(`(?i)^\s*Chat about this\s*$`)
 	menuChatRowRe      = regexp.MustCompile(`(?i)^\s*(?:❯\s+)?Chat about this\s*$`)
 	menuSubmitRowRe    = regexp.MustCompile(`^(?:\s*(❯)\s+|\s+)(Submit|Next)\s*$`)
-	menuAskFooterCueRe = regexp.MustCompile(`(?i)\bto\s+navigate\b|\benter\s+to\s+select\b|\bnotes:\s*press\s+n\b`)
+	menuAskFooterCueRe = regexp.MustCompile(`(?i)\bto\s+navigate\b|\bto\s+switch\b|\bspace\s+to\s+toggle\b|\benter\s+to\s+(?:select|submit)\b|\bnotes:\s*press\s+n\b`)
+	menuFooterHintRe   = regexp.MustCompile(`(?i)^(?:(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:/[↑↓←→]+)?)(?:/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to(?:\s+[\w-]+)+$`)
+	menuFooterEscEntRe = regexp.MustCompile(`(?i)^(?:esc|enter)\s`)
 )
 
 // MenuOption represents a single selectable option parsed from a terminal
@@ -482,20 +484,60 @@ func menuGoesBetween(lines []string, i int, nextKey int) bool {
 	return false
 }
 
+func menuHasCueInTail(lines []string, start, end int, re *regexp.Regexp) bool {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(lines) {
+		end = len(lines)
+	}
+	for i := start; i < end; i++ {
+		if re.MatchString(lines[i]) {
+			return true
+		}
+		if i > start && !strings.Contains(lines[i], "❯") && !menuNumberedRowRe.MatchString(lines[i]) &&
+			!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) {
+			prev, cur := strings.TrimSpace(lines[i-1]), strings.TrimSpace(lines[i])
+			if prev != "" && cur != "" && re.MatchString(prev+" "+cur) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCompleteMenuFooter(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || strings.Contains(t, "❯") {
+		return false
+	}
+	if strings.HasPrefix(t, "·") || strings.HasPrefix(t, "•") || strings.HasSuffix(t, "·") || strings.HasSuffix(t, "•") {
+		return false
+	}
+	parts := decorHintSplitRe.Split(t, -1)
+	if len(parts) == 0 {
+		return false
+	}
+	hasEscOrEnter := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if !menuFooterHintRe.MatchString(p) {
+			return false
+		}
+		if menuFooterEscEntRe.MatchString(p) {
+			hasEscOrEnter = true
+		}
+	}
+	return hasEscOrEnter
+}
+
 func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 	if !codex {
 		start := len(lines) - 10
 		if start < 0 {
 			start = 0
 		}
-		hasDescribes := false
-		for _, l := range lines[start:] {
-			if menuDescribesRe.MatchString(l) {
-				hasDescribes = true
-				break
-			}
-		}
-		if hasDescribes {
+		if menuHasCueInTail(lines, start, len(lines), menuDescribesRe) {
 			if q, ok := parseNumberedChoiceMenu(lines, true, false); ok {
 				for _, o := range q.Options {
 					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
@@ -524,10 +566,14 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 		if cueStart < 0 {
 			cueStart = 0
 		}
-		for i := cueStart; i < end; i++ {
-			if menuAskFooterCueRe.MatchString(lines[i]) || (!strings.Contains(lines[i], "❯") && menuChatFooterRe.MatchString(lines[i])) {
-				hasAskFooter = true
-				break
+		if menuHasCueInTail(lines, cueStart, end, menuAskFooterCueRe) {
+			hasAskFooter = true
+		} else {
+			for i := cueStart; i < end; i++ {
+				if !strings.Contains(lines[i], "❯") && menuChatFooterRe.MatchString(lines[i]) {
+					hasAskFooter = true
+					break
+				}
 			}
 		}
 	}
@@ -599,6 +645,19 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 				if a != "" && b != "" && c != "" && (IsAskKeyHintLine(a+" "+b+" "+c) || IsAskKeyHintLine(a+b+c) || IsAskKeyHintLine(a+" "+b+c) || IsAskKeyHintLine(a+b+" "+c)) {
 					end -= 3
 					totalSkipped += 3
+					footerLimit++
+					continue
+				}
+			}
+		}
+		if !hasAskFooter && end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+			!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
+			a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+			if a != "" && b != "" {
+				joined := a + " " + b
+				if IsAskKeyHintLine(joined) || IsAskKeyHintLine(a+b) || (!IsAskKeyHintLine(a) && isCompleteMenuFooter(joined)) {
+					end -= 2
+					totalSkipped += 2
 					footerLimit++
 					continue
 				}

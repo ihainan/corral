@@ -138,8 +138,12 @@ func (r *gatedRun) verifyReleasedSubagentInstance(reqID string, sem *convo.Promp
 }
 
 func (r *gatedRun) verifySemInstance() (convo.ClaudeInstanceCheck, int, string) {
+	return r.verifySemInstanceFor(r.curSem)
+}
+
+func (r *gatedRun) verifySemInstanceFor(sem *convo.PromptSemantic) (convo.ClaudeInstanceCheck, int, string) {
 	if reqID, isSub := convo.ParseReleasedSubagentInstanceID(r.pg.semInstanceID); isSub {
-		return r.verifyReleasedSubagentInstance(reqID, r.curSem)
+		return r.verifyReleasedSubagentInstance(reqID, sem)
 	}
 	tail, ok := r.readSemLogTail()
 	if !ok {
@@ -147,16 +151,16 @@ func (r *gatedRun) verifySemInstance() (convo.ClaudeInstanceCheck, int, string) 
 	}
 	kind := convo.PromptKind(r.p.PromptKind)
 	tool := r.p.PromptTool
-	if kind == "" && r.curSem != nil {
-		kind = r.curSem.Kind
+	if kind == "" && sem != nil {
+		kind = sem.Kind
 		if tool == "" {
-			tool = r.curSem.ToolName
+			tool = sem.ToolName
 		}
 	}
 	chk := convo.VerifyClaudeToolUsePending(tail, r.pg.semInstanceID, kind, tool)
 	switch chk.Status {
 	case convo.InstanceOK:
-		if r.curSem != nil && !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, r.curSem) {
+		if sem != nil && !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, sem) {
 			return chk, 10, "prompt_content_mismatch"
 		}
 		return chk, 0, ""
@@ -475,6 +479,9 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		)
 		if nextSem != nil {
 			r.recordPromptSem(nextSem)
+			if r.curSem == nil || nextSem.ContentHash != r.curSem.ContentHash {
+				r.curSem = nextSem
+			}
 			curSem = nextSem
 		}
 		if err != nil {

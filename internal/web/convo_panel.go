@@ -356,7 +356,7 @@ function isoverlinechrome(i, nr,  j, blanks, nxt) {
   for (j = i + 1; j <= nr; j++) {
     if (isblank(L[j])) { blanks++; if (blanks > 2) return 0; continue }
     nxt = L[j]
-    if (issolidrule(nxt) || nxt ~ /^[ \t]*\342\235\257([ \t]|$)/ || ismultitab(nxt) || islonetab(nxt) || isnewmultitab(nxt) || isnewlonetab(nxt) || isrevhead(nxt) || isdialogtitle(nxt)) return 1
+    if (issolidrule(nxt) || nxt ~ /^[ \t]*\342\235\257([ \t]|$)/ || ismultitab(nxt) || islonetab(nxt) || isnewmultitab(nxt) || isnewlonetab(nxt) || wrappedtabend(j, nr) > 0 || isrevhead(nxt) || isdialogtitle(nxt)) return 1
     return 0
   }
   return 0
@@ -365,6 +365,54 @@ function ismultitab(s) { return s ~ /^[ \t]*(\342\206\220[ \t]+)?(\342\230\220|\
 function islonetab(s) { return s ~ /^[ \t]*(\342\230\220|\342\230\222)[ \t]+[^ \t]/ }
 function isnewmultitab(s) { return s ~ /^[ \t]*Ask[ \t][ \t]+[^ \t].*[ \t][ \t]+Submit[ \t]*$/ }
 function isnewlonetab(s) { return s ~ /^[ \t]*Ask[ \t]+\302\267[ \t]+[^ \t]/ }
+function isnewmultitabstart(s) { return s ~ /^[ \t]*Ask[ \t][ \t]+[^ \t]/ && !isnewlonetab(s) && s !~ /^[ \t]*Ask[ \t]+\302\267/ && !isnewmultitab(s) }
+function isnewtabsubmitend(s) { return s ~ /^[ \t]*([^ \t].*[ \t][ \t]+)?Submit[ \t]*$/ }
+function islegacymultitabstart(s) { return s ~ /^[ \t]*(\342\206\220[ \t]+)?(\342\230\220|\342\230\222|\342\230\221|\342\234\224|\342\234\223)[ \t]+[^ \t]/ && !ismultitab(s) }
+function islegacytabcont(s) { return s ~ /^[ \t]*(\342\230\220|\342\230\222|\342\230\221|\342\234\224|\342\234\223)[ \t]+[^ \t]/ }
+function islegacytabsubmitend(s) { return s ~ /^[ \t]*((\342\230\220|\342\230\222|\342\230\221|\342\234\224|\342\234\223)[ \t]+[^ \t].*[ \t]+)?(\342\234\224|\342\234\223)[ \t]+Submit([ \t]+\342\206\222)?[ \t]*$/ }
+function isgutter(s) { return s ~ /^[ \t]*\342\224\202/ }
+function iswrappedtabcontok(s) {
+  if (isblank(s) || index(s, "\342\235\257") > 0 || isgutter(s) || isrule(s) || isboxline(s) || isscroll(s) || isopt(s) || ischat(s) || isrevhead(s) || ishint(s)) return 0
+  return 1
+}
+function wrappednewtabend(st, lim,  k, mx) {
+  if (st < 1 || st > lim || !isnewmultitabstart(L[st])) return 0
+  mx = st + 4; if (mx > lim) mx = lim
+  for (k = st + 1; k <= mx; k++) {
+    if (!iswrappedtabcontok(L[k])) return 0
+    if (isnewtabsubmitend(L[k])) return k
+  }
+  return 0
+}
+function wrappedlegacytabend(st, lim,  k, mx) {
+  if (st < 1 || st > lim || !islegacymultitabstart(L[st])) return 0
+  mx = st + 4; if (mx > lim) mx = lim
+  for (k = st + 1; k <= mx; k++) {
+    if (!iswrappedtabcontok(L[k])) return 0
+    if (islegacytabsubmitend(L[k])) return k
+    if (!islegacytabcont(L[k])) return 0
+  }
+  return 0
+}
+function wrappedtabend(st, lim,  e) {
+  e = wrappednewtabend(st, lim)
+  if (e > 0) return e
+  return wrappedlegacytabend(st, lim)
+}
+function wrappednewtabstartat(ei, lo,  st, mn) {
+  mn = ei - 4; if (mn < lo) mn = lo
+  for (st = mn; st < ei; st++) {
+    if (wrappednewtabend(st, ei) == ei) return st
+  }
+  return 0
+}
+function wrappedlegacytabstartat(ei, lo,  st, mn) {
+  mn = ei - 4; if (mn < lo) mn = lo
+  for (st = mn; st < ei; st++) {
+    if (wrappedlegacytabend(st, ei) == ei) return st
+  }
+  return 0
+}
 function isopt(s) { return s ~ /^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/ }
 function optnum(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
 function optrest(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
@@ -488,6 +536,7 @@ END {
             for (u = ridx - 1; u >= 1; u--) {
               if (isblank(L[u]) || isscroll(L[u]) || (isboxline(L[u]) && !isrule(L[u]) && !isboxtop(L[u]))) continue
               if (ismultitab(L[u])) top = u
+              else { wst = wrappedlegacytabstartat(u, 1); if (wst > 0) top = wst }
               break
             }
           } else if (!rcur) {
@@ -496,6 +545,8 @@ END {
               if (index(L[j], "\342\235\257") > 0) { rcur = 1; break }
               if (isrule(L[j]) || isboxtop(L[j])) break
               if (isnewmultitab(L[j])) { ntidx = j; break }
+              wst = wrappednewtabstartat(j, rlim)
+              if (wst > 0) { ntidx = wst; break }
               if (!isblank(L[j]) && !isscroll(L[j]) && !isboxline(L[j]) && index(L[j], ": ") > 0) hascol = 1
             }
             if (!rcur && ntidx > 0 && hascol) top = ntidx
@@ -510,7 +561,17 @@ END {
             if (index(l, "\342\235\257") > 0) { acur = 1; break }
             if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
-          if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2 && (ismultitab(L[fnb]) || islonetab(L[fnb]) || isnewmultitab(L[fnb]) || isnewlonetab(L[fnb]))) top = fnb
+          if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2) {
+            if (ismultitab(L[fnb]) || islonetab(L[fnb]) || isnewmultitab(L[fnb]) || isnewlonetab(L[fnb])) top = fnb
+            else {
+              we = wrappedtabend(fnb, fopt - 1)
+              if (we > 0) {
+                for (j = we + 1; j < fopt; j++) {
+                  if (!isblank(L[j]) && !isscroll(L[j]) && !isboxline(L[j])) { top = fnb; break }
+                }
+              }
+            }
+          }
         }
       }
     }
