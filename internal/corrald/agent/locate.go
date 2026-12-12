@@ -405,18 +405,10 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 				if only != "opencode" {
 					claudes = append(claudes, pid)
 				}
-			case comm == "node" || comm == "nodejs" || comm == "bun" || comm == "deno":
+			case comm == "node" || comm == "bun":
 				if only != "opencode" {
 					if raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline")); err == nil && bytes.Contains(raw, []byte("claude")) {
 						claudes = append(claudes, pid)
-					}
-				}
-			case comm == "MainThread":
-				if only != "opencode" {
-					if exe, err := l.rd.readLink(proto.ReadProc, filepath.Join(pidDir, "exe")); err == nil && isClaudeJSRuntimeExe(exe) {
-						if raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline")); err == nil && bytes.Contains(raw, []byte("claude")) {
-							claudes = append(claudes, pid)
-						}
 					}
 				}
 			case isVersionComm(comm):

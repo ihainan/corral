@@ -395,32 +395,6 @@ func isVersionComm(comm string) bool {
 	return false
 }
 
-// isClaudeRuntimeComm reports whether comm is a JS runtime process name that
-// may host npm/bun/deno-installed Claude Code (including Node 24's MainThread).
-func isClaudeRuntimeComm(comm string) bool {
-	switch comm {
-	case "node", "nodejs", "bun", "deno", "MainThread":
-		return true
-	default:
-		return false
-	}
-}
-
-// isClaudeJSRuntimeExe reports whether a /proc/<pid>/exe target points to a
-// JS runtime binary (node, nodejs, bun, or deno).
-func isClaudeJSRuntimeExe(exe string) bool {
-	exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)")
-	if exe == "" {
-		return false
-	}
-	switch filepath.Base(exe) {
-	case "node", "nodejs", "bun", "deno":
-		return true
-	default:
-		return false
-	}
-}
-
 func agentLogCap(agent string) string {
 	switch agent {
 	case "claude":

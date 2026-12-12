@@ -33,7 +33,6 @@ var defaultChangelog = []ChangelogEntry{
 			"先升级主机辅助进程、后升级网关时，旧版网关发来的不带选项目标的数字键回复也会在发键前重新核对实时菜单（无法识别则拒绝，不再跳过最终校验）；窄窗格里上下翻页浏览 Claude Code 单选/多选选项时，可见范围随光标滚动变化不再误判为题目变化而中断。",
 			"收紧卡片回答 Claude Code 提问（AskUserQuestion）与审批时的屏幕核对：两次读屏间哪怕只是题目或选项的行内空格个数变化，内容哈希也会立刻察觉并拒绝发送按键；题签的行内空格按原样核对，同时校验调用的单选/多选属性与屏幕复选框一致；切换题签后的后续按键也会对照最新画面重新核验。",
 			"兼容新版 Codex（0.177+）信任与启动菜单底栏的 `^c quit` 快捷键提示，使主机侧菜单核对能稳定识别并验证目标选项。",
-			"识别 Node 24 下以 npm 方式安装的 Claude Code 进程（进程名显示为 MainThread），会话定位和首次启动时的信任提示核对都能认出它。",
 		},
 		En: []string{
 			"When a card answers an approval or choice with a digit key, the host helper checks that the digit is the option you clicked; before ticking a multi-select choice it reads the screen again to make sure the cursor is still on the menu, so the digit cannot land in a text box.",
@@ -42,7 +41,6 @@ var defaultChangelog = []ChangelogEntry{
 			"When the host helper is upgraded ahead of an older gateway, legacy digit replies that omit the option target still re-verify the live menu before pressing the digit (and refuse fail-closed if unreadable); navigating narrow scrolled Claude Code single-select or multi-select menus across viewport shifts no longer falsely aborts as a prompt change.",
 			"Tightened screen verification when answering Claude Code questions (AskUserQuestion) and approvals from cards: content hashes now preserve intra-line whitespace so even an intra-line space change between screen reads is caught before pressing Enter, question tab headers require exact intra-line spacing, single-select vs. multi-select checkboxes must match the pending call, and follow-up keys after switching tabs re-verify against the live tab.",
 			"Recognized the `^c quit` footer hint in newer Codex (0.177+) trust and startup menus so host-side menu verification parses and checks the highlighted option reliably.",
-			"Recognized npm-installed Claude Code running on Node 24 (process name MainThread), so session locating and first-launch trust prompt checks find it.",
 		},
 	},
 	{

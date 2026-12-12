@@ -65,48 +65,6 @@ claude_cfg_dir() {
 }
 `
 
-// claudeProcMatchSh defines claude_proc_match <procdir> <comm>, the single
-// shared Linux /proc Claude Code process candidate check reused across
-// convoLocateWith, claudeConfigDirsSh, and herdrReplyClaudeProbeCommand (both
-// sessionful custom-config-dir discovery and sessionless foreground checks):
-//   - comm == "claude" (native symlink ~/.local/bin/claude, native binary,
-//     shell wrapper named claude, or Node after process.title = "claude")
-//   - comm in node|nodejs|bun|deno with "claude" in cmdline
-//   - comm == "MainThread" (Node 24 on Linux) whose exe resolves to
-//     node/nodejs/bun/deno with "claude" in cmdline
-//   - versioned comm [0-9]*.[0-9]* whose exe resolves under */claude/*
-//     (native install ~/.local/share/claude/versions/<ver>)
-//
-// Returns 0 on match, 1 on non-match, or 2 when cmdline/exe of a potential
-// candidate could not be read.
-const claudeProcMatchSh = `
-claude_proc_match() {
-  _cpm_d=$1 _cpm_c=$2
-  case $_cpm_c in
-  claude) return 0;;
-  node|nodejs|bun|deno)
-    [ -r "$_cpm_d/cmdline" ] || return 2
-    grep -q 'claude' "$_cpm_d/cmdline" 2>/dev/null && return 0
-    return 1;;
-  MainThread)
-    _cpm_e=$(readlink "$_cpm_d/exe" 2>/dev/null)
-    _cpm_e=${_cpm_e%' (deleted)'}
-    case $_cpm_e in
-    */node|*/nodejs|*/bun|*/deno)
-      [ -r "$_cpm_d/cmdline" ] || return 2
-      grep -q 'claude' "$_cpm_d/cmdline" 2>/dev/null && return 0 ;;
-    esac
-    return 1;;
-  [0-9]*.[0-9]*)
-    _cpm_e=$(readlink "$_cpm_d/exe" 2>/dev/null)
-    [ -n "$_cpm_e" ] || return 2
-    case $_cpm_e in */claude/*) return 0;; esac
-    return 1;;
-  esac
-  return 1
-}
-`
-
 // claudeConfigDirsSh defines claude_cfg_dirs, setting cldirs to a newline-
 // separated list of unique existing Claude Code config directories canonicalized
 // by physical path (pwd -P, so symlinks such as $HOME/.claude -> /data/claude do
@@ -115,7 +73,7 @@ claude_proc_match() {
 // Sets cldirs_incomplete=1 when an existing config/projects directory cannot be
 // entered/read or a candidate Claude process's environment/cwd cannot be read,
 // so callers do not mistake a remaining copy for a sole unambiguous log.
-const claudeConfigDirsSh = claudeProcMatchSh + `claude_cfg_dirs() {
+const claudeConfigDirsSh = `claude_cfg_dirs() {
   _cdnl=$(printf '\nx'); _cdnl=${_cdnl%x}
   _cdsoh=$(printf '\001')
   cldirs=
@@ -163,14 +121,23 @@ const claudeConfigDirsSh = claudeProcMatchSh + `claude_cfg_dirs() {
     [ -O "$_p" ] || continue
     _proc_live "$_p" || continue
     _cm=; { IFS= read -r _cm <"$_p/comm"; } 2>/dev/null || continue
-    _cpm_rc=0
-    claude_proc_match "$_p" "$_cm" || _cpm_rc=$?
-    if [ "$_cpm_rc" = 2 ]; then
-      _proc_live "$_p" && cldirs_incomplete=1
-      continue
-    elif [ "$_cpm_rc" != 0 ]; then
-      continue
-    fi
+    case $_cm in
+    claude) ;;
+    node|bun)
+      if [ ! -r "$_p/cmdline" ]; then
+        _proc_live "$_p" && cldirs_incomplete=1
+        continue
+      fi
+      grep -q 'claude' "$_p/cmdline" 2>/dev/null || continue;;
+    [0-9]*.[0-9]*)
+      _exe=$(readlink "$_p/exe" 2>/dev/null)
+      if [ -z "$_exe" ]; then
+        _proc_live "$_p" && cldirs_incomplete=1
+        continue
+      fi
+      case $_exe in */claude/*) ;; *) continue;; esac;;
+    *) continue;;
+    esac
     if [ ! -r "$_p/environ" ]; then
       _proc_live "$_p" && cldirs_incomplete=1
       continue

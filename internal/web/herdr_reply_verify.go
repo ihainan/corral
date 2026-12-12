@@ -198,7 +198,7 @@ json_num() {
   while :; do case $r in '"'*) r=${r#\"};; *) break;; esac; done
   v=${r%%[!0-9]*}
 }
-` + claudeConfigDirSh + claudeProcMatchSh + `
+` + claudeConfigDirSh + `
 _seen_claude=" "
 _live_claudes=" "
 _total_claude=0
@@ -208,18 +208,6 @@ _fg_pids=" "
 _pick_pid= _pick_start= _pick_sid= _pick_log= _pick_cfg=
 _note_live_claude() {
   case $_live_claudes in *" $1 "*) ;; *) _live_claudes="$_live_claudes$1 "; _total_claude=$((_total_claude + 1));; esac
-}
-_walk_herdr_anc() {
-  _wa_anc= _wa_a=$1 _wa_i=0 _wa_has_herdr=0
-  while [ "$_wa_i" -lt 40 ]; do
-    ppid_of "$_wa_a"; _wa_a=$pp
-    case $_wa_a in ''|0|1) break;; esac
-    read_all "/proc/$_wa_a/comm" ''; _wa_cm=$x
-    case $_wa_cm in *[!A-Za-z0-9._+-]*) _wa_cm=$(printf '%s' "$_wa_cm" | head -c 32 | tr -c 'A-Za-z0-9._+-' _);; esac
-    [ "$_wa_cm" = herdr ] && _wa_has_herdr=1
-    _wa_anc="$_wa_anc$_wa_a:$_wa_cm,"
-    _wa_i=$((_wa_i + 1))
-  done
 }
 _check_claude() {
   _cpid=$1 _cf=$2 _ccfg=$3
@@ -254,9 +242,17 @@ _check_claude() {
     fi
     return 0
   fi
-  _walk_herdr_anc "$_cpid"
-  anc=$_wa_anc
-  if [ "$_wa_has_herdr" != 1 ]; then
+  anc= a=$_cpid i=0 _has_herdr=0
+  while [ "$i" -lt 40 ]; do
+    ppid_of "$a"; a=$pp
+    case $a in ''|0|1) break;; esac
+    read_all "/proc/$a/comm" ''; cm=$x
+    case $cm in *[!A-Za-z0-9._+-]*) cm=$(printf '%s' "$cm" | head -c 32 | tr -c 'A-Za-z0-9._+-' _);; esac
+    [ "$cm" = herdr ] && _has_herdr=1
+    anc="$anc$a:$cm,"
+    i=$((i + 1))
+  done
+  if [ "$_has_herdr" != 1 ]; then
     if [ -n "$hsid" ] && [ "$sid" = "$hsid" ]; then
       _other_owns=1
     fi
@@ -362,9 +358,17 @@ _check_claude_fg_nosess() {
   _nhp=$(printf '%s\n' "$_nenv" | sed -n 's/^HERDR_PANE_ID=//p' | head -n 1)
   _nhs=$(printf '%s\n' "$_nenv" | sed -n 's/^HERDR_SOCKET_PATH=//p' | head -n 1)
   [ "$_nhp" = "$pane" ] && [ "$_nhs" = "$sock" ] || return 0
-  _walk_herdr_anc "$_npid"
-  [ "$_wa_has_herdr" = 1 ] || return 0
-  _nanc=$_wa_anc
+  _nanc= _na=$_npid _ni=0 _nhas_herdr=0
+  while [ "$_ni" -lt 40 ]; do
+    ppid_of "$_na"; _na=$pp
+    case $_na in ''|0|1) break;; esac
+    read_all "/proc/$_na/comm" ''; _ncm=$x
+    case $_ncm in *[!A-Za-z0-9._+-]*) _ncm=$(printf '%s' "$_ncm" | head -c 32 | tr -c 'A-Za-z0-9._+-' _);; esac
+    [ "$_ncm" = herdr ] && _nhas_herdr=1
+    _nanc="$_nanc$_na:$_ncm,"
+    _ni=$((_ni + 1))
+  done
+  [ "$_nhas_herdr" = 1 ] || return 0
   _nexe=$(readlink "/proc/$_npid/exe" 2>/dev/null | tr '\n\r' '  ')
   _nargv=$(head -c 4096 "/proc/$_npid/cmdline" 2>/dev/null | tr '\0\n\r' '\001  ')
   printf 'fgclaude\npid=%s\nstart=%s\ncomm=%s\nexe=%s\nargv=%s\nanc=%s\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s\0' "$_npid" "$st" "$_ncomm" "$_nexe" "$_nargv" "$_nanc" "$_nhp" "$_nhs"
@@ -374,9 +378,8 @@ for d in /proc/[0-9]*; do
   pid=${d#/proc/}
   read_all "$d/comm" "$nl"
   while :; do case $x in *"$nl") x=${x%"$nl"};; *) break;; esac; done
-  _cpm_rc=0
-  claude_proc_match "$d" "$x" || _cpm_rc=$?
-  if [ "$_cpm_rc" = 0 ]; then
+  case $x in
+  claude)
     case $_fg_pids in *" $pid "*) continue;; esac
     if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
     case $_seen_claude in *" $pid "*) ;; *)
@@ -385,16 +388,29 @@ for d in /proc/[0-9]*; do
         _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
       fi ;;
     esac
-    _check_claude_fg_nosess "$pid" "$x"
-    continue
-  elif [ "$_cpm_rc" = 2 ]; then
-    if stat_of "$pid"; then
-      _unreadable_claude=1
-      _note_live_claude "$pid"
-    fi
-    continue
-  fi
-  case $x in
+    _check_claude_fg_nosess "$pid" "$x" ;;
+  node|nodejs|bun|deno)
+    case $_fg_pids in *" $pid "*) continue;; esac
+    grep -q 'claude' "$d/cmdline" 2>/dev/null || continue
+    if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
+    case $_seen_claude in *" $pid "*) ;; *)
+      claude_cfg_dir "$d"
+      if [ -f "$clcfg/sessions/$pid.json" ]; then
+        _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
+      fi ;;
+    esac
+    _check_claude_fg_nosess "$pid" "$x" ;;
+  [0-9]*.[0-9]*)
+    case $_fg_pids in *" $pid "*) continue;; esac
+    case $(readlink "$d/exe" 2>/dev/null) in */claude/*) ;; *) continue;; esac
+    if [ ! -r "$d/environ" ]; then _unreadable_claude=1; _note_live_claude "$pid"; continue; fi
+    case $_seen_claude in *" $pid "*) ;; *)
+      claude_cfg_dir "$d"
+      if [ -f "$clcfg/sessions/$pid.json" ]; then
+        _check_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg"
+      fi ;;
+    esac
+    _check_claude_fg_nosess "$pid" "$x" ;;
   codex|agy|devin|opencode|pi)
     [ -z "$_other_fg" ] || continue
     stat_of "$pid" || continue
@@ -404,8 +420,15 @@ for d in /proc/[0-9]*; do
     _hp=$(printf '%s\n' "$_env" | sed -n 's/^HERDR_PANE_ID=//p' | head -n 1)
     _hs=$(printf '%s\n' "$_env" | sed -n 's/^HERDR_SOCKET_PATH=//p' | head -n 1)
     [ "$_hp" = "$pane" ] && [ "$_hs" = "$sock" ] || continue
-    _walk_herdr_anc "$pid"
-    [ "$_wa_has_herdr" = 1 ] && _other_fg=$x ;;
+    a=$pid i=0 _has_herdr=0
+    while [ "$i" -lt 40 ]; do
+      ppid_of "$a"; a=$pp
+      case $a in ''|0|1) break;; esac
+      read_all "/proc/$a/comm" ''
+      [ "$x" = herdr ] && { _has_herdr=1; break; }
+      i=$((i + 1))
+    done
+    [ "$_has_herdr" = 1 ] && _other_fg=$x ;;
   esac
 done
 [ -n "$_other_fg" ] && printf 'otherfg=%s\0' "$_other_fg"
@@ -596,31 +619,18 @@ func (p herdrClaudeProbeResult) foregroundClaudeProc() *convoProc {
 
 var reClaudeVersionComm = regexp.MustCompile(`^[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$`)
 
-func isClaudeNodeScript(script string) bool {
-	if script == "" {
-		return false
-	}
-	sb := path.Base(script)
-	return strings.Contains(script, "claude-code/cli") ||
-		strings.Contains(script, "@anthropic-ai/claude-code/") ||
-		sb == "claude" ||
-		sb == "claude-code"
-}
-
-// isClaudeCLIProcess verifies that a /proc process (comm, readlink exe,
-// \x01-delimited argv) matched by claude_proc_match is a Claude Code CLI
-// process (native binary, native versioned install under */claude/* or via a
-// "claude" symlink, npm/node/bun/deno running claude-code/cli or claude script
-// including Node 24's comm="MainThread" and post-process.title="claude", or a
-// #!/bin/sh wrapper named claude). Rejects cat, less, shells, or arbitrary
-// node/bun scripts that merely mention "claude" in arguments.
+// isClaudeCLIProcess strictly verifies that a /proc process (comm, readlink exe,
+// \x01-delimited argv) is a Claude Code CLI binary (native binary, versioned
+// binary under */claude/*, node/bun/deno running claude-code/cli or claude
+// script, or #!/bin/sh wrapper named claude). Never matches cat, less, shells,
+// or arbitrary node/bun scripts that merely mention "claude" in arguments.
 func isClaudeCLIProcess(comm, exe, argvRaw string) bool {
 	comm = strings.TrimSpace(comm)
 	exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)")
-	if exe == "" {
-		return false
+	exeBase := ""
+	if exe != "" {
+		exeBase = path.Base(exe)
 	}
-	exeBase := path.Base(exe)
 	var argv []string
 	if argvRaw != "" {
 		argv = strings.Split(argvRaw, "\x01")
@@ -632,12 +642,15 @@ func isClaudeCLIProcess(comm, exe, argvRaw string) bool {
 	case "claude":
 		return true
 	case "node", "nodejs", "bun", "deno":
-		if script, _ := nodeScriptArg(argv); script != "" {
-			return isClaudeNodeScript(script)
+		script, _ := nodeScriptArg(argv)
+		if script == "" {
+			return false
 		}
-		// Node/Bun overwrites both comm and /proc/<pid>/cmdline to ["claude"]
-		// when Claude Code sets process.title = "claude".
-		return comm == "claude" && len(argv) == 1 && path.Base(strings.TrimSpace(argv[0])) == "claude"
+		sb := path.Base(script)
+		return strings.Contains(script, "claude-code/cli") ||
+			strings.Contains(script, "@anthropic-ai/claude-code/") ||
+			sb == "claude" ||
+			sb == "claude-code"
 	case "sh", "dash", "bash", "zsh":
 		script, _ := shellScriptArg(argv)
 		if script == "" {
@@ -648,61 +661,46 @@ func isClaudeCLIProcess(comm, exe, argvRaw string) bool {
 		if strings.Contains(exe, "/claude/versions/") || strings.Contains(exe, "/claude/") {
 			return comm == "claude" || reClaudeVersionComm.MatchString(comm)
 		}
-		// A symlink named "claude" pointing to a binary outside */claude/*
-		// sets Linux comm="claude" and argv[0] basename "claude" (whereas
-		// `exec -a claude cat` keeps comm="cat").
-		if comm == "claude" && len(argv) > 0 && path.Base(strings.TrimSpace(argv[0])) == "claude" {
-			return true
-		}
 		return false
 	}
 }
 
 // isClaudeProcessEntry strictly verifies a herdr pane.process_info entry on
-// non-/proc hosts (macOS/BSD). Fails closed for missing argv, cat, less,
-// shells, or arbitrary node/bun commands; requires a positive PID and
-// corroborated Claude Code identity across name and argv.
+// non-/proc hosts (macOS/BSD). Fails closed for cat, less, shells, or arbitrary
+// node/bun commands; requires a positive PID and process identity matching
+// Claude Code.
 func isClaudeProcessEntry(e herdr.ProcessEntry) bool {
-	if e.PID <= 0 || len(e.Argv) == 0 {
+	if e.PID <= 0 {
 		return false
 	}
 	name := strings.TrimSpace(e.Name)
-	a0 := strings.TrimSpace(e.Argv[0])
-	if a0 == "" {
-		return false
-	}
-	a0Base := path.Base(a0)
 	switch name {
 	case "claude":
-		switch a0Base {
-		case "node", "nodejs", "bun", "deno":
-			if script, _ := nodeScriptArg(e.Argv); script != "" {
-				return isClaudeNodeScript(script)
-			}
-			return false
-		case "sh", "dash", "bash", "zsh":
-			script, _ := shellScriptArg(e.Argv)
-			return script != "" && path.Base(script) == "claude"
-		default:
-			return a0Base == "claude" || strings.Contains(a0, "/claude/")
+		if len(e.Argv) == 0 {
+			return true
 		}
+		a0 := strings.TrimSpace(e.Argv[0])
+		return a0 == "" || path.Base(a0) == "claude" || strings.Contains(a0, "/claude/")
 	case "node", "nodejs", "bun", "deno":
 		script, _ := nodeScriptArg(e.Argv)
-		return isClaudeNodeScript(script)
-	case "MainThread":
-		switch a0Base {
-		case "node", "nodejs", "bun", "deno":
-			script, _ := nodeScriptArg(e.Argv)
-			return isClaudeNodeScript(script)
-		default:
+		if script == "" {
 			return false
 		}
+		sb := path.Base(script)
+		return strings.Contains(script, "claude-code/cli") ||
+			strings.Contains(script, "@anthropic-ai/claude-code/") ||
+			sb == "claude" ||
+			sb == "claude-code"
 	case "sh", "dash", "bash", "zsh":
 		script, _ := shellScriptArg(e.Argv)
-		return script != "" && path.Base(script) == "claude"
+		if script == "" {
+			return false
+		}
+		return path.Base(script) == "claude" && name == "claude"
 	default:
-		if reClaudeVersionComm.MatchString(name) {
-			return strings.Contains(a0, "/claude/") || a0Base == "claude"
+		if reClaudeVersionComm.MatchString(name) && len(e.Argv) > 0 {
+			a0 := strings.TrimSpace(e.Argv[0])
+			return strings.Contains(a0, "/claude/") || path.Base(a0) == "claude" || path.Base(a0) == name
 		}
 		return false
 	}

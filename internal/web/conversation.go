@@ -501,7 +501,7 @@ codex_sub() {
 codex_resume_of() {
   tr '\0' '\001' <"/proc/$1/cmdline" 2>/dev/null | awk -v want=resume '` + codexArgsAwk + `'
 }
-` + convoEndpointSh + claudeConfigDirSh + claudeProcMatchSh + `
+` + convoEndpointSh + claudeConfigDirSh + `
 # A process's record: what it is, where its log is, and where it runs.
 rec() { # pid start fg procstart sid log agent [via]
   env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE)=' | head -c 4096)
@@ -822,7 +822,9 @@ tree:*)
     agy) agys="$agys $d";;
     devin) devins="$devins $d";;
     pi) [ "$only" = opencode ] || { pi_exe_ok "$d" && pis="$pis $d"; };;
-    *) [ "$only" = opencode ] || { claude_proc_match "$d" "$x" && claudes="$claudes $d"; };;
+    claude) [ "$only" = opencode ] || claudes="$claudes $d";;
+    node|bun) [ "$only" = opencode ] || { grep -q 'claude' "$d/cmdline" 2>/dev/null && claudes="$claudes $d"; };;
+    [0-9]*.[0-9]*) [ "$only" = opencode ] || { case $(readlink "$d/exe" 2>/dev/null) in */claude/*) claudes="$claudes $d";; esac; };;
     esac
   done
   for d in $claudes; do
