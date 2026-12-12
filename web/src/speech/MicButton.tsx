@@ -45,7 +45,7 @@ export function MicButton({ dictation, isTouch, disabled }: MicButtonProps) {
       className={cls}
       data-speech-mic=""
       data-speech-phase={state.phase}
-      disabled={disabled}
+      disabled={disabled || transcribing}
       aria-label={baseLabel}
       aria-pressed={recording || notice}
       aria-busy={starting || transcribing}

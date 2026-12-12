@@ -970,6 +970,132 @@ func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// tmuxFocusPaneCommand verifies that pane ($5, validated %<digits>) belongs to
+// the session's bound tmux session ($3, validated $<digits>; or session name $2
+// fallback) and server PID ($4, optional digits) on validated socket ($1), then
+// focuses its window and pane via select-window + select-pane.
+// Exit codes: 0 ("ok"), 11 ("missing"), 12 ("other"), 13 ("failed").
+func tmuxFocusPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
+	if !isValidTmuxSocket(socketPath) {
+		socketPath = ""
+	}
+	if !tmuxSessionIDRE.MatchString(boundID) {
+		boundID = ""
+	}
+	if !isDigits(boundServerPID) {
+		boundServerPID = ""
+	}
+	if !tmuxPane.MatchString(pane) {
+		pane = ""
+	}
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+unset TMUX TMUX_PANE
+tsock=$1 name=$2 sidwant=$3 pidwant=$4 pane=$5
+[ -n "$pane" ] || { echo missing; exit 11; }
+` + tmuxCmdHelperSh + `
+command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }
+want=$sidwant
+if [ -z "$want" ] && [ -n "$name" ]; then
+  us=$(printf '\037')
+  esc=$(printf '%s' "$name" | sed 's/\\/\\\\/g')
+  while IFS= read -r line; do
+    case "$line" in
+      *"$us"*) id=${line%%"$us"*}; nm=${line#*"$us"}; [ "$nm" = "$name" ] && { want="$id"; break; } ;;
+      *'\037'*) id=${line%%'\037'*}; nm=${line#*'\037'}; [ "$nm" = "$esc" ] && { want="$id"; break; } ;;
+    esac
+  done <<EOF
+$(tcmd list-sessions -F "#{session_id}${us}#{session_name}" 2>/dev/null)
+EOF
+fi
+[ -n "$want" ] || { echo missing; exit 11; }
+info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{window_id}' 2>/dev/null | head -c 400 | tr -d '\n')
+[ -n "$info" ] || { echo missing; exit 11; }
+gpid=${info%% *}; rest=${info#* }
+gsid=${rest%% *}; rest=${rest#* }
+gpane=${rest%% *}; gwin=${rest#* }
+if [ "$gpane" != "$pane" ] || [ -z "$gwin" ]; then
+  echo other; exit 12
+fi
+if [ -n "$pidwant" ] && [ "$gpid" != "$pidwant" ]; then
+  echo other; exit 12
+fi
+if [ "$gsid" != "$want" ]; then
+  echo other; exit 12
+fi
+tcmd select-window -t "$gwin" >/dev/null 2>&1 || { echo failed; exit 13; }
+tcmd select-pane -t "$pane" >/dev/null 2>&1 || { echo failed; exit 13; }
+echo ok
+`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " +
+		sshx.QuoteShell(socketPath) + " " +
+		sshx.QuoteShell(tmuxName) + " " +
+		sshx.QuoteShell(boundID) + " " +
+		sshx.QuoteShell(boundServerPID) + " " +
+		sshx.QuoteShell(pane)
+}
+
+// POST /api/sessions/{id}/tmux/focus-pane {"pane":"%3"}
+// Focuses the given tmux pane (and its containing window) in the owner's
+// running tmux session after verifying the pane belongs to that session.
+func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Pane string `json:"pane"`
+	}
+	if err := readJSON(r, &b); err != nil || !tmuxPane.MatchString(b.Pane) {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid tmux pane id is required")
+		return
+	}
+	u := currentUser(r)
+	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return
+	}
+	if sess.State() == term.StateReconnecting {
+		writeError(w, http.StatusConflict, "session_reconnecting", "this session is reconnecting")
+		return
+	}
+	if sess.State() != term.StateRunning {
+		writeError(w, http.StatusConflict, "session_ended", "this session has ended")
+		return
+	}
+	if sess.CurrentPersistence() != store.PersistTmux {
+		writeError(w, http.StatusBadRequest, "not_tmux", "tmux pane focus is only available for tmux sessions")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	id := s.ensureTmuxTarget(ctx, sess)
+	res, err := sshx.Exec(ctx, sess.Client(), tmuxFocusPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, b.Pane), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		if errors.Is(err, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		var xe *sshx.ExitError
+		if errors.As(err, &xe) {
+			out := strings.TrimSpace(string(res.Out))
+			switch {
+			case xe.Status == 11 || out == "missing":
+				writeError(w, http.StatusNotFound, "pane_missing", "tmux pane not found")
+				return
+			case xe.Status == 12 || out == "other":
+				writeError(w, http.StatusConflict, "pane_other_session", "tmux pane belongs to another session")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "host_error", "could not focus tmux pane")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "host_error", "could not reach host")
+		return
+	}
+	if strings.TrimSpace(string(res.Out)) == "ok" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	writeError(w, http.StatusBadGateway, "host_error", "could not focus tmux pane")
+}
+
 // tmuxVerifySessionCommand performs a read-only check on the default socket.
 func tmuxVerifySessionCommand(name, boundID string) string {
 	return tmuxVerifySessionCommandWithSocket(name, boundID, "")

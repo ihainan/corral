@@ -758,15 +758,20 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 .composer-send.is-stop, .composer-send.is-stop:hover { background: var(--term-fg); color: var(--term-bg); }
 .composer-send.is-alt { background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
 .composer-send.is-alt:hover { background: color-mix(in srgb, var(--accent) 22%, var(--term-bg)); }
-.composer-send.is-alt.is-labeled {
+.composer-send.is-labeled {
   width: auto; height: 32px; padding: 0 10px; border-radius: 999px;
-  display: inline-flex; align-items: center; gap: 6px;
+  display: inline-flex; align-items: center; gap: 4px;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
 }
+.composer-send.is-alt.is-labeled {
+  gap: 6px;
+}
 .composer-send-label { white-space: nowrap; }
+.composer-send-label-short { display: none; white-space: nowrap; }
 @media (max-width: 899.98px) {
-  .composer-send-label { display: none; }
-  .composer-send.is-alt.is-labeled { width: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+  .composer-send.is-labeled { padding: 0 8px; gap: 4px; }
+  .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
+  .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
 .composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
 .composer-tip-wrap + .composer-tip-wrap,

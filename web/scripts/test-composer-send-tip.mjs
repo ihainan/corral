@@ -44,14 +44,18 @@ const claudeWorking = resolveComposerSendTips({
   sendKey: 'Enter',
   sendNowKey: 'Ctrl+Enter',
 })
+assert.equal(claudeWorking.primaryLabelKey, 'convo.sendQueue')
+assert.equal(claudeWorking.primaryShowLabel, true)
 assert.equal(claudeWorking.primaryTipKey, 'convo.sendTip.queue')
 assert.equal(claudeWorking.primaryShortcut, 'Enter')
 assert.deepEqual(claudeWorking.alt, {
   kind: 'sendNow',
   labelKey: 'convo.claudeSendNow',
+  shortLabelKey: 'convo.claudeSendNowShort',
   tipKey: 'convo.sendTip.claudeNow',
   shortcut: 'Ctrl+Enter',
   showTextOnWide: true,
+  showTextOnNarrow: true,
 })
 
 // 3. Antigravity working + draft on Mac
@@ -64,14 +68,18 @@ const agyWorking = resolveComposerSendTips({
   sendKey: 'Return',
   sendNowKey: '⌘Return',
 })
-assert.equal(agyWorking.primaryTipKey, 'convo.sendTip.queue')
+assert.equal(agyWorking.primaryLabelKey, 'convo.sendQueue')
+assert.equal(agyWorking.primaryShowLabel, true)
+assert.equal(agyWorking.primaryTipKey, 'convo.sendTip.agyQueue')
 assert.equal(agyWorking.primaryShortcut, 'Return')
 assert.deepEqual(agyWorking.alt, {
   kind: 'sendNow',
   labelKey: 'convo.agySendNow',
+  shortLabelKey: 'convo.agySendNowShort',
   tipKey: 'convo.sendTip.agyNow',
   shortcut: '⌘Return',
   showTextOnWide: true,
+  showTextOnNarrow: true,
 })
 
 // 4. Codex working + draft: primary steers, alt queues after turn
@@ -84,14 +92,18 @@ const codexWorking = resolveComposerSendTips({
   sendKey: 'Enter',
   sendNowKey: 'Ctrl+Enter',
 })
+assert.equal(codexWorking.primaryLabelKey, 'convo.sendSteer')
+assert.equal(codexWorking.primaryShowLabel, true)
 assert.equal(codexWorking.primaryTipKey, 'convo.sendTip.codexSteer')
 assert.equal(codexWorking.primaryShortcut, 'Enter')
 assert.deepEqual(codexWorking.alt, {
   kind: 'queueAfter',
   labelKey: 'convo.queueAfter',
+  shortLabelKey: 'convo.queueAfterShort',
   tipKey: 'convo.sendTip.codexQueueAfter',
   shortcut: undefined,
-  showTextOnWide: false,
+  showTextOnWide: true,
+  showTextOnNarrow: true,
 })
 
 // 5. Touch devices omit keyboard shortcuts from tooltips
@@ -237,8 +249,9 @@ assert.match(btnSrc, /onPointerCancel[\s\S]*touchPressCancel[\s\S]*scheduleAutoD
 assert.match(btnSrc, /clearLongTimer\(\)[\s\S]*clearDismissTimer\(\)[\s\S]*clearSuppressTimer\(\)/)
 
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+assert.match(termCss, /\.composer-send\.is-labeled/)
 assert.match(termCss, /\.composer-send\.is-alt\.is-labeled/)
-assert.match(termCss, /@media \(max-width: 899\.98px\)[\s\S]*\.composer-send-label\s*\{\s*display:\s*none;\s*\}/)
+assert.match(termCss, /@media \(max-width: 899\.98px\)[\s\S]*\.composer-send\.is-alt\.is-labeled \.composer-send-label-short\s*\{\s*display:\s*inline;\s*\}/)
 assert.match(termCss, /\.composer-tip\s*\{/)
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')

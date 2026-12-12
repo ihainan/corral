@@ -2665,7 +2665,11 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.terms.Get(currentUser(r).ID, al.session)
 	if err != nil || sess.State() != term.StateRunning {
-		writeError(w, http.StatusGone, "alert_gone", "the session has ended")
+		if err == nil && sess.State() == term.StateReconnecting {
+			writeError(w, http.StatusConflict, "session_reconnecting", "the session is reconnecting")
+			return
+		}
+		writeError(w, http.StatusGone, "session_ended", "the session has ended")
 		return
 	}
 	socket := s.herdrSocks.get(sess.ID)

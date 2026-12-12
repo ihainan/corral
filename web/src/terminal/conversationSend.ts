@@ -85,6 +85,7 @@ export function describeConversationRefusal(
   const v = viewRefusal(e.code)
   if (v) return v
   if (isPaneOwnershipErrorCode(e.code)) return errorText(e)
+  if (e.code === 'session_reconnecting') return t('agents.reconnectingSendBlocked')
   if (e.code === 'agent_changed') return t(opts?.forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
   if (e.code === 'not_in_front') return t('convo.notFront')
   if (e.code === 'agent_waiting' && opts?.hasDialog) return t('agents.dialogOpen')

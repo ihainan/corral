@@ -142,6 +142,7 @@ export function ReconnectBanner({ attempt, nextRetryAt, watch = false, inputNotS
             <button
               type="button"
               className="btn btn-ghost host-reconnect-btn"
+              title={t('term.disconnectSessionHint')}
               disabled={ending}
               onClick={() => void handleEnd()}
             >

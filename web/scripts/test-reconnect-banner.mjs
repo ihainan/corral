@@ -103,7 +103,7 @@ const { adminEndSessionCopy } = await import(pageTextUrl)
   )
   assert.ok(htmlZh.includes('与主机的连接已断开，正在重连（第 3 次，10 秒后重试）'), `zh text: ${htmlZh}`)
   assert.ok(htmlZh.includes('立即重试'), `zh retry btn: ${htmlZh}`)
-  assert.ok(htmlZh.includes('结束会话'), `zh end btn: ${htmlZh}`)
+  assert.ok(htmlZh.includes('断开连接'), `zh disconnect btn: ${htmlZh}`)
 
   const htmlZhNow = renderToStaticMarkup(
     React.createElement(ReconnectBanner, {
@@ -129,7 +129,7 @@ const { adminEndSessionCopy } = await import(pageTextUrl)
   )
   assert.ok(htmlWatch.includes('与主机的连接已断开，正在重连（第 2 次，5 秒后重试）'))
   assert.ok(!htmlWatch.includes('立即重试'), 'watcher must not see retry button')
-  assert.ok(!htmlWatch.includes('结束会话'), 'watcher must not see end button')
+  assert.ok(!htmlWatch.includes('断开连接'), 'watcher must not see disconnect button')
 
   i18n.setLang('en')
   const htmlEn = renderToStaticMarkup(
@@ -143,7 +143,7 @@ const { adminEndSessionCopy } = await import(pageTextUrl)
   )
   assert.ok(htmlEn.includes('Connection to the host was lost. Reconnecting (attempt 3, retrying in 10 s)'), `en text: ${htmlEn}`)
   assert.ok(htmlEn.includes('Retry now'), `en retry btn: ${htmlEn}`)
-  assert.ok(htmlEn.includes('End session'), `en end btn: ${htmlEn}`)
+  assert.ok(htmlEn.includes('Disconnect'), `en disconnect btn: ${htmlEn}`)
 }
 
 // 3. endedBannerModel maps reconnect failure reason codes to clear stop reasons.

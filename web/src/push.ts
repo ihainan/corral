@@ -123,16 +123,34 @@ export async function disablePush(): Promise<void> {
   notifyPushSubChange()
 }
 
+export type PushOfferKind = 'none' | 'enable' | 'needs-home-screen'
+
+export function decidePushOfferKind(opts: {
+  state: PushState
+  notificationPermission?: NotificationPermission | null
+  serverEnabled: boolean
+  hasPublicKey: boolean
+}): PushOfferKind {
+  if (!opts.serverEnabled) return 'none'
+  if (opts.state === 'needs-home-screen') return 'needs-home-screen'
+  if (opts.state === 'off' && opts.notificationPermission === 'default' && opts.hasPublicKey) return 'enable'
+  return 'none'
+}
+
 // offerAlerts asks, now and then, whether this device should get alerts:
-// when an agent is first seen here and the browser has not been asked yet
-// (permission neither granted nor refused). The prompt itself must come from
-// a tap (iOS), so what is shown is a toast whose button asks. At most three
-// times, a week apart; the setting stays in the settings page.
+// when an agent is first seen here (or first waits for you on the agents page)
+// and the browser has not been asked yet (permission neither granted nor refused),
+// or when iOS Safari needs the app added to the Home Screen first.
+// The prompt itself must come from a tap (iOS), so what is shown is a toast whose
+// button asks. At most three times, a week apart; the setting stays in the settings page.
 const OFFER_KEY = 'corral.alertOffer' // "<times>:<last ms>"
 const OFFER_EVERY = 7 * 24 * 3600 * 1000
 let offeredNow = false // once per page load
-export async function offerAlerts(show: (ask: () => Promise<PushState>) => void) {
-  if (offeredNow || !('Notification' in window) || Notification.permission !== 'default') return
+export async function offerAlerts(
+  show: (ask: () => Promise<PushState>) => void,
+  onNeedsHomeScreen?: () => void,
+) {
+  if (offeredNow) return
   const [times, last] = (local.get(OFFER_KEY) ?? '0:0').split(':').map(Number)
   if (times >= 3 || Date.now() - last < OFFER_EVERY) return
   offeredNow = true
@@ -140,10 +158,31 @@ export async function offerAlerts(show: (ask: () => Promise<PushState>) => void)
   // too), given back if it turns out not to be offered.
   const before = local.get(OFFER_KEY)
   local.set(OFFER_KEY, `${times + 1}:${Date.now()}`)
-  const giveBack = () => (before === null ? local.remove(OFFER_KEY) : local.set(OFFER_KEY, before))
+  const giveBack = () => {
+    offeredNow = false
+    if (before === null) local.remove(OFFER_KEY)
+    else local.set(OFFER_KEY, before)
+  }
   const st = await pushState().catch((): PushState => 'unsupported')
-  const info = st === 'off' ? await api<{ enabled: boolean; public_key?: string }>('GET', '/api/push').catch(() => null) : null
-  if (!info?.enabled || !info.public_key) return giveBack()
-  const key = info.public_key
-  show(() => enablePush(key))
+  if (st !== 'off' && st !== 'needs-home-screen') return giveBack()
+  if (st === 'needs-home-screen' && !onNeedsHomeScreen) return giveBack()
+  const perm = typeof Notification !== 'undefined' ? Notification.permission : null
+  if (st === 'off' && perm !== 'default') return giveBack()
+  const info = await api<{ enabled: boolean; public_key?: string }>('GET', '/api/push').catch(() => null)
+  const kind = decidePushOfferKind({
+    state: st,
+    notificationPermission: perm,
+    serverEnabled: !!info?.enabled,
+    hasPublicKey: !!info?.public_key,
+  })
+  if (kind === 'needs-home-screen') {
+    onNeedsHomeScreen?.()
+    return
+  }
+  if (kind === 'enable' && info?.public_key) {
+    const key = info.public_key
+    show(() => enablePush(key))
+    return
+  }
+  giveBack()
 }

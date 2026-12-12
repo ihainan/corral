@@ -1862,54 +1862,59 @@ function NotificationsHome({
     )
   }
 
-  let pushBody: ReactNode = null
-  if (push.view === 'loading') pushBody = <p className="loading">{t('common.loading')}</p>
+  let pushDeviceSectionBody: ReactNode = null
+  let pushAccountSection: ReactNode = null
+  if (push.view === 'loading') pushDeviceSectionBody = <p className="loading">{t('common.loading')}</p>
   else if (push.view === 'load-failed') {
-    pushBody = (
+    pushDeviceSectionBody = (
       <p className="inline-error" role="alert">
         <span>{t('common.loadFailed')}</span>
         <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('common.retry')}</button>
       </p>
     )
   } else if (push.info && !push.info.enabled) {
-    pushBody = <p className="hint">{t('push.unavailable')}</p>
+    pushDeviceSectionBody = <p className="hint">{t('push.unavailable')}</p>
   } else {
-    pushBody = (
-      <div className="settings-group">
-        {deviceBody}
-        <Switch
-          label={t('push.notifyNeeds')}
-          hint={t('push.notifyNeedsHint')}
-          icon={<BellRing {...ROW_ICON} />}
-          itemId="notifyNeeds"
-          checked={prefs.notifyNeeds}
-          onChange={(v) => setPrefs({ notifyNeeds: v })}
-        />
-        <Switch
-          label={t('push.notifyFailed')}
-          hint={t('push.notifyFailedHint')}
-          icon={<CircleAlert {...ROW_ICON} />}
-          itemId="notifyFailed"
-          checked={prefs.notifyFailed}
-          onChange={(v) => setPrefs({ notifyFailed: v })}
-        />
-        <Switch
-          label={t('push.notifyDone')}
-          hint={t('push.notifyDoneHint')}
-          icon={<CircleCheck {...ROW_ICON} />}
-          itemId="notifyDone"
-          checked={prefs.notifyDone}
-          onChange={(v) => setPrefs({ notifyDone: v })}
-        />
-        <Switch
-          label={t('push.notifyTitleOnly')}
-          hint={t('push.notifyTitleOnlyHint')}
-          icon={<EyeOff {...ROW_ICON} />}
-          itemId="notifyTitleOnly"
-          checked={prefs.notifyTitleOnly}
-          onChange={(v) => setPrefs({ notifyTitleOnly: v })}
-        />
-      </div>
+    pushDeviceSectionBody = <div className="settings-group">{deviceBody}</div>
+    pushAccountSection = (
+      <section className="section" data-notify-scope="account">
+        <h2>{t('push.scopeAllDevices')}</h2>
+        <p className="hint">{t('push.scopeAllDevicesHint')}</p>
+        <div className="settings-group">
+          <Switch
+            label={t('push.notifyNeeds')}
+            hint={t('push.notifyNeedsHint')}
+            icon={<BellRing {...ROW_ICON} />}
+            itemId="notifyNeeds"
+            checked={prefs.notifyNeeds}
+            onChange={(v) => setPrefs({ notifyNeeds: v })}
+          />
+          <Switch
+            label={t('push.notifyFailed')}
+            hint={t('push.notifyFailedHint')}
+            icon={<CircleAlert {...ROW_ICON} />}
+            itemId="notifyFailed"
+            checked={prefs.notifyFailed}
+            onChange={(v) => setPrefs({ notifyFailed: v })}
+          />
+          <Switch
+            label={t('push.notifyDone')}
+            hint={t('push.notifyDoneHint')}
+            icon={<CircleCheck {...ROW_ICON} />}
+            itemId="notifyDone"
+            checked={prefs.notifyDone}
+            onChange={(v) => setPrefs({ notifyDone: v })}
+          />
+          <Switch
+            label={t('push.notifyTitleOnly')}
+            hint={t('push.notifyTitleOnlyHint')}
+            icon={<EyeOff {...ROW_ICON} />}
+            itemId="notifyTitleOnly"
+            checked={prefs.notifyTitleOnly}
+            onChange={(v) => setPrefs({ notifyTitleOnly: v })}
+          />
+        </div>
+      </section>
     )
   }
 
@@ -1957,11 +1962,13 @@ function NotificationsHome({
         </div>
       </section>
 
-      <section className="section">
-        <h2>{t('push.title')}</h2>
-        {pushBody}
+      <section className="section" data-notify-scope="device">
+        <h2>{t('push.scopeThisDevice')}</h2>
+        {pushDeviceSectionBody}
         {push.error && <p className="err" role="alert">{push.error}</p>}
       </section>
+
+      {pushAccountSection}
 
       <section className="section">
         <h2>{t('settings.section.more')}</h2>

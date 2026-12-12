@@ -1981,17 +1981,34 @@ export function ConversationView({
   }, [active, kActive])
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
+  const unqueuedStuckCount = pending.filter((q) => q.unqueued && q.state === 'stuck').length
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
+    const isHideableRemote = p.queued || p.state === 'stuck'
     const meta = (
       <div className="convo-meta">
         <span role="status">{t(p.unknownResult ? 'corrald.unknownResultLabel' : p.opened ? 'convo.sentOnly' : p.state === 'sending' ? 'convo.sending' : went ? 'convo.wentSub' : p.state === 'stuck' ? 'convo.stuck' : 'convo.sent')}</span>
         {(went || p.quiet || p.queued || p.state === 'stuck' || p.unknownResult) && (
-          <button type="button" className="link-btn" onClick={() => onDismiss(p.id)}>{t('common.close')}</button>
+          <button
+            type="button"
+            className="link-btn"
+            title={isHideableRemote ? t('convo.pending.hideHint') : undefined}
+            onClick={() => onDismiss(p.id)}
+          >
+            {t(isHideableRemote ? 'convo.pending.hide' : 'common.close')}
+          </button>
         )}
       </div>
     )
-    const note = <SentNote p={p} onEnter={onEnter && (() => onEnter(p.id))} onResend={onResend && (() => onResend(p.id))} onShowTerminal={onLook ?? onShowTerminal} />
+    const note = (
+      <SentNote
+        p={p}
+        unqueuedCount={p.unqueued && p.state === 'stuck' ? unqueuedStuckCount : undefined}
+        onEnter={onEnter && (() => onEnter(p.id))}
+        onResend={onResend && (() => onResend(p.id))}
+        onShowTerminal={onLook ?? onShowTerminal}
+      />
+    )
     const bangCmd = isClaude ? parsePendingBangCommand(p.shown ?? p.text) : null
     if (bangCmd !== null) {
       return (
@@ -8831,7 +8848,7 @@ function resetsAt(sec: number): string {
 // for it here is the person's own); or only that the conversation has not
 // caught up, the terminal a tap away. Nothing else is said: not seeing it in
 // the log says nothing of whether it arrived.
-function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
+function SentNote({ p, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: ConvoPending; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
   // (Enter pressed from here: under way, or what became of it.)
   const [entering, setEntering] = useState<'' | 'busy' | 'gone' | 'failed'>('')
   const went = wentOf(p)
@@ -8853,10 +8870,15 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
         )}
       </div>
     )
-  if (p.state === 'stuck')
+  if (p.state === 'stuck') {
+    const batchN = p.unqueued && (unqueuedCount ?? 0) > 1 ? unqueuedCount! : 0
     return (
       <div className="convo-missing">
-        <p>{t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}</p>
+        <p>
+          {batchN > 1
+            ? t('convo.missing.unqueuedMany', { n: batchN })
+            : t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}
+        </p>
         {onEnter && (
           <button
             type="button"
@@ -8870,7 +8892,11 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
               )
             }}
           >
-            {entering === 'busy' ? t('convo.missing.entering') : t('convo.missing.enter')}
+            {entering === 'busy'
+              ? t('convo.missing.entering')
+              : batchN > 1
+                ? t('convo.missing.enterMany', { n: batchN })
+                : t('convo.missing.enter')}
           </button>
         )}
         {entering === 'gone' && <p role="status">{t('convo.missing.enterGone')}</p>}
@@ -8878,6 +8904,7 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
         <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
       </div>
     )
+  }
   if (p.queued)
     return (
       <div className="convo-missing">

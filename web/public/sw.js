@@ -545,8 +545,22 @@ self.addEventListener('notificationclick', (e) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: data.answer, key: e.action }),
       })
-        .then((res) => (res.ok ? null : openPage(url)))
-        .catch(() => openPage(url)),
+        .then(async (res) => {
+          if (res.ok) return null
+          let code = res.status === 401 ? 'unauthenticated' : 'failed'
+          try {
+            const body = await res.json()
+            if (body && typeof body.error === 'string' && /^[a-z0-9_]{1,40}$/.test(body.error)) {
+              code = body.error
+            }
+          } catch {}
+          url.searchParams.set('answer_err', code)
+          return openPage(url)
+        })
+        .catch(() => {
+          url.searchParams.set('answer_err', 'network')
+          return openPage(url)
+        }),
     )
     return
   }

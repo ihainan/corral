@@ -9,12 +9,14 @@ import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
+import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
 import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
+import { consumeAlertAnswerError, heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
+import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
@@ -332,7 +334,7 @@ type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow }
 interface LiveAgentHandle {
   sendDirect: (
     rawText: string,
-    opts?: { queue?: boolean; expectedIdentity?: BroadcastTargetIdentity },
+    opts?: { queue?: boolean; queueIfBusy?: boolean; expectedIdentity?: BroadcastTargetIdentity },
   ) => Promise<ConversationSendOutcome>
   getLiveState: () => {
     blockerReason: string | null
@@ -720,7 +722,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // waited for a while, rather than another shown in its place, and made the pick.)
   const [gaveUp, setGaveUp] = useState(false)
   if (picked && gaveUp) setGaveUp(false) // (found: the next time, waited for again)
-  const waiting = !picked && !kept && !!pick && unsure && !gaveUp && !gone.has(keyOf(pick) ?? '') // (closed from here: not waited for)
+  const reconnectingPick = !picked && !kept && !!pick && pickedSession?.state === 'reconnecting' && !gone.has(keyOf(pick) ?? '')
+  if (reconnectingPick && gaveUp) setGaveUp(false)
+  const waiting = !picked && !kept && !reconnectingPick && !!pick && unsure && !gaveUp && !gone.has(keyOf(pick) ?? '') // (closed from here: not waited for)
   // Its session gone, its agent maybe coming back in another (a gateway
   // restarted, its sessions opened again one by one): for a while the pick
   // stays and nothing is shown in its place (another put there would be
@@ -736,10 +740,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [waiting, holding, pick?.s, pick?.pane]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
   const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
-  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !hadTabs.current && !tabs.length ? entries[0] : undefined)
+  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !hadTabs.current && !tabs.length ? entries[0] : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
-  const unresolved = !!sessions && !!pick && !cur && !waiting && !holding
+  const unresolved = !!sessions && !!pick && !cur && !waiting && !holding && !reconnectingPick
   const pickIsFront = !!frontTab && !!pick && (keyOf(pick) === frontTab.key || (pick.s === frontTab.s && (pick.pane ?? '') === (frontTab.pane ?? '')))
   const ended = unresolved && pickIsFront
   const shownNow = useRef<string | undefined>(undefined)
@@ -1339,6 +1343,37 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       b()
     }
   }, [stack])
+  // Offer push notifications when an agent first needs user attention on the
+  // agents page (including tmux users and iOS Home Screen instructions).
+  const hasNeedsAgent = entries.some((e) => e.row?.status === 'blocked')
+  useEffect(() => {
+    if (!active || !hasNeedsAgent) return
+    void offerAlerts(
+      (ask) =>
+        toast(t('push.offer'), false, {
+          label: t('push.offerAction'),
+          run: () =>
+            void ask()
+              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+              .catch(() => toast(t('push.failed'), true)),
+        }),
+      () => toast(t('push.needsHomeScreen')),
+    )
+  }, [active, hasNeedsAgent, toast])
+  // Surface quick-approval failure reason passed back from the service worker (?answer_err=...).
+  useEffect(() => {
+    const check = () => {
+      const errKey = consumeAlertAnswerError()
+      if (errKey) toast(t(errKey), true)
+    }
+    check()
+    const offOpen = onOpenRequest(check)
+    const offNav = onNavigate(check)
+    return () => {
+      offOpen()
+      offNav()
+    }
+  }, [toast])
   // What was sent to each agent and is not in its log yet, and whether a
   // message to it is on its way: kept here, so going to another agent and
   // back loses neither (a second send of the same could follow).
@@ -1886,7 +1921,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !stack && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
-      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', returnTo: chatAddress(e) })) },
+      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e) })) },
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
         icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
@@ -2111,7 +2146,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return { ok: false, status: 'rejected', error: t(broadcastIneligibleI18nKey(preCheck.reason) as I18nKey) }
     }
     if (liveHandle) {
-      return liveHandle.sendDirect(rawText, { expectedIdentity: pinnedIdentity })
+      return liveHandle.sendDirect(rawText, { expectedIdentity: pinnedIdentity, queueIfBusy: true })
     }
     // Unmounted agent: resolve live bind, verify against pinned confirmation identity, and send with pinned identity.
     const account = authGen()
@@ -2184,18 +2219,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           },
         ].slice(-5),
       )
+      const queueCodex = isBusy && pinnedBind.agent === 'codex'
       try {
         const r = await postConversationSend({
           sessionId: entry.s.id,
           bind: pinnedBind,
           text: prepared.text,
+          queue: queueCodex,
           timeoutMs: SEND_MS,
         })
         if (authGen() !== account) {
           drop()
           return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
         }
-        mark({ state: 'waiting' })
+        mark({ state: 'waiting', ...(queueCodex ? { queued: true } : {}) })
         return { ok: true, status: isBusy ? 'queued' : 'sent', inBox: r?.in_box }
       } catch (e) {
         if (authGen() !== account) {
@@ -2231,7 +2268,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
-    const gEnded = isFocused ? ended : !!gView?.ended
     if (stack && screen === 'list' && sessions !== null && entries.length) {
       return (
         <PhoneList
@@ -2244,17 +2280,116 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         />
       )
     }
-    if (!gEntry && !stack && sessions !== null && (!isFocused || (!waiting && !holding)) && gEnded && gFrontTab) {
+    const missingKind = classifyMissingAgentView({
+      sessionsLoaded: sessions !== null,
+      initialFailed: failed,
+      stack,
+      screen,
+      isFocused,
+      hasEntry: !!gEntry,
+      hasPick: !!pick,
+      hasFrontTab: !!gFrontTab,
+      hadTabs: hadTabs.current,
+      hasAnyEntries: entries.length > 0,
+      pickedSessionState: pickedSession?.state,
+      pickedSessionSummaryMissing: pickedSession ? summaryMissing(pickedSession) : undefined,
+      waiting,
+      holding,
+      gaveUp,
+      closedLocally: !!pick && gone.has(keyOf(pick) ?? ''),
+      nonFocusedEnded: !!gView?.ended,
+    })
+    const backToPhoneList = () => {
+      if (gFrontTab) closeTabs(new Set([gFrontTab.id]))
+      setPick(null)
+      pickKey.current = null
+      setScreen('list')
+      navigate('/agents', true)
+    }
+    if (missingKind === 'initial_failed') {
       return (
         <div className="agents-chat-empty">
-          <p>{t('agentTabs.endedShort')}</p>
-          <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-            {t('agentTabs.close')}
-          </button>
+          <p>{t('agents.loadFailed')}</p>
+          <div className="agents-chat-empty-acts">
+            <button type="button" className="btn btn-primary" onClick={() => readSessionsNow()}>
+              {t('common.retry')}
+            </button>
+          </div>
         </div>
       )
     }
-    if (!gEntry && !stack && sessions !== null && !waiting && !holding && entries.length && hadTabs.current && !gFrontTab) {
+    if (missingKind === 'reconnecting') {
+      const reconnectSid = pick?.s
+      return (
+        <div className="agents-chat-empty">
+          <p>{t('agents.reconnectingRestoring')}</p>
+          <div className="agents-chat-empty-acts">
+            {reconnectSid && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() =>
+                  void api('POST', `/api/sessions/${reconnectSid}/reconnect`)
+                    .then(() => readSessionsNow())
+                    .catch((e) => toast(errorText(e), true))
+                }
+              >
+                {t('term.retryNow')}
+              </button>
+            )}
+            {stack ? (
+              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
+                {t('agents.backToList')}
+              </button>
+            ) : gFrontTab ? (
+              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+                {t('agentTabs.close')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )
+    }
+    if (missingKind === 'not_back_yet') {
+      return (
+        <div className="agents-chat-empty">
+          <p>{t('agents.notBackYet')}</p>
+          <div className="agents-chat-empty-acts">
+            <button type="button" className="btn btn-primary" onClick={() => readSessionsNow()}>
+              {t('agents.refreshStatus')}
+            </button>
+            {stack ? (
+              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
+                {t('agents.backToList')}
+              </button>
+            ) : gFrontTab ? (
+              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+                {t('agentTabs.close')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )
+    }
+    if (missingKind === 'ended') {
+      return (
+        <div className="agents-chat-empty">
+          <p>{t(stack ? 'agents.phoneEnded' : 'agentTabs.endedShort')}</p>
+          <div className="agents-chat-empty-acts">
+            {stack ? (
+              <button type="button" className="btn btn-primary" onClick={backToPhoneList}>
+                {t('agents.backToList')}
+              </button>
+            ) : gFrontTab ? (
+              <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+                {t('agentTabs.close')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )
+    }
+    if (missingKind === 'empty_tabs') {
       return (
         <div className="agents-chat-empty">
           <p>{t('agentTabs.emptyNote')}</p>
@@ -2278,10 +2413,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     if (!gEntry || (stack && screen === 'list')) {
-      const held = isFocused && holding && !(stack && screen === 'list')
+      const held = missingKind === 'holding'
       const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
       const canNew = sessions !== null && canCreateAgentInSessions(sessions)
-      const emptyDiagHint = sessions !== null && !waiting && !held && isFocused ? pickAgentsEmptyDiagHint(sessions, emptyHosts) : null
+      const emptyDiagHint = sessions !== null && missingKind === 'empty_sessions' && isFocused ? pickAgentsEmptyDiagHint(sessions, emptyHosts) : null
       const emptyDiagIssueKey = emptyDiagHint?.issue ? diagIssueKey(emptyDiagHint.issue.code) : ''
       const emptyDiagIssueText =
         emptyDiagHint?.issue && hasKey(emptyDiagIssueKey)
@@ -2289,7 +2424,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           : ''
       return (
         <div className="agents-chat-empty">
-          <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : (isFocused && waiting) || (!isFocused && !gEnded) ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
+          <p>{missingKind === 'initial_loading' || missingKind === 'waiting' ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
           {emptyDiagHint && (
             <p className="agents-diag-hint">
               <span>
@@ -2307,7 +2442,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               {t('agents.holdStop')}
             </button>
           )}
-          {sessions !== null && !waiting && !held && isFocused && (
+          {sessions !== null && missingKind === 'empty_sessions' && isFocused && (
             <div className="agents-chat-empty-acts">
               {canNew && (
                 <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
@@ -5235,15 +5370,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
   const blockerMsg = activeBlocker ? t(composerBlockKey(activeBlocker.reason)) : null
-  const blocked = agent?.other
-    ? t('convo.otherAgent', { agent: agent.other })
-    : !bound
-      ? t(composerUnboundCopyKey(convo.status, convo.reason, agent))
-      : agent?.status === 'blocked'
-        ? t(waits ? 'agents.answerAbove' : 'agents.answerFirst') // (its card over the composer, or the terminal only)
-        : agent?.dialog
-          ? t('agents.dialogOpen') // (a message's Enter would go to it: the host refuses it too)
-          : blockerMsg
+  const hostReconnecting = cur.s.state === 'reconnecting'
+  const blocked = hostReconnecting
+    ? t('agents.reconnectingSendBlocked')
+    : agent?.other
+      ? t('convo.otherAgent', { agent: agent.other })
+      : !bound
+        ? t(composerUnboundCopyKey(convo.status, convo.reason, agent))
+        : agent?.status === 'blocked'
+          ? t(waits ? 'agents.answerAbove' : 'agents.answerFirst') // (its card over the composer, or the terminal only)
+          : agent?.dialog
+            ? t('agents.dialogOpen') // (a message's Enter would go to it: the host refuses it too)
+            : blockerMsg
   // Send and stop are one button while it works: send with something to
   // send, else stop. Not stop for a moment after a send, though: the box
   // empties as it goes, and a second tap meant as send would stop it.
@@ -5279,7 +5417,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // classification stay strictly identical.
   const sendMessage = (
     rawText: string,
-    opts?: { queue?: boolean; fromComposer?: boolean; putBackOnFail?: boolean; expectedIdentity?: BroadcastTargetIdentity },
+    opts?: { queue?: boolean; queueIfBusy?: boolean; fromComposer?: boolean; putBackOnFail?: boolean; expectedIdentity?: BroadcastTargetIdentity },
   ): Promise<ConversationSendOutcome> => {
     const fromComposer = !!opts?.fromComposer
     const queue = opts?.queue
@@ -5368,11 +5506,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
     }
 
+    const effectiveQueue = queue || (!!opts?.queueIfBusy && isWorkingNow && b.agent === 'codex')
     return postConversationSend({
       sessionId: sid,
       bind: b,
       text,
-      queue,
+      queue: effectiveQueue,
       timeoutMs: SEND_MS,
     })
       .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
@@ -5385,11 +5524,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         recentInterruptRef.current = null
         setRecentInterrupt(null)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
-        mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
+        mark({ state: 'waiting', ...(effectiveQueue && b.agent === 'codex' ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
         const outcome: ConversationSendOutcome = {
           ok: true,
-          status: isWorkingNow || (queue && b.agent === 'codex') ? 'queued' : 'sent',
+          status: isWorkingNow || (effectiveQueue && b.agent === 'codex') ? 'queued' : 'sent',
           inBox: r?.in_box,
         }
         // Claude Code "send now" with text: only after the message is confirmed
@@ -5501,7 +5640,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     void sendMessage(draft, { queue, fromComposer: true })
   }
   const liveHandleRef = useRef<LiveAgentHandle>({
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
       hasHeldPerm: structuredPerms.length > 0,
@@ -5516,7 +5655,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     }),
   })
   liveHandleRef.current = {
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
+    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
       hasHeldPerm: structuredPerms.length > 0,
@@ -5547,7 +5686,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
   const terminalOf = (e: Entry) => () =>
-    navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', returnTo: chatAddress(e) }))
+    navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e) }))
   const openTerminal = terminalOf(cur)
   const composer = pi ? (
     <div className="composer is-readonly">
@@ -5891,19 +6030,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               <>
                 {tipPlan.alt && (
                   <ComposerActionBtn
-                    className={'composer-send is-alt' + (tipPlan.alt.showTextOnWide ? ' is-labeled' : '')}
+                    className={'composer-send is-alt' + (tipPlan.alt.showTextOnWide || tipPlan.alt.showTextOnNarrow ? ' is-labeled' : '')}
                     ariaLabel={t(tipPlan.alt.labelKey)}
                     tip={fmtTip(tipPlan.alt.tipKey, tipPlan.alt.shortcut)}
                     onClick={() => send(true)}
                   >
                     {tipPlan.alt.kind === 'queueAfter' ? (
-                      <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
+                      <ListPlus size={15} strokeWidth={2} aria-hidden="true" />
                     ) : (
-                      <>
-                        <CornerRightUp size={15} strokeWidth={2} aria-hidden="true" />
-                        <span className="composer-send-label">{t(tipPlan.alt.labelKey)}</span>
-                      </>
+                      <CornerRightUp size={15} strokeWidth={2} aria-hidden="true" />
                     )}
+                    <span className="composer-send-label composer-send-label-full">{t(tipPlan.alt.labelKey)}</span>
+                    <span className="composer-send-label composer-send-label-short" aria-hidden="true">{t(tipPlan.alt.shortLabelKey)}</span>
                   </ComposerActionBtn>
                 )}
                 {stopPlacement.inComposer && (
@@ -5919,13 +6057,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                   </button>
                 )}
                 <ComposerActionBtn
-                  className="composer-send"
+                  className={'composer-send' + (tipPlan.primaryShowLabel ? ' is-labeled' : '')}
                   ariaLabel={t(tipPlan.primaryLabelKey)}
                   tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
                   disabled={sending || !!blocked || (!draft.trim() && !up)}
                   onClick={() => send()}
                 >
-                  <ArrowUp size={18} strokeWidth={2} />
+                  <ArrowUp size={tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
+                  {tipPlan.primaryShowLabel && (
+                    <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
+                  )}
                 </ComposerActionBtn>
               </>
             )
@@ -6784,7 +6925,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       rewindIdle={isRewindIdle(agent, cur.row?.status, cur.s.persistence)}
       review={{
         onSend: async (text) => {
-          const outcome = await sendMessage(text, { fromComposer: false, putBackOnFail: true })
+          const outcome = await sendMessage(text, { fromComposer: false, putBackOnFail: true, queueIfBusy: true })
           if (outcome.ok) {
             toast(t(outcome.status === 'queued' ? 'gch.review.queuedToast' : 'gch.review.sentToast'))
           }
