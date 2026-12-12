@@ -289,8 +289,8 @@ var dnsName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z
 // as browsers write it (IPv6 shortened, in brackets); a name in ASCII, lower
 // case — one in another script must be written as its xn-- form, as the
 // browser turns it into that and a lower-cased Unicode name may be another
-// name altogether; a name that browsers would read as an IPv4 address (all
-// digits last, or hex) refused; the port as a number, the scheme's default
+// name altogether; a name whose last label is all digits (looks like an IPv4
+// address) is refused; the port as a number, the scheme's default
 // left out.
 func extraOrigin(u *url.URL) (origin, host string, err error) {
 	h := u.Hostname()
@@ -319,7 +319,7 @@ func extraOrigin(u *url.URL) (origin, host string, err error) {
 		name := strings.TrimSuffix(h, ".")
 		labels := strings.Split(name, ".")
 		last := labels[len(labels)-1]
-		if !dnsName.MatchString(name) || strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
+		if !dnsName.MatchString(name) || strings.Trim(last, "0123456789") == "" {
 			return "", "", errors.New("not a host name (or one a browser reads as an IPv4 address)")
 		}
 		host = h
@@ -754,7 +754,7 @@ func parseForwardDomain(raw string) (string, error) {
 		}
 	}
 	last := labels[len(labels)-1]
-	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
+	if strings.Trim(last, "0123456789") == "" {
 		return "", fmt.Errorf("CORRAL_FORWARD_DOMAIN must be a DNS domain name (e.g. ports.example.com), got %q", raw)
 	}
 	return d, nil

@@ -2970,6 +2970,13 @@ func (s *Server) apiPushTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid test target")
 		return
 	}
+	if !s.notifier.PushEnabled() {
+		if target == notify.TestTargetWebPush ||
+			(target == notify.TestTargetAll && (!s.notifier.WebhooksEnabled() || !s.notifier.UserHasWebhook(r.Context(), currentUser(r).ID))) {
+			writeError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is disabled because the VAPID private key cannot be decrypted; restore the original CORRAL_MASTER_KEY or run `corral reset-vapid`")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	results := s.notifier.SendTest(ctx, currentUser(r).ID, target, strings.TrimSpace(b.Endpoint), notify.Note{

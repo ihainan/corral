@@ -25,6 +25,8 @@ func TestPublicURLNormalizationAndValidation(t *testing.T) {
 		{name: "ipv6 canonicalized", raw: "https://[2001:0db8:0:0:0:0:0:1]:443/", wantOrigin: "https://[2001:db8::1]", wantHost: "2001:db8::1"},
 		{name: "http loopback", raw: "http://127.0.0.1:8080/", wantOrigin: "http://127.0.0.1:8080", wantHost: "127.0.0.1"},
 		{name: "punycode", raw: "https://XN--FSQU00A.XN--0ZWM56D", wantOrigin: "https://xn--fsqu00a.xn--0zwm56d", wantHost: "xn--fsqu00a.xn--0zwm56d"},
+		{name: "0x-prefixed TLD", raw: "https://ssh.0xlab", wantOrigin: "https://ssh.0xlab", wantHost: "ssh.0xlab"},
+		{name: "0x-prefixed uppercase TLD", raw: "https://PORTS.0XLAB:8443/", wantOrigin: "https://ports.0xlab:8443", wantHost: "ports.0xlab"},
 	}
 	for _, tc := range valid {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -59,6 +61,8 @@ func TestPublicURLNormalizationAndValidation(t *testing.T) {
 		{name: "non-ascii host", raw: "https://例子.测试", wantContain: "xn--"},
 		{name: "bad port", raw: "https://example.com:99999", wantContain: "port"},
 		{name: "ipv4 in ipv6", raw: "https://[::ffff:192.0.2.1]", wantContain: "IPv4"},
+		{name: "all-digit last label shorthand IP", raw: "https://127.1", wantContain: "host name"},
+		{name: "all-digit last label", raw: "https://ssh.1234", wantContain: "host name"},
 	}
 	for _, tc := range invalid {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
@@ -86,6 +90,9 @@ func TestForwardDomainValidation(t *testing.T) {
 		{".ports.example.com", "ports.example.com"},
 		{"  PORTS.Example.COM  ", "ports.example.com"},
 		{"fwd.test", "fwd.test"},
+		{"ports.0xlab", "ports.0xlab"},
+		{".PORTS.0XLAB", "ports.0xlab"},
+		{"0xlab", "0xlab"},
 	}
 	for _, tc := range valid {
 		t.Run("valid/"+tc.raw, func(t *testing.T) {
@@ -111,6 +118,8 @@ func TestForwardDomainValidation(t *testing.T) {
 		"::1",
 		"[::1]",
 		"127.1",
+		"0x7f.0.0.1",
+		"ports.1234",
 		"ports.example.com.",
 		"..ports.example.com",
 		"bad_label.example.com",

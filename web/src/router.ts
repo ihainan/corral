@@ -12,9 +12,10 @@ export function safeNextPath(search = location.search): string {
 }
 
 // isServerRoute reports whether a path is handled directly by the gateway HTTP
-// server rather than the SPA router (for example forwarded-port auth redirects).
+// server rather than the SPA router (for example forwarded-port auth redirects
+// registered as GET /fwd/{id}).
 export function isServerRoute(to: string): boolean {
-  return /^\/fwd\/[^/?#]+/.test(to)
+  return /^\/fwd\/[^/?#]+(?:[?#]|$)/.test(to)
 }
 
 const listeners = new Set<() => void>()

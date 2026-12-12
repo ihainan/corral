@@ -30,7 +30,7 @@ Each secret is encrypted with a random 32-byte AES-256-GCM data encryption key (
 - If someone obtains both `corral.db` and `CORRAL_MASTER_KEY`, they can decrypt every stored credential.
 - If `CORRAL_MASTER_KEY` is lost or changed without rotation, **every encrypted secret in the database becomes unreadable** (`vault: cannot decrypt secret`):
   - **Ordinary stored secrets** (host SSH credentials, TOTP secrets, per-user and organization API keys, webhook credentials): the gateway still starts and logs one warning per unreadable row; users must re-enter affected host credentials and API keys, and administrators must reset two-step sign-in for affected accounts.
-  - **System Web Push VAPID private key (`system_secrets.vapid_private`)**: the gateway still starts, but logs an error and disables Web Push without overwriting the stored key (in case the wrong `CORRAL_MASTER_KEY` was supplied by mistake). Restore the original `CORRAL_MASTER_KEY` (or set `CORRAL_MASTER_KEY_PREVIOUS` and run `corral rekey`), or—if the original key is permanently lost—regenerate the VAPID keypair under the new master key and restart Corral:
+  - **System Web Push VAPID private key (`system_secrets.vapid_private`)**: the gateway still starts, but logs an error and disables Web Push without overwriting the stored key (in case the wrong `CORRAL_MASTER_KEY` was supplied by mistake). Restore the original `CORRAL_MASTER_KEY` (or set `CORRAL_MASTER_KEY_PREVIOUS` and run `corral rekey`), or—if the original key is permanently lost—run `corral reset-vapid` while the gateway is stopped, or restart Corral immediately afterward (otherwise a running gateway may still accept new subscriptions with the old in-memory public key):
     ```sh
     # Docker (or: docker compose exec corral corral reset-vapid)
     docker exec corral corral reset-vapid
@@ -165,7 +165,7 @@ If an administrator (including the sole administrator on a personal deployment) 
   sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral reset-password <username>
   ```
 
-Optional flags: pass `--password-stdin` to supply your own password on standard input (so it never appears in shell arguments), or `--no-must-change` to skip the forced password change on next sign-in. If the running gateway currently holds an in-memory login lockout for the account after repeated failed attempts, wait for the lockout window to expire or restart Corral.
+Optional flags: pass `--password-stdin` to supply your own password on standard input (so it never appears in shell arguments), or `--no-must-change` to skip the forced password change on next sign-in. Already-open terminal connections stay active until the next periodic login recheck (up to roughly one minute) unless you restart Corral. If the running gateway currently holds an in-memory login lockout for the account after repeated failed attempts, wait for the lockout window to expire or restart Corral.
 
 ### Host Connection Failures
 

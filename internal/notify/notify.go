@@ -1275,7 +1275,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	// must run normally and per-device push skipping happens in deliver().
 	var skippedSubHashes []string
 	allSubsSkipped := false
-	if curDone {
+	if curDone && n.PushEnabled() {
 		n.mu.Lock()
 		skipSub := n.skipSub
 		hasInPage := n.onInPageAlert != nil
@@ -1880,6 +1880,9 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 	if onInPage != nil {
 		deliveredSubs = onInPage(userID, note)
 	}
+	if !n.PushEnabled() {
+		return
+	}
 	payload := marshalPushPayload(note)
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
@@ -1933,6 +1936,9 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 }
 
 func (n *Notifier) pushOneResult(ctx context.Context, userID int64, gen uint64, s *store.PushSubscription, payload []byte, note Note) (bool, *TestDeliveryResult) {
+	if !n.PushEnabled() {
+		return true, nil
+	}
 	sctx, end, ok := n.begin(ctx, &sending{userID: userID, loginHash: s.LoginHash, endpoint: s.Endpoint, version: s.Version}, gen)
 	if !ok {
 		return false, nil
@@ -2300,37 +2306,44 @@ func (n *Notifier) SendTest(ctx context.Context, userID int64, target, endpoint 
 	}
 
 	if target == TestTargetAll || target == TestTargetWebPush {
-		subs, err := n.store.PushSubscriptions(ctx, userID)
-		if err != nil {
-			n.log.Error("push: list subscriptions", "err", err)
-		}
-		if target == TestTargetWebPush && strings.TrimSpace(endpoint) != "" {
-			var filtered []*store.PushSubscription
-			for _, s := range subs {
-				if s.Endpoint == endpoint {
-					filtered = append(filtered, s)
-				}
+		if !n.PushEnabled() {
+			if target == TestTargetWebPush {
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliveryFailed, "push_disabled")
+				addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliveryFailed, Reason: "push_disabled"})
 			}
-			subs = filtered
-		}
-		if len(subs) > 0 {
-			payload := marshalPushPayload(pushNote)
-			for _, sub := range subs {
-				wg.Add(1)
-				go func(s *store.PushSubscription) {
-					defer wg.Done()
-					if _, r := n.pushOneResult(ctx, userID, gen, s, payload, pushNote); r != nil {
-						addRes(*r)
+		} else {
+			subs, err := n.store.PushSubscriptions(ctx, userID)
+			if err != nil {
+				n.log.Error("push: list subscriptions", "err", err)
+			}
+			if target == TestTargetWebPush && strings.TrimSpace(endpoint) != "" {
+				var filtered []*store.PushSubscription
+				for _, s := range subs {
+					if s.Endpoint == endpoint {
+						filtered = append(filtered, s)
 					}
-				}(sub)
+				}
+				subs = filtered
 			}
-		} else if target == TestTargetWebPush {
-			reason := "no_channel"
-			if strings.TrimSpace(endpoint) != "" {
-				reason = "not_subscribed"
+			if len(subs) > 0 {
+				payload := marshalPushPayload(pushNote)
+				for _, sub := range subs {
+					wg.Add(1)
+					go func(s *store.PushSubscription) {
+						defer wg.Done()
+						if _, r := n.pushOneResult(ctx, userID, gen, s, payload, pushNote); r != nil {
+							addRes(*r)
+						}
+					}(sub)
+				}
+			} else if target == TestTargetWebPush {
+				reason := "no_channel"
+				if strings.TrimSpace(endpoint) != "" {
+					reason = "not_subscribed"
+				}
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, reason)
+				addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliverySuppressed, Reason: reason})
 			}
-			n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, reason)
-			addRes(TestDeliveryResult{Channel: "webpush", Status: store.DeliverySuppressed, Reason: reason})
 		}
 	}
 
@@ -2356,8 +2369,13 @@ func (n *Notifier) SendTest(ctx context.Context, userID int64, target, endpoint 
 	wg.Wait()
 
 	if target == TestTargetAll && len(results) == 0 {
-		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
-		results = append(results, TestDeliveryResult{Channel: "all", Status: store.DeliverySuppressed, Reason: "no_channel"})
+		if !n.PushEnabled() {
+			n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliveryFailed, "push_disabled")
+			results = append(results, TestDeliveryResult{Channel: "webpush", Status: store.DeliveryFailed, Reason: "push_disabled"})
+		} else {
+			n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitleFor(ctx, userID, note), store.DeliverySuppressed, "no_channel")
+			results = append(results, TestDeliveryResult{Channel: "all", Status: store.DeliverySuppressed, Reason: "no_channel"})
+		}
 	}
 	return results
 }

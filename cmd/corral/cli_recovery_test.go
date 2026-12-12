@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 func TestRunGenkeyRefusesOverwrite(t *testing.T) {
@@ -57,6 +59,43 @@ func TestRunGenkeyRefusesOverwrite(t *testing.T) {
 	}
 	if !bytes.Equal(firstBytes, afterBytes) {
 		t.Fatal("existing master key file was modified")
+	}
+}
+
+func TestRunGenkeyOutputPathHandling(t *testing.T) {
+	// Empty or whitespace-only -o / --out must return an error without writing to stdout.
+	for _, args := range [][]string{
+		{"-o", ""},
+		{"-o", "   "},
+		{"--out", ""},
+		{"--out", "\t \n"},
+	} {
+		var out bytes.Buffer
+		if err := runGenkey(args, &out); err == nil {
+			t.Fatalf("runGenkey(%q): expected error, got nil (stdout=%q)", args, out.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("runGenkey(%q): wrote unexpected stdout %q", args, out.String())
+		}
+	}
+
+	// Paths with leading/trailing spaces must be used verbatim without trimming.
+	dir := t.TempDir()
+	spacedPath := filepath.Join(dir, " corral.key ")
+	trimmedPath := filepath.Join(dir, "corral.key")
+	var out bytes.Buffer
+	if err := runGenkey([]string{"-o", spacedPath}, &out); err != nil {
+		t.Fatalf("runGenkey(-o %q): %v", spacedPath, err)
+	}
+	info, err := os.Stat(spacedPath)
+	if err != nil {
+		t.Fatalf("expected verbatim file %q to exist: %v", spacedPath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("verbatim key file mode = %o, want 0600", mode)
+	}
+	if _, err := os.Stat(trimmedPath); !os.IsNotExist(err) {
+		t.Fatalf("trimmed path %q should not have been created (err=%v)", trimmedPath, err)
 	}
 }
 
@@ -154,6 +193,66 @@ func TestRunResetPassword(t *testing.T) {
 	}
 	if err := runResetPassword(ctx, []string{"nobody"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unknown user err = %v, want not found", err)
+	}
+}
+
+func TestRunResetPasswordAuditFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	t.Setenv("CORRAL_DATA_DIR", dataDir)
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origHash, err := auth.HashPassword("original-secret-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.CreateUser(ctx, "admin", "Admin", origHash, store.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "sess-keep-1", u.ID, "127.0.0.1", "ua"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Force audit_log inserts to fail via a SQLite trigger.
+	rawDB, err := sql.Open("sqlite", filepath.Join(dataDir, "corral.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TRIGGER block_audit_insert BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit write blocked'); END;`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	var out bytes.Buffer
+	err = runResetPassword(ctx, []string{"admin"}, strings.NewReader(""), &out)
+	if err == nil {
+		t.Fatalf("expected error when audit insert fails, got nil (stdout=%q)", out.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected no stdout on rolled-back reset, got %q", out.String())
+	}
+
+	// Verify the entire reset rolled back: original password and session remain intact.
+	st, err = store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	uAfter, err := st.UserByName(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := auth.CheckPassword("original-secret-pass", uAfter.PasswordHash()); err != nil || !ok {
+		t.Fatalf("original password should remain valid after rolled-back reset: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.LoginSessionByHash(ctx, "sess-keep-1"); err != nil {
+		t.Fatalf("login session should remain intact after rolled-back reset: %v", err)
 	}
 }
 

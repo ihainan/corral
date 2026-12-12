@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -156,5 +157,82 @@ func TestPushAPIDegradedWhenVAPIDUnreadable(t *testing.T) {
 	})
 	if rSub.Status != http.StatusServiceUnavailable || rSub.code() != "push_unavailable" {
 		t.Fatalf("POST /api/push/subscriptions degraded = %d %s, want 503 push_unavailable", rSub.Status, rSub.Body)
+	}
+
+	// Seed an existing browser subscription bound to vOld.
+	u, err := h.store.UserByName(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.CreateLoginSession(ctx, "degraded-tok", u.ID, "127.0.0.1", "test"); err != nil {
+		t.Fatal(err)
+	}
+	sealedSub, err := notify.SealPushSubscriptionKeys(vOld, u.ID, "https://fcm.googleapis.com/fcm/send/sub-keep",
+		"BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
+		"tBHItJI5svbpez7KI4CCXg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SavePushSubscription(ctx, &store.PushSubscription{
+		UserID: u.ID, LoginHash: "degraded-tok", Endpoint: "https://fcm.googleapis.com/fcm/send/sub-keep",
+		KeysCiphertext: sealedSub.Ciphertext, KeysWrappedKey: sealedSub.WrappedKey, KeysKeyID: sealedSub.KeyID,
+	}, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /api/push/test targeting webpush or all (without webhook) returns 503 push_unavailable.
+	rTestWebPush := admin.do("POST", "/api/push/test", map[string]any{"target": "webpush"})
+	if rTestWebPush.Status != http.StatusServiceUnavailable || rTestWebPush.code() != "push_unavailable" {
+		t.Fatalf("POST /api/push/test (webpush) degraded = %d %s, want 503 push_unavailable", rTestWebPush.Status, rTestWebPush.Body)
+	}
+	rTestAllNoHook := admin.do("POST", "/api/push/test", map[string]any{"target": "all"})
+	if rTestAllNoHook.Status != http.StatusServiceUnavailable || rTestAllNoHook.code() != "push_unavailable" {
+		t.Fatalf("POST /api/push/test (all, no webhook) degraded = %d %s, want 503 push_unavailable", rTestAllNoHook.Status, rTestAllNoHook.Body)
+	}
+
+	// With a webhook configured, target=all tests the webhook while skipping browser subscriptions intact.
+	hookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer hookSrv.Close()
+	degradedWithHook, err := notify.New(ctx, h.store, nil, notify.Options{
+		Vault:           h.vault,
+		Subscriber:      h.cfg.Origin(),
+		PublicURL:       h.cfg.Origin(),
+		WebhookPrefixes: []string{hookSrv.URL + "/"},
+		Transport:       hookSrv.Client().Transport,
+		RateMax:         50,
+	})
+	if err != nil {
+		t.Fatalf("degradedWithHook notify.New: %v", err)
+	}
+	t.Cleanup(degradedWithHook.Stop)
+	h.srv.notifier = degradedWithHook
+
+	mustStatus(t, admin.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "generic",
+		"url":     hookSrv.URL + "/hook",
+	}), http.StatusOK, "save webhook")
+
+	rTestAllWithHook := admin.do("POST", "/api/push/test", map[string]any{"target": "all"})
+	mustStatus(t, rTestAllWithHook, http.StatusOK, "POST /api/push/test (all, with webhook)")
+	results, _ := rTestAllWithHook.json()["results"].([]any)
+	if len(results) != 1 || results[0].(map[string]any)["status"] != "sent" {
+		t.Fatalf("POST /api/push/test (all, with webhook) results = %#v, want 1 sent webhook result", results)
+	}
+
+	subs, err := h.store.PushSubscriptions(ctx, u.ID)
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("PushSubscriptions after degraded test pushes = %+v (err=%v), want 1", subs, err)
+	}
+	for i := 0; i < 4; i++ {
+		if err := h.store.MarkPushResult(ctx, subs[0].ID, subs[0].Version, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subsAfter4, err := h.store.PushSubscriptions(ctx, u.ID)
+	if err != nil || len(subsAfter4) != 1 {
+		t.Fatalf("subscription failure count was incremented while Web Push was disabled")
 	}
 }

@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:6190bf41dbdd -->
+<!-- i18n-source: docs/operations.md sha256:235979614e0c -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -31,7 +31,7 @@ Corral 在 SQLite 中对所有敏感数据实施信封加密：
 - 若攻击者同时获取 `corral.db` 与 `CORRAL_MASTER_KEY`，即可解密全部已保存的凭据。
 - 若丢失或未轮换就更换了 `CORRAL_MASTER_KEY`，**数据库中的每一条加密密文都将无法解密**（`vault: cannot decrypt secret`）：
   - **普通已存凭据**（主机 SSH 凭据、TOTP 密钥、个人及组织级 API 密钥、Webhook 凭据）：网关仍会启动，并对每条不可读记录输出一次警告；用户需重新录入受影响的主机凭据与 API 密钥，管理员也需为受影响账户重置两步验证。
-  - **系统级 Web Push VAPID 私钥（`system_secrets.vapid_private`）**：网关同样会启动，但会输出错误日志并禁用 Web Push，且不会自动覆盖原密钥（以防只是误填了错误的 `CORRAL_MASTER_KEY`）。请找回原来的 `CORRAL_MASTER_KEY`（或设置 `CORRAL_MASTER_KEY_PREVIOUS` 后执行 `corral rekey`）；若原主密钥确已永久丢失，请在当前主密钥下重新生成 VAPID 密钥对并重启 Corral：
+  - **系统级 Web Push VAPID 私钥（`system_secrets.vapid_private`）**：网关同样会启动，但会输出错误日志并禁用 Web Push，且不会自动覆盖原密钥（以防只是误填了错误的 `CORRAL_MASTER_KEY`）。请找回原来的 `CORRAL_MASTER_KEY`（或设置 `CORRAL_MASTER_KEY_PREVIOUS` 后执行 `corral rekey`）；若原主密钥确已永久丢失，请在网关停止时运行 `corral reset-vapid` 在当前主密钥下重新生成 VAPID 密钥对，或在运行后立即重启网关（否则运行中的网关仍可能使用旧公钥接受新订阅）：
     ```sh
     # Docker（Compose 环境执行：docker compose exec corral corral reset-vapid）
     docker exec corral corral reset-vapid
@@ -166,7 +166,7 @@ docker start corral
   sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral reset-password <用户名>
   ```
 
-可选参数：传入 `--password-stdin` 从标准输入读取自定义密码（避免密码出现在命令行参数中）；传入 `--no-must-change` 可跳过下次登录强制改密。如果运行中的网关因此前连续输错密码而在内存中锁定了该账户，请等待锁定过期或重启 Corral。
+可选参数：传入 `--password-stdin` 从标准输入读取自定义密码（避免密码出现在命令行参数中）；传入 `--no-must-change` 可跳过下次登录强制改密。执行 `corral reset-password` 之后，该账户已经打开的终端连接最长约一分钟后才会在下次登录复查时断开（如需立即断开请重启 Corral）。如果运行中的网关因此前连续输错密码而在内存中锁定了该账户，请等待锁定过期或重启 Corral。
 
 ### 主机连接失败
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -180,6 +181,18 @@ func (s *Store) ChangePasswordIf(ctx context.Context, userID int64, verifiedHash
 // one transaction (the admin reset path); mustChange: the account must then
 // choose its own.
 func (s *Store) ResetPasswordTx(ctx context.Context, userID int64, hash string, mustChange bool) error {
+	return s.resetPasswordTx(ctx, userID, hash, mustChange, nil)
+}
+
+// ResetPasswordWithAuditTx sets a new password, revokes every login and
+// personal access token, clears saved tabs, and inserts an audit_log entry in
+// the same SQLite transaction. If audit insertion fails, the entire reset is
+// rolled back.
+func (s *Store) ResetPasswordWithAuditTx(ctx context.Context, userID int64, hash string, mustChange bool, audit AuditRecord) error {
+	return s.resetPasswordTx(ctx, userID, hash, mustChange, &audit)
+}
+
+func (s *Store) resetPasswordTx(ctx context.Context, userID int64, hash string, mustChange bool, audit *AuditRecord) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -199,6 +212,11 @@ func (s *Store) ResetPasswordTx(ctx context.Context, userID int64, hash string, 
 	// (Nothing of theirs opened again after a restart: with the logins, at once.)
 	if err := deleteUserTabs(ctx, tx, userID); err != nil {
 		return err
+	}
+	if audit != nil {
+		if err := insertAudit(ctx, tx, now, audit.UserID, audit.Username, audit.Action, audit.Target, audit.IP, audit.Detail); err != nil {
+			return fmt.Errorf("write audit record: %w", err)
+		}
 	}
 	return tx.Commit()
 }

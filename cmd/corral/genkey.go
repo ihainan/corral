@@ -28,6 +28,15 @@ func runGenkey(args []string, stdout io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("usage: corral genkey [-o <file>]")
 	}
+	outSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "o" || f.Name == "out" {
+			outSet = true
+		}
+	})
+	if outSet && strings.TrimSpace(outPath) == "" {
+		return errors.New("output path for -o/--out must not be empty")
+	}
 	k := make([]byte, 32)
 	if _, err := rand.Read(k); err != nil {
 		return err
@@ -35,8 +44,7 @@ func runGenkey(args []string, stdout io.Writer) error {
 	encoded := base64.StdEncoding.EncodeToString(k)
 	clear(k)
 
-	outPath = strings.TrimSpace(outPath)
-	if outPath == "" {
+	if !outSet {
 		_, err := fmt.Fprintln(stdout, encoded)
 		return err
 	}

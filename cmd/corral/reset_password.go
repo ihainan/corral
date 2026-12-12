@@ -103,12 +103,15 @@ func runResetPassword(ctx context.Context, args []string, stdin io.Reader, stdou
 		return fmt.Errorf("hash password: %w", err)
 	}
 	mustChange := !noMustChange
-	if err := st.ResetPasswordTx(ctx, u.ID, hash, mustChange); err != nil {
+	if err := st.ResetPasswordWithAuditTx(ctx, u.ID, hash, mustChange, store.AuditRecord{
+		Action: "user.cli_password_reset",
+		Target: u.Username,
+		Detail: map[string]any{
+			"must_change": mustChange,
+		},
+	}); err != nil {
 		return fmt.Errorf("reset password: %w", err)
 	}
-	_ = st.Audit(ctx, nil, "", "user.cli_password_reset", u.Username, "", map[string]any{
-		"must_change": mustChange,
-	})
 
 	fmt.Fprintf(stdout, "Password reset for %q (all active browser sessions and personal access tokens revoked).\n", u.Username)
 	if generated {

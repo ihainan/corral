@@ -60,7 +60,12 @@ const pageText = await import(pageTextUrl)
 
   assert.equal(router.isServerRoute('/fwd/abc123'), true)
   assert.equal(router.isServerRoute('/fwd/abc123?return=%2Ffoo'), true)
+  assert.equal(router.isServerRoute('/fwd/abc123#section'), true)
+  assert.equal(router.isServerRoute('/fwd/abc123/extra'), false)
+  assert.equal(router.isServerRoute('/fwd/abc123/extra?return=%2Ffoo'), false)
+  assert.equal(router.isServerRoute('/fwd/abc123/'), false)
   assert.equal(router.isServerRoute('/fwd/'), false)
+  assert.equal(router.isServerRoute('/fwd'), false)
   assert.equal(router.isServerRoute('/hosts'), false)
   assert.equal(router.isServerRoute('/'), false)
 
