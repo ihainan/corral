@@ -282,7 +282,7 @@ try {
   const appSrc = readRel('../src/app.tsx')
   assert.match(
     appSrc,
-    /toast\(\s*t\('app\.updated'\),\s*false,\s*\{\s*label:\s*t\('app\.reload'\),\s*run:\s*\(\)\s*=>\s*reloadPage\(\)\s*\},\s*\{\s*sticky:\s*true\b[\s\S]*?\},\s*\)/,
+    /toast\(\s*t\('app\.updated'\),\s*false,\s*\{\s*label:\s*t\('app\.reload'\),\s*run:\s*\(\)\s*=>\s*[\s\S]*?reloadPage\(\)[\s\S]*?\},\s*\{\s*sticky:\s*true\b[\s\S]*?\},\s*\)/,
     'UpdateNotice must pass { sticky: true } to toast()',
   )
   const appCss = readRel('../src/styles/app.css')

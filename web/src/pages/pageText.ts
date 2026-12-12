@@ -138,24 +138,32 @@ export function needsPortShareConfirm(currentSharing: string, nextSharing: strin
   return currentSharing !== 'users' && nextSharing === 'users'
 }
 
-// Build the delete-key confirmation or blocked-in-use state (085 / D37).
-// Backend always rejects deleting a key referenced by any host (409 in_use),
-// so when hosts are known and referencing this key, mark blocked=true instead
-// of offering a destructive confirmation that would inevitably fail.
+// Display name length check matching backend's len([]rune(strings.TrimSpace(s))) <= 64.
+export const DISPLAY_NAME_MAX = 64
+
+export function isDisplayNameTooLong(raw: string): boolean {
+  return Array.from(raw.trim()).length > DISPLAY_NAME_MAX
+}
+
+// Build the delete-key confirmation copy (085 / D37).
+// The frontend host snapshot is only an upfront hint — it must NOT block
+// sending DELETE /api/credentials/:id, because the snapshot can be stale if
+// another tab detached the key. The backend remains authoritative and returns
+// 409 in_use when any host still references the key.
 export function buildDeleteKeyConfirm<H extends { id?: number; name: string; auth: string; credential_id: number | null }>(opts: {
   keyId: number
   keyName: string
   hosts: H[] | null
   tr: (key: I18nKey, params?: Record<string, string | number>) => string
-}): { title: string; body: string; usedCount: number | null; blocked: boolean; usedHosts: H[] } {
+}): { title: string; body: string; usedCount: number | null; usedHosts: H[] } {
   const { keyId, keyName, hosts, tr } = opts
   const title = tr('keys.deleteTitle', { name: keyName })
   if (hosts === null) {
-    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null, blocked: false, usedHosts: [] }
+    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null, usedHosts: [] }
   }
   const used = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
   if (used.length === 0) {
-    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0, blocked: false, usedHosts: [] }
+    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0, usedHosts: [] }
   }
   const preview = used.slice(0, 3).map((h) => h.name)
   const previewText = formatList(preview)
@@ -164,15 +172,73 @@ export function buildDeleteKeyConfirm<H extends { id?: number; name: string; aut
       ? tr('keys.deleteHostListMore', { hosts: previewText, n: used.length })
       : previewText
   return {
-    title: tr('keys.deleteBlockedTitle', { name: keyName }),
+    title,
     body: tr(used.length === 1 ? 'keys.deleteBodyUsedOne' : 'keys.deleteBodyUsed', {
       n: used.length,
       hosts: hostList,
     }),
     usedCount: used.length,
-    blocked: true,
     usedHosts: used,
   }
+}
+
+// Check whether the cached host list already contains exact host records for
+// the host names returned by a 409 in_use response on key deletion.
+export function snapshotMatchesInUseNames<H extends { id: number; name: string; auth: string; credential_id: number | null }>(
+  keyId: number,
+  returnedNames: readonly string[],
+  hosts: readonly H[] | null,
+): boolean {
+  if (!hosts) return false
+  const linked = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
+  if (returnedNames.length === 0) return linked.length > 0
+  if (linked.length !== returnedNames.length) return false
+  const counts = new Map<string, number>()
+  for (const h of linked) counts.set(h.name, (counts.get(h.name) ?? 0) + 1)
+  for (const name of returnedNames) {
+    const c = counts.get(name) ?? 0
+    if (c <= 0) return false
+    counts.set(name, c - 1)
+  }
+  return true
+}
+
+// Pair a 409 in_use response's host names with actual host objects (for links
+// to /hosts/:id/edit), keeping any unresolved names as plain text fallbacks.
+export function resolveInUseHosts<H extends { id: number; name: string; auth: string; credential_id: number | null }>(
+  keyId: number,
+  returnedNames: readonly string[],
+  hosts: readonly H[] | null,
+): { linked: H[]; unlinkedNames: string[] } {
+  const list = hosts ?? []
+  const byCred = list.filter((h) => h.auth === 'key' && h.credential_id === keyId)
+  if (returnedNames.length === 0) {
+    return { linked: byCred, unlinkedNames: [] }
+  }
+  const linked: H[] = []
+  const usedIds = new Set<number>()
+  const unlinkedNames: string[] = []
+  for (const h of byCred) {
+    linked.push(h)
+    usedIds.add(h.id)
+  }
+  const coveredCounts = new Map<string, number>()
+  for (const h of linked) coveredCounts.set(h.name, (coveredCounts.get(h.name) ?? 0) + 1)
+  for (const name of returnedNames) {
+    const have = coveredCounts.get(name) ?? 0
+    if (have > 0) {
+      coveredCounts.set(name, have - 1)
+      continue
+    }
+    const byName = list.find((h) => h.name === name && !usedIds.has(h.id))
+    if (byName) {
+      linked.push(byName)
+      usedIds.add(byName.id)
+    } else {
+      unlinkedNames.push(name)
+    }
+  }
+  return { linked, unlinkedNames }
 }
 
 // What a connection check found (POST /api/hosts/test, /install-key): see

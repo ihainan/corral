@@ -105,6 +105,7 @@ import {
   type SettingsVisibility,
 } from './settingsNav'
 import { AdminSystemSettingsContent } from './AdminSystemSettings'
+import { isDisplayNameTooLong } from './pageText'
 import { countActiveTokens } from './tokensLogic'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
@@ -196,12 +197,16 @@ export function openSettingsModal(
   const sub: SettingsSubId | null = isOpts ? null : (subOrOpts ?? null)
   const via = isOpts ? subOrOpts.via?.trim() || undefined : undefined
   const focus = isOpts ? null : (focusItem ?? null)
-  if (isDesktopSettings()) {
+  const onFullSettingsPage =
+    location.pathname === '/settings' || location.pathname.startsWith('/settings/')
+  if (isDesktopSettings() && !onFullSettingsPage) {
     window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat, sub, focusItem: focus, via } }))
-  } else if (cat === 'subscriptions' && !sub) {
+  } else if (cat === 'subscriptions' && !sub && !onFullSettingsPage) {
     navigate(via ? '/subscriptions?via=' + encodeURIComponent(via) : '/subscriptions')
   } else {
-    navigate(cat ? buildSettingsPath(cat, sub) : '/settings')
+    const base = cat ? buildSettingsPath(cat, sub) : '/settings'
+    const dest = focus ? base + '?focus=' + encodeURIComponent(focus) : base
+    navigate(dest)
   }
 }
 
@@ -386,6 +391,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const [targetLang, setTargetLang] = useState<string>(() => config?.target_lang || 'zh-CN')
   const [auxSource, setAuxSource] = useState<'org' | 'user'>(() => initialSelectedSource(config))
   const [connOpen, setConnOpen] = useState(false)
+  const [connDirty, setConnDirty] = useState(false)
   const lastConfigRef = useRef<TranslateConfig | null>(null)
   const batchAuxSourceTouchedRef = useRef(false)
   const toastRef = useRef(toast)
@@ -460,7 +466,8 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     })
   }
 
-  useEffect(() => onDirty(false), [onDirty])
+  useEffect(() => onDirty(connDirty), [connDirty, onDirty])
+  useEffect(() => () => onDirty(false), [onDirty])
   useEffect(() => {
     void refresh()
   }, [refresh])
@@ -674,6 +681,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
           onSave={handleConnSave}
           onTest={handleConnTest}
           onFetchModels={handleConnFetchModels}
+          onDirty={setConnDirty}
           onClose={() => setConnOpen(false)}
         />
       )}
@@ -694,6 +702,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   const [clearingConn, setClearingConn] = useState(false)
   const [clearAsk, setClearAsk] = useState(false)
   const [connOpen, setConnOpen] = useState(false)
+  const [connDirty, setConnDirty] = useState(false)
   const termsRef = useRef(terms)
   termsRef.current = terms
   const termsErrRef = useRef(termsErr)
@@ -753,8 +762,8 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   const termsDirty = config !== null && terms.trim() !== (config.terms || '').trim()
 
   useEffect(() => {
-    onDirty?.(termsDirty)
-  }, [termsDirty, onDirty])
+    onDirty?.(termsDirty || connDirty)
+  }, [termsDirty, connDirty, onDirty])
   useEffect(() => () => onDirty?.(false), [onDirty])
 
   const handleSourceChange = async (next: 'org' | 'user') => {
@@ -1079,6 +1088,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
           onSave={handleConnSave}
           onTest={handleConnTest}
           onFetchModels={handleConnFetchModels}
+          onDirty={setConnDirty}
           onClose={() => setConnOpen(false)}
         />
       )}
@@ -2934,11 +2944,22 @@ function SettingsWorkbench({
   const [modalCat, setModalCat] = useState<SettingsCatId>(initSafeCat)
   const [modalSub, setModalSub] = useState<SettingsSubId | null>(initSafeSub)
   const [query, setQuery] = useState('')
-  const [focusItemId, setFocusItemId] = useState<string | null>(initialFocusItem ?? null)
+  const [focusItemId, setFocusItemId] = useState<string | null>(() => {
+    if (initialFocusItem) return initialFocusItem
+    if (!modal) return new URLSearchParams(location.search).get('focus') || null
+    return null
+  })
   const shellRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const handledTargetNonce = useRef(targetNonce ?? 0)
   const handledCloseNonce = useRef(closeRequestNonce ?? 0)
+  const modalCatRef = useRef(modalCat)
+  modalCatRef.current = modalCat
+  const modalSubRef = useRef(modalSub)
+  modalSubRef.current = modalSub
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
   const hasDirtyRef = useRef(hasDirty)
@@ -2947,25 +2968,48 @@ function SettingsWorkbench({
     onDirtyChange?.(hasDirty)
   }, [hasDirty, onDirtyChange])
 
-  useEffect(() => registerDraftCheck(() => hasDirtyRef.current), [])
+  useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
   useEffect(() => {
-    if (modal) return
     return registerNavGuard((_to, proceed) => {
       if (!hasDirtyRef.current) return false
-      setLeaveAction(() => proceed)
+      setLeaveAction(() => () => {
+        if (modal) onCloseRef.current?.()
+        proceed()
+      })
       return true
     })
   }, [modal])
 
   useEffect(() => {
-    if (modal && initialCat) {
-      const safeCat: SettingsCatId = initialCat === 'sysconf' && !isAdmin ? 'general' : initialCat
-      const safeSub: SettingsSubId | null = initialSub && getSubpageDef(safeCat, initialSub) ? initialSub : null
+    if (modal) return
+    const f = new URLSearchParams(location.search).get('focus')
+    if (f) setFocusItemId(f)
+  }, [modal, path])
+
+  useEffect(() => {
+    if (!modal || !initialCat) return
+    const nextNonce = targetNonce ?? 0
+    if (nextNonce === handledTargetNonce.current) return
+    handledTargetNonce.current = nextNonce
+    const safeCat: SettingsCatId = initialCat === 'sysconf' && !isAdmin ? 'general' : initialCat
+    const safeSub: SettingsSubId | null = initialSub && getSubpageDef(safeCat, initialSub) ? initialSub : null
+    if (safeCat === modalCatRef.current && safeSub === modalSubRef.current) {
+      setQuery('')
+      setFocusItemId(initialFocusItem ?? null)
+      return
+    }
+    const applyTarget = () => {
       setModalCat(safeCat)
       setModalSub(safeSub)
       setQuery('')
       setFocusItemId(initialFocusItem ?? null)
+      bodyRef.current?.scrollTo({ top: 0 })
+    }
+    if (hasDirtyRef.current) {
+      setLeaveAction(() => applyTarget)
+    } else {
+      applyTarget()
     }
   }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin])
 
@@ -3331,8 +3375,16 @@ export function SettingsDialog({
   onClose: () => void
 }) {
   const [dirty, setDirty] = useState(false)
+  const [guardedCloseNonce, setGuardedCloseNonce] = useState(0)
   return (
-    <Dialog title={t('settings.title')} onClose={onClose} hideTitle guard={dirty} className="dlg settings-modal">
+    <Dialog
+      title={t('settings.title')}
+      onClose={onClose}
+      onGuardedClose={() => setGuardedCloseNonce((n) => n + 1)}
+      hideTitle
+      guard={dirty}
+      className="dlg settings-modal"
+    >
       <SettingsWorkbench
         modal
         initialCat={initialCat}
@@ -3340,7 +3392,7 @@ export function SettingsDialog({
         initialFocusItem={initialFocusItem}
         subscriptionsVia={subscriptionsVia}
         targetNonce={targetNonce}
-        closeRequestNonce={closeRequestNonce}
+        closeRequestNonce={(closeRequestNonce ?? 0) + guardedCloseNonce}
         onClose={onClose}
         onDirtyChange={setDirty}
       />
@@ -3426,7 +3478,7 @@ export function SettingsPage() {
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
   const [query, setQuery] = useState('')
-  const [focusItemId, setFocusItemId] = useState<string | null>(null)
+  const [focusItemId, setFocusItemId] = useState<string | null>(() => new URLSearchParams(location.search).get('focus') || null)
   const pageRef = useRef<HTMLElement>(null)
 
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
@@ -3437,7 +3489,13 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (desktop) return
-    return registerDraftCheck(() => hasDirtyRef.current)
+    const f = new URLSearchParams(location.search).get('focus')
+    if (f) setFocusItemId(f)
+  }, [desktop, path])
+
+  useEffect(() => {
+    if (desktop) return
+    return registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true })
   }, [desktop])
 
   useEffect(() => {
@@ -3788,15 +3846,13 @@ function AvatarSetting({ preview }: { preview: boolean }) {
   )
 }
 
-const DISPLAY_NAME_MAX = 64
-
 function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
   const { me, patchMe } = useSession()
   const toast = useToast()
   const [display, setDisplay] = useState(me?.display_name ?? '')
   const [busy, setBusy] = useState(false)
   const dirty = display !== (me?.display_name ?? '')
-  const tooLong = [...display.trim()].length > DISPLAY_NAME_MAX
+  const tooLong = isDisplayNameTooLong(display)
   useEffect(() => onDirty(dirty), [dirty, onDirty])
   useEffect(() => () => onDirty(false), [onDirty])
   const save = async (e: FormEvent) => {
@@ -3832,7 +3888,6 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
         <input
           id="s-display"
           className="input"
-          maxLength={DISPLAY_NAME_MAX}
           aria-describedby={tooLong ? 's-display-hint s-display-err' : 's-display-hint'}
           aria-invalid={tooLong || undefined}
           value={display}

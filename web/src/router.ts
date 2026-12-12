@@ -32,10 +32,22 @@ export function registerNavGuard(guard: NavGuard): () => void {
   }
 }
 
+function readCurrentUrl(): string {
+  if (typeof location === 'undefined') return ''
+  return (location.pathname || '') + (location.search || '') + (location.hash || '')
+}
+
+function readHistoryState(): unknown {
+  return typeof history !== 'undefined' ? (history.state ?? null) : null
+}
+
+let currentUrl = readCurrentUrl()
+let currentState: unknown = readHistoryState()
+
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
 export function navigate(to: string, replace = false, state: unknown = null, bypassGuard = false) {
-  if (to === location.pathname + location.search) return
+  if (to === readCurrentUrl()) return
   if (!replace && !bypassGuard && navGuards.size > 0) {
     const proceed = () => navigate(to, replace, state, true)
     for (const guard of navGuards) {
@@ -44,10 +56,39 @@ export function navigate(to: string, replace = false, state: unknown = null, byp
   }
   if (replace) history.replaceState(state, '', to)
   else history.pushState(state, '', to)
+  currentUrl = readCurrentUrl()
+  currentState = state
   listeners.forEach((l) => l())
 }
 
-window.addEventListener('popstate', () => listeners.forEach((l) => l()))
+window.addEventListener('popstate', () => {
+  const targetUrl = readCurrentUrl()
+  const targetState: unknown = readHistoryState()
+  const prevUrl = currentUrl
+  const prevState = currentState
+  if (navGuards.size > 0 && targetUrl !== prevUrl) {
+    let blocked = false
+    const proceed = () => {
+      history.replaceState(targetState, '', targetUrl)
+      currentUrl = readCurrentUrl()
+      currentState = targetState
+      listeners.forEach((l) => l())
+    }
+    for (const guard of navGuards) {
+      if (guard(targetUrl, proceed)) {
+        blocked = true
+        break
+      }
+    }
+    if (blocked) {
+      history.pushState(prevState, '', prevUrl)
+      return
+    }
+  }
+  currentUrl = targetUrl
+  currentState = targetState
+  listeners.forEach((l) => l())
+})
 
 // onNavigate calls f after each change of the address (navigate, back and forward).
 export function onNavigate(f: () => void): () => void {

@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
 import { HostKeyConfirmBody } from '../components/HostKeyDialog'
 import { AppLink } from '../components/AppLink'
-import { buildDeleteKeyConfirm, checkText, type HostCheck } from './pageText'
+import { buildDeleteKeyConfirm, checkText, resolveInUseHosts, snapshotMatchesInUseNames, type HostCheck } from './pageText'
 
 // "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…Jk0q4"
 function shortKey(k: string) {
@@ -57,46 +57,48 @@ export function KeysPage() {
           hosts: hostsFailed ? null : hosts,
           tr: (key, params) => t(key, params),
         })
-        if (msg.blocked) {
-          setDialog(
-            <Dialog
-              title={msg.title}
-              onClose={() => setDialog(null)}
-              icon={<KeyRound size={18} />}
-              tone="warn"
-            >
-              <p className="lead">
-                {t(msg.usedHosts.length === 1 ? 'keys.deleteBlockedBodyOne' : 'keys.deleteBlockedBody', {
-                  n: msg.usedHosts.length,
-                })}
-              </p>
-              <ul className="keys-used-links keys-blocked-list">
-                {msg.usedHosts.map((h) => (
-                  <li key={h.id}>
-                    <AppLink href={`/hosts/${h.id}/edit`} onClick={() => setDialog(null)}>
-                      {h.name}
-                    </AppLink>
-                  </li>
-                ))}
-              </ul>
-              <div className="dialog-actions">
-                <button type="button" className="btn btn-primary" onClick={() => setDialog(null)}>
-                  {t('common.close')}
-                </button>
-              </div>
-            </Dialog>,
-          )
-          return
-        }
+        let switchedDialog = false
         setDialog(
           <Confirm
             title={msg.title}
             body={msg.body}
             confirm={t('common.delete')}
             danger
-            onClose={() => setDialog(null)}
+            onClose={() => {
+              if (!switchedDialog) setDialog(null)
+            }}
             onConfirm={async () => {
-              await api('DELETE', '/api/credentials/' + k.id)
+              try {
+                await api('DELETE', '/api/credentials/' + k.id)
+              } catch (err) {
+                if (err instanceof ApiError && err.status === 409 && err.code === 'in_use') {
+                  const rawNames = Array.isArray(err.extra?.hosts)
+                    ? err.extra.hosts.filter((x): x is string => typeof x === 'string')
+                    : []
+                  let latestHosts = hostsFailed ? null : hosts
+                  if (!snapshotMatchesInUseNames(k.id, rawNames, latestHosts)) {
+                    try {
+                      latestHosts = await api<Host[]>('GET', '/api/hosts')
+                      setHosts(latestHosts)
+                      setHostsFailed(false)
+                    } catch {
+                      // Fall back to existing snapshot + names returned in 409 response.
+                    }
+                  }
+                  const resolved = resolveInUseHosts(k.id, rawNames, latestHosts)
+                  switchedDialog = true
+                  setDialog(
+                    <KeyInUseDialog
+                      keyName={k.name}
+                      usedHosts={resolved.linked}
+                      fallbackNames={resolved.unlinkedNames}
+                      onClose={() => setDialog(null)}
+                    />,
+                  )
+                  return
+                }
+                throw err
+              }
               toast(t('keys.deletedToast', { name: k.name }))
               load()
             }}
@@ -276,6 +278,53 @@ export function KeysPage() {
       </main>
       {dialog}
     </>
+  )
+}
+
+function KeyInUseDialog({
+  keyName,
+  usedHosts,
+  fallbackNames,
+  onClose,
+}: {
+  keyName: string
+  usedHosts: Host[]
+  fallbackNames: string[]
+  onClose: () => void
+}) {
+  const total = usedHosts.length + fallbackNames.length
+  return (
+    <Dialog
+      title={t('keys.deleteBlockedTitle', { name: keyName })}
+      onClose={onClose}
+      icon={<KeyRound size={18} />}
+      tone="warn"
+    >
+      <p className="lead">
+        {total > 0
+          ? t(total === 1 ? 'keys.deleteBlockedBodyOne' : 'keys.deleteBlockedBody', { n: total })
+          : t('error.in_use')}
+      </p>
+      {total > 0 && (
+        <ul className="keys-used-links keys-blocked-list">
+          {usedHosts.map((h) => (
+            <li key={h.id}>
+              <AppLink href={`/hosts/${h.id}/edit`} onClick={onClose}>
+                {h.name}
+              </AppLink>
+            </li>
+          ))}
+          {fallbackNames.map((name, idx) => (
+            <li key={`fallback-${idx}`}>{name}</li>
+          ))}
+        </ul>
+      )}
+      <div className="dialog-actions">
+        <button type="button" className="btn btn-primary" onClick={onClose}>
+          {t('common.close')}
+        </button>
+      </div>
+    </Dialog>
   )
 }
 

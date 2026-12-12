@@ -18,7 +18,7 @@ import {
   type LlmProviderPreset,
   type LlmProviderScope,
 } from '../lib/llmProviders'
-import { Dialog, DialogHead, Field } from './ui'
+import { Confirm, Dialog, DialogHead, Field } from './ui'
 import { LlmProviderIcon } from './LlmProviderIcon'
 
 export interface LlmConnectionValue {
@@ -58,6 +58,7 @@ export interface LlmConnectionDialogProps {
   onSave: (val: LlmConnectionValue) => Promise<void>
   onTest: (val: LlmConnectionValue) => Promise<LlmConnectionTestResult>
   onFetchModels: (val: { baseUrl: string; apiKey: string; clearKey?: boolean; signal?: AbortSignal }) => Promise<string[]>
+  onDirty?: (dirty: boolean) => void
   onClose: () => void
 }
 
@@ -81,6 +82,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     onSave,
     onTest,
     onFetchModels,
+    onDirty,
     onClose,
   } = props
 
@@ -97,18 +99,15 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     if (initialIsEmpty) return providers[0]?.id ?? 'custom'
     return 'custom'
   })
-  const [baseUrl, setBaseUrl] = useState<string>(() => {
-    if (initialBaseUrl.trim()) return initialBaseUrl.trim()
-    if (initialIsEmpty && providers[0]) return providers[0].baseUrl
-    return ''
-  })
-  const [model, setModel] = useState<string>(() => {
-    if (initialModel.trim()) return initialModel.trim()
-    if (initialIsEmpty && providers[0]) return providers[0].defaultModel
-    return ''
-  })
+  const [initialForm] = useState(() => ({
+    baseUrl: initialBaseUrl.trim() || (initialIsEmpty && providers[0] ? providers[0].baseUrl : ''),
+    model: initialModel.trim() || (initialIsEmpty && providers[0] ? providers[0].defaultModel : ''),
+  }))
+  const [baseUrl, setBaseUrl] = useState<string>(() => initialForm.baseUrl)
+  const [model, setModel] = useState<string>(() => initialForm.model)
   const [apiKey, setApiKey] = useState('')
   const [clearKeyPending, setClearKeyPending] = useState(false)
+  const [discardAsk, setDiscardAsk] = useState(false)
   const [showKey, setShowKey] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
@@ -251,10 +250,16 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   )
 
   const isDirty =
-    trimmedUrl !== initialBaseUrl.trim() ||
-    trimmedModel !== initialModel.trim() ||
+    trimmedUrl !== initialForm.baseUrl ||
+    trimmedModel !== initialForm.model ||
     trimmedKey !== '' ||
     clearKeyPending
+
+  useEffect(() => {
+    onDirty?.(isDirty)
+  }, [isDirty, onDirty])
+
+  useEffect(() => () => onDirty?.(false), [onDirty])
 
   const canSave = Boolean(
     !saving &&
@@ -452,7 +457,12 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   }
 
   const close = () => {
-    if (!saving) onClose()
+    if (saving) return
+    if (isDirty) {
+      setDiscardAsk(true)
+      return
+    }
+    onClose()
   }
 
   const keyPlaceholder = clearKeyPending
@@ -480,16 +490,18 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   )
 
   return (
-    <Dialog
-      wide
-      hideTitle
-      sheet
-      className="dlg llm-conn-dialog"
-      title={title}
-      guard={isDirty}
-      busy={saving}
-      onClose={close}
-    >
+    <>
+      <Dialog
+        wide
+        hideTitle
+        sheet
+        className="dlg llm-conn-dialog"
+        title={title}
+        guard={isDirty}
+        busy={saving}
+        onClose={close}
+        onGuardedClose={close}
+      >
       <DialogHead
         title={title}
         sub={subtitle}
@@ -804,6 +816,20 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
           </button>
         </div>
       </form>
-    </Dialog>
+      </Dialog>
+      {discardAsk && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('settings.unsavedLeave')}
+          danger
+          onClose={() => setDiscardAsk(false)}
+          onConfirm={() => {
+            setDiscardAsk(false)
+            onClose()
+          }}
+        />
+      )}
+    </>
   )
 }

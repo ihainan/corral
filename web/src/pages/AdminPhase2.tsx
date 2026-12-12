@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ChevronLeft, ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
 import {
   api,
@@ -255,16 +255,27 @@ export function SecurityPolicyRows({
   const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      onDialog(null)
+    }
+  }, [onDialog])
 
   const load = useCallback(() => {
     setFailed(false)
     return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
       .then((p) => {
+        if (!mountedRef.current) return null
         setPolicy(p)
         onPolicyChange?.(p)
         return p
       })
       .catch(() => {
+        if (!mountedRef.current) return null
         setFailed(true)
         return null
       })
@@ -283,14 +294,15 @@ export function SecurityPolicyRows({
     setBusy(true)
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      if (!mountedRef.current) return
       setPolicy(updated)
       onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
-      toast(errorText(e), true)
+      if (mountedRef.current) toast(errorText(e), true)
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -300,19 +312,21 @@ export function SecurityPolicyRows({
       setBusy(true)
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        if (!mountedRef.current) return
         setPolicy(updated)
         onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
-        toast(errorText(e), true)
+        if (mountedRef.current) toast(errorText(e), true)
       } finally {
-        setBusy(false)
+        if (mountedRef.current) setBusy(false)
       }
       return
     }
     setBusy(true)
     const fresh = await load()
+    if (!mountedRef.current) return
     setBusy(false)
     if (!fresh) return
     const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
@@ -322,8 +336,10 @@ export function SecurityPolicyRows({
         onClose={() => onDialog(null)}
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
-          setPolicy(updated)
-          onPolicyChange?.(updated)
+          if (mountedRef.current) {
+            setPolicy(updated)
+            onPolicyChange?.(updated)
+          }
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
           toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))

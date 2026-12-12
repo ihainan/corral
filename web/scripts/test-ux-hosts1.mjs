@@ -345,8 +345,7 @@ const appCss = readSrc('../src/styles/app.css')
     ],
     tr: (k, p) => i18nMod.t(k, p),
   })
-  assert.equal(used.title, '无法删除密钥「prod-key」')
-  assert.equal(used.blocked, true)
+  assert.equal(used.title, '删除密钥「prod-key」？')
   assert.equal(used.usedCount, 2)
   assert.equal(used.usedHosts.length, 2)
   assert.match(used.body, /2 台主机.*h1、h2.*更换后再删除/)
@@ -358,7 +357,6 @@ const appCss = readSrc('../src/styles/app.css')
     tr: (k, p) => i18nMod.t(k, p),
   })
   assert.equal(unknown.usedCount, null)
-  assert.equal(unknown.blocked, false)
   assert.match(unknown.body, /阻止删除/)
 
   assert.match(keysSrc, /className="hosts-page keys-page"/)

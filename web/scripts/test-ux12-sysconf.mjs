@@ -21,7 +21,19 @@ function readSrc(relPath) {
 // Stub minimal browser globals for Node test execution.
 let curPath = '/settings/sysconf/storage'
 let curSearch = ''
+let curHash = ''
+let curState = null
+const pushCalls = []
+const replaceCalls = []
 const popListeners = []
+function applyStubUrl(url) {
+  const s = String(url)
+  const [beforeHash, hashPart] = s.split('#')
+  const [p, q] = beforeHash.split('?')
+  curPath = p
+  curSearch = q ? '?' + q : ''
+  curHash = hashPart !== undefined ? '#' + hashPart : ''
+}
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
 globalThis.document = { documentElement: { lang: 'zh-CN' } }
@@ -32,18 +44,24 @@ globalThis.location = {
   get search() {
     return curSearch
   },
+  get hash() {
+    return curHash
+  },
   origin: 'https://corral.example.com',
 }
 globalThis.history = {
-  pushState(_s, _t, url) {
-    const [p, q] = String(url).split('?')
-    curPath = p
-    curSearch = q ? '?' + q : ''
+  get state() {
+    return curState
   },
-  replaceState(_s, _t, url) {
-    const [p, q] = String(url).split('?')
-    curPath = p
-    curSearch = q ? '?' + q : ''
+  pushState(s, _t, url) {
+    curState = s
+    pushCalls.push({ state: s, url: String(url) })
+    applyStubUrl(url)
+  },
+  replaceState(s, _t, url) {
+    curState = s
+    replaceCalls.push({ state: s, url: String(url) })
+    applyStubUrl(url)
   },
 }
 globalThis.window = {
@@ -71,9 +89,15 @@ const routerUrl = loadTs('../src/router.ts', { react: reactStub, './linkPolicy':
 const router = await import(routerUrl)
 const apiUrl = loadTs('../src/api.ts', { './i18n': i18nUrl })
 const apiMod = await import(apiUrl)
+const leaveGuardUrl = loadTs('../src/leaveGuard.ts')
+const leaveGuard = await import(leaveGuardUrl)
 
 const settingsSrc = readSrc('../src/pages/Settings.tsx')
 const adminSysSrc = readSrc('../src/pages/AdminSystemSettings.tsx')
+const adminSrc = readSrc('../src/pages/Admin.tsx')
+const adminPhase2Src = readSrc('../src/pages/AdminPhase2.tsx')
+const llmDlgSrc = readSrc('../src/components/LlmConnectionDialog.tsx')
+const uiSrc = readSrc('../src/components/ui.tsx')
 const appSrc = readSrc('../src/app.tsx')
 const portsSrc = readSrc('../src/terminal/PortsDialog.tsx')
 const keysSrc = readSrc('../src/pages/Keys.tsx')
@@ -164,7 +188,7 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
   // Source wiring: scope banner & legacy /admin/settings redirect
   assert.ok(adminSysSrc.includes('admin-sys-scope-banner') && adminSysSrc.includes("t('admin.sysSettings.scopeBanner')"))
   assert.ok(appSrc.includes("if (path === '/admin/settings') return <AdminSettingsRedirect />"))
-  assert.ok(appSrc.includes("openSettingsModal('sysconf', sub)"))
+  assert.ok(appSrc.includes("openSettingsModal('sysconf', target.sub, target.focusItem)"))
   assert.ok(settingsSrc.includes("case 'sysconf':") && settingsSrc.includes('<AdminSystemSettingsContent'))
 }
 
@@ -188,33 +212,58 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 }
 
 // ============================================================================
-// D37: Deleting an in-use SSH key blocks with host list instead of failing Confirm
+// D37 + Review #9: Deleting an SSH key hints upfront without blocking DELETE;
+// 409 in_use refreshes hosts if needed and opens host-linked dialog
 // ============================================================================
 {
   i18n.setLang('zh-CN')
-  const blockedRes = pageText.buildDeleteKeyConfirm({
+  const hintRes = pageText.buildDeleteKeyConfirm({
     keyId: 7,
     keyName: 'ops-key',
     hosts: [{ id: 11, name: 'prod-1', auth: 'key', credential_id: 7 }],
     tr: (k, p) => i18n.t(k, p),
   })
-  assert.equal(blockedRes.blocked, true)
-  assert.equal(blockedRes.usedHosts.length, 1)
-  assert.equal(blockedRes.title, '无法删除密钥「ops-key」')
-  assert.equal(blockedRes.body.includes('无法登录'), false, 'copy must not falsely say host will fail to log in')
+  assert.equal(hintRes.usedHosts.length, 1)
+  assert.equal(hintRes.title, '删除密钥「ops-key」？')
+  assert.equal(hintRes.body.includes('无法登录'), false, 'copy must not falsely say host will fail to log in')
 
   i18n.setLang('en')
-  const blockedEn = pageText.buildDeleteKeyConfirm({
+  const hintEn = pageText.buildDeleteKeyConfirm({
     keyId: 7,
     keyName: 'ops-key',
     hosts: [{ id: 11, name: 'prod-1', auth: 'key', credential_id: 7 }],
     tr: (k, p) => i18n.t(k, p),
   })
-  assert.equal(blockedEn.blocked, true)
-  assert.equal(blockedEn.title, 'Cannot delete key “ops-key”')
+  assert.equal(hintEn.title, 'Delete key “ops-key”?')
 
-  assert.ok(keysSrc.includes('if (msg.blocked)'), 'Keys.tsx branches on msg.blocked')
-  assert.ok(keysSrc.includes('keys-blocked-list'), 'Keys.tsx renders in-use host list in non-destructive Dialog')
+  // snapshotMatchesInUseNames detects stale snapshots
+  assert.equal(
+    pageText.snapshotMatchesInUseNames(7, ['prod-1'], [{ id: 11, name: 'prod-1', auth: 'key', credential_id: 7 }]),
+    true,
+  )
+  assert.equal(
+    pageText.snapshotMatchesInUseNames(7, ['prod-1', 'prod-2'], [{ id: 11, name: 'prod-1', auth: 'key', credential_id: 7 }]),
+    false,
+    'missing newly-added host triggers refresh',
+  )
+  assert.equal(pageText.snapshotMatchesInUseNames(7, ['prod-1'], null), false, 'failed initial hosts fetch triggers refresh')
+
+  // resolveInUseHosts maps linked hosts and preserves unlinked fallback names
+  const resolved = pageText.resolveInUseHosts(
+    7,
+    ['prod-1', 'ghost-host'],
+    [{ id: 11, name: 'prod-1', auth: 'key', credential_id: 7 }],
+  )
+  assert.deepEqual(
+    resolved.linked.map((h) => h.id),
+    [11],
+  )
+  assert.deepEqual(resolved.unlinkedNames, ['ghost-host'])
+
+  assert.equal(keysSrc.includes('if (msg.blocked)'), false, 'Keys.tsx must not block DELETE based on stale frontend snapshot')
+  assert.ok(keysSrc.includes("err.status === 409 && err.code === 'in_use'"), 'Keys.tsx handles 409 in_use from backend')
+  assert.ok(keysSrc.includes('snapshotMatchesInUseNames'), 'Keys.tsx refreshes host list when snapshot does not match 409 hosts')
+  assert.ok(keysSrc.includes('keys-blocked-list') && keysSrc.includes('KeyInUseDialog'), 'Keys.tsx renders host-linked KeyInUseDialog on 409 in_use')
 }
 
 // ============================================================================
@@ -308,11 +357,20 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 }
 
 // ============================================================================
-// S6: Display name maxLength + localized display_name_too_long error
+// S6 + Review #10: Display name uses Unicode code-point validation, no HTML maxLength
 // ============================================================================
 {
-  assert.ok(settingsSrc.includes('const DISPLAY_NAME_MAX = 64'), 'ProfileSetting defines 64-char limit')
-  assert.ok(settingsSrc.includes('maxLength={DISPLAY_NAME_MAX}'), 'ProfileSetting input sets maxLength=64')
+  assert.equal(pageText.DISPLAY_NAME_MAX, 64)
+  assert.equal(pageText.isDisplayNameTooLong('😀'.repeat(40)), false, '40 single-codepoint emojis (UTF-16 len 80) are allowed')
+  assert.equal(pageText.isDisplayNameTooLong('😀'.repeat(64)), false, '64 single-codepoint emojis are allowed')
+  assert.equal(pageText.isDisplayNameTooLong('😀'.repeat(65)), true, '65 single-codepoint emojis exceed 64 code points')
+  assert.equal(pageText.isDisplayNameTooLong('   ' + 'a'.repeat(64) + '   '), false, 'surrounding whitespace is trimmed before counting')
+  assert.equal(pageText.isDisplayNameTooLong('a'.repeat(65)), true, '65 ASCII chars exceed 64 code points')
+
+  assert.equal(settingsSrc.includes('maxLength={DISPLAY_NAME_MAX}'), false, 'ProfileSetting input must not set HTML maxLength')
+  assert.ok(settingsSrc.includes('isDisplayNameTooLong(display)'), 'ProfileSetting validates via Unicode code points')
+  assert.equal(adminSrc.includes('id="cu-name" className="input" disabled={localOff} value={name} maxLength={64}'), false, 'CreateUserDialog must not set HTML maxLength=64')
+  assert.ok(adminSrc.includes('isDisplayNameTooLong(name)'), 'CreateUserDialog validates via Unicode code points')
 
   i18n.setLang('zh-CN')
   const errZh = new apiMod.ApiError(400, 'display_name_too_long', 'display name is too long')
@@ -321,6 +379,233 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
   i18n.setLang('en')
   const errEn = new apiMod.ApiError(400, 'display_name_too_long', 'display name is too long')
   assert.equal(errEn.human, 'Display name must be 64 characters or fewer.')
+}
+
+// ============================================================================
+// Review #1: popstate back/forward confirmation, desktop modal nav guard, OPEN_SETTINGS confirm
+// ============================================================================
+{
+  // Put router at /settings/sysconf/storage cleanly via navigate
+  router.navigate('/settings/sysconf/storage', true)
+  let navEvents = 0
+  const offNav = router.onNavigate(() => {
+    navEvents += 1
+  })
+  let poppedTo = null
+  let poppedProceed = null
+  const offGuard = router.registerNavGuard((to, proceed) => {
+    poppedTo = to
+    poppedProceed = proceed
+    return true
+  })
+
+  // Simulate browser Back to /hosts -> guard intercepts, history.pushState restores original URL, page unchanged
+  const pushBefore = pushCalls.length
+  curPath = '/hosts'
+  curSearch = ''
+  curHash = ''
+  for (const fn of popListeners) fn()
+  assert.equal(poppedTo, '/hosts', 'popstate guard received popped target URL')
+  assert.equal(curPath, '/settings/sysconf/storage', 'cancelled popstate restores original URL via pushState')
+  assert.equal(pushCalls.length, pushBefore + 1, 'history.pushState was called to restore URL')
+  assert.equal(pushCalls.at(-1).url, '/settings/sysconf/storage')
+  assert.equal(navEvents, 0, 'cancelled popstate must not notify route listeners')
+
+  // Simulate browser Forward to /admin/users and confirm via proceed()
+  poppedTo = null
+  poppedProceed = null
+  curPath = '/admin/users'
+  for (const fn of popListeners) fn()
+  assert.equal(poppedTo, '/admin/users')
+  assert.equal(curPath, '/settings/sysconf/storage', 'URL stays restored until user confirms')
+  assert.equal(navEvents, 0)
+  poppedProceed()
+  assert.equal(curPath, '/admin/users', 'confirming popstate moves to target URL')
+  assert.equal(navEvents, 1, 'confirming popstate notifies listeners once')
+
+  offGuard()
+  // Without guard, popstate notifies listeners immediately without calling pushState
+  const pushBeforeUnblocked = pushCalls.length
+  curPath = '/hosts'
+  for (const fn of popListeners) fn()
+  assert.equal(pushCalls.length, pushBeforeUnblocked, 'unblocked popstate does not call pushState')
+  assert.equal(navEvents, 2)
+  offNav()
+
+  // Desktop SettingsWorkbench registers nav guard in modal mode too (no `if (modal) return` before registerNavGuard)
+  assert.equal(
+    /if \(modal\) return\s+return registerNavGuard/.test(settingsSrc),
+    false,
+    'Desktop settings modal must also register the SPA nav guard',
+  )
+  // OPEN_SETTINGS target change checks hasDirtyRef before switching modalCat/modalSub
+  assert.ok(
+    settingsSrc.includes('handledTargetNonce') && settingsSrc.includes('setLeaveAction(() => applyTarget)'),
+    'Open settings modal confirms before switching to a new OPEN_SETTINGS target when dirty',
+  )
+}
+
+// ============================================================================
+// Review #2: Esc & backdrop click open Confirm via Dialog.onGuardedClose
+// ============================================================================
+{
+  assert.ok(uiSrc.includes('onGuardedClose?: () => void'), 'Dialog supports generic onGuardedClose')
+  assert.ok(settingsSrc.includes('onGuardedClose={() => setGuardedCloseNonce'), 'SettingsDialog wires onGuardedClose to guarded close flow')
+}
+
+// ============================================================================
+// Review #3: Inner dialog drafts, mandatory leave guard (independent of confirmLeave), UpdateNotice confirm
+// ============================================================================
+{
+  // Mandatory draft check prompts even with confirmLeave disabled
+  let innerDirty = true
+  const offMandatory = leaveGuard.registerDraftCheck(() => innerDirty, { alwaysConfirm: true })
+  assert.equal(
+    leaveGuard.shouldConfirmLeave({
+      enabled: false,
+      bypassUntil: 0,
+      now: 1000,
+      openTerminals: 0,
+      hasDrafts: leaveGuard.hasTrackedDrafts(),
+      hasMandatoryDrafts: leaveGuard.hasMandatoryDrafts(),
+    }),
+    true,
+    'system settings drafts must prompt on reload/close even when confirmLeave is false',
+  )
+  innerDirty = false
+  assert.equal(
+    leaveGuard.shouldConfirmLeave({
+      enabled: false,
+      bypassUntil: 0,
+      now: 1000,
+      openTerminals: 0,
+      hasDrafts: leaveGuard.hasTrackedDrafts(),
+      hasMandatoryDrafts: leaveGuard.hasMandatoryDrafts(),
+    }),
+    false,
+  )
+  offMandatory()
+
+  assert.ok(llmDlgSrc.includes('onDirty?: (dirty: boolean) => void'), 'LlmConnectionDialog reports dirty state to parent')
+  assert.ok(llmDlgSrc.includes('onGuardedClose={close}') && llmDlgSrc.includes('setDiscardAsk(true)'), 'LlmConnectionDialog confirms before discarding unsaved changes')
+  assert.ok(adminSysSrc.includes('auxDialogDirty || speechDialogDirty || defaultsDialogDirty'), 'AdminSystemSettings combines inner dialog dirty states into outer guard')
+  assert.ok(adminSysSrc.includes('{ alwaysConfirm: true }'), 'AdminSystemSettings registers mandatory beforeunload draft check')
+  assert.ok(appSrc.includes('if (hasTrackedDrafts())') && appSrc.includes('setReloadAsk(true)'), 'UpdateNotice confirms before reloading when unsaved drafts exist')
+}
+
+// ============================================================================
+// Review #4: Security policy confirm dialog does not leak across groups
+// ============================================================================
+{
+  assert.ok(adminPhase2Src.includes('mountedRef.current'), 'SecurityPolicyRows guards async impact result against unmount')
+  assert.ok(adminSysSrc.includes("if (sub !== 'security') setSecurityDialog(null)"), 'AdminSystemSettings clears securityDialog when leaving security subpage')
+  assert.ok(adminSysSrc.includes("{sub === 'security' && securityDialog}"), 'Security policy confirm dialog only renders on security subpage')
+}
+
+// ============================================================================
+// Review #5: Legacy /admin/settings#sys-setting-xxx field anchors & login hash retention
+// ============================================================================
+{
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-recording'), {
+    sub: 'storage',
+    focusItem: 'recording',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-recording_days-label'), {
+    sub: 'storage',
+    focusItem: 'recording_days',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-detach_timeout-unit'), {
+    sub: 'sessions',
+    focusItem: 'detach_timeout',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-aux_llm_base_url'), {
+    sub: 'aux_llm',
+    focusItem: 'aux_llm_conn',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-aux_llm_thought_default_mode'), {
+    sub: 'aux_llm',
+    focusItem: 'aux_llm_thought_defaults',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-speech_model'), {
+    sub: 'speech',
+    focusItem: 'speech_conn',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#sys-setting-security_require_totp'), {
+    sub: 'security',
+    focusItem: 'security_require_totp',
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#security'), {
+    sub: 'security',
+    focusItem: null,
+  })
+  assert.deepEqual(settingsNav.parseLegacyAdminSettingsTarget('#unknown'), {
+    sub: null,
+    focusItem: null,
+  })
+
+  // safeNextPath preserves hash fragment through login redirect
+  assert.equal(
+    router.safeNextPath('?next=' + encodeURIComponent('/admin/settings#security')),
+    '/admin/settings#security',
+  )
+  assert.equal(
+    router.safeNextPath('?next=' + encodeURIComponent('/admin/settings#sys-setting-recording')),
+    '/admin/settings#sys-setting-recording',
+  )
+
+  assert.ok(appSrc.includes('location.pathname + location.search + location.hash'), 'unauthorized redirect preserves hash')
+  assert.ok(appSrc.includes('path + location.search + location.hash'), 'unauthenticated route redirect preserves hash')
+  assert.ok(appSrc.includes('useState(() => parseLegacyAdminSettingsTarget(location.hash))'), 'AdminSettingsRedirect captures hash once (StrictMode-safe)')
+}
+
+// ============================================================================
+// Review #6: Search ranking prioritizes exact title > title contains > item keywords > subpage keywords
+// ============================================================================
+{
+  i18n.setLang('zh-CN')
+  const exactTotp = settingsNav.filterSettingsNav({ query: '强制两步验证', isAdmin: true, hasRecordings: false })
+  assert.equal(exactTotp.items[0]?.id, 'security_require_totp', 'exact title match must be first for Enter')
+
+  const partialRetention = settingsNav.filterSettingsNav({ query: '保留天数', isAdmin: true, hasRecordings: false })
+  assert.equal(partialRetention.items[0]?.id, 'recording_days', 'title-contains match ranks above subpage-keyword matches')
+
+  const twoStep = settingsNav.filterSettingsNav({ query: '两步验证', isAdmin: true, hasRecordings: false })
+  assert.equal(twoStep.items[0]?.id, 'twoStep', 'exact title 两步验证 ranks first')
+  assert.equal(twoStep.items[1]?.id, 'security_require_totp', 'title-contains 强制两步验证 ranks second')
+
+  const gpuRes = settingsNav.filterSettingsNav({ query: 'GPU', isAdmin: true, hasRecordings: false })
+  assert.equal(gpuRes.items[0]?.id, 'webgl', 'item-keyword match ranks above sibling subpage-keyword matches')
+
+  i18n.setLang('en')
+  const exactTotpEn = settingsNav.filterSettingsNav({ query: 'Require two-step sign-in', isAdmin: true, hasRecordings: false })
+  assert.equal(exactTotpEn.items[0]?.id, 'security_require_totp', 'en exact title match must be first')
+}
+
+// ============================================================================
+// Review #7: Command palette navigates in-place on full-page /settings/sysconf/... without stacking modal
+// ============================================================================
+{
+  assert.ok(
+    settingsSrc.includes("location.pathname === '/settings' || location.pathname.startsWith('/settings/')") &&
+      settingsSrc.includes('if (isDesktopSettings() && !onFullSettingsPage)'),
+    'openSettingsModal navigates in-place (through nav guard) when already on full-page /settings/...',
+  )
+  assert.ok(
+    appSrc.includes("if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return"),
+    'SettingsModalHost refuses to stack a modal over full-page /settings/...',
+  )
+}
+
+// ============================================================================
+// Review #8: Broadcast corral:sysconf-saved on save; CorraldPolicyStatus re-fetches
+// ============================================================================
+{
+  assert.ok(adminSysSrc.includes("export const SYSCONF_SAVED_EVENT = 'corral:sysconf-saved'"), 'AdminSystemSettings exports corral:sysconf-saved')
+  assert.ok(adminSysSrc.includes('broadcastSysconfSaved('), 'AdminSystemSettings broadcasts event after saving')
+  assert.ok(
+    adminSrc.includes('SYSCONF_SAVED_EVENT') && adminSrc.includes('window.addEventListener(SYSCONF_SAVED_EVENT'),
+    'CorraldPolicyStatus re-fetches policy on corral:sysconf-saved',
+  )
 }
 
 console.log('test-ux12-sysconf: all checks passed')

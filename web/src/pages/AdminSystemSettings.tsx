@@ -92,6 +92,14 @@ import {
 } from './adminSettingsLogic'
 import { whenText } from './pageText'
 
+export const SYSCONF_SAVED_EVENT = 'corral:sysconf-saved'
+
+function broadcastSysconfSaved(keys: readonly string[]) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(SYSCONF_SAVED_EVENT, { detail: { keys } }))
+  }
+}
+
 const DURATION_UNITS: DurationUnit[] = ['m', 'h', 'd']
 
 function renderGroupIcon(group: string): ReactNode {
@@ -356,10 +364,12 @@ function AuxThoughtDefaultsRow({
 function AuxThoughtDefaultsDialog({
   items,
   onSave,
+  onDirty,
   onClose,
 }: {
   items: AdminSettingItem[]
   onSave: (val: AuxThoughtDefaultsDraft, resetKeys: string[]) => Promise<void>
+  onDirty?: (dirty: boolean) => void
   onClose: () => void
 }) {
   const byKey = useMemo(() => new Map(items.map((x) => [x.key, x])), [items])
@@ -375,6 +385,7 @@ function AuxThoughtDefaultsDialog({
   const [pendingResets, setPendingResets] = useState<Set<string>>(() => new Set())
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [discardAsk, setDiscardAsk] = useState(false)
   const modeId = useId()
   const langId = useId()
 
@@ -384,6 +395,21 @@ function AuxThoughtDefaultsDialog({
   )
   const dirty = Object.keys(pending.values).length > 0 || pending.resetKeys.length > 0
   const busy = saving
+
+  useEffect(() => {
+    onDirty?.(dirty)
+  }, [dirty, onDirty])
+
+  useEffect(() => () => onDirty?.(false), [onDirty])
+
+  const requestClose = () => {
+    if (busy) return
+    if (dirty) {
+      setDiscardAsk(true)
+      return
+    }
+    onClose()
+  }
 
   const unqueueReset = (key: string) => {
     setPendingResets((prev) => {
@@ -461,16 +487,18 @@ function AuxThoughtDefaultsDialog({
   const langMeta = renderItemMeta(langItem)
 
   return (
-    <Dialog
-      title={t('admin.sysSettings.auxDefaults.dialogTitle')}
-      sub={t('admin.sysSettings.auxDefaults.dialogSub')}
-      onClose={() => !busy && onClose()}
-      busy={busy}
-      guard={dirty}
-      sheet
-      icon={<Sparkles size={18} />}
-      className="admin-sys-defaults-dialog"
-    >
+    <>
+      <Dialog
+        title={t('admin.sysSettings.auxDefaults.dialogTitle')}
+        sub={t('admin.sysSettings.auxDefaults.dialogSub')}
+        onClose={requestClose}
+        onGuardedClose={requestClose}
+        busy={busy}
+        guard={dirty}
+        sheet
+        icon={<Sparkles size={18} />}
+        className="admin-sys-defaults-dialog"
+      >
       <form className="form admin-sys-defaults-form" onSubmit={(e) => void submit(e)}>
         <div className="settings-group">
           {enItem && (
@@ -550,7 +578,7 @@ function AuxThoughtDefaultsDialog({
         <p className="hint llm-conn-immediate-note">{t('admin.sysSettings.dialogImmediateNote')}</p>
         {error && <p className="err" role="alert">{error}</p>}
         <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={requestClose} disabled={busy}>
             {t('common.cancel')}
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !dirty}>
@@ -558,7 +586,21 @@ function AuxThoughtDefaultsDialog({
           </button>
         </div>
       </form>
-    </Dialog>
+      </Dialog>
+      {discardAsk && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('settings.unsavedLeave')}
+          danger
+          onClose={() => setDiscardAsk(false)}
+          onConfirm={() => {
+            setDiscardAsk(false)
+            onClose()
+          }}
+        />
+      )}
+    </>
   )
 }
 
@@ -929,7 +971,16 @@ export function AdminSystemSettingsContent({
   const [auxDialogOpen, setAuxDialogOpen] = useState(false)
   const [speechDialogOpen, setSpeechDialogOpen] = useState(false)
   const [defaultsDialogOpen, setDefaultsDialogOpen] = useState(false)
+  const [auxDialogDirty, setAuxDialogDirty] = useState(false)
+  const [speechDialogDirty, setSpeechDialogDirty] = useState(false)
+  const [defaultsDialogDirty, setDefaultsDialogDirty] = useState(false)
   const [securityDialog, setSecurityDialog] = useState<ReactNode>(null)
+  const subRef = useRef(sub)
+  subRef.current = sub
+
+  const handleSecurityDialog = useCallback((node: ReactNode) => {
+    setSecurityDialog(subRef.current === 'security' ? node : null)
+  }, [])
 
   const syncBootFromSettings = useCallback(
     (items: AdminSettingItem[]) => {
@@ -985,6 +1036,7 @@ export function AdminSystemSettingsContent({
 
   // Reset per-subpage draft state when switching between subpages or returning home.
   useEffect(() => {
+    if (sub !== 'security') setSecurityDialog(null)
     if (!data) return
     const nextDraft = draftFromSettings(data.settings)
     setDraft(nextDraft)
@@ -1033,16 +1085,17 @@ export function AdminSystemSettingsContent({
   )
   const dirtySet = useMemo(() => new Set(pending.dirtyKeys), [pending.dirtyKeys])
   const hasChanges = pending.dirtyKeys.length > 0
+  const anyDirty = hasChanges || auxDialogDirty || speechDialogDirty || defaultsDialogDirty
 
   useEffect(() => {
-    onDirty?.(hasChanges)
-  }, [hasChanges, onDirty])
+    onDirty?.(anyDirty)
+  }, [anyDirty, onDirty])
 
   useEffect(() => () => onDirty?.(false), [onDirty])
 
-  const hasChangesRef = useRef(hasChanges)
-  hasChangesRef.current = hasChanges
-  useEffect(() => registerDraftCheck(() => hasChangesRef.current), [])
+  const anyDirtyRef = useRef(anyDirty)
+  anyDirtyRef.current = anyDirty
+  useEffect(() => registerDraftCheck(() => anyDirtyRef.current, { alwaysConfirm: true }), [])
 
   useEffect(() => {
     if (!hasChanges) {
@@ -1165,6 +1218,7 @@ export function AdminSystemSettingsContent({
       if (touchedKeys.some((k) => k.startsWith('speech_'))) {
         void refreshSpeechConfig({ broadcast: true })
       }
+      broadcastSysconfSaved(touchedKeys)
       toast(putKeys.length === 0 && check.resetKeys.length > 0 ? t('admin.sysSettings.resetDone') : t('settings.saved'))
     } catch (err) {
       if (latestRes) {
@@ -1177,6 +1231,7 @@ export function AdminSystemSettingsContent({
           return next
         })
         syncBootFromSettings(latestRes.settings)
+        broadcastSysconfSaved(appliedKeys)
       }
       if (err instanceof ApiError && typeof err.extra?.field === 'string') {
         setFieldErrors({ [err.extra.field]: errorText(err) })
@@ -1208,6 +1263,7 @@ export function AdminSystemSettingsContent({
       return next
     })
     markTranslateConfigStale({ broadcast: true })
+    broadcastSysconfSaved(AUX_CONN_KEYS)
     toast(t('settings.saved'))
   }
 
@@ -1245,6 +1301,7 @@ export function AdminSystemSettingsContent({
       })
     }
     markTranslateConfigStale({ broadcast: true })
+    broadcastSysconfSaved(AUX_THOUGHT_DEFAULT_KEYS)
     toast(putKeys.length === 0 && validResets.length > 0 ? t('admin.sysSettings.resetDone') : t('settings.saved'))
   }
 
@@ -1293,6 +1350,7 @@ export function AdminSystemSettingsContent({
       return next
     })
     void refreshSpeechConfig({ broadcast: true })
+    broadcastSysconfSaved(SPEECH_CONN_KEYS)
     toast(t('settings.saved'))
   }
 
@@ -1441,7 +1499,7 @@ export function AdminSystemSettingsContent({
               )}
               {activeGroup.group === 'security' && (
                 <SecurityPolicyRows
-                  onDialog={setSecurityDialog}
+                  onDialog={handleSecurityDialog}
                   onOpenAccount={onOpenAccount}
                   onPolicyChange={setSecurityPolicy}
                 />
@@ -1548,6 +1606,7 @@ export function AdminSystemSettingsContent({
           onSave={handleAuxConnSave}
           onTest={handleAuxConnTest}
           onFetchModels={handleAuxFetchModels}
+          onDirty={setAuxDialogDirty}
           onClose={() => setAuxDialogOpen(false)}
         />
       )}
@@ -1576,6 +1635,7 @@ export function AdminSystemSettingsContent({
           onSave={handleSpeechConnSave}
           onTest={handleSpeechConnTest}
           onFetchModels={handleSpeechFetchModels}
+          onDirty={setSpeechDialogDirty}
           onClose={() => setSpeechDialogOpen(false)}
         />
       )}
@@ -1584,11 +1644,12 @@ export function AdminSystemSettingsContent({
         <AuxThoughtDefaultsDialog
           items={auxThoughtDefaultItems}
           onSave={handleAuxDefaultsSave}
+          onDirty={setDefaultsDialogDirty}
           onClose={() => setDefaultsDialogOpen(false)}
         />
       )}
 
-      {securityDialog}
+      {sub === 'security' && securityDialog}
     </div>
   )
 }

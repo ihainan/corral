@@ -444,9 +444,45 @@ export function isSystemSettingsSubId(v: string | null | undefined): v is System
   return !!v && SYS_SUB_IDS.has(v)
 }
 
+const LEGACY_SYS_FIELD_ALIAS: Record<string, { sub: SystemSettingsSubId; focusItem: string }> = {
+  aux_llm_base_url: { sub: 'aux_llm', focusItem: 'aux_llm_conn' },
+  aux_llm_model: { sub: 'aux_llm', focusItem: 'aux_llm_conn' },
+  aux_llm_api_key: { sub: 'aux_llm', focusItem: 'aux_llm_conn' },
+  aux_llm_thought_default_enabled: { sub: 'aux_llm', focusItem: 'aux_llm_thought_defaults' },
+  aux_llm_thought_default_mode: { sub: 'aux_llm', focusItem: 'aux_llm_thought_defaults' },
+  aux_llm_thought_default_lang: { sub: 'aux_llm', focusItem: 'aux_llm_thought_defaults' },
+  speech_base_url: { sub: 'speech', focusItem: 'speech_conn' },
+  speech_model: { sub: 'speech', focusItem: 'speech_conn' },
+  speech_api_key: { sub: 'speech', focusItem: 'speech_conn' },
+}
+
+const SYS_ITEM_SUB_MAP = new Map<string, SystemSettingsSubId>(
+  SETTINGS_ITEMS.filter((it) => it.cat === 'sysconf' && isSystemSettingsSubId(it.sub)).map((it) => [
+    it.id,
+    it.sub as SystemSettingsSubId,
+  ]),
+)
+
+export function parseLegacyAdminSettingsTarget(hash: string): {
+  sub: SystemSettingsSubId | null
+  focusItem: string | null
+} {
+  const trimmed = hash.replace(/^#/, '').trim()
+  if (!trimmed) return { sub: null, focusItem: null }
+  const groupKey = trimmed.replace(/^sys-(?:section|group)-/, '')
+  if (isSystemSettingsSubId(groupKey)) {
+    return { sub: groupKey, focusItem: null }
+  }
+  const fieldKey = trimmed.replace(/^sys-setting-/, '').replace(/-(?:label|unit|err)$/, '')
+  const alias = LEGACY_SYS_FIELD_ALIAS[fieldKey]
+  if (alias) return alias
+  const directSub = SYS_ITEM_SUB_MAP.get(fieldKey)
+  if (directSub) return { sub: directSub, focusItem: fieldKey }
+  return { sub: null, focusItem: null }
+}
+
 export function parseLegacyAdminSettingsHash(hash: string): SystemSettingsSubId | null {
-  const raw = hash.replace(/^#/, '').replace(/^sys-(?:section|group)-/, '')
-  return isSystemSettingsSubId(raw) ? raw : null
+  return parseLegacyAdminSettingsTarget(hash).sub
 }
 
 export function visibleSettingsCats(opts: { isAdmin: boolean }): SettingsCatDef[] {
@@ -547,19 +583,31 @@ export function filterSettingsNav(opts: {
     )
   }
 
-  const items = q
-    ? SETTINGS_ITEMS.filter((item) => {
-        if (!visibleCatIds.has(item.cat)) return false
-        if (!isSettingItemVisible(item.id, opts.visibility)) return false
-        const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
-        return (
-          t(item.labelKey).toLowerCase().includes(q) ||
-          item.keywords.toLowerCase().includes(q) ||
-          (subDef ? t(subDef.labelKey).toLowerCase().includes(q) || subDef.keywords.toLowerCase().includes(q) : false) ||
-          (catLabel.get(item.cat) ?? '').includes(q)
-        )
-      })
-    : []
+  const rankedItems: { item: SettingsItemDef; rank: number; idx: number }[] = []
+  if (q) {
+    SETTINGS_ITEMS.forEach((item, idx) => {
+      if (!visibleCatIds.has(item.cat)) return
+      if (!isSettingItemVisible(item.id, opts.visibility)) return
+      const label = t(item.labelKey).toLowerCase()
+      const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
+      let rank = -1
+      if (label === q) {
+        rank = 0
+      } else if (label.includes(q)) {
+        rank = 1
+      } else if (item.keywords.toLowerCase().includes(q)) {
+        rank = 2
+      } else if (
+        (subDef && (t(subDef.labelKey).toLowerCase().includes(q) || subDef.keywords.toLowerCase().includes(q))) ||
+        (catLabel.get(item.cat) ?? '').includes(q)
+      ) {
+        rank = 3
+      }
+      if (rank >= 0) rankedItems.push({ item, rank, idx })
+    })
+    rankedItems.sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+  }
+  const items = rankedItems.map((r) => r.item)
 
   const matchedItemCats = new Set<SettingsCatId>(items.map((it) => it.cat))
   const cats = visibleCats.filter(

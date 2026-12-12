@@ -9,7 +9,7 @@ import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
-import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
+import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
@@ -17,7 +17,7 @@ import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import { isDesktopSettings, openSettingsModal } from './Settings'
 import { AdminUserDetailPage, DeleteUserDialog, UserDetailAside } from './AdminPhase2'
-import { AdminSystemSettingsPage } from './AdminSystemSettings'
+import { AdminSystemSettingsPage, SYSCONF_SAVED_EVENT } from './AdminSystemSettings'
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
@@ -58,11 +58,21 @@ function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
 
   useEffect(() => {
     if (dismissed) return
-    const ctl = new AbortController()
-    getAdminCorraldPolicy(ctl.signal)
-      .then((p) => setPolicy(p))
-      .catch(() => {})
-    return () => ctl.abort()
+    let ctl: AbortController | null = null
+    const fetchPolicy = () => {
+      ctl?.abort()
+      ctl = new AbortController()
+      getAdminCorraldPolicy(ctl.signal)
+        .then((p) => setPolicy(p))
+        .catch(() => {})
+    }
+    fetchPolicy()
+    const onSaved = () => fetchPolicy()
+    window.addEventListener(SYSCONF_SAVED_EVENT, onSaved)
+    return () => {
+      window.removeEventListener(SYSCONF_SAVED_EVENT, onSaved)
+      ctl?.abort()
+    }
   }, [dismissed])
 
   if (dismissed || !policy) return null
@@ -1643,9 +1653,10 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
   const [done, setDone] = useState<{ username: string; password: string } | null>(null)
   const [error, setError] = useState<{ field?: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const nameTooLong = isDisplayNameTooLong(name)
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy || localOff) return
+    if (busy || localOff || nameTooLong) return
     setBusy(true)
     setError(null)
     try {
@@ -1654,7 +1665,17 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
       onCreated()
     } catch (err) {
       const code = err instanceof ApiError ? err.code : ''
-      setError({ field: code === 'bad_username' || code === 'username_taken' ? 'username' : code === 'weak_password' ? 'password' : undefined, text: errorText(err) })
+      setError({
+        field:
+          code === 'bad_username' || code === 'username_taken'
+            ? 'username'
+            : code === 'display_name_too_long'
+              ? 'display_name'
+              : code === 'weak_password'
+                ? 'password'
+                : undefined,
+        text: errorText(err),
+      })
       setBusy(false)
     }
   }
@@ -1678,8 +1699,8 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
         <Field label={t('login.username')} htmlFor="cu-user" hint={t('admin.usernameHint')} error={fe('username')}>
           <input id="cu-user" className="input" disabled={localOff} value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="off" required aria-invalid={!!fe('username')} />
         </Field>
-        <Field label={t('setup.displayName')} htmlFor="cu-name" optional>
-          <input id="cu-name" className="input" disabled={localOff} value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+        <Field label={t('setup.displayName')} htmlFor="cu-name" optional error={nameTooLong ? t('error.display_name_too_long') : fe('display_name')}>
+          <input id="cu-name" className="input" disabled={localOff} value={name} aria-invalid={nameTooLong || !!fe('display_name') || undefined} onChange={(e) => setName(e.target.value)} />
         </Field>
         <div className="field">
           <span className="field-label" id="cu-role">{t('admin.inviteRole')}</span>
@@ -1702,7 +1723,7 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
         {error && !error.field && <p className="err" role="alert">{error.text}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || localOff || !username.trim() || !pw}>{t('admin.createSubmit')}</button>
+          <button className="btn btn-primary" disabled={busy || localOff || !username.trim() || !pw || nameTooLong}>{t('admin.createSubmit')}</button>
         </div>
       </form>
     </Dialog>

@@ -10,10 +10,10 @@ import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
-import { allowLeave, installLeaveGuard, reloadPage } from './leaveGuard'
+import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
-import { BrandMark, ToastProvider, useToast } from './components/ui'
+import { BrandMark, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink } from './components/AppLink'
@@ -26,7 +26,7 @@ import { HostEditPage } from './pages/HostEdit'
 import { HostDiagnosticsPage } from './pages/HostDiagnostics'
 import { KeysPage } from './pages/Keys'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId, type SettingsSubId } from './pages/Settings'
-import { buildSettingsPath, parseLegacyAdminSettingsHash } from './pages/settingsNav'
+import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
 import { SubscriptionsPage } from './pages/Subscriptions'
 import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage } from './pages/Admin'
 import { RequireTwoStepPage } from './pages/TwoStep'
@@ -129,7 +129,7 @@ export function App() {
       clearPlainHintMemory()
       setStorageUser(null)
       setMe(null)
-      if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search), true)
+      if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash), true)
     })
     setMFARequiredHandler(() => {
       patchMe({ mfa_required: true })
@@ -284,6 +284,7 @@ function SettingsModalHost() {
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
+      if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
       const detail = (e as CustomEvent<{ cat?: SettingsCatId; sub?: SettingsSubId | null; focusItem?: string | null; via?: string }>).detail
       setOpenTarget((prev) => ({
         cat: detail?.cat ?? defaultCatForPath(),
@@ -296,6 +297,7 @@ function SettingsModalHost() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
         if (!isDesktopSettings()) return
+        if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
         e.preventDefault()
         if (openRef.current) {
           setCloseReqNonce((n) => n + 1)
@@ -335,15 +337,17 @@ function SettingsModalHost() {
 }
 
 function AdminSettingsRedirect() {
+  const [target] = useState(() => parseLegacyAdminSettingsTarget(location.hash))
   useEffect(() => {
-    const sub = parseLegacyAdminSettingsHash(location.hash)
     if (isDesktopSettings()) {
       navigate('/', true)
-      openSettingsModal('sysconf', sub)
+      openSettingsModal('sysconf', target.sub, target.focusItem)
     } else {
-      navigate(buildSettingsPath('sysconf', sub), true)
+      const base = buildSettingsPath('sysconf', target.sub)
+      const dest = target.focusItem ? base + '?focus=' + encodeURIComponent(target.focusItem) : base
+      navigate(dest, true)
     }
-  }, [])
+  }, [target])
   return null
 }
 
@@ -396,7 +400,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   let m = match('/invite/:token', path)
   if (m) return <InvitePage token={m.token} />
   if (path === '/login') return me ? <Redirect to={safeNextPath()} /> : <LoginPage />
-  if (!me) return <Redirect to={boot.setup_needed ? '/setup' : '/login?next=' + encodeURIComponent(path + location.search)} />
+  if (!me) return <Redirect to={boot.setup_needed ? '/setup' : '/login?next=' + encodeURIComponent(path + location.search + location.hash)} />
   // Server-handled routes (such as /fwd/{id} after completing password/2FA gates)
   // need a full-page navigation so the gateway can issue a forwarding ticket.
   if (isServerRoute(path)) return <Redirect to={path + location.search} />
@@ -647,19 +651,34 @@ export function PhoneBack() {
 // a terminal reconnects (VERSION_EVENT), offers a reload, once.
 function UpdateNotice({ loaded }: { loaded: string }) {
   const toast = useToast()
+  const [reloadAsk, setReloadAsk] = useState(false)
+  const showToastRef = useRef<() => void>(() => {})
   useEffect(() => {
     let told = false
     let pending = false // seen while hidden: told once visible
+    const showUpdateToast = () => {
+      toast(
+        t('app.updated'),
+        false,
+        {
+          label: t('app.reload'),
+          run: () => {
+            if (hasTrackedDrafts()) {
+              setReloadAsk(true)
+              return
+            }
+            reloadPage()
+          },
+        },
+        { sticky: true, link: { label: t('app.changelog'), href: CORRAL_CHANGELOG_URL } },
+      )
+    }
+    showToastRef.current = showUpdateToast
     const tell = () => {
       if (told) return
       if (document.visibilityState !== 'visible') return void (pending = true)
       told = true
-      toast(
-        t('app.updated'),
-        false,
-        { label: t('app.reload'), run: () => reloadPage() },
-        { sticky: true, link: { label: t('app.changelog'), href: CORRAL_CHANGELOG_URL } },
-      )
+      showUpdateToast()
     }
     const seen = (v: string) => {
       if (loaded && v && v !== loaded) tell()
@@ -678,5 +697,21 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [loaded, toast])
-  return null
+  if (!reloadAsk) return null
+  return (
+    <Confirm
+      title={t('settings.unsavedTitle')}
+      body={t('settings.unsavedBody')}
+      confirm={t('app.reload')}
+      danger
+      onClose={() => {
+        setReloadAsk(false)
+        showToastRef.current()
+      }}
+      onConfirm={() => {
+        setReloadAsk(false)
+        reloadPage()
+      }}
+    />
+  )
 }
