@@ -666,18 +666,44 @@ export interface UncertainNewAgentRef {
 }
 
 export interface NewAgentCheckResult {
-  status: 'found' | 'in_progress' | 'failed' | 'gone' | 'not_found'
+  status: 'found' | 'in_progress' | 'failed' | 'gone' | 'uncertain' | 'not_found'
   workspace?: string
   pane?: string
   tmux?: string
   tmux_session_id?: string
   tmux_socket?: string
   prompt_sent?: boolean
+  prompt?: string
+  rewound?: boolean
+  named?: boolean
   worktree_path?: string
   worktree_branch?: string
   error?: string
   message?: string
   extra?: Record<string, unknown>
+}
+
+// Resolves the initial composer draft for a launched or reconciled agent.
+// For Devin when prompt_sent === false, strictly prefers the server-returned
+// original prompt and never substitutes the current dialog's input on a
+// reconciled check (so cross-tab or post-refresh checks never mix prompts).
+export function resolveNewAgentDraft(opts: {
+  kind: StartableAgentKind
+  resume: string
+  fork: boolean
+  dialogFirst: string
+  promptSent?: boolean
+  returnedPrompt?: string
+  fromCheck?: boolean
+  fromDupCheck?: boolean
+}): string {
+  if (opts.kind === 'devin') {
+    if (opts.promptSent !== false) return ''
+    if (typeof opts.returnedPrompt === 'string') return opts.returnedPrompt.trim()
+    return opts.fromCheck ? '' : opts.dialogFirst.trim()
+  }
+  if (opts.fromDupCheck) return ''
+  return !opts.resume || opts.fork ? opts.dialogFirst.trim() : ''
 }
 
 export type ReconcileNewAgentOutcome =
@@ -719,7 +745,7 @@ export async function reconcileUncertainNewAgent(opts: {
     if (res.status === 'failed' && res.error) {
       return { outcome: 'failed', error: res.error, message: res.message ?? '', extra: res.extra }
     }
-    if (res.status === 'in_progress') {
+    if (res.status === 'in_progress' || res.status === 'uncertain') {
       continue
     }
     // status === 'not_found': give herdr one quick retry if we haven't checked twice yet,

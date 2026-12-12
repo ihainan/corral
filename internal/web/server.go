@@ -305,6 +305,7 @@ func New(d Deps) *Server {
 		sshx.SetBusyObserver(sess.Client(), nil)
 		s.onSessionEndedForCorrald(sess)
 		s.codexPerms.forgetSession(s, sess.ID)
+		s.newAgents.forgetSession(sess.ID)
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)

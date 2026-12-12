@@ -420,6 +420,75 @@ func convoLocateTimesCommand(mode, tmuxName string) string {
 	return convoLocateWith(mode, tmuxName, "", "times", "")
 }
 
+const convoLocateJSONHelpersSh = `# (A JSON field of the session file's text c, as grep would find its first:
+# "key" *: *, then the value up to its closing quote (str) or its digits
+# after any quotes (num): v.)
+json_after() {
+  v=; r=${c#*\"$1\"}
+  [ "$r" != "$c" ] || return 0
+  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
+  case $r in :*) r=${r#:};; *) return 0;; esac
+  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
+}
+json_str() {
+  json_after "$1"; [ -n "$r" ] || return 0
+  case $r in '"'*) r=${r#\"}; case $r in *'"'*) v=${r%%\"*};; esac;; esac
+}
+json_str_esc() {
+  json_after "$1"; [ -n "$r" ] || return 0
+  case $r in '"'*) r=${r#\"};; *) return 0;; esac
+  v=
+  while :; do
+    case $r in
+    *'"'*)
+      _jsh=${r%%\"*}
+      _jst=${r#*\"}
+      _jsb=$_jsh _jso=0
+      while :; do
+        case $_jsb in *\\) _jsb=${_jsb%\\}; _jso=$((1 - _jso));; *) break;; esac
+      done
+      if [ "$_jso" = 1 ]; then
+        v=$v$_jsh\"
+        r=$_jst
+      else
+        v=$v$_jsh
+        break
+      fi ;;
+    *) v=; break ;;
+    esac
+  done
+}
+# Clip JSON-escaped session name v to at most 200 bytes on a UTF-8 character
+# boundary without leaving a dangling trailing backslash, partial \uXXXX, or
+# unpaired high surrogate (\uD800-\uDBFF).
+clip_sname() {
+  [ "${#v}" -le 50 ] && return 0
+  v=$(printf '%s\n' "$v" | LC_ALL=C awk 'BEGIN{for(i=128;i<256;i++)ord[sprintf("%c",i)]=i}{
+    s=$0
+    if(length(s)>200){
+      s=substr(s,1,200)
+      n=length(s); c=0
+      while(n>0){b=ord[substr(s,n,1)]; if(b>=128&&b<192){c++;n--}else break}
+      if(n>0){b=ord[substr(s,n,1)]; need=(b>=240?4:(b>=224?3:(b>=192?2:1))); if(c+1<need) s=substr(s,1,n-1)}else if(c>0){s=""}
+      n=length(s); bs=0
+      while(n>0&&substr(s,n,1)=="\\"){bs++;n--}
+      if(bs%2==1) s=substr(s,1,length(s)-1)
+      if(match(s,/\\u([0-9a-fA-F]([0-9a-fA-F][0-9a-fA-F]?)?)?$/)){
+        u=RSTART-1; bs=0
+        while(u>0&&substr(s,u,1)=="\\"){bs++;u--}
+        if(bs%2==0) s=substr(s,1,RSTART-1)
+      }
+      if(match(s,/\\u[dD][89aAbB][0-9a-fA-F][0-9a-fA-F]$/)){
+        u=RSTART-1; bs=0
+        while(u>0&&substr(s,u,1)=="\\"){bs++;u--}
+        if(bs%2==0) s=substr(s,1,RSTART-1)
+      }
+    }
+    printf "%s", s
+  }')
+}
+`
+
 func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
 	return convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, "", "", "")
 }
@@ -585,68 +654,7 @@ link_of() {
   *) [ "${#l}" -le $(($2 / 4)) ] || l=$(printf '%s' "$l" | head -c "$2");;
   esac
 }
-# (A JSON field of the session file's text c, as grep would find its first:
-# "key" *: *, then the value up to its closing quote (str) or its digits
-# after any quotes (num): v.)
-json_after() {
-  v=; r=${c#*\"$1\"}
-  [ "$r" != "$c" ] || return 0
-  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
-  case $r in :*) r=${r#:};; *) return 0;; esac
-  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
-}
-json_str() {
-  json_after "$1"; [ -n "$r" ] || return 0
-  case $r in '"'*) r=${r#\"}; case $r in *'"'*) v=${r%%\"*};; esac;; esac
-}
-json_str_esc() {
-  json_after "$1"; [ -n "$r" ] || return 0
-  case $r in '"'*) r=${r#\"};; *) return 0;; esac
-  v=
-  while :; do
-    case $r in
-    *'"'*)
-      _jsh=${r%%\"*}
-      _jst=${r#*\"}
-      _jsb=$_jsh _jso=0
-      while :; do
-        case $_jsb in *\\) _jsb=${_jsb%\\}; _jso=$((1 - _jso));; *) break;; esac
-      done
-      if [ "$_jso" = 1 ]; then
-        v=$v$_jsh\"
-        r=$_jst
-      else
-        v=$v$_jsh
-        break
-      fi ;;
-    *) v=; break ;;
-    esac
-  done
-}
-# Clip JSON-escaped session name v to at most 200 bytes on a UTF-8 character
-# boundary without leaving a dangling trailing backslash or partial \uXXXX.
-clip_sname() {
-  [ "${#v}" -le 50 ] && return 0
-  v=$(printf '%s\n' "$v" | LC_ALL=C awk 'BEGIN{for(i=128;i<256;i++)ord[sprintf("%c",i)]=i}{
-    s=$0
-    if(length(s)>200){
-      s=substr(s,1,200)
-      n=length(s); c=0
-      while(n>0){b=ord[substr(s,n,1)]; if(b>=128&&b<192){c++;n--}else break}
-      if(n>0){b=ord[substr(s,n,1)]; need=(b>=240?4:(b>=224?3:(b>=192?2:1))); if(c+1<need) s=substr(s,1,n-1)}else if(c>0){s=""}
-      n=length(s); bs=0
-      while(n>0&&substr(s,n,1)=="\\"){bs++;n--}
-      if(bs%2==1) s=substr(s,1,length(s)-1)
-      if(match(s,/\\u([0-9a-fA-F]([0-9a-fA-F][0-9a-fA-F]?)?)?$/)){
-        u=RSTART-1; bs=0
-        while(u>0&&substr(s,u,1)=="\\"){bs++;u--}
-        if(bs%2==0) s=substr(s,1,RSTART-1)
-      }
-    }
-    printf "%s", s
-  }')
-}
-json_num() {
+` + convoLocateJSONHelpersSh + `json_num() {
   json_after "$1"; [ -n "$r" ] || return 0
   while :; do case $r in '"'*) r=${r#\"};; *) break;; esac; done
   v=${r%%[!0-9]*}

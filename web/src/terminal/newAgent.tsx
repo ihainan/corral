@@ -34,6 +34,7 @@ import {
   readLastKindForHost,
   reconcileUncertainNewAgent,
   resolveHostAgentKinds,
+  resolveNewAgentDraft,
   shouldAutoFetchAgentModels,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
@@ -819,12 +820,13 @@ export function NewAgentDialog({
   }
 
   const finishLaunch = async (
-    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; worktree_path?: string; worktree_branch?: string },
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string },
     targetSess: SessionInfo,
     useDir: string,
     useKind: Kind,
     useResume: string,
     useFork: boolean,
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
   ) => {
     setUncertainRec(null)
     setDupConfirmRec(null)
@@ -836,9 +838,18 @@ export function NewAgentDialog({
     writeLastKindForHost(local, targetSess.host_id, useKind)
     if (parent) local.set(SUB_PLACEMENT, placement)
     // (Devin's initial prompt is delivered by the gateway via gated pane paste
-    // after startup, never CLI args; if delivery did not complete, keep it in
-    // the composer draft and notify the user to send it manually.)
-    const said = useKind === 'devin' ? (r.prompt_sent === false ? first.trim() : '') : !useResume || useFork ? first.trim() : ''
+    // after startup, never CLI args; if delivery did not complete, keep the
+    // server-returned original prompt in the composer draft and notify the user.)
+    const said = resolveNewAgentDraft({
+      kind: useKind,
+      resume: useResume,
+      fork: useFork,
+      dialogFirst: first,
+      promptSent: r.prompt_sent,
+      returnedPrompt: r.prompt,
+      fromCheck: opts?.fromCheck,
+      fromDupCheck: opts?.fromDupCheck,
+    })
     if (useKind === 'devin' && r.prompt_sent === false) {
       toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
@@ -868,7 +879,7 @@ export function NewAgentDialog({
     onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
   }
 
-  const recheckUncertain = async (rec: UncertainNewAgentRef) => {
+  const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
     if (!sess || busy || !rec.key) return
     setBusy(true)
     setCheckingUncertain(true)
@@ -888,7 +899,7 @@ export function NewAgentDialog({
       })
       if (!mountedRef.current) return
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, sess, rec.dir, rec.kind, '', false)
+        await finishLaunch(reconciled.result, sess, rec.dir, rec.kind, '', false, { fromCheck: true, fromDupCheck: fromDup })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -903,6 +914,10 @@ export function NewAgentDialog({
         setUncertainRec(null)
         setDupConfirmRec(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, rec.dir)
+      } else if (fromDup) {
+        setDupConfirmRec(rec)
+        setUncertainRec(null)
+        setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
       } else {
         setDupConfirmRec(null)
         setUncertainRec(rec)
@@ -968,7 +983,7 @@ export function NewAgentDialog({
     }
     const reqKey = keyOf(sess.id + '\n' + JSON.stringify(body))
     try {
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       await finishLaunch(r, sess, useDir, useKind, useResume, useFork)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'recent_uncertain') {
@@ -1020,7 +1035,7 @@ export function NewAgentDialog({
       setCheckingUncertain(false)
 
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, sess, useDir, useKind, useResume, useFork)
+        await finishLaunch(reconciled.result, sess, useDir, useKind, useResume, useFork, { fromCheck: true })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -1040,9 +1055,9 @@ export function NewAgentDialog({
         return
       }
 
-      // Clear local key signature so clicking Start again hits the server's
-      // 409 recent_uncertain guard, while "Check again" still checks reqKey.
-      keyFor.sig = ''
+      // Preserve keyFor.sig / reqKey while the outcome is still uncertain so
+      // clicking Start again sends the same idempotency key and replays the
+      // server's original result instead of launching a duplicate.
       setUncertainRec({
         sessionId: sess.id,
         dir: useDir,
@@ -1747,10 +1762,10 @@ export function NewAgentDialog({
 
         {dupConfirmRec && (
           <div className="new-agent-uncertain-box" role="alert">
-            <p>{t('newAgent.dupWarn')}</p>
+            <p ref={errRef}>{error || t('newAgent.dupWarn')}</p>
             <div className="new-agent-uncertain-acts">
               {dupConfirmRec.key && (
-                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec)}>
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec, true)}>
                   {t('newAgent.checkAgain')}
                 </button>
               )}

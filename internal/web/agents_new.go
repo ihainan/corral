@@ -92,25 +92,28 @@ var (
 	newAgentConfirmStep  = 600 * time.Millisecond
 	newAgentCheckWait    = 3 * time.Second
 	newAgentUncertainTTL = 3 * time.Minute
+	newAgentHomeFailTTL  = 1 * time.Minute
 )
 
 type newAgentRun struct {
-	done      chan struct{}
-	status    int
-	body      []byte
-	at        time.Time
-	sessionID string
-	userID    int64
-	reqKey    string
-	kind      string
-	dir       string
-	workspace string
-	pane      string
-	startName string
-	wtPath    string
-	wtBranch  string
-	hasPrompt bool
-	isTmux    bool
+	done         chan struct{}
+	status       int
+	body         []byte
+	at           time.Time
+	sessionID    string
+	userID       int64
+	reqKey       string
+	kind         string
+	dir          string
+	workspace    string
+	pane         string
+	termID       string
+	startName    string
+	wtPath       string
+	wtBranch     string
+	prompt       string
+	confirmedKey string
+	isTmux       bool
 }
 
 type uncertainLaunch struct {
@@ -122,12 +125,17 @@ type uncertainLaunch struct {
 	expiresAt time.Time
 }
 
+type cachedHome struct {
+	dir        string
+	retryAfter time.Time
+}
+
 type newAgents struct {
 	mu        sync.Mutex
 	runs      map[string]*newAgentRun     // by person, session, key
 	busy      map[string]bool             // by person and session
 	uncertain map[string]*uncertainLaunch // by person, session, normalized dir, kind
-	homes     map[string]string           // cached remote home dir by session ID
+	homes     map[string]cachedHome       // cached remote home dir (or failure backoff) by session ID
 }
 
 // POST /api/sessions/{id}/agents {"dir", "kind", "label", "resume", "fork", "at", "worktree", "key"}
@@ -222,11 +230,45 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	who := sess.ID + "\x00" + strconv.FormatInt(u.ID, 10)
 	key := who + "\x00" + b.Key
+	if existing, isBusy := s.newAgents.checkReplayOrBusy(key, who); existing != nil || isBusy {
+		if isBusy {
+			writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
+			return
+		}
+		select {
+		case <-existing.done:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(existing.status)
+			_, _ = w.Write(existing.body)
+		default:
+			writeError(w, http.StatusConflict, "in_progress", "this agent is still being started")
+		}
+		return
+	}
+	var forkSrc string
+	if b.Fork || (b.Kind == "codex" && b.Resume != "") {
+		fctx, fcancel := context.WithTimeout(r.Context(), newAgentWait)
+		var ferr error
+		forkSrc, dir, ferr = s.forkSource(fctx, sess, b.Kind, b.Resume)
+		fcancel()
+		if errors.Is(ferr, errForkNotFound) {
+			writeError(w, http.StatusNotFound, "no_session", "that conversation's record was not found on the host")
+			return
+		}
+		if ferr != nil {
+			writeFileError(w, ferr)
+			return
+		}
+	}
 	home := s.newAgents.homeOf(sess.ID)
-	if !b.ConfirmDuplicate && dir != "" && home == "" && s.newAgents.hasUncertainFor(who) {
+	if dir != "" && home == "" && s.newAgents.needsHomeForUncertain(who, sess.ID, dir) {
 		home = s.resolveSessionHome(r.Context(), sess)
 	}
 	normDir := normalizeLaunchDir(dir, home)
+	devinPrompt := ""
+	if b.Kind == "devin" && b.Resume == "" && prompt != "" {
+		devinPrompt = prompt
+	}
 	run, first, busy, dup := s.newAgents.takeWithOpts(key, who, newAgentTakeOpts{
 		sessionID:        sess.ID,
 		userID:           u.ID,
@@ -234,7 +276,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		kind:             b.Kind,
 		dir:              normDir,
 		home:             home,
-		hasPrompt:        b.Kind == "devin" && b.Resume == "" && prompt != "",
+		prompt:           devinPrompt,
 		isTmux:           socket == "",
 		confirmDuplicate: b.ConfirmDuplicate,
 	})
@@ -268,7 +310,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key}, run)
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -293,6 +335,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 type agentStart struct {
 	resume               string
 	fork                 bool
+	forkSrc              string // pre-resolved log path from forkSource in apiNewAgent
 	at                   string
 	worktree             bool
 	worktreeBranch       string // optional custom branch for Herdr worktree.create
@@ -316,9 +359,9 @@ type agentStart struct {
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart, run *newAgentRun) {
 	// A copy: of the session's log found by its id, in the folder it began
 	// in (not the one asked for: the copy is of that folder's session).
-	var src string
+	src := how.forkSrc
 	// (A Codex's taken up: in the folder it began in, as its copy's is.)
-	if how.fork || (kind == "codex" && how.resume != "") {
+	if src == "" && (how.fork || (kind == "codex" && how.resume != "")) {
 		var err error
 		src, dir, err = s.forkSource(ctx, sess, kind, how.resume)
 		if errors.Is(err, errForkNotFound) {
@@ -335,18 +378,18 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	// physical CLAUDE_CONFIG_DIR (including default ~/.claude) so an inherited
 	// CLAUDE_CONFIG_DIR in the target shell/herdr cannot redirect resume.
 	var claudeCfgDir string
-	needHome := s.newAgents.homeOf(sess.ID) == ""
 	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		if strings.HasPrefix(dir, "~") || needHome {
+		if strings.HasPrefix(dir, "~") {
 			home, rerr := c.RealPath(".")
-			if rerr == nil && strings.HasPrefix(home, "/") {
+			if rerr != nil {
+				return rerr
+			}
+			if strings.HasPrefix(home, "/") {
 				home = path.Clean(home)
 				s.newAgents.rememberHome(sess.ID, home)
-				if strings.HasPrefix(dir, "~") {
-					dir = normalizeLaunchDir(dir, home)
-				}
-			} else if strings.HasPrefix(dir, "~") {
-				return rerr
+				dir = normalizeLaunchDir(dir, home)
+			} else {
+				dir = path.Join(home, strings.TrimPrefix(dir, "~"))
 			}
 		}
 		if kind == "claude" && src != "" {
@@ -499,7 +542,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
-			out2["prompt_sent"] = ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", name, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
+			sent := ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", name, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
+			out2["prompt_sent"] = sent
+			if !sent {
+				out2["prompt"] = how.prompt
+			}
 		}
 		writeJSON(w, http.StatusOK, out2)
 		return
@@ -578,7 +625,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	if how.placement == "split" && rawLabel == "" {
 		startName = agentName(kind, kind)
 	}
-	s.newAgents.setRunTarget(run, ws, pane, startName, wtPath, wtBranch)
+	s.newAgents.setRunTarget(run, ws, pane, termID, startName, wtPath, wtBranch)
 	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
 		if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
 			OwnerID:        sess.OwnerID,
@@ -621,13 +668,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	case why != "":
 		// Before returning "unknown", verify against herdr whether the exact
-		// pane created for this launch is already running the requested agent.
-		if confirmedWS, confirmedTerm, ok := s.confirmHerdrPaneStarted(sess, socket, pane, kind); ok {
+		// pane (and terminal_id) created for this launch is already running the
+		// requested agent.
+		if confirmedWS, confirmedTerm, ok := s.confirmHerdrPaneStarted(sess, socket, pane, termID, kind); ok {
 			if confirmedWS != "" {
 				ws = confirmedWS
 			}
 			if confirmedTerm != "" {
 				termID = confirmedTerm
+				s.newAgents.setRunTarget(run, ws, pane, termID, startName, wtPath, wtBranch)
 			}
 			s.herdrSocks.poke(sess.ID)
 			goto startedOK
@@ -671,7 +720,11 @@ startedOK:
 		s.codexForkAfter(ctx, out, hp, found, how, label, dir)
 	}
 	if kind == "devin" && how.resume == "" && how.prompt != "" {
-		out["prompt_sent"] = s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
+		sent := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
+		out["prompt_sent"] = sent
+		if !sent {
+			out["prompt"] = how.prompt
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1155,7 +1208,7 @@ type newAgentTakeOpts struct {
 	kind             string
 	dir              string
 	home             string
-	hasPrompt        bool
+	prompt           string
 	isTmux           bool
 	confirmDuplicate bool
 }
@@ -1175,10 +1228,31 @@ func (a *newAgents) pruneLocked(now time.Time) {
 			delete(a.uncertain, k)
 		}
 	}
+	for sid, h := range a.homes {
+		if h.dir == "" && !now.Before(h.retryAfter) {
+			delete(a.homes, sid)
+		}
+	}
 }
 
 func uncertainMapKey(who, dir, kind string) string {
 	return who + "\x00" + dir + "\x00" + kind
+}
+
+func (a *newAgents) checkReplayOrBusy(key, who string) (existing *newAgentRun, busy bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runs == nil {
+		return nil, false
+	}
+	a.pruneLocked(time.Now())
+	if r, ok := a.runs[key]; ok {
+		return r, false
+	}
+	if a.busy[who] {
+		return nil, true
+	}
+	return nil, false
 }
 
 func (a *newAgents) take(key, who string) (run *newAgentRun, first, busy bool) {
@@ -1193,7 +1267,7 @@ func (a *newAgents) takeWithOpts(key, who string, opts newAgentTakeOpts) (run *n
 		a.runs = map[string]*newAgentRun{}
 		a.busy = map[string]bool{}
 		a.uncertain = map[string]*uncertainLaunch{}
-		a.homes = map[string]string{}
+		a.homes = map[string]cachedHome{}
 	}
 	now := time.Now()
 	a.pruneLocked(now)
@@ -1205,33 +1279,33 @@ func (a *newAgents) takeWithOpts(key, who string, opts newAgentTakeOpts) (run *n
 	}
 	home := opts.home
 	if home == "" {
-		home = a.homes[opts.sessionID]
+		home = a.homes[opts.sessionID].dir
 	}
+	confirmedKey := ""
 	if opts.dir != "" {
 		aliases := uncertainDirAliases(opts.dir, home)
-		if !opts.confirmDuplicate {
-			for _, d := range aliases {
-				if u, ok := a.uncertain[uncertainMapKey(who, d, opts.kind)]; ok && now.Before(u.expiresAt) {
+		for _, d := range aliases {
+			if u, ok := a.uncertain[uncertainMapKey(who, d, opts.kind)]; ok && now.Before(u.expiresAt) {
+				if !opts.confirmDuplicate {
 					cp := *u
 					return nil, false, false, &cp
 				}
-			}
-		} else {
-			for _, d := range aliases {
-				delete(a.uncertain, uncertainMapKey(who, d, opts.kind))
+				confirmedKey = u.key
+				break
 			}
 		}
 	}
 	r := &newAgentRun{
-		done:      make(chan struct{}),
-		at:        now,
-		sessionID: opts.sessionID,
-		userID:    opts.userID,
-		reqKey:    opts.reqKey,
-		kind:      opts.kind,
-		dir:       normalizeLaunchDir(opts.dir, home),
-		hasPrompt: opts.hasPrompt,
-		isTmux:    opts.isTmux,
+		done:         make(chan struct{}),
+		at:           now,
+		sessionID:    opts.sessionID,
+		userID:       opts.userID,
+		reqKey:       opts.reqKey,
+		kind:         opts.kind,
+		dir:          normalizeLaunchDir(opts.dir, home),
+		prompt:       opts.prompt,
+		confirmedKey: confirmedKey,
+		isTmux:       opts.isTmux,
 	}
 	a.runs[key], a.busy[who] = r, true
 	return r, true, false, nil
@@ -1249,7 +1323,24 @@ func (a *newAgents) lookup(key string) *newAgentRun {
 func (a *newAgents) homeOf(sessionID string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.homes[sessionID]
+	return a.homes[sessionID].dir
+}
+
+func (a *newAgents) homeLookup(sessionID string) (dir string, skipResolve bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	h, ok := a.homes[sessionID]
+	if !ok {
+		return "", false
+	}
+	if h.dir != "" {
+		return h.dir, true
+	}
+	if time.Now().Before(h.retryAfter) {
+		return "", true
+	}
+	delete(a.homes, sessionID)
+	return "", false
 }
 
 func (a *newAgents) rememberHome(sessionID, home string) {
@@ -1260,18 +1351,46 @@ func (a *newAgents) rememberHome(sessionID, home string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.homes == nil {
-		a.homes = map[string]string{}
+		a.homes = map[string]cachedHome{}
 	}
-	a.homes[sessionID] = home
+	a.homes[sessionID] = cachedHome{dir: home}
 }
 
-func (a *newAgents) hasUncertainFor(who string) bool {
+func (a *newAgents) rememberHomeFailure(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.homes == nil {
+		a.homes = map[string]cachedHome{}
+	}
+	if cur, ok := a.homes[sessionID]; ok && cur.dir != "" {
+		return
+	}
+	a.homes[sessionID] = cachedHome{retryAfter: time.Now().Add(newAgentHomeFailTTL)}
+}
+
+// needsHomeForUncertain reports whether sessionID has an active uncertain
+// launch for who whose directory comparison against dir requires resolving the
+// remote home directory (and no cached home or active failure backoff exists).
+func (a *newAgents) needsHomeForUncertain(who, sessionID, dir string) bool {
+	if dir == "" {
+		return false
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.uncertain) == 0 {
 		return false
 	}
 	now := time.Now()
+	if h, ok := a.homes[sessionID]; ok {
+		if h.dir != "" || now.Before(h.retryAfter) {
+			return false
+		}
+		delete(a.homes, sessionID)
+	}
+	wantTilde := strings.HasPrefix(strings.TrimSpace(dir), "~")
 	prefix := who + "\x00"
 	for k, u := range a.uncertain {
 		if !now.Before(u.expiresAt) {
@@ -1279,10 +1398,37 @@ func (a *newAgents) hasUncertainFor(who string) bool {
 			continue
 		}
 		if strings.HasPrefix(k, prefix) {
-			return true
+			if wantTilde || strings.HasPrefix(u.dir, "~") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func (a *newAgents) forgetSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.homes, sessionID)
+	prefix := sessionID + "\x00"
+	for k := range a.uncertain {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.uncertain, k)
+		}
+	}
+	for k, r := range a.runs {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		select {
+		case <-r.done:
+			delete(a.runs, k)
+		default:
+		}
+	}
 }
 
 func (a *newAgents) setRunDir(r *newAgentRun, dir string) {
@@ -1291,10 +1437,10 @@ func (a *newAgents) setRunDir(r *newAgentRun, dir string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	r.dir = normalizeLaunchDir(dir, a.homes[r.sessionID])
+	r.dir = normalizeLaunchDir(dir, a.homes[r.sessionID].dir)
 }
 
-func (a *newAgents) setRunTarget(r *newAgentRun, ws, pane, startName, wtPath, wtBranch string) {
+func (a *newAgents) setRunTarget(r *newAgentRun, ws, pane, termID, startName, wtPath, wtBranch string) {
 	if r == nil {
 		return
 	}
@@ -1302,6 +1448,9 @@ func (a *newAgents) setRunTarget(r *newAgentRun, ws, pane, startName, wtPath, wt
 	defer a.mu.Unlock()
 	r.workspace = ws
 	r.pane = pane
+	if t := strings.TrimSpace(termID); t != "" {
+		r.termID = t
+	}
 	r.startName = startName
 	r.wtPath = wtPath
 	r.wtBranch = wtBranch
@@ -1314,7 +1463,7 @@ func (a *newAgents) recordUncertainLocked(who string, r *newAgentRun, now time.T
 	if a.uncertain == nil {
 		a.uncertain = map[string]*uncertainLaunch{}
 	}
-	home := a.homes[r.sessionID]
+	home := a.homes[r.sessionID].dir
 	normDir := normalizeLaunchDir(r.dir, home)
 	if normDir == "" {
 		return
@@ -1332,30 +1481,25 @@ func (a *newAgents) recordUncertainLocked(who string, r *newAgentRun, now time.T
 	}
 }
 
-func (a *newAgents) clearUncertainLocked(who string, r *newAgentRun) {
-	if r == nil || len(a.uncertain) == 0 {
+func (a *newAgents) clearUncertainByKeyLocked(who, reqKey string) {
+	if reqKey == "" || len(a.uncertain) == 0 {
 		return
 	}
-	home := a.homes[r.sessionID]
-	if r.dir != "" && r.kind != "" {
-		for _, d := range uncertainDirAliases(r.dir, home) {
-			delete(a.uncertain, uncertainMapKey(who, d, r.kind))
-		}
-	}
-	if r.reqKey != "" {
-		prefix := who + "\x00"
-		for k, u := range a.uncertain {
-			if strings.HasPrefix(k, prefix) && u.key == r.reqKey {
-				delete(a.uncertain, k)
-			}
+	prefix := who + "\x00"
+	for k, u := range a.uncertain {
+		if strings.HasPrefix(k, prefix) && u.key == reqKey {
+			delete(a.uncertain, k)
 		}
 	}
 }
 
 func (a *newAgents) clearUncertainForRun(who string, r *newAgentRun) {
+	if r == nil {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.clearUncertainLocked(who, r)
+	a.clearUncertainByKeyLocked(who, r.reqKey)
 }
 
 func (a *newAgents) markUncertain(who string, r *newAgentRun) {
@@ -1376,8 +1520,13 @@ func (a *newAgents) finishRun(key, who string, r *newAgentRun, status int, body 
 	switch {
 	case status >= 500 || (status == http.StatusOK && clientLost):
 		a.recordUncertainLocked(who, r, now)
-	case status == http.StatusOK || (status >= 400 && status < 500):
-		a.clearUncertainLocked(who, r)
+	case status == http.StatusOK:
+		a.clearUncertainByKeyLocked(who, r.reqKey)
+		if r.confirmedKey != "" {
+			a.clearUncertainByKeyLocked(who, r.confirmedKey)
+		}
+	case status >= 400 && status < 500:
+		a.clearUncertainByKeyLocked(who, r.reqKey)
 	}
 	close(r.done)
 	delete(a.busy, who)

@@ -93,60 +93,7 @@ func TestConvoLocateShellJsonStrEscAndClip(t *testing.T) {
 	if err != nil {
 		t.Skip("sh not available")
 	}
-	helpers := `
-json_after() {
-  v=; r=${c#*\"$1\"}
-  [ "$r" != "$c" ] || return 0
-  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
-  case $r in :*) r=${r#:};; *) return 0;; esac
-  while :; do case $r in ' '*) r=${r# };; *) break;; esac; done
-}
-json_str_esc() {
-  json_after "$1"; [ -n "$r" ] || return 0
-  case $r in '"'*) r=${r#\"};; *) return 0;; esac
-  v=
-  while :; do
-    case $r in
-    *'"'*)
-      _jsh=${r%%\"*}
-      _jst=${r#*\"}
-      _jsb=$_jsh _jso=0
-      while :; do
-        case $_jsb in *\\) _jsb=${_jsb%\\}; _jso=$((1 - _jso));; *) break;; esac
-      done
-      if [ "$_jso" = 1 ]; then
-        v=$v$_jsh\"
-        r=$_jst
-      else
-        v=$v$_jsh
-        break
-      fi ;;
-    *) v=; break ;;
-    esac
-  done
-}
-clip_sname() {
-  [ "${#v}" -le 50 ] && return 0
-  v=$(printf '%s\n' "$v" | LC_ALL=C awk 'BEGIN{for(i=128;i<256;i++)ord[sprintf("%c",i)]=i}{
-    s=$0
-    if(length(s)>200){
-      s=substr(s,1,200)
-      n=length(s); c=0
-      while(n>0){b=ord[substr(s,n,1)]; if(b>=128&&b<192){c++;n--}else break}
-      if(n>0){b=ord[substr(s,n,1)]; need=(b>=240?4:(b>=224?3:(b>=192?2:1))); if(c+1<need) s=substr(s,1,n-1)}else if(c>0){s=""}
-      n=length(s); bs=0
-      while(n>0&&substr(s,n,1)=="\\"){bs++;n--}
-      if(bs%2==1) s=substr(s,1,length(s)-1)
-      if(match(s,/\\u([0-9a-fA-F]([0-9a-fA-F][0-9a-fA-F]?)?)?$/)){
-        u=RSTART-1; bs=0
-        while(u>0&&substr(s,u,1)=="\\"){bs++;u--}
-        if(bs%2==0) s=substr(s,1,RSTART-1)
-      }
-    }
-    printf "%s", s
-  }')
-}
-`
+	helpers := convoLocateJSONHelpersSh
 	// 1. Short UTF-8 with escaped quotes and absent field.
 	script := helpers + `
 c='{"pid":1,"sessionId":"11111111-2222-4333-8444-555555555511","name":"构建流水线 \"测试\"","nameSource":"user"}'
@@ -172,19 +119,28 @@ printf 'EMPTY:%s\n' "$v"
 	}
 
 	// 2. Long CJK (3-byte UTF-8), emoji (4-byte UTF-8), trailing \" at byte 200,
-	//    and \u4e2d split at byte 200 must all clip to <=200 valid UTF-8 bytes.
+	//    \u4e2d split at byte 200, and escaped surrogate pairs (\ud83d\ude80)
+	//    must all clip cleanly to <=200 valid UTF-8 bytes with no U+FFFD.
 	longCJK := strings.Repeat("模块测试", 60)                // 720 bytes
 	longEmoji := "a" + strings.Repeat("🚀", 80)           // 321 bytes
 	longQuoteAt200 := strings.Repeat("x", 199) + `\"end` // byte 200 is '\'
 	longUnicodeAt200 := strings.Repeat("a", 197) + `\u4e2d`
 	for _, tc := range []struct {
-		label string
-		raw   string
+		label       string
+		raw         string
+		wantDecoded string
 	}{
-		{"cjk", longCJK},
-		{"emoji", longEmoji},
-		{"quote_boundary", longQuoteAt200},
-		{"unicode_escape_boundary", longUnicodeAt200},
+		{"cjk", longCJK, ""},
+		{"emoji", longEmoji, ""},
+		{"quote_boundary", longQuoteAt200, ""},
+		{"unicode_escape_boundary", longUnicodeAt200, ""},
+		{"surrogate_pair_194a_rocket", strings.Repeat("a", 194) + `\ud83d\ude80`, strings.Repeat("a", 194)},
+		{"surrogate_pair_194a_upper", strings.Repeat("a", 194) + `\uD83D\uDE80`, strings.Repeat("a", 194)},
+		{"surrogate_pair_193a_rocket", strings.Repeat("a", 193) + `\ud83d\ude80`, strings.Repeat("a", 193)},
+		{"surrogate_pair_192a_rocket", strings.Repeat("a", 192) + `\ud83d\ude80`, strings.Repeat("a", 192)},
+		{"surrogate_pair_189a_rocket", strings.Repeat("a", 189) + `\ud83d\ude80`, strings.Repeat("a", 189)},
+		{"surrogate_pair_188a_rocket_fits", strings.Repeat("a", 188) + `\ud83d\ude80`, strings.Repeat("a", 188) + "🚀"},
+		{"escaped_backslash_before_high_surrogate_literal", strings.Repeat("a", 193) + `\\ud83d` + "zzz", strings.Repeat("a", 193) + `\ud83d`},
 	} {
 		cmd := helpers + fmt.Sprintf("c='{\"name\":\"%s\"}'\njson_str_esc name; clip_sname\nprintf '%%s' \"$v\"\n", tc.raw)
 		gotBytes, err := exec.Command(sh, "-c", cmd).CombinedOutput()
@@ -201,6 +157,12 @@ printf 'EMPTY:%s\n' "$v"
 		var decoded string
 		if err := json.Unmarshal([]byte(`"`+got+`"`), &decoded); err != nil {
 			t.Fatalf("%s: clipped output is not valid JSON string content (%q): %v", tc.label, got, err)
+		}
+		if strings.ContainsRune(decoded, '\uFFFD') {
+			t.Fatalf("%s: decoded string contains replacement char U+FFFD: raw=%q decoded=%q", tc.label, got, decoded)
+		}
+		if tc.wantDecoded != "" && decoded != tc.wantDecoded {
+			t.Fatalf("%s: decoded = %q, want %q", tc.label, decoded, tc.wantDecoded)
 		}
 	}
 

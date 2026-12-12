@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -82,74 +84,141 @@ func uncertainDirAliases(d, home string) []string {
 	return out
 }
 
+// herdrPaneMatchesTerminal checks whether p's terminal_id matches wantTermID.
+// When wantTermID is empty (older herdr without terminal_id on create), it
+// returns (true, true). When wantTermID is non-empty and p.TerminalID is empty,
+// it returns (false, false) so callers treat the identity as unverifiable.
+func herdrPaneMatchesTerminal(p herdr.Pane, wantTermID string) (matched, known bool) {
+	want := strings.TrimSpace(wantTermID)
+	if want == "" {
+		return true, true
+	}
+	got := strings.TrimSpace(p.TerminalID)
+	if got == "" {
+		return false, false
+	}
+	return got == want, true
+}
+
 // findExactHerdrPaneInSnap looks up the exact paneID in snap (preferring the
-// richer entry in snap.Agents over snap.Panes). It never guesses another pane.
+// richer entry in snap.Agents while filling in terminal/workspace metadata from
+// snap.Panes if needed). It never guesses another pane.
 func findExactHerdrPaneInSnap(snap *herdr.Snapshot, paneID string) (herdr.Pane, bool) {
 	if snap == nil || paneID == "" {
 		return herdr.Pane{}, false
 	}
-	for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
-		for _, p := range list {
-			if p.ID == paneID {
-				return p, true
-			}
+	var found herdr.Pane
+	ok := false
+	for _, p := range snap.Agents {
+		if p.ID == paneID {
+			found = p
+			ok = true
+			break
 		}
 	}
-	return herdr.Pane{}, false
+	for _, p := range snap.Panes {
+		if p.ID == paneID {
+			if !ok {
+				return p, true
+			}
+			if found.TerminalID == "" && p.TerminalID != "" {
+				found.TerminalID = p.TerminalID
+			}
+			if found.WorkspaceID == "" && p.WorkspaceID != "" {
+				found.WorkspaceID = p.WorkspaceID
+			}
+			return found, true
+		}
+	}
+	return found, ok
 }
 
 func (s *Server) resolveSessionHome(ctx context.Context, sess *term.Session) string {
 	if sess == nil || sess.Client() == nil {
 		return ""
 	}
-	if cached := s.newAgents.homeOf(sess.ID); cached != "" {
+	if cached, skip := s.newAgents.homeLookup(sess.ID); skip {
 		return cached
 	}
 	var home string
-	_ = s.withSFTP(ctx, sess, 5*time.Second, func(c *sftplite.Client) error {
-		rp, err := c.RealPath(".")
-		if err != nil {
-			return err
+	err := s.withSFTP(ctx, sess, 5*time.Second, func(c *sftplite.Client) error {
+		rp, rerr := c.RealPath(".")
+		if rerr != nil {
+			return rerr
 		}
 		if strings.HasPrefix(rp, "/") {
 			home = path.Clean(rp)
 		}
 		return nil
 	})
-	if home != "" {
+	if err == nil && home != "" {
 		s.newAgents.rememberHome(sess.ID, home)
+		return home
 	}
-	return home
+	s.newAgents.rememberHomeFailure(sess.ID)
+	return ""
 }
 
-func (s *Server) snapshotForNewAgentCheck(ctx context.Context, sess *term.Session, socket string) *herdr.Snapshot {
-	if socket != "" && sess != nil && sess.Client() != nil {
-		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		c, err := herdr.DialWait(dctx, sess.Client(), socket, 2*time.Second)
-		if err == nil {
-			snap, serr := c.Snapshot(dctx)
-			c.Close()
-			cancel()
-			if serr == nil && snap != nil {
-				return snap
-			}
-		} else {
-			cancel()
-		}
+// liveSnapshotForNewAgentCheck fetches a fresh session.snapshot directly from
+// herdr. It never falls back to the watcher's cached snapshot, because a stale
+// snapshot could falsely mark a live pane gone (clearing the duplicate guard)
+// or falsely report a closed pane found.
+func (s *Server) liveSnapshotForNewAgentCheck(ctx context.Context, sess *term.Session, socket string) *herdr.Snapshot {
+	if socket == "" || sess == nil || sess.Client() == nil {
+		return nil
 	}
-	if sess != nil {
-		if snap, ok := s.herdrSocks.snapshotOf(sess.ID); ok && snap != nil {
-			return snap
-		}
+	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, err := herdr.DialWait(dctx, sess.Client(), socket, 2*time.Second)
+	if err != nil {
+		return nil
 	}
-	return nil
+	snap, serr := c.Snapshot(dctx)
+	c.Close()
+	if serr != nil || snap == nil {
+		return nil
+	}
+	return snap
 }
 
-// confirmHerdrPaneStarted verifies with herdr whether the exact pane created
-// for this launch is still present and running kind. Runs on a fresh bounded
-// context so an expired start ctx cannot skip verification. Never matches a
-// different pane.
-func (s *Server) confirmHerdrPaneStarted(sess *term.Session, socket, pane, kind string) (ws, termID string, ok bool) {
+// checkTmuxSessionLive verifies over SSH whether a previously created tmux
+// session still exists on the host. Returns "found", "gone", or "uncertain".
+func (s *Server) checkTmuxSessionLive(ctx context.Context, sess *term.Session, tmuxName, tmuxSID, tmuxSock string) string {
+	if sess == nil || sess.Client() == nil {
+		return "uncertain"
+	}
+	var cmd string
+	switch {
+	case tmuxSID != "" && tmuxSessionIDRE.MatchString(tmuxSID):
+		cmd = tmuxResolveSessionByIDCommandWithSocket(tmuxSID, tmuxSock)
+	case tmuxName != "" && validTmuxSessionName(tmuxName):
+		cmd = tmuxResolveSessionIDCommandWithSocket(tmuxName, tmuxSock)
+	default:
+		return "uncertain"
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(cctx, sess.Client(), cmd, 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err == nil {
+		resolvedID, _, _, _ := parseTmuxSessionIdentityWithName(string(res.Out))
+		if resolvedID != "" && (tmuxSID == "" || resolvedID == tmuxSID) {
+			return "found"
+		}
+		return "uncertain"
+	}
+	var xe *sshx.ExitError
+	trimmed := strings.TrimSpace(string(res.Out))
+	if (errors.As(err, &xe) && xe.Status == 11) || trimmed == "missing" {
+		return "gone"
+	}
+	return "uncertain"
+}
+
+// confirmHerdrPaneStarted verifies with herdr whether the exact pane (and
+// terminal_id) created for this launch is still present and running kind. Runs
+// on a fresh bounded context and live snapshots only so an expired start ctx
+// or stale watcher cache cannot misclassify the pane.
+func (s *Server) confirmHerdrPaneStarted(sess *term.Session, socket, pane, wantTermID, kind string) (ws, termID string, ok bool) {
 	if pane == "" || kind == "" {
 		return "", "", false
 	}
@@ -163,9 +232,11 @@ func (s *Server) confirmHerdrPaneStarted(sess *term.Session, socket, pane, kind 
 		if i > 0 && !sleepWithCtx(ctx, newAgentConfirmStep) {
 			break
 		}
-		snap := s.snapshotForNewAgentCheck(ctx, sess, socket)
+		snap := s.liveSnapshotForNewAgentCheck(ctx, sess, socket)
 		if p, exists := findExactHerdrPaneInSnap(snap, pane); exists && p.AgentStatus != herdr.StatusGone && herdrPaneMatchesKind(p, kind) {
-			return p.WorkspaceID, p.TerminalID, true
+			if termOK, termKnown := herdrPaneMatchesTerminal(p, wantTermID); termKnown && termOK {
+				return p.WorkspaceID, p.TerminalID, true
+			}
 		}
 	}
 	return "", "", false
@@ -245,8 +316,7 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Completed 200 OK: for herdr launches, verify the created pane is still
-	// present in the current herdr snapshot before returning found.
+	// Completed 200 OK: verify live existence before returning found.
 	if run.status == http.StatusOK {
 		var out map[string]any
 		if json.Unmarshal(run.body, &out) != nil || out == nil {
@@ -254,32 +324,70 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if run.isTmux {
-			s.newAgents.clearUncertainForRun(who, run)
-			out["status"] = "found"
-			writeJSON(w, http.StatusOK, out)
-			return
+			tmuxName, _ := out["tmux"].(string)
+			tmuxSID, _ := out["tmux_session_id"].(string)
+			tmuxSock, _ := out["tmux_socket"].(string)
+			switch s.checkTmuxSessionLive(r.Context(), sess, tmuxName, tmuxSID, tmuxSock) {
+			case "gone":
+				s.newAgents.clearUncertainForRun(who, run)
+				res := map[string]any{"status": "gone", "tmux": tmuxName}
+				if tmuxSID != "" {
+					res["tmux_session_id"] = tmuxSID
+				}
+				writeJSON(w, http.StatusOK, res)
+				return
+			case "found":
+				s.newAgents.clearUncertainForRun(who, run)
+				if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+					out["prompt"] = run.prompt
+				}
+				out["status"] = "found"
+				writeJSON(w, http.StatusOK, out)
+				return
+			default:
+				writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
+				return
+			}
 		}
 		paneID, _ := out["pane"].(string)
 		if paneID == "" {
 			paneID = run.pane
 		}
-		socket := s.herdrSocks.get(sess.ID)
-		if paneID == "" || socket == "" {
+		if paneID == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
 			return
 		}
-		snap := s.snapshotForNewAgentCheck(r.Context(), sess, socket)
-		if snap == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		socket := s.herdrSocks.get(sess.ID)
+		if socket == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
 			return
+		}
+		snap := s.liveSnapshotForNewAgentCheck(r.Context(), sess, socket)
+		if snap == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
+			return
+		}
+		ws, _ := out["workspace"].(string)
+		if ws == "" {
+			ws = run.workspace
 		}
 		p, exists := findExactHerdrPaneInSnap(snap, paneID)
 		if !exists || p.AgentStatus == herdr.StatusGone {
 			s.newAgents.clearUncertainForRun(who, run)
-			ws, _ := out["workspace"].(string)
-			if ws == "" {
-				ws = run.workspace
-			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "gone",
+				"workspace": ws,
+				"pane":      paneID,
+			})
+			return
+		}
+		termOK, termKnown := herdrPaneMatchesTerminal(p, run.termID)
+		if !termKnown {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
+			return
+		}
+		if !termOK || !herdrPaneMatchesKind(p, run.kind) {
+			s.newAgents.clearUncertainForRun(who, run)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"status":    "gone",
 				"workspace": ws,
@@ -289,30 +397,47 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		s.newAgents.clearUncertainForRun(who, run)
 		s.herdrSocks.poke(sess.ID)
+		if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+			out["prompt"] = run.prompt
+		}
 		out["status"] = "found"
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
-	// Uncertain outcome (e.g. 502 unknown): only check the exact pane created
-	// by the server for this launch. If pane creation itself was uncertain
-	// (run.pane == ""), do not guess — return not_found.
+	// Uncertain outcome (e.g. 502 unknown): only check the exact pane (and
+	// terminal_id) created by the server for this launch using a live snapshot.
+	// If pane creation itself was uncertain (run.pane == ""), do not guess.
 	if run.pane == "" || run.isTmux {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
 		return
 	}
 	socket := s.herdrSocks.get(sess.ID)
 	if socket == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
 		return
 	}
-	snap := s.snapshotForNewAgentCheck(r.Context(), sess, socket)
+	snap := s.liveSnapshotForNewAgentCheck(r.Context(), sess, socket)
 	if snap == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
 		return
 	}
 	p, exists := findExactHerdrPaneInSnap(snap, run.pane)
 	if !exists || p.AgentStatus == herdr.StatusGone {
+		s.newAgents.clearUncertainForRun(who, run)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "gone",
+			"workspace": run.workspace,
+			"pane":      run.pane,
+		})
+		return
+	}
+	termOK, termKnown := herdrPaneMatchesTerminal(p, run.termID)
+	if !termKnown {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
+		return
+	}
+	if !termOK {
 		s.newAgents.clearUncertainForRun(who, run)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":    "gone",
@@ -342,10 +467,11 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 	if run.wtBranch != "" {
 		res["worktree_branch"] = run.wtBranch
 	}
-	if run.hasPrompt {
+	if run.prompt != "" {
 		// Snapshot-confirmed Devin launch never ran devinSendInitialPrompt, so
-		// explicitly inform the frontend to keep the prompt in the draft.
+		// return the original prompt alongside prompt_sent=false for the draft.
 		res["prompt_sent"] = false
+		res["prompt"] = run.prompt
 	}
 	writeJSON(w, http.StatusOK, res)
 }
