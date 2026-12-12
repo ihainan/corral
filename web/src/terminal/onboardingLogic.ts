@@ -221,12 +221,32 @@ export interface OnboardingChecklistModel {
   focusAnswer?: HostAgentAnswer
 }
 
+export interface OnboardingPushInfo {
+  enabled?: boolean
+  devices?: readonly unknown[] | null
+  webhook_configured?: boolean
+}
+
+// Push onboarding step is complete when a webhook is configured, or when the
+// gateway has Web Push enabled and either this browser or another device has an
+// active subscription. When Web Push is disabled on the gateway (enabled=false),
+// browser subscriptions or leftover device records do not count.
+export function isOnboardingPushDone(
+  browserState: string,
+  info: OnboardingPushInfo | null | undefined,
+): boolean {
+  if (!info) return false
+  if (info.webhook_configured) return true
+  if (info.enabled !== true) return false
+  return browserState === 'on' || (info.devices?.length ?? 0) > 0
+}
+
 export function sessionListHasAgents(sessions: readonly OnboardingSessionLike[] | null | undefined): boolean {
   if (!sessions?.length) return false
   for (const s of sessions) {
     if (s.state && s.state !== 'running' && s.state !== 'reconnecting') continue
     if (s.meta?.t === 'herdr' || s.meta?.t === 'tmux') {
-      if (s.meta.workspaces.some((w) => w.agents.length > 0)) return true
+      if (s.meta.workspaces?.some((w) => (w.agents?.length ?? 0) > 0)) return true
     }
   }
   return false
@@ -238,10 +258,19 @@ export function computeOnboardingChecklist(opts: {
   hasAgents?: boolean
   pushEnabled: boolean
   dismissed: boolean
+  prefsReady?: boolean
   forceShow?: boolean
   gatewayHerdrAvailable?: boolean
 }): OnboardingChecklistModel {
-  const { hosts, sessions, pushEnabled, dismissed, forceShow = false, gatewayHerdrAvailable = true } = opts
+  const {
+    hosts,
+    sessions,
+    pushEnabled,
+    dismissed,
+    prefsReady = true,
+    forceShow = false,
+    gatewayHerdrAvailable = true,
+  } = opts
   const activeSessions = (sessions ?? []).filter((s) => !s.state || s.state === 'running' || s.state === 'reconnecting')
   const hasMuxSession = activeSessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux')
   const hasAgents = opts.hasAgents ?? sessionListHasAgents(activeSessions)
@@ -270,7 +299,7 @@ export function computeOnboardingChecklist(opts: {
     answer: evaluateHostAgentAnswer(h, { gatewayHerdrAvailable }),
   }))
   const readyEntries = evaluated.filter((e) => e.answer.kind === 'ready' || e.answer.kind === 'partial')
-  const readinessDone = hasHost && (readyEntries.length > 0 || hasMuxSession || hasAgents)
+  const readinessDone = hasHost && readyEntries.length > 0
   const sessionDone = hasHost && (hasMuxSession || hasAgents)
   const agentDone = hasHost && hasAgents
   const coreDone = hasHost && readinessDone && sessionDone && agentDone
@@ -359,7 +388,7 @@ export function computeOnboardingChecklist(opts: {
     nextAction = { kind: 'enable_push' }
   }
 
-  const visible = forceShow || (!dismissed && (!hasHost || !coreDone))
+  const visible = forceShow || (prefsReady && !dismissed && (!hasHost || !coreDone))
 
   return {
     visible,

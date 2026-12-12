@@ -228,6 +228,153 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   })
   assert.equal(reopenedDone.visible, true)
   assert.equal(reopenedDone.steps[4].state, 'done')
+
+  // Active herdr/tmux session (or even running agent) must NOT mark readiness done
+  // when no host has passed readiness check (unchecked or missing agent CLI / mux).
+  const uncheckedWithHerdrSession = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [{ id: 's-herdr', host_id: 1, persistence: 'herdr', state: 'running', meta: { t: 'herdr', workspaces: [] } }],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(uncheckedWithHerdrSession.currentStepId, 'readiness')
+  assert.equal(uncheckedWithHerdrSession.steps[1].state, 'current')
+  assert.equal(uncheckedWithHerdrSession.steps[2].state, 'done')
+  assert.equal(uncheckedWithHerdrSession.coreDone, false)
+  assert.equal(uncheckedWithHerdrSession.nextAction.kind, 'open_readiness')
+  assert.equal(uncheckedWithHerdrSession.nextAction.hostId, 1)
+
+  const uncheckedWithAgentSession = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [
+      {
+        id: 's-tmux',
+        host_id: 1,
+        persistence: 'tmux',
+        state: 'running',
+        meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%1', agent: 'claude' }] }] },
+      },
+    ],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(uncheckedWithAgentSession.currentStepId, 'readiness')
+  assert.equal(uncheckedWithAgentSession.steps[1].state, 'current')
+  assert.equal(uncheckedWithAgentSession.coreDone, false)
+  assert.equal(uncheckedWithAgentSession.nextAction.kind, 'open_readiness')
+
+  const noCliWithSession = onboarding.computeOnboardingChecklist({
+    hosts: [
+      {
+        id: 12,
+        name: 'no-cli-box',
+        auth: 'key',
+        capabilities: { os: 'linux', herdr: 'installed', herdr_version: '0.9.5', checked_at: 1700000000 },
+        diagnostics: {
+          corrald_state: 'not_installed',
+          items: [],
+          readiness: [
+            { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+            { id: 'files', status: 'available', reason_code: 'sftp_ready' },
+            { id: 'persistence', status: 'available', reason_code: 'herdr_ready' },
+            { id: 'agent_detect', status: 'unavailable', reason_code: 'agents_none_installed' },
+            { id: 'convo_read', status: 'available', reason_code: 'convo_ready' },
+            { id: 'live_updates', status: 'not_enabled', reason_code: 'corrald_not_installed' },
+          ],
+        },
+      },
+    ],
+    sessions: [{ id: 's-herdr-2', host_id: 12, persistence: 'herdr', state: 'running', meta: { t: 'herdr', workspaces: [] } }],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(noCliWithSession.currentStepId, 'readiness')
+  assert.equal(noCliWithSession.steps[1].state, 'current')
+  assert.equal(noCliWithSession.coreDone, false)
+  assert.equal(noCliWithSession.nextAction.kind, 'open_readiness')
+  assert.equal(noCliWithSession.nextAction.answerKind, 'no_agent_cli')
+
+  // Multiple hosts: if at least one host has ready/partial readiness result, readiness step is done.
+  const mixedHosts = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost, tmuxHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(mixedHosts.steps[1].state, 'done')
+  assert.equal(mixedHosts.currentStepId, 'open_session')
+
+  // Prefs not yet synced from server -> checklist stays hidden so dismissed users never see a flash on login.
+  const beforePrefsSyncEmpty = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+    prefsReady: false,
+  })
+  assert.equal(beforePrefsSyncEmpty.visible, false)
+
+  const beforePrefsSyncHost = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+    prefsReady: false,
+  })
+  assert.equal(beforePrefsSyncHost.visible, false)
+
+  // Once server prefs finish loading: dismissed stays hidden, non-dismissed becomes visible.
+  const afterPrefsSyncDismissed = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: true,
+    prefsReady: true,
+  })
+  assert.equal(afterPrefsSyncDismissed.visible, false)
+
+  const afterPrefsSyncActive = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+    prefsReady: true,
+  })
+  assert.equal(afterPrefsSyncActive.visible, true)
+
+  // Manual reopen (forceShow) still opens checklist even if prefs sync has not completed.
+  const forceBeforePrefsSync = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: true,
+    prefsReady: false,
+    forceShow: true,
+  })
+  assert.equal(forceBeforePrefsSync.visible, true)
+
+  // Push completion: when gateway disables Web Push (enabled=false), only configured webhook counts.
+  assert.equal(
+    onboarding.isOnboardingPushDone('on', { enabled: false, devices: [{ id: 1 }], webhook_configured: false }),
+    false,
+  )
+  assert.equal(
+    onboarding.isOnboardingPushDone('off', { enabled: false, devices: [], webhook_configured: true }),
+    true,
+  )
+  assert.equal(
+    onboarding.isOnboardingPushDone('on', { enabled: true, devices: [], webhook_configured: false }),
+    true,
+  )
+  assert.equal(
+    onboarding.isOnboardingPushDone('off', { enabled: true, devices: [{ id: 1 }], webhook_configured: false }),
+    true,
+  )
+  assert.equal(
+    onboarding.isOnboardingPushDone('off', { enabled: true, devices: [], webhook_configured: false }),
+    false,
+  )
+  assert.equal(onboarding.isOnboardingPushDone('on', null), false)
 }
 
 // ----------------------------------------------------------------------------
@@ -452,6 +599,13 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   assert.match(hostsSrc, /\?files=1/)
   assert.match(hostsSrc, /GettingStartedCard/)
   assert.match(hostsSrc, /t\('hosts\.helpMenu'\)/)
+  // Review fixes: push check uses isOnboardingPushDone, skips GET /api/push when checklist is hidden,
+  // and checklist waits for server prefs sync via usePrefsConfirmed().
+  assert.match(hostsSrc, /usePrefsConfirmed/)
+  assert.match(hostsSrc, /prefsReady:\s*prefsSynced/)
+  assert.match(hostsSrc, /isOnboardingPushDone/)
+  assert.match(hostsSrc, /if \(!onboardingModel\.visible\) return[\s\S]*?'\/api\/push'/)
+  assert.match(hostsSrc, /\[onboardingModel\.visible\]/)
 
   const termSrc = readSrc('../src/pages/Terminal.tsx')
   assert.match(termSrc, /q\.get\('files'\) !== '1'/)
@@ -514,6 +668,108 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   assert.match(agentsSrc, /resolveAgentsEmptyPlan/)
   assert.match(agentsSrc, /t\('hosts\.addFirst'\)/)
   assert.match(agentsSrc, /t\('agents\.openTmux'\)/)
+}
+
+// ----------------------------------------------------------------------------
+// 9. Prefs server-sync confirmation (prevents checklist flash on login)
+// ----------------------------------------------------------------------------
+{
+  const rawPrefsSrc = readSrc('../src/prefs.ts')
+  let resolveSettings = null
+  let subNotifies = 0
+  let activeUnsub = null
+  globalThis.__ux12PrefsDeps = {
+    useSyncExternalStore(subscribe, getSnapshot) {
+      if (!activeUnsub) activeUnsub = subscribe(() => subNotifies++)
+      return getSnapshot()
+    },
+    api(method, path) {
+      if (method === 'GET' && path === '/api/me/settings') {
+        return new Promise((resolve) => {
+          resolveSettings = resolve
+        })
+      }
+      return Promise.resolve({})
+    },
+    authGen: () => 1,
+    unauthorized: () => {},
+    reloadPage: () => {},
+    resolveScheme: () => ({ dark: false }),
+    controlChars: /[\x00-\x1f]/,
+    sanitizeLayout: () => null,
+  }
+  globalThis.window = {
+    location: { origin: 'https://corral.example' },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout: (id) => clearTimeout(id),
+  }
+  globalThis.document = {
+    documentElement: {
+      lang: 'zh-CN',
+      style: { setProperty() {} },
+      classList: { add() {}, remove() {} },
+      setAttribute() {},
+      removeAttribute() {},
+    },
+    visibilityState: 'visible',
+    addEventListener() {},
+    querySelectorAll: () => [],
+  }
+  const strippedPrefs = rawPrefsSrc
+    .replace(/^import .* from 'react'\r?\n/m, 'const { useSyncExternalStore } = globalThis.__ux12PrefsDeps;\n')
+    .replace(/^import .* from '\.\/api'\r?\n/m, 'const { api, authGen, unauthorized } = globalThis.__ux12PrefsDeps;\n')
+    .replace(/^import .* from '\.\/leaveGuard'\r?\n/m, 'const { reloadPage } = globalThis.__ux12PrefsDeps;\n')
+    .replace(/^import .* from '\.\/terminal\/themes'\r?\n/m, 'const { resolveScheme } = globalThis.__ux12PrefsDeps;\n')
+    .replace(/^import .* from '\.\/terminal\/macro'\r?\n/m, 'const { controlChars } = globalThis.__ux12PrefsDeps;\n')
+    .replace(/^import .* from '\.\/terminal\/layout'\r?\n/m, 'const { sanitizeLayout } = globalThis.__ux12PrefsDeps;\n')
+  const { outputText: prefsJs } = ts.transpileModule(strippedPrefs, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  const prefsMod = await import(`data:text/javascript;base64,${Buffer.from(prefsJs).toString('base64')}`)
+
+  // Before server sync finishes: prefsConfirmed / usePrefsConfirmed is false.
+  assert.equal(prefsMod.prefsConfirmed(), false)
+  assert.equal(prefsMod.usePrefsConfirmed(), false)
+
+  const syncPromise = prefsMod.syncPrefsFromServer(42)
+  // Still pending network response -> still false; checklist must stay hidden.
+  assert.equal(prefsMod.prefsConfirmed(), false)
+  assert.equal(prefsMod.usePrefsConfirmed(), false)
+  const midLoginModel = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: prefsMod.getPrefs().onboardingDismissed,
+    prefsReady: prefsMod.usePrefsConfirmed(),
+  })
+  assert.equal(midLoginModel.visible, false)
+
+  const notifiesBefore = subNotifies
+  resolveSettings({ onboardingDismissed: true })
+  await syncPromise
+
+  assert.equal(prefsMod.prefsConfirmed(), true)
+  assert.equal(prefsMod.usePrefsConfirmed(), true)
+  assert.equal(prefsMod.getPrefs().onboardingDismissed, true)
+  assert.ok(subNotifies > notifiesBefore, 'completing server prefs sync must notify subscribers')
+
+  const afterLoginModel = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: prefsMod.getPrefs().onboardingDismissed,
+    prefsReady: prefsMod.usePrefsConfirmed(),
+  })
+  assert.equal(afterLoginModel.visible, false)
+
+  // Sign-out resets confirmation so next sign-in waits for server prefs again.
+  prefsMod.resetPrefsSession()
+  assert.equal(prefsMod.prefsConfirmed(), false)
+  assert.equal(prefsMod.usePrefsConfirmed(), false)
+  activeUnsub?.()
+  delete globalThis.__ux12PrefsDeps
 }
 
 console.log('ux12-guide (onboarding + D04/D07/D16/D17/D34): all tests passed')

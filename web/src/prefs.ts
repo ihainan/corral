@@ -550,6 +550,16 @@ export function usePrefs(): Prefs {
   )
 }
 
+export function usePrefsConfirmed(): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      subs.add(cb)
+      return () => subs.delete(cb)
+    },
+    prefsConfirmed,
+  )
+}
+
 const media = window.matchMedia('(prefers-color-scheme: dark)')
 media.addEventListener('change', () => {
   // A new snapshot, so components reading isDark()/isTermDark() re-render.

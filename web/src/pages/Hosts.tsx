@@ -32,7 +32,12 @@ import { DeleteHostAlert } from '../components/CorraldDialogs'
 import { GettingStartedCard } from '../components/GettingStartedCard'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { hostExperienceLevel, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
-import { computeOnboardingChecklist, sessionListHasAgents } from '../terminal/onboardingLogic'
+import {
+  computeOnboardingChecklist,
+  isOnboardingPushDone,
+  sessionListHasAgents,
+  type OnboardingPushInfo,
+} from '../terminal/onboardingLogic'
 import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushState } from '../push'
 import { isDesktopSettings, openSettingsModal } from './Settings'
 import { useConnect } from '../connect'
@@ -45,7 +50,7 @@ import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRe
 import { sessionWhich } from '../terminal/sessionName'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { local } from '../storage'
-import { setPrefs, usePrefs } from '../prefs'
+import { setPrefs, usePrefs, usePrefsConfirmed } from '../prefs'
 import { useCoarse } from '../workbench'
 import {
   buildCloseSessionConfirmSub,
@@ -82,6 +87,7 @@ type RowMenuState = {
 
 export function HostsPage() {
   const prefs = usePrefs()
+  const prefsSynced = usePrefsConfirmed()
   const [hosts, setHosts] = useState<Host[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [sessions, setSessions] = useState<SessionInfo[]>([])
@@ -260,25 +266,6 @@ export function HostsPage() {
     syncGuideParam()
     return onNavigate(syncGuideParam)
   }, [])
-
-  useEffect(() => {
-    let active = true
-    const checkPush = () => {
-      void Promise.all([
-        pushState().catch(() => 'unsupported' as const),
-        api<{ devices?: unknown[]; webhook_configured?: boolean }>('GET', '/api/push').catch(() => null),
-      ]).then(([st, info]) => {
-        if (!active) return
-        setPushEnabled(st === 'on' || (info?.devices?.length ?? 0) > 0 || !!info?.webhook_configured)
-      })
-    }
-    checkPush()
-    window.addEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
-    return () => {
-      active = false
-      window.removeEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
-    }
-  }, [])
   useEffect(() => {
     const added = consumeJustAddedHost()
     const hostKeyNotPinned = consumeJustAddedHostKeyNotPinned()
@@ -439,11 +426,33 @@ export function HostsPage() {
         hasAgents: sessionListHasAgents(running),
         pushEnabled,
         dismissed: prefs.onboardingDismissed,
+        prefsReady: prefsSynced,
         forceShow: guideForceOpen,
         gatewayHerdrAvailable: boot.herdr_install !== false,
       }),
-    [hosts, running, pushEnabled, prefs.onboardingDismissed, guideForceOpen, boot.herdr_install],
+    [hosts, running, pushEnabled, prefs.onboardingDismissed, prefsSynced, guideForceOpen, boot.herdr_install],
   )
+
+  useEffect(() => {
+    if (!onboardingModel.visible) return
+    let active = true
+    const checkPush = () => {
+      const gen = authGen()
+      void Promise.all([
+        pushState().catch(() => 'unsupported' as const),
+        api<OnboardingPushInfo>('GET', '/api/push').catch(() => null),
+      ]).then(([st, info]) => {
+        if (!active || gen !== authGen()) return
+        setPushEnabled(isOnboardingPushDone(st, info))
+      })
+    }
+    checkPush()
+    window.addEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
+    return () => {
+      active = false
+      window.removeEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, checkPush)
+    }
+  }, [onboardingModel.visible])
 
   const hideOnboarding = useCallback(() => {
     setGuideForceOpen(false)
