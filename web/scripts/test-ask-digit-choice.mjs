@@ -15,10 +15,13 @@ function toDataUrl(tsSource) {
 }
 
 const screenDecorUrl = toDataUrl(readRel('../src/terminal/screenDecor.ts'))
+const wrapWidthUrl = toDataUrl(readRel('../src/terminal/wrapWidth.ts'))
 const askScreenUrl = toDataUrl(
-  readRel('../src/terminal/askScreen.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)),
+  readRel('../src/terminal/askScreen.ts')
+    .replace("'./screenDecor'", JSON.stringify(screenDecorUrl))
+    .replace("'./wrapWidth'", JSON.stringify(wrapWidthUrl)),
 )
-const { readAskScreen, sameLoose, sameWords } = await import(askScreenUrl)
+const { readAskScreen, sameLoose, sameWords, askOptionMatches, askQuestionMatches } = await import(askScreenUrl)
 
 class ApiError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -63,7 +66,6 @@ function findAll(node, pred, out = []) {
 const askCardFile = parseTsx('../src/terminal/askCard.tsx')
 const declNames = [
   'flat',
-  'sameLabel',
   'askOn',
   'sameQ',
   'Unsure',
@@ -88,6 +90,8 @@ const buildEnv = () => {
     ApiError,
     isCorraldUnknownResult: () => false,
     readAskScreen,
+    askOptionMatches,
+    askQuestionMatches,
     sameLoose,
     sameWords,
     sleep: () => Promise.resolve(),
