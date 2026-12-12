@@ -283,4 +283,127 @@ const buildEnv = () => {
   assert.equal(replies[0].instance_id, 'toolu_multi_1')
 }
 
+// 5. Item 8: Scrolled multi-select (visible 2, 3, 4 with ↓ marker) when Next is highlighted:
+//    clicking option 3 must send 2x 'up' (Next -> 4 -> 3), then ['3'] with choice 'Webhooks'.
+{
+  const multiNextRaw = readRel('../../internal/convo/testdata/prompt-semantic/real-2.1.341-askmulti-q2-next.txt')
+  const scrolledNext = multiNextRaw
+    .replace('    1. [✔] Search\n           Full-text search\n', '')
+    .replace('    3. [✔] Webhooks', '  ↓ 3. [✔] Webhooks')
+    .replace('  ↑/↓ to navigate', '  ↑ 1 more line\n  ↑/↓ to navigate')
+  const onOpt3 = scrolledNext
+    .replace('  ❯    Next', '       Next')
+    .replace('  ↓ 3. [✔] Webhooks', '  ❯ ↓ 3. [✔] Webhooks')
+  const toggledOpt3 = onOpt3.replace('  ❯ ↓ 3. [✔] Webhooks', '  ❯ ↓ 3. [ ] Webhooks')
+
+  const q0 = readAskScreen(scrolledNext)
+  assert.equal(q0.kind, 'question')
+  assert.equal(q0.partial, true)
+  assert.equal(q0.submit?.cursor, true)
+  assert.deepEqual(
+    q0.options.map((o) => o.n),
+    [2, 3, 4],
+  )
+
+  const { toggleTick } = buildEnv()
+  const replies = []
+  let curScreen = scrolledNext
+  let stepNum = 0
+  const target = {
+    key: 'claude-multi-next',
+    agent: 'claude',
+    screen: async () => ({ text: curScreen, digest: `d-step-${stepNum}`, instance_id: 'toolu_multi_2' }),
+    reply: async (body) => {
+      replies.push(body)
+      stepNum++
+      if (body.keys.length === 2 && body.keys[0] === 'up' && body.keys[1] === 'up') {
+        curScreen = onOpt3
+      } else if (body.keys.length === 1 && body.keys[0] === '3') {
+        curScreen = toggledOpt3
+      }
+    },
+  }
+  const askLog = {
+    call: {
+      id: 'toolu_multi_2',
+      name: 'AskUserQuestion',
+      asks: [
+        { header: 'Database', question: 'Which database?', multi: false, options: [{ label: 'SQLite' }] },
+        {
+          header: 'Features',
+          question: 'Which features should be on at launch?',
+          multi: true,
+          options: [
+            { label: 'Search', description: 'Full-text search' },
+            { label: 'Export', description: 'CSV and JSON export' },
+            { label: 'Webhooks', description: 'Call out on changes' },
+          ],
+        },
+      ],
+    },
+    index: 1,
+  }
+  await toggleTick(target, { text: scrolledNext, digest: 'd-scrolled-next', instance_id: 'toolu_multi_2' }, q0, 3, askLog)
+  assert.equal(replies.length, 2)
+  assert.deepEqual(replies[0].keys, ['up', 'up'], 'must send 2x up from Next (row 5) to option 3')
+  assert.deepEqual(replies[1].keys, ['3'])
+  assert.equal(replies[1].choice, 'Webhooks')
+}
+
+// 6. Item 9: Codex Implement this plan? with wrapped option descriptions sends full joined choice.
+{
+  const wrappedPlanText = [
+    'Implement this plan?',
+    '› 1. Yes, implement this plan  Switch to Default',
+    '     and start coding.',
+    '  2. No, stay in Plan mode     Continue planning with',
+    '                               the model.',
+    '',
+    'enter select · esc back',
+  ].join('\n')
+  const shown = readAskScreen(wrappedPlanText)
+  assert.equal(shown.kind, 'plan')
+  assert.equal(shown.options.length, 2)
+  assert.equal(shown.options[0].desc, 'Switch to Default and start coding.')
+  assert.equal(shown.options[1].desc, 'Continue planning with the model.')
+
+  const { PlanPanel, Choices, resetHooks } = buildEnv()
+  resetHooks()
+  const replies = []
+  const target = {
+    key: 'codex-plan-wrap',
+    agent: 'codex',
+    screen: async () => ({ text: 'Working...\n', digest: 'd-after' }),
+    reply: async (body) => {
+      replies.push(body)
+    },
+  }
+  const now = { text: wrappedPlanText, digest: 'd-wrap-1' }
+  let pendingRun = null
+  const drive = (fn) => {
+    pendingRun = fn(now)
+  }
+  const tree = PlanPanel({
+    call: { id: 'p-wrap', name: 'ExitPlanMode', plan: '1. Step one' },
+    shown,
+    digest: now.digest,
+    target,
+    drive,
+    busy: false,
+    onScreen: () => {},
+    alive: () => true,
+  })
+  const choicesEl = findAll(tree, (el) => el.type === Choices)[0]
+  assert.ok(choicesEl, 'PlanPanel must render Choices')
+  const renderedChoices = Choices(choicesEl.props)
+  const buttons = findAll(renderedChoices, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+  assert.equal(buttons.length, 2)
+  buttons[0].props.onClick()
+  assert.ok(pendingRun, 'clicking wrapped PlanPanel option must invoke drive')
+  await pendingRun
+  assert.equal(replies.length, 1)
+  assert.deepEqual(replies[0].keys, ['1'])
+  assert.equal(replies[0].choice, 'Yes, implement this plan Switch to Default and start coding.')
+}
+
 console.log('ask digit choice tests: all passed')

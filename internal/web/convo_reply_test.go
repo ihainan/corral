@@ -902,9 +902,9 @@ func TestReplyMenuTargetForScreenDigitKeys(t *testing.T) {
 	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"3"}, "No, and tell Codex what to do differently (esc)"); !ok || code != "" || got != wantOpt3 {
 		t.Fatalf("codex digit 3 = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt3)
 	}
-	// Empty wantChoice still passes when the printed option number exists on screen.
-	if got, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, ""); !ok || code != "" || got != wantOpt2 {
-		t.Fatalf("codex digit 2 empty wantChoice = (%q, %q, %v), want (%q, \"\", true)", got, code, ok, wantOpt2)
+	// Empty wantChoice must fail closed with menu_unreadable.
+	if _, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, ""); ok || code != "menu_unreadable" {
+		t.Fatalf("codex digit 2 empty wantChoice = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
 	}
 	// Mismatched wantChoice -> refused with menu_unreadable.
 	if _, code, _, ok := replyMenuTargetForScreen("codex", codexANSI, codexDig, []string{"2"}, "Yes, proceed (y)"); ok || code != "menu_unreadable" {
@@ -1062,5 +1062,46 @@ func TestReplyMenuTargetForScreenDigitReviewFixes(t *testing.T) {
 	_, agyDig, _ := screenOf(agySoftWrap)
 	if got, code, _, ok := replyMenuTargetForScreen("agy", agySoftWrap, agyDig, []string{"2"}, "Always allow /work/long-directory/bin/tool"); !ok || code != "" || got != "2. Always allow /work/long-direct ory/bin/tool" {
 		t.Fatalf("agy soft-wrapped digit 2 = (%q, %q, %v), want target", got, code, ok)
+	}
+}
+
+func TestReplyRejectsDigitCombosAndZero(t *testing.T) {
+	d := strings.Repeat("b", 64)
+	for _, keys := range [][]string{
+		{"0"},
+		{"down", "2"},
+		{"down", "1"},
+		{"1", "enter"},
+		{"2", "esc"},
+		{"up", "0"},
+		{"1", "2"},
+	} {
+		if validReplyKeys(keys) {
+			t.Errorf("validReplyKeys(%v) = true, want false", keys)
+		}
+		if replyOK(d, keys, "") {
+			t.Errorf("replyOK(%v) = true, want false", keys)
+		}
+		if _, code := replyTextCheck(d, keys, ""); code != "bad_request" {
+			t.Errorf("replyTextCheck(%v) code = %q, want bad_request", keys, code)
+		}
+	}
+	for _, keys := range [][]string{
+		{"1"},
+		{"9"},
+		{"down", "enter"},
+		{"up", "up", "enter"},
+		{"esc"},
+	} {
+		if !validReplyKeys(keys) {
+			t.Errorf("validReplyKeys(%v) = false, want true", keys)
+		}
+	}
+	plain := []byte("ordinary shell output\n$ \n")
+	_, pDig, _ := screenOf(plain)
+	for _, keys := range [][]string{{"down", "2"}, {"0"}} {
+		if _, code, _, ok := replyMenuTargetForScreen("claude", plain, pDig, keys, "Yes"); ok || code != "bad_request" {
+			t.Fatalf("replyMenuTargetForScreen(%v) = (code=%q, ok=%v), want (bad_request, false)", keys, code, ok)
+		}
 	}
 }

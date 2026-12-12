@@ -346,10 +346,19 @@ func validReplyKeys(keys []string) bool {
 	if len(keys) == 0 || len(keys) > 9 {
 		return false
 	}
+	hasDigit := false
 	for _, k := range keys {
 		if !replyKeys[k] {
 			return false
 		}
+		if len(k) == 1 && k[0] >= '0' && k[0] <= '9' {
+			hasDigit = true
+		}
+	}
+	// Digit keys must be sent alone so they always pass single-digit menu
+	// option verification (never combined with arrows or Enter like ["down","2"]).
+	if hasDigit {
+		return len(keys) == 1
 	}
 	if len(keys) <= 4 {
 		return true
@@ -459,6 +468,9 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 	}
 	if len(keys) == 0 {
 		return "", "", "", true
+	}
+	if convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
+		return "", "bad_request", "digit keys must be sent alone", false
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
 	if convo.IsMenuDigitKeys(keys) {

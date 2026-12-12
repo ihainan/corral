@@ -537,6 +537,57 @@ func TestStepSemanticKeyRechecksLiveScreenBeforeACommittingKey(t *testing.T) {
 	}
 }
 
+func TestStepSemanticKeyRechecksLiveScreenBeforeMultiSelectDigit(t *testing.T) {
+	origSchedule := SemanticStepPollSchedule
+	SemanticStepPollSchedule = []time.Duration{0, 0}
+	t.Cleanup(func() { SemanticStepPollSchedule = origSchedule })
+
+	multiBase := mustReadPromptFixture(t, "real-2.1.341-askmulti-q2-multi.txt")
+	multiOnOwn := mustReadPromptFixture(t, "real-2.1.341-askmulti-q2-own.txt")
+	multiToggled := strings.Replace(multiBase, "    2. [ ] Export", "    2. [✔] Export", 1)
+
+	was, ok := ParseClaudePromptSemantic(multiBase)
+	if !ok {
+		t.Fatal("multiBase does not parse")
+	}
+
+	// 1. Cursor moved onto "4. [ ] Type something else" before sendKey -> MUST refuse BEFORE sending "2".
+	sent := false
+	_, err := StepSemanticKey(
+		context.Background(),
+		was,
+		"2",
+		nil,
+		func(context.Context) (string, error) { return multiOnOwn, nil },
+		func(context.Context) error { sent = true; return nil },
+	)
+	if !errors.Is(err, ErrPromptStateChanged) || sent {
+		t.Fatalf("multi-select digit with cursor moved to Type something: err=%v sent=%v, want (ErrPromptStateChanged, false)", err, sent)
+	}
+
+	// 2. Unchanged live screen before sendKey, then toggled after sendKey -> sends "2" once and succeeds.
+	cur := multiBase
+	sendCount := 0
+	nextSem, err := StepSemanticKey(
+		context.Background(),
+		was,
+		"2",
+		nil,
+		func(context.Context) (string, error) { return cur, nil },
+		func(context.Context) error {
+			sendCount++
+			cur = multiToggled
+			return nil
+		},
+	)
+	if err != nil || sendCount != 1 {
+		t.Fatalf("multi-select digit steady screen: err=%v sendCount=%d, want (nil, 1)", err, sendCount)
+	}
+	if !slices.Contains(nextSem.CheckedSet, 2) {
+		t.Fatalf("multi-select digit expected option 2 checked, got CheckedSet=%v", nextSem.CheckedSet)
+	}
+}
+
 func TestPromptSemanticAndReleasedSubagentMatcher(t *testing.T) {
 	subBashScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────────────────",

@@ -381,8 +381,9 @@ type waitAlert struct {
 	session            string
 	pane               string
 	agent              string
-	digest             string          // of the screen the alert was made from
-	keys               map[string]bool // the choices its buttons press
+	digest             string            // of the screen the alert was made from
+	keys               map[string]bool   // the choices its buttons press
+	choices            map[string]string // key -> option label shown on the notification button
 	token              string
 	at                 time.Time
 	taskEn             string
@@ -2439,7 +2440,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax &&
 			maskSecrets(first.label) == first.label && maskSecrets(last.label) == last.label &&
 			maskSecrets(firstZh) == firstZh && maskSecrets(lastZh) == lastZh {
-			al.digest, al.token, al.keys = digest, randomToken(), map[string]bool{}
+			al.digest, al.token, al.keys, al.choices = digest, randomToken(), map[string]bool{}, map[string]string{}
 			for _, item := range []struct {
 				c  waitChoice
 				zh string
@@ -2450,6 +2451,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 					TitleZh: item.zh,
 				})
 				al.keys[item.c.key] = true
+				al.choices[item.c.key] = item.c.label
 			}
 			note.Answer = al.token
 		}
@@ -2673,7 +2675,7 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPaneWithCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", "", func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
+	s.replyToPaneWithCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", al.choices[b.Key], func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
 		if !s.waitAlerts.current(al.tag, al.wait) {
 			return false
 		}

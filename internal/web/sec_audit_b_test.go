@@ -1248,7 +1248,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wA := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wA, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-9a", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-9a", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rA := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-9a", "key": "1"})
@@ -1266,7 +1266,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wB := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wB, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-9b", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-9b", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rB := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-9b", "key": "1"})
@@ -1298,7 +1298,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wC := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wC, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-10c", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-10c", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rC := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-10c", "key": "1"})

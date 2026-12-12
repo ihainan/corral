@@ -1758,6 +1758,7 @@ func TestSendReplyMenuEnterClaudePreviewTruncated(t *testing.T) {
 	if err := convo.PressMenuEnterFor(
 		context.Background(),
 		"",
+		scrOpt2,
 		wantTarget,
 		true,
 		func(context.Context) (string, error) { return scrOpt2, nil },
@@ -1769,6 +1770,7 @@ func TestSendReplyMenuEnterClaudePreviewTruncated(t *testing.T) {
 	if err := convo.PressMenuEnterFor(
 		context.Background(),
 		"",
+		scrOpt2,
 		wantTarget,
 		true,
 		func(context.Context) (string, error) { return scrOpt1, nil },

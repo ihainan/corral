@@ -405,7 +405,7 @@ func TestAlertAnswer(t *testing.T) {
 	tag := waitTagPrefix(id) + "w1-p1"
 	alert := func(token string) {
 		w := h.srv.waitAlerts.begin(tag)
-		if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: token, keys: map[string]bool{"1": true, "2": true}}, sent(true)) {
+		if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: token, keys: map[string]bool{"1": true, "2": true}, choices: map[string]string{"1": "Yes", "2": "No"}}, sent(true)) {
 			t.Fatal("alert not kept")
 		}
 	}
@@ -448,6 +448,34 @@ func TestAlertAnswer(t *testing.T) {
 	mustStatus(t, answer(admin, "t3", "2"), 409, "changed screen")
 	if len(hd.typed()) != 1 {
 		t.Fatal("typed into a changed screen")
+	}
+
+	// Alert token missing stored choice label (or mismatched choice label) must refuse fail-closed (Item 5).
+	hd.setScreen("Confirm this step?\n❯ 1. Yes\n  2. No")
+	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	wNoChoice := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: tag, wait: wNoChoice, user: me, session: id, pane: "w1:p1",
+		digest: digest, token: "t-no-choice", keys: map[string]bool{"1": true},
+	}, sent(true))
+	rNoChoice := answer(admin, "t-no-choice", "1")
+	mustStatus(t, rNoChoice, 409, "alert without choice label")
+	if rNoChoice.code() != "menu_unreadable" {
+		t.Fatalf("alert without choice code = %q, want menu_unreadable", rNoChoice.code())
+	}
+	wWrongChoice := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: tag, wait: wWrongChoice, user: me, session: id, pane: "w1:p1",
+		digest: digest, token: "t-wrong-choice", keys: map[string]bool{"1": true},
+		choices: map[string]string{"1": "No"},
+	}, sent(true))
+	rWrong := answer(admin, "t-wrong-choice", "1")
+	mustStatus(t, rWrong, 409, "alert with mismatched choice label")
+	if rWrong.code() != "menu_unreadable" {
+		t.Fatalf("alert with mismatched choice code = %q, want menu_unreadable", rWrong.code())
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("missing/mismatched alert choices must not send keys, got %v", hd.typed())
 	}
 }
 

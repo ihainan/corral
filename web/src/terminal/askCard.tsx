@@ -466,14 +466,16 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
   for (;;) {
     const q = at(s)
     if (!sameQ(q, q0, log)) throw new Unsure()
+    const lastN = q.options[q.options.length - 1]?.n
+    const submitRow = lastN !== undefined ? lastN + 1 : q.options.length + 1
+    const curRow = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : undefined)
     const was = q.options.find((p) => p.n === n)
     if (!was) {
       if (!log || moves >= 4) throw new Unsure()
-      const cur = q.options.find((o) => o.cursor)?.n
-      if (cur === undefined || cur === n) throw new Unsure()
-      const d = n - cur
+      if (curRow === undefined || curRow === n) throw new Unsure()
+      const d = n - curRow
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
-      const targetN = cur + (d > 0 ? keys.length : -keys.length)
+      const targetN = curRow + (d > 0 ? keys.length : -keys.length)
       try {
         s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
         moves++
@@ -491,7 +493,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     const cur = q.options.find((o) => o.cursor)?.n
     if ((q.own !== undefined && cur === q.own) || q.submit?.cursor) {
       if (moves >= 4) throw new Unsure()
-      const fromRow = q.submit?.cursor ? q.options.length + 1 : cur!
+      const fromRow = q.submit?.cursor ? submitRow : cur!
       const d = n - fromRow
       if (d === 0) throw new Unsure()
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
@@ -563,7 +565,8 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     if (subMoves >= 4) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
-    const totalRows = q.partial && total > 0 ? total + 1 : q.options.length
+    const lastN = q.options[q.options.length - 1]?.n ?? q.options.length
+    const totalRows = q.partial && total > 0 ? total + 1 : Math.max(q.options.length, lastN)
     const left = totalRows - cur + 1
     if (left <= 0) throw new Unsure()
     const stepN = Math.min(4, left)
