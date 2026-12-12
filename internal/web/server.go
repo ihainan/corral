@@ -260,6 +260,9 @@ func New(d Deps) *Server {
 		s.log.Warn("CORRAL_LOCAL_LOGIN=off: no one can sign in with a password, administrators neither — single sign-on is the only way in")
 	}
 	if s.log != nil {
+		if s.cfg.PublicURL != nil && s.cfg.PublicURL.Scheme == "https" && len(s.cfg.TrustedProxies) == 0 {
+			s.log.Warn("CORRAL_PUBLIC_URL uses https:// without CORRAL_TRUSTED_PROXIES; Corral does not terminate TLS itself, so when running behind a reverse proxy set CORRAL_TRUSTED_PROXIES to the proxy's exact IP or a small dedicated proxy subnet so client IPs are recorded accurately in audit logs and login rate limits are not shared across all users")
+		}
 		for _, p := range config.BroadTrustedProxies(s.cfg.TrustedProxies) {
 			s.log.Warn("CORRAL_TRUSTED_PROXIES includes a broad subnet; clients inside that range can spoof X-Forwarded-For to bypass IP rate limits and forge audit log addresses — restrict it to the reverse proxy's exact IP or a small dedicated proxy subnet", "prefix", p.String())
 		}

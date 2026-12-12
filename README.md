@@ -81,32 +81,54 @@ Corral runs as a single container (`ghcr.io/ihainan/corral`, `linux/amd64` and `
 
 ### Try It Locally
 
+Generate the master key **once only** (keep it separate from database backups and never overwrite an existing key file):
+
 ```sh
-(umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)   # keep separate from DB backups
-docker run -d --name corral -p 127.0.0.1:8080:8080 -v corral-data:/data \
+[ -e corral.key ] && echo "corral.key already exists; reusing it" || (umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
+docker run -d --name corral --stop-timeout 30 \
+  -p 127.0.0.1:8080:8080 -v corral-data:/data \
   -e CORRAL_PUBLIC_URL=http://127.0.0.1:8080 \
   -e CORRAL_MASTER_KEY="$(cat corral.key)" \
   ghcr.io/ihainan/corral
-docker logs corral   # prints the one-time setup link for the first administrator
+docker logs corral   # prints the one-time setup link for the first administrator (valid until restart)
 ```
 
-Open the setup link and create the administrator account. Then add a host by its SSH address and open it: Corral lists the host's `herdr` and `tmux` sessions, or offers to install `herdr`. Agents started in those sessions appear on the **Agents** page.
+Open the setup link and create the administrator account (if Corral restarts before setup finishes, copy the new link from the latest `docker logs corral` output). Then add a host by its SSH address and open it: Corral lists the host's `herdr` and `tmux` sessions, or offers to install `herdr`. Agents started in those sessions appear on the **Agents** page.
+
+> **Connecting to the machine running Corral:** Loopback addresses (`127.0.0.1`, `localhost`) are blocked by default, and inside a Docker container `127.0.0.1` refers to the container itself rather than your host. Use your machine's LAN or Tailscale IP address, or start the container with `--add-host=host.docker.internal:host-gateway` and add `host.docker.internal` as the host address.
+
+### Moving from a Local Trial to Production
+
+Docker Compose prefixes volume names with the project directory (`<project>_corral-data`), so switching directly to the Compose file below would create a new empty volume. To keep your trial data and accounts:
+
+1. Stop and remove the trial container (the `corral-data` volume stays intact): `docker stop --time 30 corral && docker rm corral`.
+2. Reuse your existing `corral.key` in `.env` instead of generating a new key:
+   ```sh
+   [ -e .env ] && echo ".env already exists; keep your existing CORRAL_MASTER_KEY" || (umask 077; echo "CORRAL_MASTER_KEY=$(cat corral.key)" > .env)
+   ```
+3. Under `volumes:` in `compose.yaml`, mark `corral-data:` as `external: true` so Compose attaches to the existing `corral-data` volume.
+4. Set `CORRAL_PUBLIC_URL` to your HTTPS address and start with `docker compose up -d`.
 
 ### Deploy on a Server
 
-`CORRAL_PUBLIC_URL` must be the exact address users open in the browser (scheme, host and port). With Docker Compose (generate `.env` once with `(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)`):
+`CORRAL_PUBLIC_URL` must be the exact origin users open in the browser (scheme, host, and non-default port, with no path). Generate `.env` **once only** alongside `compose.yaml` (optionally set `IMAGE_TAG` in `.env` to a release tag from [GitHub Releases](https://github.com/ihainan/corral/releases), without the leading `v`, e.g. `X.Y.Z`):
+
+```sh
+if [ -e .env ]; then echo ".env already exists; keep your existing CORRAL_MASTER_KEY" >&2; else (umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env); fi
+```
 
 ```yaml
 services:
   corral:
-    image: ghcr.io/ihainan/corral:latest  # pin a specific version tag in production
+    image: ghcr.io/ihainan/corral:${IMAGE_TAG:-latest}  # pin IMAGE_TAG in .env for production
     restart: unless-stopped
     stop_grace_period: 30s
     ports: ["127.0.0.1:8080:8080"]
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      # Trust only the reverse proxy's exact IP (e.g. 127.0.0.1/32 for a host proxy)
+      # Trust only the reverse proxy's exact IP (for a host proxy reaching a bridge-networked container,
+      # use the Docker bridge gateway IP such as 172.17.0.1/32; use 127.0.0.1/32 only for native or host-networked runs)
       # or a small dedicated proxy subnet shared only with the reverse proxy container.
       # Never trust broad ranges like 172.16.0.0/12, which let clients in that range spoof X-Forwarded-For.
       CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
@@ -122,7 +144,14 @@ volumes:
   corral-data:
 ```
 
-Serve Corral behind an HTTPS reverse proxy (or `tailscale serve`) that forwards WebSocket upgrades and disables response buffering (see [`deploy/nginx.conf.example`](deploy/nginx.conf.example)). For reverse proxy configuration, forwarded ports, VS Code, and standalone `systemd` deployments, see [Deployment](docs/deployment.md) and [Operations](docs/operations.md).
+Start Corral and read the one-time setup link from the startup log:
+
+```sh
+docker compose up -d
+docker compose logs corral   # confirm "corral listening" and copy the one-time setup link
+```
+
+Serve Corral behind an HTTPS reverse proxy (or `tailscale serve`) that forwards WebSocket upgrades and disables response buffering (see [`deploy/nginx.conf.example`](deploy/nginx.conf.example)). Open the printed setup link in your browser to create the first administrator account (if Corral restarts before setup finishes, copy the new link from the latest logs), then sign in and confirm the **Hosts** page loads. For reverse proxy configuration, forwarded ports, VS Code, and standalone `systemd` deployments, see [Deployment](docs/deployment.md) and [Operations](docs/operations.md).
 
 ## Configuration
 

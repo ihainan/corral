@@ -512,6 +512,16 @@ func vapidKeys(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.L
 				KeyID:      sec.KeyID,
 			}, vapidPrivateAAD())
 			if err != nil {
+				if errors.Is(err, vault.ErrDecrypt) {
+					// Distinguish this system key from ordinary user credentials:
+					// never block gateway startup, and never silently overwrite
+					// the stored key in case the wrong CORRAL_MASTER_KEY was set
+					// by mistake. Disable Web Push and log explicit recovery steps.
+					if log != nil {
+						log.Error("system VAPID private key cannot be decrypted with current or previous master key; starting with Web Push disabled — restore the original CORRAL_MASTER_KEY (or set CORRAL_MASTER_KEY_PREVIOUS and run `corral rekey`), or run `corral reset-vapid` to generate a new VAPID keypair and re-enable Web Push on devices")
+					}
+					return "", "", nil
+				}
 				return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
 			}
 			priv := string(plain)
@@ -575,6 +585,12 @@ func vapidKeys(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.L
 			KeyID:      sec.KeyID,
 		}, vapidPrivateAAD())
 		if err != nil {
+			if errors.Is(err, vault.ErrDecrypt) {
+				if log != nil {
+					log.Error("system VAPID private key cannot be decrypted with current or previous master key; starting with Web Push disabled — restore the original CORRAL_MASTER_KEY (or set CORRAL_MASTER_KEY_PREVIOUS and run `corral rekey`), or run `corral reset-vapid` to generate a new VAPID keypair and re-enable Web Push on devices")
+				}
+				return "", "", nil
+			}
 			return "", "", fmt.Errorf("decrypt vapid private key: %w", err)
 		}
 		priv = string(plain)
@@ -632,7 +648,42 @@ func (n *Notifier) prefixesSnapshot() []webhookPrefix {
 	return out
 }
 
+// PublicKey is the VAPID public key browsers subscribe against (empty when Web
+// Push is disabled, e.g. because the stored VAPID private key could not be
+// decrypted with the configured master key).
 func (n *Notifier) PublicKey() string { return n.vapidPublic }
+
+// PushEnabled reports whether Web Push has a usable VAPID keypair.
+func (n *Notifier) PushEnabled() bool {
+	return n != nil && n.vapidPublic != "" && n.vapidPrivate != ""
+}
+
+// ResetVAPID generates a new VAPID keypair sealed with v, stores it atomically
+// in st, and removes existing push subscriptions that were bound to the old key.
+func ResetVAPID(ctx context.Context, st *store.Store, v *vault.Vault) (int64, error) {
+	if st == nil {
+		return 0, errors.New("store is required")
+	}
+	if v == nil {
+		return 0, errors.New("vault is required to seal VAPID private key")
+	}
+	priv, pub, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		return 0, fmt.Errorf("generate VAPID keys: %w", err)
+	}
+	privBytes := []byte(priv)
+	defer clear(privBytes)
+	sealed, err := v.Seal(privBytes, vapidPrivateAAD())
+	if err != nil {
+		return 0, fmt.Errorf("seal VAPID private key: %w", err)
+	}
+	return st.ResetVAPIDTx(ctx, pub, &store.SystemSecretRow{
+		Name:       store.SystemSecretVAPIDPrivate,
+		Ciphertext: sealed.Ciphertext,
+		WrappedKey: sealed.WrappedKey,
+		KeyID:      sealed.KeyID,
+	})
+}
 
 func (n *Notifier) WebhooksEnabled() bool { return len(n.prefixesSnapshot()) > 0 }
 
@@ -1982,6 +2033,9 @@ func classifyPushRejectStatus(statusCode int) string {
 
 // push sends one encrypted message to one browser.
 func (n *Notifier) push(ctx context.Context, s *store.PushSubscription, payload []byte, note Note) (*http.Response, error) {
+	if !n.PushEnabled() {
+		return nil, errors.New("web push disabled: VAPID private key is unavailable")
+	}
 	p256dh, auth, err := OpenPushSubscriptionKeys(n.vault, s)
 	if err != nil {
 		return nil, err

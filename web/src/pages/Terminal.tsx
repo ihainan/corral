@@ -282,6 +282,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const lastWheelHintRef = useRef(0)
   const lastKey = useRef(0)
   const [status, setStatus] = useState<Status>('connecting')
+  const [wsProxyHint, setWsProxyHint] = useState(false)
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
   const [hostReconnect, setHostReconnect] = useState<HostReconnectState | null>(null)
@@ -1136,6 +1137,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
       },
       onStatus: setStatus,
+      onWsHandshakeFailed: setWsProxyHint,
       onEnd: setEnd,
       onHostReconnect: (hr) => {
         setHostReconnect(hr)
@@ -3712,6 +3714,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           unsentBytes={inputRejectedNotice.unsentBytes}
           onDismiss={() => setInputRejectedNotice(null)}
         />
+      )}
+      {wsProxyHint && status === 'connecting' && !ended && (
+        <div className="term-paused term-following term-full" role="alert">
+          <span>{t('term.wsProxyHint')}</span>
+          <a
+            className="link-btn"
+            href={t('term.wsProxyDocUrl')}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('term.wsProxyDocLink')}
+          </a>
+          <button type="button" className="link-btn" onClick={() => connRef.current?.retry()}>
+            {t('common.retry')}
+          </button>
+        </div>
       )}
       {status === 'full' && (
         <div className="term-paused term-following term-full" role="alert">

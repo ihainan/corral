@@ -137,6 +137,7 @@ export function checkText(c: HostCheck, auth: 'password' | 'key' | 'ask', detail
   let said = ''
   if (stage === 'auth' && (reason === 'refused' || reason === 'not_offered')) said = k(`host.check.auth.${reason}.${c.field === 'install_password' ? 'password' : auth === 'key' ? 'key' : 'password'}`)
   // (An address the guard refuses: in the words opening a terminal says it in.)
+  if (stage === 'address' && reason === 'forbidden_loopback') said = t('error.target_forbidden_loopback')
   if (stage === 'address' && reason === 'forbidden') said = t('error.target_forbidden')
   if (!said) said = k(`host.check.${stage}.${reason}`) || k(`host.check.${stage}`) || t('host.check.other')
   if (detail && stage === 'hostkey' && c.expected) said += ' ' + t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })

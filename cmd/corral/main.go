@@ -3,8 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,12 +36,11 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "genkey":
-			k := make([]byte, 32)
-			if _, err := rand.Read(k); err != nil {
+			syscall.Umask(0o077)
+			if err := runGenkey(os.Args[2:], os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			fmt.Println(base64.StdEncoding.EncodeToString(k))
 			return
 		case "version":
 			fmt.Println(version)
@@ -63,9 +60,23 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "reset-password":
+			syscall.Umask(0o077)
+			if err := runResetPassword(context.Background(), os.Args[2:], os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "reset-vapid":
+			syscall.Umask(0o077)
+			if err := runResetVAPID(context.Background(), os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|backup|version]\n")
+			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|backup|reset-password|reset-vapid|version]\n")
 			os.Exit(2)
 		}
 	}

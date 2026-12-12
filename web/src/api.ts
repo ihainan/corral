@@ -512,6 +512,9 @@ export class ApiError extends Error {
     if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
       return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
     }
+    if (this.code === 'target_forbidden' && this.extra.reason === 'loopback') {
+      return t('error.target_forbidden_loopback')
+    }
     if (this.code === 'invalid_session_name') {
       if (this.extra.reason === 'tmux_hash') return t('sessionRename.tmuxNoHash')
       if (this.extra.reason === 'tmux_trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
@@ -647,7 +650,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
     if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable' && !(method === 'POST' && path === '/api/me/tokens')) mfaRequired(sentAt)
-    throw new ApiError(res.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra)
+    throw new ApiError(res.status, fallbackErrorCode(res.status, data), data?.message ?? '', data?.extra)
   }
   return data as T
 }
@@ -680,7 +683,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
       if (xhr.status === 401) unauthorized(sentAt)
       if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
-      reject(new ApiError(xhr.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra))
+      reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra))
     }
     xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
     xhr.onabort = () => reject(new ApiError(0, 'aborted', ''))
@@ -690,6 +693,10 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
     fd.append('file', file, 'upload')
     xhr.send(fd)
   })
+}
+
+export function fallbackErrorCode(status: number, data: { error?: string; code?: string } | null | undefined): string {
+  return data?.error ?? data?.code ?? (status === 413 ? 'proxy_too_large' : 'internal')
 }
 
 export function errorText(e: unknown): string {

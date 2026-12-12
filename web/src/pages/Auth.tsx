@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, errorText, type Me } from '../api'
 import { hasKey, t } from '../i18n'
 import { allowLeave } from '../leaveGuard'
-import { navigate } from '../router'
+import { isServerRoute, navigate, safeNextPath } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
@@ -46,8 +46,7 @@ function PasswordInput(field: React.InputHTMLAttributes<HTMLInputElement>) {
 }
 
 function nextPath() {
-  const n = new URLSearchParams(location.search).get('next')
-  return n && n.startsWith('/') && !n.startsWith('//') ? n : '/'
+  return safeNextPath()
 }
 
 // What single sign-on sent the browser back to sign in with: why it did not
@@ -72,8 +71,16 @@ export function LoginPage() {
   const [challenge, setChallenge] = useState('') // set once the password was right and a code is due
   const signedIn = (user: Me) => {
     setMe(user)
-    if (!user.must_change_password && !user.mfa_required) syncPrefsFromServer(user.id)
-    navigate(nextPath(), true)
+    const dest = nextPath()
+    if (!user.must_change_password && !user.mfa_required) {
+      syncPrefsFromServer(user.id)
+      if (isServerRoute(dest)) {
+        allowLeave()
+        location.replace(dest)
+        return
+      }
+    }
+    navigate(dest, true)
   }
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -225,13 +232,22 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
   const [username, setUsername] = useState('')
   const [display, setDisplay] = useState('')
   const [password, setPassword] = useState('')
+  const [again, setAgain] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [field, setField] = useState('')
   const submit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
+    if (password !== again) {
+      setField('mismatch')
+      setError(t('newpw.mismatch'))
+      document.getElementById('acct-pass-again')?.focus()
+      return
+    }
     setBusy(true)
     setError('')
+    setField('')
     try {
       await props.onSubmit({ username, display_name: display, password })
     } catch (err) {
@@ -242,7 +258,7 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
   }
   return (
     <form className="form" onSubmit={submit}>
-      <Field label={t('login.username')} htmlFor="acct-user" error={field === 'bad_username' || field === 'username_taken' ? error : undefined}>
+      <Field label={t('login.username')} htmlFor="acct-user" hint={t('setup.usernameHint')} error={field === 'bad_username' || field === 'username_taken' ? error : undefined}>
         <input id="acct-user" className="input" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false}
           value={username} onChange={(e) => setUsername(e.target.value)} required aria-invalid={field === 'bad_username' || field === 'username_taken'} />
       </Field>
@@ -250,10 +266,26 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
         <input id="acct-display" className="input" autoComplete="name" value={display} onChange={(e) => setDisplay(e.target.value)} />
       </Field>
       <Field label={t('login.password')} htmlFor="acct-pass" hint={t('setup.passwordHint')} error={field === 'weak_password' ? error : undefined}>
-        <input id="acct-pass" className="input" type="password" autoComplete="new-password" minLength={8} value={password}
-          onChange={(e) => setPassword(e.target.value)} required aria-invalid={field === 'weak_password'} />
+        <PasswordInput id="acct-pass" className="input" autoComplete="new-password" minLength={8} value={password}
+          onChange={(e) => {
+            setPassword(e.target.value)
+            if (field === 'mismatch' || field === 'weak_password') {
+              setField('')
+              setError('')
+            }
+          }} required aria-invalid={field === 'weak_password'} />
       </Field>
-      {error && !['bad_username', 'username_taken', 'weak_password'].includes(field) && <p className="err" role="alert">{error}</p>}
+      <Field label={t('setup.passwordAgain')} htmlFor="acct-pass-again" error={field === 'mismatch' ? error : undefined}>
+        <PasswordInput id="acct-pass-again" className="input" autoComplete="new-password" minLength={8} value={again}
+          onChange={(e) => {
+            setAgain(e.target.value)
+            if (field === 'mismatch') {
+              setField('')
+              setError('')
+            }
+          }} required aria-invalid={field === 'mismatch'} />
+      </Field>
+      {error && !['bad_username', 'username_taken', 'weak_password', 'mismatch'].includes(field) && <p className="err" role="alert">{error}</p>}
       <button className="btn btn-primary btn-block" disabled={busy}>{props.submitLabel}</button>
     </form>
   )
@@ -360,13 +392,13 @@ export function NewPasswordPage() {
     <AuthFrame title={t('newpw.title')} intro={t('newpw.intro', { name: me?.display_name || me?.username || '' })}>
       <form className="form" onSubmit={submit} noValidate>
         <Field label={t('newpw.current')} htmlFor="np-cur" error={fe('current')}>
-          <input id="np-cur" className="input" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required aria-invalid={!!fe('current')} />
+          <PasswordInput id="np-cur" className="input" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required aria-invalid={!!fe('current')} />
         </Field>
         <Field label={t('settings.newPassword')} htmlFor="np-new" hint={t('setup.passwordHint')} error={fe('next')}>
-          <input id="np-new" className="input" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} required aria-invalid={!!fe('next')} />
+          <PasswordInput id="np-new" className="input" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} required aria-invalid={!!fe('next')} />
         </Field>
         <Field label={t('newpw.again')} htmlFor="np-again" error={fe('again')}>
-          <input id="np-again" className="input" type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} required aria-invalid={!!fe('again')} />
+          <PasswordInput id="np-again" className="input" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} required aria-invalid={!!fe('again')} />
         </Field>
         {error && !error.field && <p className="err" role="alert">{error.text}</p>}
         <button className="btn btn-primary btn-block" disabled={busy || !current || !next || !again}>{t('newpw.submit')}</button>

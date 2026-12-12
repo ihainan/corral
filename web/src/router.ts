@@ -3,6 +3,20 @@ import { isPlainPrimaryClick } from './linkPolicy'
 
 // A minimal history router: the app has a handful of flat routes.
 
+// safeNextPath extracts a safe same-origin relative path from ?next=...,
+// rejecting protocol-relative URLs, backslashes, and control characters.
+export function safeNextPath(search = location.search): string {
+  const n = new URLSearchParams(search).get('next')
+  if (!n || !n.startsWith('/') || n.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(n)) return '/'
+  return n
+}
+
+// isServerRoute reports whether a path is handled directly by the gateway HTTP
+// server rather than the SPA router (for example forwarded-port auth redirects).
+export function isServerRoute(to: string): boolean {
+  return /^\/fwd\/[^/?#]+/.test(to)
+}
+
 const listeners = new Set<() => void>()
 
 // state: kept with the history entry (history.state), as the agents page

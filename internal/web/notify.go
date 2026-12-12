@@ -2848,7 +2848,7 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	whConfigured, whChannel, whMaskedURL := s.webhookStatusSummary(r.Context(), uid)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":                  true,
+		"enabled":                  s.notifier.PushEnabled(),
 		"public_key":               s.notifier.PublicKey(),
 		"devices":                  subs,
 		"webhooks":                 s.notifier.WebhooksEnabled(),
@@ -2863,6 +2863,10 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiPushSubscribe(w http.ResponseWriter, r *http.Request) {
 	if s.notifier == nil {
 		writeError(w, http.StatusNotFound, "not_found", "notifications are not available")
+		return
+	}
+	if !s.notifier.PushEnabled() {
+		writeError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is disabled because the VAPID private key cannot be decrypted; restore the original CORRAL_MASTER_KEY or run `corral reset-vapid`")
 		return
 	}
 	// A PushSubscription's toJSON(); its expirationTime (usually null) is

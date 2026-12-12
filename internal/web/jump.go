@@ -142,6 +142,7 @@ func writeJumpError(w http.ResponseWriter, err error) {
 	if code == "" {
 		code = "jump_failed"
 	}
+	reason := jumpReason(err)
 	var hk *sshx.HostKeyChangedError
 	switch {
 	case errors.As(err, &hk):
@@ -150,10 +151,13 @@ func writeJumpError(w http.ResponseWriter, err error) {
 		code = "jump_auth_failed"
 	case errors.Is(err, netguard.ErrForbidden):
 		code = "target_forbidden"
+		if errors.Is(err, netguard.ErrForbiddenLoopback) {
+			reason = "loopback"
+		}
 	}
 	// (Fixed text: what the hosts said is not passed on, only the reason
 	// as failureReason puts it.)
-	writeErrorExtra(w, http.StatusBadGateway, code, "cannot connect through the jump host", map[string]any{"reason": jumpReason(err)})
+	writeErrorExtra(w, http.StatusBadGateway, code, "cannot connect through the jump host", map[string]any{"reason": reason})
 }
 
 // jumpReason is failureReason of the cause behind a jump host failure (a

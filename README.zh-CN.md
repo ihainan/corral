@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:74851d43e236 -->
+<!-- i18n-source: README.md sha256:064d97cf2aa5 -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -82,32 +82,54 @@ Corral 以单个容器镜像（`ghcr.io/ihainan/corral`，支持 `linux/amd64` �
 
 ### 本机试用
 
+主密钥**只生成一次**（与数据库备份分开保管，切勿覆盖已有密钥文件）：
+
 ```sh
-(umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)   # 与数据库备份分开保管
-docker run -d --name corral -p 127.0.0.1:8080:8080 -v corral-data:/data \
+[ -e corral.key ] && echo "corral.key already exists; reusing it" || (umask 077; docker run --rm ghcr.io/ihainan/corral genkey > corral.key)
+docker run -d --name corral --stop-timeout 30 \
+  -p 127.0.0.1:8080:8080 -v corral-data:/data \
   -e CORRAL_PUBLIC_URL=http://127.0.0.1:8080 \
   -e CORRAL_MASTER_KEY="$(cat corral.key)" \
   ghcr.io/ihainan/corral
-docker logs corral   # 输出首个管理员账户的一次性初始化链接
+docker logs corral   # 输出首个管理员账户的一次性初始化链接（服务重启前有效）
 ```
 
-打开初始化链接并创建管理员账户。随后按 SSH 地址添加主机并打开：Corral 会列出该主机的 `herdr` 与 `tmux` 会话，或提示安装 `herdr`。在这些会话中启动的智能体会出现在**智能体**页面。
+打开初始化链接并创建管理员账户（如果完成前重启了 Corral，旧链接会失效，请从最新一次 `docker logs corral` 中复制新链接）。随后按 SSH 地址添加主机并打开：Corral 会列出该主机的 `herdr` 与 `tmux` 会话，或提示安装 `herdr`。在这些会话中启动的智能体会出现在**智能体**页面。
+
+> **连接运行 Corral 的这台机器：** 回环地址（`127.0.0.1`、`localhost`）默认被拦截，而且在 Docker 容器里 `127.0.0.1` 指向容器本身而非宿主机。请填写宿主机的局域网或 Tailscale IP，或在启动容器时加上 `--add-host=host.docker.internal:host-gateway`，再将主机地址填为 `host.docker.internal`。
+
+### 把本机试用转为正式部署
+
+Docker Compose 会给命名卷自动加上项目名前缀（`<项目名>_corral-data`），直接切换到下方的 Compose 文件会变成一个全新的空实例。如需保留试用期间的数据和账户：
+
+1. 停止并移除试用容器（`corral-data` 数据卷会保留）：`docker stop --time 30 corral && docker rm corral`。
+2. 直接沿用已有的 `corral.key` 写入 `.env`，不要重新生成密钥：
+   ```sh
+   [ -e .env ] && echo ".env already exists; keep your existing CORRAL_MASTER_KEY" || (umask 077; echo "CORRAL_MASTER_KEY=$(cat corral.key)" > .env)
+   ```
+3. 在 `compose.yaml` 的 `volumes:` 下给 `corral-data:` 加上 `external: true`，让 Compose 复用原有的 `corral-data` 卷。
+4. 将 `CORRAL_PUBLIC_URL` 改为你的 HTTPS 地址，再执行 `docker compose up -d`。
 
 ### 服务器部署
 
-`CORRAL_PUBLIC_URL` 必须与用户在浏览器里打开的地址完全一致（协议、主机名和端口）。使用 Docker Compose（先执行 `(umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env)` 生成 `.env`）：
+`CORRAL_PUBLIC_URL` 必须与用户在浏览器里打开的地址完全一致（协议、主机名和非默认端口，不能带路径）。在 `compose.yaml` 同级目录**只生成一次** `.env`（生产环境可在 `.env` 中设置 `IMAGE_TAG`，取值为 [GitHub Releases](https://github.com/ihainan/corral/releases) 对应版本去掉前缀 `v` 后的标签，如 `X.Y.Z`）：
+
+```sh
+if [ -e .env ]; then echo ".env already exists; keep your existing CORRAL_MASTER_KEY" >&2; else (umask 077; echo "CORRAL_MASTER_KEY=$(docker run --rm ghcr.io/ihainan/corral genkey)" > .env); fi
+```
 
 ```yaml
 services:
   corral:
-    image: ghcr.io/ihainan/corral:latest  # 生产环境建议固定具体版本标签
+    image: ghcr.io/ihainan/corral:${IMAGE_TAG:-latest}  # 生产环境建议在 .env 中固定 IMAGE_TAG
     restart: unless-stopped
     stop_grace_period: 30s
     ports: ["127.0.0.1:8080:8080"]
     environment:
       CORRAL_PUBLIC_URL: https://ssh.example.com
       CORRAL_MASTER_KEY: ${CORRAL_MASTER_KEY:?}
-      # 仅信任反向代理的精确 IP（如宿主机代理使用 127.0.0.1/32）
+      # 仅信任反向代理的精确 IP（宿主机代理经由 -p 127.0.0.1:8080:8080 转发到桥接容器时，
+      # 应填写 Docker 网桥网关 IP 如 172.17.0.1/32；仅宿主机原生运行或 host 网络模式才用 127.0.0.1/32）
       # 或仅由 Corral 与反向代理容器共用的小型专用子网。
       # 切勿信任 172.16.0.0/12 等宽网段，否则该网段内的客户端可伪造 X-Forwarded-For。
       CORRAL_TRUSTED_PROXIES: 172.30.0.0/29
@@ -123,7 +145,14 @@ volumes:
   corral-data:
 ```
 
-请将 Corral 部署在支持 WebSocket 升级且关闭响应缓冲的 HTTPS 反向代理（或 `tailscale serve`）之后（示例见 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)）。关于反向代理配置、端口转发、VS Code 以及独立 `systemd` 部署，详见[部署指南](docs/zh-CN/deployment.md)与[运维指南](docs/zh-CN/operations.md)。
+启动服务并从日志中获取一次性初始化链接：
+
+```sh
+docker compose up -d
+docker compose logs corral   # 确认出现 "corral listening" 并复制一次性初始化链接
+```
+
+请将 Corral 部署在支持 WebSocket 升级且关闭响应缓冲的 HTTPS 反向代理（或 `tailscale serve`）之后（示例见 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)）。在浏览器打开日志里的初始化链接创建首个管理员账户（若完成前重启了服务，请复制最新一次启动日志里的链接），随后登录并确认能正常进入**主机**页面。关于反向代理配置、端口转发、VS Code 以及独立 `systemd` 部署，详见[部署指南](docs/zh-CN/deployment.md)与[运维指南](docs/zh-CN/operations.md)。
 
 ## 配置
 

@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:73a5363355f1 -->
+<!-- i18n-source: docs/operations.md sha256:6190bf41dbdd -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -29,24 +29,48 @@ Corral 在 SQLite 中对所有敏感数据实施信封加密：
 **请务必同时备份 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE` 所指向的文件），并与数据库备份分开存放。**
 
 - 若攻击者同时获取 `corral.db` 与 `CORRAL_MASTER_KEY`，即可解密全部已保存的凭据。
-- 若丢失 `CORRAL_MASTER_KEY`，**数据库中的每一条加密密文都将永久无法解密**（`vault: cannot decrypt secret`）。网关仍可启动并对每条不可读记录输出一次警告，但用户必须重新录入所有已保存的主机凭据与 API 密钥，管理员也需为受影响账户重置两步验证。
+- 若丢失或未轮换就更换了 `CORRAL_MASTER_KEY`，**数据库中的每一条加密密文都将无法解密**（`vault: cannot decrypt secret`）：
+  - **普通已存凭据**（主机 SSH 凭据、TOTP 密钥、个人及组织级 API 密钥、Webhook 凭据）：网关仍会启动，并对每条不可读记录输出一次警告；用户需重新录入受影响的主机凭据与 API 密钥，管理员也需为受影响账户重置两步验证。
+  - **系统级 Web Push VAPID 私钥（`system_secrets.vapid_private`）**：网关同样会启动，但会输出错误日志并禁用 Web Push，且不会自动覆盖原密钥（以防只是误填了错误的 `CORRAL_MASTER_KEY`）。请找回原来的 `CORRAL_MASTER_KEY`（或设置 `CORRAL_MASTER_KEY_PREVIOUS` 后执行 `corral rekey`）；若原主密钥确已永久丢失，请在当前主密钥下重新生成 VAPID 密钥对并重启 Corral：
+    ```sh
+    # Docker（Compose 环境执行：docker compose exec corral corral reset-vapid）
+    docker exec corral corral reset-vapid
+    docker restart corral
+    ```
+    重新生成 VAPID 密钥对后，用户需要在各设备上重新开启浏览器推送通知。
 - 若正处于密钥轮换过程中，请在 `corral rekey` 输出 `failed=0 remaining=0` 前同时备份 `CORRAL_MASTER_KEY` 与 `CORRAL_MASTER_KEY_PREVIOUS`。
 
 ### 在线备份（SQLite WAL 模式）
 
 **切勿**在 Corral 运行期间直接用 `cp` 或 `tar` 复制 `corral.db`：在 WAL 模式下，尚未检查点刷盘的页面位于 `corral.db-wal`，未经协调的文件拷贝可能产出损坏的快照。
 
-在网关保持在线的同时，可使用 SQLite 在线备份命令生成一致的单文件副本：
+在网关保持在线的同时，推荐使用内置的 `corral backup` 命令创建一致的单文件备份（容器镜像与独立二进制均已内置，底层执行 SQLite 在线 `VACUUM INTO` 且拒绝覆盖已有文件）。**请注意：`corral backup` 不包含 `CORRAL_MASTER_KEY`，请务必将主密钥（`corral.key` / `.env` / `/etc/corral/master.key`）单独备份并与数据库备份分开保存。**
+
+Docker 环境（`docker run`）：
 
 ```sh
-sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+docker exec corral corral backup "/tmp/corral-${TS}.db"
+docker cp "corral:/tmp/corral-${TS}.db" "/backups/corral-${TS}.db"
+docker exec corral rm -f "/tmp/corral-${TS}.db"
 ```
 
-Docker 环境（在宿主机或辅助容器中对数据卷运行 `sqlite3`）：
+Docker Compose 环境：
 
 ```sh
-sqlite3 /path/to/corral-data/corral.db ".backup '/backups/corral.db'"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+docker compose exec corral corral backup "/tmp/corral-${TS}.db"
+docker compose cp "corral:/tmp/corral-${TS}.db" "/backups/corral-${TS}.db"
+docker compose exec corral rm -f "/tmp/corral-${TS}.db"
 ```
+
+独立二进制环境（`systemd`）：
+
+```sh
+sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral backup "/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db"
+```
+
+也可直接用 `sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"` 创建一致的在线快照。
 
 若启用了会话录像并需要保留录像文件，请另行拷贝 `CORRAL_DATA_DIR/recordings/`（进行中的录像每 2 秒刷盘一次）。
 
@@ -82,23 +106,31 @@ docker start corral
 
 ### 容器升级步骤
 
-建议固定具体版本标签（例如 `ghcr.io/ihainan/corral:0.4.1`）而非使用 `:latest`，以确保升级过程可控、可复现。
+建议固定具体版本标签（`ghcr.io/ihainan/corral:<version>`，其中 [GitHub Releases](https://github.com/ihainan/corral/releases) 发布的 `vX.Y.Z` 对应不带前缀 `v` 的镜像标签 `X.Y.Z`）而非使用 `:latest`，以确保升级过程可控、可复现。
 
 1. 备份 `corral.db`（详见[备份与恢复](#备份与恢复)）。
 2. 拉取目标镜像：
    ```sh
    docker pull ghcr.io/ihainan/corral:<version>
    ```
-3. 更新 `compose.yaml`（或 `docker run` 命令）中的镜像标签。确保已配置 `stop_grace_period: 30s`（或 `--stop-timeout 30`），让 Corral 能在其 20 秒退出预算内排空请求、关闭连接并保存已打开的 `tmux`/`herdr` 标签以供重启后自动恢复。
+3. 更新 `.env` 中的 `IMAGE_TAG`、`compose.yaml` 或 `docker run` 命令中的镜像标签。确保已配置 `stop_grace_period: 30s`（或 `--stop-timeout 30`），让 Corral 能在其 20 秒退出预算内排空请求、关闭连接并保存已打开的 `tmux`/`herdr` 标签以供重启后自动恢复。
 4. 重建容器：
-   ```sh
-   docker compose up -d
-   ```
-5. 查看启动日志：
-   ```sh
-   docker compose logs -f corral
-   ```
-   确认 `"corral listening"` 日志行显示目标版本号，且无迁移或密钥库报错。
+   - **Docker Compose**：
+     ```sh
+     docker compose up -d
+     ```
+   - **Docker（`docker run`）**——停止并移除旧容器，再用**同一个数据卷**（`corral-data:/data`）与**同一把主密钥**（`corral.key`）启动新版本：
+     ```sh
+     docker stop --time 30 corral && docker rm corral
+     docker run -d --name corral --stop-timeout 30 \
+       -p 127.0.0.1:8080:8080 \
+       -v corral-data:/data \
+       -e CORRAL_PUBLIC_URL=https://ssh.example.com \
+       -e CORRAL_MASTER_KEY="$(cat corral.key)" \
+       -e CORRAL_TRUSTED_PROXIES=172.17.0.1/32 \
+       ghcr.io/ihainan/corral:<version>
+     ```
+5. 查看启动日志（`docker compose logs -f corral` 或 `docker logs -f corral`），确认 `"corral listening"` 日志行显示目标版本号，且无迁移或密钥库报错。
 
 ### 独立二进制升级步骤
 
@@ -117,11 +149,30 @@ docker start corral
 
 ## 故障排查
 
+### 账户恢复（重置忘记的密码）
+
+如果管理员（包括个人部署中唯一的管理员）忘记了密码，可在服务器上直接运行 `corral reset-password <用户名>` 重置。该命令会生成一次性随机密码、撤销该账户的所有浏览器登录态与个人访问令牌，并要求在下次登录时设置新密码：
+
+- **Docker（`docker run`）**：
+  ```sh
+  docker exec corral corral reset-password <用户名>
+  ```
+- **Docker Compose**：
+  ```sh
+  docker compose exec corral corral reset-password <用户名>
+  ```
+- **独立二进制（`systemd`）**：
+  ```sh
+  sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral reset-password <用户名>
+  ```
+
+可选参数：传入 `--password-stdin` 从标准输入读取自定义密码（避免密码出现在命令行参数中）；传入 `--no-must-change` 可跳过下次登录强制改密。如果运行中的网关因此前连续输错密码而在内存中锁定了该账户，请等待锁定过期或重启 Corral。
+
 ### 主机连接失败
 
 | 错误 / 错误码 | 原因 | 处理方法 |
 |---|---|---|
-| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | 目标主机名解析出的 IP 地址被 `CORRAL_ALLOWED_NETWORKS`、`CORRAL_DENIED_NETWORKS`、默认回环拦截或始终拒绝网段（链路本地、云元数据、组播、保留地址）拦截。若一个主机名解析出多个 IP 且任一 IP 被禁，整个连接均会被拒绝。 | 在网关主机上检查 DNS 解析结果。显式设置 `CORRAL_ALLOWED_NETWORKS` 覆盖目标主机子网（仅在确需连接回环 SSH 目标时加入 `127.0.0.1/32` 或 `::1/128`）。始终拒绝网段不可覆盖。 |
+| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | 目标主机名解析出的 IP 地址被 `CORRAL_ALLOWED_NETWORKS`、`CORRAL_DENIED_NETWORKS`、默认回环拦截或始终拒绝网段（链路本地、云元数据、组播、保留地址）拦截。若一个主机名解析出多个 IP 且任一 IP 被禁，整个连接均会被拒绝。 | 在网关主机上检查 DNS 解析结果。**在 Docker 容器里，`127.0.0.1` 指向容器本身而非宿主机**——请改填宿主机的局域网或 Tailscale IP（或在启动容器时加上 `--add-host=host.docker.internal:host-gateway` 后连接 `host.docker.internal`）。若为直接跑在宿主机的非 Docker 部署且确需连接本机，请显式设置 `CORRAL_ALLOWED_NETWORKS` 覆盖目标主机子网并加入 `127.0.0.1/32` 或 `::1/128`。始终拒绝网段不可覆盖。 |
 | `auth_failed`: `the host rejected the user name or credential` | 用户名、密码或 SSH 私钥被远端 `sshd` 拒绝，或服务器未开放所尝试的认证方式（`the host does not offer this way of signing in`）。 | 核对用户名与密码或密钥，检查目标主机的 `/var/log/auth.log` 或 `journalctl -u sshd`，确认 `sshd_config` 中的 `PubkeyAuthentication` / `PasswordAuthentication` 配置。 |
 | `connect_failed`（`reason: bad_key`） | 已保存的私钥无法解析，或私钥口令无法解密该私钥（`cannot use private key`）。 | 重新上传 PEM/OpenSSH 格式私钥并核对口令。 |
 | `connect_failed`（`reason: timeout`、`refused`、`dns`、`unreachable`、`handshake`） | TCP 拨号超时（15 秒拨号超时）、端口未开放、DNS 解析失败、路由不可达或 SSH 握手失败。 | 从网关容器/宿主机测试连通性（`nc -vz <host> <port>`），检查防火墙与安全组，确认 `sshd` 监听在配置端口。 |
@@ -205,7 +256,7 @@ docker start corral
 - **终端无法连接或在约 60 秒后断开**：反向代理必须使用 HTTP/1.1（`proxy_http_version 1.1`）、透传 `Upgrade` 与 `Connection: upgrade`、关闭响应缓冲（`proxy_buffering off`），并调大读写超时（例如 `86400s`）。示例见 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example)。
 - **语音输入失败或在磁盘缓冲音频**：请参照 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) 为 `/api/speech/` 单独配置 `proxy_request_buffering off` 与 `proxy_buffering off`。
 - **大文件上传返回 HTTP `413`**：请调高代理的请求体上限（例如 Nginx 中的 `client_max_body_size 100m`），使其不小于 `CORRAL_UPLOAD_MAX_MB`。
-- **审计日志与登录限流均显示 `127.0.0.1` 或代理 IP（或所有用户共同触发登录限流）**：请将 `CORRAL_TRUSTED_PROXIES` 设为反向代理的精确 IP（如本地代理为 `127.0.0.1/32`）或仅与代理容器共用的小型专用子网（如 `/29`），并确保代理设置 `X-Forwarded-For`。在反向代理后留空 `CORRAL_TRUSTED_PROXIES` 会使所有用户共用代理 IP 的登录限流额度（单个客户端即可耗尽全站额度）；反之切勿信任 `172.16.0.0/12` 等宽网段，否则该范围内任意客户端均可伪造 `X-Forwarded-For` 绕过限流并伪造审计日志地址。若任一受信任代理 CIDR 宽于 `/24`（IPv4）或 `/64`（IPv6），Corral 会在启动时记录警告。
+- **审计日志与登录限流均显示 `127.0.0.1` 或代理 IP（或所有用户共同触发登录限流）**：请将 `CORRAL_TRUSTED_PROXIES` 设为 Corral 实际看到的反向代理精确来源 IP（宿主机原生运行或 host 网络模式的本地代理为 `127.0.0.1/32`，宿主机代理经桥接转发到容器时为 Docker 网桥网关 IP 如 `172.17.0.1/32`，或仅与代理容器共用的小型专用子网如 `/29`），并确保代理设置 `X-Forwarded-For`。在反向代理后留空 `CORRAL_TRUSTED_PROXIES` 会使所有用户共用代理 IP 的登录限流额度（单个客户端即可耗尽全站额度）；当 `CORRAL_PUBLIC_URL` 使用 `https://` 而 `CORRAL_TRUSTED_PROXIES` 为空时，Corral 会在启动时记录警告。反之切勿信任 `172.16.0.0/12` 等宽网段，否则该范围内任意客户端均可伪造 `X-Forwarded-For` 绕过限流并伪造审计日志地址。若任一受信任代理 CIDR 宽于 `/24`（IPv4）或 `/64`（IPv6），Corral 会在启动时记录警告。
 
 ## 非 Docker 运行
 
@@ -220,9 +271,9 @@ Corral 以内置 Web 界面的静态 Linux 二进制（`amd64` 与 `arm64`）形
    sudo install -d -o root -g corral -m 0750 /etc/corral
    ```
 2. 将 `corral` 二进制安装至 `/usr/local/bin/corral`（`chmod 0755`）。如需可选的 `corrald` 辅助进程或一键安装 `herdr`，请将对应目录置于二进制同级目录或 `/usr/local/share/corral/corrald` 与 `/usr/local/share/corral/herdr`，并设置 `CORRAL_CORRALD_DIR` / `CORRAL_HERDR_DIR`。
-3. 将主密钥生成至 `/var/lib/corral` 之外、仅 root 与 corral 可读的文件：
+3. **只生成一次**主密钥至 `/var/lib/corral` 之外、仅 root 与 corral 可读的文件（文件已存在时拒绝覆盖）：
    ```sh
-   (umask 077; /usr/local/bin/corral genkey | sudo tee /etc/corral/master.key >/dev/null)
+   sudo /usr/local/bin/corral genkey -o /etc/corral/master.key
    sudo chown root:corral /etc/corral/master.key
    sudo chmod 0640 /etc/corral/master.key
    ```

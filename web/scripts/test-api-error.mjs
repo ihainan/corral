@@ -57,26 +57,47 @@ globalThis.window = { location: { origin: 'http://127.0.0.1:8080' } }
 const i18nUrl = loadTs('../src/i18n.ts')
 const apiUrl = loadTs('../src/api.ts', { './i18n': i18nUrl })
 const i18n = await import(i18nUrl)
-const { ApiError, errorText } = await import(apiUrl)
+const { ApiError, errorText, fallbackErrorCode } = await import(apiUrl)
 
 const badOriginErr = new ApiError(403, 'bad_origin', 'request did not come from this site')
 
 i18n.setLang('en')
 assert.equal(
   badOriginErr.human,
-  "This page is open at http://127.0.0.1:8080, which isn't the address Corral is configured for. Open Corral at its configured address, or set CORRAL_PUBLIC_URL to the address you use in the browser and restart Corral.",
+  "This page is open at http://127.0.0.1:8080, which isn't the address Corral is configured for. Open Corral at its configured address, or set CORRAL_PUBLIC_URL to the address you use in the browser (or add it to CORRAL_EXTRA_URLS for multiple domains) and restart Corral.",
 )
 assert.equal(errorText(badOriginErr), badOriginErr.human)
+assert.ok(badOriginErr.human.includes('CORRAL_EXTRA_URLS'))
 
 i18n.setLang('zh-CN')
 assert.equal(
   badOriginErr.human,
-  '当前页面地址 http://127.0.0.1:8080 与 Corral 配置的访问地址不一致。请改用配置的地址打开，或把 CORRAL_PUBLIC_URL 设为你在浏览器里打开的地址后重启 Corral。',
+  '当前页面地址 http://127.0.0.1:8080 与 Corral 配置的访问地址不一致。请改用配置的地址打开，或把 CORRAL_PUBLIC_URL 设为你在浏览器里打开的地址（需要同时使用多个域名时，可加入 CORRAL_EXTRA_URLS），然后重启 Corral。',
 )
+assert.ok(badOriginErr.human.includes('CORRAL_EXTRA_URLS'))
 
 globalThis.window.location.origin = 'https://other.example:8443'
 i18n.setLang('en')
 assert.ok(badOriginErr.human.includes('https://other.example:8443'))
 assert.ok(badOriginErr.human.includes('CORRAL_PUBLIC_URL'))
+
+// 5. Proxy HTTP 413 without JSON body maps to proxy_too_large (A25); JSON too_large stays too_large.
+assert.equal(fallbackErrorCode(413, null), 'proxy_too_large')
+assert.equal(fallbackErrorCode(413, {}), 'proxy_too_large')
+assert.equal(fallbackErrorCode(413, { error: 'too_large' }), 'too_large')
+assert.equal(fallbackErrorCode(500, null), 'internal')
+
+const proxy413 = new ApiError(413, fallbackErrorCode(413, null), '')
+i18n.setLang('en')
+assert.ok(proxy413.human.includes('413') && proxy413.human.includes('client_max_body_size'))
+i18n.setLang('zh-CN')
+assert.ok(proxy413.human.includes('反向代理') && proxy413.human.includes('client_max_body_size'))
+
+// 6. Loopback target_forbidden gives Docker-aware loopback hint (A15).
+const loopbackErr = new ApiError(403, 'target_forbidden', '', { reason: 'loopback' })
+i18n.setLang('en')
+assert.ok(loopbackErr.human.includes('127.0.0.1') && loopbackErr.human.includes('Docker'))
+i18n.setLang('zh-CN')
+assert.ok(loopbackErr.human.includes('127.0.0.1') && loopbackErr.human.includes('Docker'))
 
 console.log('apiError: all tests passed')

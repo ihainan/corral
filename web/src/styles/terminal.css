@@ -1201,8 +1201,8 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
     font-size: var(--fs-sub); line-height: var(--lh-sub);
   }
 }
-.term-full { height: auto; min-height: 28px; padding: 4px 12px; }
-.term-full span { white-space: normal; }
+.term-full { height: auto; min-height: 28px; padding: 6px 12px; flex-wrap: wrap; row-gap: 4px; }
+.term-full span { white-space: normal; min-width: 0; }
 
 /* Recording player: the terminal's surface, a fixed-size screen, controls below. */
 .player-title { display: flex; flex-direction: column; min-width: 0; padding: 0 4px; }

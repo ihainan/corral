@@ -28,24 +28,48 @@ Each secret is encrypted with a random 32-byte AES-256-GCM data encryption key (
 **Back up `CORRAL_MASTER_KEY` (or the file referenced by `CORRAL_MASTER_KEY_FILE`) as well, and store it separately from database backups.**
 
 - If someone obtains both `corral.db` and `CORRAL_MASTER_KEY`, they can decrypt every stored credential.
-- If `CORRAL_MASTER_KEY` is lost, **every encrypted secret in the database becomes permanently unreadable** (`vault: cannot decrypt secret`). The gateway will still start and log one warning per unreadable row, but users will have to re-enter all saved host credentials and API keys, and administrators will need to reset two-step sign-in for affected accounts.
+- If `CORRAL_MASTER_KEY` is lost or changed without rotation, **every encrypted secret in the database becomes unreadable** (`vault: cannot decrypt secret`):
+  - **Ordinary stored secrets** (host SSH credentials, TOTP secrets, per-user and organization API keys, webhook credentials): the gateway still starts and logs one warning per unreadable row; users must re-enter affected host credentials and API keys, and administrators must reset two-step sign-in for affected accounts.
+  - **System Web Push VAPID private key (`system_secrets.vapid_private`)**: the gateway still starts, but logs an error and disables Web Push without overwriting the stored key (in case the wrong `CORRAL_MASTER_KEY` was supplied by mistake). Restore the original `CORRAL_MASTER_KEY` (or set `CORRAL_MASTER_KEY_PREVIOUS` and run `corral rekey`), or—if the original key is permanently lost—regenerate the VAPID keypair under the new master key and restart Corral:
+    ```sh
+    # Docker (or: docker compose exec corral corral reset-vapid)
+    docker exec corral corral reset-vapid
+    docker restart corral
+    ```
+    After regenerating the VAPID keypair, users will need to re-enable browser push notifications on their devices.
 - If a key rotation is in progress, back up both `CORRAL_MASTER_KEY` and `CORRAL_MASTER_KEY_PREVIOUS` until `corral rekey` finishes with `failed=0 remaining=0`.
 
 ### Online Backup (SQLite WAL Mode)
 
 Do **not** copy `corral.db` with `cp` or `tar` while Corral is running: in WAL mode, uncommitted or uncheckpointed pages live in `corral.db-wal`, and copying the files without coordination can produce a corrupt snapshot.
 
-Use SQLite's online backup command to produce a consistent single-file copy while the gateway stays online:
+Use `corral backup` (built into the container image and standalone binary; runs SQLite's online `VACUUM INTO` and refuses to overwrite an existing file) while the gateway stays online. **Remember: `corral backup` does not include `CORRAL_MASTER_KEY`—back up your master key (`corral.key` / `.env` / `/etc/corral/master.key`) separately and store it apart from database backups.**
+
+With Docker (`docker run`):
 
 ```sh
-sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+docker exec corral corral backup "/tmp/corral-${TS}.db"
+docker cp "corral:/tmp/corral-${TS}.db" "/backups/corral-${TS}.db"
+docker exec corral rm -f "/tmp/corral-${TS}.db"
 ```
 
-With Docker (running `sqlite3` from a helper container or host against the data volume):
+With Docker Compose:
 
 ```sh
-sqlite3 /path/to/corral-data/corral.db ".backup '/backups/corral.db'"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+docker compose exec corral corral backup "/tmp/corral-${TS}.db"
+docker compose cp "corral:/tmp/corral-${TS}.db" "/backups/corral-${TS}.db"
+docker compose exec corral rm -f "/tmp/corral-${TS}.db"
 ```
+
+With a standalone binary (`systemd`):
+
+```sh
+sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral backup "/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db"
+```
+
+Alternatively, `sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"` also creates a consistent online snapshot.
 
 If session recording is enabled and you want to preserve recordings, copy `CORRAL_DATA_DIR/recordings/` separately (active recordings flush every 2 seconds).
 
@@ -81,23 +105,31 @@ On startup, Corral automatically runs any pending SQL migrations embedded in the
 
 ### Container Upgrade Steps
 
-Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.4.1`) rather than `:latest` so upgrades are deliberate and reproducible.
+Pin a specific release tag (`ghcr.io/ihainan/corral:<version>`, where release `vX.Y.Z` on [GitHub Releases](https://github.com/ihainan/corral/releases) corresponds to tag `X.Y.Z` without the leading `v`) rather than `:latest` so upgrades are deliberate and reproducible.
 
 1. Back up `corral.db` (see [Backup and Restore](#backup-and-restore)).
 2. Pull the target image:
    ```sh
    docker pull ghcr.io/ihainan/corral:<version>
    ```
-3. Update the image tag in `compose.yaml` (or your `docker run` invocation). Ensure `stop_grace_period: 30s` (or `--stop-timeout 30`) is configured so Corral has time within its 20-second shutdown budget to drain requests, close connections, and persist open `tmux`/`herdr` tabs for automatic restoration.
+3. Update the image tag (`IMAGE_TAG` in `.env`, `compose.yaml`, or your `docker run` command). Ensure `stop_grace_period: 30s` (or `--stop-timeout 30`) is configured so Corral has time within its 20-second shutdown budget to drain requests, close connections, and persist open `tmux`/`herdr` tabs for automatic restoration.
 4. Recreate the container:
-   ```sh
-   docker compose up -d
-   ```
-5. Check startup logs:
-   ```sh
-   docker compose logs -f corral
-   ```
-   Confirm the `"corral listening"` line shows the expected version and no migration or vault errors were logged.
+   - **Docker Compose**:
+     ```sh
+     docker compose up -d
+     ```
+   - **Docker (`docker run`)** — stop and remove the old container, then start the new image with the **same data volume** (`corral-data:/data`) and the **same master key** (`corral.key`):
+     ```sh
+     docker stop --time 30 corral && docker rm corral
+     docker run -d --name corral --stop-timeout 30 \
+       -p 127.0.0.1:8080:8080 \
+       -v corral-data:/data \
+       -e CORRAL_PUBLIC_URL=https://ssh.example.com \
+       -e CORRAL_MASTER_KEY="$(cat corral.key)" \
+       -e CORRAL_TRUSTED_PROXIES=172.17.0.1/32 \
+       ghcr.io/ihainan/corral:<version>
+     ```
+5. Check startup logs (`docker compose logs -f corral` or `docker logs -f corral`) and confirm the `"corral listening"` line shows the expected version and no migration or vault errors were logged.
 
 ### Standalone Binary Upgrade Steps
 
@@ -116,11 +148,30 @@ Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.4.1`) rather t
 
 ## Troubleshooting
 
+### Account Recovery (Resetting a Forgotten Password)
+
+If an administrator (including the sole administrator on a personal deployment) forgets their password, reset it directly on the server with `corral reset-password <username>`. The command generates a random one-time password, revokes all active browser sessions and personal access tokens for that account, and requires choosing a new password on the next sign-in:
+
+- **Docker (`docker run`)**:
+  ```sh
+  docker exec corral corral reset-password <username>
+  ```
+- **Docker Compose**:
+  ```sh
+  docker compose exec corral corral reset-password <username>
+  ```
+- **Standalone binary (`systemd`)**:
+  ```sh
+  sudo -u corral CORRAL_DATA_DIR=/var/lib/corral /usr/local/bin/corral reset-password <username>
+  ```
+
+Optional flags: pass `--password-stdin` to supply your own password on standard input (so it never appears in shell arguments), or `--no-must-change` to skip the forced password change on next sign-in. If the running gateway currently holds an in-memory login lockout for the account after repeated failed attempts, wait for the lockout window to expire or restart Corral.
+
 ### Host Connection Failures
 
 | Error / Code | Cause | Resolution |
 |---|---|---|
-| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | The target hostname resolved to an IP address blocked by `CORRAL_ALLOWED_NETWORKS`, `CORRAL_DENIED_NETWORKS`, default loopback blocking, or the always-denied ranges (link-local, cloud metadata, multicast, reserved). If a hostname resolves to multiple IPs and any one is forbidden, the entire connection is refused. | Verify DNS resolution from the gateway host. Set `CORRAL_ALLOWED_NETWORKS` explicitly to cover your host subnets (add `127.0.0.1/32` or `::1/128` only if loopback SSH targets are intended). Always-denied ranges cannot be overridden. |
+| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | The target hostname resolved to an IP address blocked by `CORRAL_ALLOWED_NETWORKS`, `CORRAL_DENIED_NETWORKS`, default loopback blocking, or the always-denied ranges (link-local, cloud metadata, multicast, reserved). If a hostname resolves to multiple IPs and any one is forbidden, the entire connection is refused. | Verify DNS resolution from the gateway host. **Inside Docker, `127.0.0.1` points to the container itself, not the host machine**—use the host's LAN or Tailscale IP (or start the container with `--add-host=host.docker.internal:host-gateway` and connect to `host.docker.internal`). For native non-Docker deployments that intentionally connect to localhost, set `CORRAL_ALLOWED_NETWORKS` explicitly to cover your host subnets and include `127.0.0.1/32` or `::1/128`. Always-denied ranges cannot be overridden. |
 | `auth_failed`: `the host rejected the user name or credential` | Username, password, or SSH private key was rejected by the remote `sshd`, or the server does not offer the authentication method tried (`the host does not offer this way of signing in`). | Confirm the username and credential, check `/var/log/auth.log` or `journalctl -u sshd` on the target host, and verify `PubkeyAuthentication` / `PasswordAuthentication` in `sshd_config`. |
 | `connect_failed` (`reason: bad_key`) | The stored private key could not be parsed or its passphrase did not decrypt it (`cannot use private key`). | Re-upload the PEM/OpenSSH private key and verify its passphrase. |
 | `connect_failed` (`reason: timeout`, `refused`, `dns`, `unreachable`, `handshake`) | TCP dial timed out (15-second dial timeout), port was closed, DNS lookup failed, route was unreachable, or SSH handshake failed. | Test reachability from the gateway container/host (`nc -vz <host> <port>`), check firewalls and security groups, and confirm `sshd` is listening on the configured port. |
@@ -204,7 +255,7 @@ When a target host (or jump host) presents a different SSH host key than the pin
 - **Terminal fails to connect or drops after ~60 seconds**: The reverse proxy must use HTTP/1.1 (`proxy_http_version 1.1`), forward `Upgrade` and `Connection: upgrade`, disable response buffering (`proxy_buffering off`), and raise read/send timeouts (for example `86400s`). See [`deploy/nginx.conf.example`](../deploy/nginx.conf.example).
 - **Voice dictation fails or buffers audio on disk**: Add a dedicated `/api/speech/` location with `proxy_request_buffering off` and `proxy_buffering off`, as shown in [`deploy/nginx.conf.example`](../deploy/nginx.conf.example).
 - **Large file uploads return HTTP `413`**: Raise the proxy's request body limit (for example `client_max_body_size 100m` in Nginx) to match or exceed `CORRAL_UPLOAD_MAX_MB`.
-- **Audit logs and login throttling show `127.0.0.1` or the proxy's IP (or all users hit login rate limits together)**: Configure `CORRAL_TRUSTED_PROXIES` with the reverse proxy's exact IP address (for example `127.0.0.1/32` for a local proxy) or a small dedicated proxy subnet (such as `/29` shared only with the proxy container), and ensure the proxy sets `X-Forwarded-For`. Leaving `CORRAL_TRUSTED_PROXIES` unset behind a reverse proxy makes every user share the proxy's IP for per-IP login rate limiting (a single client can exhaust the rate limit site-wide). Conversely, never trust a broad range such as `172.16.0.0/12`, because any client inside a trusted proxy range can forge `X-Forwarded-For` to bypass IP rate limiting and spoof audit log addresses. Corral logs a warning at startup if any trusted proxy CIDR is broader than `/24` (IPv4) or `/64` (IPv6).
+- **Audit logs and login throttling show `127.0.0.1` or the proxy's IP (or all users hit login rate limits together)**: Configure `CORRAL_TRUSTED_PROXIES` with the exact source IP Corral receives from your reverse proxy (`127.0.0.1/32` for a native/host-networked local proxy, the Docker bridge gateway IP such as `172.17.0.1/32` for a host proxy forwarding into a bridge-networked container, or a small dedicated proxy subnet such as `/29` shared only with the proxy container), and ensure the proxy sets `X-Forwarded-For`. Leaving `CORRAL_TRUSTED_PROXIES` unset behind a reverse proxy makes every user share the proxy's IP for per-IP login rate limiting (a single client can exhaust the rate limit site-wide); Corral logs a startup warning whenever `CORRAL_PUBLIC_URL` uses `https://` without `CORRAL_TRUSTED_PROXIES`. Conversely, never trust a broad range such as `172.16.0.0/12`, because any client inside a trusted proxy range can forge `X-Forwarded-For` to bypass IP rate limiting and spoof audit log addresses. Corral logs a warning at startup if any trusted proxy CIDR is broader than `/24` (IPv4) or `/64` (IPv6).
 
 ## Running Without Docker
 
@@ -219,9 +270,9 @@ Corral is distributed as a static Linux binary (`amd64` and `arm64`) with the we
    sudo install -d -o root -g corral -m 0750 /etc/corral
    ```
 2. Install the `corral` binary to `/usr/local/bin/corral` (`chmod 0755`). If you want optional `corrald` host helpers or one-click `herdr` installation, place their directories alongside the binary or under `/usr/local/share/corral/corrald` and `/usr/local/share/corral/herdr` and set `CORRAL_CORRALD_DIR` / `CORRAL_HERDR_DIR`.
-3. Generate the master key into a root/corral-readable file outside `/var/lib/corral`:
+3. Generate the master key **once only** into a root/corral-readable file outside `/var/lib/corral` (refusing to overwrite an existing file):
    ```sh
-   (umask 077; /usr/local/bin/corral genkey | sudo tee /etc/corral/master.key >/dev/null)
+   sudo /usr/local/bin/corral genkey -o /etc/corral/master.key
    sudo chown root:corral /etc/corral/master.key
    sudo chmod 0640 /etc/corral/master.key
    ```

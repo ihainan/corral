@@ -9,9 +9,9 @@ import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
-import { installLeaveGuard, reloadPage } from './leaveGuard'
+import { allowLeave, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { match, navigate, usePath } from './router'
+import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
 import { BrandMark, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -321,7 +321,14 @@ function Booting() {
 }
 
 function Redirect({ to }: { to: string }) {
-  useEffect(() => navigate(to, true), [to])
+  useEffect(() => {
+    if (isServerRoute(to)) {
+      allowLeave()
+      location.replace(to)
+    } else {
+      navigate(to, true)
+    }
+  }, [to])
   return null
 }
 
@@ -333,8 +340,11 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (me?.mfa_required) return <RequireTwoStepPage />
   let m = match('/invite/:token', path)
   if (m) return <InvitePage token={m.token} />
-  if (path === '/login') return me ? <Redirect to={nextPath()} /> : <LoginPage />
+  if (path === '/login') return me ? <Redirect to={safeNextPath()} /> : <LoginPage />
   if (!me) return <Redirect to={boot.setup_needed ? '/setup' : '/login?next=' + encodeURIComponent(path + location.search)} />
+  // Server-handled routes (such as /fwd/{id} after completing password/2FA gates)
+  // need a full-page navigation so the gateway can issue a forwarding ticket.
+  if (isServerRoute(path)) return <Redirect to={path + location.search} />
 
   if ((m = match('/t/:id', path))) return tabs ? <TerminalTabs current={m.id} /> : <TerminalPage key={m.id} id={m.id} />
   // (The terminals' page, a terminal's tab in front or none running; a phone has no such page: its hosts list has them.)
@@ -358,11 +368,6 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
     if (path === '/admin/settings') return <Shell active="sysconf"><AdminSystemSettingsPage /></Shell>
   }
   return <Redirect to="/" />
-}
-
-function nextPath(): string {
-  const n = new URLSearchParams(location.search).get('next')
-  return n && n.startsWith('/') && !n.startsWith('//') ? n : '/'
 }
 
 type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'

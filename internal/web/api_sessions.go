@@ -683,7 +683,13 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
 		case errors.Is(err, netguard.ErrForbidden):
 			s.audit(r, "session.forbidden", hostTarget(h), nil)
-			writeError(w, http.StatusForbidden, "target_forbidden", "this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)")
+			if errors.Is(err, netguard.ErrForbiddenLoopback) {
+				writeErrorExtra(w, http.StatusForbidden, "target_forbidden",
+					"loopback addresses are not allowed by default (inside Docker, 127.0.0.1 refers to the container itself; use the host's LAN/Tailscale IP or host.docker.internal, or explicitly allow loopback in CORRAL_ALLOWED_NETWORKS)",
+					map[string]any{"reason": "loopback"})
+			} else {
+				writeError(w, http.StatusForbidden, "target_forbidden", "this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)")
+			}
 		case errors.Is(err, sshx.ErrAuthFailed):
 			s.audit(r, "session.auth_failed", hostTarget(h), nil)
 			writeError(w, http.StatusUnprocessableEntity, "auth_failed", "the host rejected the user name or credential")

@@ -727,7 +727,11 @@ func (s *Server) checkFailure(ctx context.Context, err error) (hostCheck, error)
 	case errors.As(err, &hk):
 		return hostCheck{Stage: "hostkey", Reason: "changed", Field: "address", Fingerprint: hk.Got, Expected: hk.Expected}, nil
 	case errors.Is(err, netguard.ErrForbidden):
-		return hostCheck{Stage: "address", Reason: "forbidden", Field: "address"}, nil
+		reason := "forbidden"
+		if errors.Is(err, netguard.ErrForbiddenLoopback) {
+			reason = "forbidden_loopback"
+		}
+		return hostCheck{Stage: "address", Reason: reason, Field: "address"}, nil
 	case errors.Is(err, sshx.ErrAuthNotOffered):
 		return hostCheck{Stage: "auth", Reason: "not_offered", LoginTested: true}, nil
 	case errors.Is(err, sshx.ErrAuthFailed):

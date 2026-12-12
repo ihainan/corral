@@ -85,6 +85,10 @@ export interface Handlers {
   onInputSent?(data: Uint8Array): void // terminal input bytes were written to the WebSocket
   onDropped?(): void // input typed while disconnected was discarded (too much, or too old)
   onInputRejected?(reason: InputRejectedReason, detail?: InputRejectedDetail): void // input was not sent because the host transport dropped, switched generations, or failed
+  // Called when repeated initial WebSocket handshakes fail while regular HTTP
+  // requests to the gateway still succeed (typical of a reverse proxy missing
+  // WebSocket Upgrade headers), and cleared once a connection succeeds.
+  onWsHandshakeFailed?(failed: boolean): void
 }
 
 export type SendResult = 'sent' | 'queued' | 'dropped' | 'reconnecting'
@@ -94,6 +98,8 @@ const PONG_TIMEOUT = 8_000
 const QUEUE_MAX_BYTES = 8 << 10
 const QUEUE_MAX_AGE = 10_000
 const FRAME_MAX = 256 << 10 // the gateway accepts messages up to 1 MiB; stay well below
+
+export const WS_HANDSHAKE_WARN_THRESHOLD = 3
 
 // The largest size the gateway accepts; larger windows report this.
 export const MAX_COLS = 1000
@@ -121,6 +127,9 @@ export class TermConnection {
   private size: { cols: number; rows: number } | null = null
   private backlog = false
   private full = false
+  private handshakeFails = 0
+  private httpReachable = false
+  private wsProxyWarned = false
   private sizeSeq = 0 // this socket's size requests so far
   // Takeovers not known to have reached the gateway: one asked for but not
   // sent yet (not connected), and one sent as request number takeSeq on the
@@ -288,11 +297,14 @@ export class TermConnection {
     } else if (text) this.newLineAfterCJK = false
   }
 
-  // retry tries again after the session was full.
+  // retry tries again after the session was full or after repeated WebSocket handshake failures.
   retry() {
-    if (!this.full) return
+    if (this.closed || this.ended) return
+    if (!this.full && !this.wsProxyWarned) return
     this.full = false
     this.attempt = 0
+    this.handshakeFails = 0
+    this.setWsProxyWarned(false)
     this.open()
   }
 
@@ -317,9 +329,25 @@ export class TermConnection {
     }
   }
 
+  private setWsProxyWarned(v: boolean) {
+    if (this.wsProxyWarned === v) return
+    this.wsProxyWarned = v
+    this.h.onWsHandshakeFailed?.(v)
+  }
+
+  private maybeWarnWsProxy() {
+    if (this.wsProxyWarned || this.opens > 0 || this.closed || this.ended || this.full) return
+    if (this.httpReachable && this.handshakeFails >= WS_HANDSHAKE_WARN_THRESHOLD) {
+      this.setWsProxyWarned(true)
+    }
+  }
+
   private setStatus(s: Status) {
     if (this.status === s) return
     this.status = s
+    if (s === 'open' || s === 'ended' || s === 'gone' || s === 'revoked' || s === 'offline') {
+      this.setWsProxyWarned(false)
+    }
     setLeaveGuardTerminal(this.leaveToken, !this.closed && isActiveTerminalStatus(s))
     this.h.onStatus(s)
   }
@@ -376,6 +404,8 @@ export class TermConnection {
           this.opens++
           gotHello = true
           this.attempt = 0
+          this.handshakeFails = 0
+          this.setWsProxyWarned(false)
           this.backlog = true
           if ((m.reset || this.offset === null) && !this.h.onReset(typeof m.modes === 'string' ? m.modes : '')) {
             this.drop()
@@ -564,6 +594,10 @@ export class TermConnection {
         this.setStatus('full')
       }
       if (this.closed || this.ended || this.full) return
+      if (!gotHello && this.opens === 0) {
+        this.handshakeFails++
+        this.maybeWarnWsProxy()
+      }
       // A socket refused before hello usually means the session is gone (404).
       if (!gotHello && this.attempt >= 1) void this.checkGone()
       this.scheduleReconnect()
@@ -582,8 +616,18 @@ export class TermConnection {
         location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search)
         return
       }
-      const gone = this.watch ? r.status === 404 : !((await r.json()) as { id: string }[]).some((s) => s.id === this.id)
-      if (gone) {
+      if (r.ok) {
+        const gone = this.watch ? false : !((await r.json()) as { id: string }[]).some((s) => s.id === this.id)
+        if (gone) {
+          this.ended = true
+          clearTimeout(this.timer)
+          this.drop()
+          this.setStatus('gone')
+          return
+        }
+        this.httpReachable = true
+        this.maybeWarnWsProxy()
+      } else if (this.watch && r.status === 404) {
         this.ended = true
         clearTimeout(this.timer)
         this.drop()

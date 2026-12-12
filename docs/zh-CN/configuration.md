@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:2d21f8ed6694 -->
+<!-- i18n-source: docs/configuration.md sha256:20116680f60a -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -28,7 +28,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` URL（例如 `https://ssh.example.com`）。默认端口（`https` 的 `:443`、`http` 的 `:80`）会被去除。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。必须与浏览器里打开的地址完全一致（协议、主机名和端口）；想先在本机试用，可以设为 `http://127.0.0.1:8080`。 | 否 |
+| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` 来源 URL（例如 `https://ssh.example.com`）。禁止包含路径、查询参数、片段或内嵌凭据——请使用独立子域名根路径而非子路径部署。主机名与 `CORRAL_EXTRA_URLS` 采用同一套规范化规则：转为小写 ASCII（非 ASCII 须写 `xn--`）、规范化 IPv6 字面量并去除默认端口（`https` 的 `:443`、`http` 的 `:80`）。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。必须与浏览器里打开的地址完全一致（协议、主机名和端口）；想先在本机试用，可以设为 `http://127.0.0.1:8080`。 | 否 |
 | `CORRAL_EXTRA_URLS` | — | 以逗号分隔的同站点附加绝对 URL（例如在外网域名之外同时配置内网主机名）。必须与 `CORRAL_PUBLIC_URL` 使用相同协议，不得包含路径、查询参数、片段或凭据，须使用 ASCII（`xn--`）主机名（禁止 IPv4-in-IPv6 字面量与 IPv6 区域 ID），且不得位于 `CORRAL_FORWARD_DOMAIN` 之下；明文 HTTP 下不能与 `CORRAL_FORWARD_DOMAIN` 同时使用。可通过同源校验；各来源各自持有登录 Cookie，而端口转发与 VS Code 仍归属于 `CORRAL_PUBLIC_URL`。 | 否 |
 | `CORRAL_MASTER_KEY` | （必填，除非设置了 `CORRAL_MASTER_KEY_FILE`） | 32 字节随机密钥的标准 Base64 编码（使用 `corral genkey` 生成）。用于信封加密存储的 SSH 凭据、TOTP 密钥、Web Push VAPID 私钥及订阅密钥（`p256dh`/`auth`）、个人辅助模型/语音识别/通知 Webhook 凭据以及组织级系统密文。缺失或解码后非 32 字节时网关拒绝启动。 | 否 |
 | `CORRAL_MASTER_KEY_FILE` | — | 包含 Base64 编码 32 字节主密钥的文件路径（自动去除首尾空白）。与 `CORRAL_MASTER_KEY` 同时设置时优先使用此文件。 | 否 |
@@ -49,15 +49,15 @@ Corral 按严格优先级解析可配置的运行时选项：
 5. 使用相同的 `CORRAL_DATA_DIR`、`CORRAL_MASTER_KEY`（或 `_FILE`）与 `CORRAL_MASTER_KEY_PREVIOUS`（或 `_FILE`）执行 `corral rekey`。该命令会在各自独立事务中用新密钥重加密每条密文，随后执行校验扫描，输出 `processed`、`rekeyed`、`skipped`、`failed` 与 `remaining` 计数（绝不打印明文或密钥材料）；若 `failed > 0` 或 `remaining > 0` 则返回非零退出码；中途中断后可安全重跑。
 6. 确认 `corral rekey` 输出 `failed=0 remaining=0` 后，移除 `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` 并重启网关。
 
-若存在新旧密钥均无法解密的历史密文，网关仍会正常启动，针对每条不可读记录输出一次警告（包含表名、行 ID、所有者 ID、类别与 `key_id`，不含明文），并在界面中标记受影响主机以提示用户重新录入凭据。
+若存在新旧密钥均无法解密的历史密文，网关仍会正常启动，针对每条不可读记录输出一次警告（包含表名、行 ID、所有者 ID、类别与 `key_id`，不含明文），并在界面中标记受影响主机以提示用户重新录入凭据。若系统级 Web Push VAPID 私钥无法解密，网关会输出错误日志并暂时禁用 Web Push，直至找回原主密钥或执行 `corral reset-vapid`。
 
 ## 网络访问与代理
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_ALLOWED_NETWORKS` | 除回环与始终拒绝网段外的全部地址（`0.0.0.0/0,::/0` 排除 `127.0.0.0/8,::1/128`） | 逗号分隔的允许 SSH 目标解析到的 IP 地址或 CIDR 列表。未设置或留空时，允许除回环地址及始终拒绝列表外的任意地址（包含网关机自身的非回环地址）。配置后仅允许列表中的地址/CIDR；确需连接回环 SSH 目标时请显式加入 `127.0.0.1/32` 或 `::1/128`。 | 否 |
+| `CORRAL_ALLOWED_NETWORKS` | 除回环与始终拒绝网段外的全部地址（`0.0.0.0/0,::/0` 排除 `127.0.0.0/8,::1/128`） | 逗号分隔的允许 SSH 目标解析到的 IP 地址或 CIDR 列表。未设置或留空时，允许除回环地址及始终拒绝列表外的任意地址（包含网关机自身的非回环地址）。配置后仅允许列表中的地址/CIDR；仅在直接运行于宿主机的非 Docker 部署确需连接本机时显式加入 `127.0.0.1/32` 或 `::1/128`（在 Docker 容器里 `127.0.0.1` 指向容器本身，应改填宿主机的局域网/Tailscale IP 或 `host.docker.internal`）。 | 否 |
 | `CORRAL_DENIED_NETWORKS` | 内置始终拒绝网段 | 额外拒绝的逗号分隔 IP 地址或 CIDR。无论 `CORRAL_ALLOWED_NETWORKS` 如何配置，以下网段始终拒绝：`0.0.0.0/8`、`::/128`、链路本地（`169.254.0.0/16`、`fe80::/10`）、阿里云元数据（`100.100.100.200/32`）、Azure WireServer（`168.63.129.16/32`）、AWS IPv6 元数据（`fd00:ec2::254/128`）、组播（`224.0.0.0/4`、`ff00::/8`）、保留地址（`240.0.0.0/4`）与文档保留段（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`2001:db8::/32`、`3fff::/20`）。嵌入 IPv4 地址的 IPv6 地址（NAT64 `64:ff9b::/96` 与 `64:ff9b:1::/48`、SIIT `::ffff:0:0:0/96`、6to4 `2002::/16`、Teredo `2001::/32`、IPv4 兼容 `::/96`）同样会对其嵌入的 IPv4 地址应用规则检查。 | 否 |
-| `CORRAL_TRUSTED_PROXIES` | —（不信任任何代理） | 逗号分隔的反向代理 IP 地址或 CIDR 列表；仅采信来自这些代理的 `X-Forwarded-For` 头以识别真实客户端 IP（用于登录限流与审计日志）。应限定为反向代理精确 IP（如 `127.0.0.1/32`）或小型专用代理子网（如 `/29`）；若包含宽于 `/24`（IPv4）或 `/64`（IPv6）的网段，Corral 会在启动时记录警告。 | 否 |
+| `CORRAL_TRUSTED_PROXIES` | —（不信任任何代理） | 逗号分隔的反向代理 IP 地址或 CIDR 列表；仅采信来自这些代理的 `X-Forwarded-For` 头以识别真实客户端 IP（用于登录限流与审计日志）。应限定为反向代理精确来源 IP（原生/host 网络模式本地代理为 `127.0.0.1/32`，宿主机代理经桥接转发到容器时为 Docker 网桥网关 IP 如 `172.17.0.1/32`，或小型专用代理子网如 `/29`）；若 `CORRAL_PUBLIC_URL` 使用 `https://` 而此项未配置，或包含宽于 `/24`（IPv4）或 `/64`（IPv6）的网段，Corral 会在启动时记录警告。 | 否 |
 
 ## 会话、认证与上传
 
@@ -104,7 +104,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_FORWARD_DOMAIN` | —（禁用） | 端口转发（`<port>-<id>.<domain>`）与 VS Code（`code-<id>.<domain>`）的父域名，会自动去除前导点。要求 `CORRAL_PUBLIC_URL` 为 `https://`（本地开发时 `CORRAL_PUBLIC_URL` 与 `CORRAL_LISTEN` 均为回环 IP 除外）。 | 否（未设置时会以 `restart_required` 锁定 `code_server`） |
+| `CORRAL_FORWARD_DOMAIN` | —（禁用） | 端口转发（`<port>-<id>.<domain>`）与 VS Code（`code-<id>.<domain>`）的父 DNS 域名，例如 `ports.example.com`。必须为不带通配符（`*`）、协议、端口、路径与 IP 地址的纯 ASCII（`xn--`）域名（会自动去除可选前导点）。要求 `CORRAL_PUBLIC_URL` 为 `https://`（本地开发时 `CORRAL_PUBLIC_URL` 与 `CORRAL_LISTEN` 均为回环 IP 除外）。 | 否（未设置时会以 `restart_required` 锁定 `code_server`） |
 | `CORRAL_CODE_SERVER` | 设置 `CORRAL_FORWARD_DOMAIN` 时为 `on`，否则为 `off` | `on` 或 `off`。启用浏览器端 VS Code（`code-server`）。设为 `on` 时必须同时设置 `CORRAL_FORWARD_DOMAIN`。 | 是（`code_server`） |
 | `CORRAL_CODE_SERVER_VERSION` | `4.138.0` | 安装到目标主机的语义化 `code-server` 版本号（`major.minor.patch`，每段 1–4 位数字）。 | 否 |
 | `CORRAL_CODE_SERVER_URL` | `https://github.com/coder/code-server/releases/download/v{version}/code-server-{version}-linux-{arch}.tar.gz` | HTTPS 下载地址模板，须包含 `{version}` 并可选包含 `{arch}`（`amd64` 或 `arm64`）。禁止包含内嵌凭据、引号、反斜杠、`$`、反引号或空白字符。 | 否 |

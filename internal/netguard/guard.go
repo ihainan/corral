@@ -14,7 +14,10 @@ import (
 	"net/netip"
 )
 
-var ErrForbidden = errors.New("destination is not allowed")
+var (
+	ErrForbidden         = errors.New("destination is not allowed")
+	ErrForbiddenLoopback = errors.New("loopback destination is not allowed")
+)
 
 type Guard struct {
 	allowed  []netip.Prefix
@@ -113,12 +116,28 @@ func (g *Guard) allowedOne(a netip.Addr) bool {
 	return false
 }
 
+func isLoopbackAddr(a netip.Addr) bool {
+	a = a.Unmap()
+	if a.IsLoopback() {
+		return true
+	}
+	for _, v4 := range embedded4(a) {
+		if v4.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 // Resolve returns the permitted addresses for host. If a name resolves to any
 // forbidden address the whole name is rejected, rather than quietly picking a
 // permitted one: mixed answers usually mean something is off.
 func (g *Guard) Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		if !g.Allowed(a) {
+			if isLoopbackAddr(a) {
+				return nil, fmt.Errorf("%w: %w: %s", ErrForbidden, ErrForbiddenLoopback, a)
+			}
 			return nil, fmt.Errorf("%w: %s", ErrForbidden, a)
 		}
 		return []netip.Addr{a.Unmap()}, nil
@@ -133,6 +152,9 @@ func (g *Guard) Resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		if !g.Allowed(a) {
+			if isLoopbackAddr(a) {
+				return nil, fmt.Errorf("%w: %w: %s resolves to %s", ErrForbidden, ErrForbiddenLoopback, host, a.Unmap())
+			}
 			return nil, fmt.Errorf("%w: %s resolves to %s", ErrForbidden, host, a.Unmap())
 		}
 		out = append(out, a.Unmap())
