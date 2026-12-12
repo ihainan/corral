@@ -7791,6 +7791,14 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						return
 					}
 					menuWant = wantTarget
+				} else if convo.IsMenuDigitKeys(b.Keys) {
+					wantTarget, rerr := convo.ResolveSemanticDigitTarget(semEntry.sem, b.Keys, b.Choice)
+					if rerr != nil || wantTarget == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
 				}
 				semInstanceID = instID
 				semLogPath = logPath

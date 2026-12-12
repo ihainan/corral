@@ -36,6 +36,7 @@ type fakeHerdr struct {
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
 	onSend   string
+	onRead   func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
 	onKeys   func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
 	tabs     []any                                  // the snapshot's tabs
 	panes    []any                                  // the snapshot's panes
@@ -86,9 +87,15 @@ func (f *fakeHerdr) serve(c net.Conn) {
 		case "session.snapshot":
 			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": f.panes, "agents": f.agents, "tabs": f.tabs}}
 		case "pane.read":
+			src, _ := req.Params["source"].(string)
 			text := f.screen
-			if src, _ := req.Params["source"].(string); src == "recent" || src == "recent_unwrapped" {
+			if src == "recent" || src == "recent_unwrapped" {
 				text = f.recent
+			}
+			if f.onRead != nil {
+				if override := f.onRead(src); override != "" {
+					text = override
+				}
 			}
 			result = map[string]any{"read": map[string]any{"text": text}}
 		case "pane.process_info":
@@ -855,5 +862,77 @@ func TestHerdrUnboundRejectsClippedClaudeApproval(t *testing.T) {
 	mustStatus(t, rFull, 200, "full visible prompt on unbound herdr entry")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("expected enter typed for full visible prompt, got %v", got)
+	}
+}
+
+func TestHerdrDigitReplyReverifiesScreenBeforeSend(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	screenA := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	screenB := "Do you want to proceed?\n❯ 1. Yes\n  2. Always allow /work/demo\n\nEsc to cancel\n"
+	goneScreen := "Done.\n$ \n"
+	hd.setScreen(screenA)
+	base, _ := herdrReplyEnv(t, h, admin, hd)
+
+	// 1. Race: screen changes to a different menu between the initial read in
+	// replyToPaneWithCheck and the pre-key re-read right before SendKeys.
+	rScr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, rScr, 200, "get initial screen")
+	digA, _ := rScr.json()["digest"].(string)
+
+	var reads atomic.Int32
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return screenA
+		}
+		return screenB
+	}
+	hd.mu.Unlock()
+
+	rChanged := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rChanged, 409, "herdr digit race menu changed")
+	if rChanged.code() != "menu_changed" {
+		t.Fatalf("herdr digit race code = %q, want menu_changed (%s)", rChanged.code(), rChanged.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit race must not send keys, got %v", hd.typed())
+	}
+	if reads.Load() < 2 {
+		t.Fatalf("expected at least 2 screen reads (initial + pre-key re-read), got %d", reads.Load())
+	}
+
+	// 2. Race: menu disappears before the pre-key re-read -> 409 menu_unreadable, 0 keys sent.
+	reads.Store(0)
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return screenA
+		}
+		return goneScreen
+	}
+	hd.mu.Unlock()
+
+	rGone := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rGone, 409, "herdr digit race menu unreadable")
+	if rGone.code() != "menu_unreadable" {
+		t.Fatalf("herdr digit gone code = %q, want menu_unreadable (%s)", rGone.code(), rGone.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit gone must not send keys, got %v", hd.typed())
+	}
+
+	// 3. Steady screen: re-read matches menuWant -> 200 OK and sends digit "2".
+	reads.Store(0)
+	hd.mu.Lock()
+	hd.onRead = nil
+	hd.screen = screenA
+	hd.mu.Unlock()
+
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rOK, 200, "herdr digit steady screen")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "2" {
+		t.Fatalf("herdr digit steady typed = %v, want single key 2", got)
 	}
 }

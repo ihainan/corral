@@ -593,10 +593,11 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 	// call site added to these files fails CI until reviewed to ensure it cannot
 	// bypass convo.PressMenuEnter for approval/choice menus.
 	allowedKeySites := map[string]bool{
-		// herdr.go: Esc interrupt, leading nav keys before PressMenuEnter, Enter inside PressMenuEnter callback, non-menu keys
+		// herdr.go: Esc interrupt, leading nav keys before PressMenuEnter, Enter inside PressMenuEnter callback, single-digit inside PressMenuDigitFor callback, non-menu keys
 		`web/herdr.go: err = c.SendKeys(ctx, b.Target, []string{"esc"})`:              true,
 		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])`:           true,
 		`web/herdr.go: sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})`: true,
+		`web/herdr.go: return typer.SendKeys(pctx, pane, keys)`:                       true,
 		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys)`:                         true,
 		// corrald/agent/pane_send.go: Esc/Enter for message paste/taken, Enter inside sendReplyMenuEnter (PressMenuEnter), and non-reply keys
 		`corrald/agent/pane_send.go: if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {`:                               true,

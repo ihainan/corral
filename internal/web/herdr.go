@@ -2552,6 +2552,47 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				return
 			}
 		}
+	} else if convo.IsMenuDigitKeys(keys) {
+		// Re-read the live screen right before pressing a single digit key and
+		// verify the printed option for that digit still resolves to menuWant
+		// (same pre-key protection as PressMenuEnterFor on the Enter path).
+		err = convo.PressMenuDigitFor(
+			ctx,
+			agentKind,
+			keys,
+			menuWant,
+			func(pctx context.Context) (string, error) {
+				reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+				if rerr != nil {
+					return "", convo.ErrMenuUnreadable
+				}
+				afterShown, _, _, rerr := paneScreenCutFor(pctx, reReader, pane, agyPane)
+				reReader.Close()
+				if rerr != nil {
+					return "", convo.ErrMenuUnreadable
+				}
+				return afterShown, nil
+			},
+			func(pctx context.Context) error {
+				return typer.SendKeys(pctx, pane, keys)
+			},
+		)
+		if errors.Is(err, convo.ErrMenuUnreadable) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+			return
+		}
+		if errors.Is(err, convo.ErrMenuChanged) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_changed", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+			return
+		}
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)
 	}

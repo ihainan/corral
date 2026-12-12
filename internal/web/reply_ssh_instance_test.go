@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -687,4 +689,57 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 			t.Fatalf("new corrald clipped reply gate = %q, want sem:...", gotGate)
 		}
 	})
+}
+
+func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
+	approvalBytes, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "claude-approval-2.1.334.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalScreen := string(approvalBytes)
+	pendingLog := `{"type":"assistant","version":"2.1.334","cwd":"/work/proj","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_sem_digit_1","name":"Bash","input":{"command":"touch approved-2.txt && ls -l approved-2.txt"}}]}}` + "\n"
+
+	f := newSSHFallbackReplyFixture(t, true, approvalScreen, pendingLog)
+	dig, instID, _ := f.readScreen(t)
+	if instID != "toolu_sem_digit_1" {
+		t.Fatalf("screen instance_id = %q, want toolu_sem_digit_1", instID)
+	}
+
+	// 1. Mismatched choice on semantic digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_unreadable.
+	pBad := f.basePayload()
+	pBad["digest"] = dig
+	pBad["instance_id"] = instID
+	pBad["keys"] = []string{"1"}
+	pBad["choice"] = "No"
+	st, resp := f.call("reply", pBad)
+	if st != http.StatusConflict || resp["error"] != "menu_unreadable" {
+		t.Fatalf("semantic digit mismatch = (%d, %+v), want (409, menu_unreadable)", st, resp)
+	}
+	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
+		t.Fatalf("semantic digit mismatch must not send keys: paneSend=%d sshSend=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+
+	// 2. Matching choice on semantic digit path: keys:["1"], choice:"Yes" MUST proceed via sem: gate.
+	pGood := f.basePayload()
+	pGood["digest"] = dig
+	pGood["instance_id"] = instID
+	pGood["keys"] = []string{"1"}
+	pGood["choice"] = "Yes"
+	st, resp = f.call("reply", pGood)
+	if st != http.StatusOK {
+		t.Fatalf("semantic digit match = (%d, %+v), want 200 OK", st, resp)
+	}
+	if f.paneSendCalls.Load() != 1 || f.sshSendCalls.Load() != 0 {
+		t.Fatalf("semantic digit match calls: paneSend=%d sshSend=%d, want 1 and 0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+	f.mu.Lock()
+	gotGate := f.lastPaneSend.Gate
+	gotKeys := f.lastPaneSend.Keys
+	f.mu.Unlock()
+	if !strings.HasPrefix(gotGate, "sem:") {
+		t.Fatalf("semantic digit match gate = %q, want sem:...", gotGate)
+	}
+	if len(gotKeys) != 1 || gotKeys[0] != "1" {
+		t.Fatalf("semantic digit match keys = %v, want [1]", gotKeys)
+	}
 }

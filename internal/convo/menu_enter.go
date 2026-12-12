@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // ErrMenuChanged is returned by PressMenuEnterFor when the live terminal screen
@@ -229,9 +230,9 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		if !ok {
 			return nil, false
 		}
-		return parseNumberedChoiceMenuAt(cxLines, true)
+		return parseNumberedChoiceMenuAt(cxLines, true, false)
 	}
-	if m, ok := parseNumberedChoiceMenuAt(lines, false); ok {
+	if m, ok := parseNumberedChoiceMenuAt(lines, false, false); ok {
 		return m, true
 	}
 	if m, ok := parseCursorChoiceMenu(lines); ok {
@@ -239,11 +240,46 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 	}
 	if ag == "" {
 		if cxLines, ok := codexMenuLines(lines); ok {
-			if m, ok := parseNumberedChoiceMenuAt(cxLines, true); ok {
+			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, false); ok {
 				return m, true
 			}
 		}
 		return parseDevin()
+	}
+	return nil, false
+}
+
+// parseChoiceMenuForDigit parses a menu for single-digit replies. It first runs
+// the strict ParseChoiceMenuFor parser (requiring numbering from 1), and only
+// when that fails allows a visible contiguous scrolled slice (e.g. "2. [ ] …",
+// "3. …", "4. …" after option 1 scrolled off-screen on a narrow pane) at the
+// bottom of the screen with a highlighted row and no duplicate numbers.
+func parseChoiceMenuForDigit(agent, screen string) (*ParsedMenu, bool) {
+	if m, ok := ParseChoiceMenuFor(agent, screen); ok {
+		return m, true
+	}
+	ag := strings.ToLower(strings.TrimSpace(agent))
+	if ag == "devin" {
+		return nil, false
+	}
+	plain := cleanMenuScreen(screen)
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	if ag == "codex" {
+		cxLines, ok := codexMenuLines(lines)
+		if !ok {
+			return nil, false
+		}
+		return parseNumberedChoiceMenuAt(cxLines, true, true)
+	}
+	if m, ok := parseNumberedChoiceMenuAt(lines, false, true); ok {
+		return m, true
+	}
+	if ag == "" {
+		if cxLines, ok := codexMenuLines(lines); ok {
+			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, true); ok {
+				return m, true
+			}
+		}
 	}
 	return nil, false
 }
@@ -483,7 +519,7 @@ func menuGoesBetween(lines []string, i int, nextKey int) bool {
 	return false
 }
 
-func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
+func parseNumberedChoiceMenuAt(lines []string, codex, allowScrolledSlice bool) (*ParsedMenu, bool) {
 	if !codex {
 		start := len(lines) - 10
 		if start < 0 {
@@ -497,7 +533,7 @@ func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 			}
 		}
 		if hasDescribes {
-			if q, ok := parseNumberedChoiceMenu(lines, true, false); ok {
+			if q, ok := parseNumberedChoiceMenu(lines, true, false, allowScrolledSlice); ok {
 				for _, o := range q.Options {
 					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
 						return q, true
@@ -506,10 +542,10 @@ func parseNumberedChoiceMenuAt(lines []string, codex bool) (*ParsedMenu, bool) {
 			}
 		}
 	}
-	return parseNumberedChoiceMenu(lines, false, codex)
+	return parseNumberedChoiceMenu(lines, false, codex, allowScrolledSlice)
 }
 
-func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, bool) {
+func parseNumberedChoiceMenu(lines []string, told, codex, allowScrolledSlice bool) (*ParsedMenu, bool) {
 	var previewOnly []bool
 	beside := false
 	if !codex {
@@ -695,6 +731,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 		return nil, false
 	}
 	numCount := 0
+	startNum := 0
 	hasCheckbox := false
 	submitIdx := -1
 	selIdx := -1
@@ -719,10 +756,18 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			}
 			continue
 		}
-		numCount++
-		if r.num != numCount {
+		if r.num < 1 || r.num > 9 {
 			return nil, false
 		}
+		if numCount == 0 {
+			if !allowScrolledSlice && r.num != 1 {
+				return nil, false
+			}
+			startNum = r.num
+		} else if r.num != startNum+numCount {
+			return nil, false
+		}
+		numCount++
 		if menuCheckboxRe.MatchString(r.text) {
 			hasCheckbox = true
 		}
@@ -735,6 +780,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex bool) (*ParsedMenu, boo
 			Selected: r.selected,
 			Number:   r.num,
 		}
+	}
+	if numCount < 2 {
+		return nil, false
 	}
 	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
 		return nil, false
@@ -922,24 +970,94 @@ func IsMenuDigitKeys(keys []string) bool {
 	return ok
 }
 
+func stripMenuWhitespace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// digitChoiceMatchesOption checks whether the frontend-clicked option name
+// matches the resolved numbered option on a single-digit reply.
+//
+// Unlike MenuChoiceMatchesTarget (used on the Enter path), it never strips a
+// leading "N. " prefix from choice or label so an option whose own label
+// starts with a number (e.g. "2. Canary" at row 1) cannot match row 2
+// ("Canary"). Whitespace differences are ignored so terminal soft-wrapping
+// mid-word (e.g. "long-direct ory/bin/tool" vs "long-directory/bin/tool")
+// does not cause false rejections. Scope-qualified choices containing '\t'
+// continue to use MenuTargetMatches.
+func digitChoiceMatchesOption(choice, label, target string, checkbox, checked bool) bool {
+	choice = strings.TrimSpace(choice)
+	label = strings.TrimSpace(label)
+	target = strings.TrimSpace(target)
+	if choice == "" || label == "" || target == "" {
+		return false
+	}
+	if strings.ContainsRune(choice, '\t') {
+		return MenuTargetMatches(target, choice)
+	}
+	wantCompact := stripMenuWhitespace(choice)
+	gotCompact := stripMenuWhitespace(label)
+	if wantCompact == "" || gotCompact == "" {
+		return false
+	}
+	if wantCompact == gotCompact {
+		return true
+	}
+	// Multi-select checkbox rows: ParseChoiceMenuFor keeps "[ ] " / "[✔] " in
+	// MenuOption.Label while askCard.tsx (and PromptOption.Label) use the bare
+	// option label without the checkbox prefix. Allow matching a bare choice
+	// against a checkbox MenuOption.Label, or a matching checkbox-prefixed
+	// choice (from ReplyDialog) against a PromptOption with Checkbox=true.
+	choiceHasBox := menuCheckboxRe.MatchString(choice)
+	labelHasBox := menuCheckboxRe.MatchString(label)
+	if labelHasBox && !choiceHasBox {
+		bare := stripMenuWhitespace(menuCheckboxRe.ReplaceAllString(label, ""))
+		return bare != "" && wantCompact == bare
+	}
+	if checkbox && !labelHasBox && choiceHasBox {
+		box := "[ ] "
+		if checked {
+			box = "[✔] "
+		}
+		if wantCompact == stripMenuWhitespace(box+label) {
+			return true
+		}
+		if checked {
+			for _, alt := range []string{"[✓] ", "[x] ", "[X] "} {
+				if wantCompact == stripMenuWhitespace(alt+label) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ResolveMenuDigitTarget is the fail-closed pre-key resolver for single-digit
 // menu replies ("1"-"9"). For any other key sequence, it returns ("", nil).
 //
 // When keys is a single digit ("1"-"9"), it refuses (returning ErrMenuUnreadable)
 // unless:
-//  1. A recognized menu is parsed from screen via ParseChoiceMenuFor(agent, screen).
+//  1. A recognized menu (or visible contiguous scrolled slice at the bottom of
+//     the screen with a highlighted row) is parsed from screen.
 //  2. The option's printed on-screen number (parsed from the row text, never
 //     inferred from slice index + 1) matches digit, with no duplicate option
 //     numbers.
 //  3. The matched option has a non-empty canonical target.
 //  4. When wantChoice is provided by the frontend, its option name matches the
-//     resolved target option name via MenuChoiceMatchesTarget.
+//     resolved option's Label without stripping numeric prefixes (ignoring
+//     whitespace differences for soft-wrapped lines, or delegating '\t'-scoped
+//     choices to MenuTargetMatches).
 func ResolveMenuDigitTarget(agent, screen string, keys []string, wantChoice string) (string, error) {
 	digit, ok := menuDigitKey(keys)
 	if !ok {
 		return "", nil
 	}
-	m, ok := ParseChoiceMenuFor(agent, screen)
+	m, ok := parseChoiceMenuForDigit(agent, screen)
 	if !ok || m == nil || len(m.Options) == 0 {
 		return "", ErrMenuUnreadable
 	}
@@ -960,14 +1078,51 @@ func ResolveMenuDigitTarget(agent, screen string, keys []string, wantChoice stri
 	if matchedIdx < 0 {
 		return "", ErrMenuUnreadable
 	}
-	target := strings.TrimSpace(m.Options[matchedIdx].Target)
+	opt := m.Options[matchedIdx]
+	target := strings.TrimSpace(opt.Target)
 	if target == "" {
 		return "", ErrMenuUnreadable
 	}
-	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+	if strings.TrimSpace(wantChoice) != "" && !digitChoiceMatchesOption(wantChoice, opt.Label, target, false, false) {
 		return "", ErrMenuUnreadable
 	}
 	return target, nil
+}
+
+// PressMenuDigitFor is the agent-aware pre-send verification gate for
+// single-digit menu replies ("1"-"9"). Right before pressing the digit key, it
+// re-reads the live screen, re-resolves the digit option on that screen, and
+// refuses unless the resolved target matches wantTarget:
+//   - ErrMenuUnreadable when wantTarget is empty, keys is not a single digit,
+//     or the live screen cannot be parsed / does not contain that digit option.
+//   - ErrMenuChanged when the live screen's digit option resolves to a
+//     different target than wantTarget.
+func PressMenuDigitFor(
+	ctx context.Context,
+	agent string,
+	keys []string,
+	wantTarget string,
+	readScreen func(context.Context) (string, error),
+	sendDigit func(context.Context) error,
+) error {
+	if strings.TrimSpace(wantTarget) == "" || !IsMenuDigitKeys(keys) {
+		return ErrMenuUnreadable
+	}
+	live, err := readScreen(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(live) == "" {
+		return ErrMenuUnreadable
+	}
+	liveTarget, err := ResolveMenuDigitTarget(agent, live, keys, "")
+	if err != nil || strings.TrimSpace(liveTarget) == "" {
+		return ErrMenuUnreadable
+	}
+	if !MenuTargetMatches(liveTarget, wantTarget) {
+		return ErrMenuChanged
+	}
+	return sendDigit(ctx)
 }
 
 // MenuTargetForKeys resolves which menu option target will be confirmed by
@@ -1157,6 +1312,48 @@ func ResolveSemanticEnterTarget(sem *PromptSemantic, keys []string, wantChoice s
 		return "", ErrMenuUnreadable
 	}
 	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+		return "", ErrMenuUnreadable
+	}
+	return target, nil
+}
+
+// ResolveSemanticDigitTarget resolves the expected menu target from an already
+// parsed PromptSemantic for a single-digit reply ("1"-"9"). It matches the
+// option by its printed on-screen number (never slice index + 1), rejects
+// missing/duplicate numbers, and when wantChoice is non-empty requires it to
+// match the option's Label via digitChoiceMatchesOption (never stripping
+// numeric prefixes and ignoring whitespace differences from soft wrapping).
+func ResolveSemanticDigitTarget(sem *PromptSemantic, keys []string, wantChoice string) (string, error) {
+	digit, ok := menuDigitKey(keys)
+	if !ok {
+		return "", nil
+	}
+	if sem == nil || len(sem.Options) == 0 {
+		return "", ErrMenuUnreadable
+	}
+	seen := make(map[int]bool, len(sem.Options))
+	matchedIdx := -1
+	for i, opt := range sem.Options {
+		if opt.IsSubmit || opt.Number == 0 {
+			continue
+		}
+		if opt.Number < 1 || opt.Number > 9 || seen[opt.Number] {
+			return "", ErrMenuUnreadable
+		}
+		seen[opt.Number] = true
+		if opt.Number == digit {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 {
+		return "", ErrMenuUnreadable
+	}
+	opt := sem.Options[matchedIdx]
+	target := strings.TrimSpace(opt.Target)
+	if target == "" {
+		return "", ErrMenuUnreadable
+	}
+	if strings.TrimSpace(wantChoice) != "" && !digitChoiceMatchesOption(wantChoice, opt.Label, target, opt.Checkbox, opt.Checked) {
 		return "", ErrMenuUnreadable
 	}
 	return target, nil

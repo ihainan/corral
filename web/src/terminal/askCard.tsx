@@ -178,10 +178,10 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // pin: the prompt instance this answer began on. Every key of one answer is
 // sent for it, so if another prompt (even one that reads the same) has taken
 // its place between two keys, the gateway refuses instead of pressing on.
-async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string): Promise<Screen> {
+async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string, choice?: string): Promise<Screen> {
   const inst = pin || from.instance_id
   try {
-    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys })
+    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys, ...(choice ? { choice } : {}) })
   } catch (e) {
     if (isCorraldUnknownResult(e) || refused(e)) throw e
     throw new Unsure()
@@ -408,8 +408,9 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (!sameQ(q, q0, log)) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== q.own) {
+      const choice = q.options.find((o) => o.n === n)?.label
       try {
-        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin)
+        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin, choice)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -517,6 +518,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
             : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
         pin,
+        was.label,
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -932,7 +934,17 @@ export function PlanPanel({ call, shown, digest, target, drive, busy, onScreen, 
           </button>
         </p>
       )}
-      <Choices digest={digest} options={shown.options.filter((o) => !/^Tell Claude what to change$/i.test(o.label))} busy={busy} onAct={onAct} onPick={(n) => drive((now) => step(withAlive(target, alive), now, [String(n)], (x) => x.kind !== 'plan'))} />
+      <Choices
+        digest={digest}
+        options={shown.options.filter((o) => !/^Tell Claude what to change$/i.test(o.label))}
+        busy={busy}
+        onAct={onAct}
+        onPick={(n) => {
+          const opt = shown.options.find((o) => o.n === n)
+          const choice = opt ? (opt.desc ? `${opt.label} ${opt.desc}` : opt.label) : undefined
+          drive((now) => step(withAlive(target, alive), now, [String(n)], (x) => x.kind !== 'plan', undefined, choice))
+        }}
+      />
       {(() => {
         const change = shown.options.find((o) => /^Tell Claude what to change$/i.test(o.label))
         // (Codex's has no such choice: "No, stay in Plan mode", then a message, is how a change is asked for.)

@@ -1019,3 +1019,48 @@ func TestReplyMenuTargetForScreenDigitKeys(t *testing.T) {
 		t.Fatalf("devin esc = (code=%q, ok=%v), want (\"\", true)", code, ok)
 	}
 }
+
+func TestReplyMenuTargetForScreenDigitReviewFixes(t *testing.T) {
+	// 1. Numeric-prefixed option label (Item 3): keys:["2"], choice:"2. Canary" must be refused.
+	numPrefixed := []byte("Choose track?\n› 1. 2. Canary\n  2. Canary\n\nPress enter to confirm or esc to cancel\n")
+	_, numDig, _ := screenOf(numPrefixed)
+	if _, code, _, ok := replyMenuTargetForScreen("codex", numPrefixed, numDig, []string{"2"}, "2. Canary"); ok || code != "menu_unreadable" {
+		t.Fatalf("numeric-prefix mismatch = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+	if got, code, _, ok := replyMenuTargetForScreen("codex", numPrefixed, numDig, []string{"1"}, "2. Canary"); !ok || code != "" || got != "1. 2. Canary" {
+		t.Fatalf("numeric-prefix match = (%q, %q, %v), want (1. 2. Canary, \"\", true)", got, code, ok)
+	}
+
+	// 2. Scrolled Claude multi-select slice (Item 5): visible 2..4 + Next allowed for digit, rejected for Enter.
+	multiBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-semantic", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrolledStr := strings.Replace(string(multiBytes), "  ❯ 1. [✔] Search\n           Full-text search\n    2. ", "  ❯ 2. ", 1)
+	scrolledStr = strings.Replace(scrolledStr, "  ↑/↓ to navigate", "  ↑ 1 more line\n  ↑/↓ to navigate", 1)
+	scrolled := []byte(scrolledStr)
+	_, scrollDig, _ := screenOf(scrolled)
+	if got, code, _, ok := replyMenuTargetForScreen("claude", scrolled, scrollDig, []string{"2"}, "Export"); !ok || code != "" || got != "2. [ ] Export" {
+		t.Fatalf("scrolled claude digit 2 = (%q, %q, %v), want (2. [ ] Export, \"\", true)", got, code, ok)
+	}
+	if _, code, _, ok := replyMenuTargetForScreen("claude", scrolled, scrollDig, []string{"enter"}, "Export"); ok || code != "menu_unreadable" {
+		t.Fatalf("scrolled claude enter must stay strict = (code=%q, ok=%v), want (menu_unreadable, false)", code, ok)
+	}
+
+	// 3. Antigravity soft-wrapped option label (Item 6): ignores whitespace split across rows.
+	agySoftWrap := []byte(strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n"))
+	_, agyDig, _ := screenOf(agySoftWrap)
+	if got, code, _, ok := replyMenuTargetForScreen("agy", agySoftWrap, agyDig, []string{"2"}, "Always allow /work/long-directory/bin/tool"); !ok || code != "" || got != "2. Always allow /work/long-direct ory/bin/tool" {
+		t.Fatalf("agy soft-wrapped digit 2 = (%q, %q, %v), want target", got, code, ok)
+	}
+}
