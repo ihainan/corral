@@ -101,6 +101,7 @@ func (s *Server) apiOIDCLink(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var se *auth.SSOError
 		if errors.As(err, &se) {
+			s.logAndRecordSSOFailure(r, se, true)
 			writeError(w, http.StatusBadGateway, se.Reason, "single sign-on is not available now")
 			return
 		}
@@ -131,9 +132,14 @@ func (s *Server) apiOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	if e := q.Get("error"); e != "" {
-		// (The provider's own word on why — access_denied, login_required — is not passed on.)
+		// (The provider's own word on why — access_denied, login_required — is not passed on to the browser,
+		// but kept on the server log and admin diagnostic view for troubleshooting.)
 		c, _ := s.oidc.Finish(r.Context(), s.ssoOrigin(r), q.Get("state"), "", cookie)
-		s.ssoFailed(w, r, c, &auth.SSOError{Reason: auth.ReasonDenied}, c != nil && c.LinkUser != 0)
+		detail := "provider returned error: " + e
+		if desc := strings.TrimSpace(q.Get("error_description")); desc != "" {
+			detail += " (" + desc + ")"
+		}
+		s.ssoFailed(w, r, c, &auth.SSOError{Reason: auth.ReasonDenied, Err: errors.New(detail)}, c != nil && c.LinkUser != 0)
 		return
 	}
 	c, err := s.oidc.Finish(r.Context(), s.ssoOrigin(r), q.Get("state"), q.Get("code"), cookie)
@@ -144,6 +150,23 @@ func (s *Server) apiOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if link {
 		s.ssoLink(w, r, c)
+		return
+	}
+	if c.Setup {
+		in, err := s.oidc.CompleteSetup(r.Context(), c)
+		if err != nil {
+			s.ssoFailed(w, r, c, err, false)
+			return
+		}
+		tok, _, err := s.oidc.StartSession(r.Context(), in.User, c, s.clientIP(r), r.UserAgent())
+		if err != nil {
+			s.ssoFailed(w, r, c, err, false)
+			return
+		}
+		s.auditAs(r, in.User, "setup.complete", in.User.Username, map[string]any{"issuer": c.Issuer, "sso": true})
+		s.auditAs(r, in.User, "auth.sso.login", in.User.Username, map[string]any{"issuer": c.Issuer, "created": true, "setup": true})
+		s.setSessionCookie(w, tok)
+		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
 	in, err := s.oidc.SignIn(r.Context(), c)
@@ -230,16 +253,84 @@ func (s *Server) ssoLink(w http.ResponseWriter, r *http.Request, c *auth.Claimed
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
 
+type ssoFailureView struct {
+	At     int64  `json:"at"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+	Link   bool   `json:"link,omitempty"`
+}
+
+func sanitizeSSOErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var se *auth.SSOError
+	if errors.As(err, &se) {
+		if se.Err == nil {
+			return ""
+		}
+		err = se.Err
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	if s == "" {
+		return ""
+	}
+	// Strip any client_secret query parameter defensively if an HTTP client URL ever carried one.
+	if idx := strings.Index(strings.ToLower(s), "client_secret="); idx >= 0 {
+		end := idx + len("client_secret=")
+		for end < len(s) && s[end] != '&' && s[end] != ' ' && s[end] != '"' {
+			end++
+		}
+		s = s[:idx+len("client_secret=")] + "[redacted]" + s[end:]
+	}
+	return truncate(s, 240)
+}
+
+func (s *Server) logAndRecordSSOFailure(r *http.Request, err error, link bool) string {
+	reason := "error"
+	var se *auth.SSOError
+	issuer := ""
+	if s.oidc != nil {
+		issuer = s.oidc.Issuer()
+	}
+	detail := sanitizeSSOErrorDetail(err)
+	if errors.As(err, &se) {
+		reason = se.Reason
+		if r.Context().Err() == nil && s.log != nil {
+			if detail != "" {
+				s.log.Warn("single sign-on failed", "reason", reason, "issuer", issuer, "link", link, "err", detail)
+			} else {
+				s.log.Warn("single sign-on failed", "reason", reason, "issuer", issuer, "link", link)
+			}
+		}
+	} else if r.Context().Err() == nil && s.log != nil {
+		s.log.Error("single sign-on failed", "issuer", issuer, "link", link, "err", err)
+	}
+	s.ssoFailureMu.Lock()
+	s.ssoLastFailure = &ssoFailureView{
+		At:     time.Now().Unix(),
+		Reason: reason,
+		Detail: detail,
+		Link:   link,
+	}
+	s.ssoFailureMu.Unlock()
+	return reason
+}
+
+func (s *Server) lastSSOFailure() *ssoFailureView {
+	s.ssoFailureMu.Lock()
+	defer s.ssoFailureMu.Unlock()
+	if s.ssoLastFailure == nil {
+		return nil
+	}
+	cp := *s.ssoLastFailure
+	return &cp
+}
+
 // ssoFailed says why single sign-on did not get someone in (audited, with
 // the reason and nothing the provider sent), back on the page it began from.
 func (s *Server) ssoFailed(w http.ResponseWriter, r *http.Request, c *auth.Claimed, err error, link bool) {
-	reason := "error"
-	var se *auth.SSOError
-	if errors.As(err, &se) {
-		reason = se.Reason
-	} else if r.Context().Err() == nil {
-		s.log.Error("single sign-on failed", "err", err)
-	}
+	reason := s.logAndRecordSSOFailure(r, err, link)
 	d := map[string]any{"reason": reason}
 	target := ""
 	if c != nil {
@@ -252,6 +343,10 @@ func (s *Server) ssoFailed(w http.ResponseWriter, r *http.Request, c *auth.Claim
 		d["link"] = true
 	}
 	s.auditAs(r, nil, "auth.sso.denied", target, d)
+	if c != nil && c.Setup {
+		http.Redirect(w, r, "/setup?sso_error="+url.QueryEscape(reason), http.StatusFound)
+		return
+	}
 	s.ssoBack(w, r, link, reason)
 }
 

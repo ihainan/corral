@@ -20,7 +20,8 @@ Corral 按严格优先级解析可配置的运行时选项：
 - 管理界面会显示来自环境变量的生效值，并禁止编辑或重置；尝试通过 API 修改或重置已锁定设置项会返回 HTTP `409 Conflict`（`env_override`）。
 - 环境变量存在期间，此前保存在数据库中的覆盖值会被忽略；移除该环境变量并重启网关后，将恢复使用数据库值（若未保存则恢复内置默认值）。
 - **反向布尔映射（`CORRAL_CORRALD_DISABLED`）**：将 `CORRAL_CORRALD_DISABLED` 设为 `on`/`true`/`1` 会将 `corrald_enabled` 锁定为 `false`；显式设为 `off`/`false`/`0` 则将其锁定为 `true`。留空该变量以允许管理员在界面中切换 `corrald` 开关。
-- **API 密钥与基础地址绑定**：通过环境变量设置了 `CORRAL_AUX_LLM_API_KEY` 时，管理员无法在界面中修改或重置 `aux_llm_base_url`（防止将环境变量提供的密钥导向其他端点），此时应一并在环境变量中设置 `CORRAL_AUX_LLM_BASE_URL`。`CORRAL_SPEECH_API_KEY` 与 `speech_base_url` 遵循相同规则。当数据库中已保存 API 密钥且在界面修改基础地址时，必须同时提供新的 API 密钥（或清除）；清空基础地址会原子性地一并清除配对的数据库 API 密钥。
+- **API 密钥与基础地址绑定**：通过环境变量设置了 `CORRAL_AUX_LLM_API_KEY` 时，Corral 会在界面中一并锁定 `aux_llm_base_url`（`key_env_override`），禁止在界面中修改或重置（防止将环境变量提供的密钥导向其他端点），此时应一并在环境变量中设置 `CORRAL_AUX_LLM_BASE_URL`。`CORRAL_SPEECH_API_KEY` 与 `speech_base_url` 遵循相同规则。当数据库中已保存 API 密钥且在界面修改基础地址时，必须同时提供新的 API 密钥（或清除）；清空基础地址会原子性地一并清除配对的数据库 API 密钥。
+- **对现有会话的即时生效**：在**管理 → 系统设置**保存修改后会立即生效；缩短登录超时（`login_idle_timeout`、`login_max_age`）或无人查看会话保留时长（`detach_timeout`）会同时作用于现有登录与无人查看的终端会话。
 - **需重启解锁（`code_server`）**：即使未设置 `CORRAL_CODE_SERVER`，只要 `CORRAL_FORWARD_DOMAIN` 为空或当前 `CORRAL_CODE_SERVER_VERSION` 缺少可信 SHA-256 摘要，`code_server` 在界面中仍处于锁定状态（`restart_required`）。
 - **界面取值范围限制**：部分整数与时长配置在管理界面编辑时采用比环境变量更严格的上下界（详见下表说明）。
 

@@ -467,15 +467,33 @@ export function inviteCountBadgeText(
   return t('admin.invites.allCount', { total: totalCount })
 }
 
-export function userSignInSummary(u: { has_password: boolean; totp?: boolean; sso?: unknown[] }): string {
+export type LocalLoginMode = 'all' | 'admins' | 'off'
+
+export function userPasswordAllowed(
+  u: { has_password: boolean; role?: 'admin' | 'member' },
+  localLogin: LocalLoginMode = 'all',
+): boolean {
+  if (!u.has_password) return false
+  if (localLogin === 'off') return false
+  if (localLogin === 'admins' && u.role !== 'admin') return false
+  return true
+}
+
+export function userSignInSummary(
+  u: { has_password: boolean; role?: 'admin' | 'member'; totp?: boolean; sso?: unknown[] },
+  localLogin: LocalLoginMode = 'all',
+): string {
   const hasSSO = !!u.sso?.length
+  const pwAllowed = userPasswordAllowed(u, localLogin)
   const parts: string[] = []
-  if (u.has_password && hasSSO) {
+  if (pwAllowed && hasSSO) {
     parts.push(t('admin.detail.methodPassword'), 'SSO')
   } else if (hasSSO) {
     parts.push(t('admin.state.ssoOnly'))
-  } else {
+  } else if (pwAllowed) {
     parts.push(t('admin.state.password'))
+  } else {
+    parts.push(t('admin.state.passwordDisabled'))
   }
   if (u.totp) {
     parts.push(t('admin.state.twoStep'))
@@ -490,12 +508,18 @@ export function auditUserLabel(e: { username: string; user_deleted?: boolean }):
   return e.username || '—'
 }
 
-// Human-readable login method summary for a user (password, SSO, or both).
-export function userAuthMethodsText(u: { has_password: boolean; sso?: unknown[] }): string {
+// Human-readable login method summary for a user (password, SSO, or both),
+// taking the active CORRAL_LOCAL_LOGIN policy into account.
+export function userAuthMethodsText(
+  u: { has_password: boolean; role?: 'admin' | 'member'; sso?: unknown[] },
+  localLogin: LocalLoginMode = 'all',
+): string {
   const hasSSO = !!u.sso?.length
-  if (u.has_password && hasSSO) return t('admin.detail.methodBoth')
+  const pwAllowed = userPasswordAllowed(u, localLogin)
+  if (pwAllowed && hasSSO) return t('admin.detail.methodBoth')
   if (hasSSO) return t('admin.detail.methodSSO')
-  return t('admin.detail.methodPassword')
+  if (pwAllowed) return t('admin.detail.methodPassword')
+  return t('admin.detail.methodDisabled')
 }
 
 // Human-readable duration for read-only login timeout policy values.

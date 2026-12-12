@@ -387,6 +387,10 @@ export interface AdminUserDetail {
   host_count: number
   recording_count: number
   open_sessions: number
+  active_logins?: number
+  active_tokens?: number
+  open_forwards?: number
+  open_code?: number
   sessions: AdminSession[]
   recent_audit: AuditEntry[]
 }
@@ -435,6 +439,13 @@ export interface AdminSecurityPolicy {
   cleared?: ClearedPasswordsSummary
 }
 
+export interface AdminSSOLastFailure {
+  at: number
+  reason: string
+  detail?: string
+  link?: boolean
+}
+
 export interface AdminSystemStatus {
   version: string
   commit: string
@@ -448,10 +459,12 @@ export interface AdminSystemStatus {
   corrald_enabled: boolean
   corrald_available: boolean
   webhook_prefixes?: string[]
+  sso_configured?: boolean
+  sso_last_failure?: AdminSSOLastFailure
 }
 
 export type AdminSettingSource = 'env' | 'db' | 'default'
-export type AdminSettingLockReason = '' | 'env' | 'restart_required'
+export type AdminSettingLockReason = '' | 'env' | 'key_env_override' | 'restart_required'
 export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum' | 'string' | 'secret'
 
 export interface AdminSettingItem {

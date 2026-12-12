@@ -9,7 +9,7 @@ import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
-import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userSignInSummary, whenText } from './pageText'
+import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
@@ -312,6 +312,7 @@ export function AdminUsersPage() {
                 onConfirm={async () => {
                   await api('PUT', '/api/admin/users/' + u.id, { role: u.role === 'admin' ? 'member' : 'admin' })
                   load()
+                  loadSessions()
                 }}
               />,
             ),
@@ -319,7 +320,19 @@ export function AdminUsersPage() {
     {
       label: t('admin.resetPassword'),
       icon: <KeySquare size={16} />,
-      onSelect: () => setDialog(<ResetDialog user={u} onClose={() => setDialog(null)} onDone={load} />),
+      onSelect: () =>
+        setDialog(
+          <ResetDialog
+            user={u}
+            fallbackTokens={adminTokens ? adminTokens.filter((x) => x.user_id === u.id && x.status === 'active').length : undefined}
+            onClose={() => setDialog(null)}
+            onDone={() => {
+              load()
+              loadSessions()
+              loadTokens()
+            }}
+          />,
+        ),
     },
     u.totp
       ? {
@@ -329,7 +342,7 @@ export function AdminUsersPage() {
             setDialog(
               <Confirm
                 title={t('admin.resetTwoStep')}
-                body={t('admin.resetTwoStepBody', { name: u.display_name || u.username })}
+                body={t(boot?.require_totp ? 'admin.resetTwoStepBodyRequired' : 'admin.resetTwoStepBody', { name: u.display_name || u.username })}
                 confirm={t('admin.resetTwoStep')}
                 onClose={() => setDialog(null)}
                 onConfirm={async () => {
@@ -356,6 +369,7 @@ export function AdminUsersPage() {
                   onConfirm={async () => {
                     await api('DELETE', '/api/admin/users/' + u.id + '/oidc')
                     load()
+                    loadSessions()
                   }}
                 />,
               ),
@@ -397,6 +411,7 @@ export function AdminUsersPage() {
               }
               toast(t('admin.logoutAllDone', { name: u.display_name || u.username }))
               load()
+              loadSessions()
             }}
           />,
         ),
@@ -412,16 +427,14 @@ export function AdminUsersPage() {
           separator: true,
           onSelect: () =>
             setDialog(
-              <Confirm
-                title={t('admin.disable')}
-                body={t('admin.disableConfirm', { name: u.display_name || u.username })}
-                confirm={t('admin.disable')}
-                danger
+              <DisableUserDialog
+                user={u}
+                fallbackTokens={adminTokens ? adminTokens.filter((x) => x.user_id === u.id && x.status === 'active').length : undefined}
                 onClose={() => setDialog(null)}
-                onConfirm={async () => {
-                  await api('PUT', '/api/admin/users/' + u.id, { disabled: true })
+                onDone={() => {
                   load()
                   loadSessions()
+                  loadTokens()
                 }}
               />,
             ),
@@ -561,6 +574,19 @@ export function AdminUsersPage() {
               </div>
             </>
           )}
+          <button
+            type="button"
+            className="btn desk-btn"
+            onClick={() => {
+              load()
+              loadSessions()
+              void loadInvites()
+              loadTokens()
+            }}
+          >
+            <RotateCw size={15} />
+            {t('admin.sessions.refresh')}
+          </button>
           <button className="btn desk-btn" onClick={create}>
             <UserPlus size={15} />
             {t('admin.create')}
@@ -614,7 +640,7 @@ export function AdminUsersPage() {
                   {visibleUsers.map((u, i) => {
                     const on = u.id === sel
                     const named = !!u.display_name && u.display_name !== u.username
-                    const signInText = userSignInSummary(u)
+                    const signInText = userSignInSummary(u, boot?.local_login)
                     return (
                       <tr
                         key={u.id}
@@ -770,6 +796,20 @@ export function AdminUsersPage() {
         <PhoneBack />
         <h1>{t('admin.users')}</h1>
         <div className="spacer" />
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={t('admin.sessions.refresh')}
+          title={t('admin.sessions.refresh')}
+          onClick={() => {
+            load()
+            loadSessions()
+            void loadInvites()
+            loadTokens()
+          }}
+        >
+          <RotateCw size={16} />
+        </button>
         <button className="btn" onClick={create}>
           <UserPlus size={16} />
           {t('admin.create')}
@@ -829,10 +869,13 @@ export function AdminUsersPage() {
                       if (u.disabled) parts.push(<span key="d" className="state-danger">{t(isPendingSSO(u) ? 'admin.detail.statusPending' : 'admin.detail.statusDisabled')}</span>)
                       if (u.open_sessions > 0) parts.push(t('admin.openSessions', { n: u.open_sessions }))
                       if (u.totp) parts.push(t('admin.twoStep'))
-                      // (Single sign-on: as whom at the provider; with no password, its only way in.)
+                      // (Single sign-on: as whom at the provider; consider active local_login policy.)
+                      const pwAllowed = userPasswordAllowed(u, boot?.local_login)
                       if (u.sso?.length) {
                         const i = u.sso[0]
-                        parts.push(t(u.has_password ? 'admin.ssoLinked' : 'admin.ssoOnly', { who: i.username_hint || i.email || i.subject }))
+                        parts.push(t(pwAllowed ? 'admin.ssoLinked' : 'admin.ssoOnly', { who: i.username_hint || i.email || i.subject }))
+                      } else if (!pwAllowed) {
+                        parts.push(<span key="pw-off" className="state-danger">{t('admin.state.passwordDisabled')}</span>)
                       }
                       parts.push(t('admin.createdAt', { when: whenText(u.created_at) }))
                       return <span className="row-sub">{parts.flatMap((x, i) => (i ? [' · ', x] : [x]))}</span>
@@ -1100,6 +1143,18 @@ function InvitesPanel({
   onRevoke: (inv: AdminInvite) => void
 }) {
   const creatorOf = (inv: AdminInvite) => inv.created_by_display_name || inv.created_by_username || '—'
+  const usedSummary = (inv: AdminInvite) => {
+    if (inv.status !== 'used' || (!inv.used_by_username && !inv.used_at)) return null
+    if (inv.used_by_username && inv.used_at) return `${inv.used_by_username} · ${whenText(inv.used_at)}`
+    return inv.used_by_username || whenText(inv.used_at ?? 0)
+  }
+  const usedTitle = (inv: AdminInvite) => {
+    if (inv.status !== 'used' || (!inv.used_by_username && !inv.used_at)) return undefined
+    const parts: string[] = []
+    if (inv.used_by_username) parts.push(inv.used_by_username)
+    if (inv.used_at) parts.push(formatDateTime(inv.used_at * 1000))
+    return parts.join(' · ')
+  }
   const statusLabel = (st: AdminInvite['status']) => t(`admin.invites.status.${st}` as const)
   const sliced = invites ? sliceInvites(invites, showAll, visibleCount) : null
   const shown = sliced?.items ?? []
@@ -1112,6 +1167,10 @@ function InvitesPanel({
         <h2 id="admin-invites-title">{t('admin.invites.title')}</h2>
         {countBadge && <span className="desk-n">{countBadge}</span>}
         <div className="spacer" />
+        <button type="button" className={desk ? 'btn desk-btn' : 'btn'} onClick={onRetry}>
+          <RotateCw size={15} />
+          {t('admin.sessions.refresh')}
+        </button>
         <button
           type="button"
           className={desk ? 'btn desk-btn' : 'btn'}
@@ -1146,11 +1205,14 @@ function InvitesPanel({
                 <th className="admin-col-when">{t('admin.invites.col.created')}</th>
                 <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
                 <th className="admin-col-status">{t('admin.invites.col.status')}</th>
+                {showAll && <th className="admin-col-used">{t('admin.invites.col.usedBy')}</th>}
                 <th className="admin-col-action">{t('admin.invites.col.action')}</th>
               </tr>
             </thead>
             <tbody>
-              {shown.map((inv) => (
+              {shown.map((inv) => {
+                const used = usedSummary(inv)
+                return (
                 <tr key={inv.id}>
                   <td>
                     <span className={'desk-ellipsis' + (inv.note ? '' : ' desk-dim')} title={inv.note || undefined}>
@@ -1164,6 +1226,15 @@ function InvitesPanel({
                   <td className="tnum desk-dim" title={formatDateTime(inv.created_at * 1000)}>{whenText(inv.created_at)}</td>
                   <td className="tnum desk-dim" title={formatDateTime(inv.expires_at * 1000)}>{shortDateTime(inv.expires_at)}</td>
                   <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
+                  {showAll && (
+                    <td className={used ? undefined : 'desk-dim'}>
+                      {used ? (
+                        <span className="desk-ellipsis" title={usedTitle(inv)}>{used}</span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  )}
                   <td className="admin-col-action">
                     {inv.status === 'unused' ? (
                       <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
@@ -1174,7 +1245,8 @@ function InvitesPanel({
                     )}
                   </td>
                 </tr>
-              ))}
+                )
+              })}
             </tbody>
           </table>
           {hasMore && (
@@ -1196,11 +1268,14 @@ function InvitesPanel({
                 <th className="admin-col-when">{t('admin.invites.col.created')}</th>
                 <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
                 <th className="admin-col-status">{t('admin.invites.col.status')}</th>
+                {showAll && <th className="admin-col-used">{t('admin.invites.col.usedBy')}</th>}
                 <th className="admin-col-action">{t('admin.invites.col.action')}</th>
               </tr>
             </thead>
             <tbody>
-              {shown.map((inv) => (
+              {shown.map((inv) => {
+                const used = usedSummary(inv)
+                return (
                 <tr key={inv.id}>
                   <td className={inv.note ? undefined : 'desk-dim'} title={inv.note || undefined}>
                     {inv.note || t('admin.invites.noNote')}
@@ -1212,6 +1287,11 @@ function InvitesPanel({
                   <td className="tnum desk-dim" title={formatDateTime(inv.created_at * 1000)}>{whenText(inv.created_at)}</td>
                   <td className="tnum desk-dim" title={formatDateTime(inv.expires_at * 1000)}>{shortDateTime(inv.expires_at)}</td>
                   <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
+                  {showAll && (
+                    <td className={used ? undefined : 'desk-dim'} title={usedTitle(inv)}>
+                      {used || '—'}
+                    </td>
+                  )}
                   <td className="admin-col-action">
                     {inv.status === 'unused' ? (
                       <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
@@ -1222,11 +1302,14 @@ function InvitesPanel({
                     )}
                   </td>
                 </tr>
-              ))}
+                )
+              })}
             </tbody>
           </table>
           <ul className="admin-cards" aria-label={t('admin.invites.title')}>
-            {shown.map((inv) => (
+            {shown.map((inv) => {
+              const used = usedSummary(inv)
+              return (
               <li className="admin-card" key={inv.id}>
                 <div className="admin-card-top">
                   <span className={'admin-card-title' + (inv.note ? '' : ' desk-dim')}>{inv.note || t('admin.invites.noNote')}</span>
@@ -1249,6 +1332,12 @@ function InvitesPanel({
                     <dt>{t('admin.invites.col.expires')}</dt>
                     <dd className="tnum">{shortDateTime(inv.expires_at)}</dd>
                   </div>
+                  {used && (
+                    <div>
+                      <dt>{t('admin.invites.col.usedBy')}</dt>
+                      <dd title={usedTitle(inv)}>{used}</dd>
+                    </div>
+                  )}
                 </dl>
                 {inv.status === 'unused' && (
                   <div className="admin-card-actions">
@@ -1258,7 +1347,8 @@ function InvitesPanel({
                   </div>
                 )}
               </li>
-            ))}
+              )
+            })}
           </ul>
           {hasMore && (
             <div className="admin-more">
@@ -1298,6 +1388,10 @@ function TokensPanel({
         <h2 id="admin-tokens-title">{t('admin.tokens.title')}</h2>
         {tokens && <span className="desk-n tnum">{shown.length}</span>}
         <div className="spacer" />
+        <button type="button" className={desk ? 'btn desk-btn' : 'btn'} onClick={onRetry}>
+          <RotateCw size={15} />
+          {t('admin.sessions.refresh')}
+        </button>
         <button
           type="button"
           className={desk ? 'btn desk-btn' : 'btn'}
@@ -1442,7 +1536,11 @@ function TokensPanel({
 }
 
 function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?: () => void }) {
-  const [role, setRole] = useState<'member' | 'admin'>('member')
+  const { boot } = useSession()
+  const localLogin = boot?.local_login ?? 'all'
+  const localOff = localLogin === 'off'
+  const adminsOnly = localLogin === 'admins'
+  const [role, setRole] = useState<'member' | 'admin'>(adminsOnly ? 'admin' : 'member')
   const [note, setNote] = useState('')
   const [ttl, setTtl] = useState(72)
   const [link, setLink] = useState<{ url: string; expires_at: number } | null>(null)
@@ -1450,8 +1548,9 @@ function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?:
   const [busy, setBusy] = useState(false)
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || localOff) return
     setBusy(true)
+    setError('')
     try {
       setLink(await api('POST', '/api/admin/invites', { role, note, ttl_hours: ttl }))
       onCreated?.()
@@ -1472,18 +1571,20 @@ function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?:
         </>
       ) : (
         <form className="form" onSubmit={submit}>
+          {localOff && <p className="hint" role="note">{t('admin.localLoginOffHint')}</p>}
           <div className="field">
             <span className="field-label" id="inv-role">{t('admin.inviteRole')}</span>
             <div className="seg" role="group" aria-labelledby="inv-role">
-              <button type="button" aria-pressed={role === 'member'} onClick={() => setRole('member')}>{t('admin.roleMember')}</button>
-              <button type="button" aria-pressed={role === 'admin'} onClick={() => setRole('admin')}>{t('admin.roleAdmin')}</button>
+              <button type="button" aria-pressed={role === 'member'} disabled={localOff || adminsOnly} onClick={() => setRole('member')}>{t('admin.roleMember')}</button>
+              <button type="button" aria-pressed={role === 'admin'} disabled={localOff} onClick={() => setRole('admin')}>{t('admin.roleAdmin')}</button>
             </div>
+            {adminsOnly && <span className="hint">{t('admin.localLoginAdminsHint')}</span>}
           </div>
           <Field label={t('admin.inviteNote')} htmlFor="inv-note" optional hint={t('admin.inviteNoteHint')}>
-            <input id="inv-note" className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+            <input id="inv-note" className="input" maxLength={120} disabled={localOff} value={note} onChange={(e) => setNote(e.target.value)} />
           </Field>
           <Field label={t('admin.inviteTtl')} htmlFor="inv-ttl">
-            <select id="inv-ttl" className="select" value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
+            <select id="inv-ttl" className="select" disabled={localOff} value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
               <option value={24}>{t('admin.inviteHours', { n: 24 })}</option>
               <option value={72}>{t('admin.inviteDays', { n: 3 })}</option>
               <option value={168}>{t('admin.inviteDays', { n: 7 })}</option>
@@ -1492,7 +1593,7 @@ function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?:
           {error && <p className="err" role="alert">{error}</p>}
           <div className="dialog-actions">
             <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
-            <button className="btn btn-primary" disabled={busy}>{t('admin.inviteCreate')}</button>
+            <button className="btn btn-primary" disabled={busy || localOff}>{t('admin.inviteCreate')}</button>
           </div>
         </form>
       )}
@@ -1510,9 +1611,13 @@ function newPassword(): string {
 // first password (shown once afterwards, to hand over) which the user
 // replaces at the first sign-in unless that is turned off.
 function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+  const { boot } = useSession()
+  const localLogin = boot?.local_login ?? 'all'
+  const localOff = localLogin === 'off'
+  const adminsOnly = localLogin === 'admins'
   const [username, setUsername] = useState('')
   const [name, setName] = useState('')
-  const [role, setRole] = useState<'member' | 'admin'>('member')
+  const [role, setRole] = useState<'member' | 'admin'>(adminsOnly ? 'admin' : 'member')
   const [pw, setPw] = useState(newPassword)
   const [mustChange, setMustChange] = useState(true)
   const [done, setDone] = useState<{ username: string; password: string } | null>(null)
@@ -1520,7 +1625,7 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
   const [busy, setBusy] = useState(false)
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || localOff) return
     setBusy(true)
     setError(null)
     try {
@@ -1549,40 +1654,127 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
     <Dialog title={t('admin.create')} onClose={onClose} busy={busy} guard={!!username.trim() || !!name.trim()} icon={<UserPlus size={18} />}>
       <form className="form" onSubmit={submit} noValidate>
         <p className="lead">{t('admin.createLead')}</p>
+        {localOff && <p className="hint" role="note">{t('admin.localLoginOffHint')}</p>}
         <Field label={t('login.username')} htmlFor="cu-user" hint={t('admin.usernameHint')} error={fe('username')}>
-          <input id="cu-user" className="input" value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="off" required aria-invalid={!!fe('username')} />
+          <input id="cu-user" className="input" disabled={localOff} value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="off" required aria-invalid={!!fe('username')} />
         </Field>
         <Field label={t('setup.displayName')} htmlFor="cu-name" optional>
-          <input id="cu-name" className="input" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+          <input id="cu-name" className="input" disabled={localOff} value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
         </Field>
         <div className="field">
           <span className="field-label" id="cu-role">{t('admin.inviteRole')}</span>
           <div className="seg" role="group" aria-labelledby="cu-role">
-            <button type="button" aria-pressed={role === 'member'} onClick={() => setRole('member')}>{t('admin.roleMember')}</button>
-            <button type="button" aria-pressed={role === 'admin'} onClick={() => setRole('admin')}>{t('admin.roleAdmin')}</button>
+            <button type="button" aria-pressed={role === 'member'} disabled={localOff || adminsOnly} onClick={() => setRole('member')}>{t('admin.roleMember')}</button>
+            <button type="button" aria-pressed={role === 'admin'} disabled={localOff} onClick={() => setRole('admin')}>{t('admin.roleAdmin')}</button>
           </div>
+          {adminsOnly && <span className="hint">{t('admin.localLoginAdminsHint')}</span>}
         </div>
         <Field label={t('admin.firstPassword')} htmlFor="cu-pw" hint={t('admin.firstPasswordHint')} error={fe('password')}>
           <div className="input-row">
-            <input id="cu-pw" className="input mono" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('password')} />
-            <button type="button" className="btn" onClick={() => setPw(newPassword())}>{t('admin.generate')}</button>
+            <input id="cu-pw" className="input mono" disabled={localOff} value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('password')} />
+            <button type="button" className="btn" disabled={localOff} onClick={() => setPw(newPassword())}>{t('admin.generate')}</button>
           </div>
         </Field>
         <label className="check">
-          <input type="checkbox" checked={mustChange} onChange={(e) => setMustChange(e.target.checked)} />
+          <input type="checkbox" disabled={localOff} checked={mustChange} onChange={(e) => setMustChange(e.target.checked)} />
           <span>{t('admin.mustChange')}</span>
         </label>
         {error && !error.field && <p className="err" role="alert">{error.text}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || !username.trim() || !pw}>{t('admin.createSubmit')}</button>
+          <button className="btn btn-primary" disabled={busy || localOff || !username.trim() || !pw}>{t('admin.createSubmit')}</button>
         </div>
       </form>
     </Dialog>
   )
 }
 
-function ResetDialog({ user, onClose, onDone }: { user: AdminUser; onClose: () => void; onDone?: () => void }) {
+function UserAccessImpactList({ user, fallbackTokens }: { user: AdminUser; fallbackTokens?: number }) {
+  const [detail, setDetail] = useState<AdminUserDetail | null>(null)
+  useEffect(() => {
+    let alive = true
+    api<AdminUserDetail>('GET', '/api/admin/users/' + user.id)
+      .then((d) => {
+        if (alive) setDetail(d)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [user.id])
+
+  const sessionsN = detail?.open_sessions ?? user.open_sessions
+  const tokensN = detail?.active_tokens ?? fallbackTokens
+  const loginsN = detail?.active_logins
+  const forwardsN = detail?.open_forwards
+  const codeN = detail?.open_code
+
+  return (
+    <ul className="admin-impact-list">
+      <li>{loginsN !== undefined ? t('admin.impact.loginsCount', { n: loginsN }) : t('admin.impact.logins')}</li>
+      <li>{t('admin.impact.sessionsCount', { n: sessionsN })}</li>
+      <li>
+        {forwardsN !== undefined || codeN !== undefined
+          ? t('admin.impact.forwardsCodeCount', { forwards: forwardsN ?? 0, code: codeN ?? 0 })
+          : t('admin.impact.forwardsCode')}
+      </li>
+      <li>{tokensN !== undefined ? t('admin.impact.tokensCount', { n: tokensN }) : t('admin.impact.tokens')}</li>
+    </ul>
+  )
+}
+
+function DisableUserDialog({
+  user,
+  fallbackTokens,
+  onClose,
+  onDone,
+}: {
+  user: AdminUser
+  fallbackTokens?: number
+  onClose: () => void
+  onDone: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const submit = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await api('PUT', '/api/admin/users/' + user.id, { disabled: true })
+      onDone()
+      onClose()
+    } catch (err) {
+      setError(errorText(err))
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog title={t('admin.disable')} onClose={() => !busy && onClose()} busy={busy} icon={<UserX size={18} />} tone="danger">
+      <p className="lead">{t('admin.disableConfirm', { name: user.display_name || user.username })}</p>
+      <UserAccessImpactList user={user} fallbackTokens={fallbackTokens} />
+      {error && <p className="err" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
+        <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void submit()}>
+          {busy ? t('common.processing') : t('admin.disable')}
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
+function ResetDialog({
+  user,
+  fallbackTokens,
+  onClose,
+  onDone,
+}: {
+  user: AdminUser
+  fallbackTokens?: number
+  onClose: () => void
+  onDone?: () => void
+}) {
   const toast = useToast()
   const [pw, setPw] = useState('')
   const [mustChange, setMustChange] = useState(true)
@@ -1606,6 +1798,7 @@ function ResetDialog({ user, onClose, onDone }: { user: AdminUser; onClose: () =
     <Dialog title={t('admin.resetPassword')} onClose={onClose} busy={busy} guard={!!pw} icon={<KeyRound size={18} />}>
       <form className="form" onSubmit={submit}>
         <p className="lead">{t('admin.resetPasswordBody', { name: user.display_name || user.username })}</p>
+        <UserAccessImpactList user={user} fallbackTokens={fallbackTokens} />
         <Field label={t('settings.newPassword')} htmlFor="rp-pw" hint={t('setup.passwordHint')} error={error}>
           <input id="rp-pw" className="input" type="password" autoComplete="new-password" minLength={8} value={pw} onChange={(e) => setPw(e.target.value)} required />
         </Field>

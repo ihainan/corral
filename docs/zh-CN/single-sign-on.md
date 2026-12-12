@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/single-sign-on.md sha256:9f541f4e5111 -->
+<!-- i18n-source: docs/single-sign-on.md sha256:96ef9ef9c495 -->
 [English](../single-sign-on.md) | **简体中文**
 
 # 单点登录
@@ -18,7 +18,8 @@ Corral 支持对接任意标准 OpenID Connect 身份提供商（Keycloak、Auth
   - 当设置了 `CORRAL_OIDC_ADMIN_GROUPS` 时，每次单点登录都会依据用户组成员关系决定管理员权限（若用户移出这些组则会撤销其管理员身份，但不会降级最后一位管理员）。已在 Corral 中停用的账户无论身份提供商状态如何均无法登录。单点登录会跳过 Corral 自身的两步验证（TOTP），因为多因素认证已由身份提供商负责；同一账户使用本地密码登录时仍会要求两步验证。
 - **退出登录。** Corral 支持 OpenID Connect **后端通道登出（back-channel logout）**。在身份提供商处注册 `https://<你的-corral>/api/auth/oidc/backchannel` 后，当用户在身份提供商登出或管理员终止其会话时，Corral 会终止由单点登录创建的会话（保留本地密码创建的会话）。启用 `CORRAL_OIDC_END_SESSION=true` 后，从 Corral 退出登录时若身份提供商声明了 `end_session_endpoint`，还会跳转至该端点完成登出。
 - **多域名。** 通过 `CORRAL_PUBLIC_URL` 与 `CORRAL_EXTRA_URLS` 配置的每个来源都在各自域名下独立完成登录。请将每个来源对应的 `https://<来源>/api/auth/oidc/callback` 注册为有效回调 URI（如启用 `end_session`，还需将 `https://<来源>/login` 注册为登出后回调 URI）。端口转发与 VS Code 仍统一经由 `CORRAL_PUBLIC_URL` 鉴权。
-- **保留应急恢复入口。** 设置 `CORRAL_LOCAL_LOGIN=off` 会对所有人（包括管理员）禁用本地密码登录；若身份提供商不可达或配置有误，将无人能够登录。设置 `CORRAL_LOCAL_LOGIN=admins` 可为管理员保留本地密码登录作为兜底。每个浏览器会话都会记录创建方式（`password` 或 `oidc`）：收紧 `CORRAL_LOCAL_LOGIN` 或取消管理员身份会立即使此前签发的密码会话失效，同时保持单点登录会话有效。
+- **保留应急恢复入口与首次初始化。** 设置 `CORRAL_LOCAL_LOGIN=off` 会对所有人（包括管理员）禁用本地密码登录；若身份提供商不可达或配置有误，将无人能够登录。首次部署即启用 `CORRAL_LOCAL_LOGIN=off` 时，一次性初始化链接会引导通过单点登录创建首个管理员账户（`POST /api/setup/oidc`），避免创建出无法登录的密码账户。设置 `CORRAL_LOCAL_LOGIN=admins` 可为管理员保留本地密码登录作为兜底；此时仅允许为可以使用密码登录的角色创建密码账户或邀请链接（且针对已禁角色的旧邀请也无法兑换）。每个浏览器会话都会记录创建方式（`password` 或 `oidc`）：收紧 `CORRAL_LOCAL_LOGIN` 或取消管理员身份会立即使此前签发的密码会话失效，同时保持单点登录会话有效。
+- **故障排查。** 每次单点登录或账户关联失败时，Corral 会在服务端记录包含底层原因的警告日志，并在**管理 → 系统设置**页面展示最近一次失败原因与脱敏详情，同时浏览器跳转参数仍仅携带固定原因码。所有 `auth.sso.*` 事件均归入审计日志及 CSV 导出的**账户与权限**分类。
 
 ## 环境变量
 

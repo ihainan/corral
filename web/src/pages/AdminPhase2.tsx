@@ -604,6 +604,7 @@ export function UserDetailAside({
   canDelete?: boolean
   refreshKey: number
 }) {
+  const { boot } = useSession()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
   const [failed, setFailed] = useState(false)
 
@@ -662,7 +663,7 @@ export function UserDetailAside({
           <dl className="desk-aside-list">
             <div>
               <dt>{t('admin.detail.loginMethods')}</dt>
-              <dd>{userAuthMethodsText(d)}</dd>
+              <dd>{userAuthMethodsText(d, boot?.local_login)}</dd>
             </div>
             {!!d.sso?.length && (
               <div>
@@ -796,7 +797,7 @@ export function UserDetailAside({
 // from desktop/tablet landscape via the aside's "Full page" button.
 
 export function AdminUserDetailPage({ id }: { id: number }) {
-  const { me } = useSession()
+  const { me, boot } = useSession()
   const toast = useToast()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
   const [notFound, setNotFound] = useState(false)
@@ -906,7 +907,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
               </div>
               <div>
                 <dt>{t('admin.detail.loginMethods')}</dt>
-                <dd>{userAuthMethodsText(detail)}</dd>
+                <dd>{userAuthMethodsText(detail, boot?.local_login)}</dd>
               </div>
               <div>
                 <dt>{t('admin.detail.twoStep')}</dt>

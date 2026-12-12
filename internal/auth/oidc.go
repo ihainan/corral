@@ -128,6 +128,7 @@ type ssoFlow struct {
 	next      string
 	linkUser  int64  // linking: the account that asked
 	linkLogin string // linking: its login (it must still be signed in)
+	setup     bool   // initial setup: create the first administrator via SSO
 	expires   time.Time
 }
 
@@ -212,6 +213,17 @@ func random32() string {
 // must bring back (the sign-in is bound to it: one begun in another browser
 // is not finished in this one).
 func (o *OIDC) Begin(ctx context.Context, origin, next string, linkUser int64, linkLogin string) (authURL, cookie string, err error) {
+	return o.begin(ctx, origin, next, linkUser, linkLogin, false)
+}
+
+// BeginSetup starts an initial-setup sign-in that creates the first
+// administrator account via single sign-on (after the caller verified the
+// one-time setup token).
+func (o *OIDC) BeginSetup(ctx context.Context, origin string) (authURL, cookie string, err error) {
+	return o.begin(ctx, origin, "/", 0, "", true)
+}
+
+func (o *OIDC) begin(ctx context.Context, origin, next string, linkUser int64, linkLogin string, setup bool) (authURL, cookie string, err error) {
 	if err := o.ready(ctx); err != nil {
 		return "", "", err
 	}
@@ -231,7 +243,7 @@ func (o *OIDC) Begin(ctx context.Context, origin, next string, linkUser int64, l
 		return "", "", ssoErr(ReasonBusy, nil)
 	}
 	o.flows[state] = &ssoFlow{verifier: verifier, nonce: nonce, bound: sha256.Sum256([]byte(cookie)), origin: origin, next: next,
-		linkUser: linkUser, linkLogin: linkLogin, expires: now.Add(flowTTL)}
+		linkUser: linkUser, linkLogin: linkLogin, setup: setup, expires: now.Add(flowTTL)}
 	o.mu.Unlock()
 	return o.oauth(origin).AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce)), cookie, nil
 }
@@ -249,6 +261,7 @@ type Claimed struct {
 	Next                  string
 	LinkUser              int64
 	LinkLogin             string
+	Setup                 bool
 }
 
 // Finish ends a sign-in the provider sent back to origin: state and code as
@@ -269,7 +282,7 @@ func (o *OIDC) finish(ctx context.Context, origin, state, code, cookie string) (
 	if f == nil || state == "" {
 		return nil, ssoErr(ReasonFlow, nil)
 	}
-	base := &Claimed{Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin}
+	base := &Claimed{Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin, Setup: f.setup}
 	if o.now().After(f.expires) || f.origin != origin {
 		return base, ssoErr(ReasonFlow, nil)
 	}
@@ -313,7 +326,7 @@ func (o *OIDC) finish(ctx context.Context, origin, state, code, cookie string) (
 	// "accounts.google.com" for "https://accounts.google.com" — one person, one identity.)
 	emailVerified, _ := claims["email_verified"].(bool)
 	c := &Claimed{Issuer: o.cfg.Issuer, Subject: idt.Subject, Sid: str(claims["sid"]), IssuedAt: idt.IssuedAt, Username: str(claims["preferred_username"]),
-		Email: str(claims["email"]), Name: str(claims["name"]), EmailVerified: emailVerified, Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin}
+		Email: str(claims["email"]), Name: str(claims["name"]), EmailVerified: emailVerified, Next: f.next, LinkUser: f.linkUser, LinkLogin: f.linkLogin, Setup: f.setup}
 	groups, found := claimAt(claims, o.cfg.GroupsClaim)
 	if !found && (len(o.cfg.Allowed) > 0 || len(o.cfg.Admins) > 0) && o.userinfo {
 		// (Not in the ID token: the provider asked, by the access token this once.
@@ -513,6 +526,31 @@ func (o *OIDC) SignIn(ctx context.Context, c *Claimed) (*SignedIn, error) {
 	_ = o.st.TouchIdentity(ctx, id)
 	out.User, out.RoleWas = u, u.Role
 	return out, nil
+}
+
+// CompleteSetup creates the very first administrator account bound to the
+// single sign-on identity c (for deployments with CORRAL_LOCAL_LOGIN=off).
+func (o *OIDC) CompleteSetup(ctx context.Context, c *Claimed) (*SignedIn, error) {
+	if len(o.cfg.Allowed) > 0 && !inAny(c.Groups, o.cfg.Allowed) {
+		return nil, ssoErr(ReasonNotAllowed, nil)
+	}
+	if len(o.cfg.AllowedEmailDomains) > 0 && !emailDomainAllowed(c.Email, c.EmailVerified, o.cfg.AllowedEmailDomains) {
+		return nil, ssoErr(ReasonNotAllowed, nil)
+	}
+	id := &store.OIDCIdentity{Issuer: c.Issuer, Subject: c.Subject, UsernameHint: limit(c.Username, 128), Email: limit(c.Email, 254), Name: limit(c.Name, 128)}
+	display := c.Name
+	if display == "" {
+		display = c.Username
+	}
+	u, err := o.st.CreateFirstSSOAdmin(ctx, id, SuggestUsername(c.Username, c.Email, c.Subject), limit(display, 64))
+	if errors.Is(err, store.ErrAlreadySetup) {
+		return nil, ssoErr(ReasonFlow, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	o.svc.ClearSetupToken()
+	return &SignedIn{User: u, Created: true, RoleWas: store.RoleAdmin}, nil
 }
 
 // SyncRole gives the account its groups' role (in.WantRole), now its login

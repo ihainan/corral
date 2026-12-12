@@ -23,7 +23,8 @@ import {
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
 } from '../api'
-import { getLang, t } from '../i18n'
+import { formatDateTime, getLang, t } from '../i18n'
+import { ssoErrorText } from './Auth'
 import { PhoneBack, useSession } from '../app'
 import { Dialog, LoadError, useToast } from '../components/ui'
 import { Seg, Setting, Switch } from '../components/SettingsControls'
@@ -157,6 +158,24 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
           <dd>{corraldText}</dd>
         </div>
       </dl>
+      {status.sso_last_failure && (
+        <div className="admin-sys-sso-fail" role="status">
+          <div className="admin-sys-sso-fail-head">
+            <span className="admin-sys-sso-fail-title">{t('admin.sysSettings.status.ssoLastFailure')}</span>
+            <span className="tnum desk-dim" title={formatDateTime(status.sso_last_failure.at * 1000)}>
+              {whenText(status.sso_last_failure.at)}
+            </span>
+          </div>
+          <p className="admin-sys-sso-fail-reason">
+            {ssoErrorText(status.sso_last_failure.reason)}
+            {' · '}
+            <code className="mono">{status.sso_last_failure.reason}</code>
+          </p>
+          {status.sso_last_failure.detail && (
+            <p className="admin-sys-sso-fail-detail mono">{status.sso_last_failure.detail}</p>
+          )}
+        </div>
+      )}
     </section>
   )
 }
@@ -1192,11 +1211,13 @@ export function AdminSystemSettingsPage() {
   const handleAuxFetchModels = async (val: {
     baseUrl: string
     apiKey: string
+    clearKey?: boolean
     signal?: AbortSignal
   }): Promise<string[]> => {
-    const payload: { base_url?: string; api_key?: string } = {}
+    const payload: { base_url?: string; api_key?: string; clear_key?: boolean } = {}
     if (!auxUrlItem?.locked && val.baseUrl) payload.base_url = val.baseUrl
     if (!auxKeyItem?.locked && val.apiKey) payload.api_key = val.apiKey
+    else if (!auxKeyItem?.locked && val.clearKey) payload.clear_key = true
     const res = await api<{ models: { id: string }[] }>(
       'POST',
       '/api/admin/settings/aux-llm/models',
@@ -1238,11 +1259,13 @@ export function AdminSystemSettingsPage() {
   const handleSpeechFetchModels = async (val: {
     baseUrl: string
     apiKey: string
+    clearKey?: boolean
     signal?: AbortSignal
   }): Promise<string[]> => {
-    const payload: { base_url?: string; api_key?: string } = {}
+    const payload: { base_url?: string; api_key?: string; clear_key?: boolean } = {}
     if (!speechUrlItem?.locked && val.baseUrl) payload.base_url = val.baseUrl
     if (!speechKeyItem?.locked && val.apiKey) payload.api_key = val.apiKey
+    else if (!speechKeyItem?.locked && val.clearKey) payload.clear_key = true
     const res = await api<{ models: { id: string }[] }>(
       'POST',
       '/api/admin/settings/speech/models',

@@ -155,7 +155,13 @@ Serve Corral behind an HTTPS reverse proxy (or `tailscale serve`) that forwards 
 
 ## Configuration
 
-Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) are required. Additional deployment options—including network allow/deny lists (`CORRAL_ALLOWED_NETWORKS`), OIDC SSO (`CORRAL_OIDC_*`), forwarded ports (`CORRAL_FORWARD_DOMAIN`), auxiliary LLM (`CORRAL_AUX_LLM_*`), and server-side speech recognition (`CORRAL_SPEECH_*`)—are configured through environment variables or **Admin → System Settings** (environment variables take precedence and lock the matching UI controls).
+Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) are required. Other options are split between deployment-only environment variables (which require restarting the gateway) and runtime settings under **Admin → System Settings** (where setting the matching environment variable takes precedence and locks the UI control):
+
+| Scope | Examples | Where to configure | Locked by env var |
+|---|---|---|---|
+| Deployment-only (restart required) | `CORRAL_PUBLIC_URL`, `CORRAL_EXTRA_URLS`, `CORRAL_MASTER_KEY`, `CORRAL_TRUSTED_PROXIES`, network allow/deny lists (`CORRAL_ALLOWED_NETWORKS`, `CORRAL_DENIED_NETWORKS`), OIDC SSO (`CORRAL_OIDC_*`), `CORRAL_LOCAL_LOGIN`, port forwarding domain (`CORRAL_FORWARD_DOMAIN`) | Environment variables only | Always deployment-controlled |
+| Runtime settings (hot-reloaded) | Auxiliary LLM (`CORRAL_AUX_LLM_*`), speech recognition (`CORRAL_SPEECH_*`), session recording (`CORRAL_RECORDING*`), upload/session limits (`CORRAL_UPLOAD_MAX_MB`, `CORRAL_MAX_SESSIONS_PER_USER`, `CORRAL_SSH_MAX_SESSIONS`, `CORRAL_DETACH_TIMEOUT`), login timeouts (`CORRAL_LOGIN_IDLE_TIMEOUT`, `CORRAL_LOGIN_MAX_AGE`), default language (`CORRAL_DEFAULT_LANGUAGE`), `corrald` switch (`CORRAL_CORRALD_DISABLED`), webhook prefixes (`CORRAL_WEBHOOK_PREFIXES`), VS Code toggle (`CORRAL_CODE_SERVER`) | Environment variables or **Admin → System Settings** | Yes (matching env var locks UI; env-supplied API key also locks its paired base URL) |
+| Admin UI only (database-backed) | Personal access tokens switch, security policies (require two-step sign-in, forbid saved host passwords) | **Admin → System Settings** | No |
 
 See [Configuration](docs/configuration.md) for the complete reference.
 

@@ -870,6 +870,7 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		BaseURL    string `json:"base_url"`
 		Model      string `json:"model"`
 		APIKey     string `json:"api_key"`
+		ClearKey   bool   `json:"clear_key"`
 		Mode       string `json:"mode"`
 		TargetLang string `json:"target_lang"`
 	}
@@ -959,7 +960,7 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 	// (scheme, host, effective port, path, and query) matches the saved endpoint.
 	// If the admin changed the URL (e.g. /tenant-a/v1 -> /tenant-b/v1) without
 	// entering a key while a saved key exists, require re-entering the key.
-	if apiKey == "" {
+	if apiKey == "" && !b.ClearKey {
 		if snap.BaseURL != "" && sameNormalizedAuxURL(baseURL, snap.BaseURL) {
 			if snap.DecryptErr != nil {
 				s.internalError(w, r, snap.DecryptErr)
@@ -1125,8 +1126,9 @@ func (s *Server) fetchAuxModels(ctx context.Context, baseURL, apiKey string, adm
 // POST /api/admin/settings/aux-llm/models
 func (s *Server) apiAdminListAuxLLMModels(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+		APIKey   string `json:"api_key"`
+		ClearKey bool   `json:"clear_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {
@@ -1169,7 +1171,7 @@ func (s *Server) apiAdminListAuxLLMModels(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !b.ClearKey {
 		if snap.BaseURL != "" && sameNormalizedAuxURL(baseURL, snap.BaseURL) {
 			if snap.DecryptErr != nil {
 				s.internalError(w, r, snap.DecryptErr)
@@ -1198,8 +1200,9 @@ func (s *Server) apiAdminListAuxLLMModels(w http.ResponseWriter, r *http.Request
 // POST /api/me/translate/models
 func (s *Server) apiListUserTranslateModels(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+		APIKey   string `json:"api_key"`
+		ClearKey bool   `json:"clear_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &b); err != nil {

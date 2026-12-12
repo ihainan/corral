@@ -31,6 +31,8 @@ var (
 	ErrNoPassword = errors.New("this account has no password")
 	// ErrNoWayIn: the account's password may not be used to sign in (CORRAL_LOCAL_LOGIN).
 	ErrNoWayIn = errors.New("this account may not sign in with its password")
+	// ErrAlreadySetup: at least one account already exists.
+	ErrAlreadySetup = errors.New("setup is already complete")
 )
 
 const identityCols = `issuer, subject, user_id, username_hint, email, name, created_at, last_login_at`
@@ -124,6 +126,41 @@ func (s *Store) CreateSSOUserWith(ctx context.Context, id *OIDCIdentity, base, d
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrIdentityTaken
 		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.UserByID(ctx, uid)
+}
+
+// CreateFirstSSOAdmin atomically creates the first administrator account bound
+// to an OIDC identity when no users exist yet (used when CORRAL_LOCAL_LOGIN=off).
+// Returns ErrAlreadySetup if any user already exists.
+func (s *Store) CreateFirstSSOAdmin(ctx context.Context, id *OIDCIdentity, base, displayName string) (*User, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count > 0 {
+		return nil, ErrAlreadySetup
+	}
+	now := s.unix()
+	name := trimTo(base, 32)
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO users (username, display_name, password_hash, role, disabled, created_at, password_changed_at, must_change_password) VALUES (?, ?, '', ?, 0, ?, ?, 0)`,
+		name, displayName, RoleAdmin, now, now)
+	if err != nil {
+		return nil, err
+	}
+	uid, _ := res.LastInsertId()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_identities (`+identityCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.Issuer, id.Subject, uid, id.UsernameHint, id.Email, id.Name, now, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
