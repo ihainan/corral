@@ -196,9 +196,10 @@ type hostCheck struct {
 	SharedAccount   bool                    `json:"shared_account,omitempty"`
 	LoginTested     bool                    `json:"login_tested"`
 	Open            bool                    `json:"open,omitempty"`
-	Installed       string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
-	Switched        bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
-	Host            *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
+	Installed       string                  `json:"installed,omitempty"`  // (install-key: "added" or "present")
+	Switched        bool                    `json:"switched,omitempty"`   // (install-key with switch_to_key: host updated to key auth)
+	Host            *store.Host             `json:"host,omitempty"`       // (updated host when Switched is true)
+	Credential      *credentialView         `json:"credential,omitempty"` // (install-key with generate_key_name: newly generated key)
 	Capabilities    *store.HostCapabilities `json:"capabilities,omitempty"`
 	Diagnostics     *store.HostDiagnostics  `json:"diagnostics,omitempty"`
 	JumpHostID      int64                   `json:"jump_host_id,omitempty"`
@@ -335,7 +336,7 @@ func (c *recentTestCapsCache) take(bind recentTestCapsBinding) *store.HostCapabi
 // the one on record where the host is edited and its address, port and jump
 // host are as they were; else none (shown, not pinned). A problem with the
 // form is written as save would write it, and ok is false.
-func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody) (t sshx.Target, _ *store.Host, initialPinned *store.HostKey, initialEndpointSame bool, ok bool) {
+func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, b *hostCheckBody, allowDeferredKey bool) (t sshx.Target, _ *store.Host, initialPinned *store.HostKey, initialEndpointSame bool, ok bool) {
 	u := currentUser(r)
 	var h *store.Host
 	if b.ID != 0 {
@@ -352,7 +353,7 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			b.TmuxSocket = &cur
 		}
 	}
-	if err := s.validateHost(ctx, u, b.ID, &b.hostBody); err != nil {
+	if err := s.validateHostWithOptions(ctx, u, b.ID, &b.hostBody, allowDeferredKey); err != nil {
 		if !writeFieldError(w, err) {
 			s.internalError(w, r, err)
 		}
@@ -363,6 +364,9 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 	case store.AuthAsk:
 		t.ProbeOnly = true
 	case store.AuthKey:
+		if allowDeferredKey && b.CredentialID == nil {
+			break
+		}
 		_, sec, err := s.openCredential(ctx, u.ID, *b.CredentialID)
 		if err != nil {
 			if errors.Is(err, vault.ErrDecrypt) {
@@ -542,7 +546,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b)
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b, false)
 	if !ok {
 		return
 	}
@@ -743,6 +747,7 @@ type installKeyBody struct {
 	hostCheckBody
 	InstallPassword string `json:"install_password"`
 	SwitchToKey     bool   `json:"switch_to_key,omitempty"`
+	GenerateKeyName string `json:"generate_key_name,omitempty"`
 }
 
 // keyComment: what of a key's comment goes onto the host with it — letters,
@@ -874,23 +879,60 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody)
+	wantGen := b.GenerateKeyName != ""
+	genName := strings.TrimSpace(b.GenerateKeyName)
+	if wantGen {
+		if genName == "" || len([]rune(genName)) > 64 {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "required, at most 64 characters", map[string]string{"field": "name"})
+			return
+		}
+		if b.CredentialID != nil {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "choose a key", map[string]string{"field": "credential_id"})
+			return
+		}
+	}
+	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody, wantGen)
 	if !ok {
 		return
 	}
-	cred, err := s.store.Credential(ctx, u.ID, *b.CredentialID)
+	var line string
+	var genSec secret
+	var genPubLine, genFP string
+	var genMade bool
+	var genKey func() ([]byte, string, error)
+	if wantGen {
+		genKey = func() ([]byte, string, error) {
+			sec, pubLine, fp, gerr := generateEd25519Key(u.Username)
+			if gerr != nil {
+				return nil, "", gerr
+			}
+			l, _, _, lok := authorizedLine(pubLine)
+			if !lok {
+				return nil, "", errors.New("generated key has no valid public key")
+			}
+			genSec, genPubLine, genFP, genMade = sec, pubLine, fp, true
+			return []byte(sec.PrivateKey), l, nil
+		}
+	} else {
+		cred, err := s.store.Credential(ctx, u.ID, *b.CredentialID)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		var lok bool
+		line, _, _, lok = authorizedLine(cred.PublicKey)
+		if !lok {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "this key has no public key to put on the host", map[string]string{"field": "credential_id"})
+			return
+		}
+	}
+	c, err := s.installKey(ctx, form, t, b.InstallPassword, line, genKey)
 	if err != nil {
+		if ctx.Err() != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+			return
+		}
 		s.internalError(w, r, err)
-		return
-	}
-	line, _, _, ok := authorizedLine(cred.PublicKey)
-	if !ok {
-		writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "this key has no public key to put on the host", map[string]string{"field": "credential_id"})
-		return
-	}
-	c, err := s.installKey(ctx, form, t, b.InstallPassword, line)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
 	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
@@ -898,9 +940,30 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 	}
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
 	keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+	savedGenCred := false
 	if c.OK && b.SwitchToKey && b.ID != 0 {
+		var createdCredID int64
+		if wantGen && genMade {
+			var cerr error
+			createdCredID, cerr = s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
+			if cerr != nil {
+				s.internalError(w, r, cerr)
+				return
+			}
+			b.CredentialID = &createdCredID
+			savedGenCred = true
+		}
 		if !s.switchHostToKey(w, r, u, b.ID, &b.hostBody, acceptFP, keepCorrald, &c) {
+			if savedGenCred {
+				bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = s.store.DeleteCredential(bg, u.ID, createdCredID)
+				cancelBg()
+			}
 			return
+		}
+		if savedGenCred {
+			s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
+			c.Credential = &credentialView{ID: createdCredID, Name: genName, Kind: store.CredPrivateKey, PublicKey: genPubLine, Fingerprint: genFP, CreatedAt: time.Now().Unix()}
 		}
 	}
 	if c.OK && c.seenKey != nil && (b.ID == 0 || !c.Switched) {
@@ -958,6 +1021,15 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		} else {
 			issueToken()
 		}
+	}
+	if c.OK && wantGen && genMade && !savedGenCred {
+		createdCredID, cerr := s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
+		if cerr != nil {
+			s.internalError(w, r, cerr)
+			return
+		}
+		s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
+		c.Credential = &credentialView{ID: createdCredID, Name: genName, Kind: store.CredPrivateKey, PublicKey: genPubLine, Fingerprint: genFP, CreatedAt: time.Now().Unix()}
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && b.ID != 0 {
 		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
@@ -1121,7 +1193,7 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 // in with the key (checkDial) to see it take. Stage "install": the script
 // said why it did not (reason its word); "verify": put there, but signing in
 // with it did not work (reason as checkDial's).
-func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Target, password, line string) (hostCheck, error) {
+func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Target, password, line string, genKey func() (privKey []byte, line string, err error)) (hostCheck, error) {
 	pw := keyed
 	pw.PrivateKey, pw.Passphrase, pw.ProbeOnly = nil, nil, false
 	pw.Password = password
@@ -1152,6 +1224,14 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 		return c, cerr
 	}
 	defer res.Client.Close()
+	if genKey != nil {
+		privKey, genLine, gerr := genKey()
+		if gerr != nil {
+			return hostCheck{}, gerr
+		}
+		keyed.PrivateKey = privKey
+		line = genLine
+	}
 	nonce := installNonce()
 	ectx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	out, err := sshx.Exec(ectx, res.Client, installKeyCommand(nonce), 64<<10, sshx.ExecOptions{Stdin: strings.NewReader(line + "\n"), Interactive: true, AwaitSlot: 2 * time.Second})

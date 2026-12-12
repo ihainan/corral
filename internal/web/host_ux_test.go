@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -1124,4 +1125,183 @@ func TestConditionalHostKeyWritePreventsCrossEndpointPin(t *testing.T) {
 	if err != nil || cur.Fingerprint != kB.Fingerprint {
 		t.Fatalf("expected kB untouched after stale trustHostKey, got %+v err=%v", cur, err)
 	}
+}
+
+// Live-test fix #3: generating and installing a new SSH key with a password
+// must verify the host fingerprint BEFORE persisting any new key credential,
+// so cancelling fingerprint confirmation (or hitting auth/install/version
+// errors) leaves zero orphan keys and never touches existing user keys.
+func TestInstallKeyGenerateDefersKeyCreationUntilFingerprintConfirmed(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	srv.AcceptKeysFrom(filepath.Join(home, ".ssh", "authorized_keys"))
+	shellExec := testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") })
+	execFail := false
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if execFail && strings.HasPrefix(cmd, "sh -c ") {
+			return func(ch ssh.Channel) { ch.Close() }
+		}
+		return shellExec(cmd)
+	})
+	wantFP := ssh.FingerprintSHA256(srv.HostKey)
+
+	// Seed one existing user key to verify it is never deleted on cancel or failure.
+	kr := alice.do("POST", "/api/credentials", map[string]any{
+		"name": "existing-key",
+		"mode": "generate",
+	})
+	mustStatus(t, kr, http.StatusCreated, "seed existing key")
+	existingID := int64(kr.json()["id"].(float64))
+
+	listKeyNames := func(t *testing.T) []string {
+		t.Helper()
+		r := alice.do("GET", "/api/credentials", nil)
+		mustStatus(t, r, http.StatusOK, "list credentials")
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(r.Body), &rows); err != nil {
+			t.Fatalf("decode credentials: %v", err)
+		}
+		out := make([]string, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, row["name"].(string))
+		}
+		return out
+	}
+
+	t.Run("cancel on first-use fingerprint leaves no new key and preserves existing key", func(t *testing.T) {
+		r := alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":              "fresh-box",
+			"address":           "127.0.0.1",
+			"port":              srv.Addr.Port,
+			"username":          "alice",
+			"auth":              "key",
+			"credential_id":     nil,
+			"generate_key_name": "corral key",
+			"install_password":  "alice-pass",
+			"verify_first_use":  true,
+		})
+		mustStatus(t, r, http.StatusOK, "install-key first-use prompt")
+		got := r.json()
+		if got["ok"] != false || got["stage"] != "hostkey" || got["reason"] != "unknown" || got["fingerprint"] != wantFP {
+			t.Fatalf("expected hostkey/unknown with fp %s, got %s", wantFP, r.Body)
+		}
+		if got["credential"] != nil {
+			t.Fatalf("must not create or return a credential before fingerprint confirmation, got %s", r.Body)
+		}
+		names := listKeyNames(t)
+		if len(names) != 1 || names[0] != "existing-key" {
+			t.Fatalf("credentials after cancelled fingerprint = %v, want [existing-key]", names)
+		}
+	})
+
+	t.Run("wrong password or install failure after fingerprint leaves no orphan key", func(t *testing.T) {
+		r := alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":               "fresh-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      nil,
+			"generate_key_name":  "corral key",
+			"install_password":   "wrong-pass",
+			"verify_first_use":   true,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "install-key wrong password")
+		if r.json()["ok"] != false || r.json()["stage"] != "auth" {
+			t.Fatalf("expected auth failure, got %s", r.Body)
+		}
+		if names := listKeyNames(t); len(names) != 1 || names[0] != "existing-key" {
+			t.Fatalf("credentials after wrong password = %v, want [existing-key]", names)
+		}
+
+		execFail = true
+		defer func() { execFail = false }()
+		r = alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":               "fresh-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      nil,
+			"generate_key_name":  "corral key",
+			"install_password":   "alice-pass",
+			"verify_first_use":   true,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "install-key exec failure")
+		if r.json()["ok"] != false || r.json()["stage"] != "install" {
+			t.Fatalf("expected install failure, got %s", r.Body)
+		}
+		if names := listKeyNames(t); len(names) != 1 || names[0] != "existing-key" {
+			t.Fatalf("credentials after install failure = %v, want [existing-key]", names)
+		}
+	})
+
+	t.Run("confirming fingerprint generates installs verifies and persists new key", func(t *testing.T) {
+		r := alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"name":               "fresh-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      nil,
+			"generate_key_name":  "corral key",
+			"install_password":   "alice-pass",
+			"verify_first_use":   true,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusOK, "install-key confirmed")
+		got := r.json()
+		if got["ok"] != true || got["installed"] != "added" {
+			t.Fatalf("expected ok=true installed=added, got %s", r.Body)
+		}
+		cred, _ := got["credential"].(map[string]any)
+		if cred == nil || cred["name"] != "corral key" || int64(cred["id"].(float64)) == existingID {
+			t.Fatalf("expected new credential in response, got %s", r.Body)
+		}
+		if tok, _ := got["host_key_token"].(string); tok == "" {
+			t.Fatalf("expected host_key_token after confirmed install-key, got %s", r.Body)
+		}
+		names := listKeyNames(t)
+		if len(names) != 2 {
+			t.Fatalf("credentials after confirmed install = %v, want 2 keys", names)
+		}
+	})
+
+	t.Run("switch_to_key stale host version leaves no orphan key", func(t *testing.T) {
+		cr := alice.do("POST", "/api/hosts", map[string]any{
+			"name":     "pw-box",
+			"address":  "127.0.0.1",
+			"port":     srv.Addr.Port,
+			"username": "alice",
+			"auth":     "password",
+			"password": "alice-pass",
+		})
+		mustStatus(t, cr, http.StatusCreated, "create password host")
+		hostID := int64(cr.json()["id"].(float64))
+		beforeCount := len(listKeyNames(t))
+
+		r := alice.do("POST", "/api/hosts/install-key", map[string]any{
+			"id":                 hostID,
+			"version":            999,
+			"name":               "pw-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"credential_id":      nil,
+			"generate_key_name":  "stale-box key",
+			"install_password":   "alice-pass",
+			"switch_to_key":      true,
+			"verify_first_use":   true,
+			"accept_fingerprint": wantFP,
+		})
+		mustStatus(t, r, http.StatusConflict, "stale switch_to_key")
+		if got := len(listKeyNames(t)); got != beforeCount {
+			t.Fatalf("credential count after stale switch_to_key = %d, want %d", got, beforeCount)
+		}
+	})
 }
