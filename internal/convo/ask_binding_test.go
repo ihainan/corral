@@ -136,3 +136,136 @@ func TestAskMultiQuestionActivePageAndSingleCharRejections(t *testing.T) {
 		}
 	}
 }
+
+// Regression for review issue #1: intra-line space differences must be rejected,
+// and a multi-question AskUserQuestion screen must bind its question and options
+// to the same question AND match the active tab when identified by the tab bar.
+func TestAskActiveTabAndIntraLineSpaceBinding(t *testing.T) {
+	toolIn, err := json.Marshal(map[string]any{
+		"questions": []map[string]any{
+			{
+				"header":      "First",
+				"question":    "Use a part?",
+				"multiSelect": false,
+				"options": []map[string]any{
+					{"label": "Alpha", "description": "First choice"},
+					{"label": "Beta", "description": "Second choice"},
+				},
+			},
+			{
+				"header":      "Second",
+				"question":    "Use apart?",
+				"multiSelect": false,
+				"options": []map[string]any{
+					{"label": "Gamma", "description": "Third choice"},
+					{"label": "Delta", "description": "Fourth choice"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeScreen := func(tabBar, question, opt1, desc1, opt2, desc2 string) string {
+		return strings.Join([]string{
+			"────────────────────────────────────────────────",
+			tabBar,
+			"",
+			"  " + question,
+			"  ❯ 1. " + opt1,
+			"       " + desc1,
+			"    2. " + opt2,
+			"       " + desc2,
+			"    3. Type something else",
+			"",
+			"  enter to select · esc to cancel",
+		}, "\n")
+	}
+
+	// (1) Arrow single-tab showing Second, Q1 text ("Use a part?"), Q2 options -> MUST REJECT.
+	arrowMixed := makeScreen("← ☐ Second →", "Use a part?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok := ParseClaudePromptSemantic(arrowMixed)
+	if !ok {
+		t.Fatal("failed to parse arrowMixed")
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("arrow tab Second with Q1 text 'Use a part?' and Q2 options must not match Q2 'Use apart?'")
+	}
+
+	// (2) Multi-tab bar with ANSI highlight on Second, Q1 text ("Use a part?"), Q2 options -> MUST REJECT.
+	ansiMixed := makeScreen("  Ask  First   \x1b[7mSecond\x1b[0m   Submit", "Use a part?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok = ParseClaudePromptSemantic(ansiMixed)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 1 {
+		t.Fatalf("expected activeTab=1 for ansiMixed, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("active tab Second with Q1 text 'Use a part?' and Q2 options must be rejected")
+	}
+
+	// (3) Multi-tab bar with ANSI highlight on Second, but showing Q1's own text AND Q1's own options -> MUST REJECT.
+	ansiWrongTab := makeScreen("  Ask  First   \x1b[7mSecond\x1b[0m   Submit", "Use a part?", "Alpha", "First choice", "Beta", "Second choice")
+	sem, ok = ParseClaudePromptSemantic(ansiWrongTab)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 1 {
+		t.Fatalf("expected activeTab=1 for ansiWrongTab, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("active tab Second showing Q1 text and Q1 options must be rejected")
+	}
+
+	// (4) Multi-tab bar with 24-bit background color on Second, showing Q1 -> MUST REJECT; showing Q2 -> MUST ACCEPT.
+	bgWrong := makeScreen("  Ask  First   \x1b[48;2;40;80;160mSecond\x1b[0m   Submit", "Use a part?", "Alpha", "First choice", "Beta", "Second choice")
+	sem, ok = ParseClaudePromptSemantic(bgWrong)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 1 {
+		t.Fatalf("expected activeTab=1 for bgWrong, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("bg-highlighted tab Second showing Q1 must be rejected")
+	}
+	bgRight := makeScreen("  Ask  First   \x1b[48;2;40;80;160mSecond\x1b[0m   Submit", "Use apart?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok = ParseClaudePromptSemantic(bgRight)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 1 {
+		t.Fatalf("expected activeTab=1 for bgRight, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("bg-highlighted tab Second showing Q2 must match")
+	}
+
+	// (5) Genuine Q1 on active tab First -> MUST ACCEPT.
+	ansiQ1 := makeScreen("  Ask  \x1b[7mFirst\x1b[0m   Second   Submit", "Use a part?", "Alpha", "First choice", "Beta", "Second choice")
+	sem, ok = ParseClaudePromptSemantic(ansiQ1)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 0 {
+		t.Fatalf("expected activeTab=0 for ansiQ1, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("active tab First showing Q1 must match")
+	}
+
+	// (6) Submit tab highlighted on a question screen -> MUST REJECT.
+	ansiSubmit := makeScreen("  Ask  First   Second   \x1b[7mSubmit\x1b[0m", "Use apart?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok = ParseClaudePromptSemantic(ansiSubmit)
+	if !ok || !sem.HasActiveTab || sem.ActiveTab != 2 {
+		t.Fatalf("expected activeTab=2 for ansiSubmit, got ok=%v has=%v idx=%d", ok, sem.HasActiveTab, sem.ActiveTab)
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("question screen with Submit tab highlighted must be rejected")
+	}
+
+	// (7) Plain text multi-tab bar (no ANSI), Q1 text + Q2 options -> MUST REJECT; genuine Q2 -> MUST ACCEPT.
+	plainMixed := makeScreen("  Ask  First   Second   Submit", "Use a part?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok = ParseClaudePromptSemantic(plainMixed)
+	if !ok || sem.HasActiveTab {
+		t.Fatalf("expected plainMixed parsed with HasActiveTab=false, got ok=%v has=%v", ok, sem.HasActiveTab)
+	}
+	if ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("plain multi-tab with Q1 text 'Use a part?' and Q2 options must be rejected")
+	}
+	plainQ2 := makeScreen("  Ask  First   Second   Submit", "Use apart?", "Gamma", "Third choice", "Delta", "Fourth choice")
+	sem, ok = ParseClaudePromptSemantic(plainQ2)
+	if !ok {
+		t.Fatal("failed to parse plainQ2")
+	}
+	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", toolIn, "", sem) {
+		t.Fatal("plain multi-tab showing genuine Q2 must match")
+	}
+}

@@ -540,17 +540,18 @@ await run('fix1-5-wrappedLabelStrictDescription', () => {
   }
   assert.equal(askOn(callDiffDesc, dangerousScreen), -1, 'wrappedLabel must reject mismatched description')
 
-  // Genuine wrapped label whose tail matches log's description -> MUST match!
+  // Genuine wrapped label whose description begins on a new screen row -> MUST match!
   const genuineScreen = readAskScreen(
     [
       '☐ Action',
       '',
       'What should we do?',
       '❯ 1. Keep all existing',
-      '     files in repository Preserve everything untouched',
+      '     files in repository',
+      '     Preserve everything untouched',
       '  2. Abort',
       '  3. Type something.',
-      '────────────────────────────────',
+      '──────────────────────────',
       '  4. Chat about this',
       '',
       'Enter to select · ↑/↓ to navigate · Esc to cancel',
@@ -570,6 +571,24 @@ await run('fix1-5-wrappedLabelStrictDescription', () => {
     ],
   }
   assert.equal(askOn(callGenuine, genuineScreen), 0, 'genuine wrapped label with matching description should match')
+
+  // Mid-line split (label tail and description sharing one screen row) -> MUST NOT match!
+  const midLineScreen = readAskScreen(
+    [
+      '☐ Action',
+      '',
+      'What should we do?',
+      '❯ 1. Keep all existing',
+      '     files in repository Preserve everything untouched',
+      '  2. Abort',
+      '  3. Type something.',
+      '────────────────────────────────────────────────────────────',
+      '  4. Chat about this',
+      '',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n'),
+  )
+  assert.equal(askOn(callGenuine, midLineScreen), -1, 'label and description sharing one screen row must not match')
 })
 
 // 16. [FIX1 #6] tabLine must not match ☑ inside question body and must not split "Color ✔ dark"
@@ -944,7 +963,7 @@ await run('narrow333-multiQuestionDisambiguation', () => {
   }
   assert.equal(askOn(multiUnique, s), 1, 'multi-question scrolled screen must identify unique matching question index 1')
 
-  // Multi-question call where two questions share the visible options 1 & 2 -> ambiguous -> returns -1.
+  // Multi-question call where two questions share the visible options 1 & 2 (labels AND descriptions) -> ambiguous -> returns -1.
   const multiAmbiguous = {
     id: 'toolu_multi_ambig',
     name: 'AskUserQuestion',
@@ -955,14 +974,34 @@ await run('narrow333-multiQuestionDisambiguation', () => {
         question: '另一个问题也有相同前两项？',
         multi: false,
         options: [
-          { label: '接口 + 缓存兜底 (Recommended)', description: '别的说明' },
-          { label: '只读缓存', description: '别的说明' },
+          narrow333Call.asks[0].options[0],
+          narrow333Call.asks[0].options[1],
           { label: '完全关闭', description: '第三项不同但滚在画面外' },
         ],
       },
     ],
   }
   assert.equal(askOn(multiAmbiguous, s), -1, 'ambiguous multi-question scrolled screen must fall back to terminal (-1)')
+
+  // Multi-question call where Q2 has the same labels but different visible descriptions -> uniquely matches Q1 (index 0).
+  const multiDiffDesc = {
+    id: 'toolu_multi_diff_desc',
+    name: 'AskUserQuestion',
+    asks: [
+      narrow333Call.asks[0],
+      {
+        header: '备份来源',
+        question: '另一个问题有不同说明？',
+        multi: false,
+        options: [
+          { label: '接口 + 缓存兜底 (Recommended)', description: '别的说明' },
+          { label: '只读缓存', description: '别的说明' },
+          { label: '完全关闭', description: '第三项不同' },
+        ],
+      },
+    ],
+  }
+  assert.equal(askOn(multiDiffDesc, s), 0, 'visible descriptions must disambiguate otherwise same-label options')
 })
 
 await run('narrow333-answerOption2AndOffscreenOption3', async () => {
@@ -2118,6 +2157,112 @@ await run('narrowAskFootersAndWrappedTabBars', () => {
     ' enter to confirm · esc to cancel',
   ].join('\n')
   assert.equal(readAskScreen(webfetchPerm).kind, 'unknown', 'WebFetch permission prompt must not parse as AskUserQuestion')
+})
+
+await run('round4-breakOnlyWhitespaceAndBoundaryAndActiveTab', () => {
+  const wrapDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'internal', 'convo', 'testdata', 'prompt-wrap')
+  const longoptVis = readFileSync(resolve(wrapDir, '2.1.345-40x40-ask-longopt-visible.txt'), 'utf8')
+  const longoptIn = JSON.parse(readFileSync(resolve(wrapDir, '2.1.345-40x40-ask-longopt-input.json'), 'utf8'))
+  const sLong = readAskScreen(longoptVis)
+  assert.equal(sLong.kind, 'question')
+  const makeLongCall = (label0, desc0) => ({
+    id: 'toolu_longopt',
+    name: 'AskUserQuestion',
+    asks: longoptIn.input.questions.map((q, qi) => ({
+      header: q.header,
+      question: q.question,
+      multi: !!q.multiSelect,
+      options: q.options.map((o, oi) =>
+        qi === 0 && oi === 0 ? { label: label0, description: desc0 } : { label: o.label, description: o.description },
+      ),
+    })),
+  })
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user tables', 'One backup covers everything'), sLong),
+    0,
+    'genuine longopt must match',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL', 'database next to the user tables One backup covers everything'), sLong),
+    -1,
+    'shifted label/description split to row 1 must be rejected',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user', 'tables One backup covers everything'), sLong),
+    -1,
+    'shifted label/description split to row 2 must be rejected',
+  )
+  assert.equal(
+    askOn(makeLongCall('In the existing PostgreSQL database next to the user tables One backup covers everything', ''), sLong),
+    -1,
+    'merged label+description must be rejected',
+  )
+
+  // Issue #1: intra-line "Use a part?" must not match "Use apart?", and active tab must bind to the active question.
+  const twoCall = {
+    id: 'toolu_part',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'First',
+        question: 'Use a part?',
+        multi: false,
+        options: [
+          { label: 'Alpha', description: 'First choice' },
+          { label: 'Beta', description: 'Second choice' },
+        ],
+      },
+      {
+        header: 'Second',
+        question: 'Use apart?',
+        multi: false,
+        options: [
+          { label: 'Gamma', description: 'Third choice' },
+          { label: 'Delta', description: 'Fourth choice' },
+        ],
+      },
+    ],
+  }
+  const makeTwoScreen = (tabBar, qText, o1, d1, o2, d2) =>
+    [
+      '────────────────────────────────────────────────',
+      tabBar,
+      '',
+      '  ' + qText,
+      '  ❯ 1. ' + o1,
+      '       ' + d1,
+      '    2. ' + o2,
+      '       ' + d2,
+      '    3. Type something else',
+      '',
+      '  enter to select · esc to cancel',
+    ].join('\n')
+
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('← ☐ Second →', 'Use a part?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    -1,
+    'arrow tab Second with Q1 text and Q2 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use a part?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    -1,
+    'ANSI active tab Second with Q1 text and Q2 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use a part?', 'Alpha', 'First choice', 'Beta', 'Second choice'))),
+    -1,
+    'ANSI active tab Second showing Q1 text and Q1 options must be rejected',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  First   \x1b[7mSecond\x1b[0m   Submit', 'Use apart?', 'Gamma', 'Third choice', 'Delta', 'Fourth choice'))),
+    1,
+    'ANSI active tab Second showing genuine Q2 must match index 1',
+  )
+  assert.equal(
+    askOn(twoCall, readAskScreen(makeTwoScreen('  Ask  \x1b[7mFirst\x1b[0m   Second   Submit', 'Use a part?', 'Alpha', 'First choice', 'Beta', 'Second choice'))),
+    0,
+    'ANSI active tab First showing genuine Q1 must match index 0',
+  )
 })
 
 if (failures.length) {

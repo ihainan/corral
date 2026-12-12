@@ -27,13 +27,22 @@ export interface ScreenOption {
   under?: string // (previews beside) what its column has under it, to the next choice: the rest of a long label
   ticked?: boolean // (a choice of many) [✔]
   desc?: string // (nothing beside) the lines drawn under it, indented: its description
+  rows?: string[] // the option's individual screen rows, label row first, trimmed
+  rowIndents?: number[] // display-column indent of each row in rows
 }
 
 export type AskScreen =
   | {
       kind: 'question'
       tabs: { label: string; answered: boolean }[] // (none for a lone question, or when scrolled off)
+      header?: string // single visible tab label when tabs.length === 0 ("Ask · <Header>", "☐ <Header>", "← ☐ <Header> →")
+      arrowTab?: boolean // true when header came from a single-tab arrow bar ("← ☐ <Header> →")
+      activeTab?: number // 0-based active tab index when ANSI styling highlights one (tabs.length for Submit)
+      tabWrapped?: boolean // true when a multi-question tab bar wrapped across multiple lines
       question: string
+      questionRows?: string[] // individual non-empty screen rows of the question (gutter stripped, trimmed)
+      questionScreenRows?: string[] // raw screen rows of the question (gutter and margin kept)
+      screenCols?: number // terminal width measured from visible horizontal rules, 0 if unknown
       options: ScreenOption[] // its choices (visible window when partial), then "Type something" (own: its number)
       own?: number
       multi: boolean // ticks
@@ -46,10 +55,12 @@ export type AskScreen =
   | { kind: 'unknown' }
 
 const optionLine = /^\s*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
+const optionHeadRe = /^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+(?:\[(?: |✔)\]\s+)?/
 const scrolledOptLine = /^\s*[↑↓]\s*\d{1,2}\.\s+/
 const chatLine = /^\s*(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
+const arrowTabLine = /^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$/
 const loneTabLine = /^\s*[☐☒]\s+\S.*$/
 const newMultiTabLine = /^[ \t]*Ask[ \t]{2,}\S.*?[ \t]{2,}Submit[ \t]*$/
 const newLoneTabLine = /^[ \t]*Ask[ \t]+·[ \t]+\S.*$/
@@ -60,6 +71,7 @@ const legacyTabContLine = /^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+\S/
 const legacyTabSubmitEndLine = /^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+\S.*?[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const reviewHeadLine = /^\s*Review your answers\s*$/
 const maxWrappedTabLines = 5
+const ansiCsiRe = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 
 interface TabBarMatch {
   start: number
@@ -68,6 +80,7 @@ interface TabBarMatch {
   isNewMulti: boolean
   isMulti: boolean
   wrapped: boolean
+  arrow?: boolean
 }
 
 function isWrappedTabContLine(l: string): boolean {
@@ -109,6 +122,10 @@ function parseTabBarBlock(lines: string[], start: number, endLimit = lines.lengt
   if (multiTabLine.test(first) || submitTabLine.test(first)) {
     const tabs = parseTabs(first)
     if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: false, isMulti: true, wrapped: false }
+  }
+  if (arrowTabLine.test(first)) {
+    const tabs = parseTabs(first)
+    if (tabs.length > 0) return { start, end: start, tabs, isNewMulti: false, isMulti: tabs.length > 1, wrapped: false, arrow: true }
   }
 
   // (2) Wrapped 2.1.340+ multi-question tab bar ("Ask  <tabs>" + continuation
@@ -270,10 +287,214 @@ const besideAt = (s: string) => {
   return m ? s.slice(0, m.index) : s
 }
 
+function runeDisplayWidth(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0
+  if (cp === 0 || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff) return 0
+  if (/\p{Mn}|\p{Me}/u.test(ch)) return 0
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2
+  }
+  return 1
+}
+
+function displayWidth(s: string): number {
+  let col = 0
+  for (const ch of s) {
+    if (ch === '\t') {
+      col += 8 - (col % 8)
+    } else {
+      col += runeDisplayWidth(ch)
+    }
+  }
+  return col
+}
+
+function screenColsFromLines(lines: string[]): number {
+  let cols = 0
+  for (const l of lines) {
+    const t = l.trimEnd()
+    if (isRuleLine(t)) {
+      const w = displayWidth(t)
+      if (w > cols) cols = w
+    }
+  }
+  return cols
+}
+
+const stripAnsi = (s: string) => s.replace(ansiCsiRe, '')
+
+function lastRawLines(text: string): { raw: string[]; plain: string[] } {
+  const raw = text.replace(/[\r\x00]/g, '').split('\n')
+  while (raw.length && !stripAnsi(raw[raw.length - 1]).trim()) raw.pop()
+  const sliced = raw.slice(-60)
+  return { raw: sliced, plain: sliced.map(stripAnsi) }
+}
+
 function lastLines(text: string): string[] {
-  const lines = text.replace(/\r/g, '').split('\n')
-  while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
-  return lines.slice(-60)
+  return lastRawLines(text).plain
+}
+
+interface TabSGRStyle {
+  reverse: boolean
+  hasBg: boolean
+  bold: boolean
+  underline: boolean
+}
+
+function applyTabSGR(st: TabSGRStyle, params: string): void {
+  const parts = params.split(';')
+  if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) {
+    st.reverse = false
+    st.hasBg = false
+    st.bold = false
+    st.underline = false
+    return
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]
+    if (p === '' || p === '0') {
+      st.reverse = false
+      st.hasBg = false
+      st.bold = false
+      st.underline = false
+      continue
+    }
+    const v = Number(p)
+    if (!Number.isInteger(v)) continue
+    if (v === 1) st.bold = true
+    else if (v === 2 || v === 22) st.bold = false
+    else if (v === 4) st.underline = true
+    else if (v === 24) st.underline = false
+    else if (v === 7) st.reverse = true
+    else if (v === 27) st.reverse = false
+    else if (v === 49) st.hasBg = false
+    else if ((v >= 40 && v <= 47) || (v >= 100 && v <= 107)) st.hasBg = true
+    else if (v === 48) {
+      st.hasBg = true
+      if (parts[i + 1] === '5') i += 2
+      else if (parts[i + 1] === '2') i += 4
+    } else if (v === 38) {
+      if (parts[i + 1] === '5') i += 2
+      else if (parts[i + 1] === '2') i += 4
+    }
+  }
+}
+
+function findCharsTokensInOrder(haystack: string[], cursor: number, needle: string): { start: number; end: number } | null {
+  const fields = needle.trim().split(/\s+/).filter(Boolean)
+  if (!fields.length) return null
+  const first = Array.from(fields[0])
+  for (let pos = cursor; pos + first.length <= haystack.length; pos++) {
+    let ok = true
+    for (let j = 0; j < first.length; j++) {
+      if (haystack[pos + j] !== first[j]) {
+        ok = false
+        break
+      }
+    }
+    if (!ok) continue
+    let cur = pos + first.length
+    for (let fi = 1; fi < fields.length; fi++) {
+      const wsStart = cur
+      while (cur < haystack.length && /\s/.test(haystack[cur])) cur++
+      if (cur === wsStart) {
+        ok = false
+        break
+      }
+      const fr = Array.from(fields[fi])
+      if (cur + fr.length > haystack.length) {
+        ok = false
+        break
+      }
+      for (let j = 0; j < fr.length; j++) {
+        if (haystack[cur + j] !== fr[j]) {
+          ok = false
+          break
+        }
+      }
+      if (!ok) break
+      cur += fr.length
+    }
+    if (ok) return { start: pos, end: cur }
+  }
+  return null
+}
+
+function detectActiveAskTab(ansiTabLines: string[], tabs: { label: string }[], hasSubmit: boolean): number | undefined {
+  if (!ansiTabLines.length || (tabs.length <= 1 && !hasSubmit)) return undefined
+  const joined = ansiTabLines.join('\n')
+  if (!joined.includes('\x1b[')) return undefined
+  const plain: string[] = []
+  const styles: TabSGRStyle[] = []
+  const cur: TabSGRStyle = { reverse: false, hasBg: false, bold: false, underline: false }
+  const seqRe = /\x1b\[([0-9;?]*)([ -/]*)([@-~])/y
+  for (let i = 0; i < joined.length; ) {
+    if (joined[i] === '\x1b') {
+      seqRe.lastIndex = i
+      const m = seqRe.exec(joined)
+      if (m) {
+        if (m[3] === 'm') applyTabSGR(cur, m[1])
+        i = seqRe.lastIndex
+        continue
+      }
+    }
+    const cp = joined.codePointAt(i)!
+    const ch = String.fromCodePoint(cp)
+    plain.push(ch)
+    styles.push({ ...cur })
+    i += ch.length
+  }
+  let cursor = 0
+  while (cursor < plain.length && (plain[cursor] === ' ' || plain[cursor] === '\t')) cursor++
+  if (
+    cursor + 3 < plain.length &&
+    plain[cursor] === 'A' &&
+    plain[cursor + 1] === 's' &&
+    plain[cursor + 2] === 'k' &&
+    (plain[cursor + 3] === ' ' || plain[cursor + 3] === '\t')
+  ) {
+    cursor += 3
+  }
+  const items = tabs.map((t) => t.label)
+  if (hasSubmit) items.push('Submit')
+  const strong: boolean[] = []
+  const soft: boolean[] = []
+  for (const lbl of items) {
+    const span = findCharsTokensInOrder(plain, cursor, lbl)
+    if (!span) return undefined
+    cursor = span.end
+    let hasNonSpace = false
+    let allStrong = true
+    let allSoft = true
+    for (let k = span.start; k < span.end; k++) {
+      if (/\s/.test(plain[k])) continue
+      hasNonSpace = true
+      if (!styles[k].reverse && !styles[k].hasBg) allStrong = false
+      if (!styles[k].bold && !styles[k].underline) allSoft = false
+    }
+    strong.push(hasNonSpace && allStrong)
+    soft.push(hasNonSpace && allSoft)
+  }
+  const strongIdxs = strong.map((v, i) => (v ? i : -1)).filter((i) => i >= 0)
+  if (strongIdxs.length === 1) return strongIdxs[0]
+  if (strongIdxs.length > 1) return undefined
+  const softIdxs = soft.map((v, i) => (v ? i : -1)).filter((i) => i >= 0)
+  if (softIdxs.length === 1) return softIdxs[0]
+  return undefined
 }
 
 // (beside: previews drawn beside the choices, so a label too long for its
@@ -284,10 +505,10 @@ function options(lines: string[], beside = false): ScreenOption[] {
   const out: ScreenOption[] = []
   let optIndent = -1
   for (const l of lines) {
-    const m = optionLine.exec(besideAt(l))
+    const left = besideAt(l)
+    const m = optionLine.exec(left)
     if (!m) {
       const last = out[out.length - 1]
-      const left = besideAt(l)
       const words = left.trim()
       const indent = left.search(/\S/)
       // (Its own hint, under the last choice, is no choice's; in a beside layout,
@@ -306,11 +527,23 @@ function options(lines: string[], beside = false): ScreenOption[] {
         (optIndent < 0 || indent <= optIndent + 8)
       ) {
         last.under = (last.under ?? '') + words
+        if (last.rows) last.rows.push(words)
+        if (last.rowIndents) last.rowIndents.push(displayWidth(left.slice(0, Math.max(0, indent))))
       }
       continue
     }
     if (optIndent < 0) optIndent = l.indexOf(m[2] + '.')
-    out.push({ n: Number(m[2]), label: m[4], cursor: !!m[1], ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}), ...(beside && edge(l) ? { cut: true } : {}) })
+    const head = optionHeadRe.exec(left)?.[0] ?? ''
+    const lblIndent = displayWidth(head)
+    out.push({
+      n: Number(m[2]),
+      label: m[4],
+      cursor: !!m[1],
+      ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}),
+      ...(beside && edge(l) ? { cut: true } : {}),
+      rows: [m[4].trim()],
+      rowIndents: [lblIndent],
+    })
   }
   return out
 }
@@ -324,14 +557,26 @@ function described(lines: string[]): ScreenOption[] {
   for (const l of lines) {
     const m = optionLine.exec(l)
     if (m) {
-      out.push({ n: Number(m[2]), label: m[4], cursor: !!m[1], ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}) })
+      const head = optionHeadRe.exec(l)?.[0] ?? ''
+      const lblIndent = displayWidth(head)
+      out.push({
+        n: Number(m[2]),
+        label: m[4],
+        cursor: !!m[1],
+        ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}),
+        rows: [m[4].trim()],
+        rowIndents: [lblIndent],
+      })
       indent = l.indexOf(m[2] + '.')
       continue
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?(?:Submit|Next)$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || isScrollHint(l) || isPreviewCutLine(words) || l.search(/\S/) <= indent) continue
+    const leadIdx = l.search(/\S/)
+    if (!last || !words || /^(❯\s*)?(?:Submit|Next)$/.test(words) || /^(?:❯\s*)?(?:\d{1,2}\.\s+)?Chat about this$/i.test(words) || isScrollHint(l) || isPreviewCutLine(words) || leadIdx <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
+    if (last.rows) last.rows.push(words)
+    if (last.rowIndents) last.rowIndents.push(displayWidth(l.slice(0, Math.max(0, leadIdx))))
   }
   return out
 }
@@ -626,7 +871,7 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
 }
 
 export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {
-  const lines = lastLines(text)
+  const { raw: rawLines, plain: lines } = lastRawLines(text)
   if (!lines.length) return { screen: { kind: 'unknown' }, reason: { rule: 'empty_screen', lineIndex: -1, lineText: '' } }
   // Check the review page first so a review screen carrying both the tab bar
   // and "Enter to select · ... navigate ..." is not hijacked as a question.
@@ -692,6 +937,8 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       } else {
         let tabs: { label: string; answered: boolean }[] = []
         let question = ''
+        let questionRows: string[] = []
+        let questionScreenRows: string[] = []
         let optBlock: string[] | null = null
         let headLines: string[] = []
 
@@ -743,11 +990,15 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                 headLines = body.slice(0, first)
                 optBlock = body.slice(first)
                 // (A long question is drawn with a bar at its left, "│", on each line.)
-                question = headLines
-                  .filter((l) => !isRuleLine(l) && !isBoxLine(l))
-                  .map(stripBar)
-                  .filter((l) => !!l && !isScrollHint(l))
-                  .reduce(joinWrapped, '')
+                for (const l of headLines) {
+                  if (isRuleLine(l) || isBoxLine(l)) continue
+                  const t = stripBar(l)
+                  if (t && !isScrollHint(t)) {
+                    questionRows.push(t)
+                    questionScreenRows.push(l)
+                  }
+                }
+                question = questionRows.reduce(joinWrapped, '')
               }
             }
           }
@@ -841,6 +1092,11 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
               const hasScrollArrow = optBlock.some((l) => scrolledOptLine.test(besideAt(l)))
               const hasChatGap = chatN !== undefined && opts.length > 0 && chatN > opts[opts.length - 1].n + 1
               const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
+              const screenCols = screenColsFromLines(lines)
+              const activeTab = bar ? detectActiveAskTab(rawLines.slice(bar.start, bar.end + 1), bar.tabs, bar.isMulti) : undefined
+              const singleHeader = tabs.length === 1 ? tabs[0].label : undefined
+              const arrowTab = tabs.length === 1 && !!bar?.arrow ? true : undefined
+              const tabWrapped = bar?.wrapped ? true : undefined
 
               if (isPartial) {
                 if (!contiguous(opts, subCursor)) {
@@ -853,7 +1109,13 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                     screen: {
                       kind: 'question',
                       tabs: tabs.length > 1 ? tabs : [],
+                      ...(singleHeader ? { header: singleHeader } : {}),
+                      ...(arrowTab ? { arrowTab } : {}),
+                      ...(activeTab !== undefined ? { activeTab } : {}),
+                      ...(tabWrapped ? { tabWrapped } : {}),
                       question,
+                      ...(questionRows.length ? { questionRows, questionScreenRows } : {}),
+                      ...(screenCols > 0 ? { screenCols } : {}),
                       options: opts,
                       ...(own ? { own } : {}),
                       multi,
@@ -874,7 +1136,13 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                   screen: {
                     kind: 'question',
                     tabs: tabs.length > 1 ? tabs : [],
+                    ...(singleHeader ? { header: singleHeader } : {}),
+                    ...(arrowTab ? { arrowTab } : {}),
+                    ...(activeTab !== undefined ? { activeTab } : {}),
+                    ...(tabWrapped ? { tabWrapped } : {}),
                     question,
+                    ...(questionRows.length ? { questionRows, questionScreenRows } : {}),
+                    ...(screenCols > 0 ? { screenCols } : {}),
                     options: opts,
                     ...(own ? { own } : {}),
                     multi,
@@ -948,7 +1216,189 @@ export const reviewAsDrawn = (s: AskScreen) =>
 
 // The same words, however the screen wrapped or spaced them.
 export const sameWords = (a: string, b: string) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim()
-// The same, spaces not counted at all (a line broken within a word, as a
-// long path is, puts a space in it when joined): only where nothing else it
-// could be is the same so (see askCard's askOn).
+// Legacy helper retained for exports; AskUserQuestion matching now uses
+// askRowsMatch / askOptionMatches below (exact intra-line characters and
+// whitespace flexibility restricted to screen row boundaries).
 export const sameLoose = (a: string, b: string) => a.replace(/\s+/g, '') === b.replace(/\s+/g, '')
+
+interface AskRowBreak {
+  rowIdx: number
+  hasNewline: boolean
+  hadSpace: boolean
+  nextWord: string
+}
+
+const ASK_CUT_SLACK = 3
+const ASK_WRAP_SLACK = 3
+
+function nonSpaceCodePoints(s: string): number {
+  let n = 0
+  for (const ch of s) {
+    if (!/\s/.test(ch)) n++
+  }
+  return n
+}
+
+// Match screen rows against want: within each screen row every character
+// (including exact space counts) must match verbatim (outer row whitespace
+// excluded); only across row boundaries may 0, 1, or multiple whitespace chars
+// (including line/paragraph breaks) be skipped. Mirrors Go's matchAskRows.
+function matchAskRows(
+  rows: string[],
+  want: string,
+  minCutRunes = 8,
+): { ok: boolean; truncated: boolean; breaks: AskRowBreak[] } {
+  const w = want.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+  if (!w) return { ok: false, truncated: false, breaks: [] }
+  const clean: string[] = []
+  for (const r of rows) {
+    const t = r.trim()
+    if (t) clean.push(t)
+  }
+  if (!clean.length) return { ok: false, truncated: false, breaks: [] }
+  let pos = 0
+  const breaks: AskRowBreak[] = []
+  for (let i = 0; i < clean.length - 1; i++) {
+    const row = clean[i]
+    if (!w.startsWith(row, pos)) return { ok: false, truncated: false, breaks: [] }
+    pos += row.length
+    const wsStart = pos
+    let hasNL = false
+    while (pos < w.length && /\s/.test(w[pos])) {
+      if (w[pos] === '\n') hasNL = true
+      pos++
+    }
+    const hadSpace = pos > wsStart
+    let nextWord = ''
+    if (pos < w.length) {
+      if (hadSpace) {
+        let end = pos
+        while (end < w.length && !/\s/.test(w[end])) end++
+        nextWord = w.slice(pos, end)
+      } else {
+        const cp = w.codePointAt(pos)!
+        nextWord = String.fromCodePoint(cp)
+      }
+    }
+    breaks.push({ rowIdx: i, hasNewline: hasNL, hadSpace, nextWord })
+  }
+  const last = clean[clean.length - 1]
+  if (w.slice(pos) === last) return { ok: true, truncated: false, breaks }
+  for (const cut of ['…', '...']) {
+    if (!last.endsWith(cut)) continue
+    const head = last.slice(0, -cut.length).trimEnd()
+    if (w.startsWith(head, pos)) {
+      let count = nonSpaceCodePoints(head)
+      for (let i = 0; i < clean.length - 1; i++) count += nonSpaceCodePoints(clean[i])
+      if (count >= minCutRunes) return { ok: true, truncated: true, breaks }
+    }
+  }
+  return { ok: false, truncated: false, breaks: [] }
+}
+
+export function askRowsMatch(rows: string[], want: string): boolean {
+  return matchAskRows(rows, want).ok
+}
+
+export function askQuestionMatches(s: Extract<AskScreen, { kind: 'question' }>, want: string): boolean {
+  const rows = s.questionRows?.length ? s.questionRows : [s.question]
+  const res = matchAskRows(rows, want)
+  if (!res.ok) return false
+  if (!res.truncated) return true
+  if (s.screenCols && s.screenCols > 0 && s.questionScreenRows?.length) {
+    const drawn = s.questionScreenRows[s.questionScreenRows.length - 1].trimEnd()
+    return displayWidth(drawn) >= s.screenCols - ASK_CUT_SLACK
+  }
+  return true
+}
+
+function askOptionSplitIndentsOK(indents: number[], split: number): boolean {
+  for (let i = 1; i < split; i++) {
+    if (indents[i] !== indents[0]) return false
+  }
+  const descIndent = indents[split]
+  for (let i = split + 1; i < indents.length; i++) {
+    if (indents[i] !== descIndent) return false
+  }
+  return true
+}
+
+function askWrapBreaksFull(rows: string[], indents: number[], breaks: AskRowBreak[], effCols: number): boolean {
+  if (effCols <= 0 || !breaks.length || indents.length !== rows.length) return true
+  for (const b of breaks) {
+    if (b.hasNewline || b.rowIdx < 0 || b.rowIdx >= rows.length || !b.nextWord) continue
+    const rw = indents[b.rowIdx] + displayWidth(rows[b.rowIdx])
+    const gap = b.hadSpace ? 1 : 0
+    const fit = rw + gap + displayWidth(b.nextWord)
+    if (fit < effCols - ASK_WRAP_SLACK) return false
+  }
+  return true
+}
+
+export function askOptionMatches(
+  opt: ScreenOption,
+  asked: { label: string; description?: string },
+  cfg: { beside?: boolean; partial?: boolean; screenCols?: number; allLabels?: string[] } = {},
+): boolean {
+  const wantLabel = asked.label.trim()
+  if (!wantLabel) return false
+  if (cfg.beside) {
+    const rows = opt.rows?.length ? opt.rows : [opt.label, ...(opt.under ? [opt.under] : [])]
+    if (askRowsMatch(rows, asked.label)) return true
+    if (opt.cut && rows.length === 1) {
+      const start = opt.label.replace(/\s*…$/, '').trimEnd()
+      const all = cfg.allLabels ?? [asked.label]
+      return !!start && wantLabel.startsWith(start) && all.filter((l) => l.trim().startsWith(start)).length === 1
+    }
+    return false
+  }
+  const rawRows = opt.rows?.length ? opt.rows : [opt.label, ...(opt.desc ? [opt.desc] : [])]
+  const hasIndents = !!opt.rowIndents && opt.rowIndents.length === rawRows.length
+  const rows: string[] = []
+  const indents: number[] = []
+  for (let i = 0; i < rawRows.length; i++) {
+    const t = rawRows[i].trim()
+    if (t) {
+      rows.push(t)
+      if (hasIndents) indents.push(opt.rowIndents![i])
+    }
+  }
+  if (!rows.length) return false
+  let effCols = cfg.screenCols ?? 0
+  if (effCols <= 0 && hasIndents) {
+    for (let i = 0; i < rows.length; i++) {
+      const w = indents[i] + displayWidth(rows[i])
+      if (w > effCols) effCols = w
+    }
+  }
+  const wantDesc = (asked.description ?? '').trim()
+  if (!wantDesc) {
+    if (hasIndents) {
+      for (let i = 1; i < indents.length; i++) {
+        if (indents[i] !== indents[0]) return false
+      }
+    }
+    const res = matchAskRows(rows, asked.label)
+    if (!res.ok) return false
+    if (hasIndents && !cfg.partial && !askWrapBreaksFull(rows, indents, res.breaks, effCols)) return false
+    return true
+  }
+  // On a scrolled partial screen, the description beneath the last visible
+  // option may be scrolled off below the viewport.
+  if (cfg.partial && rows.length === 1) {
+    return askRowsMatch(rows, asked.label)
+  }
+  for (let split = 1; split < rows.length; split++) {
+    if (hasIndents && !askOptionSplitIndentsOK(indents, split)) continue
+    const lbl = matchAskRows(rows.slice(0, split), asked.label)
+    if (!lbl.ok || lbl.truncated) continue
+    const desc = matchAskRows(rows.slice(split), asked.description!, cfg.partial ? 1 : 8)
+    if (!desc.ok) continue
+    if (hasIndents) {
+      if (!askWrapBreaksFull(rows.slice(0, split), indents.slice(0, split), lbl.breaks, effCols)) continue
+      if (!askWrapBreaksFull(rows.slice(split), indents.slice(split), desc.breaks, effCols)) continue
+    }
+    return true
+  }
+  return false
+}

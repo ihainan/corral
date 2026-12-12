@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // PromptSemanticVersion identifies the semantic prompt parser and canonical
@@ -60,8 +62,16 @@ type PromptOption struct {
 	IsSubmit    bool   `json:"is_submit,omitempty"`
 	Target      string `json:"target"` // canonical menu target matching ResolveMenuEnterTarget
 	// Rows are the option's rows as drawn, label row first, with the number and
-	// indent stripped (AskUserQuestion with descriptions under the labels).
+	// indent stripped (AskUserQuestion with descriptions under the labels, or
+	// beside-preview wrapped labels).
 	Rows []string `json:"-"`
+	// RowIndents are the display-column indents of each row in Rows (row 0 is
+	// the start column of the label text after "N. " / "N. [ ] "; subsequent
+	// rows are leading whitespace widths).
+	RowIndents []int `json:"-"`
+	// Beside is true when the option was drawn in a side-by-side preview layout
+	// (no descriptions under options; continuation rows belong to the label).
+	Beside bool `json:"-"`
 }
 
 // PromptSemantic is the structured semantic representation of an active Claude
@@ -141,6 +151,12 @@ type PromptSemantic struct {
 	// TabWrapped is true when a multi-question AskUserQuestion tab bar wrapped
 	// across two or more screen lines.
 	TabWrapped bool `json:"-"`
+	// HasActiveTab and ActiveTab record which tab in a multi-question tab bar
+	// was uniquely highlighted by ANSI SGR styling (0..len(Tabs)-1 for a
+	// question tab, len(Tabs) for the Submit tab). HasActiveTab is false when
+	// the screen carries no distinguishing ANSI tab styling.
+	HasActiveTab bool `json:"-"`
+	ActiveTab    int  `json:"-"`
 }
 
 var (
@@ -220,6 +236,8 @@ func ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen string) (*Promp
 // timers, background task lines, tips, Heads up cards, or unknown lines below
 // the prompt never affect recognition or fingerprints.
 func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
+	rawNoCR := strings.NewReplacer("\x00", "", "\r", "").Replace(rawScreen)
+	ansiLines := strings.Split(strings.TrimRight(rawNoCR, "\n"), "\n")
 	plain := cleanMenuScreen(rawScreen)
 	if strings.TrimSpace(plain) == "" {
 		return nil, false
@@ -264,7 +282,7 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	headerLines := workLines[headerStart:block.firstOptLine]
 
 	// Classify prompt kind and extract structured fields.
-	sem, ok := classifyAndBuildPrompt(rawLines, workLines, searchFloor, headerStart, headerLines, block, beside)
+	sem, ok := classifyAndBuildPrompt(rawLines, ansiLines, workLines, searchFloor, headerStart, headerLines, block, beside)
 	if !ok {
 		return nil, false
 	}
@@ -366,15 +384,17 @@ func findClaudeInputBox(lines []string) (top, bot int, ok bool) {
 }
 
 type rawPromptRow struct {
-	lineIdx  int
-	num      int
-	label    string
-	extra    []string
-	checkbox bool
-	checked  bool
-	selected bool
-	isSubmit bool
-	isChat   bool
+	lineIdx      int
+	num          int
+	label        string
+	labelIndent  int
+	extra        []string
+	extraIndents []int
+	checkbox     bool
+	checked      bool
+	selected     bool
+	isSubmit     bool
+	isChat       bool
 }
 
 type promptMenuBlock struct {
@@ -451,9 +471,15 @@ func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor
 	return promptMenuBlock{}, false
 }
 
+func lineLeadWidth(l string) int {
+	trimmedLeft := strings.TrimLeft(l, " \t")
+	return wrapWidth(wrapExpandTabs(l[:len(l)-len(trimmedLeft)]))
+}
+
 func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, anchor int) (promptMenuBlock, bool) {
 	var rows []rawPromptRow
 	var pendingExtra []string
+	var pendingExtraIndents []int
 	marked := 0
 	seenSubmit := false
 	seenChat := false
@@ -469,7 +495,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			if !isOptionContLine(lines, k, anchor, beside) {
 				break
 			}
-			pendingExtra = append(pendingExtra, strings.TrimSpace(stripBoxBorders(lines[k])))
+			cl := stripBoxBorders(lines[k])
+			pendingExtra = append(pendingExtra, strings.TrimSpace(cl))
+			pendingExtraIndents = append(pendingExtraIndents, lineLeadWidth(cl))
 			lastLine = k
 		}
 	}
@@ -486,12 +514,19 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		l := stripBoxBorders(lines[i])
 
 		// Check numbered option row (which also matches numbered "N. Chat about this").
-		if m := semOptLineRe.FindStringSubmatch(l); m != nil {
-			num, _ := strconv.Atoi(m[2])
-			sel := m[1] != ""
-			cb := m[3] != ""
-			chk := m[3] == "✔" || m[3] == "✓" || m[3] == "x" || m[3] == "X"
-			lbl := strings.TrimSpace(m[4])
+		if idx := semOptLineRe.FindStringSubmatchIndex(l); idx != nil {
+			sub := func(g int) string {
+				if idx[2*g] < 0 {
+					return ""
+				}
+				return l[idx[2*g]:idx[2*g+1]]
+			}
+			num, _ := strconv.Atoi(sub(2))
+			sel := sub(1) != ""
+			cb := sub(3) != ""
+			chk := sub(3) == "✔" || sub(3) == "✓" || sub(3) == "x" || sub(3) == "X"
+			lbl := strings.TrimSpace(sub(4))
+			lblIndent := wrapWidth(wrapExpandTabs(l[:idx[8]]))
 			isChat := strings.EqualFold(lbl, "Chat about this")
 
 			// Verify strictly descending numbering against previously collected numbered row.
@@ -501,22 +536,21 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			if sel {
 				marked++
 			}
-			var extra []string
-			if i == anchor {
-				extra = pendingExtra
-			} else {
-				extra = pendingExtra
-			}
+			extra := pendingExtra
+			extraIndents := pendingExtraIndents
 			pendingExtra = nil
+			pendingExtraIndents = nil
 			rows = append([]rawPromptRow{{
-				lineIdx:  i,
-				num:      num,
-				label:    lbl,
-				extra:    extra,
-				checkbox: cb,
-				checked:  chk,
-				selected: sel,
-				isChat:   isChat,
+				lineIdx:      i,
+				num:          num,
+				label:        lbl,
+				labelIndent:  lblIndent,
+				extra:        extra,
+				extraIndents: extraIndents,
+				checkbox:     cb,
+				checked:      chk,
+				selected:     sel,
+				isChat:       isChat,
 			}}, rows...)
 			if isChat {
 				seenChat = true
@@ -538,6 +572,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 				}
 				seenChat = true
 				pendingExtra = nil
+				pendingExtraIndents = nil
 				continue
 			}
 		}
@@ -557,6 +592,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 				}}, rows...)
 				seenSubmit = true
 				pendingExtra = nil
+				pendingExtraIndents = nil
 				firstOptLine = i
 				continue
 			}
@@ -602,12 +638,14 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			optAbove := findNearestOptionAbove(lines, i, limit)
 			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside) {
 				pendingExtra = append([]string{trimmed}, pendingExtra...)
+				pendingExtraIndents = append([]int{lineLeadWidth(l)}, pendingExtraIndents...)
 				continue
 			}
 			// Handle narrow wrapped lines in permission menus (menuGoesBetween).
 			nextNum := firstNumberedRowNum(rows)
 			if nextNum > 1 && menuGoesBetween(lines, i, nextNum) {
 				pendingExtra = append([]string{trimmed}, pendingExtra...)
+				pendingExtraIndents = append([]int{lineLeadWidth(l)}, pendingExtraIndents...)
 				continue
 			}
 		}
@@ -1203,7 +1241,216 @@ func inferClippedPermToolName(question string, rawSubj []string, dashIndices []i
 	return ""
 }
 
-func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerStart int, headerLines []string, blk promptMenuBlock, beside bool) (*PromptSemantic, bool) {
+type askTabSGRStyle struct {
+	reverse   bool
+	hasBg     bool
+	bold      bool
+	underline bool
+}
+
+func (s *askTabSGRStyle) apply(params string) {
+	parts := strings.Split(params, ";")
+	if len(parts) == 0 || (len(parts) == 1 && parts[0] == "") {
+		*s = askTabSGRStyle{}
+		return
+	}
+	for i := 0; i < len(parts); i++ {
+		p := parts[i]
+		if p == "" || p == "0" {
+			*s = askTabSGRStyle{}
+			continue
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil {
+			continue
+		}
+		switch {
+		case v == 1:
+			s.bold = true
+		case v == 2 || v == 22:
+			s.bold = false
+		case v == 4:
+			s.underline = true
+		case v == 24:
+			s.underline = false
+		case v == 7:
+			s.reverse = true
+		case v == 27:
+			s.reverse = false
+		case v == 49:
+			s.hasBg = false
+		case (v >= 40 && v <= 47) || (v >= 100 && v <= 107):
+			s.hasBg = true
+		case v == 48:
+			s.hasBg = true
+			if i+1 < len(parts) {
+				if parts[i+1] == "5" {
+					i += 2
+				} else if parts[i+1] == "2" {
+					i += 4
+				}
+			}
+		case v == 38:
+			if i+1 < len(parts) {
+				if parts[i+1] == "5" {
+					i += 2
+				} else if parts[i+1] == "2" {
+					i += 4
+				}
+			}
+		}
+	}
+}
+
+// findRuneTokensInOrder finds the rune span [start, end) of needle's
+// whitespace-separated tokens inside haystack starting at cursor, skipping
+// only whitespace between tokens.
+func findRuneTokensInOrder(haystack []rune, cursor int, needle string) (start, end int, ok bool) {
+	fields := strings.Fields(needle)
+	if len(fields) == 0 {
+		return 0, 0, false
+	}
+	first := []rune(fields[0])
+	for pos := cursor; pos+len(first) <= len(haystack); pos++ {
+		if !slices.Equal(haystack[pos:pos+len(first)], first) {
+			continue
+		}
+		// Avoid matching inside the middle of a longer word when possible.
+		cur := pos + len(first)
+		allOK := true
+		for _, f := range fields[1:] {
+			wsStart := cur
+			for cur < len(haystack) && unicode.IsSpace(haystack[cur]) {
+				cur++
+			}
+			if cur == wsStart {
+				allOK = false
+				break
+			}
+			fr := []rune(f)
+			if cur+len(fr) > len(haystack) || !slices.Equal(haystack[cur:cur+len(fr)], fr) {
+				allOK = false
+				break
+			}
+			cur += len(fr)
+		}
+		if allOK {
+			return pos, cur, true
+		}
+	}
+	return 0, 0, false
+}
+
+// detectActiveAskTab inspects raw ANSI tab-bar lines to determine whether
+// exactly one tab (or the trailing Submit tab) is uniquely highlighted via
+// reverse video, background color, or bold/underline styling. Returns
+// (index, true) where 0..len(tabs)-1 is a question tab and len(tabs) is Submit.
+func detectActiveAskTab(ansiTabLines []string, tabs []PromptTab, hasSubmit bool) (int, bool) {
+	if len(ansiTabLines) == 0 || (len(tabs) <= 1 && !hasSubmit) {
+		return 0, false
+	}
+	joined := strings.Join(ansiTabLines, "\n")
+	if !strings.Contains(joined, "\x1b[") {
+		return 0, false
+	}
+	var plain []rune
+	var styles []askTabSGRStyle
+	var curStyle askTabSGRStyle
+	for pos := 0; pos < len(joined); {
+		if joined[pos] == '\x1b' && pos+1 < len(joined) && joined[pos+1] == '[' {
+			if loc := menuSGRRe.FindStringIndex(joined[pos:]); loc != nil && loc[0] == 0 {
+				seq := joined[pos : pos+loc[1]]
+				if strings.HasSuffix(seq, "m") {
+					curStyle.apply(seq[2 : len(seq)-1])
+				}
+				pos += loc[1]
+				continue
+			}
+		}
+		r, sz := utf8.DecodeRuneInString(joined[pos:])
+		plain = append(plain, r)
+		styles = append(styles, curStyle)
+		pos += sz
+	}
+	cursor := 0
+	for cursor < len(plain) && (plain[cursor] == ' ' || plain[cursor] == '\t') {
+		cursor++
+	}
+	if cursor+3 < len(plain) && string(plain[cursor:cursor+3]) == "Ask" && (plain[cursor+3] == ' ' || plain[cursor+3] == '\t') {
+		cursor += 3
+	}
+	items := make([]string, 0, len(tabs)+1)
+	for _, tab := range tabs {
+		items = append(items, tab.Label)
+	}
+	if hasSubmit {
+		items = append(items, "Submit")
+	}
+	strong := make([]bool, len(items))
+	soft := make([]bool, len(items))
+	for i, lbl := range items {
+		st, en, ok := findRuneTokensInOrder(plain, cursor, lbl)
+		if !ok {
+			return 0, false
+		}
+		cursor = en
+		hasNonSpace := false
+		allStrong := true
+		allSoft := true
+		for k := st; k < en; k++ {
+			if unicode.IsSpace(plain[k]) {
+				continue
+			}
+			hasNonSpace = true
+			if !styles[k].reverse && !styles[k].hasBg {
+				allStrong = false
+			}
+			if !styles[k].bold && !styles[k].underline {
+				allSoft = false
+			}
+		}
+		if hasNonSpace {
+			strong[i] = allStrong
+			soft[i] = allSoft
+		}
+	}
+	strongCount, strongIdx := 0, -1
+	for i, ok := range strong {
+		if ok {
+			strongCount++
+			strongIdx = i
+		}
+	}
+	if strongCount == 1 {
+		return strongIdx, true
+	}
+	if strongCount > 1 {
+		return 0, false
+	}
+	softCount, softIdx := 0, -1
+	for i, ok := range soft {
+		if ok {
+			softCount++
+			softIdx = i
+		}
+	}
+	if softCount == 1 {
+		return softIdx, true
+	}
+	return 0, false
+}
+
+func sliceAnsiLines(ansiLines []string, start, end int) []string {
+	if start < 0 || start > end || start >= len(ansiLines) {
+		return nil
+	}
+	if end >= len(ansiLines) {
+		end = len(ansiLines) - 1
+	}
+	return ansiLines[start : end+1]
+}
+
+func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor, headerStart int, headerLines []string, blk promptMenuBlock, beside bool) (*PromptSemantic, bool) {
 	// Clean header lines (strip optional box borders).
 	cleanHeader := make([]string, len(headerLines))
 	for i, l := range headerLines {
@@ -1235,6 +1482,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 				var tabs []PromptTab
 				var hasSubmit bool
 				var tabWrapped bool
+				tabStart, tabEnd := -1, -1
 				regionStart := headerStart + revIdx
 				for i := revIdx - 1; i >= 0; i-- {
 					if IsBlankLine(cleanHeader[i]) || IsScrollHint(cleanHeader[i]) || IsBoxLine(cleanHeader[i]) {
@@ -1242,17 +1490,23 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 					}
 					if t, hs, endIdx, _, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader[:revIdx], i); parsed && endIdx == i {
 						tabs, hasSubmit, tabWrapped = t, hs, wrapped
+						tabStart, tabEnd = i, endIdx
 						regionStart = headerStart + i
 					} else {
 						for st := max(0, i-maxWrappedAskTabLines+1); st < i; st++ {
 							if t, hs, endIdx, _, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader[:revIdx], st); parsed && endIdx == i {
 								tabs, hasSubmit, tabWrapped = t, hs, wrapped
+								tabStart, tabEnd = st, endIdx
 								regionStart = headerStart + st
 								break
 							}
 						}
 					}
 					break
+				}
+				activeTab, hasActiveTab := 0, false
+				if tabStart >= 0 {
+					activeTab, hasActiveTab = detectActiveAskTab(sliceAnsiLines(ansiLines, headerStart+tabStart, headerStart+tabEnd), tabs, hasSubmit)
 				}
 				var summary []string
 				var rawSummary []string
@@ -1272,6 +1526,8 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 					Tabs:             tabs,
 					HasSubmitTab:     hasSubmit,
 					TabWrapped:       tabWrapped,
+					HasActiveTab:     hasActiveTab,
+					ActiveTab:        activeTab,
 					Question:         "Review your answers",
 					ReviewSummary:    summary,
 					RawReviewSummary: rawSummary,
@@ -1313,12 +1569,15 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 				if entries, summary, rawSummary, ok := parseCompactReviewSummary(cleanHeader[newTabEnd+1:]); ok {
 					opts, checked := buildPromptOptions(blk, true, beside)
 					regionStart := headerStart + newTabIdx
+					activeTab, hasActiveTab := detectActiveAskTab(sliceAnsiLines(ansiLines, headerStart+newTabIdx, headerStart+newTabEnd), revTabs, revHasSubmit)
 					return &PromptSemantic{
 						Version:          PromptSemanticVersion,
 						Kind:             PromptKindClaudeReview,
 						Tabs:             revTabs,
 						HasSubmitTab:     revHasSubmit,
 						TabWrapped:       revTabWrapped,
+						HasActiveTab:     hasActiveTab,
+						ActiveTab:        activeTab,
 						AgentType:        revAgentType,
 						Question:         "Review your answers",
 						ReviewSummary:    summary,
@@ -1395,17 +1654,30 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			return nil, false
 		}
 		opts, checked := buildPromptOptions(blk, true, beside)
+		activeTab, hasActiveTab := 0, false
+		if tabIdx >= 0 {
+			activeTab, hasActiveTab = detectActiveAskTab(sliceAnsiLines(ansiLines, headerStart+tabIdx, headerStart+tabEnd), tabs, hasSubmit)
+		}
+		screenCols := promptScreenCols(rawLines[max(0, headerStart-2) : headerStart+1])
+		if screenCols == 0 {
+			screenCols = promptScreenCols(rawLines[max(0, headerStart-2):min(len(rawLines), blk.lastLine+4)])
+		}
+		if screenCols == 0 {
+			screenCols = promptScreenCols(rawLines)
+		}
 		return &PromptSemantic{
 			Version:            PromptSemanticVersion,
 			Kind:               PromptKindClaudeAsk,
 			Tabs:               tabs,
 			HasSubmitTab:       hasSubmit,
 			TabWrapped:         tabWrapped,
+			HasActiveTab:       hasActiveTab,
+			ActiveTab:          activeTab,
 			AgentType:          askAgentType,
 			Question:           question,
 			QuestionLines:      qLines,
 			QuestionScreenRows: qRows,
-			ScreenCols:         promptScreenCols(rawLines[max(0, headerStart-2) : headerStart+1]),
+			ScreenCols:         screenCols,
 			Options:            opts,
 			SelectedIndex:      blk.selectedIdx,
 			CheckedSet:         checked,
@@ -1665,13 +1937,15 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 		}
 		var label, desc, scope, targetText string
 		var optRows []string
+		var optIndents []int
 		if isAsk {
 			label = normMenuText(r.label)
-			if !beside {
-				optRows = append([]string{strings.TrimSpace(r.label)}, r.extra...)
-				for j := range optRows {
-					optRows[j] = strings.TrimSpace(optRows[j])
-				}
+			optRows = append([]string{strings.TrimSpace(r.label)}, r.extra...)
+			for j := range optRows {
+				optRows[j] = strings.TrimSpace(optRows[j])
+			}
+			if len(r.extraIndents) == len(r.extra) {
+				optIndents = append([]int{r.labelIndent}, r.extraIndents...)
 			}
 			if len(r.extra) > 0 {
 				if beside {
@@ -1713,6 +1987,8 @@ func buildPromptOptions(blk promptMenuBlock, isAsk, beside bool) ([]PromptOption
 			Selected:    r.selected,
 			Target:      strconv.Itoa(r.num) + ". " + targetText,
 			Rows:        optRows,
+			RowIndents:  optIndents,
+			Beside:      isAsk && beside,
 		}
 	}
 	slices.Sort(checked)

@@ -110,7 +110,7 @@ func TestFilePromptBoundToTheBoxPath(t *testing.T) {
 }
 
 func TestAskQuestionAndChoicesAsDrawn(t *testing.T) {
-	for _, tag := range []string{"2.1.341-44x40-ask-longopt", "2.1.345-44x40-ask-longopt", "2.1.345-90x40-ask-longopt"} {
+	for _, tag := range []string{"2.1.341-44x40-ask-longopt", "2.1.345-40x40-ask-longopt", "2.1.345-44x40-ask-longopt", "2.1.345-90x40-ask-longopt"} {
 		own := string(loadWrapMatrix(t)[tag].Input)
 		if !matrixMatches(t, tag, own) {
 			t.Fatalf("%s: own input does not match", tag)
@@ -129,7 +129,75 @@ func TestAskQuestionAndChoicesAsDrawn(t *testing.T) {
 	}
 }
 
-// AskUserQuestion matches ignoring white space and wrap positions, while
+// Regression for review issue #2: the boundary between an option's label and
+// description must stay fixed on the screen row where the label actually ends
+// (using indent columns when they differ, and wrap-fullness when they share a
+// column).
+func TestAskOptionLabelDescriptionBoundaryCannotSlide(t *testing.T) {
+	tag := "2.1.345-40x40-ask-longopt"
+	own := loadWrapMatrix(t)[tag].Input
+	if !matrixMatches(t, tag, own) {
+		t.Fatalf("%s: own input does not match", tag)
+	}
+	mutateOpt1 := func(newLabel, newDesc string) json.RawMessage {
+		var in map[string]any
+		if err := json.Unmarshal(own, &in); err != nil {
+			t.Fatal(err)
+		}
+		qs := in["questions"].([]any)
+		q0 := qs[0].(map[string]any)
+		opts := q0["options"].([]any)
+		o0 := opts[0].(map[string]any)
+		o0["label"] = newLabel
+		o0["description"] = newDesc
+		b, _ := json.Marshal(in)
+		return b
+	}
+	for name, pair := range map[string][2]string{
+		"shifted to row 1": {
+			"In the existing PostgreSQL",
+			"database next to the user tables One backup covers everything",
+		},
+		"shifted to row 2": {
+			"In the existing PostgreSQL database next to the user",
+			"tables One backup covers everything",
+		},
+		"merged into label": {
+			"In the existing PostgreSQL database next to the user tables One backup covers everything",
+			"",
+		},
+		"mid-line split": {
+			"In the existing PostgreSQL database next to the user tables One",
+			"backup covers everything",
+		},
+	} {
+		if matrixMatches(t, tag, mutateOpt1(pair[0], pair[1])) {
+			t.Errorf("%s (%s): boundary-shifted label/description still matches", tag, name)
+		}
+	}
+
+	// When indent columns distinguish label continuation (col 7) from
+	// description (col 9), only the indent transition may serve as the split.
+	indentedOpt := PromptOption{
+		Rows:       []string{"Alpha bravo charlie delta echo", "foxtrot golf hotel india juliet", "Kilo lima mike november oscar"},
+		RowIndents: []int{7, 7, 9},
+	}
+	if !askOptionMatches(indentedOpt, askToolOption{
+		Label:       "Alpha bravo charlie delta echo foxtrot golf hotel india juliet",
+		Description: "Kilo lima mike november oscar",
+	}, 40) {
+		t.Fatal("indent-aligned split must match")
+	}
+	if askOptionMatches(indentedOpt, askToolOption{
+		Label:       "Alpha bravo charlie delta echo",
+		Description: "foxtrot golf hotel india juliet Kilo lima mike november oscar",
+	}, 40) {
+		t.Fatal("split ignoring indent transition must not match")
+	}
+}
+
+// AskUserQuestion matches intra-line characters (including space counts)
+// verbatim, allowing whitespace differences only at screen row breaks, while
 // keeping the truncation rules for questions cut with "…" / "...".
 func TestAskQuestionWhitespaceAndTruncation(t *testing.T) {
 	sem := &PromptSemantic{
@@ -141,11 +209,34 @@ func TestAskQuestionWhitespaceAndTruncation(t *testing.T) {
 	if !askQuestionShown(sem, "Use PostgreSQL or SQLite?") {
 		t.Fatal("the question as drawn must match")
 	}
-	if !askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
-		t.Fatal("line breaks in an AskUserQuestion must be ignored")
+	if askQuestionShown(sem, "Use PostgreSQL\nor SQLite?") {
+		t.Fatal("a question with a line break must not match a single screen row")
+	}
+	if askQuestionShown(sem, "Use  PostgreSQL or SQLite?") {
+		t.Fatal("extra intra-line space must not match")
 	}
 	if askQuestionShown(sem, "Use PostgreSQL or SQLite!") {
 		t.Fatal("a changed punctuation mark must not match")
+	}
+	// A question with a line break matches when drawn on two rows.
+	semTwo := &PromptSemantic{
+		ScreenCols:         90,
+		Question:           "Use PostgreSQL or SQLite?",
+		QuestionLines:      []string{"Use PostgreSQL", "or SQLite?"},
+		QuestionScreenRows: []string{" Use PostgreSQL", " or SQLite?"},
+	}
+	if !askQuestionShown(semTwo, "Use PostgreSQL\nor SQLite?") {
+		t.Fatal("a question with a line break must match across two screen rows")
+	}
+	// Intra-line "Use a part?" must never match "Use apart?".
+	semPart := &PromptSemantic{
+		ScreenCols:         90,
+		Question:           "Use a part?",
+		QuestionLines:      []string{"Use a part?"},
+		QuestionScreenRows: []string{" Use a part?"},
+	}
+	if askQuestionShown(semPart, "Use apart?") {
+		t.Fatal(`"Use a part?" must not match "Use apart?"`)
 	}
 	// A question cut short (its row full) matches by the part it shows.
 	sem = &PromptSemantic{

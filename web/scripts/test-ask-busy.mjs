@@ -22,7 +22,7 @@ const askGuardSrc = readSrc('../src/terminal/askGuard.ts')
   .replace("'./menu'", JSON.stringify(menuUrl))
 const busyCodeUrl = toDataUrl(readSrc('../src/terminal/busyCode.ts'))
 
-const { readAskScreen, sameLoose, sameWords } = await import(askScreenUrl)
+const { askOptionMatches, askQuestionMatches, readAskScreen, sameLoose, sameWords } = await import(askScreenUrl)
 const { isAskCooldownActive, classifyNotWaitingScreen, resolveAskAnswerKey } = await import(toDataUrl(askGuardSrc))
 const { isPaneOwnershipErrorCode } = await import(busyCodeUrl)
 
@@ -105,7 +105,6 @@ const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
 function loadAskCardRuntime(hooks) {
   const code = [
     transpileDecl(askCardFile, 'flat'),
-    transpileDecl(askCardFile, 'sameLabel'),
     transpileDecl(askCardFile, 'askOn'),
     transpileDecl(askCardFile, 'sameQ'),
     transpileDecl(askCardFile, 'Unsure'),
@@ -137,6 +136,8 @@ function loadAskCardRuntime(hooks) {
     errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : e?.message || 'error.internal'),
     isCorraldUnknownResult: () => false,
     isPaneOwnershipErrorCode,
+    askOptionMatches,
+    askQuestionMatches,
     readAskScreen,
     sameLoose,
     sameWords,
