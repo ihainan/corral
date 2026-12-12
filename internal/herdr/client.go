@@ -33,7 +33,7 @@ type SessionInfo struct {
 // common-dir + login-shell PATH resolution as capability probing and launch so
 // detection, discovery, and startup always agree on PATH.
 var DiscoverCommand = "sh -c " + sshx.QuoteShell(
-	sshx.LoginPathFallbackSh("herdr")+
+	sshx.LoginShellPathSh+
 		`command -v herdr >/dev/null 2>&1 || { printf '{"missing":true}\n'; exit 0; }; herdr session list --json`,
 ) + " corral"
 

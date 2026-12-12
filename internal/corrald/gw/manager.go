@@ -1493,6 +1493,40 @@ func (m *Manager) StartRemove(ctx context.Context, userID, hostID int64) (*OpVie
 
 // StartUpdate starts an explicit user-approved update (after scope growth or
 // when replacing an incompatible daemon with the gateway's bundled version).
+// IsOnlineForUpdate reports whether hostID currently has an online/running
+// corrald daemon whose replace=false update can proceed without a cold SSH
+// redial precondition.
+func (m *Manager) IsOnlineForUpdate(ctx context.Context, userID, hostID int64) bool {
+	if m == nil || m.store == nil {
+		return false
+	}
+	ch, err := m.store.CorraldHost(ctx, userID, hostID)
+	if err != nil {
+		return false
+	}
+	if ch.State == StateRunning {
+		return true
+	}
+	var sshUser, fp string
+	if m.ssh != nil {
+		sshUser, fp, _ = m.ssh.HostBinding(ctx, userID, hostID)
+	}
+	if fp == "" {
+		fp = ch.BoundFingerprint
+	}
+	if sshUser == "" {
+		sshUser = ch.BoundUsername
+	}
+	sc := m.sharedConnForHost(hostID, fp, sshUser)
+	if sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	live := sc.client != nil && !sc.client.Closed() && sc.hello != nil
+	sc.mu.Unlock()
+	return live
+}
+
 func (m *Manager) StartUpdate(ctx context.Context, userID, hostID int64, corralUser, manifestHash string, replace bool) (*OpView, error) {
 	return m.StartUpdateWithBase(ctx, userID, hostID, corralUser, manifestHash, "", replace)
 }

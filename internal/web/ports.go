@@ -36,12 +36,22 @@ func listeningPorts(ctx context.Context, c *ssh.Client) ([]ListeningPort, error)
 		return nil, errors.New("listing ports timed out")
 	case errors.Is(err, sshx.ErrOutputTooLarge):
 		return nil, err
-	case strings.TrimSpace(string(out)) == "#unreadable":
+	case hasLine(string(out), "#unreadable"):
 		return nil, errors.New("cannot read listening ports (ss unavailable and /proc/net/tcp unreadable)")
 	case err != nil && len(out) == 0:
 		return nil, err
 	}
 	return parseListening(string(out)), nil
+}
+
+func hasLine(out, want string) bool {
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func parseListening(out string) []ListeningPort {

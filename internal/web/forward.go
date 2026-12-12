@@ -608,9 +608,9 @@ func isSSHForwardProhibited(err error) bool {
 func classifyForwardProxyError(err error, fallback string, isCode bool) string {
 	if isSSHForwardProhibited(err) {
 		if isCode {
-			return "SSH Unix socket forwarding is disabled on this host (administratively prohibited). Check AllowStreamLocalForwarding in /etc/ssh/sshd_config."
+			return "The SSH server refused this Unix socket forwarding request (administratively prohibited — check AllowStreamLocalForwarding or key forwarding restrictions)."
 		}
-		return "SSH TCP port forwarding is disabled on this host (administratively prohibited). Check AllowTcpForwarding in /etc/ssh/sshd_config."
+		return "The SSH server refused this forwarding request (administratively prohibited — check AllowTcpForwarding, PermitOpen, or key forwarding restrictions)."
 	}
 	return fallback
 }

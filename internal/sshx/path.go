@@ -5,34 +5,38 @@ package sshx
 // shell's default PATH.
 const CommonUserPath = "$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 
-// LoginShellPathSh collects PATH from the account's login shell so tools
-// installed via /etc/profile, ~/.profile, nix, conda, Homebrew, or custom shell
-// init scripts are found consistently across capability detection, session
-// discovery, and terminal launch.
+// LoginShellPathSh collects PATH from the account's login shell wrapped in
+// unique begin/end markers so login banners and exit hooks cannot corrupt
+// parsing, and constructs one deterministic PATH lookup order shared by
+// capability probing, session listing, pre-attach verification, and tmux/herdr
+// launch. When the markers are absent (unsupported shell or login-shell error),
+// it falls back to prepending CommonUserPath to PATH.
 //
 // Must execute under POSIX /bin/sh; contains no single quotes or backslashes so
 // it works identically under sh, bash, zsh, dash, and fish.
-const LoginShellPathSh = `shbase=$(basename "${SHELL:-/bin/sh}" 2>/dev/null)
+const LoginShellPathSh = `shbase=${SHELL:-/bin/sh}
+shbase=${shbase##*/}
+cpath_b="__CORRAL_PATH_BEGIN_7f3c9a__"
+cpath_e="__CORRAL_PATH_END_7f3c9a__"
 lpath=
 case "$shbase" in
-  bash|zsh|sh|dash|ksh|ash|fish)
-    lpath=$("${SHELL:-/bin/sh}" -lc "env" </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1)
+  bash|zsh|sh|dash|ksh|ash)
+    lpath=$("${SHELL:-/bin/sh}" -lc "set -f; IFS=; echo; echo $cpath_b; printf %s $""PATH; echo; echo $cpath_e" </dev/null 2>/dev/null | { cpath_in=0; cpath_val=; while IFS= read -r cpath_line; do if [ "$cpath_line" = "$cpath_b" ]; then cpath_in=1; cpath_val=; elif [ "$cpath_line" = "$cpath_e" ]; then if [ "$cpath_in" = 1 ]; then printf "%s" "$cpath_val"; break; fi; elif [ "$cpath_in" = 1 ]; then cpath_val="$cpath_line"; fi; done; })
+    ;;
+  fish)
+    lpath=$("${SHELL:-/bin/sh}" -lc "echo; echo $cpath_b; env; echo $cpath_e" </dev/null 2>/dev/null | { cpath_in=0; cpath_val=; while IFS= read -r cpath_line; do if [ "$cpath_line" = "$cpath_b" ]; then cpath_in=1; cpath_val=; elif [ "$cpath_line" = "$cpath_e" ]; then if [ "$cpath_in" = 1 ]; then printf "%s" "$cpath_val"; break; fi; elif [ "$cpath_in" = 1 ]; then case "$cpath_line" in PATH=*) cpath_val=${cpath_line#PATH=} ;; esac; fi; done; })
     ;;
 esac
-[ -n "$lpath" ] && PATH="$lpath:$PATH"
+if [ -n "$lpath" ]; then
+  PATH="` + CommonUserPath + `:$lpath:$PATH"
+else
+  PATH="` + CommonUserPath + `:$PATH"
+fi
 `
 
-// LoginPathFallbackSh returns a POSIX sh snippet that prepends CommonUserPath
-// to PATH and, only if tool is still not found via command -v, falls back to
-// extracting the account's login-shell PATH via LoginShellPathSh. Keeping the
-// login-shell invocation as a fallback avoids spawning an extra login shell in
-// the common case while guaranteeing detection, discovery, and launch agree on
-// PATH for tools installed in custom login-shell locations.
-//
-// tool must be a fixed literal binary name (e.g. "tmux" or "herdr").
-func LoginPathFallbackSh(tool string) string {
-	return `PATH="` + CommonUserPath + `:$PATH"
-if ! command -v ` + tool + ` >/dev/null 2>&1; then
-` + LoginShellPathSh + `fi
-`
+// LoginPathFallbackSh returns LoginShellPathSh so capability probing, session
+// listing, pre-attach verification, and tmux/herdr launch all use the exact
+// same login-shell PATH resolution and lookup order.
+func LoginPathFallbackSh(_ string) string {
+	return LoginShellPathSh
 }

@@ -29,7 +29,8 @@ var herdrInstallTimeout = 3 * time.Minute
 type herdrInstallStatus struct {
 	Available        bool                    `json:"available"`
 	BundledVersion   string                  `json:"bundled_version,omitempty"`
-	Target           string                  `json:"target,omitempty"` // actual saved SSH target (user@address[:port])
+	Target           string                  `json:"target,omitempty"`  // actual saved SSH target (user@address[:port])
+	Version          int64                   `json:"version,omitempty"` // saved host record version matching Target
 	State            string                  `json:"state"`
 	Step             string                  `json:"step,omitempty"`
 	OpID             string                  `json:"op_id,omitempty"`
@@ -164,6 +165,9 @@ func (s *Server) herdrInstallBaseStatus(h *store.Host) herdrInstallStatus {
 		Target:    formatHerdrHostTarget(h),
 		State:     herdrInstallIdle,
 	}
+	if h != nil {
+		st.Version = h.Version
+	}
 	if s.herdrDist != nil {
 		st.BundledVersion = s.herdrDist.Version
 	}
@@ -198,6 +202,7 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 		st = j.status
 		st.Available = s.herdrDist != nil
 		st.Target = formatHerdrHostTarget(h)
+		st.Version = h.Version
 		if s.herdrDist != nil {
 			st.BundledVersion = s.herdrDist.Version
 		}
@@ -295,6 +300,7 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 		Available:      true,
 		BundledVersion: dist.Version,
 		Target:         formatHerdrHostTarget(h),
+		Version:        h.Version,
 		State:          herdrInstallRunning,
 		Step:           "connecting",
 		OpID:           opID,

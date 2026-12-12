@@ -3545,6 +3545,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               hostId: info.host_id,
               hostName: info.host_name,
               hostTarget: hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined,
+              hostVersion: hostMeta?.version,
               level: sessionTier,
               auth: hostMeta?.auth,
               credentialUnreadable: hostMeta?.credential_unreadable,
@@ -4064,6 +4065,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           hostName={info.host_name}
           auth={hostMeta?.auth}
           hostTarget={hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined}
+          expectedVersion={hostMeta?.version}
           onInstalled={(st) => {
             if (st.host) {
               setHostMeta(st.host)

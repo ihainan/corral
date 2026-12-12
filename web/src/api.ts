@@ -142,6 +142,7 @@ export interface HerdrInstallStatus {
   available: boolean
   bundled_version?: string
   target?: string
+  version?: number
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string

@@ -290,25 +290,36 @@ type Session struct {
 	finished           chan struct{}    // closed when the session reached a final state
 	grants             map[int64]*grant // users the owner let watch, read-only
 
-	onEnd        func(*Session)
-	ends         *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
-	rec          Recorder        // nil when the session is not recorded; guarded by mu, fixed before output starts
-	uploads      chan struct{}   // limits concurrent file transfers on this connection
-	meta         []byte          // latest side information, replayed to new viewers
-	preview      *Preview        // what a window last showed; nil until one sent it
-	prevRev      int64           // previews kept so far
-	winSeqs      []winSeq        // the windows that sent previews (the latest last), and their numbers for them
-	alerts       alertScanner
-	onAlert      func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
-	alertq       chan<- *Session       // the manager's alert queue
-	spill        func(*Session)        // the manager's overflow list, for when alertq is full
-	alert        *Alert                // waiting for the alert worker; later alerts merge into it
-	queued       bool                  // the session is in alertq
-	mux          *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
-	published    bool                  // true once Manager.Start registered & published the session (under mu)
-	onFallback   func(*Session)        // called asynchronously if plain fallback is detected after publish
-	lastActivity atomic.Int64          // unix seconds of last input, output or owner attach
-	fgInputSeq   atomic.Uint64         // monotonic count of browser inputs that may change the foreground program
+	onEnd                  func(*Session)
+	ends                   *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
+	rec                    Recorder        // nil when the session is not recorded; guarded by mu, fixed before output starts
+	uploads                chan struct{}   // limits concurrent file transfers on this connection
+	meta                   []byte          // latest side information, replayed to new viewers
+	preview                *Preview        // what a window last showed; nil until one sent it
+	prevRev                int64           // previews kept so far
+	winSeqs                []winSeq        // the windows that sent previews (the latest last), and their numbers for them
+	alerts                 alertScanner
+	onAlert                func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
+	alertq                 chan<- *Session       // the manager's alert queue
+	spill                  func(*Session)        // the manager's overflow list, for when alertq is full
+	alert                  *Alert                // waiting for the alert worker; later alerts merge into it
+	queued                 bool                  // the session is in alertq
+	mux                    *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	published              bool                  // true once Manager.Start registered & published the session (under mu)
+	onFallback             func(*Session)        // called asynchronously if plain fallback is detected after publish
+	onFallbackTmux         func(*Session)        // called asynchronously if auto_new herdr->tmux fallback is detected after publish
+	fallbackTmuxSession    string                // auto_new fallback tmux session name when starting herdr
+	fallbackTmuxSocket     string                // auto_new fallback tmux socket when starting herdr
+	fallbackTmuxHostConfig string                // auto_new fallback HostConfig when transitioning herdr->tmux
+	lastActivity           atomic.Int64          // unix seconds of last input, output or owner attach
+	fgInputSeq             atomic.Uint64         // monotonic count of browser inputs that may change the foreground program
+}
+
+// CurrentHostConfig returns the session's current HostConfig under mu.
+func (s *Session) CurrentHostConfig() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.HostConfig
 }
 
 // NoteForegroundInput records a browser input frame that may change the
@@ -347,17 +358,19 @@ func (s *Session) touchActivity() {
 // as soon as either marker is matched, or once fallbackLateWindow (time) or
 // fallbackLateMaxBytes (output bytes) is reached, whichever comes first.
 type muxProbe struct {
-	okMarker []byte
-	fbMarker []byte
-	mmMarker []byte
-	hold     []byte
-	done     bool
-	mismatch bool
-	seen     int
-	maxBytes int
-	deadline time.Time
-	timer    *time.Timer
-	ch       chan bool
+	okMarker     []byte
+	fbMarker     []byte
+	fbTmuxMarker []byte
+	mmMarker     []byte
+	hold         []byte
+	done         bool
+	mismatch     bool
+	fbTmux       bool
+	seen         int
+	maxBytes     int
+	deadline     time.Time
+	timer        *time.Timer
+	ch           chan bool
 }
 
 func newMuxProbe(nonce string, now time.Time) *muxProbe {
@@ -365,13 +378,22 @@ func newMuxProbe(nonce string, now time.Time) *muxProbe {
 		return nil
 	}
 	return &muxProbe{
-		okMarker: []byte("\x1b]777;corral-mux-ok;" + nonce + "\x07"),
-		fbMarker: []byte("\x1b]777;corral-fallback;" + nonce + "\x07"),
-		mmMarker: []byte("\x1b]777;corral-mux-mismatch;" + nonce + "\x07"),
-		maxBytes: fallbackLateMaxBytes,
-		deadline: now.Add(fallbackLateWindow),
-		ch:       make(chan bool, 1),
+		okMarker:     []byte("\x1b]777;corral-mux-ok;" + nonce + "\x07"),
+		fbMarker:     []byte("\x1b]777;corral-fallback;" + nonce + "\x07"),
+		fbTmuxMarker: []byte("\x1b]777;corral-fallback-tmux;" + nonce + "\x07"),
+		mmMarker:     []byte("\x1b]777;corral-mux-mismatch;" + nonce + "\x07"),
+		maxBytes:     fallbackLateMaxBytes,
+		deadline:     now.Add(fallbackLateWindow),
+		ch:           make(chan bool, 1),
 	}
+}
+
+func (p *muxProbe) takeTmuxFallback() bool {
+	if p == nil || !p.fbTmux {
+		return false
+	}
+	p.fbTmux = false
+	return true
 }
 
 func (p *muxProbe) stopTimer() {
@@ -409,11 +431,19 @@ func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 		}
 		return out, false
 	}
+	if idx := bytes.Index(buf, p.fbTmuxMarker); idx >= 0 {
+		out := make([]byte, 0, len(buf)-len(p.fbTmuxMarker))
+		out = append(out, buf[:idx]...)
+		out = append(out, buf[idx+len(p.fbTmuxMarker):]...)
+		buf = out
+		p.fbTmux = true
+	}
 	if idx := bytes.Index(buf, p.fbMarker); idx >= 0 {
 		out := make([]byte, 0, len(buf)-len(p.fbMarker))
 		out = append(out, buf[:idx]...)
 		out = append(out, buf[idx+len(p.fbMarker):]...)
 		p.done = true
+		p.fbTmux = false
 		p.stopTimer()
 		select {
 		case p.ch <- true:
@@ -445,14 +475,14 @@ func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 	}
 	// Hold back a trailing partial match of any marker (always starts with ESC).
 	keep := 0
-	maxPre := max(len(p.okMarker), max(len(p.fbMarker), len(p.mmMarker))) - 1
+	maxPre := max(len(p.okMarker), max(len(p.fbMarker), max(len(p.fbTmuxMarker), len(p.mmMarker)))) - 1
 	start := max(0, len(buf)-maxPre)
 	for i := start; i < len(buf); i++ {
 		if buf[i] != 0x1b {
 			continue
 		}
 		tail := buf[i:]
-		if bytes.HasPrefix(p.okMarker, tail) || bytes.HasPrefix(p.fbMarker, tail) || bytes.HasPrefix(p.mmMarker, tail) {
+		if bytes.HasPrefix(p.okMarker, tail) || bytes.HasPrefix(p.fbMarker, tail) || bytes.HasPrefix(p.fbTmuxMarker, tail) || bytes.HasPrefix(p.mmMarker, tail) {
 			keep = len(tail)
 			break
 		}
@@ -792,6 +822,25 @@ func (s *Session) pumpStream(r io.Reader, wg *sync.WaitGroup, gen uint64, probeM
 					s.NoMux = true
 					if first && s.published && s.onFallback != nil {
 						notifyFallback = s.onFallback
+					}
+				} else if s.mux.takeTmuxFallback() && s.fallbackTmuxSession != "" {
+					first := s.Persistence != "tmux"
+					s.Persistence = "tmux"
+					s.TmuxSession = s.fallbackTmuxSession
+					s.TmuxSessionID = ""
+					s.TmuxServerPID = ""
+					s.TmuxSocketPath = ""
+					s.TmuxSocket = s.fallbackTmuxSocket
+					s.TmuxPrefix = ""
+					s.HerdrSession = ""
+					s.HerdrSocketPath = ""
+					s.HerdrSessionDir = ""
+					s.NoMux = false
+					if s.fallbackTmuxHostConfig != "" {
+						s.HostConfig = s.fallbackTmuxHostConfig
+					}
+					if first && s.published && s.onFallbackTmux != nil {
+						notifyFallback = s.onFallbackTmux
 					}
 				}
 			}

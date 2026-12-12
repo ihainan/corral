@@ -241,21 +241,16 @@ export function newSessionChoiceForHost(h: Host): OpenChoice {
   const herdrUsable = caps?.herdr === 'installed'
   const tmuxUsable = caps?.tmux === 'installed'
 
-  // When capabilities are not yet checked (unknown), do not guess "tmux" for
-  // a potentially herdr-only host — show generic "New session" and probe on open (B20).
-  if (!herdrKnown && !tmuxKnown) {
-    return { kind: 'auto_new' }
-  }
   if (h.persistence === 'herdr') {
-    if (herdrUsable) return { kind: 'herdr_new' }
+    if (herdrUsable || !herdrKnown) return { kind: 'herdr_new' }
     if (tmuxUsable) return { kind: 'tmux_new' }
-    if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
+    if (!tmuxKnown) return { kind: 'auto_new' }
     return { kind: 'shell' }
   }
   if (h.persistence === 'tmux') {
-    if (tmuxUsable) return { kind: 'tmux_new' }
+    if (tmuxUsable || !tmuxKnown) return { kind: 'tmux_new' }
     if (herdrUsable) return { kind: 'herdr_new' }
-    if (!herdrKnown || !tmuxKnown) return { kind: 'auto_new' }
+    if (!herdrKnown) return { kind: 'auto_new' }
     return { kind: 'shell' }
   }
   if (herdrUsable) return { kind: 'herdr_new' }

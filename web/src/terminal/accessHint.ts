@@ -202,11 +202,7 @@ export interface HostTierInput {
 }
 
 function capsHerdrUsable(caps: NonNullable<HostTierInput['capabilities']>): boolean {
-  if (caps.herdr === 'broken') return false
-  if (caps.herdr !== 'installed') return false
-  if (caps.herdr_version) return true
-  // Legacy picker/capability object with only tmux/herdr flags (no OS/proc_stat)
-  return !caps.os && !caps.proc_stat
+  return caps.herdr === 'installed'
 }
 
 function capsTmuxUsable(caps: NonNullable<HostTierInput['capabilities']>): boolean {
@@ -357,7 +353,7 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   if (ctx.level === 'full' || ctx.level === '') return []
   const items: TierMissingItem[] = []
   const isPlain = ctx.isPlainSession || ctx.sessionPersistence === 'none'
-  const herdrBroken = ctx.herdr === 'broken' || (ctx.herdr === 'installed' && !ctx.herdr_version && (!!ctx.os || !!ctx.proc_stat))
+  const herdrBroken = ctx.herdr === 'broken'
   const herdrUsable = ctx.herdr === 'installed' && !herdrBroken
   const tmuxTooOld = ctx.tmux === 'installed' && isTmuxVersionAtLeast3(ctx.tmux_version) === false
 

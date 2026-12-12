@@ -543,28 +543,37 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pinned := false
-	if b.HostKeyToken != "" {
-		if jAddr, jPort, jFP, ok := s.currentJumpBinding(r.Context(), u.ID, created.JumpHostID); ok {
-			bind := hostKeyTokenBinding{
-				ownerID:         u.ID,
-				address:         created.Address,
-				port:            created.Port,
-				username:        created.Username,
-				jumpHostID:      created.JumpHostID,
-				jumpAddress:     jAddr,
-				jumpPort:        jPort,
-				jumpFingerprint: jFP,
-			}
-			if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
-				if err := s.store.PinHostKeyIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.JumpHostID, hk); err == nil {
-					pinned = true
-				}
+	jAddr, jPort, jFP, jumpBindOK := s.currentJumpBinding(r.Context(), u.ID, created.JumpHostID)
+	if b.HostKeyToken != "" && jumpBindOK {
+		bind := hostKeyTokenBinding{
+			ownerID:         u.ID,
+			address:         created.Address,
+			port:            created.Port,
+			username:        created.Username,
+			jumpHostID:      created.JumpHostID,
+			jumpAddress:     jAddr,
+			jumpPort:        jPort,
+			jumpFingerprint: jFP,
+		}
+		if hk := s.hostKeyTokens.take(b.HostKeyToken, bind); hk != nil {
+			if err := s.store.PinHostKeyIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.JumpHostID, hk); err == nil {
+				pinned = true
 			}
 		}
 	}
-	if caps := s.recentTestCaps.take(u.ID, created); caps != nil {
-		if updated, cerr := s.store.SaveHostCapabilitiesIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.Username, created.JumpHostID, created.TmuxSocket, caps); cerr == nil && updated {
-			created.Capabilities = caps
+	if jumpBindOK {
+		if caps := s.recentTestCaps.take(recentTestCapsBinding{
+			ownerID:         u.ID,
+			host:            created,
+			credentialID:    created.CredentialID,
+			password:        b.Password,
+			jumpAddress:     jAddr,
+			jumpPort:        jPort,
+			jumpFingerprint: jFP,
+		}); caps != nil {
+			if updated, cerr := s.store.SaveHostCapabilitiesIfMatch(r.Context(), u.ID, created.ID, created.Address, created.Port, created.Username, created.JumpHostID, created.TmuxSocket, caps); cerr == nil && updated {
+				created.Capabilities = caps
+			}
 		}
 	}
 	s.audit(r, "host.create", hostTarget(created), nil)

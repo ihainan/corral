@@ -37,7 +37,8 @@ const hostsLogic = await import(loadTs('../src/pages/hostsLogic.ts', { '../termi
 const corraldLogic = await import(loadTs('../src/corraldLogic.ts'))
 const pageText = await import(loadTs('../src/pages/pageText.ts', { '../i18n': i18nUrl }))
 
-// B20: Unknown capabilities use generic "New session" (auto_new) instead of guessing tmux.
+// B20: Respect saved persistence preference when capabilities are unknown;
+// only use auto_new when no preference is set (or preferred mux is missing and fallback is unknown).
 {
   const base = {
     id: 1,
@@ -56,15 +57,34 @@ const pageText = await import(loadTs('../src/pages/pageText.ts', { '../i18n': i1
     last_connected_at: 1,
     version: 1,
   }
-  assert.deepEqual(hostsLogic.newSessionChoiceForHost({ ...base, capabilities: undefined }), { kind: 'auto_new' })
+  // Saved persistence=tmux keeps tmux_new when capabilities are unknown.
+  assert.deepEqual(hostsLogic.newSessionChoiceForHost({ ...base, capabilities: undefined }), { kind: 'tmux_new' })
   assert.deepEqual(
     hostsLogic.newSessionChoiceForHost({ ...base, capabilities: { tmux: 'unknown', herdr: 'unknown' } }),
+    { kind: 'tmux_new' },
+  )
+  // Saved persistence=herdr keeps herdr_new when capabilities are unknown.
+  assert.deepEqual(
+    hostsLogic.newSessionChoiceForHost({ ...base, persistence: 'herdr', capabilities: undefined }),
+    { kind: 'herdr_new' },
+  )
+  // Without an explicit preference and unknown capabilities, use auto_new.
+  assert.deepEqual(
+    hostsLogic.newSessionChoiceForHost({ ...base, persistence: '', capabilities: undefined }),
+    { kind: 'auto_new' },
+  )
+  assert.deepEqual(
+    hostsLogic.newSessionChoiceForHost({ ...base, persistence: '', capabilities: { tmux: 'unknown', herdr: 'unknown' } }),
     { kind: 'auto_new' },
   )
   assert.equal(hostsLogic.newSessionLabelKey({ kind: 'auto_new' }), 'hosts.newSession')
   assert.deepEqual(
     hostsLogic.newSessionChoiceForHost({ ...base, capabilities: { tmux: 'missing', herdr: 'installed' } }),
     { kind: 'herdr_new' },
+  )
+  assert.deepEqual(
+    hostsLogic.newSessionChoiceForHost({ ...base, capabilities: { tmux: 'missing', herdr: 'unknown' } }),
+    { kind: 'auto_new' },
   )
   assert.deepEqual(
     hostsLogic.newSessionChoiceForHost({ ...base, capabilities: { tmux: 'missing', herdr: 'broken' } }),
@@ -87,7 +107,14 @@ const pageText = await import(loadTs('../src/pages/pageText.ts', { '../i18n': i1
   assert.match(hostEditSrc, /host\.toolsUnsavedWarning/)
   const herdrDlgSrc = readSrc('../src/components/HerdrInstallDialog.tsx')
   assert.match(herdrDlgSrc, /const effectiveTarget = status\?\.target \|\| hostTarget/)
-  assert.match(herdrDlgSrc, /expected_version/)
+  assert.match(herdrDlgSrc, /const effectiveVersion = expectedVersion \?\? status\?\.version/)
+  assert.match(herdrDlgSrc, /expected_version: effectiveVersion/)
+  // All frontend entry points pass expectedVersion when opening HerdrInstallDialog.
+  assert.match(readSrc('../src/pages/OpenPicker.tsx'), /expectedVersion=\{host\.version\}/)
+  assert.match(readSrc('../src/pages/Terminal.tsx'), /expectedVersion=\{hostMeta\?\.version\}/)
+  assert.match(readSrc('../src/terminal/newAgent.tsx'), /expectedVersion=\{inlineInstallHost\.version\}/)
+  assert.match(readSrc('../src/pages/AgentsChat.tsx'), /expectedVersion=\{installHerdrHost\.version\}/)
+  assert.match(readSrc('../src/components/AccessTierBadge.tsx'), /expectedVersion=\{ctx\.hostVersion\}/)
 }
 
 // B22 & B23: Tools tab shows failure reason inline and distinguishes SSH login OK vs probe failure.
@@ -153,9 +180,14 @@ const pageText = await import(loadTs('../src/pages/pageText.ts', { '../i18n': i1
     accessHint.hostExperienceLevel({ auth: 'key', capabilities: { os: 'Linux', proc_stat: 'readable', tmux: 'missing', herdr: 'broken' } }),
     'basic',
   )
+  // Legacy / version-unknown herdr=installed is treated as installed, not broken.
   assert.equal(
     accessHint.hostExperienceLevel({ auth: 'key', capabilities: { os: 'Linux', proc_stat: 'readable', tmux: 'missing', herdr: 'installed', herdr_version: '' } }),
-    'basic',
+    'standard',
+  )
+  assert.equal(
+    accessHint.hostExperienceLevel({ auth: 'key', corrald_running: true, capabilities: { os: 'Linux', proc_stat: 'readable', tmux: 'missing', herdr: 'installed', herdr_version: '' } }),
+    'full',
   )
   assert.equal(
     accessHint.hostExperienceLevel({ auth: 'key', capabilities: { os: 'Linux', proc_stat: 'readable', tmux: 'installed', tmux_version: '3.4', herdr: 'missing' } }),
@@ -168,7 +200,7 @@ const pageText = await import(loadTs('../src/pages/pageText.ts', { '../i18n': i1
   const brokenHerdrItems = accessHint.tierMissingItems({ level: 'basic', auth: 'key', os: 'Linux', proc_stat: 'readable', tmux: 'missing', herdr: 'broken' })
   assert.deepEqual(brokenHerdrItems.map((x) => x.id), ['herdr_broken'])
   assert.equal(herdrLogic.shouldOfferHerdrInstall({ herdr: 'broken' }), true)
-  assert.equal(herdrLogic.shouldOfferHerdrInstall({ herdr: 'installed', herdr_version: '' }), true)
+  assert.equal(herdrLogic.shouldOfferHerdrInstall({ herdr: 'installed', herdr_version: '' }), false)
 }
 
 // B28: Standard tier tmux copy matches docs/hosts.md (does not claim approval cards or push alerts are missing).

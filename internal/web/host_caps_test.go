@@ -79,7 +79,7 @@ func TestParseHostCapabilities(t *testing.T) {
 			},
 		},
 		{
-			name: "installed herdr with unreadable version is marked broken",
+			name: "installed herdr with unreadable version stays installed with unknown version",
 			out: nonce + " os=Linux\n" +
 				nonce + " machine=riscv64\n" +
 				nonce + " tmux=installed\n" +
@@ -88,8 +88,20 @@ func TestParseHostCapabilities(t *testing.T) {
 				nonce + " herdr_ver=not-a-version\n",
 			want: store.HostCapabilities{
 				Tmux: store.CapInstalled, TmuxVersion: "",
-				Herdr: store.CapBroken, HerdrVersion: "",
+				Herdr: store.CapInstalled, HerdrVersion: "",
 				OS: "Linux", Machine: "riscv64", Arch: "riscv64", CheckedAt: 1700000000,
+			},
+		},
+		{
+			name: "explicitly broken herdr is preserved as broken",
+			out: nonce + " os=Linux\n" +
+				nonce + " machine=x86_64\n" +
+				nonce + " tmux=missing\n" +
+				nonce + " herdr=broken\n",
+			want: store.HostCapabilities{
+				Tmux:  store.CapMissing,
+				Herdr: store.CapBroken, HerdrVersion: "",
+				OS: "Linux", Machine: "x86_64", Arch: "amd64", CheckedAt: 1700000000,
 			},
 		},
 		{

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -213,16 +215,33 @@ type hostCheck struct {
 
 // recentTestCapsKey uniquely binds a server-verified capability check from
 // POST /api/hosts/test (before the host exists in SQLite) to the exact host
-// endpoint and auth mode being created so apiCreateHost can persist it without
-// trusting client-supplied capability JSON or leaking results across hosts.
+// endpoint, auth mode, credential (key ID or SHA-256 password digest, never
+// plaintext), and jump-host binding being created so apiCreateHost can persist
+// it without trusting client-supplied capability JSON or leaking results across
+// hosts, credentials, or modified jump hosts.
 type recentTestCapsKey struct {
-	OwnerID    int64
-	Address    string
-	Port       int
-	Username   string
-	Auth       string
-	JumpHostID int64
-	TmuxSocket string
+	OwnerID         int64
+	Address         string
+	Port            int
+	Username        string
+	Auth            string
+	CredentialID    int64
+	PasswordDigest  [32]byte
+	JumpHostID      int64
+	JumpAddress     string
+	JumpPort        int
+	JumpFingerprint string
+	TmuxSocket      string
+}
+
+type recentTestCapsBinding struct {
+	ownerID         int64
+	host            *store.Host
+	credentialID    *int64
+	password        string
+	jumpAddress     string
+	jumpPort        int
+	jumpFingerprint string
 }
 
 type recentTestCapsEntry struct {
@@ -237,30 +256,48 @@ type recentTestCapsCache struct {
 
 const recentTestCapsTTL = 2 * time.Minute
 
-func makeRecentTestCapsKey(ownerID int64, h *store.Host) recentTestCapsKey {
-	var jumpID int64
-	if h.JumpHostID != nil {
-		jumpID = *h.JumpHostID
-	}
-	return recentTestCapsKey{
-		OwnerID:    ownerID,
+func makeRecentTestCapsKey(bind recentTestCapsBinding) recentTestCapsKey {
+	h := bind.host
+	key := recentTestCapsKey{
+		OwnerID:    bind.ownerID,
 		Address:    h.Address,
 		Port:       h.Port,
 		Username:   h.Username,
 		Auth:       h.Auth,
-		JumpHostID: jumpID,
 		TmuxSocket: h.TmuxSocket,
 	}
+	if h.Auth == store.AuthKey {
+		cid := bind.credentialID
+		if cid == nil {
+			cid = h.CredentialID
+		}
+		if cid != nil {
+			key.CredentialID = *cid
+		}
+	}
+	if h.Auth == store.AuthPassword && bind.password != "" {
+		key.PasswordDigest = sha256.Sum256([]byte(bind.password))
+	}
+	if h.JumpHostID != nil {
+		key.JumpHostID = *h.JumpHostID
+		key.JumpAddress = bind.jumpAddress
+		key.JumpPort = bind.jumpPort
+		key.JumpFingerprint = bind.jumpFingerprint
+	}
+	return key
 }
 
-func (c *recentTestCapsCache) put(ownerID int64, h *store.Host, caps *store.HostCapabilities) {
-	if c == nil || h == nil || caps == nil || isUncheckedCaps(caps) {
+func (c *recentTestCapsCache) put(bind recentTestCapsBinding, caps *store.HostCapabilities) {
+	if c == nil || bind.host == nil || caps == nil || isUncheckedCaps(caps) {
 		return
 	}
-	now := time.Now()
-	key := makeRecentTestCapsKey(ownerID, h)
+	key := makeRecentTestCapsKey(bind)
+	cp := *caps
+	cp.Agents = maps.Clone(caps.Agents)
+	cp.AgentVersions = maps.Clone(caps.AgentVersions)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
 	if c.entries == nil {
 		c.entries = map[recentTestCapsKey]recentTestCapsEntry{}
 	}
@@ -273,16 +310,14 @@ func (c *recentTestCapsCache) put(ownerID int64, h *store.Host, caps *store.Host
 		// Bound memory under bursty tests.
 		c.entries = map[recentTestCapsKey]recentTestCapsEntry{}
 	}
-	cp := *caps
 	c.entries[key] = recentTestCapsEntry{caps: &cp, expiresAt: now.Add(recentTestCapsTTL)}
 }
 
-func (c *recentTestCapsCache) take(ownerID int64, h *store.Host) *store.HostCapabilities {
-	if c == nil || h == nil {
+func (c *recentTestCapsCache) take(bind recentTestCapsBinding) *store.HostCapabilities {
+	if c == nil || bind.host == nil {
 		return nil
 	}
-	now := time.Now()
-	key := makeRecentTestCapsKey(ownerID, h)
+	key := makeRecentTestCapsKey(bind)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
@@ -290,7 +325,7 @@ func (c *recentTestCapsCache) take(ownerID int64, h *store.Host) *store.HostCapa
 		return nil
 	}
 	delete(c.entries, key)
-	if now.After(e.expiresAt) {
+	if time.Now().After(e.expiresAt) {
 		return nil
 	}
 	return e.caps
@@ -643,7 +678,15 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 				s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 			}
 		} else if c.ProbeStatus == "ok" || c.ProbeStatus == "partial" {
-			s.recentTestCaps.put(u.ID, form, c.Capabilities)
+			s.recentTestCaps.put(recentTestCapsBinding{
+				ownerID:         u.ID,
+				host:            form,
+				credentialID:    b.CredentialID,
+				password:        t.Password,
+				jumpAddress:     c.jumpAddress,
+				jumpPort:        c.jumpPort,
+				jumpFingerprint: c.jumpFingerprint,
+			}, c.Capabilities)
 		}
 		var cs store.CorraldHostSummary
 		var hasRow bool

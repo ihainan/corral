@@ -26,6 +26,7 @@ export interface AccessTierContext {
   hostId?: number
   hostName?: string
   hostTarget?: string
+  hostVersion?: number
   level: ExperienceLevel
   auth?: 'password' | 'key' | 'ask'
   credentialUnreadable?: boolean
@@ -159,6 +160,7 @@ export function AccessTierBadge({
           hostName={ctx.hostName || ''}
           auth={ctx.auth}
           hostTarget={ctx.hostTarget}
+          expectedVersion={ctx.hostVersion}
           onInstalled={onHerdrInstalled}
           onOpenHerdr={onReopen ? () => onReopen('herdr') : undefined}
           onClose={() => setInstallOpen(false)}

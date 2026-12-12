@@ -195,7 +195,7 @@ if command -v python3 >/dev/null 2>&1; then
   say python3 installed
   pyv=$(python3 --version 2>&1 | head -n 1)
   [ -n "$pyv" ] && say python3_ver "$pyv"
-  if python3 -I -c "import sqlite3" >/dev/null 2>&1; then
+  if python3 -B -I -c "import sqlite3" >/dev/null 2>&1; then
     say python3_sqlite3 installed
   else
     say python3_sqlite3 missing
@@ -222,14 +222,24 @@ if command -v tmux >/dev/null 2>&1; then
 else
   say tmux missing
 fi
-if command -v herdr >/dev/null 2>&1; then
-  hv=$(herdr --version 2>/dev/null | head -n 1)
-  [ -n "$hv" ] || hv=$(herdr version 2>/dev/null | head -n 1)
-  if [ -n "$hv" ]; then
-    say herdr installed
-    say herdr_ver "$hv"
-  else
+hp=$(command -v herdr 2>/dev/null)
+if [ -n "$hp" ]; then
+  if [ -f "$hp" ] && [ ! -x "$hp" ]; then
     say herdr broken
+  else
+    hv_out=$(herdr --version 2>&1)
+    hrc=$?
+    if [ "$hrc" != 0 ]; then
+      hv_out=$(herdr version 2>&1)
+      hrc=$?
+    fi
+    if [ "$hrc" = 0 ]; then
+      say herdr installed
+      hv=$(echo "$hv_out" | { first=; match=; while IFS= read -r hl; do [ -z "$first" ] && [ -n "$hl" ] && first="$hl"; case "$hl" in *[0-9].[0-9]*) match="$hl"; break ;; esac; done; if [ -n "$match" ]; then printf "%s" "$match"; else printf "%s" "$first"; fi; })
+      [ -n "$hv" ] && say herdr_ver "$hv"
+    else
+      say herdr broken
+    fi
   fi
 else
   say herdr missing
@@ -333,12 +343,18 @@ func probeHostCapabilitiesWithStatus(ctx context.Context, c *ssh.Client, checked
 		return hostCapsProbeResult{Caps: caps, Status: "failed", Reason: reason}
 	}
 	// Probe SFTP subsystem and direct-streamlocal forwarding availability over
-	// the same authenticated SSH client (read-only, bounded timeout).
+	// the same authenticated SSH client (read-only, bounded timeout). Timeouts
+	// or skipped protocol probes leave the respective item as ProtoUnknown
+	// ("unchecked") without downgrading an otherwise completed capability probe.
 	if pctx.Err() == nil {
 		caps.SFTP = probeSFTPSubsystem(pctx, c)
+	} else {
+		caps.SFTP = store.ProtoUnknown
 	}
 	if pctx.Err() == nil {
 		caps.StreamLocal = probeStreamLocalForwarding(pctx, c)
+	} else {
+		caps.StreamLocal = store.ProtoUnknown
 	}
 	if !completed {
 		reason := "incomplete"
@@ -350,73 +366,67 @@ func probeHostCapabilitiesWithStatus(ctx context.Context, c *ssh.Client, checked
 	return hostCapsProbeResult{Caps: caps, Status: "ok"}
 }
 
+var sftpProbeTimeout = 2 * time.Second
+
 // probeSFTPSubsystem tests whether the SSH server accepts the "sftp" subsystem
-// request without transferring any files. Returns ProtoAvailable, ProtoUnavailable
-// (when the server explicitly rejects the subsystem), or ProtoUnknown.
+// request without transferring any files. The entire probe runs in a dedicated
+// goroutine bounded by sftpProbeTimeout (2s) so an unresponsive SSH server that
+// never answers the subsystem request or channel close cannot block host checks
+// or post-install refreshes. Returns ProtoAvailable, ProtoUnavailable (explicit
+// server rejection), or ProtoUnknown (timeout/skip/error).
 func probeSFTPSubsystem(ctx context.Context, c *ssh.Client) string {
-	if c == nil {
+	if c == nil || ctx.Err() != nil {
 		return store.ProtoUnknown
 	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, sftpProbeTimeout)
 	defer cancel()
-	release, err := sshx.AcquireSession(pctx, c, sshx.SessionSFTP, true, time.Second)
-	if err != nil {
-		return store.ProtoUnknown
-	}
-	type openRes struct {
-		ch   ssh.Channel
-		reqs <-chan *ssh.Request
-		err  error
-	}
-	openCh := make(chan openRes, 1)
+	out := make(chan string, 1)
 	go func() {
-		ch, reqs, oerr := c.OpenChannel("session", nil)
-		openCh <- openRes{ch: ch, reqs: reqs, err: oerr}
-	}()
-	var ch ssh.Channel
-	var reqs <-chan *ssh.Request
-	select {
-	case r := <-openCh:
-		if r.err != nil {
-			release()
-			return store.ProtoUnknown
+		release, err := sshx.AcquireSession(pctx, c, sshx.SessionSFTP, true, time.Second)
+		if err != nil {
+			out <- store.ProtoUnknown
+			return
 		}
-		ch, reqs = r.ch, r.reqs
-	case <-pctx.Done():
+		ch, reqs, err := c.OpenChannel("session", nil)
+		if err != nil {
+			release()
+			out <- store.ProtoUnknown
+			return
+		}
+		done := make(chan struct{})
 		go func() {
-			r := <-openCh
-			if r.err == nil && r.ch != nil {
-				_ = r.ch.Close()
-				ssh.DiscardRequests(r.reqs)
-			}
+			defer close(done)
+			ssh.DiscardRequests(reqs)
+		}()
+		go func() { _, _ = io.Copy(io.Discard, ch.Stderr()) }()
+		stop := context.AfterFunc(pctx, func() { _ = ch.Close() })
+		ok, serr := ch.SendRequest("subsystem", true, ssh.Marshal(&struct{ Name string }{"sftp"}))
+		stop()
+		_ = ch.Close()
+		go func() {
+			<-done
 			release()
 		}()
+		if pctx.Err() != nil {
+			out <- store.ProtoUnknown
+			return
+		}
+		if serr == nil && ok {
+			out <- store.ProtoAvailable
+			return
+		}
+		if serr == nil && !ok {
+			out <- store.ProtoUnavailable
+			return
+		}
+		out <- store.ProtoUnknown
+	}()
+	select {
+	case res := <-out:
+		return res
+	case <-pctx.Done():
 		return store.ProtoUnknown
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ssh.DiscardRequests(reqs)
-	}()
-	go func() { _, _ = io.Copy(io.Discard, ch.Stderr()) }()
-	stop := context.AfterFunc(pctx, func() { _ = ch.Close() })
-	ok, serr := ch.SendRequest("subsystem", true, ssh.Marshal(&struct{ Name string }{"sftp"}))
-	stop()
-	_ = ch.Close()
-	go func() {
-		<-done
-		release()
-	}()
-	if pctx.Err() != nil {
-		return store.ProtoUnknown
-	}
-	if serr == nil && ok {
-		return store.ProtoAvailable
-	}
-	if serr == nil && !ok {
-		return store.ProtoUnavailable
-	}
-	return store.ProtoUnknown
 }
 
 // probeStreamLocalForwarding tests whether the SSH server permits
@@ -725,10 +735,6 @@ func parseHostCapabilitiesWithDone(out, nonce string, checkedAt int64) (*store.H
 	}
 	if caps.Herdr == store.CapInstalled {
 		caps.HerdrVersion = parseHerdrVersion(kv["herdr_ver"])
-		if rawVer, hasVer := kv["herdr_ver"]; hasVer && strings.TrimSpace(rawVer) != "" && caps.HerdrVersion == "" {
-			// Binary ran or printed non-version output (e.g. error message).
-			caps.Herdr = store.CapBroken
-		}
 	}
 	if raw, ok := kv["proc_stat"]; ok {
 		caps.ProcStat = parseProcState(raw)
@@ -807,15 +813,10 @@ func hostCapsSupportsAgents(caps *store.HostCapabilities) bool {
 	return true
 }
 
-// hostCapsHerdrUsable reports whether herdr is installed and runnable (not broken).
+// hostCapsHerdrUsable reports whether herdr is installed and not broken.
+// Missing or unparseable version output still counts as installed (version unknown).
 func hostCapsHerdrUsable(caps *store.HostCapabilities) bool {
-	if caps == nil {
-		return false
-	}
-	if caps.Herdr == store.CapBroken {
-		return false
-	}
-	return caps.Herdr == store.CapInstalled && caps.HerdrVersion != ""
+	return caps != nil && caps.Herdr == store.CapInstalled
 }
 
 // hostCapsTmuxUsable reports whether tmux is installed and meets the minimum
@@ -854,18 +855,14 @@ func HostExperienceLevel(auth string, credUnreadable bool, caps *store.HostCapab
 		return LevelBasic
 	}
 	herdrOK := hostCapsHerdrUsable(caps)
-	// Legacy picker/capability caches without a version string still count as
-	// usable when herdr == installed and the host has no extended diag probe
-	// (no OS/proc_stat fields), so live picker merges don't regress.
-	herdrLegacyOK := caps.Herdr == store.CapInstalled && caps.HerdrVersion == "" && caps.OS == "" && caps.ProcStat == ""
-	if (herdrOK || herdrLegacyOK) && corraldRunning {
+	if herdrOK && corraldRunning {
 		return LevelFull
 	}
 	tmuxOK := hostCapsTmuxUsable(caps)
-	if herdrOK || herdrLegacyOK || tmuxOK {
+	if herdrOK || tmuxOK {
 		return LevelStandard
 	}
-	herdrNo := caps.Herdr == store.CapMissing || caps.Herdr == store.CapBroken || (caps.Herdr == store.CapInstalled && !herdrOK && !herdrLegacyOK)
+	herdrNo := caps.Herdr == store.CapMissing || caps.Herdr == store.CapBroken
 	tmuxNo := caps.Tmux == store.CapMissing || (caps.Tmux == store.CapInstalled && !tmuxOK)
 	if herdrNo && tmuxNo {
 		return LevelBasic

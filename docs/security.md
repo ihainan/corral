@@ -139,6 +139,8 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - A new `corrald` release that keeps the same version string and capability manifest is not announced again.
 - First-use host key verification in host testing and key installation takes two requests against the per-user connection-check rate limit (one to fetch the fingerprint before sending credentials, and a second to authenticate after confirmation).
 - If a target SSH server accepts the `none` authentication method, a host connection test configured with a password or private key can succeed via `none` without proving that the entered credential itself is valid.
+- Version checks for one-click `herdr` installation (`expected_version`) are not strictly serialized with concurrent host edits: a narrow race window remains if two browser tabs edit the host and start installation at almost the exact same moment.
+- Login-shell `PATH` resolution runs the remote account's login shell initialization scripts (the same initialization path executed when starting a terminal session), so any side effects in those profile scripts run during host capability checks and session discovery.
 
 ## Frequently Asked Questions
 

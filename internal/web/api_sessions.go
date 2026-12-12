@@ -330,26 +330,18 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return running, token, true
 	}
 	noMux := false
-	if choice != nil && choice.Kind == openAutoNew {
+	isAutoNew := choice != nil && choice.Kind == openAutoNew
+	var autoHC hostChoices
+	if isAutoNew {
 		probeStartedAt := time.Now()
-		hc := probeHost(ctx, client, h.TmuxSocket)
+		autoHC = probeHost(ctx, client, h.TmuxSocket)
 		if ctx.Err() != nil {
 			client.Close()
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 			return
 		}
-		if !hc.Unknown && !hc.Herdr {
+		if !autoHC.Unknown && !autoHC.Herdr {
 			s.clearStaleSucceededHerdrInstall(u.ID, h.ID, probeStartedAt)
-		}
-		switch {
-		case hc.Herdr:
-			choice = &openChoice{Kind: openHerdrNew}
-		case hc.Tmux:
-			choice = &openChoice{Kind: openTmuxNew}
-			sessionCfg = withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
-		default:
-			choice = &openChoice{Kind: openShell}
-			noMux = !hc.Unknown
 		}
 	}
 	if choice == nil {
@@ -395,6 +387,62 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return tok
 	}
 	switch choice.Kind {
+	case openAutoNew:
+		tmuxSessionCfg := withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
+		pickAutoTmuxName := func(allowProbeFallback bool) (string, bool) {
+			lctx, lcancel := context.WithTimeout(ctx, probeTimeout)
+			installed, taken, err := tmuxSessions(lctx, client, h.TmuxSocket)
+			lcancel()
+			if err != nil {
+				if !allowProbeFallback {
+					return "", false
+				}
+				taken = append([]tmuxSession(nil), autoHC.TmuxList...)
+			} else if !installed {
+				return "", false
+			}
+			for _, rs := range s.terms.Running(u.ID, h.ID) {
+				if rs.HostConfig == tmuxSessionCfg && rs.CurrentPersistence() == store.PersistTmux {
+					taken = append(taken, tmuxSession{Name: rs.CurrentTmuxSession()})
+				}
+			}
+			return newTmuxName(u.Username, taken), true
+		}
+		if autoHC.Herdr {
+			lctx, lcancel := context.WithTimeout(ctx, probeTimeout)
+			taken, err := herdr.Discover(lctx, client)
+			lcancel()
+			if err == nil {
+				for _, rs := range s.terms.Running(u.ID, h.ID) {
+					if rs.HostConfig == sshCfg && rs.CurrentPersistence() == store.PersistHerdr {
+						taken = append(taken, herdr.SessionInfo{Name: rs.Info().MuxSession})
+					}
+				}
+				name := newHerdrName(u.Username, taken)
+				opts.Persistence, opts.HerdrSession, opts.AutoFallback = store.PersistHerdr, name, true
+				if dn, derr := s.store.SessionDisplayName(ctx, u.ID, h.ID, sshCfg, store.PersistHerdr, herdrDisplayKey(name)); derr == nil {
+					opts.DisplayName = dn
+				}
+				if autoHC.Tmux {
+					if fbTmux, ok := pickAutoTmuxName(true); ok {
+						opts.FallbackTmuxSession = fbTmux
+						opts.FallbackTmuxSocket = h.TmuxSocket
+						opts.FallbackTmuxHostConfig = tmuxSessionCfg
+					}
+				}
+				break
+			}
+		}
+		if autoHC.Tmux {
+			if name, ok := pickAutoTmuxName(false); ok {
+				sessionCfg = tmuxSessionCfg
+				opts.HostConfig = sessionCfg
+				opts.Persistence, opts.TmuxSession, opts.TmuxSocket, opts.TmuxNew, opts.AutoFallback = store.PersistTmux, name, h.TmuxSocket, true, true
+				break
+			}
+		}
+		opts.Persistence = store.PersistNone
+		opts.NoMux = !autoHC.Unknown
 	case openTmux:
 		if choice.SessionID != "" && choice.Name != "" {
 			// Verify the session ID still refers to the exact session name shown
@@ -541,6 +589,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		// Kept, to be opened again after a restart (see tabs.go).
 		opts.Register = s.registerOpened(u.ID, h.ID, sessionCfg, loginHash(r), explicitSock)
 		opts.OnFallback = s.onSessionFallback
+		if opts.AutoFallback && opts.FallbackTmuxSession != "" {
+			opts.OnFallbackTmux = s.onSessionFallbackTmux(h)
+		}
 	}
 	// Last check before anything runs on the host.
 	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil || ctx.Err() != nil {

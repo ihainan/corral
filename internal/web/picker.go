@@ -155,7 +155,7 @@ func tmuxResolveSessionIDCommand(name string) string {
 // ("missing") indicates the session was not found.
 func tmuxResolveSessionIDCommandWithSocket(name, sock string) string {
 	sock = sanitizeTmuxSocketArg(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; ` +
 		tmuxCmdHelperSh + `; ` +
@@ -178,7 +178,7 @@ func tmuxResolveSessionByIDCommandWithSocket(sessionID, sock string) string {
 		sessionID = ""
 	}
 	sock = sanitizeTmuxSocketArg(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; ` +
 		tmuxCmdHelperSh + `; ` +
@@ -272,7 +272,7 @@ func tmuxPrefixCommandWithSession(name, sessionID, sock string) string {
 		sessionID = ""
 	}
 	sock = sanitizeTmuxSocketArg(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; tid="$3"; ` +
 		tmuxCmdHelperSh + `; ` +
@@ -381,7 +381,7 @@ func tmuxRenameCommandWithSocket(oldName, newName, boundID, sock string) string 
 		boundID = ""
 	}
 	sock = sanitizeTmuxSocketArg(sock)
-	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$4"; ` +
 		tmuxCmdHelperSh + `; ` +
@@ -466,7 +466,7 @@ const probeTimeout = 6 * time.Second
 // validated and shell-quoted.
 func tmuxListCommandForSocket(sock string) string {
 	sock = sanitizeTmuxSocketArg(sock)
-	script := sshx.LoginPathFallbackSh("tmux") +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$1"; ` +
 		tmuxCmdHelperSh + `; ` +

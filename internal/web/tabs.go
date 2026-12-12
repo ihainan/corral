@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -48,12 +49,16 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSo
 		if p != store.PersistTmux && p != store.PersistHerdr {
 			return nil
 		}
-		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, cfg), login, s.auth.LoginRule(),
+		actualCfg := cfg
+		if scfg := sess.CurrentHostConfig(); scfg != "" {
+			actualCfg = scfg
+		}
+		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, actualCfg), login, s.auth.LoginRule(),
 			func(h *store.Host) bool {
 				if explicitSocket && p == store.PersistTmux {
-					return hostConfig(h) == baseHostConfig(cfg)
+					return hostConfig(h) == baseHostConfig(actualCfg)
 				}
-				return hostConfigFor(h, p, h.TmuxSocket) == cfg
+				return hostConfigFor(h, p, h.TmuxSocket) == actualCfg
 			})
 		switch {
 		case errors.Is(err, store.ErrNoLogin), errors.Is(err, store.ErrHostChanged):
@@ -80,6 +85,28 @@ func (s *Server) onSessionFallback(sess *term.Session) {
 	}
 	sess.PublishMeta([]byte(`{"t":"meta","persistence":"none","mux_session":"","no_mux":true}`))
 	s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+}
+
+// onSessionFallbackTmux handles an auto_new herdr session whose PTY fell back
+// to tmux after Manager.Start's initial wait.
+func (s *Server) onSessionFallbackTmux(h *store.Host) func(*term.Session) {
+	return func(sess *term.Session) {
+		s.stopHerdrWatch(sess)
+		ctx, cancel := s.endCtx()
+		defer cancel()
+		muxName := sess.CurrentTmuxSession()
+		if b, err := json.Marshal(map[string]any{
+			"t":           "meta",
+			"persistence": store.PersistTmux,
+			"mux_session": muxName,
+		}); err == nil {
+			sess.PublishMeta(b)
+		}
+		s.bindTmuxSessionIDOnAttach(ctx, sess)
+		s.readTmuxPrefixOnAttach(ctx, sess)
+		s.startTmuxWatch(sess, h)
+		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+	}
 }
 
 // tabEnded keeps or removes the record of a session that ended: kept (with

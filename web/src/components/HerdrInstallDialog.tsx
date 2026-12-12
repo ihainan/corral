@@ -132,6 +132,7 @@ export function HerdrInstallDialog({
     setLoadErr('')
     setForceConfirm(false)
     try {
+      const effectiveVersion = expectedVersion ?? status?.version
       const next = await submitHerdrInstallRequest({
         password: usePassword,
         replace: opts?.replace,
@@ -142,7 +143,7 @@ export function HerdrInstallDialog({
         post: (body) =>
           api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, {
             ...body,
-            ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+            ...(effectiveVersion !== undefined ? { expected_version: effectiveVersion } : {}),
           }),
       })
       if (!mountedRef.current) return
@@ -167,6 +168,8 @@ export function HerdrInstallDialog({
         setStatus((prev) => ({
           available: e.code !== 'herdr_unavailable' && (prev?.available ?? true),
           bundled_version: prev?.bundled_version,
+          target: prev?.target,
+          version: prev?.version,
           state: 'failed',
           error: e.code,
           detail: e.human,

@@ -308,10 +308,20 @@ type StartOptions struct {
 	// keeps it (the web package's open_tabs). An error gives up: the
 	// connection is closed, the session never published.
 	Register func(ctx context.Context, s *Session) error
+	// AutoFallback, when set (auto_new), falls back to the next available
+	// multiplexer (FallbackTmuxSession when starting herdr) and finally to a
+	// plain login shell if the remote mux command fails to create or start.
+	AutoFallback           bool
+	FallbackTmuxSession    string
+	FallbackTmuxSocket     string
+	FallbackTmuxHostConfig string
 	// OnFallback, when set, is called asynchronously if a tmux/herdr session
 	// emits its plain-shell fallback marker after Start's initial fallbackWait
 	// (so callers can drop any open_tabs entry and notify connected viewers).
 	OnFallback func(s *Session)
+	// OnFallbackTmux, when set, is called asynchronously if an auto_new herdr
+	// session falls back to tmux after Start's initial fallbackWait.
+	OnFallbackTmux func(s *Session)
 	// IdleSince, when not zero, is since when nobody has looked at the
 	// session (a session opened again keeps its unattended time).
 	IdleSince time.Time
@@ -451,6 +461,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		case "tmux":
 			if opt.AttachOnly {
 				err = sess.Start(tmuxAttachStartCommand(opt.TmuxSession, opt.TmuxSessionID, opt.TmuxSocket))
+			} else if opt.TmuxNew && opt.AutoFallback {
+				err = sess.Start(tmuxAutoNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))
 			} else if opt.TmuxNew {
 				err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))
 			} else {
@@ -459,6 +471,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		case "herdr":
 			if opt.AttachOnly {
 				err = sess.Start(HerdrAttachCommand(opt.HerdrSession))
+			} else if opt.AutoFallback {
+				err = sess.Start(herdrAutoStartCommand(opt.HerdrSession, opt.FallbackTmuxSession, fallbackNonce, opt.FallbackTmuxSocket))
 			} else {
 				err = sess.Start(herdrStartCommand(opt.HerdrSession, fallbackNonce))
 			}
@@ -479,7 +493,8 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
 			onAlert: m.OnAlert, alertq: m.alerts, spill: m.spill, ends: &m.ends,
-			mux: newMuxProbe(fallbackNonce, time.Now()), onFallback: opt.OnFallback,
+			mux: newMuxProbe(fallbackNonce, time.Now()), onFallback: opt.OnFallback, onFallbackTmux: opt.OnFallbackTmux,
+			fallbackTmuxSession: opt.FallbackTmuxSession, fallbackTmuxSocket: opt.FallbackTmuxSocket, fallbackTmuxHostConfig: opt.FallbackTmuxHostConfig,
 		}
 		if !opt.IdleSince.IsZero() {
 			s.idleSince = opt.IdleSince
@@ -1085,7 +1100,7 @@ func TmuxCommandWithSocket(name, sessionID, sock string) string {
 func tmuxStartCommand(name, sessionID, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
-	script := sshx.LoginPathFallbackSh("tmux") +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; tid="$4"; ` +
 		tmuxExecHelperSh +
@@ -1132,7 +1147,7 @@ func TmuxAttachCommandWithSocket(name, sessionID, sock string) string {
 func tmuxAttachStartCommand(name, sessionID, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
 	sessionID = sanitizeTmuxSessionID(sessionID)
-	script := sshx.LoginPathFallbackSh("tmux") +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$2"; tid="$3"; ` +
 		tmuxExecHelperSh +
@@ -1158,7 +1173,7 @@ func TmuxAttachByIDCommand(sessionID, serverPID, socketPath, tmuxSocket string) 
 		serverPID = ""
 	}
 	tmuxSocket = sanitizeTmuxSocket(tmuxSocket)
-	script := sshx.LoginPathFallbackSh("tmux") +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$4"; ` +
 		tmuxExecHelperSh +
@@ -1182,7 +1197,7 @@ func TmuxAttachByIDCommand(sessionID, serverPID, socketPath, tmuxSocket string) 
 // (herdr's attach starts a session that is not running: the caller looked
 // for it first.)
 func HerdrAttachCommand(name string) string {
-	script := sshx.LoginPathFallbackSh("herdr") +
+	script := sshx.LoginShellPathSh +
 		`command -v herdr >/dev/null 2>&1 || exit 127; if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
@@ -1192,7 +1207,7 @@ func HerdrAttachCommand(name string) string {
 // exec'ing herdr bound to HERDR_SOCKET_PATH. If the original instance exited
 // between discovery and attach, it exits 11 instead of starting a new session.
 func HerdrAttachByIdentityCommand(name, socketPath, sessionDir string) string {
-	script := sshx.LoginPathFallbackSh("herdr") +
+	script := sshx.LoginShellPathSh +
 		`command -v herdr >/dev/null 2>&1 || exit 127; ` +
 		`[ -n "$2" ] && [ -S "$2" ] || exit 11; ` +
 		`if [ -n "$3" ]; then [ -d "$3" ] || exit 11; fi; ` +
@@ -1214,7 +1229,7 @@ func TmuxNewCommandWithSocket(name, sock string) string {
 
 func tmuxNewStartCommand(name, nonce, sock string) string {
 	sock = sanitizeTmuxSocket(sock)
-	script := sshx.LoginPathFallbackSh("tmux") +
+	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
 		`tsock="$3"; ` +
 		tmuxExecHelperSh +
@@ -1227,13 +1242,34 @@ func tmuxNewStartCommand(name, nonce, sock string) string {
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(sock)
 }
 
+// tmuxAutoNewStartCommand starts a new tmux session for auto_new and falls back
+// to a plain login shell if tmux is missing or fails to start.
+func tmuxAutoNewStartCommand(name, nonce, sock string) string {
+	sock = sanitizeTmuxSocket(sock)
+	script := sshx.LoginShellPathSh +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$3"; ` +
+		tmuxExecHelperSh +
+		`if command -v tmux >/dev/null 2>&1; then ` +
+		`t0=$(date +%s 2>/dev/null || echo 0); ` +
+		`tcmd new-session -s "$1" \; set-option -q mouse on; ` +
+		`rc=$?; [ "$rc" = 0 ] && exit 0; ` +
+		`t1=$(date +%s 2>/dev/null || echo 0); ` +
+		`case "$t0:$t1" in ''|*[!0-9:]*|:|*:) ;; *) [ $((t1 - t0)) -gt 5 ] && exit "$rc" ;; esac; ` +
+		`fi; ` +
+		`printf '\r\n[corral] 无法启动 tmux，已改用普通终端。(Could not start tmux; starting a plain shell.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
+		`exec "${SHELL:-/bin/sh}" -l`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(sock)
+}
+
 // HerdrCommand attaches to herdr (its default session, or a named one),
 // falling back to a login shell when herdr is missing. Fixed script; the only
 // variable part is the validated, quoted session name.
 func HerdrCommand(name string) string { return herdrStartCommand(name, "") }
 
 func herdrStartCommand(name, nonce string) string {
-	script := sshx.LoginPathFallbackSh("herdr") +
+	script := sshx.LoginShellPathSh +
 		`if command -v herdr >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
 		`if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi; ` +
@@ -1241,6 +1277,37 @@ func herdrStartCommand(name, nonce string) string {
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
 		`exec "${SHELL:-/bin/sh}" -l; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
+}
+
+// herdrAutoStartCommand starts a new herdr session for auto_new, falling back
+// to tmux (when tmuxName is non-empty and tmux starts cleanly) and finally to
+// a plain login shell if herdr fails to create or start the session.
+func herdrAutoStartCommand(herdrName, tmuxName, nonce, sock string) string {
+	sock = sanitizeTmuxSocket(sock)
+	script := sshx.LoginShellPathSh +
+		`unset TMUX TMUX_PANE; ` +
+		`tsock="$4"; ` +
+		tmuxExecHelperSh +
+		`if command -v herdr >/dev/null 2>&1; then ` +
+		`t0=$(date +%s 2>/dev/null || echo 0); ` +
+		`if [ -n "$1" ]; then herdr --session "$1"; else herdr; fi; ` +
+		`rc=$?; [ "$rc" = 0 ] && exit 0; ` +
+		`t1=$(date +%s 2>/dev/null || echo 0); ` +
+		`case "$t0:$t1" in ''|*[!0-9:]*|:|*:) ;; *) [ $((t1 - t0)) -gt 5 ] && exit "$rc" ;; esac; ` +
+		`fi; ` +
+		`if [ -n "$3" ] && command -v tmux >/dev/null 2>&1; then ` +
+		`printf '\r\n[corral] herdr 启动失败，已改用 tmux。(herdr failed to start; falling back to tmux.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback-tmux;%s\007' "$2"; ` +
+		`t0=$(date +%s 2>/dev/null || echo 0); ` +
+		`tcmd new-session -s "$3" \; set-option -q mouse on; ` +
+		`rc=$?; [ "$rc" = 0 ] && exit 0; ` +
+		`t1=$(date +%s 2>/dev/null || echo 0); ` +
+		`case "$t0:$t1" in ''|*[!0-9:]*|:|*:) ;; *) [ $((t1 - t0)) -gt 5 ] && exit "$rc" ;; esac; ` +
+		`fi; ` +
+		`printf '\r\n[corral] 无法启动 herdr 或 tmux，已改用普通终端。(Could not start herdr or tmux; starting a plain shell.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
+		`exec "${SHELL:-/bin/sh}" -l`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(herdrName) + " " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmuxName) + " " + sshx.QuoteShell(sock)
 }
 
 // Get returns a session only if it belongs to owner.

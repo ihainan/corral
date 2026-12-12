@@ -358,6 +358,7 @@ export function HostsPage() {
     hostId: h.id,
     hostName: h.name,
     hostTarget: `${h.username}@${h.address}`,
+    hostVersion: h.version,
     level: hostExperienceLevel(h),
     auth: h.auth,
     credentialUnreadable: h.credential_unreadable,

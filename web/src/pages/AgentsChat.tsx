@@ -3020,6 +3020,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           hostName={installHerdrHost.name}
           auth={installHerdrHost.auth}
           hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
+          expectedVersion={installHerdrHost.version}
           onInstalled={(st) => {
             if (st.host) {
               setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))

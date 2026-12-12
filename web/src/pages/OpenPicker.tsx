@@ -89,6 +89,7 @@ export function OpenPicker(props: {
     hostId: host.id,
     hostName: host.name,
     hostTarget: `${host.username}@${host.address}`,
+    hostVersion: host.version,
     level,
     auth: host.auth,
     credentialUnreadable: host.credential_unreadable,
@@ -460,6 +461,7 @@ export function OpenPicker(props: {
           hostName={host.name}
           auth={host.auth}
           hostTarget={`${host.username}@${host.address}`}
+          expectedVersion={host.version}
           onInstalled={(st) => props.onHerdrInstalled?.(st)}
           onOpenHerdr={props.onOpenHerdr}
           onClose={() => setInstallHerdrOpen(false)}

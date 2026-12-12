@@ -19,6 +19,7 @@ export interface HerdrInstallStatusLike {
   available: boolean
   bundled_version?: string
   target?: string
+  version?: number
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string
@@ -189,7 +190,7 @@ export function shouldOfferHerdrInstall(
   if (opts?.gatewayAvailable === false) return false
   if (opts?.diagHerdrInstallStatus === 'not_configured') return false
   if (caps.herdr === 'missing' || caps.herdr === 'broken') return true
-  if (caps.herdr === 'installed' && (!caps.herdr_version || !isHerdrVersionSupported(caps.herdr_version))) return true
+  if (caps.herdr === 'installed' && !!caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
   return false
 }
 

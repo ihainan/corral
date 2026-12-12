@@ -639,6 +639,7 @@ export function NewAgentDialog({
           hostName={inlineInstallHost.name}
           auth={inlineInstallHost.auth}
           hostTarget={`${inlineInstallHost.username}@${inlineInstallHost.address}`}
+          expectedVersion={inlineInstallHost.version}
           onClose={() => {
             setInlineInstallHost(null)
             onClose()

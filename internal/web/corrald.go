@@ -587,8 +587,10 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := currentUser(r)
-	if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
-		return
+	if b.Replace || !s.corrald.IsOnlineForUpdate(r.Context(), u.ID, h.ID) {
+		if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
+			return
+		}
 	}
 	op, err := s.corrald.StartUpdateWithBase(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), strings.TrimSpace(b.BaseManifestHash), b.Replace)
 	if err != nil {
